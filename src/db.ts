@@ -1,5 +1,5 @@
 import {Database} from 'bun:sqlite'
-import type {DispatchRecord,QuestionRecord,ToolEvent,ToolUpdate,TranscriptEntry,WakeRecord,WorkerRecord} from './types'
+import type {DispatchRecord,HandoffRecord,QuestionRecord,ToolEvent,ToolUpdate,TranscriptEntry,WakeRecord,WorkerRecord} from './types'
 import {now,rid} from './types'
 
 export class Store{
@@ -14,7 +14,8 @@ CREATE TABLE IF NOT EXISTS tool_events(id INTEGER PRIMARY KEY AUTOINCREMENT,tool
 CREATE TABLE IF NOT EXISTS questions(id TEXT PRIMARY KEY,workerId TEXT,dispatchId TEXT,question TEXT,options TEXT,status TEXT,answer TEXT,createdAt INTEGER,answeredAt INTEGER);
 CREATE TABLE IF NOT EXISTS transcript_entries(id INTEGER PRIMARY KEY AUTOINCREMENT,workerId TEXT,dispatchId TEXT,kind TEXT,text TEXT,createdAt INTEGER,report TEXT);
 CREATE TABLE IF NOT EXISTS wakes(id TEXT PRIMARY KEY,windowKey TEXT,pane TEXT,workerId TEXT,kind TEXT,text TEXT,status TEXT,createdAt INTEGER,deliveredAt INTEGER);
-CREATE TABLE IF NOT EXISTS idempotency_keys(key TEXT PRIMARY KEY,response TEXT,createdAt INTEGER)`)
+CREATE TABLE IF NOT EXISTS idempotency_keys(key TEXT PRIMARY KEY,response TEXT,createdAt INTEGER);
+CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY,sourcePane TEXT,sourceWindowKey TEXT,sourceAgent TEXT,targetPane TEXT,targetWindowKey TEXT,targetAgent TEXT,targetModel TEXT,targetEffort TEXT,targetMode TEXT,placement TEXT,cwd TEXT,brief TEXT,nextStep TEXT,transcriptPath TEXT,turnsIncluded INTEGER,turnsOmitted INTEGER,totalTurns INTEGER,workersTransferred TEXT,parentHandoffId TEXT,createdAt INTEGER)`)
   this.db.transaction(()=>{
    for(const [table,column,definition] of [['tool_events','output','TEXT'],['transcript_entries','report','TEXT'],['workers','agent',"TEXT DEFAULT 'codex'"]]){
     if(!this.db.query<{name:string},[]>(`PRAGMA table_info(${table})`).all().some(info=>info.name===column)){
@@ -94,8 +95,44 @@ CREATE TABLE IF NOT EXISTS idempotency_keys(key TEXT PRIMARY KEY,response TEXT,c
   this.db.run('INSERT INTO wakes VALUES (?,?,?,?,?,?,?,?,?)',[x.id,x.windowKey,x.pane,x.workerId??null,x.kind,x.text,x.status,x.createdAt,x.deliveredAt??null]);return x
  }
  pendingWakes(windowKey:string){return this.db.query('SELECT * FROM wakes WHERE windowKey=? AND status=? ORDER BY createdAt').all(windowKey,'pending')as WakeRecord[]}
- markWake(id:string,status:'delivered'|'cancelled'){this.db.run('UPDATE wakes SET status=?,deliveredAt=? WHERE id=?',[status,now(),id])}
+ markWake(id:string,status:'delivered'|'cancelled',pane?:string){
+  this.db.run('UPDATE wakes SET status=?,deliveredAt=? WHERE id=? AND (? IS NULL OR pane=?)',[status,now(),id,pane??null,pane??null])
+ }
  activeDispatchFor(workerId:string){return this.db.query('SELECT * FROM dispatches WHERE workerId=? AND status=? ORDER BY rowid DESC LIMIT 1').get(workerId,'running')as DispatchRecord|undefined}
  pendingWakesForWorker(workerId:string){return this.db.query('SELECT * FROM wakes WHERE workerId=? AND status=? ORDER BY createdAt').all(workerId,'pending')as WakeRecord[]}
+ private rowHandoff(r:any):HandoffRecord{return{...r,sourceAgent:r.sourceAgent??undefined,targetPane:r.targetPane??undefined,targetWindowKey:r.targetWindowKey??undefined,targetModel:r.targetModel??undefined,targetEffort:r.targetEffort??undefined,targetMode:r.targetMode??undefined,brief:r.brief??undefined,nextStep:r.nextStep??undefined,parentHandoffId:r.parentHandoffId??undefined,workersTransferred:JSON.parse(r.workersTransferred||'[]')}}
+ createHandoff(h:HandoffRecord):HandoffRecord{
+  this.db.run('INSERT INTO handoffs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',[h.id,h.sourcePane,h.sourceWindowKey,h.sourceAgent??null,h.targetPane??null,h.targetWindowKey??null,h.targetAgent,h.targetModel??null,h.targetEffort??null,h.targetMode??null,h.placement,h.cwd,h.brief??null,h.nextStep??null,h.transcriptPath,h.turnsIncluded,h.turnsOmitted,h.totalTurns,JSON.stringify(h.workersTransferred),h.parentHandoffId??null,h.createdAt])
+  return h
+ }
+ handoff(id:string){const r=this.db.query('SELECT * FROM handoffs WHERE id=?').get(id)as any;return r?this.rowHandoff(r):undefined}
+ updateHandoffTarget(id:string,targetPane:string,targetWindowKey:string,workersTransferred:string[]){
+  this.db.run('UPDATE handoffs SET targetPane=?,targetWindowKey=?,workersTransferred=? WHERE id=?',[targetPane,targetWindowKey,JSON.stringify(workersTransferred),id])
+  return this.handoff(id)
+ }
+ transferPaneWorkers(fromPane:string,toPane:string,toWindowKey:string){
+  return this.db.transaction(()=>{
+   const rows=this.db.query<{id:string},[string]>('SELECT id FROM workers WHERE pane=? AND NOT COALESCE(dismissed,0)').all(fromPane)
+   const wakes=this.db.query<WakeRecord,[string,string]>('SELECT * FROM wakes WHERE pane=? AND status=? ORDER BY createdAt').all(fromPane,'pending')
+   this.db.run('UPDATE workers SET pane=?,windowKey=? WHERE pane=? AND NOT COALESCE(dismissed,0)',[toPane,toWindowKey,fromPane])
+   this.db.run('UPDATE wakes SET pane=?,windowKey=? WHERE pane=? AND status=?',[toPane,toWindowKey,fromPane,'pending'])
+   return {workerIds:rows.map(r=>r.id),wakes}
+  }).immediate()
+ }
+ recentModels(agent?:string):{agent:string;model:string;effort?:string}[]{
+  const rows=this.db.query<{agent:string;model:string;effort:string|null},[string|null]>(`SELECT agent,model,effort FROM (
+   SELECT LOWER(targetAgent) AS agent,targetModel AS model,targetEffort AS effort,createdAt AS ts,rowid AS insertion FROM handoffs WHERE targetModel IS NOT NULL AND targetModel!=''
+   UNION ALL
+   SELECT LOWER(COALESCE(agent,'codex')) AS agent,COALESCE(executedModel,model) AS model,COALESCE(executedEffort,effort) AS effort,updatedAt AS ts,rowid AS insertion FROM workers WHERE COALESCE(executedModel,model) IS NOT NULL AND COALESCE(executedModel,model)!=''
+  ) WHERE (?1 IS NULL OR agent=LOWER(?1)) ORDER BY ts DESC,insertion DESC LIMIT 50`).all(agent??null)
+  const seen=new Set<string>(),out:{agent:string;model:string;effort?:string}[]=[]
+  for(const row of rows){
+   const key=JSON.stringify([row.agent,row.model])
+   if(seen.has(key))continue
+   seen.add(key)
+   out.push({agent:row.agent,model:row.model,effort:row.effort??undefined})
+  }
+  return out
+ }
  close(){this.db.close()}
 }

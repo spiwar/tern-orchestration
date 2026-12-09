@@ -91,7 +91,11 @@ test('MCP schemas include required properties enums and rich delegate fields',()
  expect(delegate.inputSchema.required).toEqual(['task']);expect(delegate.inputSchema.properties.effort.enum).toContain('xhigh');expect(delegate.inputSchema.properties.isolation.enum).toEqual(['current','worktree'])
  const report=toolsFor('worker').find(x=>x.name==='report_done')!
  expect(report.inputSchema.required).toEqual(['outcome','subject','summary']);expect(report.inputSchema.properties.dispatch_id.type).toBe('string')
- expect(toolsFor('coordinator')).toHaveLength(8);expect(toolsFor('worker')).toHaveLength(3)
+ expect(all).toHaveLength(10);expect(toolsFor('worker')).toHaveLength(3)
+ const handoff=all.find(x=>x.name==='handoff_session')!
+ expect(handoff.inputSchema.required).toEqual(['agent'])
+ expect(handoff.inputSchema.properties.placement.default).toBe('tab')
+ expect(all.find(x=>x.name==='read_handoff')?.inputSchema.required).toEqual(['handoff_id'])
 })
 test('skill has valid YAML frontmatter for discovery',()=>{
  const markdown=readFileSync(new URL('../skill/SKILL.md',import.meta.url),'utf8')

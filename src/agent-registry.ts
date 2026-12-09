@@ -105,3 +105,18 @@ export function resolveAgent(agentId: string, opts?: DiscoveryOptions): AgentSpe
  const reason = agent ? `Unavailable Tern ACP agent "${agentId}": ${agent.detail}` : `Unknown Tern ACP agent "${agentId}"`
  throw new Error(`${reason}. Available agent IDs: ${available}`)
 }
+
+export function handoffAgents(opts: DiscoveryOptions = {}) {
+ const ompBin = executable(process.env.TERN_OMP_BIN || 'omp')
+ const omp = {id: 'omp', name: 'omp', source: 'native' as const, ready: !!ompBin, detail: ompBin ? undefined : 'Executable not found: omp'}
+ const acp = discoverAgents(opts).filter(agent => agent.id.toLowerCase() !== 'omp')
+  .map(({id, name, source, ready, detail}) => ({id, name, source, ready, detail}))
+ return [omp, ...acp]
+}
+
+export function effortsForAgent(agentId: string): string[] {
+ const id = agentId.toLowerCase()
+ if (id === 'omp') return ['auto', 'xhigh', 'high', 'medium', 'low', 'minimal', 'max', 'off']
+ if (id === 'codex') return ['xhigh', 'high', 'medium', 'low', 'minimal']
+ return ['xhigh', 'high', 'medium', 'low']
+}

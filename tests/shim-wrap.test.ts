@@ -23,7 +23,7 @@ function runShim(name:string,args:string[],overrides:Record<string,string>={}){
   env:{
    ...env,TERN_ORCH_BUN:mockBun,TERN_ORCH_CLI:'test cli.ts',
    TERN_ORCH_REAL_TERN:realTern,TERN_ORCH_TSP_WRAPPED:'',
-   TERN_PANE:'',TERN_ACP:'',TERN_ORCH_NO_WRAP_AGENTS:'',...overrides,
+   TERN_PANE:'',TERN_ACP:'',TERN_ORCH_NO_WRAP_AGENTS:'',LOCALAPPDATA:scratch,...overrides,
   },
  })
 }

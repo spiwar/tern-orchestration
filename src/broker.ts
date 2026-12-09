@@ -1,13 +1,14 @@
-import {mkdirSync,writeFileSync} from 'node:fs'
+import {existsSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs'
 import {join,dirname} from 'node:path'
 import {Store} from './db'
 import {compactWake,fallbackWake,workerPreamble} from './preamble'
 import {createWorktree,removeWorktree} from './worktree'
-import type {DelegateInput,DispatchRecord,ReportDoneInput,ToolEvent,ToolUpdate,TranscriptEntry,TrayWorkerSnapshot,WorkerOutcome,WorkerRecord,WorkerView} from './types'
+import type {DelegateInput,DispatchRecord,HandoffInput,HandoffTurn,ReportDoneInput,ToolEvent,ToolUpdate,TranscriptEntry,TrayWorkerSnapshot,WorkerOutcome,WorkerRecord,WorkerView} from './types'
 import {now,rid} from './types'
 import {fileURLToPath} from 'node:url'
 import {AcpWorkerRuntime,isAllowOption,permissionOptions,permissionResult,type RuntimeHooks,type RuntimeStartOptions} from './codex-runtime'
-import {discoverAgents} from './agent-registry'
+import {discoverAgents,effortsForAgent,handoffAgents} from './agent-registry'
+import {buildHandoffPacket,captureGitSnapshot} from './handoff'
 
 export interface RuntimeLike{start(d:DispatchRecord,prompt:string):Promise<void>;stop():Promise<void>;cancel?():Promise<void>;sessionId?:string}
 export type RuntimeFactory=(w:WorkerRecord,h:RuntimeHooks,o:RuntimeStartOptions)=>RuntimeLike
@@ -62,10 +63,12 @@ export class Broker implements RuntimeHooks{
  reported=new Set<string>(); waitingDispatches=new Set<string>(); generations=new Map<string,number>(); timers=new Set<ReturnType<typeof setTimeout>>(); closed=false
  private dirtyWorkers=new Set<string>()
  private finishes=new Map<string,Set<FinishListener>>()
+ private transcriptCaptures=new Map<string,(x:{turns?:HandoffTurn[];cwd?:string;sourceAgent?:string})=>void>()
+ private handoffLaunches=new Map<string,(x:{ok:boolean;targetPane?:string;targetWindowKey?:string;error?:string})=>void>()
  private shutdown=new AbortController()
  constructor(public opts:BrokerOpts,store?:Store){mkdirSync(opts.dataDir,{recursive:true});this.store=store??new Store(join(opts.dataDir,'orch.sqlite'));this.token=opts.token??crypto.randomUUID().replaceAll('-','')+crypto.randomUUID().replaceAll('-','')}
  async start(){if(this.server)return this;this.server=Bun.serve({hostname:'127.0.0.1',port:this.opts.port??0,fetch:(r,s)=>this.fetch(r,s)});this.url=`http://127.0.0.1:${this.server.port}`;writeFileSync(join(this.opts.dataDir,'broker.json'),JSON.stringify({url:this.url,token:this.token},null,2));return this}
- async stop(){this.closed=true;this.shutdown.abort();for(const t of this.timers)clearTimeout(t);for(const r of this.runtimes.values())await r.stop().catch(()=>{});this.server?.stop();this.store.close()}
+ async stop(){this.closed=true;this.shutdown.abort();for(const t of this.timers)clearTimeout(t);for(const resolve of this.transcriptCaptures.values())resolve({});this.transcriptCaptures.clear();for(const resolve of this.handoffLaunches.values())resolve({ok:false,error:'broker stopped'});this.handoffLaunches.clear();for(const r of this.runtimes.values())await r.stop().catch(()=>{});this.server?.stop();this.store.close()}
  auth(req:Request){return req.headers.get('authorization')===`Bearer ${this.token}`||new URL(req.url).searchParams.get('token')===this.token}
  async fetch(req:Request,server?:Bun.Server<unknown>){
   const u=new URL(req.url);if(!this.auth(req))return json({error:'unauthorized'},{status:401});const p=u.pathname
@@ -77,6 +80,37 @@ export class Broker implements RuntimeHooks{
    }))
   })
   if(p==='/api/delegate'&&req.method==='POST')return json(await this.delegate(await body(req)))
+  if(p==='/api/handoff/options'&&req.method==='GET'){
+   const agent=u.searchParams.get('agent')??undefined
+   return json({
+    agents:handoffAgents({settingsPath:this.opts.settingsPath}),
+    recent_models:this.store.recentModels(agent),
+    efforts:agent?effortsForAgent(agent):undefined,
+   })
+  }
+  if(p==='/api/handoff'&&req.method==='POST'){
+   server?.timeout(req,0)
+   try{return json(await this.handoffSession(await body(req)))}
+   catch(e){return json({error:e instanceof Error?e.message:String(e)},{status:400})}
+  }
+  const hm=p.match(/^\/api\/handoffs\/([^/]+)\/(\w+)$/)
+  if(hm){
+   const[,id,act]=hm
+   if(act==='read'&&req.method==='GET')return json(this.readHandoff(id,Number(u.searchParams.get('offset')??0)))
+   if(act==='launched'&&req.method==='POST'){
+    const b=await body(req)
+    const resolve=b.request_id===id&&this.handoffLaunches.get(id)
+    if(resolve){this.handoffLaunches.delete(id);resolve({ok:b.ok===true,targetPane:b.target_pane!=null?String(b.target_pane):undefined,targetWindowKey:b.window_key!=null?String(b.window_key):undefined,error:b.error})}
+    return json({ok:true})
+   }
+  }
+  const pm=p.match(/^\/api\/panes\/([^/]+)\/transcript$/)
+  if(pm&&req.method==='POST'){
+   const b=await body(req)
+   const resolve=b.request_id&&this.transcriptCaptures.get(String(b.request_id))
+   if(resolve){this.transcriptCaptures.delete(String(b.request_id));resolve({turns:Array.isArray(b.turns)?b.turns:undefined,cwd:typeof b.cwd==='string'?b.cwd:undefined,sourceAgent:typeof b.source_agent==='string'?b.source_agent:undefined})}
+   return json({ok:true})
+  }
   if(p==='/api/wait'&&req.method==='POST'){
    server?.timeout(req,0)
    const input=await body(req)
@@ -98,8 +132,13 @@ export class Broker implements RuntimeHooks{
    }
    if(act==='reply')return json(this.replyToWorker(b.question_id,b.answer??''))
   }
-  if(p==='/tray/stream')return this.stream(this.traySubs,u.searchParams.get('pane')??'',()=>({type:'snapshot',workers:this.traySnapshot(u.searchParams.get('pane')??'')}))
+  if(p==='/tray/stream'){
+   server?.timeout(req,0)
+   const pane=u.searchParams.get('pane')??''
+   return this.stream(this.traySubs,pane,()=>({type:'snapshot',workers:this.traySnapshot(pane)}))
+  }
   if(p==='/window/stream'){
+   server?.timeout(req,0)
    const windowKey=u.searchParams.get('windowKey')??''
    return this.stream(this.winSubs,windowKey,()=>({type:'snapshot',workers:this.statusSnapshot(),wakes:this.store.pendingWakes(windowKey)}))
   }
@@ -114,7 +153,7 @@ export class Broker implements RuntimeHooks{
  }
  windowEvent(x:any){
   const ids=x.ev?.wake_ids??(x.ev?.wake_id?[x.ev.wake_id]:[])
-  if(x.kind==='wake_delivered')for(const id of ids)this.store.markWake(id,'delivered')
+  if(x.kind==='wake_delivered')for(const id of ids)this.store.markWake(id,'delivered',x.ev?.pane!=null?String(x.ev.pane):undefined)
   if(x.kind==='wake_failed')for(const id of ids)this.store.markWake(id,'cancelled')
  }
  stream(map:Map<string,Set<(x:any)=>void>>,key:string,initial:()=>any){
@@ -244,13 +283,14 @@ export class Broker implements RuntimeHooks{
    const wasWaiting=this.waitingDispatches.has(dispatch.id)
    this.finish(worker.id,dispatch.id,'done',{output,filesModified:[...new Set(files)],summary:cleanTail(output,500)})
    const excerpt=cleanTail(output.replace(/\s+/g,' '),280)||'No output captured.'
-   if(!wasWaiting)this.queueWake(worker.pane,'wake_coordinator',fallbackWake({workerId:worker.id,dispatchId:dispatch.id,excerpt}),worker.id)
+   const live=this.store.worker(worker.id)??worker
+   if(!wasWaiting)this.queueWake(live.pane,'wake_coordinator',fallbackWake({workerId:worker.id,dispatchId:dispatch.id,excerpt}),worker.id)
   },this.opts.quietGraceMs??1500)
   this.timers.add(timer)
  }
  error(worker:WorkerRecord,dispatch:DispatchRecord,error:string){
   if(this.closed||this.store.activeDispatchFor(worker.id)?.id!==dispatch.id)return
-  const wasWaiting=this.waitingDispatches.has(dispatch.id);this.finish(worker.id,dispatch.id,'failed',{error});if(!wasWaiting)this.queueWake(worker.pane,'wake_coordinator',compactWake({workerId:worker.id,outcome:'failed',subject:error,summary:'',dispatchId:dispatch.id}),worker.id)
+  const wasWaiting=this.waitingDispatches.has(dispatch.id);this.finish(worker.id,dispatch.id,'failed',{error});const live=this.store.worker(worker.id)??worker;if(!wasWaiting)this.queueWake(live.pane,'wake_coordinator',compactWake({workerId:worker.id,outcome:'failed',subject:error,summary:'',dispatchId:dispatch.id}),worker.id)
  }
  tool(workerId:string,e:Omit<ToolUpdate,'workerId'>){
   const w=this.store.worker(workerId)
@@ -377,6 +417,117 @@ export class Broker implements RuntimeHooks{
   }
  }
  queueWindow(w:WorkerRecord,x:any){const exact=this.winSubs.get(w.windowKey);if(exact?.size)for(const f of exact)f(x);else this.broadcastWin(x)}
+ private requestCapture(send:(requestId:string)=>void,timeoutMs=1500){
+  const requestId=rid('cap')
+  return new Promise<{turns?:HandoffTurn[];cwd?:string;sourceAgent?:string}>(resolve=>{
+   const timer=setTimeout(()=>{this.timers.delete(timer);this.transcriptCaptures.delete(requestId);resolve({})},timeoutMs)
+   this.timers.add(timer)
+   this.transcriptCaptures.set(requestId,result=>{clearTimeout(timer);this.timers.delete(timer);resolve(result)})
+   send(requestId)
+  })
+ }
+ private async capturePaneContext(pane:string,windowKey:string){
+  let turns:HandoffTurn[]=[],cwd:string|undefined,sourceAgent:string|undefined
+  if(pane&&this.traySubs.get(pane)?.size){
+   const r=await this.requestCapture(requestId=>this.emitMap(this.traySubs,pane,{type:'capture_transcript',requestId}))
+   if(r.turns?.length)turns=r.turns
+   cwd=r.cwd??cwd;sourceAgent=r.sourceAgent??sourceAgent
+  }
+  if(pane&&(!turns.length||!cwd||!sourceAgent)&&this.winSubs.get(windowKey)?.size){
+   const send=[...this.winSubs.get(windowKey)!].at(-1)!
+   const r=await this.requestCapture(requestId=>send({type:'capture_transcript',requestId,pane}))
+   if(!turns.length&&r.turns?.length)turns=r.turns
+   cwd=cwd??r.cwd;sourceAgent=sourceAgent??r.sourceAgent
+  }
+  return{turns,cwd,sourceAgent}
+ }
+ async handoffSession(input:HandoffInput){
+  const requested=(input.agent??'').trim()
+  if(!requested)throw new Error('agent is required')
+  const available=handoffAgents({settingsPath:this.opts.settingsPath})
+  const target=available.find(a=>a.id.toLowerCase()===requested.toLowerCase())
+  if(!target)throw new Error(`Unknown handoff agent "${requested}". Available: ${available.filter(a=>a.ready).map(a=>a.id).join(', ')||'(none)'}`)
+  if(!target.ready)throw new Error(`Unavailable handoff agent "${target.id}": ${target.detail}`)
+  const sourcePane=String(input.pane??process.env.TERN_PANE??'')
+  const sourceWindowKey=input.window_key??''
+  const placement: 'tab'|'split'=input.placement==='split'?'split':'tab'
+  const transferWorkers=input.transfer_workers!==false
+  const captured=input.transcript?.length
+   ?{turns:input.transcript,cwd:input.cwd,sourceAgent:input.source_agent}
+   :await this.capturePaneContext(sourcePane,sourceWindowKey)
+  if(this.closed)throw new Error('broker stopped')
+  const cwd=captured.cwd||input.cwd||process.cwd()
+  const sourceAgent=input.source_agent??captured.sourceAgent??'unknown'
+  const workers=sourcePane?this.store.workers(sourcePane):[]
+  const git=await captureGitSnapshot(cwd)
+  if(this.closed)throw new Error('broker stopped')
+  const handoffId=rid('h')
+  const launch=[...this.winSubs.get(sourceWindowKey)??[]].at(-1)
+  const packet=buildHandoffPacket({
+   handoffId,dataDir:this.opts.dataDir,sourceAgent,targetAgent:target.id,cwd,
+   rawTurns:captured.turns,workers,transferWorkers:transferWorkers&&!!launch,git,brief:input.brief,nextStep:input.next_step,
+  })
+  this.store.createHandoff({
+   id:handoffId,sourcePane,sourceWindowKey,sourceAgent,
+   targetAgent:target.id,targetModel:input.model,targetEffort:input.effort,targetMode:input.mode,
+   placement,cwd,brief:input.brief,nextStep:input.next_step,
+   transcriptPath:packet.transcriptPath,turnsIncluded:packet.turnsIncluded,
+   turnsOmitted:packet.turnsOmitted,totalTurns:packet.totalTurns,
+   workersTransferred:[],parentHandoffId:packet.parentHandoffId,createdAt:now(),
+  })
+  if(!launch){
+   return{
+    handoff_id:handoffId,launched:false,agent:target.id,model:input.model,effort:input.effort,placement,
+    transcript_path:packet.transcriptPath,turns_included:packet.turnsIncluded,turns_omitted:packet.turnsOmitted,
+    total_turns:packet.totalTurns,workers_transferred:[],
+   }
+  }
+  const requestId=handoffId
+  const launched=await new Promise<{ok:boolean;targetPane?:string;targetWindowKey?:string;error?:string}>(resolve=>{
+   const timer=setTimeout(()=>{this.timers.delete(timer);this.handoffLaunches.delete(requestId);resolve({ok:false,error:'window launch timed out'})},10000)
+   this.timers.add(timer)
+   this.handoffLaunches.set(requestId,result=>{clearTimeout(timer);this.timers.delete(timer);resolve(result)})
+   launch({
+    type:'launch_handoff',requestId,
+    handoff:{id:handoffId,sourcePane,cwd,agent:target.id,model:input.model,effort:input.effort,mode:input.mode,placement,prompt:packet.prompt},
+   })
+  })
+  if(this.closed||!launched.ok||!launched.targetPane)throw new Error(launched.error||'failed to launch handoff target')
+  let workersTransferred:string[]=[]
+  const targetPane=launched.targetPane
+  const targetWindowKey=launched.targetWindowKey??sourceWindowKey
+  if(transferWorkers&&sourcePane&&sourcePane!==targetPane){
+   const moved=this.store.transferPaneWorkers(sourcePane,targetPane,targetWindowKey)
+   workersTransferred=moved.workerIds
+   for(const wake of moved.wakes){
+    this.emitMap(this.winSubs,wake.windowKey,{type:'cancel_wake',wake:{id:wake.id,pane:sourcePane}})
+    this.emitMap(this.winSubs,targetWindowKey,{type:wake.kind,wake:{...wake,pane:targetPane,windowKey:targetWindowKey}})
+   }
+   this.emitTray(sourcePane)
+   this.emitTray(targetPane)
+  }
+  this.store.updateHandoffTarget(handoffId,targetPane,targetWindowKey,workersTransferred)
+  return{
+   handoff_id:handoffId,launched:true,source_pane:sourcePane||undefined,target_pane:targetPane,
+   agent:target.id,model:input.model,effort:input.effort,placement,
+   transcript_path:packet.transcriptPath,turns_included:packet.turnsIncluded,
+   turns_omitted:packet.turnsOmitted,total_turns:packet.totalTurns,workers_transferred:workersTransferred,
+  }
+ }
+ readHandoff(id:string,offset=0){
+  const h=this.store.handoff(id)
+  if(!h)return{error:'unknown handoff'}
+  if(!existsSync(h.transcriptPath))return{error:'handoff transcript file missing'}
+  const full=readFileSync(h.transcriptPath,'utf8')
+  offset=Number.isFinite(offset)?Math.max(0,Math.min(full.length,Math.trunc(offset))):0
+  if(/^[\uDC00-\uDFFF]/.test(full.slice(offset,offset+1)))offset--
+  const page={handoff_id:h.id,source_agent:h.sourceAgent??null,target_agent:h.targetAgent,transcript_path:h.transcriptPath,offset,total_chars:full.length}
+  const text=fitText(full.slice(offset,offset+5500).replace(/[\uD800-\uDBFF]$/,''),6499-jsonBytes({...page,text:'',next_offset:full.length,has_more:false}))
+  const next_offset=offset+text.length
+  return{
+   ...page,text,next_offset,has_more:next_offset<full.length,
+  }
+ }
  queueWake(pane:string,kind:string,text:string,workerId?:string){const w=workerId?this.store.worker(workerId):undefined,windowKey=w?.windowKey??pane;const wake=this.store.wake({windowKey,pane,workerId,kind,text});this.queueWindow(w??{windowKey}as WorkerRecord,{type:kind,wake});return wake}
  emitTray(pane:string){this.emitMap(this.traySubs,pane,{type:'update',workers:this.traySnapshot(pane)});this.broadcastWin({type:'status_snapshot',workers:this.statusSnapshot()})}
 }

@@ -28,8 +28,21 @@ export class AcpClient extends EventEmitter{
   }
  }
  async respond(id:number|string,result:any){this.send({jsonrpc:'2.0',id,result})}
- send(m:Json){if(this.closed)return; (this.proc.stdin as any).write(JSON.stringify(m)+'\n')}
- request(method:string,params:any={}):Promise<any>{const id=++this.seq; this.send({jsonrpc:'2.0',id,method,params}); return new Promise((resolve,reject)=>this.pending.set(id,{resolve,reject}))}
- async stop(){this.closed=true; try{this.proc.kill()}catch{}; await this.proc.exited.catch(()=>{})}
+ send(m:Json){
+  if(this.closed)return
+  try{
+   const written=(this.proc.stdin as import('bun').FileSink).write(JSON.stringify(m)+'\n')
+   if(typeof written!=='number')void written.catch(e=>this.failAll(e))
+  }catch(e){this.failAll(e as Error)}
+ }
+ request(method:string,params:any={}):Promise<any>{
+  if(this.closed)return Promise.reject(new Error('acp process stopped'))
+  const id=++this.seq
+  return new Promise((resolve,reject)=>{
+   this.pending.set(id,{resolve,reject})
+   this.send({jsonrpc:'2.0',id,method,params})
+  })
+ }
+ async stop(){this.closed=true;try{this.proc.kill()}catch{};await this.proc.exited.catch(()=>{})}
  private failAll(e:Error){for(const p of this.pending.values())p.reject(e);this.pending.clear()}
 }

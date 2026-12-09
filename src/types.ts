@@ -12,5 +12,9 @@ export interface WakeRecord{id:string;windowKey:string;pane:string;workerId?:str
 export interface ReportDoneInput{outcome:WorkerOutcome;subject:string;summary:string;files_modified?:string[];report_path?:string}
 export interface DelegateInput{task:string;pane?:string;cwd?:string;agent?:string;model?:string;effort?:string;mode?:PermissionMode;isolation?:'worktree'|'current';client_request_id?:string;name?:string;window_key?:string;wait?:boolean;timeout_ms?:number;quiet_grace_ms?:number}
 export interface TrayWorkerSnapshot{id:string;name:string;agent:string;status:WorkerStatus;elapsedMs:number;toolCount:number;doing?:string;model?:string;effort?:string;mode?:string;tokens?:number;contextPct?:number;stats?:string;error?:string;task:string;summary?:string;output?:string;filesModified:string[];events:ToolEvent[]}
+export interface HandoffToolSummary{label:string;state?:'run'|'ok'|'err';target?:string;output?:string}
+export interface HandoffTurn{role:'user'|'assistant';text:string;tools?:HandoffToolSummary[]}
+export interface HandoffInput{agent:string;model?:string;effort?:string;mode?:PermissionMode;placement?:'tab'|'split';brief?:string;next_step?:string;transfer_workers?:boolean;pane?:string;window_key?:string;cwd?:string;source_agent?:string;transcript?:HandoffTurn[]}
+export interface HandoffRecord{id:string;sourcePane:string;sourceWindowKey:string;sourceAgent?:string;targetPane?:string;targetWindowKey?:string;targetAgent:string;targetModel?:string;targetEffort?:string;targetMode?:string;placement:'tab'|'split';cwd:string;brief?:string;nextStep?:string;transcriptPath:string;turnsIncluded:number;turnsOmitted:number;totalTurns:number;workersTransferred:string[];parentHandoffId?:string;createdAt:number}
 export function now(){return Date.now()}
 export function rid(prefix:string){return `${prefix}_${crypto.randomUUID().replaceAll('-','').slice(0,16)}`}

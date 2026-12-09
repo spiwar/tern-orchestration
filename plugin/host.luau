@@ -86,7 +86,7 @@ local function acp_agent(args, session)
 		if arg == "--resume" or arg == "--restore" or arg == "--fork" then
 			session = args[i + 1] or session
 			i += 1
-		elseif arg == "--model" or arg == "--mode" or arg == "--prompt" or arg == "--add-dir" or arg == "--handoff" then
+		elseif arg == "--model" or arg == "--mode" or arg == "--prompt" or arg == "--add-dir" or arg == "--handoff" or arg == "--orch-effort" then
 			i += 1
 		end
 		i += 1
@@ -134,40 +134,62 @@ local function prepend_shims(path)
 	end
 	return table.concat(entries, separator)
 end
-local function command_words(command)
+local function shell_kind(shell)
+	shell = string.gsub(basename(shell), "%.exe$", "")
+	if shell == "powershell" or shell == "pwsh" then return "powershell" end
+	if shell == "cmd" then return "cmd" end
+	if shell == "sh" or shell == "bash" or shell == "zsh" or shell == "dash" then return "sh" end
+end
+local function command_words(command, shell)
+	if shell == "cmd" and string.sub(command, 1, 2) == '""' and string.sub(command, -1) == '"' then command = string.sub(command, 2, -2) end
+	if shell == "cmd" and string.find(command, "[%%!]") then return nil end
 	local words = {}
 	local start = 1
 	while true do
 		local pos = string.find(command, "%S", start)
 		if not pos then break end
-		local quote = string.sub(command, pos, pos)
-		if quote == '"' or quote == "'" then
-			local last = string.find(command, quote, pos + 1, true)
-			if not last then return nil end
-			table.insert(words, string.sub(command, pos + 1, last - 1))
-			start = last + 1
-		else
-			local last = string.find(command, "%s", pos) or #command + 1
-			local word = string.sub(command, pos, last - 1)
-			if string.find(word, "[|;<>`$\"']") or (string.find(word, "&", 1, true) and not (#words == 0 and word == "&")) then
-				return nil
+		local parts = {}
+		while pos <= #command do
+			local char = string.sub(command, pos, pos)
+			if string.match(char, "%s") then break end
+			if char == '"' or (char == "'" and shell ~= "cmd") then
+				local first = pos + 1
+				while true do
+					local last = string.find(command, char, first, true)
+					if not last then return nil end
+					local part = string.sub(command, first, last - 1)
+					if char == '"' and shell == "powershell" and string.find(part, "[`$]") then return nil end
+					if char == '"' and shell == "sh" and string.find(part, "[`$\\]") then return nil end
+					table.insert(parts, part)
+					pos = last + 1
+					if shell == "sh" or string.sub(command, pos, pos) ~= char then break end
+					table.insert(parts, char)
+					first = pos + 1
+				end
+			elseif shell == "sh" and char == "\\" then
+				if pos == #command then return nil end
+				table.insert(parts, string.sub(command, pos + 1, pos + 1))
+				pos += 2
+			else
+				if string.find(char, "[|;<>`$()]") or (char == "&" and not (shell == "powershell" and #words == 0 and #parts == 0 and string.match(string.sub(command, pos + 1), "^%s"))) then return nil end
+				table.insert(parts, char)
+				pos += 1
 			end
-			table.insert(words, word)
-			start = last
 		end
+		table.insert(words, table.concat(parts))
+		start = pos + 1
 	end
 	if words[1] == "&" then table.remove(words, 1) end
 	local program = table.remove(words, 1)
 	return program, words
 end
 local function shell_tern(program, args)
-	local shell = basename(program)
-	if shell ~= "powershell.exe" and shell ~= "pwsh.exe" and shell ~= "cmd.exe"
-		and shell ~= "powershell" and shell ~= "pwsh" and shell ~= "cmd" then return nil end
+	local shell = shell_kind(program)
+	if not shell then return nil end
 	for i = 1, #args - 1 do
 		local opt = string.lower(args[i])
-		if opt == "-c" or opt == "-command" or opt == "/c" then
-			local child, words = command_words(args[i + 1])
+		if opt == "-c" or opt == "-lc" or opt == "-cl" or opt == "-command" or opt == "/c" then
+			local child, words = command_words(args[i + 1], shell)
 			if not child or not words then return nil end
 			for j = i + 2, #args do table.insert(words, args[j]) end
 			if is_tern(child) then return child, words end
@@ -175,6 +197,24 @@ local function shell_tern(program, args)
 		end
 	end
 	return nil
+end
+local function take_effort(args)
+	local effort
+	local i = 2
+	while i <= #args do
+		if args[i] == "--orch-effort" then
+			table.remove(args, i)
+			if args[i] and not string.match(args[i], "^%-%-") then effort = table.remove(args, i) end
+		elseif args[i] == "--" then
+			break
+		else
+			local arg = args[i]
+			if arg == "--model" or arg == "--mode" or arg == "--prompt" or arg == "--add-dir" or arg == "--handoff"
+				or arg == "--resume" or arg == "--restore" or arg == "--fork" then i += 1 end
+			i += 1
+		end
+	end
+	return effort
 end
 tern.on("spawn", function(spec)
 	local env = spec.env or {}
@@ -191,32 +231,58 @@ tern.on("spawn", function(spec)
 
 	local program, args = spec.program, spec.args
 	if not is_tern(program) then program, args = shell_tern(program, args) end
-	if program and args and wraps_agent(acp_agent(args), env.TERN_ORCH_NO_WRAP_AGENTS or tern.getenv("TERN_ORCH_NO_WRAP_AGENTS") or "") then
+	if not program or not args or args[1] ~= "acp" then return spec end
+	local agent = acp_agent(args)
+	local count = #args
+	local effort = take_effort(args)
+	if effort and effort ~= "" then
+		env.TERN_ORCH_EFFORT = effort
+		if string.lower(string.match(agent or "", "^([^:]+)") or "") == "codex" then
+			local ok, config = pcall(tern.json.decode, env.CODEX_CONFIG or tern.getenv("CODEX_CONFIG") or "{}")
+			if not ok or type(config) ~= "table" then config = {} end
+			config.model_reasoning_effort = effort
+			env.CODEX_CONFIG = tern.json.encode(config)
+		end
+	end
+	if wraps_agent(agent, env.TERN_ORCH_NO_WRAP_AGENTS or tern.getenv("TERN_ORCH_NO_WRAP_AGENTS") or "") then
 		local wrapped = {"run", cli, "tsp-wrap", "--", console_tern(program, env.TERN_ORCH_REAL_TERN)}
 		for _, arg in ipairs(args) do table.insert(wrapped, arg) end
 		spec.program = env.TERN_ORCH_BUN
 		spec.args = wrapped
 		env.TERN_ORCH_TSP_WRAPPED = "1"
+	elseif count ~= #args then
+		spec.program = console_tern(program, env.TERN_ORCH_REAL_TERN)
+		spec.args = args
 	end
 	return spec
 end)
 tern.on("reopen", function(ev)
 	if tern.getenv("TERN_ORCH_TSP_WRAPPED") == "1" then return nil end
 	if string.find(ev.command, "tsp-wrap", 1, true) then return nil end
-	local program, args = command_words(ev.command)
+	local shell = shell_kind(ev.shell) or (windows and "powershell" or "sh")
+	local program, args = command_words(ev.command, shell)
 	if not program or not is_tern(program) or args[1] ~= "acp" then return nil end
-	if not wraps_agent(acp_agent(args, ev.agent == "acp" and ev.session or nil), tern.getenv("TERN_ORCH_NO_WRAP_AGENTS") or "") then return nil end
+	local agent = acp_agent(args, ev.agent == "acp" and ev.session or nil)
+	local effort = take_effort(args)
+	if not effort and not wraps_agent(agent, tern.getenv("TERN_ORCH_NO_WRAP_AGENTS") or "") then return nil end
 
-	local shell = basename(ev.shell)
-	local cmd = shell == "cmd.exe" or shell == "cmd"
+	local cmd = shell == "cmd"
 	local function quote(arg)
 		if cmd then return '"' .. string.gsub(arg, '"', '""') .. '"' end
 		return "'" .. string.gsub(arg, "'", windows and "''" or "'\\''") .. "'"
 	end
-	local parts = {find_bun(), "run", cli, "tsp-wrap", "--", console_tern(program, real_tern(tern.getenv("TERN_EXE")))}
+	local parts = {find_bun(), "run", cli, "tsp-wrap"}
+	if effort and effort ~= "" then
+		table.insert(parts, "--orch-effort")
+		table.insert(parts, effort)
+		table.insert(parts, "--orch-agent")
+		table.insert(parts, string.match(agent or "", "^([^:]+)") or "")
+	end
+	table.insert(parts, "--")
+	table.insert(parts, console_tern(program, real_tern(tern.getenv("TERN_EXE"))))
 	for _, arg in ipairs(args) do table.insert(parts, arg) end
 	for i, arg in ipairs(parts) do parts[i] = quote(arg) end
-	return (windows and not cmd and "& " or "") .. table.concat(parts, " ")
+	return (shell == "powershell" and "& " or "") .. table.concat(parts, " ")
 end)
 tern.on("unload", function()
 	if broker_child then broker_child:kill(); broker_child = nil end

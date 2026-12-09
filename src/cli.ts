@@ -56,7 +56,24 @@ export async function uninstall(settingsPath=defaultSettingsPath(),skipLink=fals
 
 async function main(){
  if(cmd==='broker'){const dataDir=opt('data-dir',join(process.env.TERN_ORCH_DATA??join(process.cwd(),'.data')));const b=await createBroker({dataDir,settingsPath:opt('settings',defaultSettingsPath()),port:Number(opt('port','0'))});console.log(JSON.stringify({url:b.url,token:b.token,dataDir}));await new Promise(()=>{})}
- else if(cmd==='tsp-wrap'){const i=args.indexOf('--');await runTspWrap(args.slice(i+1))}
+ else if(cmd==='tsp-wrap'){
+  const i=args.indexOf('--')
+  const options=args.slice(1,i)
+  const effortIndex=options.indexOf('--orch-effort'),agentIndex=options.indexOf('--orch-agent')
+  const effort=effortIndex>=0?options[effortIndex+1]:undefined
+  if(effort){
+   process.env.TERN_ORCH_EFFORT=effort
+   if(agentIndex>=0&&options[agentIndex+1]?.toLowerCase()==='codex'){
+    let config:Record<string,unknown>={}
+    try{
+     const existing=JSON.parse(process.env.CODEX_CONFIG??'{}')
+     if(existing&&typeof existing==='object'&&!Array.isArray(existing))config=existing
+    }catch{}
+    process.env.CODEX_CONFIG=JSON.stringify({...config,model_reasoning_effort:effort})
+   }
+  }
+  await runTspWrap(args.slice(i+1))
+ }
  else if(cmd==='mcp')await serveMcp()
  else if(cmd==='agent-cli'){
   const agent=resolveAgent(args[1])
@@ -66,8 +83,8 @@ async function main(){
  else if(cmd==='install'){console.log(JSON.stringify(await install(opt('settings',defaultSettingsPath()),args.includes('--skip-link'),args.includes('--skip-skill'))))}
  else if(cmd==='uninstall'){console.log(JSON.stringify(await uninstall(opt('settings',defaultSettingsPath()),args.includes('--skip-link'),args.includes('--skip-skill'))))}
  else if(cmd==='status'||cmd==='doctor'){const broker=process.env.TERN_ORCH_BROKER;console.log(JSON.stringify({ok:true,broker:broker&&existsSync(broker)?JSON.parse(readFileSync(broker,'utf8')):null,bun:Bun.version,platform:process.platform}))}
- else if(['list','delegate','send','read','reply','stop'].includes(cmd)){
-  const {callTool}=await import('./mcp-server');const map:any={list:'list_agents',delegate:'delegate_task',send:'send_to_worker',read:'read_worker',reply:'reply_to_worker',stop:'stop_worker'};const payload=args[1]?JSON.parse(args[1]):{};console.log(JSON.stringify(await callTool(map[cmd],payload),null,2))
- }else console.error('usage: cli.ts broker|tsp-wrap -- <cmd>|mcp|install|uninstall|status|doctor|list|delegate|send|read|reply|stop')
+ else if(['list','delegate','send','read','reply','stop','handoff','read-handoff'].includes(cmd)){
+  const {callTool}=await import('./mcp-server');const map:any={list:'list_agents',delegate:'delegate_task',send:'send_to_worker',read:'read_worker',reply:'reply_to_worker',stop:'stop_worker',handoff:'handoff_session','read-handoff':'read_handoff'};const payload=args[1]?JSON.parse(args[1]):{};console.log(JSON.stringify(await callTool(map[cmd],payload),null,2))
+ }else console.error('usage: cli.ts broker|tsp-wrap -- <cmd>|mcp|install|uninstall|status|doctor|list|delegate|send|read|reply|stop|handoff|read-handoff')
 }
 if(import.meta.main)await main()

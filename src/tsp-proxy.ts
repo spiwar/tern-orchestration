@@ -1,9 +1,10 @@
-import type {TrayWorkerSnapshot,WorkerStatus,WorkerView} from './types'
+import type {HandoffToolSummary,HandoffTurn,TrayWorkerSnapshot,WorkerStatus,WorkerView} from './types'
 import {createSocket} from 'node:dgram'
 import {appendFileSync,existsSync,readFileSync,watch,type FSWatcher} from 'node:fs'
 import {basename,dirname,posix,resolve,win32} from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {ternSettingsPath} from './agent-registry'
+import {handoffNextStep,parseHandoffHeader,type ParsedHandoffHeader} from './handoff'
 import {defaultBrokerPath} from './mcp-server'
 
 export function readFoldWorkSetting(settingsPath=ternSettingsPath()):boolean{
@@ -81,6 +82,18 @@ function receiptNode(id:string,match:RegExpMatchArray,worker:TrayWorkerSnapshot|
   txt(id+'.line','omp.fleet.receipt.line',oneLine((outcome==='asks'?parsedLine:subject)||worker?.summary||parsedLine)),
   row(id+'.acts','omp.fleet.receipt.acts',[btn(id+'.open','Open','tray.open='+workerId)]),
  ],{ref:workerId,status,hidden})
+}
+function handoffCardNode(id:string,header:ParsedHandoffHeader,fullText:string,hidden:boolean):ViewNode{
+ const nextStep=handoffNextStep(fullText)
+ const meta=[
+  `${header.included}/${header.total} turns`,
+  header.omitted?`${header.omitted} omitted`:undefined,
+  header.workers?`${header.workers} ${header.workers===1?'worker':'workers'}`:undefined,
+ ].filter(Boolean).join(' · ')
+ const body:ViewNode[]=[]
+ if(nextStep)body.push(md(`${id}.next`,nextStep))
+ body.push({id:`${id}.context`,k:'section',p:{head:'Handoff context',collapsible:true,collapsed:true},c:[md(`${id}.full`,fullText)]})
+ return{id,k:'card',p:{head:`Handed off from ${header.from} · ${meta}`,tone:'user',hidden},c:body}
 }
 function splitToolVerb(text:string){
  const [verb,...words]=oneLine(text).replace(/^tern-orchestration:\s*/i,'').split(' ')
@@ -262,11 +275,13 @@ function needsAttention(status:unknown){return status==='error'||status==='ask'}
 type ToolCandidate={id:string;parentId:string;kind:string;text:string;status?:string;textId?:string;delegate?:boolean;workerId?:string;hidden?:boolean;sourceHidden?:boolean;originalPreview?:unknown}
 type InlineAgent={toolNodeId:string;parentId:string;mounted?:ViewNode}
 type WakePrompt={texts:Map<string,string>;receipts:ViewNode[];hidden:boolean}
+type TrackedNode={id:string;parentId:string;k:string;role?:string;chatPart?:string;title?:string;target?:string;status?:string;text:string;children:string[]}
 export class TspProxy{
  outBuf='';inApc=false;composerSeen=false;childLastS=0;outS=0;outToChildS=new Map<number,number>();injectedS=new Set<number>();trayActive=false;dirty=false;peekRef:string|null=null
  private mainChildIds=new Set<string>()
  private hiddenMainIds=new Set<string>()
  private nodeParent=new Map<string,string>()
+ private mainNodes=new Map<string,TrackedNode>()
  private toolCandidates=new Map<string,ToolCandidate>()
  private inlineAgents=new Map<string,InlineAgent>()
  private wakePrompts=new Map<string,WakePrompt>()
@@ -395,11 +410,15 @@ export class TspProxy{
   for(const root of changed){
    const prompt=this.wakePrompts.get(root)
    if(!prompt)continue
-   const blocks=[...prompt.texts.values()].join('').trim().split(/\r?\n\r?\n---\r?\n\r?\n/)
-   const wakes=blocks.map(block=>block.match(/^Worker (w_[a-f0-9]+) (done|failed|stopped|finished|asks)\b([\s\S]*)$/))
-   const receipts=wakes[0]?wakes.flatMap((wake,i)=>wake?[receiptNode(
-    'orch.receipt.'+root+'.'+i,wake,this.events.workers().find(w=>w.id===wake[1]),!!this.viewingWorkerId
-   )]:[]):[]
+   const fullText=[...prompt.texts.values()].join('').trim()
+   const handoff=parseHandoffHeader(fullText)
+   const blocks=fullText.split(/\r?\n\r?\n---\r?\n\r?\n/)
+   const wakes=handoff?[]:blocks.map(block=>block.match(/^Worker (w_[a-f0-9]+) (done|failed|stopped|finished|asks)\b([\s\S]*)$/))
+   const receipts=handoff
+    ?[handoffCardNode('orch.handoff.'+root,handoff,fullText,!!this.viewingWorkerId)]
+    :(wakes[0]?wakes.flatMap((wake,i)=>wake?[receiptNode(
+     'orch.receipt.'+root+'.'+i,wake,this.events.workers().find(w=>w.id===wake[1]),!!this.viewingWorkerId
+    )]:[]):[])
    if(receipts.length){
     if(!prompt.receipts.length)ops.push(['set',root,{hidden:true}])
     this.hiddenMainIds.add(root)
@@ -411,9 +430,86 @@ export class TspProxy{
    prompt.receipts=receipts
   }
  }
- private trackMainTree(node:ViewNode,parentId:string,changedWakes:Set<string>){
+ private orderMainChild(id:string,before?:string){
+  this.mainChildIds.delete(id)
+  if(!before||!this.mainChildIds.has(before)){this.mainChildIds.add(id);return}
+  const ordered=new Set<string>()
+  for(const sibling of this.mainChildIds){
+   if(sibling===before)ordered.add(id)
+   ordered.add(sibling)
+  }
+  this.mainChildIds=ordered
+ }
+ private linkChild(parentId:string,childId:string,before?:string){
+  const parent=this.mainNodes.get(parentId)
+  if(!parent||parent.children.includes(childId))return
+  const index=before?parent.children.indexOf(before):-1
+  if(index<0)parent.children.push(childId)
+  else parent.children.splice(index,0,childId)
+ }
+ private unlinkChild(parentId:string,childId:string){
+  const parent=this.mainNodes.get(parentId)
+  if(!parent)return
+  const i=parent.children.indexOf(childId)
+  if(i>=0)parent.children.splice(i,1)
+ }
+ private nodeText(id:string,skipTools=true):string{
+  const node=this.mainNodes.get(id)
+  if(!node||node.role==='omp.thinking'||node.chatPart==='thought'||node.role==='omp.user.tools')return ''
+  if(skipTools&&node.k==='tool')return ''
+  const parts:string[]=[]
+  if(node.text)parts.push(node.text)
+  for(const child of node.children){
+   const t=this.nodeText(child,skipTools)
+   if(t)parts.push(t)
+  }
+  return parts.join('\n')
+ }
+ private collectTools(id:string,out:HandoffToolSummary[]){
+  const node=this.mainNodes.get(id)
+  if(!node||node.role==='omp.thinking'||node.chatPart==='thought')return
+  if(node.k==='tool'){
+   const output=node.children.map(c=>this.nodeText(c,false)).filter(Boolean).join('\n').trim()
+   const state:HandoffToolSummary['state']=node.status==='error'||node.status==='failed'||node.status==='err'?'err':node.status==='running'||node.status==='run'?'run':'ok'
+   out.push({label:node.title||'tool',state,target:node.target,output:output||undefined})
+   return
+  }
+  for(const child of node.children)this.collectTools(child,out)
+ }
+ captureTranscript():HandoffTurn[]{
+  const turns:HandoffTurn[]=[]
+  for(const rootId of this.mainChildIds){
+   const root=this.mainNodes.get(rootId)
+   if(!root||root.role==='omp.thinking'||(root.chatPart&&!['prompt','reply'].includes(root.chatPart)))continue
+   const isUser=root.role==='omp.user'||root.chatPart==='prompt'||(this.wakePrompts.has(rootId)&&root.role!=='omp.assistant'&&root.k!=='tool')
+   const text=this.nodeText(rootId,true).trim()
+   const tools:HandoffToolSummary[]=[]
+   if(!isUser)this.collectTools(rootId,tools)
+   if(!text&&!tools.length)continue
+   const role:'user'|'assistant'=isUser?'user':'assistant'
+   const prev=turns.at(-1)
+   if(role==='assistant'&&prev?.role==='assistant'){
+    if(text)prev.text=[prev.text,text].filter(Boolean).join('\n\n')
+    if(tools.length)prev.tools=[...(prev.tools??[]),...tools]
+   }else turns.push({role,text,tools:tools.length?tools:undefined})
+  }
+  return turns
+ }
+ private trackMainTree(node:ViewNode,parentId:string,changedWakes:Set<string>,before?:string){
   if(node.id.startsWith('orch.')||(parentId!=='main'&&!this.nodeParent.has(parentId)))return
   this.nodeParent.set(node.id,parentId)
+  const p=node.p??{}
+  this.mainNodes.set(node.id,{
+   id:node.id,parentId,k:node.k,
+   role:typeof p.role==='string'?p.role:undefined,
+   chatPart:typeof p.chatPart==='string'?p.chatPart:undefined,
+   title:typeof p.title==='string'?p.title:undefined,
+   target:typeof p.target==='string'?p.target:undefined,
+   status:typeof p.status==='string'?p.status:undefined,
+   text:typeof p.text==='string'?p.text:'',
+   children:[],
+  })
+  this.linkChild(parentId,node.id,before)
   if(node.p?.role==='omp.user.tools')this.userToolRows.add(node.id)
   if(typeof node.p?.text==='string')this.trackWakeText(node.id,node.p.text,changedWakes)
   if(node.k==='tool'||node.k==='card'||node.p?.role?.startsWith?.('omp.tool.')||node.p?.title==='call_mcp_tool'){
@@ -433,6 +529,8 @@ export class TspProxy{
     if(removed.has(parent)){removed.add(node);break}
    }
   }
+  const topParent=this.nodeParent.get(id)
+  if(topParent)this.unlinkChild(topParent,id)
   for(const [workerId,agent] of this.inlineAgents){
    if(!removed.has(agent.toolNodeId))continue
    if(agent.mounted&&!removed.has(agent.parentId))ops.push(['del',agent.mounted.id])
@@ -446,7 +544,7 @@ export class TspProxy{
    }else this.trackWakeText(node,null,changedWakes)
   }
   for(const node of removed){
-   this.nodeParent.delete(node);this.toolCandidates.delete(node);this.userToolRows.delete(node)
+   this.nodeParent.delete(node);this.mainNodes.delete(node);this.toolCandidates.delete(node);this.userToolRows.delete(node)
   }
  }
  private inlineAgentOps(workers=this.events.workers()){
@@ -471,9 +569,9 @@ export class TspProxy{
  }
  private trackChildOps(ops:any[]){
   const hide=new Set<string>(),changedWakes=new Set<string>()
-  const add=(id:string,node:ViewNode|undefined)=>{
+  const add=(id:string,node:ViewNode|undefined,before?:string)=>{
    if(id.startsWith('orch.'))return
-   this.mainChildIds.add(id)
+   this.orderMainChild(id,before)
    const hidden=!!node?.p?.hidden
    if(hidden)this.hiddenMainIds.add(id)
    else this.hiddenMainIds.delete(id)
@@ -492,8 +590,8 @@ export class TspProxy{
      this.forgetMainTree('main',ops,changedWakes)
      this.mainChildIds.clear();this.hiddenMainIds.clear()
      for(const child of node?.c??[]){add(child.id,child);this.trackMainTree(child,'main',changedWakes)}
-    }else if(parent==='main')add(id,node)
-    if(node)this.trackMainTree(node,parent,changedWakes)
+    }else if(parent==='main')add(id,node,value)
+    if(node)this.trackMainTree(node,parent,changedWakes,value)
     if(id==='dock'){this.tray=undefined;this.trayActive=false;this.composerSeen=false}
     const composer=id==='dock.composer'?node:id==='dock'?node?.c?.find((child:any)=>child.id==='dock.composer'):undefined
     if(composer){
@@ -514,7 +612,14 @@ export class TspProxy{
     this.composerControls.delete(id)
    }else if(op==='move'){
     const candidate=this.toolCandidates.get(id)
-    if(this.nodeParent.has(id))this.nodeParent.set(id,parent)
+    if(this.nodeParent.has(id)){
+     const prevParent=this.nodeParent.get(id)
+     if(prevParent)this.unlinkChild(prevParent,id)
+     this.nodeParent.set(id,parent)
+     const tracked=this.mainNodes.get(id)
+     if(tracked)tracked.parentId=parent
+     this.linkChild(parent,id,value)
+    }
     if(candidate){
      candidate.parentId=parent
      const agent=candidate.workerId&&this.inlineAgents.get(candidate.workerId)
@@ -523,7 +628,11 @@ export class TspProxy{
       if(agent.mounted)ops.push(['move',agent.mounted.id,parent,id])
      }
     }
-    if(parent==='main'&&!this.mainChildIds.has(id))add(id,undefined)
+    if(parent==='main'&&!this.mainChildIds.has(id)){
+     add(id,undefined,value)
+     const text=this.nodeText(id)
+     if(text)this.trackWakeText(id,text,changedWakes)
+    }
     else if(parent!=='main'&&this.mainChildIds.delete(id)){
      const prompt=this.wakePrompts.get(id)
      if(prompt)for(const receipt of prompt.receipts)ops.push(['del',receipt.id])
@@ -531,6 +640,7 @@ export class TspProxy{
      this.wakePrompts.delete(id)
      this.hiddenMainIds.delete(id);hide.delete(id)
     }else if(parent==='main'){
+     this.orderMainChild(id,value)
      for(const receipt of this.wakePrompts.get(id)?.receipts??[])ops.push(['move',receipt.id,'main',id])
     }
    }else if(op==='set'&&this.mainChildIds.has(id)&&parent&&'hidden'in parent){
@@ -543,6 +653,16 @@ export class TspProxy{
     this.composerControls.set(id,!!parent.hidden);hide.add(id)
    }
    if(op==='set'&&parent){
+    const tracked=this.mainNodes.get(id)
+    if(tracked){
+     if(typeof parent.text==='string')tracked.text=parent.text
+     else if(parent.text===null)tracked.text=''
+     if(typeof parent.title==='string')tracked.title=parent.title
+     if(typeof parent.target==='string')tracked.target=parent.target
+     if(typeof parent.status==='string')tracked.status=parent.status
+     if(typeof parent.role==='string')tracked.role=parent.role
+     if(typeof parent.chatPart==='string')tracked.chatPart=parent.chatPart
+    }
     const candidate=this.toolCandidates.get(id)
     this.trackToolProps(id,parent)
     if('text'in parent)this.trackWakeText(id,typeof parent.text==='string'?parent.text:null,changedWakes)
@@ -560,6 +680,8 @@ export class TspProxy{
     }
     if(candidate?.hidden&&'hidden'in parent)ops.push(['set',id,{hidden:true}])
    }else if(op==='text'&&typeof value==='string'){
+    const tracked=this.mainNodes.get(id)
+    if(tracked)tracked.text=parent==='append'?tracked.text+value:value
     this.trackToolText(id,value,parent==='append'?'append':'replace')
     this.trackWakeText(id,value,changedWakes,parent==='append')
    }
@@ -809,7 +931,7 @@ export class TspProxy{
    if(j.ev==='resize'){this.events.resize?.(j.cols,j.rows);return false}
    const act=j.act??j.action??'',id=String(j.id??'')
    if(j.ev==='send'){
-    if(typeof j.text==='string'&&/^Worker w_[a-f0-9]+ /.test(j.text)){
+    if(typeof j.text==='string'&&(/^Worker w_[a-f0-9]+ /.test(j.text)||parseHandoffHeader(j.text))){
      if(j.id==='dock.composer.line.input')return false
      j.id='dock.composer.line.input'
      return prefix+JSON.stringify(j)+suffix
@@ -886,7 +1008,19 @@ export function acpChildEnv(env:NodeJS.ProcessEnv,shimsDir:string,platform=proce
  child.Path=claude?[win32.dirname(claude),path].filter(Boolean).join(';'):path
  return child
 }
+const acpArgvAgent=(argv:string[])=>{
+ const i=argv.indexOf('acp')
+ if(i<0)return
+ for(let j=i+1;j<argv.length;j++){
+  const arg=argv[j]
+  const typed=arg.match(/^--typed=(.+)$/)
+  if(typed)return typed[1]
+  if(!arg.startsWith('-'))return arg
+  if(['--resume','--restore','--fork','--model','--mode','--prompt','--add-dir','--handoff'].includes(arg))j++
+ }
+}
 export async function runTspWrap(argv:string[]){
+ const sourceAgent=acpArgvAgent(argv)
  const settingsPath=ternSettingsPath()
  let foldWork=readFoldWorkSetting(settingsPath)
  const debug=(x:any)=>{if(process.env.TERN_ORCH_DEBUG)try{appendFileSync(process.env.TERN_ORCH_DEBUG,JSON.stringify({t:Date.now(),...x})+'\n')}catch{}}
@@ -954,7 +1088,7 @@ export async function runTspWrap(argv:string[]){
    if(!r.ok||!r.body)throw new Error('tray stream unavailable')
    delay=250;const reader=r.body.getReader();let buf='';const dec=new TextDecoder()
    while(!stream.signal.aborted){const x=await reader.read();if(x.done)break;buf+=dec.decode(x.value,{stream:true});let i
-    while((i=buf.indexOf('\n'))>=0){const line=buf.slice(0,i);buf=buf.slice(i+1);if(!line.trim())continue;try{const m=JSON.parse(line);if(m.workers){workers=m.workers;proxy.workersUpdated()}else if(m.type==='worker_dirty')proxy.workerDirty(m.workerId)}catch{}}
+    while((i=buf.indexOf('\n'))>=0){const line=buf.slice(0,i);buf=buf.slice(i+1);if(!line.trim())continue;try{const m=JSON.parse(line);if(m.workers){workers=m.workers;proxy.workersUpdated()}else if(m.type==='worker_dirty')proxy.workerDirty(m.workerId);else if(m.type==='capture_transcript'&&m.requestId)void post(`/api/panes/${encodeURIComponent(pane)}/transcript`,{request_id:m.requestId,turns:proxy.captureTranscript(),cwd:process.cwd(),source_agent:sourceAgent})}catch{}}
    }
   }catch(e){if(!stream.signal.aborted)debug({event:'broker-loop-error',error:String(e)})}
   if(!stream.signal.aborted)await new Promise(r=>setTimeout(r,delay).unref());delay=Math.min(delay*2,2000)

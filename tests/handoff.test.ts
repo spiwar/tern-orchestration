@@ -1,0 +1,214 @@
+import {afterEach,expect,test} from 'bun:test'
+import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {Broker} from '../src/broker'
+import {buildHandoffPacket,parseHandoffHeader,quoteSlashCommands,selectHandoffTurns} from '../src/handoff'
+import {callTool} from '../src/mcp-server'
+import {apc,TspProxy} from '../src/tsp-proxy'
+import type {HandoffTurn} from '../src/types'
+
+let dir:string|undefined,broker:Broker|undefined
+const readers:ReadableStreamDefaultReader<Uint8Array>[]=[]
+afterEach(async()=>{
+ try{
+  await Promise.all(readers.splice(0).map(reader=>reader.cancel()))
+ }finally{
+  try{await broker?.stop()}finally{
+   if(dir)rmSync(dir,{recursive:true,force:true})
+   dir=undefined
+   broker=undefined
+  }
+ }
+})
+function dataDir(){return dir??=mkdtempSync(join(tmpdir(),'orch-handoff-'))}
+async function setup(){
+ const data=dataDir(),settingsPath=join(data,'settings.json')
+ writeFileSync(settingsPath,JSON.stringify({agents:{custom:[{id:'handoff-test',command:process.execPath}]}}))
+ broker=new Broker({dataDir:data,settingsPath,quietGraceMs:1,runtimeFactory:()=>({async start(){},async stop(){}})})
+ return broker.start()
+}
+function request(b:Broker,path:string,payload?:unknown){
+ return b.fetch(new Request(b.url+path,{method:payload===undefined?'GET':'POST',headers:{authorization:`Bearer ${b.token}`},body:payload===undefined?undefined:JSON.stringify(payload)}))
+}
+async function subscribe(b:Broker,path:string){
+ const response=await request(b,path),reader=response.body!.getReader()
+ readers.push(reader)
+ const decoder=new TextDecoder()
+ const next=async(type:string)=>{
+  while(true){
+   const {value,done}=await reader.read()
+   if(done)throw new Error(`Stream ended before ${type}`)
+   const event=JSON.parse(decoder.decode(value))
+   if(event.type===type)return event
+  }
+ }
+ await next('snapshot')
+ return next
+}
+function answerLaunch(b:Broker,launch:any,pane='target',windowKey='destination'){
+ return request(b,`/api/handoffs/${launch.handoff.id}/launched`,{request_id:launch.requestId,ok:true,target_pane:pane,window_key:windowKey})
+}
+
+test('prioritizes first and latest user, latest assistant and latest tool outcome within a byte budget',()=>{
+ const large='🙂'.repeat(4000)
+ const turns:HandoffTurn[]=[
+  {role:'user',text:`First request ${large} ending`},
+  {role:'assistant',text:large},
+  {role:'assistant',text:'',tools:[{label:'Latest tool outcome',state:'err',output:large}]},
+  {role:'user',text:`Latest request ${large} ending`},
+  {role:'assistant',text:`Latest answer ${large} ending`},
+ ]
+ const selected=selectHandoffTurns(turns,1024),rendered=selected.blocks.join('\n\n')
+ expect(selected.blocks.map(block=>block.split('\n')[0])).toEqual(['[User #1]','[Assistant #3]','[User #4]','[Assistant #5]'])
+ expect(selected).toMatchObject({turnsIncluded:4,turnsOmitted:1,omittedIndices:[2]})
+ expect(rendered).toContain('[err] Latest tool outcome')
+ expect(rendered).toContain('[... middle omitted ...]')
+ expect(Buffer.byteLength(rendered)).toBeLessThanOrEqual(1024)
+})
+
+test('quotes agy slash commands without changing URLs or inserting a second joiner',()=>{
+ const safe=quoteSlashCommands('/model\nUse /clear and https://example.com/model')
+ expect(safe).toBe('/\u2060model\nUse /\u2060clear and https://example.com/model')
+ expect(quoteSlashCommands(safe)).toBe(safe)
+})
+
+test('deduplicates chained packets and keeps the parent handoff ID',()=>{
+ const opts={dataDir:dataDir(),cwd:process.cwd(),sourceAgent:'agy',targetAgent:'codex',workers:[],transferWorkers:true}
+ const first=buildHandoffPacket({...opts,handoffId:'h_abc',rawTurns:[{role:'user',text:'Historical request'}],nextStep:'Previous next step'})
+ const second=buildHandoffPacket({...opts,handoffId:'h_def',rawTurns:[{role:'user',text:first.prompt},{role:'assistant',text:'Work since the handoff'}]})
+ expect(second.parentHandoffId).toBe('h_abc')
+ for(const text of [second.prompt,readFileSync(second.transcriptPath,'utf8')]){
+  expect(text).toContain('[Prior handoff h_abc')
+  expect(text).toContain('Previous next step')
+  expect(text).toContain('Work since the handoff')
+  expect(text).not.toContain('Historical request')
+ }
+})
+
+test('persists a full transcript and returns contiguous UTF-8 pages below 6.5 KB',async()=>{
+ const b=await setup(),output='🙂\n"\\'.repeat(6000)
+ const response=await request(b,'/api/handoff',{agent:'handoff-test',pane:'source',cwd:dir,transcript:[
+  {role:'user',text:'Original request'},
+  {role:'assistant',text:'<svg>original diagram</svg>',tools:Array.from({length:13},(_,i)=>({label:`Tool ${i+1}`,output:i===0?output:undefined}))},
+ ]})
+ const receipt=await response.json()
+ expect(receipt).toMatchObject({launched:false,total_turns:2,placement:'tab'})
+ const full=readFileSync(receipt.transcript_path,'utf8')
+ expect(full).toContain('## Full Transcript')
+ expect(full).toContain('<svg>original diagram</svg>')
+ expect(full).toContain(output.trimEnd().replace(/\n/g,'\n  '))
+ expect(full).toContain('Tool 13')
+ let offset=0,reconstructed=''
+ while(true){
+  const page=await callTool('read_handoff',{handoff_id:receipt.handoff_id,offset},{TERN_ORCH_BROKER:join(dir!,'broker.json')})
+  expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThan(6500)
+  expect(page.offset).toBe(offset)
+  expect(page.next_offset).toBeGreaterThan(offset)
+  expect(page.text).not.toMatch(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/)
+  reconstructed+=page.text
+  if(!page.has_more)break
+  offset=page.next_offset
+ }
+ expect(reconstructed).toBe(full)
+})
+
+test('captures ACP history from the tray and launches once in the source window',async()=>{
+ const b=await setup(),tray=await subscribe(b,'/tray/stream?pane=source'),window=await subscribe(b,'/window/stream?windowKey=source-window')
+ const other:any[]=[]
+ b.winSubs.set('other',new Set([event=>other.push(event)]))
+ const pending=request(b,'/api/handoff',{agent:'handoff-test',pane:'source',window_key:'source-window',model:'latest-model',effort:'high',mode:'read-only',placement:'split',next_step:'Verify the launch'})
+ const capture=await tray('capture_transcript')
+ await request(b,'/api/panes/source/transcript',{request_id:capture.requestId,turns:[{role:'user',text:'Captured from tray'}],cwd:dir,source_agent:'codex'})
+ const launch=await window('launch_handoff')
+ expect(launch.handoff).toMatchObject({agent:'handoff-test',model:'latest-model',effort:'high',mode:'read-only',placement:'split',cwd:dir})
+ expect(launch.handoff.prompt).toContain('Captured from tray')
+ expect(launch.handoff.prompt).toContain('Next step:\nVerify the launch')
+ await answerLaunch(b,launch)
+ const receipt=await (await pending).json()
+ expect(receipt).toMatchObject({launched:true,target_pane:'target',turns_included:1})
+ expect(other.filter(event=>event.type==='launch_handoff'||event.type==='capture_transcript')).toEqual([])
+ expect(b.store.handoff(receipt.handoff_id)).toMatchObject({sourceAgent:'codex',targetWindowKey:'destination'})
+ const unrelated=await request(b,'/api/handoff',{agent:'handoff-test',pane:'missing',window_key:'missing',cwd:dir})
+ expect(await unrelated.json()).toMatchObject({launched:false})
+ expect(other.filter(event=>event.type==='launch_handoff'||event.type==='capture_transcript')).toEqual([])
+})
+
+test('falls back to the window transcript, transfers live workers and reroutes wakes and permission requests',async()=>{
+ const b=await setup(),source=await subscribe(b,'/window/stream?windowKey=origin'),target=await subscribe(b,'/window/stream?windowKey=destination')
+ const sourceTray=await subscribe(b,'/tray/stream?pane=source'),targetTray=await subscribe(b,'/tray/stream?pane=target')
+ const pane='source',window_key='origin'
+ const settled=await b.delegate({task:'settled',pane,window_key,agent:'handoff-test',model:'settled-model'})
+ b.reportDone(settled.worker_id,settled.dispatch_id,{outcome:'done',subject:'Complete',summary:'Ready for review'})
+ const staleWake=b.store.pendingWakes(window_key)[0]
+ const running=await b.delegate({task:'running',pane,window_key})
+ const staleWorker=b.store.worker(running.worker_id)!,dispatch=b.store.dispatch(running.dispatch_id)!
+ const pending=request(b,'/api/handoff',{agent:'handoff-test',pane,window_key})
+ const empty=await sourceTray('capture_transcript')
+ await request(b,'/api/panes/source/transcript',{request_id:empty.requestId,turns:[]})
+ const capture=await source('capture_transcript')
+ expect(capture.pane).toBe(pane)
+ await request(b,'/api/panes/source/transcript',{request_id:capture.requestId,turns:[{role:'user',text:'Native transcript'}],cwd:dir,source_agent:'omp'})
+ const launch=await source('launch_handoff')
+ expect(launch.handoff.prompt).toContain('Native transcript')
+ expect(parseHandoffHeader(launch.handoff.prompt)).toMatchObject({from:'omp',workers:2})
+ await answerLaunch(b,launch)
+ const receipt=await (await pending).json()
+ expect(receipt.workers_transferred.sort()).toEqual([settled.worker_id,running.worker_id].sort())
+ expect((await sourceTray('update')).workers).toEqual([])
+ expect((await targetTray('update')).workers).toHaveLength(2)
+ expect((await source('cancel_wake')).wake).toEqual({id:staleWake.id,pane:'source'})
+ expect((await target('wake_coordinator')).wake).toMatchObject({id:staleWake.id,pane:'target',windowKey:'destination'})
+ b.windowEvent({kind:'wake_delivered',ev:{wake_ids:[staleWake.id],pane:'source'},windowKey:'origin'})
+ expect(b.store.pendingWakes('destination')).toHaveLength(1)
+
+ const permission=b.permission(staleWorker,dispatch,{params:{toolCall:{title:'Review file'},options:[{optionId:'allow',name:'Allow',kind:'allow_once'}]}})
+ const question=(await target('wake_coordinator')).wake
+ expect(question).toMatchObject({workerId:running.worker_id,pane:'target',windowKey:'destination'})
+ expect(question.text).toContain('Permission requested: Review file')
+ b.replyToWorker(question.text.match(/reply_to_worker\("([^"]+)"/)![1],'allow')
+ expect(await permission).toEqual({outcome:{outcome:'selected',optionId:'allow'}})
+ b.promptDone(staleWorker,dispatch,'Finished after handoff')
+ expect((await target('wake_coordinator')).wake).toMatchObject({workerId:running.worker_id,pane:'target',windowKey:'destination'})
+ expect(b.store.worker(running.worker_id)).toMatchObject({status:'done',pane:'target',windowKey:'destination'})
+ expect(b.store.pendingWakes('origin')).toEqual([])
+})
+
+test('captures chronological TSP text and tools and substitutes a collapsed handoff card',()=>{
+ const opts={dataDir:dataDir(),cwd:process.cwd(),sourceAgent:'agy',targetAgent:'codex',workers:[],transferWorkers:false}
+ const packet=buildHandoffPacket({...opts,handoffId:'h_abc',rawTurns:[{role:'user',text:'Historical request\n\nNext step:\nPart of history'}],nextStep:'Implement the follow-up'})
+ const p=new TspProxy({workers:()=>[],action:()=>{}},()=>{})
+ const frame=(s:number,ops:any[])=>JSON.parse(p.output(Buffer.from(apc('f',{sf:'acp',s,ops}))).toString().slice(8,-2)).ops
+ const md=(id:string,text:string)=>({id,k:'md',p:{text}})
+ const ops=frame(1,[
+  ['add','answer','main',null,{...md('answer','Continuing now'),p:{text:'Continuing now',chatPart:'reply'}}],
+  ['add','root','main','answer',{id:'root',k:'card',p:{chatPart:'prompt'},c:[md('prompt',packet.prompt)]}],
+  ['add','tool','main',null,{id:'tool',k:'tool',p:{title:'Read',target:'example.ts',status:'failed'},c:[md('tool-output','Read failed')]}],
+ ])
+ expect(ops).toContainEqual(['set','root',{hidden:true}])
+ const card=ops.find((op:any[])=>op[0]==='add'&&op[1]==='orch.handoff.root')?.[4]
+ expect(card.c[0].p.text).toBe('Implement the follow-up')
+ expect(card.c[1].p).toMatchObject({head:'Handoff context',collapsible:true,collapsed:true})
+ expect(p.captureTranscript()).toEqual([
+  {role:'user',text:packet.prompt,tools:undefined},
+  {role:'assistant',text:'Continuing now',tools:[{label:'Read',state:'err',target:'example.ts',output:'Read failed'}]},
+ ])
+})
+
+test('handoff options remember recent models and their efforts across handoffs and workers',async()=>{
+ const b=await setup()
+ await b.delegate({task:'inspect',agent:'handoff-test',model:'worker-model',effort:'medium'})
+ await b.delegate({task:'inspect',agent:'codex',model:'codex-model',effort:'minimal'})
+ for(const effort of ['low','high']){
+  const r=await request(b,'/api/handoff',{agent:'handoff-test',cwd:dir,model:'handoff-model',effort})
+  expect(r.ok).toBe(true)
+ }
+ const options=await (await request(b,'/api/handoff/options?agent=HANDOFF-TEST')).json()
+ expect(options.recent_models).toEqual([
+  {agent:'handoff-test',model:'handoff-model',effort:'high'},
+  {agent:'handoff-test',model:'worker-model',effort:'medium'},
+ ])
+ const codex=await (await request(b,'/api/handoff/options?agent=codex')).json()
+ expect(codex.efforts).toEqual(['xhigh','high','medium','low','minimal'])
+ expect(codex.agents.map((agent:{id:string})=>agent.id)).toEqual(expect.arrayContaining(['omp','codex','claude','copilot','agy','handoff-test']))
+})
