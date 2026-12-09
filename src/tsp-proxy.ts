@@ -22,6 +22,8 @@ function foldToolsOverride(){
 
 const ST='\x1b\\'
 const INPUT_OSC='\x1b]877;tsp;',INPUT_APC='\x1b_tsp;'
+const DA1='\x1b[c'
+const chunkParameter=/^([a-z0-9_-]+)=([\x21-\x3a\x3c-\x7e]+);/i
 const PASTE_START='\x1b[200~',PASTE_END='\x1b[201~'
 const win32Navigation:Record<number,string>={35:'\x1b[F',36:'\x1b[H',37:'\x1b[D',39:'\x1b[C',46:'\x1b[3~'}
 function workerKeyText(key:string){
@@ -42,16 +44,19 @@ function workerKeyText(key:string){
  return ''
 }
 export function apc(verb:string,body:any){return `\x1b_tsp;${verb};${JSON.stringify(body)}${ST}`}
-export function trayFrame(s:number,ops:any[]){
- const body=JSON.stringify({sf:'acp',s,ops})
- if(Buffer.byteLength(body)<=65_500)return `\x1b_tsp;f;${body}${ST}`
+export function trayFrame(s:number,ops:any[]){return tspOutput('f',{sf:'acp',s,ops},`orch${s}`,65_536)}
+function tspOutput(verb:string,message:object,id:string,limit:number){
+ const json=JSON.stringify(message),header=`${INPUT_APC}${verb};`
+ if(Buffer.byteLength(json)+header.length+ST.length<=limit)return `${header}${json}${ST}`
+ // TSP treats a parameter-shaped prefix at the start of every chunk as a header.
+ const body=Buffer.from(json.replaceAll('=','\\u003d'))
+ const prefix=`${header}c=${id};`
+ const capacity=limit-prefix.length-ST.length-4
  let frames='',start=0
  while(start<body.length){
-  let end=Math.min(start+16_000,body.length)
-  if(/[\uD800-\uDBFF]/.test(body[end-1]))end--
-  // A continuation must not begin with text Tern could parse as a parameter.
-  end+=body.slice(end,end+16_000).match(/^[a-z0-9_-]+(?==)/i)?.[0].length??0
-  frames+=`\x1b_tsp;f;c=orch${s};${end<body.length?'m=1;':''}${body.slice(start,end)}${ST}`
+  let end=Math.min(start+capacity,body.length)
+  while((body[end]&0xc0)===0x80)end--
+  frames+=`${prefix}${end<body.length?'m=1;':''}${body.toString('utf8',start,end)}${ST}`
   start=end
  }
  return frames
@@ -310,11 +315,19 @@ type SendMode='interrupt'|'queue'
 export interface TspEvents{workers():TrayWorkerSnapshot[];workerView?(id:string):Promise<WorkerView|undefined>;sendWorker?(id:string,text:string,mode:SendMode):void;action(act:string,value?:string):void;resize?(cols:number,rows:number):void;traceAction?(action:string,id:string):void;foldTools?():boolean}
 function needsAttention(status:unknown){return status==='error'||status==='ask'}
 type ToolCandidate={id:string;parentId:string;kind:string;text:string;status?:string;textId?:string;delegate?:boolean;workerId?:string;hidden?:boolean;sourceHidden?:boolean;originalPreview?:unknown}
-type InlineAgent={toolNodeId:string;parentId:string;mounted?:ViewNode}
+type InlineAgent={toolNodeId:string|null;parentId:string;mounted?:ViewNode}
 type WakePrompt={texts:Map<string,string>;receipts:ViewNode[];hidden:boolean}
 type TrackedNode={id:string;parentId:string;k:string;role?:string;chatPart?:string;title?:string;target?:string;status?:string;text:string;children:string[]}
 export class TspProxy{
- outBuf='';inApc=false;composerSeen=false;childLastS=0;outS=0;outToChildS=new Map<number,number>();injectedS=new Set<number>();trayActive=false;dirty=false;peekRef:string|null=null
+ inApc=false;composerSeen=false;outS=0;outToChildS=new Map<number,number>();trayActive=false;dirty=false;peekRef:string|null=null
+ private outBuf:Buffer<ArrayBufferLike>=Buffer.alloc(0)
+ private activeChunk?:{id:string;verb:string;frames:Buffer[];bodies:Buffer[]}
+ private apcLimit=65_536
+ private pendingInjectedOps:any[][]=[]
+ private mainSeen?:boolean
+ private startedAt=Date.now()
+ private fallbackWorkers=new Set<string>()
+ private previousWorkers?:Set<string>
  private mainChildIds=new Set<string>()
  private hiddenMainIds=new Set<string>()
  private nodeParent=new Map<string,string>()
@@ -336,7 +349,6 @@ export class TspProxy{
  private workerRequest?:{id:string;fetching:boolean;dirty:boolean}
  private pendingView?:WorkerView
  private pendingExit=false
- private childDecoder=new TextDecoder()
  private inputDecoder=new TextDecoder('utf-8',{ignoreBOM:true})
  private inputBuf=''
  private localInputPending=false
@@ -358,63 +370,91 @@ export class TspProxy{
    const props=enabled?{collapsible:true,collapsed:true}:{collapsed:false}
    ops.push(['set',id,originalPreview===undefined?props:{...props,preview:enabled?null:originalPreview}])
   }
-  if(ops.length)this.writeInjected(trayFrame(this.injectS(),ops))
+  this.injectOps(ops)
  }
  output(chunk:Uint8Array):Uint8Array{
-  this.outBuf+=this.childDecoder.decode(chunk,{stream:true})
-  let out=''
+  this.outBuf=this.outBuf.length?Buffer.concat([this.outBuf,chunk]):Buffer.from(chunk)
+  const out:Buffer[]=[]
+  const plain=(bytes:Buffer)=>{
+   if(bytes.length)out.push(bytes.includes(DA1)?Buffer.from(bytes.toString('latin1').replaceAll(DA1,''),'latin1'):bytes)
+  }
   for(;;){
-   const at=this.outBuf.indexOf('_tsp;')
+   const at=this.outBuf.indexOf(INPUT_APC)
    if(at<0){
-    let keep=0
-    if(this.outBuf.endsWith(''))keep=1
-    out+=this.outBuf.slice(0,this.outBuf.length-keep)
-    this.outBuf=this.outBuf.slice(this.outBuf.length-keep)
+    const esc=this.outBuf.lastIndexOf(27)
+    const tail=esc<0?'':this.outBuf.toString('latin1',esc)
+    const end=tail&&(INPUT_APC.startsWith(tail)||DA1.startsWith(tail))?esc:this.outBuf.length
+    plain(this.outBuf.subarray(0,end))
+    this.outBuf=this.outBuf.subarray(end)
     break
    }
-   if(at>0){out+=this.outBuf.slice(0,at);this.outBuf=this.outBuf.slice(at)}
-   const end=this.outBuf.indexOf(ST,7)
+   if(at>0){plain(this.outBuf.subarray(0,at));this.outBuf=this.outBuf.subarray(at)}
+   const end=this.outBuf.indexOf(ST,INPUT_APC.length)
    if(end<0)break
-   const frame=this.outBuf.slice(0,end+2);this.outBuf=this.outBuf.slice(end+2)
-   out+=this.rewriteOutputFrame(frame)
+   const frame=this.outBuf.subarray(0,end+2);this.outBuf=this.outBuf.subarray(end+2)
+   this.rewriteOutputFrame(frame,out)
   }
-  this.inApc=this.outBuf.startsWith('_tsp;')
+  this.inApc=!!this.activeChunk||this.outBuf.length>0
+  if(!this.inApc)for(const ops of this.pendingInjectedOps.splice(0))this.injectOps(ops)
   if(!this.inApc&&this.composerSeen&&!this.avatarStylesInstalled){
    this.avatarStylesInstalled=true
-   this.writeInjected(apc('s',{sf:'acp',name:'orch-avatars',css:avatarCss}))
+   this.writeInjected(tspOutput('s',{sf:'acp',name:'orch-avatars',css:avatarCss},'orch-avatars',this.apcLimit))
   }
   if(!this.inApc&&this.pendingFoldTools!==undefined)this.setFoldTools(this.pendingFoldTools)
   this.flushWorkerChat()
   this.flushTray()
-  return Buffer.from(out.replaceAll('[c',''))
+  return Buffer.concat(out)
  }
  private nextOutS(childS?:number){
   if(childS!==undefined&&childS>this.outS)this.outS=childS
   else this.outS++
   return this.outS
  }
- private rewriteOutputFrame(frame:string){
-  const semi=frame.indexOf(';',6),verb=frame.slice(6,semi)
-  if(verb!=='f'&&verb!=='o'&&verb!=='x')return frame
+ private rewriteOutputFrame(frame:Buffer,out:Buffer[]){
+  const semi=frame.indexOf(59,INPUT_APC.length)
+  if(semi<0){out.push(frame);return}
+  const verb=frame.toString('ascii',INPUT_APC.length,semi)
+  let offset=semi+1,id:string|undefined,more=false
+  const body=frame.toString('latin1',offset,frame.length-2)
+  for(let rest=body,parameter; (parameter=rest.match(chunkParameter)); rest=rest.slice(parameter[0].length)){
+   offset+=parameter[0].length
+   if(parameter[1]==='c')id=parameter[2]
+   if(parameter[1]==='m')more=parameter[2]==='1'
+  }
+  if(this.activeChunk&&(this.activeChunk.id!==id||this.activeChunk.verb!==verb)){
+   out.push(...this.activeChunk.frames);this.activeChunk=undefined
+  }
+  let frames=[frame],payload=frame.subarray(offset,-2)
+  if(id!==undefined){
+   const chunk=this.activeChunk??={id,verb,frames:[],bodies:[]}
+   chunk.frames.push(frame);chunk.bodies.push(payload)
+   if(more)return
+   this.activeChunk=undefined
+   frames=chunk.frames;payload=Buffer.concat(chunk.bodies)
+  }
+  if(verb!=='f'&&verb!=='o'&&verb!=='x'){out.push(...frames);return}
   try{
-   const j=JSON.parse(frame.slice(semi+1,-2))
+   const j=JSON.parse(payload.toString('utf8'))
    if(verb!=='f'){
     if(j.id==='acp'){
-     if(verb==='o'&&!j.adopt)this.avatarStylesInstalled=false
+     if(verb==='o'&&!j.adopt){
+      this.avatarStylesInstalled=false;this.mainSeen=false
+      this.outToChildS.clear()
+      this.wakePrompts.clear();this.forgetMainTree('main',[],new Set())
+      this.mainChildIds.clear();this.hiddenMainIds.clear()
+     }
      this.composerSeen=false;this.trayActive=false;this.tray=undefined
     }
-    return frame
+    out.push(...frames);return
    }
-   if(j.sf!=='acp')return frame
-   const childS=typeof j.s==='number'?j.s:0
-   this.childLastS=Math.max(this.childLastS,childS)
+   if(j.sf!=='acp'||!Number.isSafeInteger(j.s)||!Array.isArray(j.ops)){out.push(...frames);return}
+   const childS=j.s as number
    const assigned=this.nextOutS(childS)
-   if(assigned!==j.s)j.s=assigned
+   j.s=assigned
    this.outToChildS.set(assigned,childS)
-   if(this.outToChildS.size>256){for(const k of [...this.outToChildS.keys()].slice(0,128)){this.outToChildS.delete(k);this.injectedS.delete(k)}}
-   this.trackChildOps(j.ops??[])
-   return `_tsp;${verb};${JSON.stringify(j)}${ST}`
-  }catch{return frame}
+   this.trackChildOps(j.ops)
+   out.push(Buffer.from(tspOutput('f',j,`orch${assigned}`,this.apcLimit)))
+  }catch{out.push(...frames)}
  }
  private enclosingTool(id:string){
   let card:ToolCandidate|undefined
@@ -573,6 +613,7 @@ export class TspProxy{
   for(const child of node.c??[])this.trackMainTree(child,node.id,changedWakes)
  }
  private forgetMainTree(id:string,ops:any[],changedWakes:Set<string>){
+  if(id==='main'){this.workerChat=[];this.workerViewIds=[]}
   const removed=new Set<string>([id])
   for(const node of this.nodeParent.keys()){
    for(let parent=this.nodeParent.get(node);parent;parent=this.nodeParent.get(parent)){
@@ -582,7 +623,7 @@ export class TspProxy{
   const topParent=this.nodeParent.get(id)
   if(topParent)this.unlinkChild(topParent,id)
   for(const [workerId,agent] of this.inlineAgents){
-   if(!removed.has(agent.toolNodeId))continue
+   if(!removed.has(agent.parentId)&&(!agent.toolNodeId||!removed.has(agent.toolNodeId)))continue
    if(agent.mounted&&!removed.has(agent.parentId))ops.push(['del',agent.mounted.id])
    this.inlineAgents.delete(workerId)
   }
@@ -605,7 +646,15 @@ export class TspProxy{
    tool.hidden=true
    if(tool.parentId==='main')this.hiddenMainIds.add(tool.id)
    ops.push(['set',tool.id,{hidden:true}])
-   if(!this.inlineAgents.has(workerId))this.inlineAgents.set(workerId,{toolNodeId:tool.id,parentId:tool.parentId})
+   const agent=this.inlineAgents.get(workerId)
+   if(!agent)this.inlineAgents.set(workerId,{toolNodeId:tool.id,parentId:tool.parentId})
+   else if(agent.toolNodeId===null){
+    agent.toolNodeId=tool.id;agent.parentId=tool.parentId
+    if(agent.mounted)ops.push(['move',agent.mounted.id,tool.parentId,tool.id])
+   }
+  }
+  if(this.mainSeen&&this.composerSeen)for(const worker of workers){
+   if(this.fallbackWorkers.has(worker.id)&&!this.inlineAgents.has(worker.id))this.inlineAgents.set(worker.id,{toolNodeId:null,parentId:'main'})
   }
   for(const [id,agent] of this.inlineAgents){
    const worker=byId.get(id),before=agent.mounted,hidden=!!this.viewingWorkerId
@@ -639,7 +688,9 @@ export class TspProxy{
      this.wakePrompts.clear();changedWakes.clear()
      this.forgetMainTree('main',ops,changedWakes)
      this.mainChildIds.clear();this.hiddenMainIds.clear()
+     this.mainSeen=true
      for(const child of node?.c??[]){add(child.id,child);this.trackMainTree(child,'main',changedWakes)}
+     if(this.viewingWorkerId)this.workerDirty(this.viewingWorkerId)
     }else if(parent==='main')add(id,node,value)
     if(node)this.trackMainTree(node,parent,changedWakes,value)
     if(id==='dock'){this.tray=undefined;this.trayActive=false;this.composerSeen=false}
@@ -657,7 +708,7 @@ export class TspProxy{
     if(id==='main'){this.wakePrompts.clear();changedWakes.clear()}
     if(id==='main'||this.nodeParent.has(id))this.forgetMainTree(id,ops,changedWakes)
     this.mainChildIds.delete(id);this.hiddenMainIds.delete(id);hide.delete(id)
-    if(id==='main'){this.mainChildIds.clear();this.hiddenMainIds.clear();hide.clear()}
+    if(id==='main'){this.mainSeen=false;this.mainChildIds.clear();this.hiddenMainIds.clear();hide.clear()}
     if(id==='dock'){this.tray=undefined;this.trayActive=false;this.composerSeen=false}
     this.composerControls.delete(id)
    }else if(op==='move'){
@@ -749,16 +800,27 @@ export class TspProxy{
   }
   return ops
  }
- injectS(){
-  const s=this.nextOutS()
-  this.injectedS.add(s)
-  if(this.injectedS.size>256)this.injectedS.delete(this.injectedS.values().next().value!)
-  return s
+ private injectOps(ops:any[]){
+  if(!ops.length)return
+  if(this.inApc)this.pendingInjectedOps.push(ops)
+  else{
+   const s=this.nextOutS()
+   this.writeInjected(tspOutput('f',{sf:'acp',s,ops},`orch${s}`,this.apcLimit))
+  }
  }
- workersUpdated(){
+ workersUpdated(paneKnown=true){
+  const workers=this.events.workers()
+  if(paneKnown){
+   const present=new Set(workers.map(w=>w.id))
+   for(const id of this.fallbackWorkers)if(!present.has(id))this.fallbackWorkers.delete(id)
+   for(const worker of workers){
+    if(isLive(worker.status)||(worker.activityAt??0)>=this.startedAt||(this.previousWorkers&&!this.previousWorkers.has(worker.id)))this.fallbackWorkers.add(worker.id)
+   }
+   this.previousWorkers=present
+  }
   this.fetchedAt=Date.now()
   const requested=this.workerRequest?.id
-  if(requested&&!this.events.workers().some(w=>w.id===requested))this.exitWorkerChat()
+  if(requested&&!workers.some(w=>w.id===requested))this.exitWorkerChat()
   else{this.flushWorkerChat();this.refreshTray();if(requested)void this.refreshWorkerChat()}
  }
  refreshTray(){this.dirty=true;this.flushTray()}
@@ -767,7 +829,7 @@ export class TspProxy{
   this.dirty=false
   const ops=this.inlineAgentOps()
   if(this.composerSeen){this.trayActive=true;ops.push(...this.trayOps())}
-  if(ops.length)this.writeInjected(trayFrame(this.injectS(),ops))
+  this.injectOps(ops)
  }
  private trayOps(){
   const elapsedSinceSnapshot=this.fetchedAt===undefined?0:Math.max(0,Date.now()-this.fetchedAt)
@@ -831,7 +893,7 @@ export class TspProxy{
      ...[...this.composerControls].map(([id,hidden])=>['set',id,{hidden}])]
     ops.push(['del','orch.composer.focus'],['del','orch.worker.line'],['del','orch.worker.bar'],
      ...show,...this.receiptVisibilityOps(false),...this.inlineAgentOps(),...this.trayOps(),['focus','dock.composer.line.input'])
-    this.writeInjected(trayFrame(this.injectS(),ops))
+    this.injectOps(ops)
     this.dirty=false
    }
   }
@@ -856,14 +918,14 @@ export class TspProxy{
    this.dirty=false
   }else if(this.workerComposer)updateView(ops,this.workerComposer,composer)
   this.workerComposer=composer
-  if(this.pendingView){
+  if(this.pendingView&&this.mainSeen!==false){
    const blocks=workerChatBlocks(this.pendingView)
    updateChildren(ops,'main',this.workerChat,blocks)
    this.workerChat=blocks
    this.workerViewIds=blocks.map(node=>node.id)
    this.pendingView=undefined
   }
-  if(ops.length)this.writeInjected(trayFrame(this.injectS(),ops))
+  this.injectOps(ops)
  }
  private draft(id:string):WorkerDraft{return this.workerDrafts.get(id)??{text:'',cursor:0}}
  private setWorkerDraft(text:string,cursor:number){
@@ -872,7 +934,7 @@ export class TspProxy{
   this.workerDrafts.set(this.viewingWorkerId,draft)
   const editor=this.workerComposer?.c?.[0]?.c?.[0]
   if(editor)editor.p={...editor.p,...draft}
-  this.writeInjected(trayFrame(this.injectS(),[['set','orch.worker.input',draft]]))
+  this.injectOps([['set','orch.worker.input',draft]])
  }
  private editWorkerDraft(from:number,to:number,insert:string,cursor=from+insert.length){
   const {text}=this.draft(this.viewingWorkerId!)
@@ -929,8 +991,10 @@ export class TspProxy{
     if(finish<0)break
     const length=finish+(finish===end?2:1)
     const frame=this.rewriteAckFrame(rest.slice(0,length),osc)
-    const handled=this.handleInputFrame(frame,osc)
-    if(handled!==true)out+=handled||frame
+    if(frame){
+     const handled=this.handleInputFrame(frame,osc)
+     if(handled!==true)out+=handled||frame
+    }
     local||=!!(this.viewingWorkerId||this.workerRequest)
     i+=length
    }else if(rest.length>1&&(INPUT_OSC.startsWith(rest)||INPUT_APC.startsWith(rest)))break
@@ -959,15 +1023,21 @@ export class TspProxy{
  }
  private rewriteAckFrame(frame:string,osc:boolean){
   try{
-   let prefix='',body='',suffix=''
-   if(osc){const st=frame.endsWith(ST)?ST:'';prefix=']877;tsp;';const rest=frame.slice(2,-st.length);const parts=rest.split(';');if(parts.length<4)return frame;prefix+=parts[1]+';';body=parts.slice(2).join(';');suffix=st
-    const verbEnd=frame.indexOf(';',10);if(verbEnd<0)return frame
-    prefix=frame.slice(0,verbEnd+1);body=frame.slice(verbEnd+1,frame.length-st.length);suffix=st
-   }else{if(!frame.startsWith('_tsp;e;'))return frame;prefix='_tsp;e;';body=frame.slice(8,-2);suffix=ST}
-   const j=JSON.parse(body);if(j.ev!=='ack'&&j.r!=='ack')return frame
-   const n=typeof j.s==='number'?j.s:0
-   let mapped=this.outToChildS.get(n)
-   if(mapped===undefined)mapped=this.injectedS.has(n)?this.childLastS:(this.childLastS?Math.min(n,this.childLastS):n)
+   const start=(osc?INPUT_OSC:INPUT_APC).length
+   const verb=frame.slice(start,start+2)
+   if(verb!=='e;'&&verb!=='r;')return frame
+   const prefix=frame.slice(0,start+2),suffix=frame.endsWith(ST)?ST:'\x07'
+   const j=JSON.parse(frame.slice(prefix.length,-suffix.length))
+   if(j.r==='hello'&&Number.isSafeInteger(j.apc)&&j.apc>=128)this.apcLimit=Math.min(j.apc,65_536)
+   if((j.ev!=='ack'&&j.r!=='ack')||(j.sf!==undefined&&j.sf!=='acp'))return frame
+   if(!Number.isSafeInteger(j.s)||j.s>this.outS)return ''
+   let mapped:number|undefined
+   for(const [outS,childS] of this.outToChildS){
+    if(outS>j.s)break
+    this.outToChildS.delete(outS)
+    mapped=childS
+   }
+   if(mapped===undefined)return ''
    j.s=mapped
    return prefix+JSON.stringify(j)+suffix
   }catch{return frame}
@@ -1017,7 +1087,7 @@ export class TspProxy{
    const ops:any[]=this.tapeOpen?[['del','orch.overlay.tape']]:[]
    this.tapeOpen=open
    if(open)ops.push(['add','orch.overlay.tape','layer',null,tapeNode(this.events.workers())])
-   this.writeInjected(trayFrame(this.injectS(),ops))
+   this.injectOps(ops)
   }
   else this.events.action(name,id)
  }
@@ -1138,7 +1208,7 @@ export async function runTspWrap(argv:string[]){
    if(!r.ok||!r.body)throw new Error('tray stream unavailable')
    delay=250;const reader=r.body.getReader();let buf='';const dec=new TextDecoder()
    while(!stream.signal.aborted){const x=await reader.read();if(x.done)break;buf+=dec.decode(x.value,{stream:true});let i
-    while((i=buf.indexOf('\n'))>=0){const line=buf.slice(0,i);buf=buf.slice(i+1);if(!line.trim())continue;try{const m=JSON.parse(line);if(m.workers){workers=m.workers;proxy.workersUpdated()}else if(m.type==='worker_dirty')proxy.workerDirty(m.workerId);else if(m.type==='capture_transcript'&&m.requestId)void post(`/api/panes/${encodeURIComponent(pane)}/transcript`,{request_id:m.requestId,turns:proxy.captureTranscript(),cwd:process.cwd(),source_agent:sourceAgent})}catch{}}
+    while((i=buf.indexOf('\n'))>=0){const line=buf.slice(0,i);buf=buf.slice(i+1);if(!line.trim())continue;try{const m=JSON.parse(line);if(m.workers){workers=m.workers;proxy.workersUpdated(!!pane)}else if(m.type==='worker_dirty')proxy.workerDirty(m.workerId);else if(m.type==='capture_transcript'&&m.requestId)void post(`/api/panes/${encodeURIComponent(pane)}/transcript`,{request_id:m.requestId,turns:proxy.captureTranscript(),cwd:process.cwd(),source_agent:sourceAgent})}catch{}}
    }
   }catch(e){if(!stream.signal.aborted)debug({event:'broker-loop-error',error:String(e)})}
   if(!stream.signal.aborted)await new Promise(r=>setTimeout(r,delay).unref());delay=Math.min(delay*2,2000)

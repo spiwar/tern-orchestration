@@ -48,6 +48,17 @@ function setup(workers=[w('b','running'),w('a','failed')],workerView?:(id:string
 const frameOps=(frame:string|Uint8Array)=>JSON.parse(Buffer.from(frame).toString().slice(8,-2)).ops as any[]
 const acpOps=(proxy:TspProxy,s:number,ops:any[])=>frameOps(proxy.output(Buffer.from(apc('f',{sf:'acp',s,ops}))))
 const oscEvent=(event:object)=>Buffer.from('\x1b]877;tsp;e;'+JSON.stringify(event)+'\x1b\\')
+const oscAck=(s:number,sf='acp')=>oscEvent({ev:'ack',sf,s})
+const mappedAck=(p:TspProxy,s:number)=>{
+ const mapped=Buffer.from(p.input(oscAck(s))).toString()
+ return mapped?JSON.parse(mapped.slice(12,-2)).s:undefined
+}
+const childChunks=(verb:string,id:string,body:Buffer,split:number)=>[
+ Buffer.concat([Buffer.from(`\x1b_tsp;${verb};c=${id};m=1;`),body.subarray(0,split),Buffer.from('\x1b\\')]),
+ Buffer.concat([Buffer.from(`\x1b_tsp;${verb};c=${id};`),body.subarray(split),Buffer.from('\x1b\\')]),
+] as const
+const tspFrameBody=(frames:string)=>JSON.parse(frames.split('\x1b\\').filter(Boolean)
+ .map(frame=>frame.replace(/^\x1b_tsp;f;(?:c=[^;]+;(?:m=1;)?)?/,'')).join(''))
 const composerMount=['add','dock.composer','dock',null,{id:'dock.composer',c:[{id:'dock.composer.line'},{id:'dock.composer.bar'}]}]
 const workerId='w_0123456789abcdef'
 const delegation=(id:string,c:any[]=[],k='tool')=>({id,k,p:{title:'call_mcp_tool',target:'ServerName="tern-orchestration", ToolName="delegate_task"'},c})
@@ -741,7 +752,123 @@ test('monotonic child and injected sequence rewriting maps acknowledgements back
  const childNext=apc('f',{sf:'acp',s:11,ops:[['add','x','dock',null,{id:'x'}]]})
  const out2=p.output(Buffer.from(childNext)).toString()
  expect(out2).toContain('"s":12')
- const oscAck=(n:number)=>'\x1b]877;tsp;r;'+JSON.stringify({r:'ack',sf:'acp',s:n})+'\x1b\\'
- expect(p.input(Buffer.from(oscAck(12))).toString()).toContain('"s":11')
- expect(p.input(Buffer.from(oscAck(11))).toString()).toContain('"s":11')
+ expect(mappedAck(p,11)).toBe(10)
+ expect(mappedAck(p,12)).toBe(11)
+ expect(mappedAck(p,12)).toBeUndefined()
+ expect(p.outToChildS.size).toBe(0)
+})
+
+test('chunked completion frames consume fresh sequence numbers and unblock the two-credit child',()=>{
+ const written:string[]=[],workers:TrayWorkerSnapshot[]=[]
+ const p=new TspProxy({workers:()=>workers,action:()=>{},foldTools:()=>true},frame=>writer.writeInjected(frame))
+ const writer=createInjectionWriter(p,frame=>written.push(frame))
+ const output=(bytes:Uint8Array)=>{
+  writer.beginChild()
+  const result=Buffer.from(p.output(bytes)).toString()
+  if(result)written.push(result)
+  writer.endChild()
+ }
+ p.input(Buffer.from('\x1b]877;tsp;r;{"r":"hello","apc":512}\x1b\\'))
+ const main=['add','main','acp',null,{id:'main',k:'col'}]
+ output(Buffer.from(apc('f',{sf:'acp',s:1,ops:[main,composerMount]})))
+ expect(written.map(frame=>frame.slice(6,7))).toEqual(['f','s','f'])
+ expect(mappedAck(p,2)).toBe(1)
+ const [first,last]=childChunks('f','finish',Buffer.from(JSON.stringify({sf:'acp',s:2,ops:[
+  ['add','final','main',null,{id:'final',k:'md',p:{text:'Finished 🧪 '+('value=1; '.repeat(160))}}],
+  ['add','read','main',null,{id:'read',k:'tool',p:{status:'done'}}],
+  ['set','dock.composer',{busy:false}],
+ ]})),85)
+ const initial=written.length
+ output(first.subarray(0,4))
+ p.refreshTray()
+ expect(p.inApc).toBe(true)
+ output(first.subarray(4))
+ workers.push(w(workerId,'done'));p.workersUpdated()
+ p.setFoldTools(false)
+ p.openWorkerChat(workerId)
+ p.dispatch('fleet.tape',{})
+ expect(written).toHaveLength(initial)
+ expect(p.outToChildS.size).toBe(0)
+ output(last)
+ const completion=tspFrameBody(written[initial])
+ expect(written[initial]).toStartWith('\x1b_tsp;f;c=orch3;m=1;')
+ expect(written[initial].split('\x1b\\').filter(Boolean).every(chunk=>Buffer.byteLength(chunk)+2<=512)).toBe(true)
+ expect(completion.s).toBe(3)
+ expect(completion.ops).toContainEqual(['set','dock.composer',{busy:false}])
+ expect(completion.ops.find((op:any)=>op[1]==='read')?.[4].p.collapsed).toBe(true)
+ expect(completion.ops.find((op:any)=>op[1]==='final')?.[4].p.text).toBe('Finished 🧪 '+('value=1; '.repeat(160)))
+ expect(p.outToChildS.get(3)).toBe(2)
+ const injections=written.slice(initial+1).map(tspFrameBody)
+ expect(injections.map(frame=>frame.s)).toEqual(injections.map((_,i)=>i+4))
+ expect(injections.flatMap(frame=>frame.ops)).toContainEqual(['set','read',{collapsed:false}])
+ expect(mappedAck(p,injections.at(-1)!.s)).toBe(2)
+ expect(p.outToChildS.size).toBe(0)
+})
+
+test('chunked non-ACP messages are preserved and UTF-8 can cross chunk bodies',()=>{
+ const {p}=setup([])
+ const ops=[['add','unicode','main',null,{id:'unicode',k:'text',p:{text:'🧪'}}]]
+ const body=Buffer.from(JSON.stringify({sf:'acp',s:8,ops}))
+ const [first,last]=childChunks('f','utf8',body,body.indexOf('🧪')+1)
+ expect(p.output(first)).toHaveLength(0)
+ expect(frameOps(p.output(last))).toEqual(ops)
+ for(const [verb,data] of [['f',{sf:'foreign',s:1,ops:[]}],['s',{sf:'acp',name:'foreign',css:'a { color: red; }'}],['o',{id:'acp'}],['x',{id:'acp'}]] as const){
+  const parts=childChunks(verb,verb,Buffer.from(JSON.stringify(data)),7)
+  expect(p.output(parts[0])).toHaveLength(0)
+  expect(p.inApc).toBe(true)
+  expect(p.output(parts[1])).toEqual(Buffer.concat(parts))
+  expect(p.inApc).toBe(false)
+ }
+ const foreign=oscAck(8,'foreign')
+ expect(p.input(foreign)).toEqual(foreign)
+})
+
+test('cumulative credits map across more than 256 mixed output frames and free acknowledged mappings',()=>{
+ const {p,injected}=setup([])
+ let previousOut=0
+ for(let s=1;s<=320;s++){
+  const ops=[['set','dock.composer',{text:`turn ${s}`}]],body=Buffer.from(JSON.stringify({sf:'acp',s,ops}))
+  let result:Uint8Array
+  if(s%2){
+   const [first,last]=childChunks('f',`id${s}`,body,12)
+   expect(p.output(first)).toHaveLength(0)
+   result=p.output(last)
+  }else result=p.output(Buffer.from(apc('f',{sf:'acp',s,ops})))
+  const assigned=tspFrameBody(Buffer.from(result).toString()).s
+  expect(assigned).toBeGreaterThan(previousOut)
+  expect(p.outToChildS.get(assigned)).toBe(s)
+  p.dispatch('fleet.tape',{})
+  previousOut=tspFrameBody(injected.at(-1)!).s
+ }
+ expect(p.outToChildS.size).toBe(320)
+ const childEntries=[...p.outToChildS]
+ for(let index=0;index<childEntries.length;index+=2){
+  const [assigned,s]=childEntries[index+1]
+  expect(mappedAck(p,assigned+1)).toBe(s)
+  expect(mappedAck(p,assigned)).toBeUndefined()
+ }
+ expect(p.outToChildS.size).toBe(0)
+})
+
+test('Code Mode workers mount on main, move to a late delegate anchor, and follow worker chat visibility',()=>{
+ const {p,injected,workers}=setup([{...w('history','done'),activityAt:1}],undefined,()=>false)
+ const main=['add','main','acp',null,{id:'main',k:'col'}]
+ const wrap=`orch.agent.wrap.${workerId}`,tool='main.delegate'
+ p.workersUpdated()
+ acpOps(p,1,[composerMount])
+ workers.push(w(workerId,'queued'));p.workersUpdated()
+ expect(injected.flatMap(frameOps).some(op=>op[1]===wrap)).toBe(false)
+ const first=acpOps(p,2,[main])
+ const mount=first.find(op=>op[1]===wrap)!
+ expect(mount.slice(0,4)).toEqual(['add',wrap,'main',null])
+ expect(mount[4].c[1]).toMatchObject({k:'agent',p:{status:'pending'}})
+ expect(first.some(op=>op[1]==='orch.agent.wrap.history')).toBe(false)
+ p.openWorkerChat(workerId)
+ expect(frameOps(injected.at(-1)!)).toContainEqual(['set',wrap,{hidden:true}])
+ p.exitWorkerChat()
+ expect(frameOps(injected.at(-1)!)).toContainEqual(['set',wrap,{hidden:false}])
+ const anchor=['add',tool,'main',null,delegation(tool,[resultNode(`${tool}.result`,`worker_id: ${workerId}`)])]
+ expect(acpOps(p,3,[anchor])).toEqual([anchor,['set',tool,{hidden:true}],['move',wrap,'main',tool]])
+ expect(acpOps(p,4,[['del','main']])).toEqual([['del','main']])
+ expect(acpOps(p,5,[main]).filter(op=>op[1]===wrap).map(op=>op.slice(0,4))).toEqual([['add',wrap,'main',null]])
 })
