@@ -81,11 +81,16 @@ export function discoverAgents(opts: DiscoveryOptions = {}): AgentSpec[] {
  const copilot = process.env.TERN_COPILOT_BIN || executable('copilot')
   || (windows ? join(localAppData, 'Programs', 'Microsoft VS Code', 'bin', 'copilot-shim', 'copilot.exe') : 'copilot')
  const copilotReady = !!executable(copilot)
+ const agy = process.env.TERN_AGY_BIN || executable('agy')
+  || (windows ? join(localAppData, 'agy', 'bin', 'agy.exe') : 'agy')
+ const agyReady = !!executable(agy)
  const builtins: AgentSpec[] = [
   nodeAgent('codex', 'Codex', 'codex-acp', process.env.TERN_CODEX_ACP),
   nodeAgent('claude', 'Claude Code', 'claude-agent-acp', process.env.TERN_CLAUDE_ACP),
   {id: 'copilot', name: 'GitHub Copilot', source: 'builtin', command: copilot, args: ['--acp'], ready: copilotReady,
    detail: copilotReady ? undefined : `Executable not found: ${copilot}`},
+  {id: 'agy', name: 'Antigravity', source: 'builtin', command: agy, args: ['acp'], ready: agyReady,
+   detail: agyReady ? undefined : `Executable not found: ${agy}`},
  ]
  const agents = new Map(builtins.map(agent => [agent.id, agent]))
  for (const agent of customAgents(opts.settingsPath ?? defaultSettingsPath())) agents.set(agent.id.toLowerCase(), agent)

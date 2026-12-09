@@ -19,6 +19,7 @@ test('discovers built-in and custom agents with case-insensitive overrides',()=>
  delete process.env.TERN_CODEX_ACP
  delete process.env.TERN_CLAUDE_ACP
  process.env.TERN_COPILOT_BIN = process.execPath
+ process.env.TERN_AGY_BIN = process.execPath
  try {
   for (const [id, pkg] of [['codex','codex-acp'],['claude','claude-agent-acp']]) {
    const script = join(dir,'Tern','agents',id,'node_modules','@agentclientprotocol',pkg,'dist','index.js')
@@ -33,9 +34,10 @@ test('discovers built-in and custom agents with case-insensitive overrides',()=>
   ]
   writeFileSync(settingsPath,JSON.stringify({agents:{custom}}))
   const agents = discoverAgents(options)
-  expect(agents.map(agent=>agent.id)).toEqual(['codex','claude','copilot','custom-agent','unavailable'])
-  expect(agents.slice(0,3).every(agent=>agent.source==='builtin'&&agent.ready)).toBe(true)
+  expect(agents.map(agent=>agent.id)).toEqual(['codex','claude','copilot','agy','custom-agent','unavailable'])
+  expect(agents.slice(0,4).every(agent=>agent.source==='builtin'&&agent.ready)).toBe(true)
   expect(resolveAgent('CoPiLoT',options).args).toEqual(['--acp'])
+  expect(resolveAgent('AGY',options).args).toEqual(['acp'])
   expect(resolveAgent('CUSTOM-AGENT',options)).toMatchObject({...custom[0],source:'custom',ready:true})
   expect(()=>resolveAgent('disabled',options)).toThrow(/Unknown Tern ACP agent.*Available agent IDs:.*custom-agent/)
   expect(()=>resolveAgent('unavailable',options)).toThrow(/Unavailable Tern ACP agent.*Available agent IDs:.*custom-agent/)
@@ -43,7 +45,7 @@ test('discovers built-in and custom agents with case-insensitive overrides',()=>
   expect(discoverAgents(options).filter(agent=>agent.id.toLowerCase()==='codex')).toHaveLength(1)
   expect(resolveAgent('codex',options)).toMatchObject({source:'custom',id:'CODEX',name:'CODEX',args:[],env:{}})
  } finally {
-  for(const key of ['TERN_CODEX_ACP','TERN_CLAUDE_ACP','TERN_COPILOT_BIN']){
+  for(const key of ['TERN_CODEX_ACP','TERN_CLAUDE_ACP','TERN_COPILOT_BIN','TERN_AGY_BIN']){
    if(prior[key]===undefined)delete process.env[key]
    else process.env[key]=prior[key]
   }
@@ -95,7 +97,7 @@ test('delegates to a custom ACP agent and lists it through status and MCP',async
   })
   const response = await fetch(broker.url+'/status',{headers:{authorization:`Bearer ${broker.token}`}})
   const status = await response.json() as {available_agents: {id:string;ready:boolean;env?:unknown}[]}
-  expect(status.available_agents.map(agent=>agent.id)).toEqual(['codex','claude','copilot','custom-mock'])
+  expect(status.available_agents.map(agent=>agent.id)).toEqual(['codex','claude','copilot','agy','custom-mock'])
   expect(status.available_agents.at(-1)?.ready).toBe(true)
   expect(status.available_agents.at(-1)?.env).toBeUndefined()
   const agents = await callTool('list_agents',{},mcpEnv)
