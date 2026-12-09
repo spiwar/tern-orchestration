@@ -25,6 +25,10 @@ export function defaultSettingsPath() {
   : join(process.env.XDG_CONFIG_HOME ?? join(homedir(), '.config'), 'tern', 'settings.json')
 }
 
+export function ternSettingsPath(env = process.env) {
+ return env.TERN_CONFIG_DIR ? join(env.TERN_CONFIG_DIR, 'settings.json') : defaultSettingsPath()
+}
+
 function pathKey(path: string) {
  const absolute = resolve(path)
  return windows ? absolute.toLowerCase() : absolute

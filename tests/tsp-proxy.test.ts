@@ -1,5 +1,6 @@
 import {test,expect} from 'bun:test'
-import {TspProxy,acpChildEnv,apc,stripShimsFromPath,trayFrame,trayNode} from '../src/tsp-proxy'
+import {TspProxy,acpChildEnv,apc,readFoldWorkSetting,stripShimsFromPath,trayFrame,trayNode} from '../src/tsp-proxy'
+import {defaultSettingsPath,ternSettingsPath} from '../src/cli'
 import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
@@ -39,9 +40,9 @@ test.skipIf(process.platform!=='win32')('Windows ACP child resolves the adapterâ
 })
 
 const w=(id:string,status:TrayWorkerSnapshot['status']):TrayWorkerSnapshot=>({id,name:id,agent:'codex',status,elapsedMs:19700,toolCount:15,doing:'Grep shader',model:'gpt-6.2-sol',effort:'xhigh',stats:'2%',task:'task',filesModified:[],events:[]})
-function setup(workers=[w('b','running'),w('a','failed')],workerView?:(id:string)=>Promise<WorkerView|undefined>){
+function setup(workers=[w('b','running'),w('a','failed')],workerView?:(id:string)=>Promise<WorkerView|undefined>,foldTools?:()=>boolean){
  const injected:string[]=[],actions:any[]=[],sent:any[]=[]
- const p=new TspProxy({workers:()=>workers,workerView,action:(a,v)=>actions.push([a,v]),sendWorker:(id,text,mode)=>sent.push([id,text,mode])},s=>injected.push(s))
+ const p=new TspProxy({workers:()=>workers,workerView,foldTools,action:(a,v)=>actions.push([a,v]),sendWorker:(id,text,mode)=>sent.push([id,text,mode])},s=>injected.push(s))
  return{p,injected,actions,workers,sent}
 }
 const frameOps=(frame:string|Uint8Array)=>JSON.parse(Buffer.from(frame).toString().slice(8,-2)).ops as any[]
@@ -259,11 +260,43 @@ for(const kind of ['append','replace','add','set'])test(`delegate worker id arri
  expect(acpOps(p,3,[unrelated])).toEqual([unrelated])
 })
 
-test('ACP tools fold by default and open on error or approval without rewriting other updates',()=>{
+function withFoldToolsOverride(value:string|undefined,run:()=>void){
  const previous=process.env.TERN_ORCH_FOLD_TOOLS
- delete process.env.TERN_ORCH_FOLD_TOOLS
+ if(value===undefined)delete process.env.TERN_ORCH_FOLD_TOOLS
+ else process.env.TERN_ORCH_FOLD_TOOLS=value
+ try{run()}finally{
+  if(previous===undefined)delete process.env.TERN_ORCH_FOLD_TOOLS
+  else process.env.TERN_ORCH_FOLD_TOOLS=previous
+ }
+}
+
+test('Fold work resolves the current Tern setting, legacy fallback and default',()=>{
+ const config=mkdtempSync(join(tmpdir(),'tern-fold-work-'))
+ const settings=ternSettingsPath({TERN_CONFIG_DIR:config})
  try{
-  const {p}=setup([])
+  expect(ternSettingsPath({})).toBe(defaultSettingsPath())
+  expect(settings).toBe(join(config,'settings.json'))
+  expect(readFoldWorkSetting(settings)).toBe(true)
+  const cases:[unknown,boolean][]=[
+   [{surface_fold_work:false,surface_fold:true},false],
+   [{surface_fold_work:true,surface_fold:false},true],
+   [{surface_fold:false},false],
+   [{surface_fold_work:'true',surface_fold:false},false],
+   [{},true],
+   [null,true],
+  ]
+  for(const [content,enabled] of cases){
+   writeFileSync(settings,JSON.stringify(content))
+   expect(readFoldWorkSetting(settings)).toBe(enabled)
+  }
+  writeFileSync(settings,'{')
+  expect(readFoldWorkSetting(settings)).toBe(true)
+ }finally{rmSync(config,{recursive:true,force:true})}
+})
+
+test('ACP tools fold and open on error or approval without rewriting other updates',()=>{
+ withFoldToolsOverride(undefined,()=>{
+  const {p}=setup([],undefined,()=>true)
   const tool=(id:string,props:object)=>({id,k:'tool',p:props})
   const read=tool('read',{title:'Read',status:'running',collapsed:false,preview:['Showing lines 1-150']})
   const mcp=tool('mcp',{title:'call_mcp_tool',status:'running',preview:['Output stored at file:///result.json']})
@@ -309,27 +342,73 @@ test('ACP tools fold by default and open on error or approval without rewriting 
    ['set',mcp.id,{preview:['Permission needed'],collapsed:false}],
    ['set',mcp.id,{status:'done',preview:null,collapsed:true}],
   ])
- }finally{
-  if(previous===undefined)delete process.env.TERN_ORCH_FOLD_TOOLS
-  else process.env.TERN_ORCH_FOLD_TOOLS=previous
- }
+ })
 })
 
-test('TERN_ORCH_FOLD_TOOLS=0 preserves the child tool props on add and set',()=>{
- const previous=process.env.TERN_ORCH_FOLD_TOOLS
- process.env.TERN_ORCH_FOLD_TOOLS='0'
- try{
-  const {p}=setup([])
-  const ops=[
-   ['add','tool','main',null,{id:'tool',k:'tool',p:{title:'Read',collapsed:true,preview:['Showing lines 1-150']}}],
-   ['set','tool',{status:'done',preview:['More lines'],collapsed:false}],
-   ['set','tool',{status:'ask'}]
-  ]
-  expect(acpOps(p,1,ops)).toEqual(ops)
- }finally{
-  if(previous===undefined)delete process.env.TERN_ORCH_FOLD_TOOLS
-  else process.env.TERN_ORCH_FOLD_TOOLS=previous
- }
+test('ACP folding uses the callback unless the environment overrides it',()=>{
+ const cases:[string|undefined,boolean,boolean][]=[
+  [undefined,false,false],['invalid',true,true],['0',true,false],['1',false,true],
+ ]
+ for(const [override,setting,enabled] of cases)withFoldToolsOverride(override,()=>{
+  const {p,injected}=setup([],undefined,()=>setting)
+  const add=['add','tool','main',null,{id:'tool',k:'tool',p:{title:'Read',collapsed:false,preview:['Showing lines 1-150']}}]
+  const update=['set','tool',{status:'done',preview:['More lines'],collapsed:false}]
+  const ask=['set','tool',{status:'ask'}]
+  const foldedAdd=['add','tool','main',null,{id:'tool',k:'tool',p:{title:'Read',collapsible:true,collapsed:true}}]
+  const foldedUpdate=['set','tool',{status:'done',preview:null,collapsed:true}]
+  expect(acpOps(p,1,[add,update])).toEqual(enabled?[foldedAdd,foldedUpdate]:[add,update])
+  if(override==='0'||override==='1'){
+   p.setFoldTools(!enabled)
+   expect(injected).toHaveLength(0)
+  }
+  expect(acpOps(p,2,[ask])).toEqual([enabled?['set','tool',{status:'ask',collapsed:false}]:ask])
+ })
+})
+
+test('live Fold work changes update visible tools and their previews in one frame',()=>{
+ withFoldToolsOverride(undefined,()=>{
+  const {p,injected}=setup([w(workerId,'running')],undefined,()=>true)
+  const add=(id:string,parent:string,props:object)=>['add',id,parent,null,{id,k:'tool',p:props}]
+  const delegate=delegation('delegate',[resultNode('delegate.result',`{"worker_id":"${workerId}"}`)])
+  const initial=acpOps(p,1,[
+   ['add','turn','main',null,{id:'turn',k:'col'}],
+   add('read','turn',{preview:['Initial']}),add('bare','turn',{}),
+   add('error','turn',{status:'error',preview:['Failed']}),add('ask','turn',{status:'ask',preview:['Approval']}),
+   add('hidden','turn',{preview:['Hidden']}),add('overlay','layer',{preview:['Overlay']}),
+   ['add','delegate','main',null,delegate],
+  ])
+  expect(initial).toContainEqual(['set','delegate',{hidden:true}])
+  expect(acpOps(p,2,[['set','read',{preview:['Latest folded output']}],['set','hidden',{hidden:true}]])).toContainEqual(['set','read',{preview:null}])
+  p.setFoldTools(false)
+  expect(injected).toHaveLength(1)
+  expect(frameOps(injected[0])).toEqual([
+   ['set','read',{collapsed:false,preview:['Latest folded output']}],['set','bare',{collapsed:false}],
+  ])
+  p.setFoldTools(false)
+  expect(injected).toHaveLength(1)
+  const update=['set','read',{preview:['Latest unfolded output']}]
+  expect(acpOps(p,3,[update])).toEqual([update])
+  p.setFoldTools(true)
+  expect(injected).toHaveLength(2)
+  expect(frameOps(injected[1])).toEqual([
+   ['set','read',{collapsible:true,collapsed:true,preview:null}],['set','bare',{collapsible:true,collapsed:true}],
+  ])
+  p.setFoldTools(false)
+  expect(frameOps(injected[2])).toContainEqual(['set','read',{collapsed:false,preview:['Latest unfolded output']}])
+ })
+})
+
+test('a Fold work toggle crossing a split ACP frame uses the completed update and a later sequence',()=>{
+ withFoldToolsOverride(undefined,()=>{
+  const {p,injected}=setup([],undefined,()=>true)
+  acpOps(p,1,[['add','read','main',null,{id:'read',k:'tool',p:{preview:['Initial']}}]])
+  const frame=apc('f',{sf:'acp',s:2,ops:[['set','read',{preview:['Latest']}]]})
+  p.output(Buffer.from(frame.slice(0,-2)))
+  p.setFoldTools(false)
+  expect(injected).toHaveLength(0)
+  expect(frameOps(p.output(Buffer.from(frame.slice(-2))))).toEqual([['set','read',{preview:null}]])
+  expect(injected).toEqual([trayFrame(3,[['set','read',{collapsed:false,preview:['Latest']}]])])
+ })
 })
 test('OSC877 orch actions intercepted and non-orch passthrough preserved',()=>{
  const{p,injected,actions}=setup([w('w1','running')])

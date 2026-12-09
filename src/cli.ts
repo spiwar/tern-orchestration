@@ -11,7 +11,7 @@ const root=dirname(dirname(fileURLToPath(import.meta.url)))
 const args=process.argv.slice(2),cmd=args[0]
 function opt(name:string,def=''){const i=args.indexOf('--'+name);return i>=0?args[i+1]:def}
 
-export {defaultSettingsPath} from './agent-registry'
+export {defaultSettingsPath,ternSettingsPath} from './agent-registry'
 function findBun(){if(process.env.TERN_ORCH_BUN)return process.env.TERN_ORCH_BUN;if(process.platform==='win32'){const p=join(process.env.APPDATA??join(homedir(),'AppData','Roaming'),'npm','node_modules','bun','bin','bun.exe');if(existsSync(p))return p}return 'bun'}
 export function readSettings(path:string){return existsSync(path)?JSON.parse(readFileSync(path,'utf8')):{}}
 function atomicWrite(path:string,text:string){mkdirSync(dirname(path),{recursive:true});const tmp=path+'.tmp-'+process.pid;writeFileSync(tmp,text);renameSync(tmp,path)}
