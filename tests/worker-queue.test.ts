@@ -1,0 +1,229 @@
+import {afterEach,expect,test} from 'bun:test'
+import {mkdtempSync,rmSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import type {AcpClient} from '../src/acp-client'
+import {Broker} from '../src/broker'
+import {AcpWorkerRuntime,type RuntimeHooks,type RuntimeStartOptions} from '../src/codex-runtime'
+import {Store} from '../src/db'
+import {callTool,schemas} from '../src/mcp-server'
+import {apc,inlineAgentNode,TspProxy,workerChatBlocks} from '../src/tsp-proxy'
+import type {QueuedWorkerMessage,WorkerRecord} from '../src/types'
+
+class ControlledRuntime extends AcpWorkerRuntime{
+ prompts:{text:string;sessionId:string;resolve:()=>void;reject:()=>void}[]=[]
+ activePrompts=0
+ maxActivePrompts=0
+ cancels:{method:string;params:{sessionId:string}}[]=[]
+ onCancel?:()=>void
+
+ constructor(worker:WorkerRecord,hooks:RuntimeHooks,opts:RuntimeStartOptions){
+  super(worker,hooks,opts)
+  this.sessionId='controlled-session'
+  this.client={
+   request:(method:string,params:{sessionId:string;prompt:{text:string}[]})=>{
+    expect(method).toBe('session/prompt')
+    const {sessionId}=params,text=params.prompt[0].text
+    const result=Promise.withResolvers<{stopReason:string}>()
+    this.prompts.push({text,sessionId,resolve:()=>result.resolve({stopReason:'end_turn'}),reject:()=>result.reject(new Error('-32600 Turn ended'))})
+    if(!text.startsWith('You are worker '))return result.promise
+    this.activePrompts++
+    this.maxActivePrompts=Math.max(this.maxActivePrompts,this.activePrompts)
+    return result.promise.finally(()=>this.activePrompts--)
+   },
+   send:(notification:{method:string;params:{sessionId:string}})=>{
+    this.cancels.push(notification)
+    this.onCancel?.()
+   },
+   stop:async()=>{for(const prompt of this.prompts)prompt.resolve()},
+  } as unknown as AcpClient
+ }
+}
+
+let dir:string|undefined,broker:Broker|undefined
+afterEach(async()=>{
+ try{await broker?.stop()}finally{
+  if(dir)rmSync(dir,{recursive:true,force:true})
+  broker=undefined;dir=undefined
+ }
+})
+
+async function start(dataDir:string){
+ broker=new Broker({dataDir,quietGraceMs:5,runtimeFactory:(w,h,o)=>new ControlledRuntime(w,h,o)})
+ return broker.start()
+}
+async function setup(agent='codex'){
+ const dataDir=dir=mkdtempSync(join(tmpdir(),'orch-queue-'))
+ const b=await start(dataDir)
+ const {worker_id,dispatch_id}=await b.delegate({task:'Initial task',agent,pane:'p',window_key:'win'})
+ const rt=b.runtimes.get(worker_id) as ControlledRuntime
+ return {b,dataDir,worker_id,dispatch_id,rt}
+}
+async function until<T>(read:()=>T|undefined){
+ const deadline=Date.now()+1000
+ do{
+  const value=read()
+  if(value!=null)return value
+  await Bun.sleep(5)
+ }while(Date.now()<deadline)
+ throw new Error('Timed out waiting for worker turn')
+}
+const report={outcome:'done',subject:'Complete',summary:'Saved result'} as const
+
+test('queued messages persist and coalesce after the reporting ACP prompt unwinds',async()=>{
+ const {b,dataDir,worker_id,dispatch_id,rt}=await setup()
+ const env={TERN_ORCH_BROKER:join(dataDir,'broker.json')}
+ expect(schemas.send_to_worker.properties.mode).toMatchObject({enum:['queue','steer','interrupt'],default:'queue'})
+ const first=await callTool('send_to_worker',{worker_id,task:'**First** note'},env)
+ expect(first).toMatchObject({delivery:'queued',queued_count:1,reused_session:true})
+ expect(first.next).toContain('do not poll')
+ const second=await b.sendToWorker(worker_id,'Second note','queue')
+ expect(second).toMatchObject({delivery:'queued',queued_count:2})
+ expect(b.store.dispatchesFor(worker_id)).toHaveLength(1)
+ expect(rt.prompts).toHaveLength(1)
+
+ const reader=new Store(join(dataDir,'orch.sqlite'))
+ try{
+  const queued=reader.queuedWorkerMessages(worker_id)
+  expect(queued.map(message=>message.task)).toEqual(['**First** note','Second note'])
+  expect(queued[0].id).toBe(first.message_id)
+  expect(b.workerView(worker_id)?.queuedMessages).toEqual(queued)
+  expect(b.traySnapshot('p')[0].queuedCount).toBe(2)
+
+  expect(b.reportDone(worker_id,dispatch_id,report)).toEqual({ok:true,dispatch_id})
+  expect(b.store.pendingWakes('win')).toHaveLength(0)
+  expect(rt.prompts).toHaveLength(1)
+  const third=await b.sendToWorker(worker_id,'After report')
+  expect(third).toMatchObject({delivery:'queued',queued_count:3})
+  rt.prompts[0].resolve()
+  const next=await until(()=>b.store.activeDispatchFor(worker_id))
+  const task='Follow-up instructions queued while you were working:\n\n1. **First** note\n\n2. Second note\n\n3. After report'
+  expect(next).toMatchObject({task,followUpOf:dispatch_id})
+  expect(rt.prompts).toHaveLength(2)
+  expect(rt.prompts[1].text).toEndWith(task)
+  expect(rt.maxActivePrompts).toBe(1)
+  expect(b.store.worker(worker_id)?.summary).toBe(report.summary)
+  expect(b.traySnapshot('p')[0].queuedCount).toBeUndefined()
+  expect(b.workerView(worker_id)?.queuedMessages).toEqual([])
+  const delivered=reader.db.query<QueuedWorkerMessage,[string]>('SELECT * FROM worker_messages WHERE workerId=? ORDER BY rowid').all(worker_id)
+  expect(delivered).toHaveLength(3)
+  for(const message of delivered)expect(message).toMatchObject({status:'delivered',dispatchId:next.id,deliveredAt:expect.any(Number)})
+  expect(reader.claimQueuedWorkerMessages(worker_id,'other')).toEqual([])
+  expect(b.store.pendingWakes('win')).toHaveLength(0)
+  b.reportDone(worker_id,next.id,{...report,subject:'Follow-ups completed'})
+  rt.prompts[1].resolve()
+  expect(b.store.pendingWakes('win')).toMatchObject([{text:expect.stringContaining('Follow-ups completed')}])
+ }finally{reader.close()}
+})
+
+test('interrupt persists first, fences late reports and coalesces with other queued messages',async()=>{
+ const {b,worker_id,dispatch_id,rt}=await setup()
+ await b.sendToWorker(worker_id,'Already waiting')
+ rt.onCancel=()=>{
+  rt.onCancel=undefined
+  expect(b.store.queuedWorkerMessages(worker_id).map(message=>message.task)).toEqual(['Already waiting','New direction'])
+  expect(b.store.dispatch(dispatch_id)?.status).toBe('stopped')
+ }
+ const interrupt=b.sendToWorker(worker_id,'New direction','interrupt')
+ expect(rt.cancels).toMatchObject([{method:'session/cancel',params:{sessionId:rt.sessionId}}])
+ expect(await b.sendToWorker(worker_id,'Another direction','interrupt')).toMatchObject({delivery:'queued',queued_count:3})
+ await Bun.sleep(130)
+ expect(rt.prompts).toHaveLength(1)
+ expect(b.reportDone(worker_id,dispatch_id,report).ok).toBe(false)
+ rt.prompts[0].reject()
+ const delivered=await interrupt
+ expect(delivered).toMatchObject({delivery:'interrupted'})
+ const next=b.store.activeDispatchFor(worker_id)!
+ expect(next).toMatchObject({followUpOf:dispatch_id,task:expect.stringContaining('2. New direction\n\n3. Another direction')})
+ expect(b.reportDone(worker_id,dispatch_id,report).ok).toBe(false)
+ expect(b.store.pendingWakes('win')).toHaveLength(0)
+ expect(rt.prompts).toHaveLength(2)
+ expect(rt.maxActivePrompts).toBe(1)
+})
+
+test('interrupt leaves the durable message queued if cancellation does not settle within the wait bound',async()=>{
+ const {b,worker_id,rt}=await setup()
+ const receipt=await b.sendToWorker(worker_id,'Wait for cancellation','interrupt')
+ expect(receipt).toMatchObject({delivery:'queued',queued_count:1})
+ expect(rt.prompts).toHaveLength(1)
+ rt.prompts[0].resolve()
+ await until(()=>rt.prompts[1])
+ expect(rt.prompts[1].text).toEndWith('Wait for cancellation')
+ expect(rt.maxActivePrompts).toBe(1)
+ expect(b.store.pendingWakes('win')).toHaveLength(0)
+},6000)
+
+test('Antigravity steers the live session and queues a rejected steer',async()=>{
+ const {b,worker_id,dispatch_id,rt}=await setup('agy')
+ const steering=b.sendToWorker(worker_id,'Stay focused','steer')
+ expect(rt.prompts[1]).toMatchObject({text:'Stay focused',sessionId:rt.sessionId})
+ rt.prompts[1].resolve()
+ expect(await steering).toMatchObject({delivery:'steered',dispatch_id})
+ expect(b.workerView(worker_id)?.transcript).toMatchObject([{kind:'system',dispatchId:dispatch_id,text:expect.stringContaining('Stay focused')}])
+ expect(b.store.queuedWorkerMessages(worker_id)).toEqual([])
+
+ const refused=b.sendToWorker(worker_id,'Run the checks','steer')
+ rt.prompts[2].reject()
+ expect(await refused).toMatchObject({delivery:'queued',steer_fallback:true,queued_count:1})
+ rt.prompts[0].resolve()
+ await until(()=>rt.prompts[3])
+ expect(rt.prompts[3].text).toEndWith('Run the checks')
+ expect(rt.maxActivePrompts).toBe(1)
+ expect(b.store.pendingWakes('win')).toHaveLength(0)
+})
+
+test.each(['codex','claude','copilot','custom-acp'])('%s queues steering without sending a competing ACP prompt',async agent=>{
+ const {b,worker_id,rt}=await setup(agent)
+ expect(rt.supportsSteer).toBe(false)
+ expect(await b.sendToWorker(worker_id,'Follow-up','steer')).toMatchObject({delivery:'queued',steer_fallback:true})
+ expect(rt.prompts).toHaveLength(1)
+ rt.prompts[0].resolve()
+ await until(()=>rt.prompts[1])
+ expect(rt.prompts[1].text).toEndWith('Follow-up')
+ expect(rt.maxActivePrompts).toBe(1)
+})
+
+test('stopping cancels queued messages even while an interrupt waits for ACP',async()=>{
+ const {b,worker_id,rt}=await setup()
+ await b.sendToWorker(worker_id,'Discard this note')
+ const interrupt=b.sendToWorker(worker_id,'Discard this too','interrupt')
+ await b.stopWorker(worker_id)
+ rt.prompts[0].resolve()
+ expect(await interrupt).toEqual({error:'follow-up cancelled'})
+ expect(b.store.worker(worker_id)?.status).toBe('stopped')
+ expect(b.store.queuedWorkerMessages(worker_id)).toEqual([])
+ expect(b.store.db.query('SELECT status FROM worker_messages ORDER BY rowid').all()).toEqual([{status:'cancelled'},{status:'cancelled'}])
+ expect(b.traySnapshot('p')[0].queuedCount).toBeUndefined()
+ expect(rt.prompts).toHaveLength(1)
+ expect(b.store.pendingWakes('win')).toHaveLength(0)
+})
+
+test('a restarted broker resumes persisted follow-ups from an abandoned dispatch',async()=>{
+ const {b,dataDir,worker_id,dispatch_id}=await setup()
+ await b.sendToWorker(worker_id,'Outlast the broker')
+ await b.stop()
+ broker=undefined
+ const restarted=await start(dataDir)
+ expect(restarted.store.dispatch(dispatch_id)?.status).toBe('stopped')
+ expect(restarted.store.activeDispatchFor(worker_id)).toMatchObject({followUpOf:dispatch_id,task:'Outlast the broker'})
+ expect(restarted.store.queuedWorkerMessages(worker_id)).toHaveLength(0)
+ expect(restarted.store.pendingWakes('win')).toHaveLength(0)
+})
+
+test('the inline agent and open TSP worker chat render queued follow-ups',async()=>{
+ const {b,worker_id}=await setup()
+ await b.sendToWorker(worker_id,'**Pending** note')
+ await b.sendToWorker(worker_id,'Another pending note')
+ const inline=inlineAgentNode(b.traySnapshot('p')[0],undefined,false)
+ expect(inline.c?.[1]).toMatchObject({k:'agent',p:{badges:expect.arrayContaining([{text:'2 queued',tone:'info'}])}})
+ const cards=workerChatBlocks(b.workerView(worker_id)!).slice(-2)
+ expect(cards).toMatchObject(['**Pending** note','Another pending note'].map(text=>({k:'card',p:{head:'Queued follow-up',tone:'info'},c:[{k:'md',p:{text}}]})))
+
+ const frames:string[]=[]
+ const proxy=new TspProxy({workers:()=>b.traySnapshot('p'),workerView:async id=>b.workerView(id),action:()=>{}},frame=>frames.push(frame))
+ proxy.output(Buffer.from(apc('f',{sf:'acp',s:1,ops:[['add','dock.composer','dock',null,{id:'dock.composer'}]]})))
+ proxy.openWorkerChat(worker_id)
+ const frame=await until(()=>frames.find(frame=>frame.includes('Queued follow-up')))
+ expect(frame).toContain('**Pending** note')
+ expect(frame).toContain('Another pending note')
+})

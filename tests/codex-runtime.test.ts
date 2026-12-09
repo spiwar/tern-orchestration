@@ -49,9 +49,10 @@ test('mode mapping and follow-up reuses live runtime/session',async()=>{
  const b=await setup('report')
  const r=await b.delegate({task:'first',pane:'p',wait:true,timeout_ms:5000}) as any
  const rt=b.runtimes.get(r.worker_id)!;expect(rt.sessionId).toBe('sess-1')
- const f=await b.sendToWorker(r.worker_id,'second') as any
- expect(f.reused_session).toBe(true);expect(f.followUpOf??true).toBeTruthy()
- await b.waitFinish(f.dispatch_id)
+ const f=await b.sendToWorker(r.worker_id,'second')
+ expect(f.reused_session).toBe(true)
+ const follow=await waitFor(()=>b.store.dispatchesFor(r.worker_id).find(d=>d.followUpOf===r.dispatch_id))
+ if(follow.status==='running')await b.waitFinish(follow.id)
  expect(b.runtimes.get(r.worker_id)).toBe(rt)
  expect(b.store.dispatchesFor(r.worker_id)).toHaveLength(2)
 },10000)

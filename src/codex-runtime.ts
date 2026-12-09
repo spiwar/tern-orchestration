@@ -104,6 +104,9 @@ export class AcpWorkerRuntime{
  private init:any
  private config:AcpSessionConfig={}
  private opening=false
+ private prompting=false
+ private cancelled=false
+ private steers=new Set<Promise<boolean>>()
  private replaying=false
  private resumed=false
  private modelApplied=false
@@ -111,17 +114,23 @@ export class AcpWorkerRuntime{
  private optionError?:Error
  private optionUpdate=Promise.resolve()
  constructor(public worker:WorkerRecord,private hooks:RuntimeHooks,private opts:RuntimeStartOptions){}
+ get supportsSteer(){return this.worker.agent.toLowerCase()==='agy'}
  async start(dispatch:DispatchRecord,prompt:string){
   this.currentDispatch=dispatch.id
   this.toolTitles.clear()
   this.lastToolTitle=''
-  this.executing=true; this.output=''
+  this.executing=true;this.cancelled=false;this.output=''
   try{
    if(!this.client){
     await this.open()
     if(dispatch.followUpOf&&!this.resumed&&this.opts.priorContext)prompt+=`\n\nPrior work (saved reference only):\n${this.opts.priorContext}`
    }
-   const pr=await this.client!.request('session/prompt',{sessionId:this.sessionId,prompt:[{type:'text',text:prompt}]})
+   if(this.cancelled)return
+   this.prompting=true
+   const pr=await this.prompt(prompt).finally(async()=>{
+    this.prompting=false
+    await Promise.all(this.steers)
+   })
    await this.optionUpdate
    if(this.optionError)throw this.optionError
    if(pr?.usage)this.hooks.usage(this.worker.id,{tokens:pr.usage.totalTokens??pr.usage.total_tokens,contextPct:pr.usage.contextPct})
@@ -134,6 +143,13 @@ export class AcpWorkerRuntime{
    }
    this.hooks.error({...this.worker,acpSessionId:this.sessionId},dispatch,error instanceof Error?error.message:String(error))
   }finally{this.executing=false;this.opening=false}
+ }
+ private prompt(text:string){return this.client!.request('session/prompt',{sessionId:this.sessionId,prompt:[{type:'text',text}]})}
+ async steer(text:string):Promise<boolean>{
+  if(!this.supportsSteer||!this.prompting||this.cancelled)return false
+  const pending=this.prompt(text).then(()=>true,()=>false)
+  this.steers.add(pending)
+  try{return await pending}finally{this.steers.delete(pending)}
  }
  private async open(){
   this.opening=true
@@ -396,7 +412,10 @@ export class AcpWorkerRuntime{
    await client.respond(m.id,result)
   }else client.respondError(m.id,-32601,'Method not found')
  }
- async cancel(){if(this.sessionId)this.client?.send({jsonrpc:'2.0',method:'session/cancel',params:{sessionId:this.sessionId}})}
+ async cancel(){
+  this.cancelled=true
+  if(this.sessionId)this.client?.send({jsonrpc:'2.0',method:'session/cancel',params:{sessionId:this.sessionId}})
+ }
  async stop(){await this.cancel();await this.client?.stop()}
 }
 

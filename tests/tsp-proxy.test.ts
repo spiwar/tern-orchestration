@@ -609,7 +609,7 @@ test('raw worker keys edit and submit locally in interrupt or queue mode',()=>{
  p.openWorkerChat('a')
  const opened=frameOps(injected.at(-1)!)
  const line=opened.find(op=>op[1]==='orch.worker.line')![4]
- expect(line.c[0].p.placeholder).toBe('Steer a (interrupts turn) · Enter send · Esc stop')
+ expect(line.c[0].p.placeholder).toBe('Message a (interrupts turn) · Enter send · Esc stop')
  const bar=opened.find(op=>op[1]==='orch.worker.bar')![4]
  expect(bar.c.map((node:any)=>node.p.actions?.click)).toEqual([undefined,'orch.worker_send','tray.stop=a','orch.exit_worker'])
  const key=(bytes:string|Uint8Array,text?:string,cursor?:number)=>{

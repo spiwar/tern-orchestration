@@ -59,6 +59,7 @@ test('tool_call_update deduplicates by toolCallId and only increments tool count
 test('stop interrupt calls cancel and close calls runtime stop',async()=>{
  const{b,rts}=await setup();const r=await b.delegate({task:'tools',pane:'p'}) as any
  const followup=await b.sendToWorker(r.worker_id,'interrupt now','interrupt');expect(rts[0].cancels).toBe(1)
+ if(followup.delivery!=='interrupted')throw new Error(JSON.stringify(followup))
  await b.stopWorker(r.worker_id,{close:false});expect(rts[0].cancels).toBe(2);expect(rts[0].stops).toBe(0)
  expect(b.store.dispatch(r.dispatch_id)?.status).toBe('stopped')
  expect(b.store.dispatch(followup.dispatch_id)?.status).toBe('stopped')

@@ -132,6 +132,7 @@ test.each(['agy','copilot'])('%s stores plan, diffs, normalized tools, mode and 
   expect(reopened.toolsForView(r.worker_id)[0].diffs).toEqual(edit.diffs)
  }finally{reopened.close()}
  const follow=await b.sendToWorker(r.worker_id,'Remove plan')
+ if(follow.delivery!=='started')throw new Error(JSON.stringify(follow))
  await b.waitFinish(follow.dispatch_id)
  expect(b.workerView(r.worker_id)?.plan).toEqual([])
  expect(b.traySnapshot('p')[0].planDone).toBeUndefined()
@@ -155,6 +156,7 @@ test.each(['load','','fail'])('closed follow-ups use session/load when supported
  const first=await b.delegate({task:'Initial task',wait:true})
  await b.stopWorker(first.worker_id,{close:true})
  const follow=await b.sendToWorker(first.worker_id,'Follow up')
+ if(follow.delivery!=='started')throw new Error(JSON.stringify(follow))
  await b.waitFinish(follow.dispatch_id)
  const receipt=calls('codex')
  const load=receipt.filter(call=>call.method==='session/load')

@@ -1,5 +1,5 @@
 import {Database} from 'bun:sqlite'
-import type {AgentCatalogEntry,DispatchRecord,HandoffRecord,QuestionRecord,ToolEvent,ToolUpdate,TranscriptEntry,WakeRecord,WorkerRecord} from './types'
+import type {AgentCatalogEntry,DispatchRecord,HandoffRecord,QueuedWorkerMessage,QuestionRecord,ToolEvent,ToolUpdate,TranscriptEntry,WakeRecord,WorkerRecord} from './types'
 import {now,rid} from './types'
 
 export class Store{
@@ -10,6 +10,8 @@ export class Store{
   this.db.exec('PRAGMA journal_mode=WAL')
   this.db.exec(`CREATE TABLE IF NOT EXISTS workers(id TEXT PRIMARY KEY,name TEXT,windowKey TEXT,pane TEXT,task TEXT,model TEXT,effort TEXT,mode TEXT,status TEXT,dismissed INTEGER,createdAt INTEGER,updatedAt INTEGER,startedAt INTEGER,settledAt INTEGER,summary TEXT,output TEXT,error TEXT,reportPath TEXT,filesModified TEXT,toolCount INTEGER,tokens INTEGER,contextPct REAL,currentDoing TEXT,acpSessionId TEXT,executedModel TEXT,executedEffort TEXT,worktreePath TEXT,worktreeBranch TEXT,cwd TEXT,agent TEXT DEFAULT 'codex');
 CREATE TABLE IF NOT EXISTS dispatches(id TEXT PRIMARY KEY,workerId TEXT,task TEXT,status TEXT,createdAt INTEGER,finishedAt INTEGER,followUpOf TEXT,clientRequestId TEXT,reported INTEGER);
+CREATE TABLE IF NOT EXISTS worker_messages(id TEXT PRIMARY KEY,workerId TEXT,task TEXT,status TEXT,createdAt INTEGER,deliveredAt INTEGER,dispatchId TEXT);
+CREATE INDEX IF NOT EXISTS worker_messages_pending ON worker_messages(workerId,createdAt) WHERE status='queued';
 CREATE TABLE IF NOT EXISTS tool_events(id INTEGER PRIMARY KEY AUTOINCREMENT,toolCallId TEXT,workerId TEXT,dispatchId TEXT,label TEXT,state TEXT,t0 INTEGER,t1 INTEGER,target TEXT,files TEXT,output TEXT);
 CREATE TABLE IF NOT EXISTS questions(id TEXT PRIMARY KEY,workerId TEXT,dispatchId TEXT,question TEXT,options TEXT,status TEXT,answer TEXT,createdAt INTEGER,answeredAt INTEGER);
 CREATE TABLE IF NOT EXISTS transcript_entries(id INTEGER PRIMARY KEY AUTOINCREMENT,workerId TEXT,dispatchId TEXT,kind TEXT,text TEXT,createdAt INTEGER,report TEXT);
@@ -61,6 +63,24 @@ CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY,sourcePane TEXT,sourceWi
  finishDispatch(id:string,status:DispatchRecord['status'],reported=false){this.db.run('UPDATE dispatches SET status=?,finishedAt=?,reported=? WHERE id=?',[status,now(),reported?1:0,id])}
  dispatch(id:string){return this.db.query('SELECT * FROM dispatches WHERE id=?').get(id)as DispatchRecord|undefined}
  dispatchesFor(workerId:string){return (this.db.query('SELECT * FROM dispatches WHERE workerId=? ORDER BY createdAt,rowid').all(workerId) as DispatchRecord[]).map(d=>({...d,reported:!!d.reported}))}
+ enqueueWorkerMessage(workerId:string,task:string):QueuedWorkerMessage{
+  const message:QueuedWorkerMessage={id:rid('msg'),workerId,task,status:'queued',createdAt:now()}
+  this.db.run('INSERT INTO worker_messages (id,workerId,task,status,createdAt) VALUES (?,?,?,?,?)',[message.id,workerId,task,message.status,message.createdAt])
+  return message
+ }
+ queuedWorkerMessages(workerId:string):QueuedWorkerMessage[]{
+  return this.db.query<QueuedWorkerMessage,[string]>("SELECT id,workerId,task,status,createdAt FROM worker_messages WHERE workerId=? AND status='queued' ORDER BY createdAt,rowid").all(workerId)
+ }
+ claimQueuedWorkerMessages(workerId:string,dispatchId:string):QueuedWorkerMessage[]{
+  return this.db.transaction(()=>{
+   const messages=this.queuedWorkerMessages(workerId),deliveredAt=now()
+   this.db.run("UPDATE worker_messages SET status='delivered',deliveredAt=?,dispatchId=? WHERE workerId=? AND status='queued'",[deliveredAt,dispatchId,workerId])
+   return messages.map(message=>({...message,status:'delivered' as const,deliveredAt,dispatchId}))
+  }).immediate()
+ }
+ cancelQueuedWorkerMessages(workerId:string):number{
+  return this.db.run("UPDATE worker_messages SET status='cancelled' WHERE workerId=? AND status='queued'",[workerId]).changes
+ }
  idempotent(key:string,make:()=>any){
   const hit=this.db.query('SELECT response FROM idempotency_keys WHERE key=?').get(key)as any
   if(hit)return{...JSON.parse(hit.response),idempotent_replay:true}

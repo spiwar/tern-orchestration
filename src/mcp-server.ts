@@ -15,7 +15,7 @@ export const schemas:Record<string,any>={
  report_progress:obj({text:str('Brief progress update'),dispatch_id:str('Optional dispatch id')},['text']),
  list_agents:obj({refresh:bool('Probe ready ACP agents for their current models and efforts'),agent:str('Optional ACP agent ID to list or probe')}),
  delegate_task:obj({task:str('Task to delegate to a live worker agent'),name:str('Short readable worker name'),agent:str('Tern ACP agent ID. If omitted, use the unique ready agent matching the model, or default to codex.'),model:str('Model ID or name advertised by list_agents'),effort:str('Reasoning effort advertised by list_agents'),mode:{type:'string',enum:['full-access','auto','agent','read-only'],default:'full-access',description:'Defaults to full-access. Use auto or agent for interactive approvals, or read-only for strict workspace inspection.'},cwd:str('Working directory; defaults to the coordinator cwd'),isolation:{type:'string',enum:['current','worktree'],description:'Run in current directory or isolated git worktree'},pane:str('Tern pane'),wait:bool('Wait up to timeout_ms for completion instead of returning immediately'),timeout_ms:num('Maximum milliseconds to wait when wait is true'),client_request_id:str('Idempotency key for safe retries')},['task']),
- send_to_worker:obj({worker_id:str('Worker id'),task:str('Follow-up task'),mode:{type:'string',enum:['queue','interrupt'],description:'Queue after current work or cancel current work first'}},['worker_id','task']),
+ send_to_worker:obj({worker_id:str('Worker id'),task:str('Follow-up task'),mode:{type:'string',enum:['queue','steer','interrupt'],default:'queue',description:'Queue coalesces follow-ups into the next turn. Steer delivers mid-turn when supported and queues otherwise. Interrupt cancels the current turn before delivery.'}},['worker_id','task']),
  reply_to_worker:obj({worker_id:str('Worker id'),question_id:str('Question id from the worker'),answer:str('Answer to deliver')},['question_id','answer']),
  read_worker:obj({worker_id:str('Worker id'),view:{type:'string',enum:['summary','transcript','tools'],default:'summary',description:'Worker summary, plain-text transcript, or tool history'},offset:{type:'integer',minimum:0,default:0,description:'Use next_offset for the next page. Counts UTF-16 code units in transcript view and rows in tools view.'}},['worker_id']),
  answer_worker:obj({question_id:str('Question id'),answer:str('Answer to deliver'),worker_id:str('Optional worker id')},['question_id','answer']),
@@ -49,7 +49,7 @@ async function api(env:McpEnv,path:string,body:any={},method='POST'){
 export async function callTool(name:string,args:any,env:McpEnv=process.env){
  const role=roleFor(env),allowed=role==='worker'?workerTools:coordTools;if(!allowed.includes(name))throw new Error(`tool ${name} is not available in ${role} role`)
  if(role==='worker'){
-  const worker_id=env.TERN_ORCH_WORKER_ID,dispatch_id=args.dispatch_id??env.TERN_ORCH_DISPATCH_ID
+  const worker_id=env.TERN_ORCH_WORKER_ID,dispatch_id=args.dispatch_id
   if(name==='report_done')return api(env,'/api/worker/report',{worker_id,dispatch_id,report:args})
   if(name==='report_progress')return api(env,'/api/worker/progress',{worker_id,dispatch_id,...args})
   return api(env,'/api/worker/ask',{worker_id,dispatch_id,...args})
@@ -61,7 +61,7 @@ export async function callTool(name:string,args:any,env:McpEnv=process.env){
   return api(env,`/api/agents?${query}`,{},'GET')
  }
  if(name==='delegate_task'){const r:any=await api(env,'/api/delegate',{...args,pane:args.pane??env.TERN_PANE??env.TERN_WINDOW_PANE,window_key:env.TERN_WINDOW_KEY??'',cwd:args.cwd??process.cwd()});if(!r.result&&!r.error)r.next='Worker spawned as a live agent card in your Tern tray. Completion will wake this chat automatically — do not poll; continue other work or end your turn.';return r}
- if(name==='send_to_worker'){const r:any=await api(env,`/api/workers/${args.worker_id}/followup`,args);if(!r.error)r.next='Worker spawned as a live agent card in your Tern tray. Completion will wake this chat automatically — do not poll; continue other work or end your turn.';return r}
+ if(name==='send_to_worker')return api(env,`/api/workers/${args.worker_id}/followup`,args)
  if(name==='reply_to_worker')return api(env,`/api/workers/${args.worker_id??'x'}/reply`,args)
  if(name==='answer_worker')return api(env,`/api/workers/${args.worker_id??'x'}/reply`,{question_id:args.question_id,answer:args.answer})
  if(name==='read_worker'){

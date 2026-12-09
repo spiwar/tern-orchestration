@@ -42,6 +42,7 @@ test('wait_for_workers all returns each parallel result without completion wakes
  await waitForRegistration(b,[first.dispatch_id,second.dispatch_id])
  b.reportDone(first.worker_id,first.dispatch_id,{outcome:'done',subject:'First',summary:'First complete'})
  const followup=await b.sendToWorker(first.worker_id,'Follow-up')
+ if(followup.delivery!=='started')throw new Error(JSON.stringify(followup))
  await Bun.sleep(10)
  expect(returned).toBe(false)
  const w=b.store.worker(second.worker_id)!

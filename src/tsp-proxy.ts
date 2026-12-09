@@ -151,7 +151,7 @@ export function inlineAgentNode(w:TrayWorkerSnapshot,age:number|undefined,hidden
  const id=`orch.agent.${w.id}`,task=oneLine(w.task)
  const {verb,rest}=splitToolVerb(w.doing??'')
  const nativeAgent:ViewNode={id,k:'agent',p:{
-  name:w.name,agent:w.agent||'codex',badges:[...(w.mode?[{text:w.mode}]:[]),{text:'background'}],
+  name:w.name,agent:w.agent||'codex',badges:[...(w.mode?[{text:w.mode}]:[]),{text:'background'},...(w.queuedCount?[{text:`${w.queuedCount} queued`,tone:'info'}]:[])],
   task:task.length<=120?task:`${task.slice(0,119).replace(/[\uD800-\uDBFF]$/,'')}…`,
   status:agentStatus[w.status],model:w.model,thinking:w.effort?thinking[w.effort]:undefined,
   stats:{
@@ -182,7 +182,7 @@ function workerComposer(w:TrayWorkerSnapshot,draft:WorkerDraft):ViewNode{
  return {id:'dock.composer',k:'col',c:[
   row('orch.worker.line','omp.composer.line',[{id:'orch.worker.input',k:'editor',p:{
    ...draft,maxLines:8,readonly:false,sendable:false,
-   placeholder:running?`Steer ${w.name} (interrupts turn) · Enter send · Esc stop`:`Message ${w.name} (same session) · Enter send · Esc Main`
+   placeholder:running?`Message ${w.name} (interrupts turn) · Enter send · Esc stop`:`Message ${w.name} (same session) · Enter send · Esc Main`
   }}],{composerPart:'fold-row'}),
   row('orch.worker.bar','omp.composer.bar',[
    txt('orch.worker.status','',[w.name,modelLine(w),w.status].filter(Boolean).join(' · '),{tone:'muted'}),
@@ -203,7 +203,7 @@ function toolDiffNode(id:string,diff:ToolDiff):ViewNode{
   ...next.slice(first,next.length-last).map(line=>'+'+line),...old.slice(old.length-last,old.length-last+3).map(line=>' '+line)]
  return {id,k:'diff',p:{path:diff.path,title:diff.path,hunks:first===old.length&&first===next.length?[]:[{oldStart:start+1,newStart:start+1,lines:patch}]}}
 }
-export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.plan}:WorkerView):ViewNode[]{
+export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.plan,queuedMessages}:WorkerView):ViewNode[]{
  const id=`orch.chat.${w.id}`,running=w.status==='running'||w.status==='queued'
  const age=Math.max(0,(w.settledAt??Date.now())-(w.startedAt??w.createdAt))
  const badgeTone={queued:'pending',running:'info',done:'success',failed:'error',stopped:'warning'}[w.status]
@@ -260,7 +260,7 @@ export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.pl
   const latest=index===dispatches.length-1
   if(latest&&w.output&&!entries.some(e=>e.kind==='message'))blocks.push(col(`${root}.reply`,'omp.assistant',[md(`${root}.output`,w.output)],{chatPart:'reply'}))
   const report=entries.filter(e=>e.kind==='report').at(-1)
-  if(d.reported||report||(latest&&w.summary)){
+  if(d.reported||report||(latest&&!running&&w.summary)){
    const files=report?.report?.files_modified??(latest?w.filesModified:[])
    const path=report?.report?.report_path??(latest?w.reportPath:undefined)
    const body=[md(`${root}.summary`,report?.text??(latest?w.summary??'':''))]
@@ -271,6 +271,10 @@ export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.pl
   if(latest&&running&&!entries.some(e=>e.kind==='message'||e.kind==='thought'))blocks.push({id:`${root}.working`,k:'shimmer',p:{text:'Working…'}})
  }
  if(w.error)blocks.push(txt(`${id}.error`,'',w.error,{tone:'error'}))
+ for(const message of queuedMessages??[]){
+  const key=`${id}.queued.${message.id}`
+  blocks.push({id:key,k:'card',p:{head:'Queued follow-up',tone:'info'},c:[md(`${key}.text`,message.task)]})
+ }
  return blocks
 }
 type ViewNode={id:string;k:string;p?:Record<string,any>;c?:ViewNode[]}
