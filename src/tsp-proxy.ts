@@ -1,0 +1,926 @@
+import type {TrayWorkerSnapshot,WorkerStatus,WorkerView} from './types'
+import {createSocket} from 'node:dgram'
+import {appendFileSync,existsSync} from 'node:fs'
+import {dirname,posix,resolve,win32} from 'node:path'
+import {fileURLToPath} from 'node:url'
+import {defaultBrokerPath} from './mcp-server'
+
+const ST='\x1b\\'
+const INPUT_OSC='\x1b]877;tsp;',INPUT_APC='\x1b_tsp;'
+const PASTE_START='\x1b[200~',PASTE_END='\x1b[201~'
+const win32Navigation:Record<number,string>={35:'\x1b[F',36:'\x1b[H',37:'\x1b[D',39:'\x1b[C',46:'\x1b[3~'}
+function workerKeyText(key:string){
+ const win32=key.match(/^\x1b\[(\d+);\d+;(\d+);([01]);(\d+);\d+_$/)
+ const kitty=key.match(/^\x1b\[(\d+)(?:;(\d+))?u$/)
+ if(!win32&&!kitty)return key
+ if(win32?.[3]==='0')return ''
+ const code=Number(win32?.[2]??kitty?.[1])
+ const mod=win32?Number(win32[4]):Number(kitty?.[2]??1)-1
+ const controlled=win32?!!(mod&12):!!(mod&4)
+ const modified=win32?!!(mod&31):!!(mod&7)
+ const textModifiers=win32?!(mod&15):!(mod&6)
+ if(code===13||win32?.[1]==='13')return modified?'\n':'\r'
+ if(controlled&&(code===99||code===67))return '\x03'
+ if(controlled&&(code===117||code===85))return '\x15'
+ if(win32&&!code)return win32Navigation[Number(win32[1])]??''
+ if(code&&code<=0x10ffff&&(textModifiers||code<32))return String.fromCodePoint(code)
+ return ''
+}
+export function apc(verb:string,body:any){return `\x1b_tsp;${verb};${JSON.stringify(body)}${ST}`}
+export function trayFrame(s:number,ops:any[]){
+ const body=JSON.stringify({sf:'acp',s,ops})
+ if(Buffer.byteLength(body)<=65_500)return `\x1b_tsp;f;${body}${ST}`
+ let frames='',start=0
+ while(start<body.length){
+  let end=Math.min(start+16_000,body.length)
+  if(/[\uD800-\uDBFF]/.test(body[end-1]))end--
+  // A continuation must not begin with text Tern could parse as a parameter.
+  end+=body.slice(end,end+16_000).match(/^[a-z0-9_-]+(?==)/i)?.[0].length??0
+  frames+=`\x1b_tsp;f;c=orch${s};${end<body.length?'m=1;':''}${body.slice(start,end)}${ST}`
+  start=end
+ }
+ return frames
+}
+const rank:Record<WorkerStatus,number>={failed:0,running:1,queued:1,done:2,stopped:3}
+function txt(id:string,role:string,text:string,extra:any={}){return{id,k:'text',p:{role,text,...extra}}}
+function row(id:string,role:string,c:any[],p:any={}){return{id,k:'row',p:{role,...p},c}}
+function col(id:string,role:string,c:any[],p:any={}){return{id,k:'col',p:{role,...p},c}}
+function btn(id:string,text:string,click:string){return{id,k:'button',p:{text,actions:{click}}}}
+function modelLine(w:TrayWorkerSnapshot){return[w.model,w.effort].filter(Boolean).join(' · ')}
+function oneLine(text:string){return text.replace(/\s+/g,' ').trim()}
+function receiptNode(id:string,match:RegExpMatchArray,worker:TrayWorkerSnapshot|undefined,hidden:boolean):ViewNode{
+ const [,workerId,outcome,body]=match
+ const status=outcome==='failed'||outcome==='stopped'?outcome:'done'
+ const verb=outcome==='asks'?'asked':status==='done'?'finished':status
+ const glyph={done:'✓',failed:'▲',stopped:'■'}[status]
+ const meta=worker?[worker.model,`${(worker.elapsedMs/1000).toFixed(1)}s`,`${worker.toolCount} ${worker.toolCount===1?'tool':'tools'}`].filter(Boolean).join(' · '):''
+ const details=body.split(/\s+(?:Only call read_worker|Use (?:read_worker|reply_to_worker))\(/,1)[0]
+ const subject=details.match(/^:\s*(.+?)(?:\.(?:\s|$)|$)/s)?.[1]
+ const parsedLine=details.replace(/^ dispatch \S+ without report_done\.\s*|^[.:]\s*/,'')
+ return col(id,'omp.fleet.receipt',[
+  row(id+'.head','omp.fleet.receipt.head',[
+   txt(id+'.glyph','omp.fleet.receipt.glyph',glyph),
+   txt(id+'.name','omp.fleet.receipt.name',worker?.name??workerId),
+   txt(id+'.verb','omp.fleet.receipt.verb',verb),
+   ...(meta?[txt(id+'.meta','omp.fleet.receipt.meta',meta)]:[]),
+  ]),
+  txt(id+'.line','omp.fleet.receipt.line',oneLine((outcome==='asks'?parsedLine:subject)||worker?.summary||parsedLine)),
+  row(id+'.acts','omp.fleet.receipt.acts',[btn(id+'.open','Open','tray.open='+workerId)]),
+ ],{ref:workerId,status,hidden})
+}
+function splitToolVerb(text:string){
+ const [verb,...words]=oneLine(text).replace(/^tern-orchestration:\s*/i,'').split(' ')
+ return{verb,rest:words.join(' ')}
+}
+function isLive(status:WorkerStatus){return status==='running'||status==='queued'}
+function trayTime(id:string,w:TrayWorkerSnapshot){
+ return{id,k:'elapsed',p:{role:'omp.tray.time',format:'short',...(isLive(w.status)?{age:w.elapsedMs}:{stopped:w.elapsedMs})}}
+}
+const trayName=(id:string,name:string)=>txt(id,'omp.tray.name',oneLine(name),{wrap:'none'})
+function eventRows(w:TrayWorkerSnapshot){return w.events.slice(-8).map((e,i)=>row(`orch.tray.peek.ev.${w.id}.${i}`,'omp.tray.ev',[txt(`orch.tray.peek.ev.${w.id}.${i}.label`,'',`${e.label}${e.target?' '+e.target:''}`)],{state:e.state}))}
+function peekNode(w:TrayWorkerSnapshot){
+ return col('orch.tray.peek','omp.tray.peek',[
+  row('orch.tray.peek.head','omp.tray.peek.head',[
+   txt('orch.tray.peek.dot','omp.tray.dot','●'),trayName('orch.tray.peek.name',w.name),
+   txt('orch.tray.peek.meta','omp.tray.peek.meta',modelLine(w)),trayTime('orch.tray.peek.time',w),
+   btn('orch.tray.peek.open','Open',`tray.open=${w.id}`),btn('orch.tray.peek.stop','Stop',`tray.stop=${w.id}`),btn('orch.tray.peek.close','Close','tray.peek=')
+  ]),
+  txt('orch.tray.peek.task','omp.tray.peek.task',w.task),
+  col('orch.tray.peek.tail','omp.tray.tail',eventRows(w)),
+  txt('orch.tray.peek.out','omp.tray.out',w.summary??w.output??'')
+ ],{ref:w.id})
+}
+function card(w:TrayWorkerSnapshot){
+ const head:ViewNode[]=[txt(`${w.id}.dot`,'omp.tray.dot','●'),trayName(`${w.id}.name`,w.name),trayTime(`${w.id}.time`,w)]
+ if(w.toolCount)head.push(row(`${w.id}.tools`,'omp.tray.tools',[txt(`${w.id}.tc`,'',`/${w.toolCount}`),{id:`${w.id}.gear`,k:'icon',p:{name:'gear'}}]))
+ const {verb,rest}=splitToolVerb(w.doing??'')
+ const spans=verb?[{t:rest?`${verb} `:verb,s:'strong'},...(rest?[{t:rest}]:[])]:undefined
+ const c=[row(`${w.id}.head`,'omp.tray.head',head),txt(`${w.id}.doing`,'omp.tray.doing',oneLine(w.summary??w.task),{spans,wrap:'none'}),row(`${w.id}.meta`,'omp.tray.meta',[txt(`${w.id}.model`,'omp.tray.model',modelLine(w)),txt(`${w.id}.stats`,'omp.tray.stats',w.stats??'')])]
+ if(w.status==='failed')c.push(txt(`${w.id}.why`,'omp.tray.why',w.error??'failed'),row(`${w.id}.acts`,'omp.tray.acts',[btn(`${w.id}.result`,'Result',`tray.thread=${w.id}`)]))
+ return{id:`orch.tray.${w.id}`,k:'col',p:{role:'omp.tray.card',item:'agent',ref:w.id,status:w.status,look:true},c}
+}
+export function trayNode(workers:TrayWorkerSnapshot[],peekRef:string|null=null,viewingWorker=false,focus=0){
+ const ws=[...workers].sort((a,b)=>rank[a.status]-rank[b.status]||a.id.localeCompare(b.id))
+ const node=col('orch.tray','omp.tray',ws.map(card),{quiet:!viewingWorker&&!ws.some(w=>['queued','running','failed'].includes(w.status)),hidden:ws.length===0,peek:peekRef??undefined,focus})
+ const peek=peekRef?ws.find(w=>w.id===peekRef):undefined
+ if(peek)node.c.push(peekNode(peek))
+ return node
+}
+function textNode(id:string,k:'md'|'code',text:string){return{id,k,p:{text}}}
+function md(id:string,text:string){return textNode(id,'md',text)}
+const agentStatus:Record<WorkerStatus,string>={queued:'pending',running:'running',done:'done',failed:'failed',stopped:'aborted'}
+const thinking:Record<string,string>={xhigh:'thinkingXhigh',high:'thinkingHigh',medium:'thinkingMedium',low:'thinkingLow',minimal:'thinkingMinimal'}
+function inlineAgentNode(w:TrayWorkerSnapshot,age:number|undefined,hidden:boolean):ViewNode{
+ const id=`orch.agent.${w.id}`,task=oneLine(w.task)
+ const {verb,rest}=splitToolVerb(w.doing??'')
+ return{id,k:'agent',p:{
+  name:w.name,agent:(w as any).agent||'codex',badges:[...(w.mode?[{text:w.mode}]:[]),{text:'background'}],
+  task:task.length<=120?task:`${task.slice(0,119).replace(/[\uD800-\uDBFF]$/,'')}…`,
+  status:agentStatus[w.status],model:w.model,thinking:w.effort?thinking[w.effort]:undefined,
+  stats:{
+   tools:w.toolCount>0?w.toolCount:undefined,
+   context:w.contextPct!=null?Math.min(1,Math.max(0,w.contextPct/100)):undefined,
+   tokens:w.contextPct==null?w.tokens:undefined,
+   ...(isLive(w.status)?{age:age??w.elapsedMs}:{took:w.elapsedMs})
+  },
+  tool:w.status==='running'&&verb?{name:verb,intent:rest}:undefined,
+  collapsible:true,collapsed:true,hidden
+ },c:[md(`${id}.body`,w.summary&&w.status!=='running'?w.summary:w.task),
+  row(`${id}.acts`,'omp.agent.acts',[btn(`${id}.open`,'Open chat',`tray.open=${w.id}`)])]}
+}
+function composerFocus(workerId:string){
+ const exit=btn('orch.composer.exit','Back to Main','orch.exit_worker')
+ return row('orch.composer.focus','omp.composer.focus',[
+  txt('orch.composer.agent','omp.composer.agent',workerId),
+  {...exit,p:{...exit.p,role:'omp.composer.exit',composerPart:'exit'}}
+ ])
+}
+type WorkerDraft={text:string;cursor:number}
+function workerComposer(w:TrayWorkerSnapshot,draft:WorkerDraft):ViewNode{
+ const running=isLive(w.status)
+ return {id:'dock.composer',k:'col',c:[
+  row('orch.worker.line','omp.composer.line',[{id:'orch.worker.input',k:'editor',p:{
+   ...draft,maxLines:8,readonly:false,sendable:false,
+   placeholder:running?`Steer ${w.name} (interrupts turn) · Enter send · Esc stop`:`Message ${w.name} (same session) · Enter send · Esc Main`
+  }}],{composerPart:'fold-row'}),
+  row('orch.worker.bar','omp.composer.bar',[
+   txt('orch.worker.status','',[w.name,modelLine(w),w.status].filter(Boolean).join(' · '),{tone:'muted'}),
+   btn('orch.worker.send','Send','orch.worker_send'),
+   ...(running?[btn('orch.worker.stop','Stop',`tray.stop=${w.id}`)]:[]),
+   btn('orch.worker.main','Main','orch.exit_worker')
+  ],{composerPart:'bar'})
+ ]}
+}
+function workerChatBlocks({worker:w,dispatches,tools,transcript}:WorkerView):ViewNode[]{
+ const id=`orch.chat.${w.id}`,running=w.status==='running'||w.status==='queued'
+ const age=Math.max(0,(w.settledAt??Date.now())-(w.startedAt??w.createdAt))
+ const badgeTone={queued:'pending',running:'info',done:'success',failed:'error',stopped:'warning'}[w.status]
+ const blocks:ViewNode[]=[col(`${id}.status`,'omp.status-block',[
+  row(`${id}.head`,'',[
+   txt(`${id}.name`,'',w.name,{tone:'accent'}),
+   {id:`${id}.badge`,k:'badge',p:{text:w.status,tone:badgeTone}},
+   btn(`${id}.back`,'Back to Main','orch.exit_worker'),
+   running?btn(`${id}.stop`,'Stop',`tray.stop=${w.id}`):btn(`${id}.dismiss`,'Dismiss',`tray.dismiss=${w.id}`)
+  ],{gap:'sm'}),
+  txt(`${id}.meta`,'',[w.executedModel??w.model,w.executedEffort??w.effort,w.mode].filter(Boolean).join(' · '),{tone:'muted'}),
+  row(`${id}.stats`,'',[
+   {id:`${id}.elapsed`,k:'elapsed',p:running?{age}:{stopped:age}},
+   txt(`${id}.usage`,'',[`${w.toolCount} ${w.toolCount===1?'tool':'tools'}`,
+    w.tokens!=null?`${w.tokens.toLocaleString()} tokens`:undefined,
+    w.contextPct!=null?`${Math.round(w.contextPct)}% context`:undefined].filter(Boolean).join(' · '),{tone:'muted'})
+  ],{gap:'sm'})
+ ],{gap:'xs'})]
+ for(const [index,d] of dispatches.entries()){
+  const root=`${id}.${d.id}`
+  blocks.push(col(`${root}.prompt`,'omp.user',[
+   {id:`${root}.bubble`,k:'card',p:{head:d.followUpOf?'Follow-up':'Dispatched Task',tone:'user'},c:[md(`${root}.task`,d.task)]}
+  ],{chatPart:'prompt'}))
+  const entries=transcript.filter(e=>e.dispatchId===d.id)
+  const timeline:{time:number;node:ViewNode;thought?:ViewNode}[]=[]
+  for(const e of tools.filter(e=>e.dispatchId===d.id)){
+   const key=`${root}.tool.${e.id}`
+   timeline.push({time:e.t0,node:{id:key,k:'tool',p:{title:e.label||'Tool',
+    target:e.target&&!e.label.includes(e.target)?e.target:undefined,
+    status:e.state==='run'?'running':e.state==='err'?'error':'done',collapsible:true,collapsed:true,took:Math.max(0,(e.t1??e.t0)-e.t0)},
+    c:e.output?[textNode(`${key}.output`,'code',e.output)]:[]}})
+  }
+  for(const [i,e] of entries.entries()){
+   const key=`${root}.entry.${e.id??i}`
+   if(e.kind==='thought'){
+    const thought={id:`${key}.thought`,k:'section',p:{role:'omp.thinking',chatPart:'thought',head:'Thought',collapsible:true,collapsed:true,took:0},c:[md(`${key}.text`,e.text)]}
+    timeline.push({time:e.createdAt,node:col(key,'omp.assistant',[thought],{chatPart:'reply'}),thought})
+   }else if(e.kind==='message')timeline.push({time:e.createdAt,node:col(key,'omp.assistant',[md(`${key}.text`,e.text)],{chatPart:'reply'})})
+   else if(e.kind!=='report')timeline.push({time:e.createdAt,node:md(key,e.text)})
+  }
+  timeline.sort((a,b)=>a.time-b.time)
+  for(const [i,{time,node,thought}] of timeline.entries()){
+   if(thought?.p)thought.p.took=Math.max(0,(timeline[i+1]?.time??d.finishedAt??time)-time)
+   blocks.push(node)
+  }
+  const latest=index===dispatches.length-1
+  if(latest&&w.output&&!entries.some(e=>e.kind==='message'))blocks.push(col(`${root}.reply`,'omp.assistant',[md(`${root}.output`,w.output)],{chatPart:'reply'}))
+  const report=entries.filter(e=>e.kind==='report').at(-1)
+  if(d.reported||report||(latest&&w.summary)){
+   const files=report?.report?.files_modified??(latest?w.filesModified:[])
+   const path=report?.report?.report_path??(latest?w.reportPath:undefined)
+   const body=[md(`${root}.summary`,report?.text??(latest?w.summary??'':''))]
+   if(files.length)body.push(textNode(`${root}.files`,'code',['Files modified',...files].join('\n')))
+   if(path)body.push(textNode(`${root}.reportPath`,'code',`Report file\n${path}`))
+   blocks.push({id:`${root}.report`,k:'card',p:{head:`Report · ${d.status}`,tone:d.status==='done'?'success':'error'},c:body})
+  }
+  if(latest&&running&&!entries.some(e=>e.kind==='message'||e.kind==='thought'))blocks.push({id:`${root}.working`,k:'shimmer',p:{text:'Working…'}})
+ }
+ if(w.error)blocks.push(txt(`${id}.error`,'',w.error,{tone:'error'}))
+ return blocks
+}
+type ViewNode={id:string;k:string;p?:Record<string,any>;c?:ViewNode[]}
+function updateView(ops:any[],before:ViewNode,after:ViewNode){
+ const props:Record<string,any>={}
+ const oldProps=before.p??{},newProps=after.p??{}
+ if(after.k==='elapsed'&&newProps.role==='omp.tray.time'&&oldProps.age!=null&&newProps.age!=null)newProps.age=oldProps.age
+ for(const key of new Set([...Object.keys(oldProps),...Object.keys(newProps)])){
+  if(JSON.stringify(oldProps[key])===JSON.stringify(newProps[key]))continue
+  if(key==='text'&&after.k==='md'&&typeof oldProps.text==='string'&&newProps.text?.startsWith(oldProps.text)){
+   ops.push(['text',after.id,'append',newProps.text.slice(oldProps.text.length)])
+  }else props[key]=newProps[key]??null
+ }
+ if(Object.keys(props).length)ops.push(['set',after.id,props])
+ updateChildren(ops,after.id,before.c??[],after.c??[])
+}
+function updateChildren(ops:any[],parentId:string,before:ViewNode[],children:ViewNode[],anchor:string|null=null){
+ const oldChildren=new Map(before.map(node=>[node.id,node])),ids=new Set(children.map(node=>node.id))
+ for(const id of oldChildren.keys())if(!ids.has(id))ops.push(['del',id])
+ for(let i=children.length-1;i>=0;i--){
+  const node=children[i],old=oldChildren.get(node.id)
+  if(old)updateView(ops,old,node)
+  else ops.push(['add',node.id,parentId,anchor,node])
+  anchor=node.id
+ }
+}
+export function tapeNode(workers:TrayWorkerSnapshot[]){
+ const times=workers.flatMap(w=>w.events.flatMap(e=>[e.t0,e.t1])).filter((x):x is number=>!!x)
+ const start=times.length?Math.min(...times):Date.now(),nowMs=Date.now()
+ return{id:'orch.overlay.tape',k:'overlay',p:{role:'omp.overlay.tape',size:'full',modal:true},c:[col('orch.tape','omp.tape',workers.map(w=>({id:`orch.tape.${w.id}`,k:'col',p:{role:'omp.tape.lane',ref:w.id,name:w.name,kind:'agent',status:w.status,meta:modelLine(w)},c:w.events.map((e,i)=>({id:`orch.tape.${w.id}.${e.id??i}`,k:'row',p:{role:'omp.tape.span',t0:e.t0,t1:e.t1,state:e.state,label:e.label}}))})),{start,now:nowMs,follow:true})]}
+}
+type SendMode='interrupt'|'queue'
+export interface TspEvents{workers():TrayWorkerSnapshot[];workerView?(id:string):Promise<WorkerView|undefined>;sendWorker?(id:string,text:string,mode:SendMode):void;action(act:string,value?:string):void;resize?(cols:number,rows:number):void;traceAction?(action:string,id:string):void}
+function needsAttention(status:unknown){return status==='error'||status==='ask'}
+type ToolCandidate={id:string;parentId:string;kind:string;text:string;status?:string;textId?:string;delegate?:boolean;workerId?:string;hidden?:boolean}
+type InlineAgent={toolNodeId:string;parentId:string;mounted?:ViewNode}
+type WakePrompt={texts:Map<string,string>;receipts:ViewNode[];hidden:boolean}
+export class TspProxy{
+ outBuf='';inApc=false;composerSeen=false;childLastS=0;outS=0;outToChildS=new Map<number,number>();injectedS=new Set<number>();trayActive=false;dirty=false;peekRef:string|null=null
+ private mainChildIds=new Set<string>()
+ private hiddenMainIds=new Set<string>()
+ private nodeParent=new Map<string,string>()
+ private toolCandidates=new Map<string,ToolCandidate>()
+ private inlineAgents=new Map<string,InlineAgent>()
+ private wakePrompts=new Map<string,WakePrompt>()
+ private userToolRows=new Set<string>()
+ private composerControls=new Map<string,boolean>()
+ private trayFocus=0
+ private tray?:ViewNode
+ private tapeOpen=false
+ private viewingWorkerId:string|null=null
+ private workerChat:ViewNode[]=[]
+ private workerViewIds:string[]=[]
+ private workerComposer?:ViewNode
+ private workerDrafts=new Map<string,WorkerDraft>()
+ private workerRequest?:{id:string;fetching:boolean;dirty:boolean}
+ private pendingView?:WorkerView
+ private pendingExit=false
+ private childDecoder=new TextDecoder()
+ private inputDecoder=new TextDecoder('utf-8',{ignoreBOM:true})
+ private inputBuf=''
+ private localInputPending=false
+ private fetchedAt:number|undefined
+ constructor(private events:TspEvents,private writeInjected:(s:string)=>void){}
+ output(chunk:Uint8Array):Uint8Array{
+  this.outBuf+=this.childDecoder.decode(chunk,{stream:true})
+  let out=''
+  for(;;){
+   const at=this.outBuf.indexOf('_tsp;')
+   if(at<0){
+    let keep=0
+    if(this.outBuf.endsWith(''))keep=1
+    out+=this.outBuf.slice(0,this.outBuf.length-keep)
+    this.outBuf=this.outBuf.slice(this.outBuf.length-keep)
+    break
+   }
+   if(at>0){out+=this.outBuf.slice(0,at);this.outBuf=this.outBuf.slice(at)}
+   const end=this.outBuf.indexOf(ST,7)
+   if(end<0)break
+   const frame=this.outBuf.slice(0,end+2);this.outBuf=this.outBuf.slice(end+2)
+   out+=this.rewriteOutputFrame(frame)
+  }
+  this.inApc=this.outBuf.startsWith('_tsp;')
+  this.flushWorkerChat()
+  this.flushTray()
+  return Buffer.from(out.replaceAll('[c',''))
+ }
+ private nextOutS(childS?:number){
+  if(childS!==undefined&&childS>this.outS)this.outS=childS
+  else this.outS++
+  return this.outS
+ }
+ private rewriteOutputFrame(frame:string){
+  const semi=frame.indexOf(';',6),verb=frame.slice(6,semi)
+  if(verb!=='f')return frame
+  try{
+   const j=JSON.parse(frame.slice(semi+1,-2));if(j.sf!=='acp')return frame
+   const childS=typeof j.s==='number'?j.s:0
+   this.childLastS=Math.max(this.childLastS,childS)
+   const assigned=this.nextOutS(childS)
+   if(assigned!==j.s)j.s=assigned
+   this.outToChildS.set(assigned,childS)
+   if(this.outToChildS.size>256){for(const k of [...this.outToChildS.keys()].slice(0,128)){this.outToChildS.delete(k);this.injectedS.delete(k)}}
+   this.trackChildOps(j.ops??[])
+   return `_tsp;${verb};${JSON.stringify(j)}${ST}`
+  }catch{return frame}
+ }
+ private enclosingTool(id:string){
+  let card:ToolCandidate|undefined
+  for(let node:string|undefined=id;node&&node!=='main';node=this.nodeParent.get(node)){
+   const tool=this.toolCandidates.get(node)
+   if(tool?.kind==='tool'||tool?.delegate)return tool
+   card??=tool
+  }
+  return card
+ }
+ private trackToolText(id:string,text:string,mode?:'append'|'replace'){
+  const tool=this.enclosingTool(id)
+  if(!tool||tool.hidden)return
+  const input=mode==='append'&&tool.textId===id?tool.text+text:text
+  if(mode){tool.text=input.slice(-128);tool.textId=id}
+  tool.delegate||=/\bdelegate_task\b/.test(input)
+  const worker=input.match(/\bworker_id["\\]*\s*[:=]\s*["\\\s]*(w_[a-f0-9]+)\b/)?.[1]
+  tool.workerId=worker??tool.workerId??input.match(/\bw_[a-f0-9]{16}\b/)?.[0]
+ }
+ private trackToolProps(id:string,{text,...props}:Record<string,unknown>){
+  if(Object.keys(props).length)this.trackToolText(id,JSON.stringify(props))
+  if(typeof text==='string')this.trackToolText(id,text,'replace')
+ }
+ private underMain(id:string){
+  for(let parent:string|undefined=id;parent;parent=this.nodeParent.get(parent))if(parent==='main')return true
+  return false
+ }
+ private wakeRoot(id:string){
+  for(let node:string|undefined=id;node&&node!=='main';node=this.nodeParent.get(node)){
+   if(this.userToolRows.has(node))return
+   if(this.wakePrompts.has(node))return node
+  }
+ }
+ private trackWakeText(id:string,text:string|null,changed:Set<string>,append=false){
+  const root=this.wakeRoot(id)
+  if(!root)return
+  const {texts}=this.wakePrompts.get(root)!
+  if(text===null){if(!texts.delete(id))return}
+  else texts.set(id,append?(texts.get(id)??'')+text:text)
+  changed.add(root)
+ }
+ private wakeReceiptOps(ops:any[],changed:Set<string>){
+  for(const root of changed){
+   const prompt=this.wakePrompts.get(root)
+   if(!prompt)continue
+   const blocks=[...prompt.texts.values()].join('').trim().split(/\r?\n\r?\n---\r?\n\r?\n/)
+   const wakes=blocks.map(block=>block.match(/^Worker (w_[a-f0-9]+) (done|failed|stopped|finished|asks)\b([\s\S]*)$/))
+   const receipts=wakes[0]?wakes.flatMap((wake,i)=>wake?[receiptNode(
+    'orch.receipt.'+root+'.'+i,wake,this.events.workers().find(w=>w.id===wake[1]),!!this.viewingWorkerId
+   )]:[]):[]
+   if(receipts.length){
+    if(!prompt.receipts.length)ops.push(['set',root,{hidden:true}])
+    this.hiddenMainIds.add(root)
+   }else if(prompt.receipts.length){
+    if(!prompt.hidden)this.hiddenMainIds.delete(root)
+    ops.push(['set',root,{hidden:prompt.hidden||!!this.viewingWorkerId}])
+   }
+   updateChildren(ops,'main',prompt.receipts,receipts,root)
+   prompt.receipts=receipts
+  }
+ }
+ private trackMainTree(node:ViewNode,parentId:string,foldTools:boolean,changedWakes:Set<string>){
+  if(node.id.startsWith('orch.')||(parentId!=='main'&&!this.nodeParent.has(parentId)))return
+  this.nodeParent.set(node.id,parentId)
+  if(node.p?.role==='omp.user.tools')this.userToolRows.add(node.id)
+  if(typeof node.p?.text==='string')this.trackWakeText(node.id,node.p.text,changedWakes)
+  if(node.k==='tool'||node.k==='card'||node.p?.role?.startsWith?.('omp.tool.')||node.p?.title==='call_mcp_tool'){
+   this.toolCandidates.set(node.id,{id:node.id,parentId,kind:node.k,text:'',status:node.p?.status})
+  }
+  if(node.p)this.trackToolProps(node.id,node.p)
+  if(foldTools&&node.k==='tool'&&!needsAttention(node.p?.status)&&this.underMain(node.id)){
+   const {preview:_preview,...rest}=node.p??{}
+   node.p={...rest,collapsible:true,collapsed:true}
+  }
+  for(const child of node.c??[])this.trackMainTree(child,node.id,foldTools,changedWakes)
+ }
+ private forgetMainTree(id:string,ops:any[],changedWakes:Set<string>){
+  const removed=new Set<string>([id])
+  for(const node of this.nodeParent.keys()){
+   for(let parent=this.nodeParent.get(node);parent;parent=this.nodeParent.get(parent)){
+    if(removed.has(parent)){removed.add(node);break}
+   }
+  }
+  for(const [workerId,agent] of this.inlineAgents){
+   if(!removed.has(agent.toolNodeId))continue
+   if(agent.mounted&&!removed.has(agent.parentId))ops.push(['del',agent.mounted.id])
+   this.inlineAgents.delete(workerId)
+  }
+  for(const node of removed){
+   const prompt=this.wakePrompts.get(node)
+   if(prompt){
+    for(const receipt of prompt.receipts)ops.push(['del',receipt.id])
+    this.wakePrompts.delete(node)
+   }else this.trackWakeText(node,null,changedWakes)
+  }
+  for(const node of removed){
+   this.nodeParent.delete(node);this.toolCandidates.delete(node);this.userToolRows.delete(node)
+  }
+ }
+ private inlineAgentOps(workers=this.events.workers()){
+  const ops:any[]=[],byId=new Map(workers.map(w=>[w.id,w]))
+  for(const tool of this.toolCandidates.values()){
+   const workerId=tool.workerId
+   if(tool.hidden||!tool.delegate||!workerId||(!byId.has(workerId)&&workerId.length!==18))continue
+   tool.hidden=true
+   if(tool.parentId==='main')this.hiddenMainIds.add(tool.id)
+   ops.push(['set',tool.id,{hidden:true}])
+   if(!this.inlineAgents.has(workerId))this.inlineAgents.set(workerId,{toolNodeId:tool.id,parentId:tool.parentId})
+  }
+  for(const [id,agent] of this.inlineAgents){
+   const worker=byId.get(id),before=agent.mounted,hidden=!!this.viewingWorkerId
+   const node=worker?inlineAgentNode(worker,before?.p?.stats.age,hidden):before&&{...before,p:{...before.p,hidden}}
+   if(!node)continue
+   if(before)updateView(ops,before,node)
+   else ops.push(['add',node.id,agent.parentId,agent.toolNodeId,node])
+   agent.mounted=node
+  }
+  return ops
+ }
+ private trackChildOps(ops:any[]){
+  const hide=new Set<string>(),changedWakes=new Set<string>(),foldTools=process.env.TERN_ORCH_FOLD_TOOLS!=='0'
+  const add=(id:string,node:ViewNode|undefined)=>{
+   if(id.startsWith('orch.'))return
+   this.mainChildIds.add(id)
+   const hidden=!!node?.p?.hidden
+   if(hidden)this.hiddenMainIds.add(id)
+   else this.hiddenMainIds.delete(id)
+   const {role,chatPart}=node?.p??{}
+   if(role==='omp.user'||chatPart==='prompt'||(role!=='omp.assistant'&&!chatPart&&node?.k!=='tool')){
+    this.wakePrompts.set(id,{texts:new Map(),receipts:[],hidden})
+   }
+   hide.add(id)
+  }
+  for(const operation of ops.splice(0)){
+   ops.push(operation)
+   const [op,id,parent,value,node]=operation
+   if(op==='add'){
+    if(id==='main'){
+     this.wakePrompts.clear();changedWakes.clear()
+     this.forgetMainTree('main',ops,changedWakes)
+     this.mainChildIds.clear();this.hiddenMainIds.clear()
+     for(const child of node?.c??[]){add(child.id,child);this.trackMainTree(child,'main',foldTools,changedWakes)}
+    }else if(parent==='main')add(id,node)
+    if(node)this.trackMainTree(node,parent,foldTools,changedWakes)
+    if(id==='dock'){this.tray=undefined;this.trayActive=false;this.composerSeen=false}
+    const composer=id==='dock.composer'?node:id==='dock'?node?.c?.find((child:any)=>child.id==='dock.composer'):undefined
+    if(composer){
+     this.composerSeen=true;this.composerControls.clear()
+     for(const child of composer.c??[])if(child.id==='dock.composer.line'||child.id==='dock.composer.bar'){
+      this.composerControls.set(child.id,!!child.p?.hidden);hide.add(child.id)
+     }
+    }
+    if(parent==='dock.composer'&&(id==='dock.composer.line'||id==='dock.composer.bar')){
+     this.composerControls.set(id,!!node?.p?.hidden);hide.add(id)
+    }
+   }else if(op==='del'){
+    if(id==='main'){this.wakePrompts.clear();changedWakes.clear()}
+    if(id==='main'||this.nodeParent.has(id))this.forgetMainTree(id,ops,changedWakes)
+    this.mainChildIds.delete(id);this.hiddenMainIds.delete(id);hide.delete(id)
+    if(id==='main'){this.mainChildIds.clear();this.hiddenMainIds.clear();hide.clear()}
+    if(id==='dock'){this.tray=undefined;this.trayActive=false;this.composerSeen=false}
+    this.composerControls.delete(id)
+   }else if(op==='move'){
+    const candidate=this.toolCandidates.get(id)
+    if(this.nodeParent.has(id))this.nodeParent.set(id,parent)
+    if(candidate){
+     candidate.parentId=parent
+     const agent=candidate.workerId&&this.inlineAgents.get(candidate.workerId)
+     if(agent&&agent.toolNodeId===id){
+      agent.parentId=parent
+      if(agent.mounted)ops.push(['move',agent.mounted.id,parent,id])
+     }
+    }
+    if(parent==='main'&&!this.mainChildIds.has(id))add(id,undefined)
+    else if(parent!=='main'&&this.mainChildIds.delete(id)){
+     const prompt=this.wakePrompts.get(id)
+     if(prompt)for(const receipt of prompt.receipts)ops.push(['del',receipt.id])
+     if(this.viewingWorkerId||prompt?.receipts.length)ops.push(['set',id,{hidden:prompt?.hidden??this.hiddenMainIds.has(id)}])
+     this.wakePrompts.delete(id)
+     this.hiddenMainIds.delete(id);hide.delete(id)
+    }else if(parent==='main'){
+     for(const receipt of this.wakePrompts.get(id)?.receipts??[])ops.push(['move',receipt.id,'main',id])
+    }
+   }else if(op==='set'&&this.mainChildIds.has(id)&&parent&&'hidden'in parent){
+    const prompt=this.wakePrompts.get(id)
+    if(prompt)prompt.hidden=!!parent.hidden
+    if(parent.hidden||prompt?.receipts.length)this.hiddenMainIds.add(id)
+    else this.hiddenMainIds.delete(id)
+    hide.add(id)
+   }else if(op==='set'&&this.composerControls.has(id)&&parent&&'hidden'in parent){
+    this.composerControls.set(id,!!parent.hidden);hide.add(id)
+   }
+   if(op==='set'&&parent){
+    const candidate=this.toolCandidates.get(id)
+    this.trackToolProps(id,parent)
+    if('text'in parent)this.trackWakeText(id,typeof parent.text==='string'?parent.text:null,changedWakes)
+    if(candidate?.kind==='tool'){
+     const nextStatus='status'in parent?parent.status:candidate.status
+     if(foldTools&&this.underMain(id)){
+      if(!needsAttention(nextStatus)){
+       if('preview'in parent)parent.preview=null
+       if(parent.collapsed===false)parent.collapsed=true
+      }else if(candidate.status!==nextStatus)parent.collapsed=false
+     }
+     candidate.status=typeof nextStatus==='string'?nextStatus:undefined
+    }
+    if(candidate?.hidden&&'hidden'in parent)ops.push(['set',id,{hidden:true}])
+   }else if(op==='text'&&typeof value==='string'){
+    this.trackToolText(id,value,parent==='append'?'append':'replace')
+    this.trackWakeText(id,value,changedWakes,parent==='append')
+   }
+   if(this.mainChildIds.has(id)&&this.toolCandidates.get(id)?.hidden)this.hiddenMainIds.add(id)
+  }
+  for(const id of hide)if(this.viewingWorkerId||this.wakePrompts.get(id)?.receipts.length)ops.push(['set',id,{hidden:true}])
+  this.wakeReceiptOps(ops,changedWakes)
+  ops.push(...this.inlineAgentOps())
+ }
+ private receiptVisibilityOps(hidden:boolean){
+  const ops:any[]=[]
+  for(const {receipts} of this.wakePrompts.values())for(const receipt of receipts){
+   receipt.p!.hidden=hidden
+   ops.push(['set',receipt.id,{hidden}])
+  }
+  return ops
+ }
+ injectS(){
+  const s=this.nextOutS()
+  this.injectedS.add(s)
+  if(this.injectedS.size>256)this.injectedS.delete(this.injectedS.values().next().value!)
+  return s
+ }
+ workersUpdated(){
+  this.fetchedAt=Date.now()
+  const requested=this.workerRequest?.id
+  if(requested&&!this.events.workers().some(w=>w.id===requested))this.exitWorkerChat()
+  else{this.flushWorkerChat();this.refreshTray();if(requested)void this.refreshWorkerChat()}
+ }
+ refreshTray(){this.dirty=true;this.flushTray()}
+ private flushTray(){
+  if(this.inApc||(!this.dirty&&(!this.composerSeen||this.trayActive)))return
+  this.dirty=false
+  const ops=this.inlineAgentOps()
+  if(this.composerSeen){this.trayActive=true;ops.push(...this.trayOps())}
+  if(ops.length)this.writeInjected(trayFrame(this.injectS(),ops))
+ }
+ private trayOps(){
+  const elapsedSinceSnapshot=this.fetchedAt===undefined?0:Math.max(0,Date.now()-this.fetchedAt)
+  const workers=this.events.workers().map(w=>isLive(w.status)?{...w,elapsedMs:w.elapsedMs+elapsedSinceSnapshot}:w)
+  const tray=trayNode(workers,this.peekRef,!!this.viewingWorkerId,this.trayFocus)
+  const cards=(node:ViewNode)=>node.c?.filter(child=>child.id!=='orch.tray.peek').map(child=>child.id).join()
+  const ops:any[]=[]
+  if(this.tray&&cards(this.tray)===cards(tray))updateView(ops,this.tray,tray)
+  else{
+   if(this.tray)ops.push(['del','orch.tray'])
+   ops.push(['add','orch.tray','dock','dock.composer',tray])
+   if(workers.length){
+    const activityId='orch.hud.activity'
+    if(this.tray&&!this.tray.p?.hidden)ops.push(['move',activityId,'dock',tray.id])
+    else ops.push(['add',activityId,'dock',tray.id,row(activityId,'omp.hud.activity',[])])
+   }else if(this.tray&&!this.tray.p?.hidden)ops.push(['del','orch.hud.activity'])
+  }
+  this.tray=tray
+  return ops
+ }
+ openWorkerChat(id:string){
+  if(!this.events.workers().some(w=>w.id===id))return
+  if(this.workerRequest?.id!==id){this.workerRequest={id,fetching:false,dirty:false};this.pendingView=undefined}
+  this.pendingExit=false
+  this.flushWorkerChat()
+  return this.refreshWorkerChat()
+ }
+ workerDirty(id:string){if(this.workerRequest?.id===id)void this.refreshWorkerChat()}
+ private async refreshWorkerChat(){
+  const request=this.workerRequest
+  if(!request||!this.events.workerView)return
+  if(request.fetching){request.dirty=true;return}
+  request.fetching=true
+  try{
+   const view=await this.events.workerView(request.id)
+   if(view&&this.workerRequest===request){this.pendingView=view;this.flushWorkerChat()}
+  }finally{
+   request.fetching=false
+   if(request.dirty&&this.workerRequest===request){request.dirty=false;void this.refreshWorkerChat()}
+  }
+ }
+ exitWorkerChat(){
+  this.workerRequest=undefined
+  this.pendingView=undefined
+  this.pendingExit=true
+  this.flushWorkerChat()
+ }
+ private clearWorkerChat(ops:any[]){
+  for(const id of this.workerViewIds)ops.push(['del',id])
+  this.workerViewIds=[];this.workerChat=[]
+ }
+ private flushWorkerChat(){
+  if(this.inApc||!this.composerSeen)return
+  if(this.pendingExit){
+   this.pendingExit=false
+   if(this.viewingWorkerId){
+    this.viewingWorkerId=null;this.workerComposer=undefined;this.peekRef=null
+    const ops:any[]=[]
+    this.clearWorkerChat(ops)
+    const show=[...[...this.mainChildIds].map(id=>['set',id,{hidden:this.hiddenMainIds.has(id)}]),
+     ...[...this.composerControls].map(([id,hidden])=>['set',id,{hidden}])]
+    ops.push(['del','orch.composer.focus'],['del','orch.worker.line'],['del','orch.worker.bar'],
+     ...show,...this.receiptVisibilityOps(false),...this.inlineAgentOps(),...this.trayOps(),['focus','dock.composer.line.input'])
+    this.writeInjected(trayFrame(this.injectS(),ops))
+    this.dirty=false
+   }
+  }
+  if(!this.workerRequest)return
+  const worker=this.events.workers().find(w=>w.id===this.workerRequest?.id)
+  if(!worker)return
+  const ops:any[]=[],composer=workerComposer(worker,this.draft(worker.id))
+  if(this.viewingWorkerId!==worker.id){
+   if(this.viewingWorkerId){
+    this.clearWorkerChat(ops)
+    ops.push(['del','orch.composer.focus'],['del','orch.worker.line'],['del','orch.worker.bar'])
+   }
+   else{
+    for(const id of [...this.mainChildIds,...this.composerControls.keys()])ops.push(['set',id,{hidden:true}])
+    ops.push(...this.receiptVisibilityOps(true))
+   }
+   this.viewingWorkerId=worker.id;this.peekRef=null;this.trayFocus++
+   if(this.tapeOpen){ops.push(['del','orch.overlay.tape']);this.tapeOpen=false}
+   const anchor=this.composerControls.has('dock.composer.line')?'dock.composer.line':null
+   for(const node of [composerFocus(worker.id),...composer.c!])ops.push(['add',node.id,'dock.composer',anchor,node])
+   ops.push(...this.inlineAgentOps(),...this.trayOps(),['focus','orch.worker.input'])
+   this.dirty=false
+  }else if(this.workerComposer)updateView(ops,this.workerComposer,composer)
+  this.workerComposer=composer
+  if(this.pendingView){
+   const blocks=workerChatBlocks(this.pendingView)
+   updateChildren(ops,'main',this.workerChat,blocks)
+   this.workerChat=blocks
+   this.workerViewIds=blocks.map(node=>node.id)
+   this.pendingView=undefined
+  }
+  if(ops.length)this.writeInjected(trayFrame(this.injectS(),ops))
+ }
+ private draft(id:string):WorkerDraft{return this.workerDrafts.get(id)??{text:'',cursor:0}}
+ private setWorkerDraft(text:string,cursor:number){
+  if(!this.viewingWorkerId)return
+  const draft={text,cursor}
+  this.workerDrafts.set(this.viewingWorkerId,draft)
+  const editor=this.workerComposer?.c?.[0]?.c?.[0]
+  if(editor)editor.p={...editor.p,...draft}
+  this.writeInjected(trayFrame(this.injectS(),[['set','orch.worker.input',draft]]))
+ }
+ private editWorkerDraft(from:number,to:number,insert:string,cursor=from+insert.length){
+  const {text}=this.draft(this.viewingWorkerId!)
+  const next=text.slice(0,from)+insert+text.slice(to)
+  this.setWorkerDraft(next,Math.max(0,Math.min(cursor,next.length)))
+ }
+ private submitWorkerMessage(message:string){
+  const id=this.viewingWorkerId,task=message.trim()
+  if(!id||!task)return
+  const status=this.events.workers().find(w=>w.id===id)?.status
+  this.setWorkerDraft('',0)
+  this.events.sendWorker?.(id,task,status&&isLive(status)?'interrupt':'queue')
+ }
+ private workerKey(key:string){
+  const id=this.viewingWorkerId
+  if(!id||this.workerRequest?.id!==id)return
+  key=workerKeyText(key)
+  const {text,cursor}=this.draft(id)
+  const left=()=>Math.max(0,cursor-((text.codePointAt(cursor-2)??0)>0xffff?2:1))
+  const right=()=>Math.min(text.length,cursor+((text.codePointAt(cursor)??0)>0xffff?2:1))
+  switch(key){
+   case '\r':this.submitWorkerMessage(text);break
+   case '\x1b':
+   case '\x03':{
+    const status=this.events.workers().find(w=>w.id===id)?.status
+    if(status&&isLive(status))this.events.action('tray.stop',id)
+    else if(text||key==='\x03')this.setWorkerDraft('',0)
+    else this.exitWorkerChat()
+    break
+   }
+   case '\x15':this.setWorkerDraft('',0);break
+   case '\x7f':
+   case '\x08':this.editWorkerDraft(left(),cursor,'');break
+   case '\x1b[3~':this.editWorkerDraft(cursor,right(),'');break
+   case '\x1b[D':this.setWorkerDraft(text,left());break
+   case '\x1b[C':this.setWorkerDraft(text,right());break
+   case '\x1b[H':
+   case '\x1bOH':
+   case '\x1b[1~':this.setWorkerDraft(text,0);break
+   case '\x1b[F':
+   case '\x1bOF':
+   case '\x1b[4~':this.setWorkerDraft(text,text.length);break
+   default:if(key&&(key==='\n'||!/[\x00-\x1f\x7f]/.test(key)))this.editWorkerDraft(cursor,cursor,key)
+  }
+ }
+ input(chunk:Uint8Array):Uint8Array{
+  const s=this.inputBuf+this.inputDecoder.decode(chunk,{stream:true})
+  let out='',i=0,local=this.localInputPending||!!(this.viewingWorkerId||this.workerRequest)
+  while(i<s.length){
+   const rest=s.slice(i),osc=rest.startsWith(INPUT_OSC)
+   if(osc||rest.startsWith(INPUT_APC)){
+    const end=rest.indexOf(ST,2),bel=osc?rest.indexOf('\x07',2):-1
+    const finish=end>=0&&(bel<0||end<bel)?end:bel
+    if(finish<0)break
+    const length=finish+(finish===end?2:1)
+    const frame=this.rewriteAckFrame(rest.slice(0,length),osc)
+    const handled=this.handleInputFrame(frame,osc)
+    if(handled!==true)out+=handled||frame
+    local||=!!(this.viewingWorkerId||this.workerRequest)
+    i+=length
+   }else if(rest.length>1&&(INPUT_OSC.startsWith(rest)||INPUT_APC.startsWith(rest)))break
+   else if(!local){
+    const next=s.indexOf('\x1b',i+1),end=next<0?s.length:next
+    out+=s.slice(i,end);i=end
+   }else if(rest.startsWith(PASTE_START)){
+    const end=rest.indexOf(PASTE_END,PASTE_START.length)
+    if(end<0)break
+    const id=this.viewingWorkerId
+    if(id&&this.workerRequest?.id===id){
+     const {cursor}=this.draft(id)
+     this.editWorkerDraft(cursor,cursor,rest.slice(PASTE_START.length,end))
+    }
+    i+=end+PASTE_END.length
+   }else{
+    const key=rest.match(/^(?:\x1b\[[0-?]*[ -/]*[@-~]|\x1bO[@-~]|[^\x00-\x1f\x7f]+)/)?.[0]
+    if(!key&&/^\x1b(?:\[[0-?]*[ -/]*|O)$/.test(rest))break
+    this.workerKey(key??rest[0])
+    i+=key?.length??1
+   }
+  }
+  this.inputBuf=s.slice(i)
+  this.localInputPending=local&&!!this.inputBuf
+  return Buffer.from(out)
+ }
+ private rewriteAckFrame(frame:string,osc:boolean){
+  try{
+   let prefix='',body='',suffix=''
+   if(osc){const st=frame.endsWith(ST)?ST:'';prefix=']877;tsp;';const rest=frame.slice(2,-st.length);const parts=rest.split(';');if(parts.length<4)return frame;prefix+=parts[1]+';';body=parts.slice(2).join(';');suffix=st
+    const verbEnd=frame.indexOf(';',10);if(verbEnd<0)return frame
+    prefix=frame.slice(0,verbEnd+1);body=frame.slice(verbEnd+1,frame.length-st.length);suffix=st
+   }else{if(!frame.startsWith('_tsp;e;'))return frame;prefix='_tsp;e;';body=frame.slice(8,-2);suffix=ST}
+   const j=JSON.parse(body);if(j.ev!=='ack'&&j.r!=='ack')return frame
+   const n=typeof j.s==='number'?j.s:0
+   let mapped=this.outToChildS.get(n)
+   if(mapped===undefined)mapped=this.injectedS.has(n)?this.childLastS:(this.childLastS?Math.min(n,this.childLastS):n)
+   j.s=mapped
+   return prefix+JSON.stringify(j)+suffix
+  }catch{return frame}
+ }
+ private handleInputFrame(frame:string,osc:boolean){
+  try{
+   const prefix=(osc?INPUT_OSC:INPUT_APC)+'e;'
+   if(!frame.startsWith(prefix))return false
+   const suffix=osc&&frame.endsWith('\x07')?'\x07':ST
+   const j=JSON.parse(frame.slice(prefix.length,-suffix.length))
+   if(j.ev==='resize'){this.events.resize?.(j.cols,j.rows);return false}
+   const act=j.act??j.action??'',id=String(j.id??'')
+   if(j.ev==='send'){
+    if(typeof j.text==='string'&&/^Worker w_[a-f0-9]+ /.test(j.text)){
+     if(j.id==='dock.composer.line.input')return false
+     j.id='dock.composer.line.input'
+     return prefix+JSON.stringify(j)+suffix
+    }
+    if(id!=='orch.worker.input')return false
+    if(this.viewingWorkerId&&this.workerRequest?.id===this.viewingWorkerId&&typeof j.text==='string')this.submitWorkerMessage(j.text)
+    return true
+   }
+   if(['edit','undo'].includes(j.ev)&&(this.viewingWorkerId||id==='orch.worker.input')){
+    if(id==='orch.worker.input'&&this.viewingWorkerId&&this.workerRequest?.id===this.viewingWorkerId){
+     if(j.ev==='edit'&&typeof j.text==='string'&&Number.isInteger(j.from)&&Number.isInteger(j.to)&&Number.isInteger(j.cursor)){
+      const {text}=this.draft(this.viewingWorkerId)
+      if(j.from>=0&&j.from<=j.to&&j.to<=text.length)this.editWorkerDraft(j.from,j.to,j.text,j.cursor)
+     }
+    }
+    return true
+   }
+   if(['ack','hello','theme','visible','features'].includes(j.ev))return false
+   if((typeof act==='string'&&(/^(orch|tray|fleet)\./.test(act)||act==='agent.steer'))||id.startsWith('orch.')){this.dispatch(act,j);return true}
+  }catch{}
+  return false
+ }
+ dispatch(act:string,j:any){
+  const[name,val]=String(act).split('='),raw=val??(name==='agent.steer'?j.value:undefined)??j.item??j.value??j.ref,id=String(raw??j.id??'').replace(/^orch\.tray\./,'')
+  if(name)this.events.traceAction?.(name,id)
+  if(name==='tray.peek'){this.peekRef=(val!==undefined?String(val):id)||null;this.refreshTray()}
+  else if(name==='tray.open'||name==='tray.thread'||name==='agent.steer')void this.openWorkerChat(id)
+  else if(name==='orch.exit_worker')this.exitWorkerChat()
+  else if(name==='orch.worker_send'&&this.viewingWorkerId)this.submitWorkerMessage(this.draft(this.viewingWorkerId).text)
+  else if(name==='fleet.tape'){
+   const open=(val??j.value)!=='off'
+   if(!open&&!this.tapeOpen)return
+   const ops:any[]=this.tapeOpen?[['del','orch.overlay.tape']]:[]
+   this.tapeOpen=open
+   if(open)ops.push(['add','orch.overlay.tape','layer',null,tapeNode(this.events.workers())])
+   this.writeInjected(trayFrame(this.injectS(),ops))
+  }
+  else this.events.action(name,id)
+ }
+}
+export function createInjectionWriter(proxy:TspProxy,write:(s:string)=>void){
+ const pendingInjected:string[]=[];let writingChild=false
+ const flush=()=>{if(!writingChild&&!proxy.inApc)while(pendingInjected.length)write(pendingInjected.shift()!)}
+ return{pendingInjected,writeInjected(s:string){pendingInjected.push(s);flush()},beginChild(){writingChild=true},endChild(){writingChild=false;flush()},flush}
+}
+export function stripShimsFromPath(envPath:string|undefined,shimsDir:string,platform=process.platform):string|undefined{
+ const windows=platform==='win32',separator=windows?';':':'
+ const normalize=(path:string)=>windows
+  ?win32.normalize(path.replace(/^"(.*)"$/,'$1')).replace(/\\+$/,'').toLowerCase()
+  :posix.normalize(path).replace(/\/+$/,'')
+ const shims=normalize(shimsDir)
+ return envPath?.split(separator).filter(entry=>normalize(entry)!==shims).join(separator)
+}
+export function acpChildEnv(env:NodeJS.ProcessEnv,shimsDir:string,platform=process.platform):NodeJS.ProcessEnv{
+ const child:NodeJS.ProcessEnv={...env,TERM_PROGRAM:env.TERM_PROGRAM??'tern',TERN_ORCH_TSP_WRAPPED:'1'}
+ const pane=env.TERN_PANE||env.TERN_WINDOW_PANE
+ if(pane)child.TERN_PANE=pane
+ for(const key of ['TERN_WINDOW_PANE','TERN_WINDOW_SOCKET','TERN_PROMPT_FILE'])delete child[key]
+ child.TERN_PATH_PREPEND=stripShimsFromPath(env.TERN_PATH_PREPEND,shimsDir,platform)
+ if(platform!=='win32'){
+  child.PATH=stripShimsFromPath(env.PATH,shimsDir,platform)
+  return child
+ }
+ const pathKeys=Object.keys(env).filter(key=>key.toUpperCase()==='PATH')
+ const path=stripShimsFromPath(env[pathKeys.sort()[0]],shimsDir,platform)
+ for(const key of pathKeys)delete child[key]
+ const claude=[
+  env.LOCALAPPDATA&&win32.join(env.LOCALAPPDATA,'Tern','agents','claude','node_modules','@anthropic-ai',`claude-agent-sdk-win32-${process.arch}`,'claude.exe'),
+  env.CLAUDE_CODE_EXECUTABLE,
+  path&&Bun.which('claude.exe',{PATH:path}),
+  env.APPDATA&&win32.join(env.APPDATA,'npm','node_modules','@anthropic-ai','claude-code','bin','claude.exe'),
+  env.USERPROFILE&&win32.join(env.USERPROFILE,'.local','bin','claude.exe'),
+ ].find(file=>file&&win32.basename(file).toLowerCase()==='claude.exe'&&existsSync(file))
+ child.Path=claude?[win32.dirname(claude),path].filter(Boolean).join(';'):path
+ return child
+}
+export async function runTspWrap(argv:string[]){
+ const debug=(x:any)=>{if(process.env.TERN_ORCH_DEBUG)try{appendFileSync(process.env.TERN_ORCH_DEBUG,JSON.stringify({t:Date.now(),...x})+'\n')}catch{}}
+ debug({event:'start',argv,env:{pane:process.env.TERN_PANE,windowPane:process.env.TERN_WINDOW_PANE,broker:process.env.TERN_ORCH_BROKER,py:process.env.TERN_ORCH_PYTHON},stdin:{isTTY:(process.stdin as any).isTTY,hasRaw:typeof (process.stdin as any).setRawMode}})
+ const stdinRaw=process.stdin as any
+ if(stdinRaw.isTTY&&typeof stdinRaw.setRawMode==='function')stdinRaw.setRawMode(true)
+ if(typeof stdinRaw.resume==='function')stdinRaw.resume()
+ const restoreRaw=()=>{try{if(stdinRaw.isTTY&&typeof stdinRaw.setRawMode==='function')stdinRaw.setRawMode(false)}catch{}}
+ const interrupt=()=>{restoreRaw();process.exit(130)}
+ process.once('exit',restoreRaw);process.once('SIGINT',interrupt)
+ const helper=fileURLToPath(new URL('./conpty-helper.py',import.meta.url))
+ const py=process.env.TERN_ORCH_PYTHON??(process.platform==='win32'?'python':'python3')
+ const cmd=[py,helper,'--resize-port','0',...argv]
+ debug({event:'spawn',cmd,transport:'conpty-helper'})
+ const pane=process.env.TERN_PANE||process.env.TERN_WINDOW_PANE||''
+ const shimsDir=resolve(dirname(fileURLToPath(import.meta.url)),'..','shims')
+ const childEnv=acpChildEnv(process.env,shimsDir)
+ const p=Bun.spawn({cmd,stdin:'pipe',stdout:'pipe',stderr:'pipe',env:childEnv})
+ let resizePort=0;(async()=>{const r=(p.stderr as ReadableStream<Uint8Array>).getReader();const dec=new TextDecoder();let s='';for(;;){const x=await r.read();if(x.done)break;s+=dec.decode(x.value);const m=s.match(/TERN_ORCH_RESIZE_PORT=(\d+)/);if(m)resizePort=Number(m[1]);if(/error|traceback|winerror/i.test(s))debug({event:'stderr',text:s.slice(-4000)})}})().catch(e=>debug({event:'stderr-error',error:String(e)}))
+ const udp=createSocket('udp4')
+ const sendResize=(cols:number,rows:number)=>{if(resizePort)udp.send(`${cols},${rows}\n`,resizePort,'127.0.0.1')}
+ let workers:TrayWorkerSnapshot[]=[];const actions:Record<string,(id?:string)=>void>={}
+ let workerView:TspEvents['workerView']
+ let sendWorker:TspEvents['sendWorker']
+ const events:TspEvents={workers:()=>workers,workerView:async id=>workerView?.(id),sendWorker:(id,text,mode)=>sendWorker?.(id,text,mode),action:(a,id)=>void actions[a]?.(id),resize:sendResize,traceAction:(act,id)=>debug({event:'tray-action',act,id})}
+ let writer!:ReturnType<typeof createInjectionWriter>;const proxy=new TspProxy(events,s=>writer.writeInjected(s));writer=createInjectionWriter(proxy,s=>process.stdout.write(Buffer.from(s)))
+ const stream=new AbortController()
+ ;(async()=>{let delay=250;while(!stream.signal.aborted){
+  try{
+   const brokerPath=process.env.TERN_ORCH_BROKER??defaultBrokerPath()
+   const info=JSON.parse(await Bun.file(brokerPath).text())
+   workerView=async id=>{
+    try{
+     const result=await fetch(`${info.url}/api/workers/${encodeURIComponent(id)}/view`,{headers:{authorization:`Bearer ${info.token}`},signal:stream.signal})
+     if(result.ok)return await result.json() as WorkerView
+    }catch(e){if(!stream.signal.aborted)debug({event:'worker-view-error',error:String(e)})}
+   }
+   const post=async(path:string,body:any={})=>fetch(info.url+path,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${info.token}`},body:JSON.stringify(body)}).catch(()=>{})
+   sendWorker=async(id,task,mode)=>{
+    await post(`/api/workers/${encodeURIComponent(id)}/followup`,{task,mode})
+    proxy.workerDirty(id)
+   }
+   actions['tray.stop']=id=>void post(`/api/workers/${id}/stop`,{close:false})
+   actions['tray.kill']=id=>void post(`/api/workers/${id}/stop`,{close:true})
+   actions['tray.dismiss']=id=>void post(`/api/workers/${id}/dismiss`,{})
+   const r=await fetch(`${info.url}/tray/stream?pane=${encodeURIComponent(pane)}&token=${info.token}`,{signal:stream.signal})
+   if(!r.ok||!r.body)throw new Error('tray stream unavailable')
+   delay=250;const reader=r.body.getReader();let buf='';const dec=new TextDecoder()
+   while(!stream.signal.aborted){const x=await reader.read();if(x.done)break;buf+=dec.decode(x.value,{stream:true});let i
+    while((i=buf.indexOf('\n'))>=0){const line=buf.slice(0,i);buf=buf.slice(i+1);if(!line.trim())continue;try{const m=JSON.parse(line);if(m.workers){workers=m.workers;proxy.workersUpdated()}else if(m.type==='worker_dirty')proxy.workerDirty(m.workerId)}catch{}}
+   }
+  }catch(e){if(!stream.signal.aborted)debug({event:'broker-loop-error',error:String(e)})}
+  if(!stream.signal.aborted)await new Promise(r=>setTimeout(r,delay).unref());delay=Math.min(delay*2,2000)
+ }})()
+ const output=(async()=>{for await(const c of p.stdout){writer.beginChild();const out=proxy.output(new Uint8Array(c));const os=out.toString();if(os.includes('_tsp;'))debug({event:'child-tsp',kinds:['_tsp;q','_tsp;o','_tsp;f','_tsp;s'].filter(x=>os.includes(x)),bytes:c.length});process.stdout.write(out);writer.endChild()}})()
+ const forwardInput=(c:Uint8Array)=>{
+  const inp=proxy.input(new Uint8Array(c));const is=inp.toString()
+  if(is.includes('877')||is.includes('_tsp;'))debug({event:'host-input',bytes:inp.length,hello:is.includes('hello')})
+  p.stdin.write(inp)
+ }
+ process.stdin.on('data',forwardInput)
+ try{
+  const [code]=await Promise.all([p.exited,output])
+  process.exitCode=code
+ }finally{
+  process.stdin.off('data',forwardInput)
+  process.stdin.pause()
+  stream.abort()
+  udp.close()
+  restoreRaw()
+  process.off('exit',restoreRaw)
+  process.off('SIGINT',interrupt)
+ }
+}
