@@ -1,0 +1,71 @@
+import {test,expect} from 'bun:test'
+import {mkdtempSync} from 'node:fs'
+import {tmpdir} from 'node:os';import {join} from 'node:path'
+import {Broker} from '../src/broker'
+import {CodexRuntime,mapMode} from '../src/codex-runtime'
+
+const mock=join(process.cwd(),'tests','helpers','mock-worker-acp.ts')
+function factory(){return (w:any,h:any,o:any)=>new CodexRuntime(w,h,{...o,command:[process.execPath,mock]}) as any}
+async function setup(behavior='report'){
+ process.env.MOCK_WORKER_BEHAVIOR=behavior
+ const dir=mkdtempSync(join(tmpdir(),'orch-rt-'))
+ const b=await new Broker({dataDir:dir,quietGraceMs:20,runtimeFactory:factory()}).start()
+ return b
+}
+async function waitFor<T>(read:()=>T|undefined){
+ const deadline=Date.now()+2000
+ do{
+  const value=read()
+  if(value!==undefined&&value!==null)return value
+  await Bun.sleep(10)
+ }while(Date.now()<deadline)
+ throw new Error('Timed out waiting for mock ACP')
+}
+test('codex runtime delegates to mock ACP, records tools/usage/report/wake',async()=>{
+ const b=await setup('report')
+ const r=await b.delegate({task:'do it',pane:'p',model:'gpt-6.2-sol',effort:'xhigh',mode:'full-access',wait:true,timeout_ms:5000}) as any
+ expect(r.result?.status).toBe('done')
+ const w=b.store.worker(r.worker_id)!
+ expect(w.status).toBe('done');expect(w.summary).toContain('Finished prompt');expect(w.filesModified).toContain('src/a.ts');expect(w.toolCount).toBe(1);expect(w.tokens).toBe(3200);expect(w.contextPct).toBe(2);expect(w.executedModel).toBe('mock-model');expect(w.executedEffort).toBe('high')
+ expect(w.currentDoing).toBe('Grep rg normal src/a.ts')
+ const tool=b.store.tools(w.id)[0]
+ expect(tool).toMatchObject({label:'Grep',target:'rg normal src/a.ts',state:'ok',files:['src/a.ts']})
+ expect(tool.output).toStartWith('match\n');expect(tool.output).toHaveLength(2000)
+ const wakes=b.store.pendingWakes('p');expect(wakes.length+1).toBeGreaterThan(0)
+ await b.stop()
+},10000)
+test('mode mapping and follow-up reuses live runtime/session',async()=>{
+ expect(mapMode('full-access')).toBe('agent-full-access');expect(mapMode('auto')).toBe('agent');expect(mapMode('read-only')).toBe('read-only')
+ const b=await setup('report')
+ const r=await b.delegate({task:'first',pane:'p',wait:true,timeout_ms:5000}) as any
+ const rt=b.runtimes.get(r.worker_id)!;expect(rt.sessionId).toBe('sess-1')
+ const f=await b.sendToWorker(r.worker_id,'second') as any
+ expect(f.reused_session).toBe(true);expect(f.followUpOf??true).toBeTruthy()
+ await b.waitFinish(f.dispatch_id)
+ expect(b.runtimes.get(r.worker_id)).toBe(rt)
+ expect(b.store.dispatchesFor(r.worker_id)).toHaveLength(2)
+ await b.stop()
+},10000)
+
+test('read-only runtime approves titleless report_done permission without a coordinator wake',async()=>{
+ const b=await setup('report-permission')
+ try{
+  const r=await b.delegate({task:'Report completion',pane:'p',window_key:'win',mode:'read-only',wait:true,timeout_ms:2000})
+  expect(r).toMatchObject({result:{status:'done',summary:'Finished prompt 1.'}})
+  expect(b.store.db.query('SELECT * FROM questions').all()).toHaveLength(0)
+  expect(b.store.pendingWakes('win')).toHaveLength(0)
+ }finally{await b.stop()}
+})
+
+test('read-only runtime recovers the title of a workspace permission for the coordinator',async()=>{
+ const b=await setup('write-permission')
+ try{
+  const r=await b.delegate({task:'Check a file write',pane:'p',window_key:'win',mode:'read-only'})
+  const questions=b.store.db.query<{id:string;question:string},[]>("SELECT id, question FROM questions WHERE status = 'pending'")
+  const question=await waitFor(()=>questions.get()??undefined)
+  expect(question.question).toBe('Permission requested: Write foo.txt')
+  expect(b.store.pendingWakes('win')[0]?.text).toContain(question.question)
+  b.replyToWorker(question.id,'deny')
+  expect(await waitFor(()=>b.store.worker(r.worker_id)?.output)).toContain('Permission cancelled.')
+ }finally{await b.stop()}
+})

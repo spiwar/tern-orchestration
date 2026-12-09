@@ -1,0 +1,210 @@
+local pane_state = {}
+local pending_wakes = {}
+local inflight_until = {}
+local orch_workers = {}
+local recheck_pending = {}
+local stopped = false
+local booted = false
+local backoff = 200
+local window_key = ""
+local current_cx = nil
+local function find_bun()
+	local configured = tern.getenv("TERN_ORCH_BUN")
+	if configured and configured ~= "" then return configured end
+	if tern.runtime.os == "windows" then
+		local appdata = tern.getenv("APPDATA")
+		if appdata then
+			local bundled = appdata .. "/npm/node_modules/bun/bin/bun.exe"
+			if tern.fs.exists(bundled) then return bundled end
+		end
+	end
+	return "bun"
+end
+local function ensure_mcp_registered(cx)
+	local ok, list = pcall(function() return cx.settings:get("agents.mcp") end)
+	if not ok then
+		tern.log.warn("mcp", tostring(list))
+		return
+	end
+	if type(list) ~= "table" then list = {} end
+
+	local bun_exe = find_bun()
+	local cli_path = tern.plugin.dir .. "/../src/cli.ts"
+	local entry = {
+		name = "tern-orchestration",
+		enabled = true,
+		transport = "stdio",
+		command = bun_exe,
+		args = {"run", cli_path, "mcp"},
+		env = {
+			TERN_PANE = "${TERN_PANE}",
+			TERN_WINDOW_KEY = "${TERN_WINDOW_KEY}",
+			TERN_ORCH_BROKER = "${TERN_ORCH_BROKER}",
+		},
+	}
+	local index = #list + 1
+	for i, current in ipairs(list) do
+		if type(current) == "table" and current.name == entry.name then
+			local args, env = current.args, current.env
+			if current.enabled == true and current.transport == entry.transport and current.command == bun_exe
+				and type(args) == "table" and #args == 3 and args[1] == "run" and args[2] == cli_path and args[3] == "mcp"
+				and type(env) == "table" and env.TERN_PANE == entry.env.TERN_PANE
+				and env.TERN_WINDOW_KEY == entry.env.TERN_WINDOW_KEY and env.TERN_ORCH_BROKER == entry.env.TERN_ORCH_BROKER then
+				return
+			end
+			index = i
+			break
+		end
+	end
+	list[index] = entry
+	local saved, err = pcall(function() cx.settings:set("agents.mcp", list) end)
+	if not saved then tern.log.warn("mcp", tostring(err)) end
+end
+local function pane_key(pane)
+	if type(pane) == "number" then return string.format("%.0f", pane) end
+	return tostring(pane or "")
+end
+local function refresh_pane_state(cx)
+	local ok, agents = pcall(function() return cx.agents:list() end)
+	if not ok then return end
+	for _, a in ipairs(agents) do pane_state[pane_key(a.pane)] = a.state or a.status or "idle" end
+end
+local function read_broker()
+	local ok, text = pcall(tern.fs.read, tern.plugin.data .. "/broker.json", 65536)
+	if not ok then return nil end
+	local ok2, x = pcall(tern.json.decode, text)
+	if ok2 then return x end
+	return nil
+end
+local function post_event(kind, ev)
+	local b = read_broker(); if not b then return end
+	tern.fetch(b.url .. "/window/event", {method = "POST", headers = {authorization = "Bearer " .. b.token, ["content-type"] = "application/json"}, body = tern.json.encode({kind = kind, ev = ev, windowKey = window_key})}, function() end)
+end
+local schedule_recheck
+local function try_flush(pane, cx)
+	pane = pane_key(pane)
+	cx = cx or current_cx
+	local q = pending_wakes[pane]
+	if not cx or not q or #q == 0 then return end
+	if pane_state[pane] ~= "idle" then refresh_pane_state(cx) end
+	if pane_state[pane] ~= "idle" then return end
+	if tern.now() < (inflight_until[pane] or 0) then return end
+	local texts = {}
+	local ids = {}
+	for _, item in ipairs(q) do
+		table.insert(texts, item.text)
+		table.insert(ids, item.id)
+	end
+	pending_wakes[pane] = {}
+	local combined = table.concat(texts, "\n\n---\n\n")
+	local ok = pcall(function() cx.agents:ask(tonumber(pane) or pane, combined) end)
+	inflight_until[pane] = tern.now() + 1000
+	if ok then
+		post_event("wake_delivered", {wake_ids = ids})
+	else
+		for _, item in ipairs(pending_wakes[pane]) do table.insert(q, item) end
+		pending_wakes[pane] = q
+		schedule_recheck(pane)
+	end
+end
+schedule_recheck = function(pane)
+	pane = pane_key(pane)
+	if stopped or recheck_pending[pane] then return end
+	recheck_pending[pane] = true
+	tern.timer(1500, function(cx)
+		recheck_pending[pane] = nil
+		if stopped then return end
+		try_flush(pane, cx)
+		local q = pending_wakes[pane]
+		if q and #q > 0 and pane_state[pane] then schedule_recheck(pane) end
+	end)
+end
+local function queue_wake(wake, cx)
+	local pane = pane_key(wake.pane)
+	pending_wakes[pane] = pending_wakes[pane] or {}
+	for _, item in ipairs(pending_wakes[pane]) do if item.id == wake.id then return end end
+	table.insert(pending_wakes[pane], {id = wake.id, text = wake.text})
+	try_flush(pane, cx)
+	if pending_wakes[pane] and #pending_wakes[pane] > 0 then schedule_recheck(pane) end
+end
+local function cancel_wake(wake)
+	local pane = pane_key(wake.pane)
+	local q = pending_wakes[pane]
+	if not q then return end
+	for i, item in ipairs(q) do
+		if item.id == wake.id then table.remove(q, i); break end
+	end
+end
+local function handle(line, cx)
+	if line == "" then return true end
+	local ok, x = pcall(tern.json.decode, line); if not ok then return true end
+	if x.type == "wake_coordinator" and x.wake then queue_wake(x.wake, cx)
+	elseif x.type == "cancel_wake" and x.wake then cancel_wake(x.wake)
+	elseif x.type == "status_snapshot" and x.workers then orch_workers = x.workers; tern.chrome.refresh()
+	elseif x.type == "snapshot" then
+		if x.workers then orch_workers = x.workers; tern.chrome.refresh() end
+		if x.wakes then for _, w in ipairs(x.wakes) do queue_wake(w, cx) end end
+	end
+	return true
+end
+local function connect()
+	if stopped then return end
+	local b = read_broker(); if not b then tern.timer(backoff, connect); return end
+	local pending = ""
+	local received = false
+	tern.fetch(b.url .. "/window/stream?windowKey=" .. window_key .. "&token=" .. b.token, {stream = function(chunk, head, cx)
+		current_cx = cx or current_cx
+		if chunk ~= "" then received = true end
+		pending = pending .. chunk
+		while true do
+			local i = string.find(pending, "\n", 1, true); if not i then break end
+			local line = string.sub(pending, 1, i - 1); pending = string.sub(pending, i + 1)
+			handle(line, cx)
+		end
+		return not stopped
+	end}, function()
+		if stopped then return end
+		if received then backoff = 200 end
+		tern.timer(backoff, connect)
+		if not received then backoff = math.min(backoff * 2, 2000) end
+	end)
+end
+local function boot(cx)
+	if booted or stopped or not cx then return end
+	booted = true
+	current_cx = cx
+	ensure_mcp_registered(cx)
+	local ok, key = pcall(function() return cx:window_key() end)
+	if ok and key then window_key = key end
+	refresh_pane_state(cx)
+	backoff = 200
+	tern.timer(backoff, connect)
+end
+tern.on("window_start", boot)
+-- Reloads replace the plugin VM without firing window_start again.
+tern.timer(0, boot)
+tern.on("agent_state", function(ev, cx)
+	current_cx = cx or current_cx
+	local pane = pane_key(ev.pane)
+	pane_state[pane] = ev.new or ev.state or ev.status or pane_state[pane]
+	if (ev.new or ev.state) ~= "idle" then inflight_until[pane] = 0 end
+	post_event("agent_state", ev)
+	if ev.new == "idle" or ev.state == "idle" then try_flush(pane, cx) end
+end)
+tern.on("agent_finished", function(ev) post_event("agent_finished", ev) end)
+tern.on("pane_closed", function(ev) pane_state[pane_key(ev.pane)] = nil; post_event("pane_closed", ev) end)
+tern.chrome.widget("worker", {name = "Workers", description = "Tern orchestration workers", icon = "sparkle", render = function(pane)
+	local n = #orch_workers
+	if n == 0 then return nil end
+	local active = 0
+	local warn = false
+	local rows = {}
+	for _, w in ipairs(orch_workers) do
+		if w.status == "running" or w.status == "queued" then active = active + 1 end
+		if w.status == "failed" or w.status == "stopped" then warn = true end
+		table.insert(rows, {id = w.id, label = w.name or w.id, text = tostring(w.status or "unknown") .. " · " .. tostring(w.model or "")})
+	end
+	local tone = active > 0 and "accent" or (warn and "warn" or "muted")
+	return {text = tostring(active > 0 and active or n) .. " worker" .. ((active > 0 and active or n) == 1 and "" or "s"), tone = tone, card = rows}
+end})
+tern.on("unload", function() stopped = true end)

@@ -1,0 +1,124 @@
+import {afterEach, expect, test} from 'bun:test'
+import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {dirname, join, resolve} from 'node:path'
+import {discoverAgents, resolveAgent} from '../src/agent-registry'
+import {createBroker} from '../src/broker'
+import {Store} from '../src/db'
+import {callTool} from '../src/mcp-server'
+
+let scratch: string | undefined
+function tempDir() {return scratch = mkdtempSync(join(tmpdir(), 'tern-agents-'))}
+afterEach(()=>{if(scratch)rmSync(scratch,{recursive:true,force:true});scratch=undefined})
+
+test('discovers built-in and custom agents with case-insensitive overrides',()=>{
+ const dir = tempDir()
+ const settingsPath = join(dir, 'settings.json')
+ const options = {settingsPath, localAppData: dir}
+ const prior = {...process.env}
+ delete process.env.TERN_CODEX_ACP
+ delete process.env.TERN_CLAUDE_ACP
+ process.env.TERN_COPILOT_BIN = process.execPath
+ try {
+  for (const [id, pkg] of [['codex','codex-acp'],['claude','claude-agent-acp']]) {
+   const script = join(dir,'Tern','agents',id,'node_modules','@agentclientprotocol',pkg,'dist','index.js')
+   mkdirSync(dirname(script),{recursive:true})
+   writeFileSync(script,'')
+  }
+  const custom = [
+   {id:'custom-agent',name:'Custom Agent',command:process.execPath,args:['run','mock.ts'],env:{HELLO:'world'}},
+   {id:'disabled',enabled:false,command:process.execPath},
+   {id:'bad-command',command:''},
+   {id:'unavailable',command:join(dir,'missing.exe')},
+  ]
+  writeFileSync(settingsPath,JSON.stringify({agents:{custom}}))
+  const agents = discoverAgents(options)
+  expect(agents.map(agent=>agent.id)).toEqual(['codex','claude','copilot','custom-agent','unavailable'])
+  expect(agents.slice(0,3).every(agent=>agent.source==='builtin'&&agent.ready)).toBe(true)
+  expect(resolveAgent('CoPiLoT',options).args).toEqual(['--acp'])
+  expect(resolveAgent('CUSTOM-AGENT',options)).toMatchObject({...custom[0],source:'custom',ready:true})
+  expect(()=>resolveAgent('disabled',options)).toThrow(/Unknown Tern ACP agent.*Available agent IDs:.*custom-agent/)
+  expect(()=>resolveAgent('unavailable',options)).toThrow(/Unavailable Tern ACP agent.*Available agent IDs:.*custom-agent/)
+  writeFileSync(settingsPath,JSON.stringify({agents:{custom:[...custom,{id:'CODEX',command:process.execPath}]}}))
+  expect(discoverAgents(options).filter(agent=>agent.id.toLowerCase()==='codex')).toHaveLength(1)
+  expect(resolveAgent('codex',options)).toMatchObject({source:'custom',id:'CODEX',name:'CODEX',args:[],env:{}})
+ } finally {
+  for(const key of ['TERN_CODEX_ACP','TERN_CLAUDE_ACP','TERN_COPILOT_BIN']){
+   if(prior[key]===undefined)delete process.env[key]
+   else process.env[key]=prior[key]
+  }
+ }
+})
+
+test('migrates an existing workers table and preserves legacy rows',()=>{
+ const path = join(tempDir(),'orch.sqlite')
+ const old = new Store(path)
+ old.db.exec('ALTER TABLE workers DROP COLUMN agent')
+ old.db.run('INSERT INTO workers (id, name, task, pane, cwd) VALUES (?, ?, ?, ?, ?)',['old','Legacy','old task','test','.'])
+ old.close()
+ const migrated = new Store(path)
+ try {
+  expect(migrated.worker('old')).toMatchObject({name:'Legacy',agent:'codex',task:'old task'})
+  const worker=migrated.createWorker({agent:'custom-mock',task:'new task',pane:'test',cwd:'.'})
+  expect(migrated.worker(worker.id)?.agent).toBe('custom-mock')
+ } finally {migrated.close()}
+ const reopened = new Store(path)
+ try {expect(reopened.workers().map(worker=>worker.agent)).toEqual(['codex','custom-mock'])}
+ finally {reopened.close()}
+})
+
+test('delegates to a custom ACP agent and lists it through status and MCP',async()=>{
+ const dir = tempDir()
+ const settingsPath = join(dir,'settings.json')
+ const receipt = join(dir,'acp.jsonl')
+ const custom = {id:'custom-mock',command:process.execPath,args:[resolve('tests/helpers/mock-worker-acp.ts')],env:{
+  MOCK_WORKER_BEHAVIOR:'report-permission',MOCK_WORKER_RECEIPT:receipt,
+ }}
+ writeFileSync(settingsPath,JSON.stringify({agents:{custom:[custom]}}))
+ const broker = await createBroker({dataDir:dir,settingsPath})
+ try {
+  const mcpEnv = {TERN_ORCH_BROKER:join(dir,'broker.json')}
+  const result = await callTool('delegate_task',{
+   agent:custom.id,task:'complete the mock task',pane:'test',mode:'read-only',model:'mock-model',effort:'high',wait:true,timeout_ms:2000,
+  },mcpEnv)
+  expect(result.result).toMatchObject({status:'done',summary:'Finished prompt 1.'})
+  expect(broker.readWorker(result.worker_id)).toMatchObject({agent:custom.id})
+  expect(broker.traySnapshot('test')[0].agent).toBe(custom.id)
+  const calls = readFileSync(receipt,'utf8').trim().split('\n').map(line=>JSON.parse(line))
+  expect(calls.every(call=>call.codexConfig===process.env.CODEX_CONFIG)).toBe(true)
+  expect(calls).toContainEqual(expect.objectContaining({method:'session/set_mode',params:{sessionId:'sess-1',modeId:'plan'}}))
+  const server = calls.find(call=>call.method==='session/new').params.mcpServers[0]
+  expect(server.name).toBe('tern-orchestration')
+  expect(Object.fromEntries(server.env.map(({name,value}:{name:string;value:string})=>[name,value]))).toMatchObject({
+   TERN_ORCH_BROKER:mcpEnv.TERN_ORCH_BROKER,TERN_ORCH_WORKER_ID:result.worker_id,TERN_ORCH_DISPATCH_ID:result.dispatch_id,
+  })
+  const response = await fetch(broker.url+'/status',{headers:{authorization:`Bearer ${broker.token}`}})
+  const status = await response.json() as {available_agents: {id:string;ready:boolean;env?:unknown}[]}
+  expect(status.available_agents.map(agent=>agent.id)).toEqual(['codex','claude','copilot','custom-mock'])
+  expect(status.available_agents.at(-1)?.ready).toBe(true)
+  expect(status.available_agents.at(-1)?.env).toBeUndefined()
+  const agents = await callTool('list_agents',{},mcpEnv)
+  expect(agents.available_agents.at(-1)).toEqual({id:custom.id,name:custom.id,source:'custom',ready:true})
+  expect(agents.workers).toContainEqual(expect.objectContaining({id:result.worker_id,agent:custom.id,status:'done'}))
+ } finally {await broker.stop()}
+})
+
+test.skipIf(process.platform!=='win32')('tern.cmd wraps any ACP agent and forwards non-ACP flags',()=>{
+ const dir = tempDir()
+ const realTern = join(dir,'real tern.cmd')
+ const mockBun = join(dir,'mock bun.cmd')
+ writeFileSync(realTern,'@echo off\r\necho REAL %*\r\nexit /b 17\r\n')
+ writeFileSync(mockBun,'@echo off\r\necho WRAP %*\r\nexit /b 23\r\n')
+ const run = (...args: string[])=>Bun.spawnSync({
+  cmd:['cmd.exe','/d','/c','call',resolve('shims/tern.cmd'),...args],
+  env:{...process.env,TERN_ORCH_BUN:mockBun,TERN_ORCH_CLI:'test cli.ts',TERN_ORCH_REAL_TERN:realTern,TERN_ORCH_TSP_WRAPPED:'',TERN_ORCH_NO_WRAP_AGENTS:''},
+ })
+ for(const id of ['claude','copilot','codex','custom-agent']){
+  const result = run('acp',id)
+  expect(result.exitCode).toBe(23)
+  expect(result.stdout.toString().trim()).toBe(`WRAP run "test cli.ts" tsp-wrap -- "${realTern}" acp ${id}`)
+ }
+ const forwarded = run('--version')
+ expect(forwarded.exitCode).toBe(17)
+ expect(forwarded.stdout.toString().trim()).toBe('REAL --version')
+})

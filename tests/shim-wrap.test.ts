@@ -1,0 +1,105 @@
+import {afterAll,expect,test} from 'bun:test'
+import {copyFileSync,existsSync,linkSync,mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join,resolve} from 'node:path'
+import {apc,TspProxy} from '../src/tsp-proxy'
+import type {TrayWorkerSnapshot} from '../src/types'
+
+const windows=process.platform==='win32'
+const scratch=mkdtempSync(join(tmpdir(),'tern-shim-'))
+afterAll(()=>rmSync(scratch,{recursive:true}))
+const realTern=join(process.env.LOCALAPPDATA??'','Programs','Tern','tern.com')
+const mockBun=join(scratch,'mock bun.cmd')
+if(windows)writeFileSync(mockBun,'@echo off\r\necho %*\r\nexit /b 23\r\n')
+
+function runShim(name:string,args:string[],overrides:Record<string,string>={}){
+ const env={...process.env}
+ if(overrides.PATH!==undefined)delete env.Path
+ return Bun.spawnSync({
+  cmd:['cmd.exe','/d','/c','call',resolve('shims',name+'.cmd'),...args],
+  env:{
+   ...env,TERN_ORCH_BUN:mockBun,TERN_ORCH_CLI:'test cli.ts',
+   TERN_ORCH_REAL_TERN:realTern,TERN_ORCH_TSP_WRAPPED:'',
+   TERN_PANE:'',TERN_ACP:'',TERN_ORCH_NO_WRAP_AGENTS:'',...overrides,
+  },
+ })
+}
+
+test.skipIf(!windows||!existsSync(realTern))('tern shim forwards --version unchanged',()=>{
+ const real=Bun.spawnSync({cmd:[realTern,'--version']})
+ const result=runShim('tern',['--version'])
+ expect(result.exitCode).toBe(0)
+ expect(result.stdout.toString()).toBe(real.stdout.toString())
+ expect(result.stdout.toString()).toMatch(/^tern \d+\.\d+\.\d+/)
+})
+
+test.skipIf(!windows)('tern shim wraps new, resumed, and forked sessions',()=>{
+ for(const args of [['acp','agy'],['acp','--resume','agy:123'],['acp','--fork','extra:123'],['acp','--model','test-model','claude']]){
+  const result=runShim('tern',args)
+  expect(result.exitCode).toBe(23)
+  expect(result.stdout.toString().trim()).toBe(`run "test cli.ts" tsp-wrap -- "${realTern}" ${args.join(' ')}`)
+ }
+})
+
+test.skipIf(!windows)('tern shim forwards excluded and already wrapped agents',()=>{
+ for(const [agent,wrapped] of [['copilot',''],['agy','1']]){
+  const result=runShim('tern',['acp',agent],{TERN_ORCH_REAL_TERN:mockBun,TERN_ORCH_TSP_WRAPPED:wrapped,TERN_ORCH_NO_WRAP_AGENTS:'claude, COPILOT'})
+  expect(result.exitCode).toBe(23)
+  expect(result.stdout.toString().trim()).toBe(`acp ${agent}`)
+ }
+})
+
+test.skipIf(!windows)('tern shim wraps PowerShell auto-ACP calls and keeps typed arguments intact',()=>{
+ for(const agent of ['claude','codex','copilot']){
+  const typed=runShim('tern',['acp',`--typed=${agent}`,'--resume','with spaces'])
+  expect(typed.exitCode).toBe(23)
+  expect(typed.stdout.toString().trim()).toBe(`run "test cli.ts" tsp-wrap -- "${realTern}" acp --typed=${agent} --resume "with spaces"`)
+ }
+})
+
+test.skipIf(!windows)('agent shims wrap inside a Tern pane',()=>{
+ for(const id of ['agy','codex','claude','copilot']){
+  const result=runShim(id,['--flag','with spaces'],{TERN_PANE:'123'})
+  expect(result.exitCode).toBe(23)
+  expect(result.stdout.toString().trim()).toBe(`run "test cli.ts" tsp-wrap -- "${realTern}" acp ${id} --flag "with spaces"`)
+ }
+})
+
+test.skipIf(!windows)('agent shims forward to the real CLI outside Tern and in already wrapped sessions',()=>{
+ writeFileSync(join(scratch,'codex.cmd'),'@echo off\r\necho CODEX %*\r\nexit /b 24\r\n')
+ const PATH=`${resolve('shims')};${scratch};${process.env.PATH}`
+ for(const env of [{TERN_PANE:'',TERN_ORCH_TSP_WRAPPED:''},{TERN_PANE:'123',TERN_ORCH_TSP_WRAPPED:'1'}]){
+  const result=runShim('codex',['--flag','with spaces'],{PATH,...env})
+  expect(result.exitCode).toBe(24)
+  expect(result.stdout.toString().trim()).toBe('CODEX --flag "with spaces"')
+ }
+})
+
+test.skipIf(!windows)('wrapped codex shim forwards --version to an executable in a PATH with spaces and parentheses',()=>{
+ const bin=join(scratch,'Program Files (x86)','Agent Tools','bin')
+ mkdirSync(bin,{recursive:true})
+ const codex=join(bin,'codex.exe')
+ try{linkSync(process.execPath,codex)}catch{copyFileSync(process.execPath,codex)}
+ const result=runShim('codex',['--version'],{
+  PATH:`${resolve('shims')};${bin};${join(process.env.SystemRoot??'C:/Windows','System32')}`,
+  TERN_ORCH_TSP_WRAPPED:'1',
+ })
+ expect(result.exitCode).toBe(0)
+ expect(result.stdout.toString().trim()).toBe(Bun.version)
+})
+
+test('TspProxy leaves the native tray timer anchored until settlement',()=>{
+ let workers:TrayWorkerSnapshot[]=[{id:'w',name:'Worker',agent:'codex',status:'running',elapsedMs:1000,toolCount:0,task:'task',filesModified:[],events:[]}]
+ const injected:string[]=[]
+ const proxy=new TspProxy({workers:()=>workers,action:()=>{}},frame=>injected.push(frame))
+ proxy.output(Buffer.from(apc('f',{sf:'acp',s:1,ops:[['add','dock.composer','dock',null,{id:'dock.composer'}]]})))
+ expect(injected[0]).toContain('"k":"elapsed","p":{"role":"omp.tray.time","format":"short","age":1000}')
+ workers=[{...workers[0],elapsedMs:2000}]
+ proxy.workersUpdated()
+ expect(injected).toHaveLength(1)
+
+ workers=[{...workers[0],status:'done',elapsedMs:2100}]
+ proxy.workersUpdated()
+ expect(injected).toHaveLength(2)
+ expect(injected.at(-1)).toContain('["set","w.time",{"age":null,"stopped":2100}]')
+})

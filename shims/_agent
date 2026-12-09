@@ -1,0 +1,30 @@
+agent=${0##*/}
+shim_dir=$(dirname -- "$0")
+id=$(printf '%s' "$agent" | tr '[:upper:]' '[:lower:]')
+excluded=$(printf '%s' "${TERN_ORCH_NO_WRAP_AGENTS:-}" | tr '[:upper:][:space:]' '[:lower:],')
+if [ "${TERN_ORCH_TSP_WRAPPED:-}" != 1 ] && { [ -n "${TERN_PANE:-}" ] || [ -n "${TERN_ACP:-}" ]; }; then
+    case ",$excluded," in
+        *,"$id",*) ;;
+        *) exec "$shim_dir/tern" acp "$agent" "$@" ;;
+    esac
+fi
+
+if [ "$agent" = agy ] && [ -n "${LOCALAPPDATA:-}" ] && [ -x "$LOCALAPPDATA/agy/bin/agy.exe" ]; then
+    exec "$LOCALAPPDATA/agy/bin/agy.exe" "$@"
+fi
+
+remaining=${PATH-}
+while :; do
+    directory=${remaining%%:*}
+    directory=${directory:-.}
+    candidate=$directory/$agent
+    if [ ! "$directory" -ef "$shim_dir" ] && [ -x "$candidate" ] && [ ! -d "$candidate" ] && [ ! "$candidate" -ef "$0" ]; then
+        exec "$candidate" "$@"
+    fi
+    case $remaining in
+        *:*) remaining=${remaining#*:} ;;
+        *) break ;;
+    esac
+done
+
+exec "${TERN_ORCH_BUN:-bun}" run "${TERN_ORCH_CLI:-$shim_dir/../src/cli.ts}" agent-cli "$agent" "$@"

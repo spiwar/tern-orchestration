@@ -1,0 +1,49 @@
+#!/bin/sh
+real_tern=${TERN_ORCH_REAL_TERN:-tern}
+if [ "$real_tern" = tern ]; then
+    remaining=${PATH-}
+    while :; do
+        directory=${remaining%%:*}
+        candidate=${directory:-.}/tern
+        if [ -x "$candidate" ] && [ ! -d "$candidate" ] && [ ! "$candidate" -ef "$0" ]; then
+            real_tern=$candidate
+            break
+        fi
+        case $remaining in
+            *:*) remaining=${remaining#*:} ;;
+            *) echo 'tern: real executable not found on PATH' >&2; exit 127 ;;
+        esac
+    done
+fi
+
+acp_agent() {
+    shift
+    session=
+    while [ "$#" -gt 0 ]; do
+        arg=$1
+        shift
+        case $arg in
+            --resume|--restore|--fork) session=${1:-}; [ "$#" -eq 0 ] || shift ;;
+            --model|--mode|--prompt|--add-dir|--handoff) [ "$#" -eq 0 ] || shift ;;
+            -*) ;;
+            *) printf '%s' "$arg"; return ;;
+        esac
+    done
+    printf '%s' "$session"
+}
+
+if [ "${TERN_ORCH_TSP_WRAPPED:-}" != 1 ] && [ "${1:-}" = acp ]; then
+    agent=$(acp_agent "$@")
+    agent=$(printf '%s' "${agent%%:*}" | tr '[:upper:]' '[:lower:]')
+    excluded=$(printf '%s' "${TERN_ORCH_NO_WRAP_AGENTS:-}" | tr '[:upper:][:space:]' '[:lower:],')
+    case ",$excluded," in
+        *,"$agent",*) ;;
+        *) case $agent in
+            ''|-*) ;;
+            *) shim_dir=$(dirname -- "$0")
+               exec "${TERN_ORCH_BUN:-bun}" run "${TERN_ORCH_CLI:-$shim_dir/../src/cli.ts}" tsp-wrap -- "$real_tern" "$@" ;;
+        esac ;;
+    esac
+fi
+
+exec "$real_tern" "$@"
