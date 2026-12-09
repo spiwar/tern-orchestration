@@ -1,0 +1,280 @@
+import {mkdirSync,writeFileSync} from 'node:fs'
+import {join,dirname} from 'node:path'
+import {Store} from './db'
+import {compactWake,fallbackWake,workerPreamble} from './preamble'
+import {createWorktree,removeWorktree} from './worktree'
+import type {DelegateInput,DispatchRecord,ReportDoneInput,ToolEvent,ToolUpdate,TranscriptEntry,TrayWorkerSnapshot,WorkerRecord,WorkerView} from './types'
+import {now,rid} from './types'
+import {fileURLToPath} from 'node:url'
+import {AcpWorkerRuntime,isAllowOption,permissionOptions,permissionResult,type RuntimeHooks,type RuntimeStartOptions} from './codex-runtime'
+import {discoverAgents} from './agent-registry'
+
+export interface RuntimeLike{start(d:DispatchRecord,prompt:string):Promise<void>;stop():Promise<void>;cancel?():Promise<void>;sessionId?:string}
+export type RuntimeFactory=(w:WorkerRecord,h:RuntimeHooks,o:RuntimeStartOptions)=>RuntimeLike
+export interface BrokerOpts{dataDir:string;port?:number;token?:string;quietGraceMs?:number;runtimeFactory?:RuntimeFactory;cliPath?:string;bunExe?:string;settingsPath?:string}
+const defaultCliPath=fileURLToPath(new URL('./cli.ts',import.meta.url))
+const defaultFactory:RuntimeFactory=(w,h,o)=>new AcpWorkerRuntime(w,h,o)
+function json(x:any,init:ResponseInit={}){return new Response(JSON.stringify(x),{...init,headers:{'content-type':'application/json',...(init.headers||{})}})}
+async function body(req:Request){try{return await req.json()}catch{return{}}}
+function shortName(task:string,explicit?:string){return(explicit??task).replace(/[\r\n]+/g,' ').replace(/\s+/g,' ').trim().slice(0,24)||'worker'}
+function cliPath(opts:BrokerOpts){return opts.cliPath??defaultCliPath}
+function cleanTail(text:string,limit:number){
+ text=text.trim()
+ if(text.length<=limit)return text
+ const start=text.length-limit,tail=text.slice(start).replace(/^[\uDC00-\uDFFF]/,'')
+ const boundary=tail.search(/\s/)
+ return (!/\s/.test(text[start-1])&&boundary>=0?tail.slice(boundary):tail).trimStart()
+}
+function jsonBytes(value:unknown){return Buffer.byteLength(JSON.stringify(value))}
+function fitText(text:string,budget:number,tail=false){
+ if(jsonBytes(text)-2<=budget)return text
+ const slice=(length:number)=>tail
+  ?text.slice(text.length-length).replace(/^[\uDC00-\uDFFF]/,'')
+  :text.slice(0,length).replace(/[\uD800-\uDBFF]$/,'')
+ let min=0,max=Math.min(text.length,budget)
+ while(min<max){
+  const length=Math.ceil((min+max)/2)
+  if(jsonBytes(slice(length))-2<=budget)min=length
+  else max=length-1
+ }
+ return slice(min)
+}
+function toolRow(e:ToolEvent){return{label:fitText(e.label,50),state:e.state,target:e.target?fitText(e.target,80):null}}
+function mergeTranscript(entries:TranscriptEntry[],tools?:ToolEvent[]){
+ const timeline=tools?[...tools,...entries].sort((a,b)=>('t0'in a?a.t0:a.createdAt)-('t0'in b?b.t0:b.createdAt)):entries
+ const blocks:TranscriptEntry[]=[]
+ let previous:TranscriptEntry|undefined
+ for(const entry of timeline){
+  if('t0'in entry){previous=undefined;continue}
+  if((entry.kind==='message'||entry.kind==='thought')&&previous?.kind===entry.kind&&previous.dispatchId===entry.dispatchId)previous.text+=entry.text
+  else{previous={...entry};blocks.push(previous)}
+ }
+ return blocks
+}
+
+export class Broker implements RuntimeHooks{
+ store:Store; server?:ReturnType<typeof Bun.serve>; token:string; url=''
+ runtimes=new Map<string,RuntimeLike>(); finishes=new Map<string,(x:any)=>void>(); questions=new Map<string,(x:string)=>void>()
+ traySubs=new Map<string,Set<(x:any)=>void>>(); winSubs=new Map<string,Set<(x:any)=>void>>()
+ reported=new Set<string>(); waitingDispatches=new Set<string>(); generations=new Map<string,number>(); timers=new Set<ReturnType<typeof setTimeout>>(); closed=false
+ private dirtyWorkers=new Set<string>()
+ constructor(public opts:BrokerOpts,store?:Store){mkdirSync(opts.dataDir,{recursive:true});this.store=store??new Store(join(opts.dataDir,'orch.sqlite'));this.token=opts.token??crypto.randomUUID().replaceAll('-','')+crypto.randomUUID().replaceAll('-','')}
+ async start(){if(this.server)return this;this.server=Bun.serve({hostname:'127.0.0.1',port:this.opts.port??0,fetch:r=>this.fetch(r)});this.url=`http://127.0.0.1:${this.server.port}`;writeFileSync(join(this.opts.dataDir,'broker.json'),JSON.stringify({url:this.url,token:this.token},null,2));return this}
+ async stop(){this.closed=true;for(const t of this.timers)clearTimeout(t);for(const r of this.runtimes.values())await r.stop().catch(()=>{});this.server?.stop();this.store.close()}
+ auth(req:Request){return req.headers.get('authorization')===`Bearer ${this.token}`||new URL(req.url).searchParams.get('token')===this.token}
+ async fetch(req:Request){
+  const u=new URL(req.url);if(!this.auth(req))return json({error:'unauthorized'},{status:401});const p=u.pathname
+  if(p==='/api/agents'&&req.method==='GET')return json({
+   available_agents:discoverAgents({settingsPath:this.opts.settingsPath}).map(({id,name,source,ready})=>({id,name,source,ready})),
+   workers:this.store.agentWorkers().map(w=>({
+    id:w.id,name:w.name,agent:w.agent,status:w.status,model:w.model??undefined,effort:w.effort??undefined,mode:w.mode,
+    tool_count:w.toolCount,elapsed_ms:(w.settledAt??now())-(w.startedAt??w.createdAt),summary:w.summary?.slice(0,160)
+   }))
+  })
+  if(p==='/api/delegate'&&req.method==='POST')return json(await this.delegate(await body(req)))
+  if(p==='/api/worker/report'&&req.method==='POST'){const b=await body(req);return json(this.reportDone(b.worker_id,b.dispatch_id,b.report))}
+  if(p==='/api/worker/progress'&&req.method==='POST'){const b=await body(req);return json(this.progress(b.worker_id,b.dispatch_id,b))}
+  if(p==='/api/worker/ask'&&req.method==='POST'){const b=await body(req);return json({answer:await this.askCoordinator(b.worker_id,b.dispatch_id,b.question,b.options)})}
+  const m=p.match(/^\/api\/workers\/([^/]+)\/(\w+)$/)
+  if(m){const[,id,act]=m;const b=req.method==='POST'?await body(req):{}
+   if(act==='stop')return json(await this.stopWorker(id,b))
+   if(act==='dismiss')return json(this.dismissWorker(id))
+   if(act==='followup')return json(await this.sendToWorker(id,b.task??'',b.mode??'queue'))
+   if(act==='read')return json(this.readWorker(id,Number(u.searchParams.get('offset')??b.offset??0),u.searchParams.get('view')??b.view??'summary'))
+   if(act==='view'&&req.method==='GET'){
+    const view=this.workerView(id)
+    return view?json(view):json({error:'unknown worker'},{status:404})
+   }
+   if(act==='reply')return json(this.replyToWorker(b.question_id,b.answer??''))
+  }
+  if(p==='/tray/stream')return this.stream(this.traySubs,u.searchParams.get('pane')??'',()=>({type:'snapshot',workers:this.traySnapshot(u.searchParams.get('pane')??'')}))
+  if(p==='/window/stream'){
+   const windowKey=u.searchParams.get('windowKey')??''
+   return this.stream(this.winSubs,windowKey,()=>({type:'snapshot',workers:this.statusSnapshot(),wakes:this.store.pendingWakes(windowKey)}))
+  }
+  if(p==='/window/event'&&req.method==='POST'){const x=await body(req);this.windowEvent(x);return json({ok:true})}
+  if(p==='/status')return json({
+   workers:this.store.workers(undefined,true),
+   available_agents:discoverAgents({settingsPath:this.opts.settingsPath}).map(({env,...agent})=>agent),
+   windowSubscribers:[...this.winSubs.values()].reduce((total,subs)=>total+subs.size,0),
+   traySubscribers:[...this.traySubs.values()].reduce((total,subs)=>total+subs.size,0)
+  })
+  return json({error:'not found'},{status:404})
+ }
+ windowEvent(x:any){
+  const ids=x.ev?.wake_ids??(x.ev?.wake_id?[x.ev.wake_id]:[])
+  if(x.kind==='wake_delivered')for(const id of ids)this.store.markWake(id,'delivered')
+  if(x.kind==='wake_failed')for(const id of ids)this.store.markWake(id,'cancelled')
+ }
+ stream(map:Map<string,Set<(x:any)=>void>>,key:string,initial:()=>any){
+  let closed=false,ping:any,send:(x:any)=>void=()=>{}
+  const subs=map.get(key)??new Set();map.set(key,subs)
+  const rs=new ReadableStream({start:c=>{send=x=>{if(!closed)c.enqueue(new TextEncoder().encode(JSON.stringify(x)+'\n'))};subs.add(send);send(initial());ping=setInterval(()=>send({type:'ping'}),10000)},cancel:()=>{closed=true;clearInterval(ping);subs.delete(send)}})
+  return new Response(rs,{headers:{'content-type':'application/x-ndjson'}})
+ }
+ emitMap(map:Map<string,Set<(x:any)=>void>>,key:string,x:any){for(const f of map.get(key)??[])f(x)}
+ broadcastWin(x:any){for(const subs of this.winSubs.values())for(const f of subs)f(x)}
+ statusSnapshot(){return this.store.workers(undefined,false).map(w=>({id:w.id,name:w.name,agent:w.agent,pane:w.pane,status:w.status,model:w.executedModel??w.model,effort:w.executedEffort??w.effort,elapsedMs:(w.settledAt??now())-(w.startedAt??w.createdAt)}))}
+ traySnapshot(pane:string):TrayWorkerSnapshot[]{return this.store.workers(pane).map(w=>{const events=this.store.tools(w.id,8).reverse().map(({output,...event})=>event);return{id:w.id,name:w.name,agent:w.agent,status:w.status,elapsedMs:(w.settledAt??now())-(w.startedAt??w.createdAt),toolCount:w.toolCount,doing:w.currentDoing,model:w.executedModel??w.model,effort:w.executedEffort??w.effort,mode:w.mode,tokens:w.tokens,contextPct:w.contextPct,stats:w.contextPct!=null?`${Math.round(w.contextPct)}%`:w.tokens?`${Math.round(w.tokens/1000)}k tok`:undefined,error:w.error,task:w.task,summary:w.summary,output:w.output,filesModified:w.filesModified,events}})}
+ workerView(id:string):WorkerView|undefined{
+  const worker=this.store.worker(id)
+  if(!worker)return
+  const tools=this.store.toolsForView(id)
+  return{worker,tools,dispatches:this.store.dispatchesFor(id),transcript:mergeTranscript(this.store.transcriptFor(id),tools)}
+ }
+ async delegate(input:DelegateInput){if(input.client_request_id){const hit=this.store.getIdempotent(input.client_request_id);if(hit)return{...hit,idempotent_replay:true};const response=await this.delegateInner(input);this.store.putIdempotent(input.client_request_id,response);return response}return this.delegateInner(input)}
+ async delegateInner(input:DelegateInput){
+  const pane=input.pane??process.env.TERN_PANE??'pane'
+  const agent=input.agent??'codex'
+  const workerId=rid('w');let cwd=input.cwd??process.cwd(),worktreePath:string|undefined,worktreeBranch:string|undefined
+  if(input.isolation==='worktree'){worktreePath=await createWorktree(cwd,workerId);worktreeBranch=`tern-orch-${workerId}`;cwd=worktreePath}
+  const w=this.store.createWorker({id:workerId,name:shortName(input.task,input.name),windowKey:input.window_key??'',task:input.task,pane,cwd,agent,model:input.model,effort:input.effort,mode:input.mode??'full-access',status:'queued',worktreePath,worktreeBranch})
+  const d=this.store.createDispatch({workerId:w.id,task:input.task,clientRequestId:input.client_request_id})
+  if(input.wait)this.waitingDispatches.add(d.id)
+  this.startRuntime(w.id,d.id,input)
+  if(input.wait){const timeout=input.timeout_ms??30000;const timer=setTimeout(()=>{this.waitingDispatches.delete(d.id);this.finishes.delete(d.id)},timeout);const res=await Promise.race([this.waitFinish(d.id).then(x=>({finished:true,result:x})),new Promise(r=>setTimeout(()=>r({finished:false}),timeout))])as any;clearTimeout(timer);if(res.finished)return{worker_id:w.id,dispatch_id:d.id,result:res.result};return{worker_id:w.id,dispatch_id:d.id,waiting:true,wake_upgraded:true}}
+  return{worker_id:w.id,dispatch_id:d.id}
+ }
+ async startRuntime(workerId:string,dispatchId:string,input:DelegateInput|{task?:string}={}){
+  const w=this.store.worker(workerId)!,d=this.store.dispatch(dispatchId)!;this.generations.set(workerId,(this.generations.get(workerId)??0)+1);this.store.updateWorker(workerId,{status:'running',startedAt:w.startedAt??now()});this.emitTray(w.pane)
+  let rt=this.runtimes.get(workerId)
+  if(!rt){const ro={brokerJsonPath:join(this.opts.dataDir,'broker.json'),cliPath:cliPath(this.opts),bunExe:this.opts.bunExe??process.execPath,settingsPath:this.opts.settingsPath};rt=this.opts.runtimeFactory?.(w,this,ro)??defaultFactory(w,this,ro);this.runtimes.set(workerId,rt)}
+  const prompt=workerPreamble({workerId,dispatchId,task:d.task});void rt.start(d,prompt)
+ }
+ waitFinish(dispatchId:string){return new Promise(r=>this.finishes.set(dispatchId,r))}
+ finish(workerId:string,dispatchId:string,status:'done'|'failed'|'stopped',patch:Partial<WorkerRecord>={}){
+  if(dispatchId)this.store.finishDispatch(dispatchId,status,this.reported.has(dispatchId));this.store.updateWorker(workerId,{status,...patch,settledAt:now()});this.waitingDispatches.delete(dispatchId)
+  const f=this.finishes.get(dispatchId);if(f){this.finishes.delete(dispatchId);f({status,...patch})}
+  const w=this.store.worker(workerId)!;this.emitTray(w.pane)
+ }
+ activeOrResolve(workerId:string,dispatchId?:string){const active=this.store.activeDispatchFor(workerId);if(!active)return{error:'already settled'}as const;if(dispatchId&&dispatchId===active.id)return{dispatch:active}as const;if(!dispatchId||this.store.dispatch(dispatchId)?.workerId===workerId)return{dispatch:active}as const;return{error:'unknown or mismatched dispatch'}as const}
+ reportDone(workerId:string,dispatchId:string|undefined,r:Omit<ReportDoneInput,'outcome'>&{outcome:ReportDoneInput['outcome']|'succeeded'}){
+  const rr=this.activeOrResolve(workerId,dispatchId);if('error'in rr)return{ok:false,error:rr.error};const d=rr.dispatch,w=this.store.worker(workerId)!
+  this.reported.add(d.id);this.generations.set(workerId,(this.generations.get(workerId)??0)+1);this.store.transcript({workerId,dispatchId:d.id,kind:'report',text:r.summary,createdAt:now(),report:{files_modified:r.files_modified,report_path:r.report_path}})
+  const outcome=r.outcome==='done'||r.outcome==='succeeded'?'done':r.outcome==='failed'?'failed':'stopped'
+  const wasWaiting=this.waitingDispatches.has(d.id);this.finish(workerId,d.id,outcome,{summary:r.summary,reportPath:r.report_path,filesModified:r.files_modified??[],error:outcome==='failed'?r.subject:undefined})
+  if(!wasWaiting)this.queueWake(w.pane,'wake_coordinator',compactWake({workerId,outcome,subject:r.subject,summary:r.summary,dispatchId:d.id}),workerId)
+  return{ok:true,dispatch_id:d.id}
+ }
+ promptDone(worker:WorkerRecord,dispatch:DispatchRecord,output:string){
+  if(this.closed)return
+  if(output&&!this.store.transcriptFor(worker.id).some(e=>e.dispatchId===dispatch.id&&e.kind==='message'))this.output(worker.id,dispatch.id,'message',output)
+  if(this.store.activeDispatchFor(worker.id)?.id!==dispatch.id)return
+  const generation=this.generations.get(worker.id)
+  const timer=setTimeout(()=>{
+   this.timers.delete(timer)
+   if(this.closed||this.generations.get(worker.id)!==generation||this.store.activeDispatchFor(worker.id)?.id!==dispatch.id)return
+   const files=this.store.tools(worker.id,100).flatMap(e=>e.files??[])
+   const wasWaiting=this.waitingDispatches.has(dispatch.id)
+   this.finish(worker.id,dispatch.id,'done',{output,filesModified:[...new Set(files)],summary:cleanTail(output,500)})
+   const excerpt=cleanTail(output.replace(/\s+/g,' '),280)||'No output captured.'
+   if(!wasWaiting)this.queueWake(worker.pane,'wake_coordinator',fallbackWake({workerId:worker.id,dispatchId:dispatch.id,excerpt}),worker.id)
+  },this.opts.quietGraceMs??1500)
+  this.timers.add(timer)
+ }
+ error(worker:WorkerRecord,dispatch:DispatchRecord,error:string){const wasWaiting=this.waitingDispatches.has(dispatch.id);this.finish(worker.id,dispatch.id,'failed',{error});if(!wasWaiting)this.queueWake(worker.pane,'wake_coordinator',compactWake({workerId:worker.id,outcome:'failed',subject:error,summary:'',dispatchId:dispatch.id}),worker.id)}
+ tool(workerId:string,e:Omit<ToolUpdate,'workerId'>){
+  const w=this.store.worker(workerId)
+  if(!w)return
+  const {inserted,event}=this.store.upsertTool({...e,workerId})
+  const target=event.target&&!event.label.includes(event.target)?event.target:undefined
+  const currentDoing=[event.label,target].filter(Boolean).join(' ')||w.currentDoing
+  this.store.updateWorker(workerId,{toolCount:w.toolCount+(inserted?1:0),currentDoing})
+  this.emitTray(w.pane)
+ }
+ output(workerId:string,dispatchId:string,kind:'message'|'thought',text:string){
+  if(!dispatchId||!text||this.closed)return
+  this.store.transcript({workerId,dispatchId,kind,text,createdAt:now()})
+  this.workerDirty(workerId)
+ }
+ private workerDirty(workerId:string){
+  if(this.dirtyWorkers.has(workerId))return
+  this.dirtyWorkers.add(workerId)
+  const timer=setTimeout(()=>{
+   this.timers.delete(timer)
+   this.dirtyWorkers.delete(workerId)
+   const worker=this.store.worker(workerId)
+   if(worker)this.emitMap(this.traySubs,worker.pane,{type:'worker_dirty',workerId})
+  },150)
+  this.timers.add(timer)
+ }
+ usage(workerId:string,u:{tokens?:number;contextPct?:number}){this.store.updateWorker(workerId,u);this.workerDirty(workerId)}
+ sessionReady(workerId:string,x:{acpSessionId?:string;executedModel?:string;executedEffort?:string}){this.store.updateWorker(workerId,x);const w=this.store.worker(workerId);if(w)this.emitTray(w.pane)}
+ progress(workerId:string,dispatchId:string|undefined,b:any){const rr=this.activeOrResolve(workerId,dispatchId);if('error'in rr)return{ok:false,error:rr.error};this.store.updateWorker(workerId,{currentDoing:String(b.text??b.doing??'progress')});return{ok:true,dispatch_id:rr.dispatch.id}}
+ async permission(worker:WorkerRecord,dispatch:DispatchRecord,request:any){
+  const tool=request.params?.toolCall
+  const input=tool?.rawInput
+  const command=typeof input==='string'?input:input?.command??input?.cmd
+  const paths=tool?.locations?.map((location:{path?:string})=>location.path).filter(Boolean).join(', ')
+  const detail=paths||(Array.isArray(command)?command.join(' '):command)||input?.file_path||input?.path
+  const description=String(tool?.title||'Tool action').replace(/\s+/g,' ').trim().slice(0,180)
+  const context=detail?' ('+String(detail).replace(/\s+/g,' ').trim().slice(0,240)+')':''
+  const options=permissionOptions(request)
+  const choices=options.map(({id,name,kind})=>name?name+' ['+id+']':kind&&kind!==id?kind+' ['+id+']':id)
+  const answer=(await this.askCoordinator(worker.id,dispatch.id,'Permission requested: '+description+context,[...choices,'deny'])).trim()
+  const option=options.find((o,i)=>o.id===answer||o.name===answer||choices[i]===answer)
+  if(/^(deny|cancel|reject)\b/i.test(answer)||answer.startsWith('error:')||/^(reject|deny|cancel)/i.test(option?.kind??option?.id??''))return permissionResult()
+  return permissionResult((option??options.find(isAllowOption))?.id)
+ }
+ askCoordinator(workerId:string,dispatchId:string|undefined,question:string,options?:string[]){
+  const rr=this.activeOrResolve(workerId,dispatchId);if('error'in rr)return Promise.resolve(`error: ${rr.error}`);const d=rr.dispatch,q=this.store.question({workerId,dispatchId:d.id,question,options});const w=this.store.worker(workerId)!
+  const choices=options?.length?' Options: '+options.join(', ')+'.':''
+  const answer=new Promise<string>(resolve=>this.questions.set(q.id,resolve))
+  this.queueWake(w.pane,'wake_coordinator',`Worker ${workerId} asks: ${question.slice(0,500)}${choices} Use reply_to_worker("${q.id}", answer).`,workerId)
+  return answer
+ }
+ replyToWorker(questionId:string,answer:string){this.store.answerQuestion(questionId,answer);this.questions.get(questionId)?.(answer);this.questions.delete(questionId);return{ok:true}}
+ async sendToWorker(workerId:string,task:string,mode:'queue'|'interrupt'='queue'){const rt=this.runtimes.get(workerId);if(mode==='interrupt'){await rt?.cancel?.();await new Promise(r=>setTimeout(r,100))}const prev=this.store.dispatchesFor(workerId).at(-1);const d=this.store.createDispatch({workerId,task,followUpOf:prev?.id});this.store.updateWorker(workerId,{status:'running',settledAt:undefined,summary:undefined,output:undefined});await this.startRuntime(workerId,d.id);return{worker_id:workerId,dispatch_id:d.id,reused_session:true,next:'Worker spawned as a live agent card in your Tern tray. Completion will wake this chat automatically — do not poll; continue other work or end your turn.'}}
+ async stopWorker(id:string,opts:{close?:boolean;removeWorktree?:boolean}|boolean=false){const o=typeof opts==='boolean'?{close:opts}:opts,w=this.store.worker(id);if(!w)return{ok:false};const rt=this.runtimes.get(id);if(o.close)await rt?.stop();else await rt?.cancel?.();if(o.removeWorktree&&w.worktreePath)await removeWorktree(w.cwd,w.worktreePath).catch(()=>{});this.finish(id,this.store.activeDispatchFor(id)?.id??'','stopped');return{ok:true}}
+ dismissWorker(id:string){this.store.updateWorker(id,{dismissed:true});const w=this.store.worker(id)!;this.emitTray(w.pane);return{ok:true}}
+ readWorker(id:string,offset=0,view='summary'){
+  const w=this.store.worker(id);if(!w)return{error:'unknown worker'}
+  if(!['summary','transcript','tools'].includes(view))return{error:'unknown worker view'}
+  for(const wake of this.store.pendingWakesForWorker(id)){this.store.markWake(wake.id,'delivered');this.queueWindow(w,{type:'cancel_wake',wake:{id:wake.id,pane:wake.pane}})}
+  offset=Number.isFinite(offset)?Math.max(0,Math.trunc(offset)):0
+  if(view==='transcript'){
+   const transcript=mergeTranscript(this.store.transcriptFor(id)).map(entry=>'['+entry.kind+'] '+entry.text.trim()).join('\n')
+   const text=fitText(transcript.slice(offset,offset+5500).replace(/[\uD800-\uDBFF]$/,''),6300)
+   const next_offset=offset+text.length
+   return{worker_id:id,view,text,offset,next_offset,has_more:next_offset<transcript.length,total_chars:transcript.length}
+  }
+  if(view==='tools'){
+   const events=this.store.tools(id,-1),tools:ReturnType<typeof toolRow>[]=[]
+   let budget=6200
+   for(let i=offset;i<events.length;i++){
+    const row=toolRow(events[i])
+    budget-=jsonBytes(row)+1
+    if(budget<0)break
+    tools.push(row)
+   }
+   const next_offset=offset+tools.length
+   return{worker_id:id,view,tools,offset,next_offset,has_more:next_offset<events.length,total:events.length}
+  }
+  const dispatchId=this.store.dispatchesFor(id).at(-1)?.id
+  const output=w.output??this.store.transcriptFor(id).filter(e=>e.kind==='message'&&e.dispatchId===dispatchId).map(e=>e.text).join('')
+  const output_excerpt=cleanTail(output,fitText(output.trim(),2000,true).length)
+  const has_more_output=output.length>output_excerpt.length
+  const files_modified:string[]=[]
+  let fileBudget=480
+  for(const file of w.filesModified){
+   const size=jsonBytes(file)+1
+   if(size>fileBudget)continue
+   files_modified.push(file)
+   fileBudget-=size
+  }
+  return{
+   worker_id:id,name:fitText(w.name,144),agent:w.agent,status:w.status,
+   model:fitText(w.executedModel??w.model??'',96)||null,effort:fitText(w.executedEffort??w.effort??'',40)||null,
+   mode:w.mode,elapsed_ms:(w.settledAt??now())-(w.startedAt??w.createdAt),tool_count:w.toolCount,
+   tokens:w.tokens??null,context_pct:w.contextPct??null,
+   summary:w.summary?fitText(w.summary,800):null,report_path:w.reportPath?fitText(w.reportPath,300):null,
+   files_modified,error:w.error?fitText(w.error,220):null,recent_tools:this.store.tools(id,10).map(toolRow),
+   output_excerpt,total_output_chars:output.length,has_more_output,
+   worker:{id},has_more:has_more_output,total_bytes:Buffer.byteLength(output)
+  }
+ }
+ queueWindow(w:WorkerRecord,x:any){const exact=this.winSubs.get(w.windowKey);if(exact?.size)for(const f of exact)f(x);else this.broadcastWin(x)}
+ queueWake(pane:string,kind:string,text:string,workerId?:string){const w=workerId?this.store.worker(workerId):undefined,windowKey=w?.windowKey??pane;const wake=this.store.wake({windowKey,pane,workerId,kind,text});this.queueWindow(w??{windowKey}as WorkerRecord,{type:kind,wake});return wake}
+ emitTray(pane:string){this.emitMap(this.traySubs,pane,{type:'update',workers:this.traySnapshot(pane)});this.broadcastWin({type:'status_snapshot',workers:this.statusSnapshot()})}
+}
+export async function createBroker(opts:BrokerOpts){return new Broker(opts).start()}
