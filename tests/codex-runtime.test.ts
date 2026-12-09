@@ -1,16 +1,27 @@
-import {test,expect} from 'bun:test'
-import {mkdtempSync} from 'node:fs'
+import {afterEach,test,expect,spyOn} from 'bun:test'
+import {mkdtempSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os';import {join} from 'node:path'
 import {Broker} from '../src/broker'
 import {CodexRuntime,mapMode} from '../src/codex-runtime'
+import {callTool} from '../src/mcp-server'
 
 const mock=join(process.cwd(),'tests','helpers','mock-worker-acp.ts')
 function factory(){return (w:any,h:any,o:any)=>new CodexRuntime(w,h,{...o,command:[process.execPath,mock]}) as any}
+let dir:string|undefined,broker:Broker|undefined
+const priorBehavior=process.env.MOCK_WORKER_BEHAVIOR
+afterEach(async()=>{
+ try{await broker?.stop()}finally{
+  if(dir)rmSync(dir,{recursive:true,force:true})
+  broker=undefined;dir=undefined
+  if(priorBehavior===undefined)delete process.env.MOCK_WORKER_BEHAVIOR
+  else process.env.MOCK_WORKER_BEHAVIOR=priorBehavior
+ }
+})
 async function setup(behavior='report'){
  process.env.MOCK_WORKER_BEHAVIOR=behavior
- const dir=mkdtempSync(join(tmpdir(),'orch-rt-'))
- const b=await new Broker({dataDir:dir,quietGraceMs:20,runtimeFactory:factory()}).start()
- return b
+ dir=mkdtempSync(join(tmpdir(),'orch-rt-'))
+ broker=new Broker({dataDir:dir,quietGraceMs:20,runtimeFactory:factory()})
+ return broker.start()
 }
 async function waitFor<T>(read:()=>T|undefined){
  const deadline=Date.now()+2000
@@ -32,7 +43,6 @@ test('codex runtime delegates to mock ACP, records tools/usage/report/wake',asyn
  expect(tool).toMatchObject({label:'Grep',target:'rg normal src/a.ts',state:'ok',files:['src/a.ts']})
  expect(tool.output).toStartWith('match\n');expect(tool.output).toHaveLength(2000)
  const wakes=b.store.pendingWakes('p');expect(wakes.length+1).toBeGreaterThan(0)
- await b.stop()
 },10000)
 test('mode mapping and follow-up reuses live runtime/session',async()=>{
  expect(mapMode('full-access')).toBe('agent-full-access');expect(mapMode('auto')).toBe('agent');expect(mapMode('read-only')).toBe('read-only')
@@ -44,28 +54,41 @@ test('mode mapping and follow-up reuses live runtime/session',async()=>{
  await b.waitFinish(f.dispatch_id)
  expect(b.runtimes.get(r.worker_id)).toBe(rt)
  expect(b.store.dispatchesFor(r.worker_id)).toHaveLength(2)
- await b.stop()
 },10000)
 
 test('read-only runtime approves titleless report_done permission without a coordinator wake',async()=>{
  const b=await setup('report-permission')
- try{
-  const r=await b.delegate({task:'Report completion',pane:'p',window_key:'win',mode:'read-only',wait:true,timeout_ms:2000})
-  expect(r).toMatchObject({result:{status:'done',summary:'Finished prompt 1.'}})
-  expect(b.store.db.query('SELECT * FROM questions').all()).toHaveLength(0)
-  expect(b.store.pendingWakes('win')).toHaveLength(0)
- }finally{await b.stop()}
+ const r=await b.delegate({task:'Report completion',pane:'p',window_key:'win',mode:'read-only',wait:true,timeout_ms:2000})
+ expect(r).toMatchObject({result:{status:'done',summary:'Finished prompt 1.'}})
+ expect(b.store.db.query('SELECT * FROM questions').all()).toHaveLength(0)
+ expect(b.store.pendingWakes('win')).toHaveLength(0)
 })
 
 test('read-only runtime recovers the title of a workspace permission for the coordinator',async()=>{
  const b=await setup('write-permission')
- try{
-  const r=await b.delegate({task:'Check a file write',pane:'p',window_key:'win',mode:'read-only'})
-  const questions=b.store.db.query<{id:string;question:string},[]>("SELECT id, question FROM questions WHERE status = 'pending'")
-  const question=await waitFor(()=>questions.get()??undefined)
-  expect(question.question).toBe('Permission requested: Write foo.txt')
-  expect(b.store.pendingWakes('win')[0]?.text).toContain(question.question)
-  b.replyToWorker(question.id,'deny')
-  expect(await waitFor(()=>b.store.worker(r.worker_id)?.output)).toContain('Permission cancelled.')
- }finally{await b.stop()}
+ const r=await b.delegate({task:'Check a file write',pane:'p',window_key:'win',mode:'read-only'})
+ const questions=b.store.db.query<{id:string;question:string},[]>("SELECT id, question FROM questions WHERE status = 'pending'")
+ const question=await waitFor(()=>questions.get()??undefined)
+ expect(question.question).toBe('Permission requested: Write foo.txt')
+ expect(b.store.pendingWakes('win')[0]?.text).toContain(question.question)
+ b.replyToWorker(question.id,'deny')
+ expect(await waitFor(()=>b.store.worker(r.worker_id)?.output)).toContain('Permission cancelled.')
+})
+
+test.each([['hold','stopped',0],['report-hold','done',1]] as const)('closing an ACP worker with behavior %s preserves the %s outcome',async(behavior,status,wakes)=>{
+ const b=await setup(behavior)
+ const error=spyOn(b,'error')
+ const {worker_id,dispatch_id}=await b.delegate({task:'Keep the ACP prompt open',pane:'p',window_key:'win'})
+ await waitFor(()=>{
+  const w=b.store.worker(worker_id)
+  return w?.toolCount&&(status==='stopped'||w.status==='done')?w:undefined
+ })
+ expect(await callTool('stop_worker',{worker_id,close:true},{TERN_ORCH_BROKER:join(b.opts.dataDir,'broker.json')})).toEqual({ok:true})
+ expect(await waitFor(()=>error.mock.calls[0]?.[2])).toContain('acp process exited')
+ expect(b.store.worker(worker_id)?.status).toBe(status)
+ expect(b.store.worker(worker_id)?.error).toBeUndefined()
+ expect(b.store.dispatch(dispatch_id)?.status).toBe(status)
+ expect(b.runtimes.has(worker_id)).toBe(false)
+ expect(b.store.pendingWakes('win')).toHaveLength(wakes)
+ expect(b.store.pendingWakes('win').some(wake=>wake.text.includes('acp process exited'))).toBe(false)
 })

@@ -53,9 +53,10 @@ test('discovers built-in and custom agents with case-insensitive overrides',()=>
 test('migrates an existing workers table and preserves legacy rows',()=>{
  const path = join(tempDir(),'orch.sqlite')
  const old = new Store(path)
- old.db.exec('ALTER TABLE workers DROP COLUMN agent')
- old.db.run('INSERT INTO workers (id, name, task, pane, cwd) VALUES (?, ?, ?, ?, ?)',['old','Legacy','old task','test','.'])
- old.close()
+ try {
+  old.db.exec('ALTER TABLE workers DROP COLUMN agent')
+  old.db.run('INSERT INTO workers (id, name, task, pane, cwd) VALUES (?, ?, ?, ?, ?)',['old','Legacy','old task','test','.'])
+ } finally {old.close()}
  const migrated = new Store(path)
  try {
   expect(migrated.worker('old')).toMatchObject({name:'Legacy',agent:'codex',task:'old task'})

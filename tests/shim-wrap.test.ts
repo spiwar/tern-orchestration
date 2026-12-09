@@ -1,4 +1,4 @@
-import {afterAll,expect,test} from 'bun:test'
+import {afterEach,beforeEach,expect,test} from 'bun:test'
 import {copyFileSync,existsSync,linkSync,mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join,resolve} from 'node:path'
@@ -6,11 +6,14 @@ import {apc,TspProxy} from '../src/tsp-proxy'
 import type {TrayWorkerSnapshot} from '../src/types'
 
 const windows=process.platform==='win32'
-const scratch=mkdtempSync(join(tmpdir(),'tern-shim-'))
-afterAll(()=>rmSync(scratch,{recursive:true}))
 const realTern=join(process.env.LOCALAPPDATA??'','Programs','Tern','tern.com')
-const mockBun=join(scratch,'mock bun.cmd')
-if(windows)writeFileSync(mockBun,'@echo off\r\necho %*\r\nexit /b 23\r\n')
+let scratch:string,mockBun:string
+beforeEach(()=>{
+ scratch=mkdtempSync(join(tmpdir(),'tern-shim-'))
+ mockBun=join(scratch,'mock bun.cmd')
+ if(windows)writeFileSync(mockBun,'@echo off\r\necho %*\r\nexit /b 23\r\n')
+})
+afterEach(()=>rmSync(scratch,{recursive:true,force:true}))
 
 function runShim(name:string,args:string[],overrides:Record<string,string>={}){
  const env={...process.env}

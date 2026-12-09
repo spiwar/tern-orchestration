@@ -3,7 +3,7 @@ import {join} from 'node:path'
 import {homedir} from 'node:os'
 export interface McpEnv{TERN_ORCH_BROKER?:string;TERN_ORCH_WORKER_ID?:string;TERN_ORCH_DISPATCH_ID?:string;TERN_PANE?:string;TERN_WINDOW_PANE?:string;TERN_WINDOW_KEY?:string;[k:string]:any}
 const workerTools=['report_done','ask_coordinator','report_progress']
-const coordTools=['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','answer_worker','stop_worker']
+const coordTools=['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','answer_worker','stop_worker','wait_for_workers']
 export function roleFor(env:McpEnv=process.env){return env.TERN_ORCH_WORKER_ID?'worker':'coordinator'}
 function obj(properties:any={},required:string[]=[]){return{type:'object',properties,required,additionalProperties:false}}
 const str=(description:string,extra:any={})=>({type:'string',description,...extra})
@@ -19,12 +19,14 @@ export const schemas:Record<string,any>={
  reply_to_worker:obj({worker_id:str('Worker id'),question_id:str('Question id from the worker'),answer:str('Answer to deliver')},['question_id','answer']),
  read_worker:obj({worker_id:str('Worker id'),view:{type:'string',enum:['summary','transcript','tools'],default:'summary',description:'Worker summary, plain-text transcript, or tool history'},offset:{type:'integer',minimum:0,default:0,description:'Use next_offset for the next page. Counts UTF-16 code units in transcript view and rows in tools view.'}},['worker_id']),
  answer_worker:obj({question_id:str('Question id'),answer:str('Answer to deliver'),worker_id:str('Optional worker id')},['question_id','answer']),
- stop_worker:obj({worker_id:str('Worker id'),close:bool('Close the worker process entirely rather than only cancelling the active turn')},['worker_id'])
+ stop_worker:obj({worker_id:str('Worker id'),close:bool('Close the worker process entirely rather than only cancelling the active turn')},['worker_id']),
+ wait_for_workers:obj({worker_ids:{type:'array',items:{type:'string'},description:'Worker IDs. Defaults to active and recent workers in this pane.'},mode:{type:'string',enum:['all','any'],default:'all',description:'Return when all targets settle, or when any target settles.'},timeout_ms:{type:'number',default:120000,description:'Milliseconds to wait, clamped to 100–300000.'}})
 }
 const descriptions:Record<string,string>={
  list_agents:'List built-in and custom Tern ACP agent IDs, their readiness, and worker sessions.',
  delegate_task:'Delegate to a live worker. Defaults to full-access, with auto or agent for interactive approvals and read-only for inspection.',
- read_worker:'Read a compact worker summary, a page of plain-text transcript, or a page of tool history.'
+ read_worker:'Read a compact worker summary, a page of plain-text transcript, or a page of tool history.',
+ wait_for_workers:'Wait for workers to settle and return compact summaries. Use this if your harness prevents ending your turn while workers run.'
 }
 export function toolsFor(role:string){const names=role==='worker'?workerTools:coordTools;return names.map(name=>({name,description:descriptions[name]??`tern-orchestration ${name}`,inputSchema:schemas[name]}))}
 export function defaultBrokerPath(){return process.platform==='win32'?join(process.env.LOCALAPPDATA??join(homedir(),'AppData','Local'),'Tern','plugin-data','tern-orchestration','broker.json'):join(homedir(),'.local','share','tern','plugin-data','tern-orchestration','broker.json')}
@@ -48,11 +50,33 @@ export async function callTool(name:string,args:any,env:McpEnv=process.env){
   return api(env,`/api/workers/${args.worker_id}/read?${query}`,{},'GET')
  }
  if(name==='stop_worker')return api(env,`/api/workers/${args.worker_id}/stop`,{close:args.close})
+ if(name==='wait_for_workers')return api(env,'/api/wait',{...args,pane:env.TERN_PANE??env.TERN_WINDOW_PANE,window_key:env.TERN_WINDOW_KEY})
 }
 function result(x:any,compact=false){return{content:[{type:'text',text:typeof x==='string'?x:JSON.stringify(x,null,compact?0:2)}]}}
 export async function serveMcp(env:McpEnv=process.env){
- let buf='';process.stdin.on('data',async d=>{buf+=d.toString();let i;while((i=buf.indexOf('\n'))>=0){const line=buf.slice(0,i).trim();buf=buf.slice(i+1);if(!line)continue;let m:any;try{m=JSON.parse(line)}catch{continue};if(m.id===undefined)continue;try{let res:any;if(m.method==='initialize')res={protocolVersion:m.params?.protocolVersion??'2024-11-05',capabilities:{tools:{}},serverInfo:{name:'tern-orchestration',version:'0.1.0'}};else if(m.method==='tools/list')res={tools:toolsFor(roleFor(env))};else if(m.method==='tools/call'){
-  const {name,arguments:args}=m.params
-  res=result(await callTool(name,args??{},env),name==='read_worker'||name==='list_agents')
- }else res={};process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result:res})+'\n')}catch(e){process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,error:{code:-32000,message:e instanceof Error?e.message:String(e)}})+'\n')}}})
+ async function respond(m:any){
+  try{
+   let res={}
+   if(m.method==='initialize')res={protocolVersion:m.params?.protocolVersion??'2024-11-05',capabilities:{tools:{}},serverInfo:{name:'tern-orchestration',version:'0.1.0'}}
+   else if(m.method==='tools/list')res={tools:toolsFor(roleFor(env))}
+   else if(m.method==='tools/call'){
+    const {name,arguments:args}=m.params
+    res=result(await callTool(name,args??{},env),name==='read_worker'||name==='list_agents'||name==='wait_for_workers')
+   }
+   process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result:res})+'\n')
+  }catch(e){process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,error:{code:-32000,message:e instanceof Error?e.message:String(e)}})+'\n')}
+ }
+ let buf=''
+ process.stdin.on('data',d=>{
+  buf+=d.toString()
+  let i
+  while((i=buf.indexOf('\n'))>=0){
+   const line=buf.slice(0,i).trim()
+   buf=buf.slice(i+1)
+   if(!line)continue
+   let m:any
+   try{m=JSON.parse(line)}catch{continue}
+   if(m?.id!==undefined)void respond(m)
+  }
+ })
 }

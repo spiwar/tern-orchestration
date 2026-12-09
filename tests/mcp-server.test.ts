@@ -1,9 +1,9 @@
 import {test,expect} from 'bun:test'
 import {roleFor,toolsFor,callTool} from '../src/mcp-server'
 
-test('coordinator exposes exactly seven coordinator tools',()=>{
+test('coordinator exposes exactly eight coordinator tools',()=>{
  expect(roleFor({})).toBe('coordinator')
- expect(toolsFor('coordinator').map(x=>x.name)).toEqual(['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','answer_worker','stop_worker'])
+ expect(toolsFor('coordinator').map(x=>x.name)).toEqual(['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','answer_worker','stop_worker','wait_for_workers'])
 })
 test('worker exposes exactly three worker tools',()=>{
  expect(roleFor({TERN_ORCH_WORKER_ID:'w'})).toBe('worker')

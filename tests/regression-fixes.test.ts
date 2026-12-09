@@ -1,4 +1,4 @@
-import {test,expect} from 'bun:test'
+import {afterEach,test,expect} from 'bun:test'
 import {execFileSync} from 'node:child_process'
 import {mkdirSync,mkdtempSync,writeFileSync,readFileSync,existsSync,rmSync} from 'node:fs'
 import {fileURLToPath} from 'node:url'
@@ -11,7 +11,16 @@ import {install,uninstall} from '../src/cli'
 import {AcpClient} from '../src/acp-client'
 
 class ManualRuntime implements RuntimeLike{starts:string[]=[];cancels=0;stops=0;async start(d:any,prompt:string){this.starts.push(prompt)}async cancel(){this.cancels++}async stop(){this.stops++}}
-async function setup(){const dir=mkdtempSync(join(tmpdir(),'orch-reg-'));const rts:ManualRuntime[]=[];const b=await new Broker({dataDir:dir,quietGraceMs:1000,runtimeFactory:(w,h,o)=>{const r=new ManualRuntime();rts.push(r);return r}}).start();return{b,rts}}
+let broker:Broker|undefined
+const dirs:string[]=[]
+function tempDir(prefix:string){const dir=mkdtempSync(join(tmpdir(),prefix));dirs.push(dir);return dir}
+afterEach(async()=>{
+ try{await broker?.stop()}finally{
+  broker=undefined
+  for(const dir of dirs.splice(0).reverse())rmSync(dir,{recursive:true,force:true})
+ }
+})
+async function setup(){const rts:ManualRuntime[]=[];broker=new Broker({dataDir:tempDir('orch-reg-'),quietGraceMs:1000,runtimeFactory:()=>{const r=new ManualRuntime();rts.push(r);return r}});return{b:await broker.start(),rts}}
 const sleep=(ms:number)=>new Promise(r=>setTimeout(r,ms))
 
 test('follow-up report_done with stale initial dispatch id resolves to active running dispatch',async()=>{
@@ -24,7 +33,6 @@ test('follow-up report_done with stale initial dispatch id resolves to active ru
  expect(b.store.dispatch(f.dispatch_id)?.status).toBe('done')
  const again=b.reportDone(r.worker_id,r.dispatch_id,{outcome:'done',subject:'too late',summary:'no stomp'}) as any
  expect(again.ok).toBe(false);expect(again.error).toContain('settled')
- await b.stop()
 })
 test('wait true completion does not also queue async coordinator wake',async()=>{
  const{b}=await setup();const pending=b.delegate({task:'blocking',pane:'p',window_key:'win',wait:true,timeout_ms:500}) as Promise<any>
@@ -32,7 +40,6 @@ test('wait true completion does not also queue async coordinator wake',async()=>
  const rep=b.reportDone(w.id,d.id,{outcome:'done',subject:'done',summary:'inside wait'}) as any;expect(rep.ok).toBe(true)
  const r=await pending;expect(r.result?.status).toBe('done')
  expect(b.store.pendingWakesForWorker(w.id)).toHaveLength(0);expect(b.store.pendingWakes('win')).toHaveLength(0)
- await b.stop()
 })
 test('read_worker marks pending wakes delivered and emits cancel_wake',async()=>{
  const{b}=await setup();const events:any[]=[];b.winSubs.set('win',new Set([(x:any)=>events.push(x)]))
@@ -42,22 +49,21 @@ test('read_worker marks pending wakes delivered and emits cancel_wake',async()=>
  b.readWorker(r.worker_id)
  expect(b.store.pendingWakesForWorker(r.worker_id)).toHaveLength(0)
  expect(events.some(x=>x.type==='cancel_wake')).toBe(true)
- await b.stop()
 })
 test('tool_call_update deduplicates by toolCallId and only increments tool count once',async()=>{
  const{b}=await setup();const r=await b.delegate({task:'tools',pane:'p'}) as any
  b.tool(r.worker_id,{dispatchId:r.dispatch_id,toolCallId:'tc1',label:'Read',state:'run',t0:1,target:'a.ts',files:['a.ts']})
  b.tool(r.worker_id,{dispatchId:r.dispatch_id,toolCallId:'tc1',label:'Read',state:'ok',t0:1,t1:2,target:'a.ts',files:['a.ts']})
  expect(b.store.tools(r.worker_id)).toHaveLength(1);expect(b.store.tools(r.worker_id)[0].state).toBe('ok');expect(b.store.worker(r.worker_id)?.toolCount).toBe(1)
- await b.stop()
 })
 test('stop interrupt calls cancel and close calls runtime stop',async()=>{
  const{b,rts}=await setup();const r=await b.delegate({task:'tools',pane:'p'}) as any
- await b.sendToWorker(r.worker_id,'interrupt now','interrupt');expect(rts[0].cancels).toBe(1)
+ const followup=await b.sendToWorker(r.worker_id,'interrupt now','interrupt');expect(rts[0].cancels).toBe(1)
  await b.stopWorker(r.worker_id,{close:false});expect(rts[0].cancels).toBe(2);expect(rts[0].stops).toBe(0)
+ expect(b.store.dispatch(r.dispatch_id)?.status).toBe('stopped')
+ expect(b.store.dispatch(followup.dispatch_id)?.status).toBe('stopped')
  const r2=await b.delegate({task:'tools2',pane:'p'}) as any
  await b.stopWorker(r2.worker_id,{close:true});expect(rts[1].stops).toBe(1)
- await b.stop()
 })
 
 const snap=(id:string):TrayWorkerSnapshot=>({id,name:id,agent:'codex',status:'running',elapsedMs:1000,toolCount:1,doing:'Read',model:'gpt-6.2-sol',effort:'xhigh',task:'task',filesModified:[],events:[{workerId:id,dispatchId:'d',label:'Read',state:'ok',t0:100,t1:200,target:'a.ts',files:['a.ts']}]})
@@ -85,7 +91,7 @@ test('MCP schemas include required properties enums and rich delegate fields',()
  expect(delegate.inputSchema.required).toEqual(['task']);expect(delegate.inputSchema.properties.effort.enum).toContain('xhigh');expect(delegate.inputSchema.properties.isolation.enum).toEqual(['current','worktree'])
  const report=toolsFor('worker').find(x=>x.name==='report_done')!
  expect(report.inputSchema.required).toEqual(['outcome','subject','summary']);expect(report.inputSchema.properties.dispatch_id.type).toBe('string')
- expect(toolsFor('coordinator')).toHaveLength(7);expect(toolsFor('worker')).toHaveLength(3)
+ expect(toolsFor('coordinator')).toHaveLength(8);expect(toolsFor('worker')).toHaveLength(3)
 })
 test('skill has valid YAML frontmatter for discovery',()=>{
  const markdown=readFileSync(new URL('../skill/SKILL.md',import.meta.url),'utf8')
@@ -131,7 +137,7 @@ test('CLI installs and removes both skill copies when Gemini is configured',()=>
  }
 })
 test('install and uninstall atomically merge temp settings without touching real settings',async()=>{
- const dir=mkdtempSync(join(tmpdir(),'orch-settings-'));const path=join(dir,'settings.json')
+ const path=join(tempDir('orch-settings-'),'settings.json')
  writeFileSync(path,JSON.stringify({agents:{mcp:[{name:'other',enabled:true}]},plugins_disabled:['tern-orchestration','x']},null,2))
  await install(path,true,true)
  const x=JSON.parse(readFileSync(path,'utf8'));const entry=x.agents.mcp.find((m:any)=>m.name==='tern-orchestration')
@@ -143,24 +149,24 @@ test('install and uninstall atomically merge temp settings without touching real
 
 test('generation guard prevents quiet fallback from stomping an already reported result',async()=>{
  class AutoRuntime implements RuntimeLike{constructor(public h:any){}async start(d:any,prompt:string){setTimeout(()=>this.h.promptDone({id:'w',pane:'p'},d,'fallback output'),5)}async stop(){}}
- const dir=mkdtempSync(join(tmpdir(),'orch-gen-'));const b=await new Broker({dataDir:dir,quietGraceMs:20,runtimeFactory:(w,h)=>new AutoRuntime(h)}).start()
+ broker=new Broker({dataDir:tempDir('orch-gen-'),quietGraceMs:20,runtimeFactory:(w,h)=>new AutoRuntime(h)})
+ const b=await broker.start()
  const r=await b.delegate({task:'gen',pane:'p'}) as any
  b.reportDone(r.worker_id,r.dispatch_id,{outcome:'done',subject:'reported',summary:'canonical summary'})
  await sleep(60)
  expect(b.store.worker(r.worker_id)?.summary).toBe('canonical summary')
  expect(b.store.pendingWakesForWorker(r.worker_id)).toHaveLength(1)
- await b.stop()
 })
 test('worktree isolation stores branch path and stop can remove it',async()=>{
- const repo=mkdtempSync(join(tmpdir(),'orch-repo-'))
+ const repo=tempDir('orch-repo-')
  const git=async(...args:string[])=>{const p=Bun.spawn({cmd:['git','-C',repo,...args],stdout:'pipe',stderr:'pipe'});expect(await p.exited).toBe(0)}
  await git('init');await git('config','user.email','test@example.com');await git('config','user.name','test');writeFileSync(join(repo,'a.txt'),'a');await git('add','a.txt');await git('commit','-m','init')
  const{b}=await setup();const r=await b.delegate({task:'isolated',pane:'p',cwd:repo,isolation:'worktree'}) as any
  const w=b.store.worker(r.worker_id)!
+ if(w.worktreePath)dirs.push(w.worktreePath)
  expect(w.worktreePath).toBeTruthy();expect(w.cwd).toBe(w.worktreePath!);expect(w.worktreeBranch).toContain(r.worker_id);expect(existsSync(w.worktreePath!)).toBe(true)
  await b.stopWorker(w.id,{close:false,removeWorktree:true})
  expect(existsSync(w.worktreePath!)).toBe(false)
- await b.stop()
 },10000)
 
 test('window stream cancellation removes subscriber and wake routing uses exact window key with broadcast fallback',async()=>{
@@ -174,7 +180,6 @@ test('window stream cancellation removes subscriber and wake routing uses exact 
  const r2=await b.delegate({task:'fallback routing',pane:'p',window_key:'missing'}) as any
  b.reportDone(r2.worker_id,r2.dispatch_id,{outcome:'done',subject:'done',summary:'fallback'})
  expect(otherEvents.some(x=>x.type==='wake_coordinator')).toBe(true)
- await b.stop()
 })
 
 test('wake_delivered and wake_failed window events update wake rows',async()=>{
@@ -186,7 +191,6 @@ test('wake_delivered and wake_failed window events update wake rows',async()=>{
  const wake2=b.store.wake({windowKey:'win',pane:'p',workerId:r.worker_id,kind:'wake_coordinator',text:'x'})
  b.windowEvent({kind:'wake_failed',ev:{wake_ids:[wake2.id]}})
  expect(b.store.pendingWakesForWorker(r.worker_id)).toHaveLength(0)
- await b.stop()
 })
 test('ACP stderr ring tail is included when child exits unexpectedly',async()=>{
  const c=new AcpClient([process.execPath,'-e','console.error("boom tail");process.exit(1)'],process.cwd())
@@ -199,7 +203,6 @@ test('wait timeout upgrades completion back to async wake delivery',async()=>{
  expect(r.waiting).toBe(true)
  b.reportDone(r.worker_id,r.dispatch_id,{outcome:'done',subject:'done',summary:'after timeout'})
  expect(b.store.pendingWakes('win')).toHaveLength(1)
- await b.stop()
 })
 
 test('injection writer flushes immediately when child is idle and at child output boundaries',()=>{

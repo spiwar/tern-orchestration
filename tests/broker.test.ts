@@ -1,10 +1,14 @@
-import {test,expect} from 'bun:test'
-import {mkdtempSync} from 'node:fs';import {tmpdir} from 'node:os';import {join} from 'node:path'
+import {afterEach,test,expect} from 'bun:test'
+import {mkdtempSync,rmSync} from 'node:fs';import {tmpdir} from 'node:os';import {join} from 'node:path'
 import {Broker,type RuntimeLike} from '../src/broker'
 
 class FakeRuntime implements RuntimeLike{static instances:FakeRuntime[]=[];sessionId='same-session';starts:string[]=[];constructor(public w:any,public h:any){FakeRuntime.instances.push(this)}async start(d:any,prompt:string){this.starts.push(prompt);setTimeout(()=>this.h.promptDone({...this.w,acpSessionId:this.sessionId},d,'raw saved output'),5)}async stop(){}}
 function factory(){return (w:any,h:any)=>new FakeRuntime(w,h)}
-async function setup(){FakeRuntime.instances=[];const dir=mkdtempSync(join(tmpdir(),'orch-br-'));return new Broker({dataDir:dir,quietGraceMs:5,runtimeFactory:factory()}).start()}
+let dir:string|undefined,broker:Broker|undefined
+afterEach(async()=>{
+ try{await broker?.stop()}finally{if(dir)rmSync(dir,{recursive:true,force:true});broker=undefined;dir=undefined}
+})
+async function setup(){FakeRuntime.instances=[];dir=mkdtempSync(join(tmpdir(),'orch-br-'));broker=new Broker({dataDir:dir,quietGraceMs:5,runtimeFactory:factory()});return broker.start()}
 const sleep=(ms:number)=>new Promise(r=>setTimeout(r,ms))
 
 test('delegate fallback unreported turn creates compact wake and read_worker delivers it',async()=>{
@@ -14,7 +18,6 @@ test('delegate fallback unreported turn creates compact wake and read_worker del
  const wakes=b.store.pendingWakes('p');expect(wakes.length).toBe(1);expect(wakes[0].text.length).toBeLessThan(350);expect(wakes[0].text).toContain('read_worker')
  const read=b.readWorker(r.worker_id) as any;expect(read.worker.id).toBe(r.worker_id);expect(read.has_more).toBe(false)
  expect(b.store.pendingWakes('p')).toHaveLength(0)
- await b.stop()
 })
 test('report_done fences dispatch, settles correctly, and wake stays compact',async()=>{
  const b=await setup();const r=await b.delegate({task:'report',pane:'p',window_key:'p'}) as any
@@ -23,7 +26,6 @@ test('report_done fences dispatch, settles correctly, and wake stays compact',as
  await sleep(20)
  const w=b.store.worker(r.worker_id)!;expect(w.summary).toBe('compact summary');expect(w.filesModified).toEqual(['x.ts'])
  expect(b.store.pendingWakes('p')[0].text.length).toBeLessThan(700)
- await b.stop()
 })
 test('window stream replays pending wakes for every pane in the subscribed window',async()=>{
  const b=await setup()
@@ -45,14 +47,12 @@ test('window stream replays pending wakes for every pane in the subscribed windo
   expect(b.store.pendingWakes('other').map(wake=>wake.id)).toEqual([other.id])
  }finally{
   await stream.cancel()
-  await b.stop()
  }
 })
 test('follow-up creates dispatch linked to prior and reuses runtime',async()=>{
  const b=await setup();const r=await b.delegate({task:'first',pane:'p'}) as any;await sleep(20)
  const f=await b.sendToWorker(r.worker_id,'second') as any;const ds=b.store.dispatchesFor(r.worker_id)
  expect(ds).toHaveLength(2);expect(ds[1].followUpOf).toBe(r.dispatch_id);expect(b.runtimes.get(r.worker_id)).toBe(FakeRuntime.instances[0]);expect(FakeRuntime.instances).toHaveLength(1)
- await b.stop()
 })
 test('ask_coordinator blocks until reply and read budget paginates large output',async()=>{
  const b=await setup();const r=await b.delegate({task:'question',pane:'p'}) as any
@@ -61,7 +61,6 @@ test('ask_coordinator blocks until reply and read budget paginates large output'
  b.replyToWorker(q.id,'a');expect(await pending).toBe('a');expect(b.store.getQuestion(q.id).status).toBe('answered')
  b.store.updateWorker(r.worker_id,{output:'x'.repeat(9000)});const page=b.readWorker(r.worker_id,0) as any
  expect(page.total_bytes).toBeGreaterThan(6500);expect(JSON.stringify(page).length).toBeLessThan(6900);expect(page.has_more).toBe(true)
- await b.stop()
 })
 test('stop_worker and idempotent client_request_id and wait timeout upgrade',async()=>{
  const b=await setup();const r=await b.delegate({task:'slow',pane:'p',wait:true,timeout_ms:1,client_request_id:'abc'}) as any
@@ -69,5 +68,4 @@ test('stop_worker and idempotent client_request_id and wait timeout upgrade',asy
  const again=await b.delegate({task:'slow',pane:'p',client_request_id:'abc'}) as any
  expect(again.idempotent_replay).toBe(true);expect(again.worker_id).toBe(r.worker_id)
  const st=await b.stopWorker(r.worker_id,true) as any;expect(st.ok).toBe(true);expect(b.store.worker(r.worker_id)?.status).toBe('stopped')
- await b.stop()
 })

@@ -36,17 +36,17 @@ CREATE TABLE IF NOT EXISTS idempotency_keys(key TEXT PRIMARY KEY,response TEXT,c
  }
  worker(id:string){const r=this.db.query('SELECT * FROM workers WHERE id=?').get(id)as any;return r?this.rowWorker(r):undefined}
  workers(pane?:string,includeDismissed=false){const rows=(pane?this.db.query('SELECT * FROM workers WHERE pane=?').all(pane):this.db.query('SELECT * FROM workers').all())as any[];return rows.map(r=>this.rowWorker(r)).filter(w=>includeDismissed||!w.dismissed)}
- agentWorkers(){
-  return this.db.query<Pick<WorkerRecord,'id'|'name'|'agent'|'status'|'model'|'effort'|'mode'|'toolCount'|'createdAt'|'startedAt'|'settledAt'|'summary'>,[]>(`WITH candidates AS (
+ agentWorkers(pane?:string,windowKey?:string){
+  return this.db.query<Pick<WorkerRecord,'id'|'name'|'agent'|'status'|'model'|'effort'|'mode'|'toolCount'|'createdAt'|'startedAt'|'settledAt'|'summary'>,[string|null,string|null]>(`WITH candidates AS (
    SELECT rowid AS seq,id,name,COALESCE(agent,'codex') AS agent,status,COALESCE(executedModel,model) AS model,
     COALESCE(executedEffort,effort) AS effort,mode,toolCount,createdAt,startedAt,settledAt,summary,
     COALESCE(settledAt,createdAt) AS recentAt,dismissed
-   FROM workers
+   FROM workers WHERE (?1 IS NULL OR pane=?1) AND (?2 IS NULL OR windowKey=?2)
   ), recent_settled AS (
    SELECT * FROM candidates WHERE status IN ('done','failed','stopped') AND NOT COALESCE(dismissed,0) ORDER BY recentAt DESC,seq DESC LIMIT 10
   )
   SELECT * FROM candidates WHERE status IN ('queued','running')
-  UNION ALL SELECT * FROM recent_settled ORDER BY recentAt DESC,seq DESC`).all()
+  UNION ALL SELECT * FROM recent_settled ORDER BY recentAt DESC,seq DESC`).all(pane??null,windowKey??null)
  }
  createDispatch(d:Partial<DispatchRecord>&{workerId:string;task:string}):DispatchRecord{
   const x:DispatchRecord={id:d.id??rid('d'),status:'running',createdAt:now(),reported:false,...d}as DispatchRecord

@@ -19,7 +19,7 @@ async function prompt(id:number,params:any){
  notify({sessionUpdate:'tool_call_update',toolCallId:'tc1',status:'completed',content:[{type:'content',content:{type:'text',text:'match\n'+'x'.repeat(3000)}}]})
  notify({sessionUpdate:'usage_update',used:3200,size:160000})
  const behavior=process.env.MOCK_WORKER_BEHAVIOR??'report'
- let shouldReport=behavior==='report'
+ let shouldReport=behavior==='report'||behavior==='report-hold'
  if(behavior==='report-permission'){
   notify({sessionUpdate:'tool_call',toolCallId:'tc-rd',title:process.env.MOCK_WORKER_RECEIPT?'Report result':'tern-orchestration: report_done'})
   notify({sessionUpdate:'tool_call',toolCallId:'tc-other',title:'Other tool'})
@@ -34,6 +34,7 @@ async function prompt(id:number,params:any){
  }
  if(shouldReport)await broker('/api/worker/report',{worker_id:process.env.TERN_ORCH_WORKER_ID,dispatch_id:dispatch,report:{outcome:'done',subject:'Mock complete',summary:`Finished prompt ${prompts}.`,files_modified:['src/a.ts']}})
  if(behavior==='ask'){const r=await broker('/api/worker/ask',{worker_id:process.env.TERN_ORCH_WORKER_ID,dispatch_id:dispatch,question:'Pick a direction?',options:['a','b']});notify({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'answer '+r.answer}})}
+ if(behavior==='hold'||behavior==='report-hold')return
  notify({sessionUpdate:'agent_message_chunk',content:{type:'text',text:behavior==='silent'?'raw unreported output':`mock output ${prompts}`}})
  send({jsonrpc:'2.0',id,result:{stopReason:'end_turn'}})
 }
