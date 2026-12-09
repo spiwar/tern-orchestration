@@ -210,5 +210,8 @@ test('handoff options remember recent models and their efforts across handoffs a
  ])
  const codex=await (await request(b,'/api/handoff/options?agent=codex')).json()
  expect(codex.efforts).toEqual(['xhigh','high','medium','low','minimal'])
- expect(codex.agents.map((agent:{id:string})=>agent.id)).toEqual(expect.arrayContaining(['omp','codex','claude','copilot','agy','handoff-test']))
+ expect(Object.fromEntries(codex.agents.map(({id,icon}:{id:string;icon:string})=>[id,icon]))).toEqual({
+  omp:'app-omp',codex:'provider:openai-codex',claude:'provider:anthropic',copilot:'provider:github-copilot',
+  agy:'provider:google-antigravity','handoff-test':'provider:handoff-test'
+ })
 })

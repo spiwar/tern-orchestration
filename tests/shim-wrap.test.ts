@@ -94,7 +94,7 @@ test.skipIf(!windows)('wrapped codex shim forwards --version to an executable in
 test('TspProxy leaves the native tray timer anchored until settlement',()=>{
  let workers:TrayWorkerSnapshot[]=[{id:'w',name:'Worker',agent:'codex',status:'running',elapsedMs:1000,toolCount:0,task:'task',filesModified:[],events:[]}]
  const injected:string[]=[]
- const proxy=new TspProxy({workers:()=>workers,action:()=>{}},frame=>injected.push(frame))
+ const proxy=new TspProxy({workers:()=>workers,action:()=>{}},frame=>{if(frame.startsWith('\x1b_tsp;f;'))injected.push(frame)})
  proxy.output(Buffer.from(apc('f',{sf:'acp',s:1,ops:[['add','dock.composer','dock',null,{id:'dock.composer'}]]})))
  expect(injected[0]).toContain('"k":"elapsed","p":{"role":"omp.tray.time","format":"short","age":1000}')
  workers=[{...workers[0],elapsedMs:2000}]

@@ -2,7 +2,7 @@ import {afterEach, expect, test} from 'bun:test'
 import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {dirname, join, resolve} from 'node:path'
-import {discoverAgents, resolveAgent} from '../src/agent-registry'
+import {discoverAgents, providerIcon, resolveAgent} from '../src/agent-registry'
 import {createBroker} from '../src/broker'
 import {Store} from '../src/db'
 import {callTool} from '../src/mcp-server'
@@ -10,6 +10,22 @@ import {callTool} from '../src/mcp-server'
 let scratch: string | undefined
 function tempDir() {return scratch = mkdtempSync(join(tmpdir(), 'tern-agents-'))}
 afterEach(()=>{if(scratch)rmSync(scratch,{recursive:true,force:true});scratch=undefined})
+
+test('provider icons resolve aliases and normalize custom agent IDs',()=>{
+ for(const [ids,icon] of [
+  [['codex',' OpenAI '],'provider:openai-codex'],
+  [['claude','ANTHROPIC'],'provider:anthropic'],
+  [['copilot','github-copilot'],'provider:github-copilot'],
+  [['agy','antigravity'],'provider:google-antigravity'],
+  [['omp'],'app-omp'],
+  [['gemini'],'provider:gemini'],
+  [['Cursor'],'provider:cursor'],
+  [[' /Custom__Agent/ '],'provider:custom-agent'],
+  [[undefined,'','  ','__'],'user'],
+ ] as const){
+  for(const id of ids)expect(providerIcon(id)).toBe(icon)
+ }
+})
 
 test('discovers built-in and custom agents with case-insensitive overrides',()=>{
  const dir = tempDir()

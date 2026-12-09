@@ -1,5 +1,5 @@
 import {test,expect} from 'bun:test'
-import {TspProxy,acpChildEnv,apc,readFoldWorkSetting,stripShimsFromPath,trayFrame,trayNode} from '../src/tsp-proxy'
+import {TspProxy,acpChildEnv,apc,createInjectionWriter,readFoldWorkSetting,stripShimsFromPath,trayFrame,trayNode} from '../src/tsp-proxy'
 import {defaultSettingsPath,ternSettingsPath} from '../src/cli'
 import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
@@ -42,7 +42,7 @@ test.skipIf(process.platform!=='win32')('Windows ACP child resolves the adapter�
 const w=(id:string,status:TrayWorkerSnapshot['status']):TrayWorkerSnapshot=>({id,name:id,agent:'codex',status,elapsedMs:19700,toolCount:15,doing:'Grep shader',model:'gpt-6.2-sol',effort:'xhigh',stats:'2%',task:'task',filesModified:[],events:[]})
 function setup(workers=[w('b','running'),w('a','failed')],workerView?:(id:string)=>Promise<WorkerView|undefined>,foldTools?:()=>boolean){
  const injected:string[]=[],actions:any[]=[],sent:any[]=[]
- const p=new TspProxy({workers:()=>workers,workerView,foldTools,action:(a,v)=>actions.push([a,v]),sendWorker:(id,text,mode)=>sent.push([id,text,mode])},s=>injected.push(s))
+ const p=new TspProxy({workers:()=>workers,workerView,foldTools,action:(a,v)=>actions.push([a,v]),sendWorker:(id,text,mode)=>sent.push([id,text,mode])},s=>{if(s.startsWith('\x1b_tsp;f;'))injected.push(s)})
  return{p,injected,actions,workers,sent}
 }
 const frameOps=(frame:string|Uint8Array)=>JSON.parse(Buffer.from(frame).toString().slice(8,-2)).ops as any[]
@@ -60,6 +60,47 @@ test('tray insertion before dock.composer with urgent-first ordering',()=>{
   id:'orch.hud.activity',k:'row',p:{role:'omp.hud.activity'},c:[]
  }])
  expect(injected[0].indexOf('orch.tray.a')).toBeLessThan(injected[0].indexOf('orch.tray.b'))
+})
+test('avatar stylesheet follows the first composer frame and is scoped to each ACP surface',()=>{
+ const written:string[]=[]
+ const p=new TspProxy({workers:()=>[w('a','running')],action:()=>{}},frame=>writer.writeInjected(frame))
+ const writer=createInjectionWriter(p,frame=>written.push(frame))
+ const output=(chunk:string)=>{
+  writer.beginChild()
+  const child=p.output(Buffer.from(chunk)).toString()
+  if(child)written.push(child)
+  writer.endChild()
+ }
+ const open=apc('o',{id:'acp'}),first=apc('f',{sf:'acp',s:1,ops:[]})
+ output(open)
+ output(first)
+ expect(written).toEqual([open,first])
+ const composer=apc('f',{sf:'acp',s:2,ops:[composerMount]})
+ output(composer.slice(0,-1))
+ p.refreshTray()
+ expect(written).toEqual([open,first])
+ output(composer.slice(-1))
+ expect(written[2]).toBe(composer)
+ expect(written[3]).toStartWith('\x1b_tsp;s;')
+ expect(JSON.parse(written[3].slice(8,-2))).toEqual({sf:'acp',name:'orch-avatars',css:
+  '[data-role="orch.agent.wrap"] { align-items: flex-start; gap: 8px; }\n'+
+  '[data-role="orch.agent.wrap"] > .sf-avatar { margin-top: 4px; flex-shrink: 0; }\n'+
+  '[data-role="orch.agent.wrap"] > .sf-agent { flex: 1; min-width: 0; }\n'+
+  '[data-role="orch.agent.wrap"] .sf-agent-g { display: none; }'
+ })
+ expect(JSON.parse(written[4].slice(8,-2)).s).toBe(3)
+ const styles=()=>written.filter(frame=>frame.startsWith('\x1b_tsp;s;'))
+ output(apc('f',{sf:'acp',s:3,ops:[['add','main','acp',null,{id:'main',k:'col'}]]}))
+ p.refreshTray()
+ expect(styles()).toHaveLength(1)
+ output(apc('x',{id:'acp'}))
+ output(apc('o',{id:'acp',adopt:true}))
+ output(composer)
+ expect(styles()).toHaveLength(1)
+ output(open)
+ expect(styles()).toHaveLength(1)
+ output(composer)
+ expect(styles()).toEqual([written[3],written[3]])
 })
 test('quiet and hidden tray transitions are represented',()=>{
  expect(trayNode([]).p.hidden).toBe(true)
@@ -105,7 +146,7 @@ test('a coordinator wake becomes a native receipt and Open preserves the hidden 
  expect(ops).toContainEqual(['add',receiptId,'main','wake',{
   id:receiptId,k:'col',p:{role:'omp.fleet.receipt',ref:workerId,status:'done',hidden:false},c:[
    {id:receiptId+'.head',k:'row',p:{role:'omp.fleet.receipt.head'},c:[
-    {id:receiptId+'.glyph',k:'text',p:{role:'omp.fleet.receipt.glyph',text:'✓'}},
+    {id:receiptId+'.av',k:'avatar',p:{icon:'provider:openai-codex',text:'BrokerWorkflow',seed:'codex',size:'xs',status:'success',title:'BrokerWorkflow'}},
     {id:receiptId+'.name',k:'text',p:{role:'omp.fleet.receipt.name',text:'BrokerWorkflow'}},
     {id:receiptId+'.verb',k:'text',p:{role:'omp.fleet.receipt.verb',text:'finished'}},
     {id:receiptId+'.meta',k:'text',p:{role:'omp.fleet.receipt.meta',text:'gpt-6.2-sol · 19.7s · 15 tools'}},
@@ -209,23 +250,41 @@ test('tray cards expose native metadata, tool spans, and failed-worker actions',
  expect(role(active,'head').c[3].c[1]).toEqual({id:'running.gear',k:'icon',p:{name:'gear'}})
 })
 
+test('tray and peek avatars show the provider icon and status for every worker state',()=>{
+ for(const [status,agent,icon,tone] of [
+  ['queued','codex','provider:openai-codex','pending'],
+  ['running','claude','provider:anthropic','pending'],
+  ['done','copilot','provider:github-copilot','success'],
+  ['failed','agy','provider:google-antigravity','error'],
+  ['stopped','cursor','provider:cursor','warning']
+ ] as const){
+  const [card,peek]=trayNode([{...w('worker',status),agent}],'worker').c
+  expect(card.p.status).toBe(status)
+  expect(card.c[0].c[0]).toMatchObject({id:'worker.av',k:'avatar',p:{icon,size:'xs',status:tone}})
+  expect(peek.c[0].c[0]).toMatchObject({id:'orch.tray.peek.av',k:'avatar',p:{icon,size:'sm',status:tone}})
+ }
+})
+
 test('delegate subtree becomes a live native agent while ACP retains the original tool',()=>{
  const worker={...w(workerId,'running'),name:'WorkerRuntime',mode:'read-only',contextPct:8,tokens:2048,task:`Review\n${'TSP '.repeat(36)}`}
  const {p,injected}=setup([worker])
- const tool='main.e3.t1',result=`${tool}.result`,agent=`orch.agent.${workerId}`
+ const tool='main.e3.t1',result=`${tool}.result`,agent=`orch.agent.${workerId}`,wrap=`orch.agent.wrap.${workerId}`
  const rendered=acpOps(p,1,[['add',tool,'main',null,delegation(tool,[resultNode(result,`{"worker_id":"${workerId}"}`)])],
   ['add','dock.composer','dock',null,{id:'dock.composer'}]])
  expect(rendered).toContainEqual(['set',tool,{hidden:true}])
  expect(rendered.some(([op,id])=>op==='del'&&id===tool)).toBe(false)
- const mount=rendered.find(([op,id])=>op==='add'&&id===agent)
+ const mount=rendered.find(([op,id])=>op==='add'&&id===wrap)
  expect(mount.slice(2,4)).toEqual(['main',tool])
- expect(mount[4]).toMatchObject({id:agent,k:'agent',p:{name:'WorkerRuntime',agent:'codex',status:'running',model:'gpt-6.2-sol',thinking:'thinkingXhigh',
-  badges:[{text:'read-only'},{text:'background'}],stats:{tools:15,context:0.08,age:19700},tool:{name:'Grep',intent:'shader'},collapsible:true,collapsed:true}})
- expect(mount[4].p.stats.tokens).toBeUndefined()
- expect(mount[4].p.task).toStartWith('Review TSP')
- expect(mount[4].p.task.length).toBeLessThanOrEqual(120)
- expect(mount[4].c[0].p.text).toBe(worker.task)
- expect(mount[4].c[1].c[0].p.actions.click).toBe(`tray.open=${workerId}`)
+ expect(mount[4]).toMatchObject({id:wrap,k:'row',p:{role:'orch.agent.wrap',align:'start',gap:'xs',hidden:false}})
+ const [avatar,nativeAgent]=mount[4].c
+ expect(avatar).toEqual({id:`${agent}.av`,k:'avatar',p:{icon:'provider:openai-codex',text:'WorkerRuntime',seed:'codex',size:'sm',status:'pending',title:'WorkerRuntime'}})
+ expect(nativeAgent).toMatchObject({id:agent,k:'agent',p:{name:'WorkerRuntime',agent:'codex',status:'running',model:'gpt-6.2-sol',thinking:'thinkingXhigh',
+  badges:[{text:'read-only'},{text:'background'}],stats:{tools:15,context:0.08,age:19700},tool:{name:'Grep',intent:'shader'},collapsible:true,collapsed:true,hidden:false}})
+ expect(nativeAgent.p.stats.tokens).toBeUndefined()
+ expect(nativeAgent.p.task).toStartWith('Review TSP')
+ expect(nativeAgent.p.task.length).toBeLessThanOrEqual(120)
+ expect(nativeAgent.c[0].p.text).toBe(worker.task)
+ expect(nativeAgent.c[1].c[0].p.actions.click).toBe(`tray.open=${workerId}`)
 
  const originalUpdates=[['set',tool,{status:'done',hidden:false}],['text',result,'append','\nSuccess'],['settle',tool]]
  expect(acpOps(p,2,originalUpdates)).toEqual([originalUpdates[0],['set',tool,{hidden:true}],...originalUpdates.slice(1)])
@@ -237,13 +296,18 @@ test('delegate subtree becomes a live native agent while ACP retains the origina
  const settled=frameOps(injected.at(-1)!)
  expect(settled).toContainEqual(['set',agent,{status:'done',stats:{tools:18,tokens:2048,took:44900},tool:null}])
  expect(settled).toContainEqual(['set',`${agent}.body`,{text:'Reviewed the worker runtime.'}])
+ expect(settled).toContainEqual(['set',`${agent}.av`,{status:'success'}])
  Object.assign(worker,{agent:'claude'});p.workersUpdated()
  expect(frameOps(injected.at(-1)!)).toContainEqual(['set',agent,{agent:'claude'}])
+ expect(frameOps(injected.at(-1)!)).toContainEqual(['set',`${agent}.av`,{icon:'provider:anthropic',seed:'claude'}])
+ const turn='main.turn'
+ expect(acpOps(p,3,[['add',turn,'main',null,{id:turn,k:'col'}],['move',tool,turn,null]])).toContainEqual(['move',wrap,turn,tool])
+ expect(acpOps(p,4,[['del',tool]])).toEqual([['del',tool],['del',wrap]])
 })
 
 for(const kind of ['append','replace','add','set'])test(`delegate worker id arriving via descendant ${kind} mounts the inline agent`,()=>{
  const {p,injected,workers}=setup([])
- const turn='main.turn',tool=`${turn}.tool`,result=`${tool}.result`,agent=`orch.agent.${workerId}`
+ const turn='main.turn',tool=`${turn}.tool`,result=`${tool}.result`,wrap=`orch.agent.wrap.${workerId}`
  const initial=kind==='append'?'worker_id: "w_0123':''
  const original=[['add',turn,'main',null,{id:turn,k:'col',c:[delegation(tool,kind==='add'?[]:[resultNode(result,initial)],'card')]}]]
  expect(acpOps(p,1,original)).toEqual(original)
@@ -253,8 +317,8 @@ for(const kind of ['append','replace','add','set'])test(`delegate worker id arri
  expect(acpOps(p,2,[late])).toEqual([late,['set',tool,{hidden:true}]])
  workers.push(w(workerId,'queued'));p.workersUpdated()
  const [mount]=frameOps(injected.at(-1)!)
- expect(mount.slice(0,4)).toEqual(['add',agent,turn,tool])
- expect(mount[4].p).toMatchObject({status:'pending',stats:{age:19700}})
+ expect(mount.slice(0,4)).toEqual(['add',wrap,turn,tool])
+ expect(mount[4].c[1].p).toMatchObject({status:'pending',stats:{age:19700}})
  const other=`${turn}.other`
  const unrelated=['add',other,turn,null,{id:other,k:'card',p:{title:'tern-orchestration: read_worker'},c:[resultNode(`${other}.out`,text)]}]
  expect(acpOps(p,3,[unrelated])).toEqual([unrelated])
@@ -437,7 +501,7 @@ test('worker chat mounts in main, streams in place, switches workers and restore
   transcript:[{id:1,workerId:id,dispatchId:'d',kind:'thought',text:'Check inputs.',createdAt:3},
    {id:2,workerId:id,dispatchId:'d',kind:'message',text:'**Verified** the result.',createdAt:6}]
  })
- const a=detail('a'),b=detail('b'),agent=`orch.agent.${workerId}`
+ const a=detail('a'),b=detail('b'),wrap=`orch.agent.wrap.${workerId}`
  const{p,injected}=setup([w('a','done'),w('b','done'),w(workerId,'done')],async id=>id==='a'?a:b)
  const event=(act:string,value?:string,id='orch.tray')=>p.input(Buffer.from(apc('e',{ev:'action',id,act,value})))
  const frame=(s:number,ops:any[])=>apc('f',{sf:'acp',s,ops})
@@ -459,12 +523,13 @@ test('worker chat mounts in main, streams in place, switches workers and restore
  expect(opened.some(op=>op[1]==='orch.worker.view')).toBe(false)
  expect(opened).not.toContainEqual(['del','orch.composer.focus'])
  for(const id of ['intro','main.reply','main.hidden'])expect(opened).toContainEqual(['set',id,{hidden:true}])
- expect(opened).toContainEqual(['set',agent,{hidden:true}])
+ expect(opened).toContainEqual(['set',wrap,{hidden:true}])
  expect(opened).toContainEqual(['del','orch.overlay.tape'])
  const mounted=opened.filter(([op,id])=>op==='add'&&id.startsWith('orch.chat.')).reverse()
  const nodes=mounted.map(op=>op[4])
  expect(nodes.map(n=>[n.k,n.p.role])).toEqual([['col','omp.status-block'],['col','omp.user'],['col','omp.assistant'],['tool',undefined],['col','omp.assistant'],['card',undefined]])
  expect(mounted.map(op=>op.slice(2,4))).toEqual(nodes.map((_,i)=>['main',nodes[i+1]?.id??null]))
+ expect(nodes[0].c[0].c[0]).toMatchObject({id:'orch.chat.a.av',k:'avatar',p:{icon:'provider:openai-codex',size:'sm',status:'success'}})
  expect(nodes[1].c[0].c[0].p.text).toBe('Review a')
  expect(nodes[2].p.chatPart).toBe('reply')
  expect(nodes[2].c).toMatchObject([{k:'section',p:{role:'omp.thinking',chatPart:'thought',took:2,collapsible:true,collapsed:true}}])
@@ -531,7 +596,7 @@ test('worker chat mounts in main, streams in place, switches workers and restore
  expect(exited).toContainEqual(['set','late',{hidden:false}])
  expect(exited).toContainEqual(['set','main.hidden',{hidden:true}])
  expect(exited).toContainEqual(['set','main.delegate',{hidden:true}])
- expect(exited).toContainEqual(['set',agent,{hidden:false}])
+ expect(exited).toContainEqual(['set',wrap,{hidden:false}])
  expect(exited.some(op=>op[1]==='main.reply')).toBe(false)
  expect(Buffer.from(p.input(Buffer.from('MAIN prompt\r'))).toString()).toBe('MAIN prompt\r')
 })

@@ -106,12 +106,24 @@ export function resolveAgent(agentId: string, opts?: DiscoveryOptions): AgentSpe
  throw new Error(`${reason}. Available agent IDs: ${available}`)
 }
 
+export function providerIcon(agentId?: string): string {
+ const id = agentId?.trim().toLowerCase() ?? ''
+ switch (id) {
+  case 'codex': case 'openai': return 'provider:openai-codex'
+  case 'claude': case 'anthropic': return 'provider:anthropic'
+  case 'copilot': case 'github-copilot': return 'provider:github-copilot'
+  case 'agy': case 'antigravity': return 'provider:google-antigravity'
+  case 'omp': return 'app-omp'
+ }
+ const slug = id.replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+ return slug ? `provider:${slug}` : 'user'
+}
+
 export function handoffAgents(opts: DiscoveryOptions = {}) {
  const ompBin = executable(process.env.TERN_OMP_BIN || 'omp')
  const omp = {id: 'omp', name: 'omp', source: 'native' as const, ready: !!ompBin, detail: ompBin ? undefined : 'Executable not found: omp'}
  const acp = discoverAgents(opts).filter(agent => agent.id.toLowerCase() !== 'omp')
-  .map(({id, name, source, ready, detail}) => ({id, name, source, ready, detail}))
- return [omp, ...acp]
+ return [omp, ...acp].map(({id, name, source, ready, detail}) => ({id, name, source, ready, detail, icon: providerIcon(id)}))
 }
 
 export function effortsForAgent(agentId: string): string[] {

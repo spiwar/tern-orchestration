@@ -224,7 +224,7 @@ tern.command({id = "handoff_session", title = "Orchestration: Handoff Session to
 		if not options then return end
 		local agents = {}
 		for _, agent in ipairs(options.agents or {}) do
-			if agent.ready then table.insert(agents, {label = agent.name, value = agent.id, current = source ~= nil and string.lower(source) == string.lower(agent.id)}) end
+			if agent.ready then table.insert(agents, {label = agent.name, value = agent.id, icon = agent.icon, current = source ~= nil and string.lower(source) == string.lower(agent.id)}) end
 		end
 		if #agents == 0 then fetch_cx:toast("error", "No handoff agents are available"); return end
 		fetch_cx:pick({items = agents, placeholder = "Target agent", icon = "forward"}):next(function(choice, _, next_cx)

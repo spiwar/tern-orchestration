@@ -3,7 +3,7 @@ import {createSocket} from 'node:dgram'
 import {appendFileSync,existsSync,readFileSync,watch,type FSWatcher} from 'node:fs'
 import {basename,dirname,posix,resolve,win32} from 'node:path'
 import {fileURLToPath} from 'node:url'
-import {ternSettingsPath} from './agent-registry'
+import {providerIcon,ternSettingsPath} from './agent-registry'
 import {handoffNextStep,parseHandoffHeader,type ParsedHandoffHeader} from './handoff'
 import {defaultBrokerPath} from './mcp-server'
 
@@ -57,6 +57,14 @@ export function trayFrame(s:number,ops:any[]){
  return frames
 }
 const rank:Record<WorkerStatus,number>={failed:0,running:1,queued:1,done:2,stopped:3}
+const avatarStatus={queued:'pending',running:'pending',done:'success',failed:'error',stopped:'warning'} satisfies Record<WorkerStatus,string>
+const avatarCss=`[data-role="orch.agent.wrap"] { align-items: flex-start; gap: 8px; }
+[data-role="orch.agent.wrap"] > .sf-avatar { margin-top: 4px; flex-shrink: 0; }
+[data-role="orch.agent.wrap"] > .sf-agent { flex: 1; min-width: 0; }
+[data-role="orch.agent.wrap"] .sf-agent-g { display: none; }`
+function providerAvatar(id:string,agent:string,name:string,status:WorkerStatus,size:'xs'|'sm'|'md'='xs'):ViewNode{
+ return{id,k:'avatar',p:{icon:providerIcon(agent),text:name,seed:agent,size,status:avatarStatus[status],title:name}}
+}
 function txt(id:string,role:string,text:string,extra:any={}){return{id,k:'text',p:{role,text,...extra}}}
 function row(id:string,role:string,c:any[],p:any={}){return{id,k:'row',p:{role,...p},c}}
 function col(id:string,role:string,c:any[],p:any={}){return{id,k:'col',p:{role,...p},c}}
@@ -74,7 +82,7 @@ function receiptNode(id:string,match:RegExpMatchArray,worker:TrayWorkerSnapshot|
  const parsedLine=details.replace(/^ dispatch \S+ without report_done\.\s*|^[.:]\s*/,'')
  return col(id,'omp.fleet.receipt',[
   row(id+'.head','omp.fleet.receipt.head',[
-   txt(id+'.glyph','omp.fleet.receipt.glyph',glyph),
+   worker?providerAvatar(id+'.av',worker.agent,worker.name,status):txt(id+'.glyph','omp.fleet.receipt.glyph',glyph),
    txt(id+'.name','omp.fleet.receipt.name',worker?.name??workerId),
    txt(id+'.verb','omp.fleet.receipt.verb',verb),
    ...(meta?[txt(id+'.meta','omp.fleet.receipt.meta',meta)]:[]),
@@ -108,7 +116,7 @@ function eventRows(w:TrayWorkerSnapshot){return w.events.slice(-8).map((e,i)=>ro
 function peekNode(w:TrayWorkerSnapshot){
  return col('orch.tray.peek','omp.tray.peek',[
   row('orch.tray.peek.head','omp.tray.peek.head',[
-   txt('orch.tray.peek.dot','omp.tray.dot','●'),trayName('orch.tray.peek.name',w.name),
+   providerAvatar('orch.tray.peek.av',w.agent,w.name,w.status,'sm'),trayName('orch.tray.peek.name',w.name),
    txt('orch.tray.peek.meta','omp.tray.peek.meta',modelLine(w)),trayTime('orch.tray.peek.time',w),
    btn('orch.tray.peek.open','Open',`tray.open=${w.id}`),btn('orch.tray.peek.stop','Stop',`tray.stop=${w.id}`),btn('orch.tray.peek.close','Close','tray.peek=')
   ]),
@@ -118,7 +126,7 @@ function peekNode(w:TrayWorkerSnapshot){
  ],{ref:w.id})
 }
 function card(w:TrayWorkerSnapshot){
- const head:ViewNode[]=[txt(`${w.id}.dot`,'omp.tray.dot','●'),trayName(`${w.id}.name`,w.name),trayTime(`${w.id}.time`,w)]
+ const head:ViewNode[]=[providerAvatar(`${w.id}.av`,w.agent,w.name,w.status),trayName(`${w.id}.name`,w.name),trayTime(`${w.id}.time`,w)]
  if(w.toolCount)head.push(row(`${w.id}.tools`,'omp.tray.tools',[txt(`${w.id}.tc`,'',`/${w.toolCount}`),{id:`${w.id}.gear`,k:'icon',p:{name:'gear'}}]))
  const {verb,rest}=splitToolVerb(w.doing??'')
  const spans=verb?[{t:rest?`${verb} `:verb,s:'strong'},...(rest?[{t:rest}]:[])]:undefined
@@ -140,8 +148,8 @@ const thinking:Record<string,string>={xhigh:'thinkingXhigh',high:'thinkingHigh',
 function inlineAgentNode(w:TrayWorkerSnapshot,age:number|undefined,hidden:boolean):ViewNode{
  const id=`orch.agent.${w.id}`,task=oneLine(w.task)
  const {verb,rest}=splitToolVerb(w.doing??'')
- return{id,k:'agent',p:{
-  name:w.name,agent:(w as any).agent||'codex',badges:[...(w.mode?[{text:w.mode}]:[]),{text:'background'}],
+ const nativeAgent:ViewNode={id,k:'agent',p:{
+  name:w.name,agent:w.agent||'codex',badges:[...(w.mode?[{text:w.mode}]:[]),{text:'background'}],
   task:task.length<=120?task:`${task.slice(0,119).replace(/[\uD800-\uDBFF]$/,'')}…`,
   status:agentStatus[w.status],model:w.model,thinking:w.effort?thinking[w.effort]:undefined,
   stats:{
@@ -151,9 +159,12 @@ function inlineAgentNode(w:TrayWorkerSnapshot,age:number|undefined,hidden:boolea
    ...(isLive(w.status)?{age:age??w.elapsedMs}:{took:w.elapsedMs})
   },
   tool:w.status==='running'&&verb?{name:verb,intent:rest}:undefined,
-  collapsible:true,collapsed:true,hidden
+  collapsible:true,collapsed:true,hidden:false
  },c:[md(`${id}.body`,w.summary&&w.status!=='running'?w.summary:w.task),
   row(`${id}.acts`,'omp.agent.acts',[btn(`${id}.open`,'Open chat',`tray.open=${w.id}`)])]}
+ return row(`orch.agent.wrap.${w.id}`,'orch.agent.wrap',[
+  providerAvatar(`${id}.av`,w.agent,w.name,w.status,'sm'),nativeAgent
+ ],{align:'start',gap:'xs',hidden})
 }
 function composerFocus(workerId:string){
  const exit=btn('orch.composer.exit','Back to Main','orch.exit_worker')
@@ -184,6 +195,7 @@ function workerChatBlocks({worker:w,dispatches,tools,transcript}:WorkerView):Vie
  const badgeTone={queued:'pending',running:'info',done:'success',failed:'error',stopped:'warning'}[w.status]
  const blocks:ViewNode[]=[col(`${id}.status`,'omp.status-block',[
   row(`${id}.head`,'',[
+   providerAvatar(`${id}.av`,w.agent,w.name,w.status,'sm'),
    txt(`${id}.name`,'',w.name,{tone:'accent'}),
    {id:`${id}.badge`,k:'badge',p:{text:w.status,tone:badgeTone}},
    btn(`${id}.back`,'Back to Main','orch.exit_worker'),
@@ -289,6 +301,7 @@ export class TspProxy{
  private composerControls=new Map<string,boolean>()
  private trayFocus=0
  private tray?:ViewNode
+ private avatarStylesInstalled=false
  private tapeOpen=false
  private viewingWorkerId:string|null=null
  private workerChat:ViewNode[]=[]
@@ -341,6 +354,10 @@ export class TspProxy{
    out+=this.rewriteOutputFrame(frame)
   }
   this.inApc=this.outBuf.startsWith('_tsp;')
+  if(!this.inApc&&this.composerSeen&&!this.avatarStylesInstalled){
+   this.avatarStylesInstalled=true
+   this.writeInjected(apc('s',{sf:'acp',name:'orch-avatars',css:avatarCss}))
+  }
   if(!this.inApc&&this.pendingFoldTools!==undefined)this.setFoldTools(this.pendingFoldTools)
   this.flushWorkerChat()
   this.flushTray()
@@ -353,9 +370,17 @@ export class TspProxy{
  }
  private rewriteOutputFrame(frame:string){
   const semi=frame.indexOf(';',6),verb=frame.slice(6,semi)
-  if(verb!=='f')return frame
+  if(verb!=='f'&&verb!=='o'&&verb!=='x')return frame
   try{
-   const j=JSON.parse(frame.slice(semi+1,-2));if(j.sf!=='acp')return frame
+   const j=JSON.parse(frame.slice(semi+1,-2))
+   if(verb!=='f'){
+    if(j.id==='acp'){
+     if(verb==='o'&&!j.adopt)this.avatarStylesInstalled=false
+     this.composerSeen=false;this.trayActive=false;this.tray=undefined
+    }
+    return frame
+   }
+   if(j.sf!=='acp')return frame
    const childS=typeof j.s==='number'?j.s:0
    this.childLastS=Math.max(this.childLastS,childS)
    const assigned=this.nextOutS(childS)
@@ -559,7 +584,7 @@ export class TspProxy{
   }
   for(const [id,agent] of this.inlineAgents){
    const worker=byId.get(id),before=agent.mounted,hidden=!!this.viewingWorkerId
-   const node=worker?inlineAgentNode(worker,before?.p?.stats.age,hidden):before&&{...before,p:{...before.p,hidden}}
+   const node=worker?inlineAgentNode(worker,before?.c?.[1]?.p?.stats?.age,hidden):before&&{...before,p:{...before.p,hidden}}
    if(!node)continue
    if(before)updateView(ops,before,node)
    else ops.push(['add',node.id,agent.parentId,agent.toolNodeId,node])

@@ -72,7 +72,8 @@ const composer=()=>apc('f',{sf:'acp',s:1,ops:[['add','dock.composer','dock',null
 test('inApc boundary safety delays tray injection until frame terminator arrives',()=>{
  const{p,injected}=tspSetup();const frame=composer();const cut=frame.length-1
  p.output(Buffer.from(frame.slice(0,cut)));expect(injected).toHaveLength(0)
- p.output(Buffer.from(frame.slice(cut)));expect(injected).toHaveLength(1);expect(injected[0]).toContain('orch.tray')
+ p.output(Buffer.from(frame.slice(cut)));expect(injected).toHaveLength(2)
+ expect(injected[0]).toContain('orch-avatars');expect(injected[1]).toContain('orch.tray')
 })
 test('native tray peek lives inside tray without replacing main',()=>{
  const{p,injected}=tspSetup();p.output(Buffer.from(composer()));injected.length=0
