@@ -99,7 +99,7 @@ local function pane_agent(cx, pane)
 				or string.match(acp, "%-%-resume%s+['\"]?([%w_.-]+):")
 				or string.match(acp, "%-%-restore%s+['\"]?([%w_.-]+):")
 				or string.match(acp, "%-%-fork%s+['\"]?([%w_.-]+):"))
-			if not command or string.match(command, "%f[%w]omp%f[%W]") then source = source or "omp" end
+			if command and string.match(command, "%f[%w]omp%f[%W]") then source = source or "omp" end
 			return text_value(agent.cwd), source
 		end
 	end
@@ -134,6 +134,7 @@ local function capture_transcript(x, cx)
 			end
 		end
 	end
+	if not source and #turns > 0 then source = "omp" end
 	broker_request(b, "/api/panes/" .. url_part(pane_key(x.pane)) .. "/transcript", {
 		request_id = x.requestId, turns = turns, cwd = cwd, source_agent = source,
 	})

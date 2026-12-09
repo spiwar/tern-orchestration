@@ -675,7 +675,7 @@ export class Broker implements RuntimeHooks{
    :await this.capturePaneContext(sourcePane,sourceWindowKey)
   if(this.closed)throw new Error('broker stopped')
   const cwd=captured.cwd||input.cwd||process.cwd()
-  const sourceAgent=input.source_agent??captured.sourceAgent??'unknown'
+  const sourceAgent=captured.sourceAgent||input.source_agent||'unknown'
   const workers=sourcePane?this.store.workers(sourcePane):[]
   const git=await captureGitSnapshot(cwd)
   if(this.closed)throw new Error('broker stopped')

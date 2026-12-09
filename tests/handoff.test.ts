@@ -117,11 +117,12 @@ test('captures ACP history from the tray and launches once in the source window'
  const b=await setup(),tray=await subscribe(b,'/tray/stream?pane=source'),window=await subscribe(b,'/window/stream?windowKey=source-window')
  const other:any[]=[]
  b.winSubs.set('other',new Set([event=>other.push(event)]))
- const pending=request(b,'/api/handoff',{agent:'handoff-test',pane:'source',window_key:'source-window',model:'latest-model',effort:'high',mode:'read-only',placement:'split',next_step:'Verify the launch'})
+ const pending=request(b,'/api/handoff',{agent:'handoff-test',pane:'source',window_key:'source-window',source_agent:'omp',model:'latest-model',effort:'high',mode:'read-only',placement:'split',next_step:'Verify the launch'})
  const capture=await tray('capture_transcript')
  await request(b,'/api/panes/source/transcript',{request_id:capture.requestId,turns:[{role:'user',text:'Captured from tray'}],cwd:dir,source_agent:'codex'})
  const launch=await window('launch_handoff')
  expect(launch.handoff).toMatchObject({agent:'handoff-test',model:'latest-model',effort:'high',mode:'read-only',placement:'split',cwd:dir})
+ expect(parseHandoffHeader(launch.handoff.prompt)).toMatchObject({from:'codex',to:'handoff-test'})
  expect(launch.handoff.prompt).toContain('Captured from tray')
  expect(launch.handoff.prompt).toContain('Next step:\nVerify the launch')
  await answerLaunch(b,launch)
