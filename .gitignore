@@ -1,0 +1,11 @@
+node_modules/
+*.log
+.data/
+.tern-worktrees/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+broker.json
+coverage/
+__pycache__/
+worker-w_*-report.md
