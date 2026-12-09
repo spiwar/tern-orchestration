@@ -13,7 +13,7 @@ afterEach(()=>{if(scratch)rmSync(scratch,{recursive:true,force:true});scratch=un
 
 test('provider icons resolve aliases and normalize custom agent IDs',()=>{
  for(const [ids,icon] of [
-  [['codex',' OpenAI '],'provider:openai-codex'],
+  [['codex',' OpenAI '],'provider:openai'],
   [['claude','ANTHROPIC'],'provider:anthropic'],
   [['copilot','github-copilot'],'provider:github-copilot'],
   [['agy','antigravity'],'provider:google-antigravity'],
@@ -117,7 +117,7 @@ test('delegates to a custom ACP agent and lists it through status and MCP',async
   expect(status.available_agents.at(-1)?.ready).toBe(true)
   expect(status.available_agents.at(-1)?.env).toBeUndefined()
   const agents = await callTool('list_agents',{},mcpEnv)
-  expect(agents.available_agents.at(-1)).toEqual({id:custom.id,name:custom.id,source:'custom',ready:true})
+  expect(agents.available_agents.at(-1)).toEqual({id:custom.id,name:custom.id,source:'custom',ready:true,models:[],efforts:[]})
   expect(agents.workers).toContainEqual(expect.objectContaining({id:result.worker_id,agent:custom.id,status:'done'}))
  } finally {await broker.stop()}
 })

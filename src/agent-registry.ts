@@ -109,7 +109,7 @@ export function resolveAgent(agentId: string, opts?: DiscoveryOptions): AgentSpe
 export function providerIcon(agentId?: string): string {
  const id = agentId?.trim().toLowerCase() ?? ''
  switch (id) {
-  case 'codex': case 'openai': return 'provider:openai-codex'
+  case 'codex': case 'openai': return 'provider:openai'
   case 'claude': case 'anthropic': return 'provider:anthropic'
   case 'copilot': case 'github-copilot': return 'provider:github-copilot'
   case 'agy': case 'antigravity': return 'provider:google-antigravity'

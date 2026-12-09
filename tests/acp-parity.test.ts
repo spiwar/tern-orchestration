@@ -1,0 +1,177 @@
+import {afterEach,expect,spyOn,test} from 'bun:test'
+import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {fileURLToPath} from 'node:url'
+import {matchCatalogModel,parseAgentCatalog} from '../src/agent-catalog'
+import {Broker} from '../src/broker'
+import {Store} from '../src/db'
+import {callTool} from '../src/mcp-server'
+import {inlineAgentNode,workerChatBlocks} from '../src/tsp-proxy'
+
+const fixture=fileURLToPath(new URL('./helpers/parity-acp.ts',import.meta.url))
+let dir:string|undefined,broker:Broker|undefined
+afterEach(async()=>{
+ try{await broker?.stop()}finally{
+  if(dir)rmSync(dir,{recursive:true,force:true})
+  dir=undefined;broker=undefined
+ }
+})
+
+async function setup(agents:Record<string,Record<string,string>>={codex:{},agy:{},copilot:{}}){
+ const dataDir=dir=mkdtempSync(join(tmpdir(),'orch-parity-'))
+ const settingsPath=join(dataDir,'settings.json')
+ writeFileSync(settingsPath,JSON.stringify({agents:{custom:Object.entries(agents).map(([id,env])=>({
+  id,command:process.execPath,args:[fixture],env:{PARITY_AGENT:id,PARITY_RECEIPT:join(dataDir,id+'.jsonl'),...env},
+ }))}}))
+ const b=broker=new Broker({dataDir,settingsPath,quietGraceMs:15})
+ await b.start()
+ return {b,env:{TERN_ORCH_BROKER:join(dataDir,'broker.json')},calls:(agent:string)=>readFileSync(join(dataDir,agent+'.jsonl'),'utf8').trim().split('\n').map(line=>JSON.parse(line))}
+}
+async function until<T>(read:()=>T|undefined){
+ const end=Date.now()+2200
+ do{
+  const value=read()
+  if(value!==undefined)return value
+  await Bun.sleep(10)
+ }while(Date.now()<end)
+ throw new Error('Timed out waiting for ACP fixture')
+}
+
+test('catalog combines legacy models, modes, and grouped config options',()=>{
+ const entry=parseAgentCatalog('agy',{agentCapabilities:{loadSession:true,sessionCapabilities:{fork:{}}}},{
+  models:{availableModels:[{modelId:'gemini-4-hydrogen'},{id:'legacy',name:'Legacy'}]},modes:{availableModes:[{id:'agent'}]},
+  configOptions:[
+   {id:'vendor-engine',category:'model',options:[{options:[{value:'gemini-4-hydrogen',name:'Gemini 4 Hydrogen'},{value:'new'}]}]},
+   {id:'thoughts',category:'thought_level',options:[{value:'low'}]},
+   {id:'strategy',category:'thinking',options:[{options:[{value:'medium'}]}]},
+   {id:'REASONING_EFFORT',options:[{value:'high'}]},
+   {id:'vendor-mode',category:'mode',options:[{value:'plan'}]},
+  ],
+ })
+ expect(entry).toMatchObject({models:[{id:'gemini-4-hydrogen',name:'Gemini 4 Hydrogen'},{id:'new'},{id:'legacy',name:'Legacy'}],efforts:['low','medium','high'],modes:['agent','plan'],capabilities:{loadSession:true,fork:true}})
+ for(const alias of ['GEMINI-4-HYDROGEN','gemini4hydrogen','gemini_4 Hydrogen','hydrogen-4','hydrogen 4'])expect(matchCatalogModel(alias,entry.models)?.id).toBe('gemini-4-hydrogen')
+ expect(matchCatalogModel('hydrogen-4',[...entry.models,{id:'other-4-hydrogen'}])).toBeUndefined()
+ expect(matchCatalogModel('hydrogen-4',[{id:'gemini-4-hydrogen-low',name:'Gemini 4 Hydrogen (Low)'},...entry.models])?.id).toBe('gemini-4-hydrogen')
+ expect(matchCatalogModel('   ',entry.models)).toBeUndefined()
+})
+
+test('MCP probes only requested agents, caches discoveries, pins recent models, and routes model aliases',async()=>{
+ const {b,env,calls}=await setup()
+ expect((await callTool('list_agents',{agent:'agy'},env)).available_agents[0].models).toBeUndefined()
+ const agy=(await callTool('list_agents',{agent:'AGY',refresh:true},env)).available_agents
+ expect(agy).toEqual([{id:'agy',name:'agy',source:'custom',ready:true,models:[{id:'gemini-4-hydrogen',name:'Gemini 4 Hydrogen'},{id:'default-model'},{id:'gemini-4-hydrogen-low',name:'Gemini 4 Hydrogen (Low)'}],efforts:['Low','High']}])
+ expect(calls('agy').map(call=>call.method)).toEqual(['initialize','session/new'])
+ expect(calls('agy')[1].params.mcpServers).toEqual([])
+ expect(b.store.agentCatalog().map(entry=>entry.agentId)).toEqual(['agy'])
+ await callTool('list_agents',{agent:'codex',refresh:true},env)
+ await expect(callTool('delegate_task',{agent:'codex',model:'hydrogen-4',task:'Reject mismatch'},env)).rejects.toThrow('Matching model found on "agy": "gemini-4-hydrogen" (Gemini 4 Hydrogen)')
+ expect(b.store.workers()).toHaveLength(0)
+ const routed=await callTool('delegate_task',{model:'hydrogen-4',effort:'low',task:'Route to model',wait:true},env)
+ expect(routed.result.status).toBe('done')
+ expect(b.store.worker(routed.worker_id)).toMatchObject({agent:'agy',model:'gemini-4-hydrogen',executedModel:'gemini-4-hydrogen',executedEffort:'Low'})
+ expect(calls('agy').find(call=>call.params?.configId==='engine')?.params.value).toBe('gemini-4-hydrogen')
+ expect(calls('agy').find(call=>call.params?.configId==='reasoning_depth')?.params.value).toBe('Low')
+ const options=await (await b.fetch(new Request(`${b.url}/api/handoff/options?agent=agy`,{headers:{authorization:`Bearer ${b.token}`}}))).json()
+ expect(options.efforts).toEqual(['Low','High'])
+ expect(options.recent_models).toEqual([{agent:'agy',model:'gemini-4-hydrogen',effort:'Low'},{agent:'agy',model:'default-model'},{agent:'agy',model:'gemini-4-hydrogen-low'}])
+})
+
+test('runtime rejects an unprobed incompatible agent without sending a prompt',async()=>{
+ const {b,env,calls}=await setup()
+ await callTool('list_agents',{agent:'agy',refresh:true},env)
+ const {result}=await b.delegate({agent:'codex',model:'hydrogen-4',task:'Runtime validates',wait:true})
+ expect(result?.error).toContain('Matching model found on "agy": "gemini-4-hydrogen"')
+ expect(result?.status).toBe('failed')
+ expect(calls('codex').map(call=>call.method)).toEqual(['initialize','session/new'])
+ expect(b.store.agentCatalog('codex')[0].models[0].id).toBe('gpt-6.2-sol')
+})
+
+test('an ACP setter that reports a different model cannot fall through to prompting',async()=>{
+ const {b,calls}=await setup({codex:{PARITY_REFUSE_MODEL:'1'}})
+ const {result}=await b.delegate({agent:'codex',model:'gpt-6.2-sol',task:'Guard model selection',wait:true})
+ expect(result).toMatchObject({status:'failed',error:'Agent "codex" selected "default-model" instead of requested model "gpt-6.2-sol".'})
+ expect(calls('codex').map(call=>call.method)).toEqual(['initialize','session/new','session/set_config_option'])
+})
+
+test('lazy configuration advertises and applies pending model and thought level',async()=>{
+ const {b,calls}=await setup({agy:{PARITY_LAZY:'1'}})
+ const result=await b.delegate({agent:'agy',model:'hydrogen 4',effort:'low',task:'Lazy options',wait:true})
+ expect(result.result?.status).toBe('done')
+ const settings=calls('agy').filter(call=>call.method==='session/set_config_option').map(call=>call.params)
+ expect(settings).toContainEqual({sessionId:'parity-session',configId:'engine',value:'gemini-4-hydrogen'})
+ expect(settings).toContainEqual({sessionId:'parity-session',configId:'reasoning_depth',value:'Low'})
+ expect(b.store.agentCatalog('agy')[0]).toMatchObject({models:[{id:'gemini-4-hydrogen',name:'Gemini 4 Hydrogen'},{id:'default-model'}],efforts:['Low','High']})
+ expect(b.store.worker(result.worker_id)).toMatchObject({executedModel:'gemini-4-hydrogen',executedEffort:'Low'})
+})
+
+test.each(['agy','copilot'])('%s stores plan, diffs, normalized tools, mode and compaction, then clears the plan',async agent=>{
+ const {b,calls}=await setup()
+ const sessionReady=spyOn(b,'sessionReady')
+ const r=await b.delegate({agent,pane:'p',mode:'read-only',task:'Render plan',wait:true})
+ expect(sessionReady).toHaveBeenCalledWith(r.worker_id,{plan:[{content:'Draft',status:'pending',priority:'high'}]})
+ expect(calls(agent).find(call=>call.method==='session/set_mode')?.params.modeId).toBe('https://agentclientprotocol.com/protocol/session-modes#plan')
+ const view=b.workerView(r.worker_id)!
+ expect(view.worker).toMatchObject({mode:'read-only',currentMode:'agent',sessionTitle:'Provider-generated title'})
+ expect(view.plan).toEqual([{content:'Draft',status:'completed',priority:'high'},{content:'Review',status:'in_progress'}])
+ const snapshot=b.traySnapshot('p')[0]
+ expect(snapshot).toMatchObject({planDone:0.5,mode:'agent'})
+ expect(inlineAgentNode({...snapshot,status:'running'},undefined,false).c?.[1].p?.stats.done).toBe(0.5)
+ expect(inlineAgentNode(snapshot,undefined,false).c?.[1].p?.stats.done).toBeUndefined()
+ const [edit,shell]=view.tools
+ expect(edit).toMatchObject({kind:'edit',files:['a.ts','b.ts'],diffs:[{path:'a.ts',oldText:'old\n',newText:'new\n'},{path:'b.ts',newText:'added\n'}]})
+ expect(shell).toMatchObject({kind:'execute',target:'bun --version',cwd:'workspace',output:'one output',exitCode:3,state:'err'})
+ expect(view.transcript.filter(entry=>entry.kind==='system').map(entry=>entry.text)).toEqual(['Context compaction: Retained relevant context.','Context compaction: Summary fragment.'])
+ const blocks=workerChatBlocks(view)
+ expect(blocks.find(node=>node.k==='checklist')?.p?.phases[0].items).toMatchObject([{text:'Draft',status:'done'},{text:'Review',status:'active'}])
+ const tool=blocks.find(node=>node.k==='tool'&&node.p?.name==='edit')
+ expect(tool?.c).toMatchObject([{k:'diff',p:{path:'a.ts',hunks:[{oldStart:1,newStart:1,lines:['-old','+new']}]}},{k:'diff',p:{path:'b.ts',hunks:[{lines:['+added']} ]}}])
+ const reopened=new Store(join(b.opts.dataDir,'orch.sqlite'))
+ try{
+  expect(reopened.worker(r.worker_id)?.plan).toEqual(view.plan)
+  expect(reopened.toolsForView(r.worker_id)[0].diffs).toEqual(edit.diffs)
+ }finally{reopened.close()}
+ const follow=await b.sendToWorker(r.worker_id,'Remove plan')
+ await b.waitFinish(follow.dispatch_id)
+ expect(b.workerView(r.worker_id)?.plan).toEqual([])
+ expect(b.traySnapshot('p')[0].planDone).toBeUndefined()
+ expect(workerChatBlocks(b.workerView(r.worker_id)!).some(node=>node.k==='checklist')).toBe(false)
+})
+
+test.each([['agy','Plan B','{"outcome":{"outcome":"selected","optionId":"accept-b"}}'],['copilot','careful','{"action":"accept","content":{"strategy":"careful"}}']] as const)('%s routes user input to the coordinator even with full access',async(agent,answer,expected)=>{
+ const {b,calls}=await setup()
+ const {worker_id,dispatch_id}=await b.delegate({agent,task:'Ask question',mode:'full-access'})
+ const completion=b.waitFinish(dispatch_id)
+ const q=await until(()=>b.store.db.query<{id:string;question:string},[string]>("SELECT id,question FROM questions WHERE workerId=? AND status='pending'").get(worker_id)??undefined)
+ expect(q.question).toContain(agent==='agy'?'Pick a plan':'Choose a strategy')
+ expect(b.store.worker(worker_id)?.status).toBe('running')
+ expect(calls(agent)[0].params.clientCapabilities).toEqual({elicitation:{form:{}}})
+ b.replyToWorker(q.id,answer)
+ expect((await completion).output).toBe(expected)
+})
+
+test.each(['load','','fail'])('closed follow-ups use session/load when supported (%s) and seed history on fallback',async resume=>{
+ const {b,calls}=await setup({codex:{PARITY_LOAD:resume}})
+ const first=await b.delegate({task:'Initial task',wait:true})
+ await b.stopWorker(first.worker_id,{close:true})
+ const follow=await b.sendToWorker(first.worker_id,'Follow up')
+ await b.waitFinish(follow.dispatch_id)
+ const receipt=calls('codex')
+ const load=receipt.filter(call=>call.method==='session/load')
+ expect(load).toHaveLength(resume?1:0)
+ if(resume)expect(load[0].params).toMatchObject({sessionId:'parity-session',cwd:process.cwd(),mcpServers:[{name:'tern-orchestration'}]})
+ expect(receipt.filter(call=>call.method==='session/new')).toHaveLength(resume==='load'?1:2)
+ const prompt=receipt.filter(call=>call.method==='session/prompt').at(-1).params.prompt[0].text
+ if(resume==='load')expect(prompt).not.toContain('Prior work')
+ else expect(prompt).toContain('Prior work (saved reference only):\n- done: Initial task\n  Result: Existing worker result.')
+ expect(b.store.transcriptFor(first.worker_id).map(entry=>entry.text)).not.toContain('Replayed history.')
+})
+
+test.each([['Exhaust tokens','max_tokens'],['Refuse request','refusal']])('surfacing ACP stop reason %s updates both result and wake',async(task,reason)=>{
+ const {b}=await setup()
+ const result=await b.delegate({task,pane:'p',window_key:'win'})
+ const finished=await b.waitFinish(result.dispatch_id)
+ expect(finished).toMatchObject({status:'failed',output:'Existing worker result.'})
+ expect(finished.summary).toContain(reason)
+ expect(b.store.pendingWakes('win')[0]?.text).toContain(reason)
+})

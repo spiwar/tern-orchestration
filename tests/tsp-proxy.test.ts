@@ -86,7 +86,9 @@ test('avatar stylesheet follows the first composer frame and is scoped to each A
   '[data-role="orch.agent.wrap"] { align-items: flex-start; gap: 8px; }\n'+
   '[data-role="orch.agent.wrap"] > .sf-avatar { margin-top: 4px; flex-shrink: 0; }\n'+
   '[data-role="orch.agent.wrap"] > .sf-agent { flex: 1; min-width: 0; }\n'+
-  '[data-role="orch.agent.wrap"] .sf-agent-g { display: none; }'
+  '[data-role="orch.agent.wrap"] .sf-agent-g { display: none; }\n'+
+  '[data-role="orch.avatar"].logo .av-face { background: transparent; border: none; box-shadow: none; padding: 0; }\n'+
+  '[data-role="orch.avatar"].logo .av-face svg, [data-role="orch.avatar"].logo .av-face .ico { width: 100%; height: 100%; }'
  })
  expect(JSON.parse(written[4].slice(8,-2)).s).toBe(3)
  const styles=()=>written.filter(frame=>frame.startsWith('\x1b_tsp;s;'))
@@ -146,7 +148,7 @@ test('a coordinator wake becomes a native receipt and Open preserves the hidden 
  expect(ops).toContainEqual(['add',receiptId,'main','wake',{
   id:receiptId,k:'col',p:{role:'omp.fleet.receipt',ref:workerId,status:'done',hidden:false},c:[
    {id:receiptId+'.head',k:'row',p:{role:'omp.fleet.receipt.head'},c:[
-    {id:receiptId+'.av',k:'avatar',p:{icon:'provider:openai-codex',text:'BrokerWorkflow',seed:'codex',size:'xs',status:'success',title:'BrokerWorkflow'}},
+    {id:receiptId+'.av',k:'avatar',p:{role:'orch.avatar',icon:'provider:openai',text:'BrokerWorkflow',seed:'codex',size:'xs',status:'success',title:'BrokerWorkflow'}},
     {id:receiptId+'.name',k:'text',p:{role:'omp.fleet.receipt.name',text:'BrokerWorkflow'}},
     {id:receiptId+'.verb',k:'text',p:{role:'omp.fleet.receipt.verb',text:'finished'}},
     {id:receiptId+'.meta',k:'text',p:{role:'omp.fleet.receipt.meta',text:'gpt-6.2-sol · 19.7s · 15 tools'}},
@@ -252,7 +254,7 @@ test('tray cards expose native metadata, tool spans, and failed-worker actions',
 
 test('tray and peek avatars show the provider icon and status for every worker state',()=>{
  for(const [status,agent,icon,tone] of [
-  ['queued','codex','provider:openai-codex','pending'],
+  ['queued','codex','provider:openai','pending'],
   ['running','claude','provider:anthropic','pending'],
   ['done','copilot','provider:github-copilot','success'],
   ['failed','agy','provider:google-antigravity','error'],
@@ -277,7 +279,7 @@ test('delegate subtree becomes a live native agent while ACP retains the origina
  expect(mount.slice(2,4)).toEqual(['main',tool])
  expect(mount[4]).toMatchObject({id:wrap,k:'row',p:{role:'orch.agent.wrap',align:'start',gap:'xs',hidden:false}})
  const [avatar,nativeAgent]=mount[4].c
- expect(avatar).toEqual({id:`${agent}.av`,k:'avatar',p:{icon:'provider:openai-codex',text:'WorkerRuntime',seed:'codex',size:'sm',status:'pending',title:'WorkerRuntime'}})
+ expect(avatar).toEqual({id:`${agent}.av`,k:'avatar',p:{role:'orch.avatar',icon:'provider:openai',text:'WorkerRuntime',seed:'codex',size:'sm',status:'pending',title:'WorkerRuntime'}})
  expect(nativeAgent).toMatchObject({id:agent,k:'agent',p:{name:'WorkerRuntime',agent:'codex',status:'running',model:'gpt-6.2-sol',thinking:'thinkingXhigh',
   badges:[{text:'read-only'},{text:'background'}],stats:{tools:15,context:0.08,age:19700},tool:{name:'Grep',intent:'shader'},collapsible:true,collapsed:true,hidden:false}})
  expect(nativeAgent.p.stats.tokens).toBeUndefined()
@@ -529,7 +531,7 @@ test('worker chat mounts in main, streams in place, switches workers and restore
  const nodes=mounted.map(op=>op[4])
  expect(nodes.map(n=>[n.k,n.p.role])).toEqual([['col','omp.status-block'],['col','omp.user'],['col','omp.assistant'],['tool',undefined],['col','omp.assistant'],['card',undefined]])
  expect(mounted.map(op=>op.slice(2,4))).toEqual(nodes.map((_,i)=>['main',nodes[i+1]?.id??null]))
- expect(nodes[0].c[0].c[0]).toMatchObject({id:'orch.chat.a.av',k:'avatar',p:{icon:'provider:openai-codex',size:'sm',status:'success'}})
+ expect(nodes[0].c[0].c[0]).toMatchObject({id:'orch.chat.a.av',k:'avatar',p:{role:'orch.avatar',icon:'provider:openai',size:'sm',status:'success'}})
  expect(nodes[1].c[0].c[0].p.text).toBe('Review a')
  expect(nodes[2].p.chatPart).toBe('reply')
  expect(nodes[2].c).toMatchObject([{k:'section',p:{role:'omp.thinking',chatPart:'thought',took:2,collapsible:true,collapsed:true}}])

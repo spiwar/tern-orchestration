@@ -12,7 +12,7 @@ export class AcpClient extends EventEmitter{
  private async stderrLoop(){const r=(this.proc.stderr as ReadableStream<Uint8Array>).getReader();const dec=new TextDecoder();for(;;){const x=await r.read();if(x.done)break;this.stderrTail=(this.stderrTail+dec.decode(x.value)).slice(-4096)}}
  private async readLoop(){
   const r=(this.proc.stdout as ReadableStream<Uint8Array>).getReader(); const dec=new TextDecoder()
-  for(;;){const x=await r.read(); if(x.done)break; this.buf+=dec.decode(x.value); let i
+  for(;;){const x=await r.read(); if(x.done)break; this.buf+=dec.decode(x.value,{stream:true}); let i
    while((i=this.buf.indexOf('\n'))>=0){const line=this.buf.slice(0,i).trim(); this.buf=this.buf.slice(i+1); if(line)this.handle(line)}
   }
   this.failAll(new Error('acp process exited'+(this.stderrTail?`: ${this.stderrTail}`:'')))
@@ -28,6 +28,7 @@ export class AcpClient extends EventEmitter{
   }
  }
  async respond(id:number|string,result:any){this.send({jsonrpc:'2.0',id,result})}
+ respondError(id:number|string,code:number,message:string){this.send({jsonrpc:'2.0',id,error:{code,message}})}
  send(m:Json){
   if(this.closed)return
   try{
@@ -43,6 +44,9 @@ export class AcpClient extends EventEmitter{
    this.send({jsonrpc:'2.0',id,method,params})
   })
  }
- async stop(){this.closed=true;try{this.proc.kill()}catch{};await this.proc.exited.catch(()=>{})}
+ async stop(){
+  if(!this.closed){this.closed=true;this.failAll(new Error('acp process exited (stopped)'));try{this.proc.kill()}catch{}}
+  await this.proc.exited.catch(()=>{})
+ }
  private failAll(e:Error){for(const p of this.pending.values())p.reject(e);this.pending.clear()}
 }

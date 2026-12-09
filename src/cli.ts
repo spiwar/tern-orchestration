@@ -55,7 +55,7 @@ export async function uninstall(settingsPath=defaultSettingsPath(),skipLink=fals
 }
 
 async function main(){
- if(cmd==='broker'){const dataDir=opt('data-dir',join(process.env.TERN_ORCH_DATA??join(process.cwd(),'.data')));const b=await createBroker({dataDir,settingsPath:opt('settings',defaultSettingsPath()),port:Number(opt('port','0'))});console.log(JSON.stringify({url:b.url,token:b.token,dataDir}));await new Promise(()=>{})}
+ if(cmd==='broker'){const dataDir=opt('data-dir',join(process.env.TERN_ORCH_DATA??join(process.cwd(),'.data')));const b=await createBroker({dataDir,settingsPath:opt('settings',defaultSettingsPath()),port:Number(opt('port','0'))});void b.warmCatalog();console.log(JSON.stringify({url:b.url,token:b.token,dataDir}));await new Promise(()=>{})}
  else if(cmd==='tsp-wrap'){
   const i=args.indexOf('--')
   const options=args.slice(1,i)

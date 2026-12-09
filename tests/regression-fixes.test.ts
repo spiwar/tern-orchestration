@@ -89,7 +89,8 @@ test('omp tape lane is col and span is row with real timestamps',()=>{
 
 test('MCP schemas include required properties enums and rich delegate fields',()=>{
  const all=toolsFor('coordinator');const delegate=all.find(x=>x.name==='delegate_task')!
- expect(delegate.inputSchema.required).toEqual(['task']);expect(delegate.inputSchema.properties.effort.enum).toContain('xhigh');expect(delegate.inputSchema.properties.isolation.enum).toEqual(['current','worktree'])
+ expect(delegate.inputSchema.required).toEqual(['task']);expect(delegate.inputSchema.properties.effort.type).toBe('string');expect(delegate.inputSchema.properties.isolation.enum).toEqual(['current','worktree'])
+ expect(all.find(x=>x.name==='list_agents')?.inputSchema.properties).toMatchObject({refresh:{type:'boolean'},agent:{type:'string'}})
  const report=toolsFor('worker').find(x=>x.name==='report_done')!
  expect(report.inputSchema.required).toEqual(['outcome','subject','summary']);expect(report.inputSchema.properties.dispatch_id.type).toBe('string')
  expect(all).toHaveLength(10);expect(toolsFor('worker')).toHaveLength(3)

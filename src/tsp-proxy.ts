@@ -1,4 +1,4 @@
-import type {HandoffToolSummary,HandoffTurn,TrayWorkerSnapshot,WorkerStatus,WorkerView} from './types'
+import type {HandoffToolSummary,HandoffTurn,ToolDiff,TrayWorkerSnapshot,WorkerStatus,WorkerView} from './types'
 import {createSocket} from 'node:dgram'
 import {appendFileSync,existsSync,readFileSync,watch,type FSWatcher} from 'node:fs'
 import {basename,dirname,posix,resolve,win32} from 'node:path'
@@ -61,9 +61,11 @@ const avatarStatus={queued:'pending',running:'pending',done:'success',failed:'er
 const avatarCss=`[data-role="orch.agent.wrap"] { align-items: flex-start; gap: 8px; }
 [data-role="orch.agent.wrap"] > .sf-avatar { margin-top: 4px; flex-shrink: 0; }
 [data-role="orch.agent.wrap"] > .sf-agent { flex: 1; min-width: 0; }
-[data-role="orch.agent.wrap"] .sf-agent-g { display: none; }`
+[data-role="orch.agent.wrap"] .sf-agent-g { display: none; }
+[data-role="orch.avatar"].logo .av-face { background: transparent; border: none; box-shadow: none; padding: 0; }
+[data-role="orch.avatar"].logo .av-face svg, [data-role="orch.avatar"].logo .av-face .ico { width: 100%; height: 100%; }`
 function providerAvatar(id:string,agent:string,name:string,status:WorkerStatus,size:'xs'|'sm'|'md'='xs'):ViewNode{
- return{id,k:'avatar',p:{icon:providerIcon(agent),text:name,seed:agent,size,status:avatarStatus[status],title:name}}
+ return{id,k:'avatar',p:{role:'orch.avatar',icon:providerIcon(agent),text:name,seed:agent,size,status:avatarStatus[status],title:name}}
 }
 function txt(id:string,role:string,text:string,extra:any={}){return{id,k:'text',p:{role,text,...extra}}}
 function row(id:string,role:string,c:any[],p:any={}){return{id,k:'row',p:{role,...p},c}}
@@ -145,7 +147,7 @@ function textNode(id:string,k:'md'|'code',text:string){return{id,k,p:{text}}}
 function md(id:string,text:string){return textNode(id,'md',text)}
 const agentStatus:Record<WorkerStatus,string>={queued:'pending',running:'running',done:'done',failed:'failed',stopped:'aborted'}
 const thinking:Record<string,string>={xhigh:'thinkingXhigh',high:'thinkingHigh',medium:'thinkingMedium',low:'thinkingLow',minimal:'thinkingMinimal'}
-function inlineAgentNode(w:TrayWorkerSnapshot,age:number|undefined,hidden:boolean):ViewNode{
+export function inlineAgentNode(w:TrayWorkerSnapshot,age:number|undefined,hidden:boolean):ViewNode{
  const id=`orch.agent.${w.id}`,task=oneLine(w.task)
  const {verb,rest}=splitToolVerb(w.doing??'')
  const nativeAgent:ViewNode={id,k:'agent',p:{
@@ -153,6 +155,7 @@ function inlineAgentNode(w:TrayWorkerSnapshot,age:number|undefined,hidden:boolea
   task:task.length<=120?task:`${task.slice(0,119).replace(/[\uD800-\uDBFF]$/,'')}…`,
   status:agentStatus[w.status],model:w.model,thinking:w.effort?thinking[w.effort]:undefined,
   stats:{
+   done:w.status==='running'?w.planDone:undefined,
    tools:w.toolCount>0?w.toolCount:undefined,
    context:w.contextPct!=null?Math.min(1,Math.max(0,w.contextPct/100)):undefined,
    tokens:w.contextPct==null?w.tokens:undefined,
@@ -189,7 +192,18 @@ function workerComposer(w:TrayWorkerSnapshot,draft:WorkerDraft):ViewNode{
   ],{composerPart:'bar'})
  ]}
 }
-function workerChatBlocks({worker:w,dispatches,tools,transcript}:WorkerView):ViewNode[]{
+function toolDiffNode(id:string,diff:ToolDiff):ViewNode{
+ const lines=(text:string|undefined)=>text?text.replace(/\r\n/g,'\n').replace(/\n$/,'').split('\n'):[]
+ const old=lines(diff.oldText),next=lines(diff.newText)
+ let first=0,last=0
+ while(first<old.length&&first<next.length&&old[first]===next[first])first++
+ while(last<old.length-first&&last<next.length-first&&old[old.length-1-last]===next[next.length-1-last])last++
+ const start=Math.max(0,first-3)
+ const patch=[...old.slice(start,first).map(line=>' '+line),...old.slice(first,old.length-last).map(line=>'-'+line),
+  ...next.slice(first,next.length-last).map(line=>'+'+line),...old.slice(old.length-last,old.length-last+3).map(line=>' '+line)]
+ return {id,k:'diff',p:{path:diff.path,title:diff.path,hunks:first===old.length&&first===next.length?[]:[{oldStart:start+1,newStart:start+1,lines:patch}]}}
+}
+export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.plan}:WorkerView):ViewNode[]{
  const id=`orch.chat.${w.id}`,running=w.status==='running'||w.status==='queued'
  const age=Math.max(0,(w.settledAt??Date.now())-(w.startedAt??w.createdAt))
  const badgeTone={queued:'pending',running:'info',done:'success',failed:'error',stopped:'warning'}[w.status]
@@ -201,7 +215,7 @@ function workerChatBlocks({worker:w,dispatches,tools,transcript}:WorkerView):Vie
    btn(`${id}.back`,'Back to Main','orch.exit_worker'),
    running?btn(`${id}.stop`,'Stop',`tray.stop=${w.id}`):btn(`${id}.dismiss`,'Dismiss',`tray.dismiss=${w.id}`)
   ],{gap:'sm'}),
-  txt(`${id}.meta`,'',[w.executedModel??w.model,w.executedEffort??w.effort,w.mode].filter(Boolean).join(' · '),{tone:'muted'}),
+  txt(`${id}.meta`,'',[w.executedModel??w.model,w.executedEffort??w.effort,w.currentMode??w.mode].filter(Boolean).join(' · '),{tone:'muted'}),
   row(`${id}.stats`,'',[
    {id:`${id}.elapsed`,k:'elapsed',p:running?{age}:{stopped:age}},
    txt(`${id}.usage`,'',[`${w.toolCount} ${w.toolCount===1?'tool':'tools'}`,
@@ -209,6 +223,11 @@ function workerChatBlocks({worker:w,dispatches,tools,transcript}:WorkerView):Vie
     w.contextPct!=null?`${Math.round(w.contextPct)}% context`:undefined].filter(Boolean).join(' · '),{tone:'muted'})
   ],{gap:'sm'})
  ],{gap:'xs'})]
+ if(plan?.length){
+  const statuses={pending:'pending',in_progress:'active',completed:'done'}
+  const items=plan.map((step,index)=>({id:`${id}.plan.${index}`,text:step.content,status:statuses[step.status]}))
+  blocks.push({id:`${id}.plan`,k:'checklist',p:{phases:[{id:'plan',collapsed:false,items}]}})
+ }
  for(const [index,d] of dispatches.entries()){
   const root=`${id}.${d.id}`
   blocks.push(col(`${root}.prompt`,'omp.user',[
@@ -218,10 +237,12 @@ function workerChatBlocks({worker:w,dispatches,tools,transcript}:WorkerView):Vie
   const timeline:{time:number;node:ViewNode;thought?:ViewNode}[]=[]
   for(const e of tools.filter(e=>e.dispatchId===d.id)){
    const key=`${root}.tool.${e.id}`
-   timeline.push({time:e.t0,node:{id:key,k:'tool',p:{title:e.label||'Tool',
+   const children:ViewNode[]=e.output?[textNode(`${key}.output`,'code',e.output)]:[]
+   for(const [index,diff] of (e.diffs??[]).entries())children.push(toolDiffNode(`${key}.diff.${index}`,diff))
+   timeline.push({time:e.t0,node:{id:key,k:'tool',p:{title:e.label||'Tool',name:e.kind,meta:e.cwd?[e.cwd]:undefined,exit:e.exitCode,
     target:e.target&&!e.label.includes(e.target)?e.target:undefined,
     status:e.state==='run'?'running':e.state==='err'?'error':'done',collapsible:true,collapsed:true,took:Math.max(0,(e.t1??e.t0)-e.t0)},
-    c:e.output?[textNode(`${key}.output`,'code',e.output)]:[]}})
+    c:children}})
   }
   for(const [i,e] of entries.entries()){
    const key=`${root}.entry.${e.id??i}`

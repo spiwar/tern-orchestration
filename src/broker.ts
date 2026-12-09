@@ -3,11 +3,12 @@ import {join,dirname} from 'node:path'
 import {Store} from './db'
 import {compactWake,fallbackWake,workerPreamble} from './preamble'
 import {createWorktree,removeWorktree} from './worktree'
-import type {DelegateInput,DispatchRecord,HandoffInput,HandoffTurn,ReportDoneInput,ToolEvent,ToolUpdate,TranscriptEntry,TrayWorkerSnapshot,WorkerOutcome,WorkerRecord,WorkerView} from './types'
+import type {AgentCatalogEntry,DelegateInput,DispatchRecord,HandoffInput,HandoffTurn,ReportDoneInput,ToolEvent,ToolUpdate,TranscriptEntry,TrayWorkerSnapshot,WorkerOutcome,WorkerRecord,WorkerView} from './types'
 import {now,rid} from './types'
 import {fileURLToPath} from 'node:url'
-import {AcpWorkerRuntime,isAllowOption,permissionOptions,permissionResult,type RuntimeHooks,type RuntimeStartOptions} from './codex-runtime'
+import {AcpWorkerRuntime,commandInput,isAllowOption,permissionOptions,permissionResult,type RuntimeHooks,type RuntimeStartOptions} from './codex-runtime'
 import {discoverAgents,effortsForAgent,handoffAgents} from './agent-registry'
+import {matchCatalogModel,ModelUnavailableError,probeAgentCatalog,unavailableModel} from './agent-catalog'
 import {buildHandoffPacket,captureGitSnapshot} from './handoff'
 
 export interface RuntimeLike{start(d:DispatchRecord,prompt:string):Promise<void>;stop():Promise<void>;cancel?():Promise<void>;sessionId?:string}
@@ -66,26 +67,31 @@ export class Broker implements RuntimeHooks{
  private transcriptCaptures=new Map<string,(x:{turns?:HandoffTurn[];cwd?:string;sourceAgent?:string})=>void>()
  private handoffLaunches=new Map<string,(x:{ok:boolean;targetPane?:string;targetWindowKey?:string;error?:string})=>void>()
  private shutdown=new AbortController()
+ private catalogProbes=new Map<string,Promise<void>>()
  constructor(public opts:BrokerOpts,store?:Store){mkdirSync(opts.dataDir,{recursive:true});this.store=store??new Store(join(opts.dataDir,'orch.sqlite'));this.token=opts.token??crypto.randomUUID().replaceAll('-','')+crypto.randomUUID().replaceAll('-','')}
  async start(){if(this.server)return this;this.server=Bun.serve({hostname:'127.0.0.1',port:this.opts.port??0,fetch:(r,s)=>this.fetch(r,s)});this.url=`http://127.0.0.1:${this.server.port}`;writeFileSync(join(this.opts.dataDir,'broker.json'),JSON.stringify({url:this.url,token:this.token},null,2));return this}
  async stop(){this.closed=true;this.shutdown.abort();for(const t of this.timers)clearTimeout(t);for(const resolve of this.transcriptCaptures.values())resolve({});this.transcriptCaptures.clear();for(const resolve of this.handoffLaunches.values())resolve({ok:false,error:'broker stopped'});this.handoffLaunches.clear();for(const r of this.runtimes.values())await r.stop().catch(()=>{});this.server?.stop();this.store.close()}
  auth(req:Request){return req.headers.get('authorization')===`Bearer ${this.token}`||new URL(req.url).searchParams.get('token')===this.token}
  async fetch(req:Request,server?:Bun.Server<unknown>){
   const u=new URL(req.url);if(!this.auth(req))return json({error:'unauthorized'},{status:401});const p=u.pathname
-  if(p==='/api/agents'&&req.method==='GET')return json({
-   available_agents:discoverAgents({settingsPath:this.opts.settingsPath}).map(({id,name,source,ready})=>({id,name,source,ready})),
-   workers:this.store.agentWorkers().map(w=>({
-    id:w.id,name:w.name,agent:w.agent,status:w.status,model:w.model??undefined,effort:w.effort??undefined,mode:w.mode,
-    tool_count:w.toolCount,elapsed_ms:(w.settledAt??now())-(w.startedAt??w.createdAt),summary:w.summary?.slice(0,160)
-   }))
-  })
-  if(p==='/api/delegate'&&req.method==='POST')return json(await this.delegate(await body(req)))
+  if(p==='/api/agents'&&req.method==='GET'){
+   const agent=u.searchParams.get('agent')??undefined
+   if(u.searchParams.get('refresh')==='1')await this.warmCatalog(agent)
+   return json(this.listAgents(agent))
+  }
+  if(p==='/api/delegate'&&req.method==='POST'){
+   try{return json(await this.delegate(await body(req)))}
+   catch(error){if(error instanceof ModelUnavailableError)return json({error:error.message},{status:400});throw error}
+  }
   if(p==='/api/handoff/options'&&req.method==='GET'){
    const agent=u.searchParams.get('agent')??undefined
+   const cached=agent?this.store.agentCatalog(agent)[0]:undefined
+   const recent_models=this.store.recentModels(agent)
+   const seen=new Set(recent_models.map(row=>row.model.toLowerCase()))
+   if(cached)for(const model of cached.models)if(!seen.has(model.id.toLowerCase()))recent_models.push({agent:cached.agentId,model:model.id})
    return json({
-    agents:handoffAgents({settingsPath:this.opts.settingsPath}),
-    recent_models:this.store.recentModels(agent),
-    efforts:agent?effortsForAgent(agent):undefined,
+    agents:handoffAgents({settingsPath:this.opts.settingsPath}),recent_models,
+    efforts:cached?.efforts??(agent?effortsForAgent(agent):undefined),
    })
   }
   if(p==='/api/handoff'&&req.method==='POST'){
@@ -164,38 +170,103 @@ export class Broker implements RuntimeHooks{
  }
  emitMap(map:Map<string,Set<(x:any)=>void>>,key:string,x:any){for(const f of map.get(key)??[])f(x)}
  broadcastWin(x:any){for(const subs of this.winSubs.values())for(const f of subs)f(x)}
+ private agentSpecs(agent?:string){return discoverAgents({settingsPath:this.opts.settingsPath}).filter(spec=>!agent||spec.id.toLowerCase()===agent.toLowerCase())}
+ async warmCatalog(agent?:string){
+  await Promise.all(this.agentSpecs(agent).filter(spec=>spec.ready).map(spec=>{
+   const id=spec.id.toLowerCase(),pending=this.catalogProbes.get(id)
+   if(pending)return pending
+   const updatedAt=now()
+   const probe=probeAgentCatalog(spec,{signal:this.shutdown.signal}).then(entry=>this.catalog({...entry,updatedAt}),()=>{}).finally(()=>this.catalogProbes.delete(id))
+   this.catalogProbes.set(id,probe)
+   return probe
+  }))
+ }
+ listAgents(agent?:string){
+  const catalog=new Map(this.store.agentCatalog(agent).map(entry=>[entry.agentId,entry]))
+  return {
+   available_agents:this.agentSpecs(agent).map(({id,name,source,ready})=>{
+    const entry=catalog.get(id.toLowerCase())
+    return {id,name,source,ready,...(entry?{models:entry.models.slice(0,25),efforts:entry.efforts}:{})}
+   }),
+   workers:this.store.agentWorkers().map(w=>({
+    id:w.id,name:w.name,agent:w.agent,status:w.status,model:w.model??undefined,effort:w.effort??undefined,mode:w.mode,
+    tool_count:w.toolCount,elapsed_ms:(w.settledAt??now())-(w.startedAt??w.createdAt),summary:w.summary?.slice(0,160),
+   })),
+  }
+ }
+ catalog(entry:AgentCatalogEntry){if(!this.closed)this.store.putAgentCatalog(entry)}
+ private modelMatches(model:string){
+  return this.store.agentCatalog().flatMap(({agentId,models})=>{
+   const match=matchCatalogModel(model,models)
+   return match?[{agentId,model:match}]:[]
+  })
+ }
+ findModelSuggestion(model:string,agent:string){
+  const matches=this.modelMatches(model).filter(match=>match.agentId!==agent.toLowerCase())
+  const ready=new Set(this.agentSpecs().filter(spec=>spec.ready).map(spec=>spec.id.toLowerCase()))
+  return matches.find(match=>ready.has(match.agentId))??matches[0]
+ }
  statusSnapshot(){return this.store.workers(undefined,false).map(w=>({id:w.id,name:w.name,agent:w.agent,pane:w.pane,status:w.status,model:w.executedModel??w.model,effort:w.executedEffort??w.effort,elapsedMs:(w.settledAt??now())-(w.startedAt??w.createdAt)}))}
- traySnapshot(pane:string):TrayWorkerSnapshot[]{return this.store.workers(pane).map(w=>{const events=this.store.tools(w.id,8).reverse().map(({output,...event})=>event);return{id:w.id,name:w.name,agent:w.agent,status:w.status,elapsedMs:(w.settledAt??now())-(w.startedAt??w.createdAt),toolCount:w.toolCount,doing:w.currentDoing,model:w.executedModel??w.model,effort:w.executedEffort??w.effort,mode:w.mode,tokens:w.tokens,contextPct:w.contextPct,stats:w.contextPct!=null?`${Math.round(w.contextPct)}%`:w.tokens?`${Math.round(w.tokens/1000)}k tok`:undefined,error:w.error,task:w.task,summary:w.summary,output:w.output,filesModified:w.filesModified,events}})}
+ traySnapshot(pane:string):TrayWorkerSnapshot[]{return this.store.workers(pane).map(w=>{const events=this.store.tools(w.id,8).reverse().map(({output,diffs,...event})=>event);return{id:w.id,name:w.name,agent:w.agent,status:w.status,elapsedMs:(w.settledAt??now())-(w.startedAt??w.createdAt),toolCount:w.toolCount,doing:w.currentDoing,model:w.executedModel??w.model,effort:w.executedEffort??w.effort,mode:w.currentMode??w.mode,tokens:w.tokens,contextPct:w.contextPct,stats:w.contextPct!=null?`${Math.round(w.contextPct)}%`:w.tokens?`${Math.round(w.tokens/1000)}k tok`:undefined,error:w.error,task:w.task,summary:w.summary,output:w.output,filesModified:w.filesModified,events,planDone:w.plan?.length?w.plan.filter(step=>step.status==='completed').length/w.plan.length:undefined}})}
  workerView(id:string):WorkerView|undefined{
   const worker=this.store.worker(id)
   if(!worker)return
   const tools=this.store.toolsForView(id)
-  return{worker,tools,dispatches:this.store.dispatchesFor(id),transcript:mergeTranscript(this.store.transcriptFor(id),tools)}
+  return{worker,plan:worker.plan,tools,dispatches:this.store.dispatchesFor(id),transcript:mergeTranscript(this.store.transcriptFor(id),tools)}
  }
  async delegate(input:DelegateInput){if(input.client_request_id){const hit=this.store.getIdempotent(input.client_request_id);if(hit)return{...hit,idempotent_replay:true};const response=await this.delegateInner(input);this.store.putIdempotent(input.client_request_id,response);return response}return this.delegateInner(input)}
  async delegateInner(input:DelegateInput){
   const pane=input.pane??process.env.TERN_PANE??'pane'
-  const agent=input.agent??'codex'
+  let agent=input.agent??'codex',model=input.model
+  if(model){
+   if(input.agent===undefined){
+    const ready=new Set(this.agentSpecs().filter(spec=>spec.ready).map(spec=>spec.id.toLowerCase()))
+    const matches=this.modelMatches(model).filter(match=>ready.has(match.agentId))
+    if(matches.length===1)agent=matches[0].agentId
+   }
+   const models=this.store.agentCatalog(agent)[0]?.models
+   if(models?.length){
+    const match=matchCatalogModel(model,models)
+    if(!match)throw new ModelUnavailableError(unavailableModel(model,agent,models,this.findModelSuggestion(model,agent)))
+    model=match.id
+   }
+  }
   const workerId=rid('w');let cwd=input.cwd??process.cwd(),worktreePath:string|undefined,worktreeBranch:string|undefined
   if(input.isolation==='worktree'){worktreePath=await createWorktree(cwd,workerId);worktreeBranch=`tern-orch-${workerId}`;cwd=worktreePath}
-  const w=this.store.createWorker({id:workerId,name:shortName(input.task,input.name),windowKey:input.window_key??'',task:input.task,pane,cwd,agent,model:input.model,effort:input.effort,mode:input.mode??'full-access',status:'queued',worktreePath,worktreeBranch})
+  const w=this.store.createWorker({id:workerId,name:shortName(input.task,input.name),windowKey:input.window_key??'',task:input.task,pane,cwd,agent,model,effort:input.effort,mode:input.mode??'full-access',status:'queued',worktreePath,worktreeBranch})
   const d=this.store.createDispatch({workerId:w.id,task:input.task,clientRequestId:input.client_request_id})
   if(input.wait){
    const result=await new Promise<FinishResult|undefined>(resolve=>{
     const unsubscribe=this.onFinish(d.id,result=>{clearTimeout(timer);resolve(result)},true)
     const timer=setTimeout(()=>{unsubscribe();resolve(undefined)},input.timeout_ms??30000)
-    this.startRuntime(w.id,d.id,input)
+    this.startRuntime(w.id,d.id)
    })
    return result?{worker_id:w.id,dispatch_id:d.id,result}:{worker_id:w.id,dispatch_id:d.id,waiting:true,wake_upgraded:true}
   }
-  this.startRuntime(w.id,d.id,input)
+  this.startRuntime(w.id,d.id)
   return{worker_id:w.id,dispatch_id:d.id}
  }
- async startRuntime(workerId:string,dispatchId:string,input:DelegateInput|{task?:string}={}){
+ async startRuntime(workerId:string,dispatchId:string,previousSummary?:string){
   const w=this.store.worker(workerId)!,d=this.store.dispatch(dispatchId)!;this.generations.set(workerId,(this.generations.get(workerId)??0)+1);this.store.updateWorker(workerId,{status:'running',startedAt:w.startedAt??now()});this.emitTray(w.pane)
   let rt=this.runtimes.get(workerId)
-  if(!rt){const ro={brokerJsonPath:join(this.opts.dataDir,'broker.json'),cliPath:cliPath(this.opts),bunExe:this.opts.bunExe??process.execPath,settingsPath:this.opts.settingsPath};rt=this.opts.runtimeFactory?.(w,this,ro)??defaultFactory(w,this,ro);this.runtimes.set(workerId,rt)}
+  if(!rt){
+   const priorContext=d.followUpOf?this.followUpContext(w,d,previousSummary):undefined
+   const ro={brokerJsonPath:join(this.opts.dataDir,'broker.json'),cliPath:cliPath(this.opts),bunExe:this.opts.bunExe??process.execPath,settingsPath:this.opts.settingsPath,catalog:this.store.agentCatalog(w.agent)[0],priorContext}
+   rt=this.opts.runtimeFactory?.(w,this,ro)??defaultFactory(w,this,ro)
+   this.runtimes.set(workerId,rt)
+  }
   const prompt=workerPreamble({workerId,dispatchId,task:d.task});void rt.start(d,prompt)
+ }
+ private followUpContext(worker:WorkerRecord,dispatch:DispatchRecord,previousSummary?:string){
+  const recent=this.store.dispatchesFor(worker.id).filter(d=>d.id!==dispatch.id).slice(-3)
+  const entries=this.store.transcriptFor(worker.id)
+  const summary=previousSummary??worker.summary
+  return recent.map(d=>{
+   const saved=d.id===dispatch.followUpOf?summary:undefined
+   const messages=entries.filter(entry=>entry.dispatchId===d.id)
+   const result=saved||messages.filter(entry=>entry.kind==='report').at(-1)?.text||messages.filter(entry=>entry.kind==='message').map(entry=>entry.text).join('')
+   return `- ${d.status}: ${fitText(d.task,300)}${result?`\n  Result: ${fitText(result,600,true)}`:''}`
+  }).join('\n')
  }
  private onFinish(dispatchId:string,resolve:FinishListener['resolve'],suppressWake=false){
   const listeners=this.finishes.get(dispatchId)??new Set<FinishListener>()
@@ -271,7 +342,7 @@ export class Broker implements RuntimeHooks{
   if(!wasWaiting)this.queueWake(w.pane,'wake_coordinator',compactWake({workerId,outcome,subject:r.subject,summary:r.summary,dispatchId:d.id}),workerId)
   return{ok:true,dispatch_id:d.id}
  }
- promptDone(worker:WorkerRecord,dispatch:DispatchRecord,output:string){
+ promptDone(worker:WorkerRecord,dispatch:DispatchRecord,output:string,stopReason?:string){
   if(this.closed)return
   if(output&&!this.store.transcriptFor(worker.id).some(e=>e.dispatchId===dispatch.id&&e.kind==='message'))this.output(worker.id,dispatch.id,'message',output)
   if(this.store.activeDispatchFor(worker.id)?.id!==dispatch.id)return
@@ -281,8 +352,11 @@ export class Broker implements RuntimeHooks{
    if(this.closed||this.generations.get(worker.id)!==generation||this.store.activeDispatchFor(worker.id)?.id!==dispatch.id)return
    const files=this.store.tools(worker.id,100).flatMap(e=>e.files??[])
    const wasWaiting=this.waitingDispatches.has(dispatch.id)
-   this.finish(worker.id,dispatch.id,'done',{output,filesModified:[...new Set(files)],summary:cleanTail(output,500)})
-   const excerpt=cleanTail(output.replace(/\s+/g,' '),280)||'No output captured.'
+   const error=stopReason==='max_tokens'?'ACP stopped after reaching the token limit (max_tokens).'
+    :stopReason==='refusal'?'ACP agent refused the request (refusal).':undefined
+   const summary=[error,cleanTail(output,500)].filter(Boolean).join(' ')
+   this.finish(worker.id,dispatch.id,error?'failed':'done',{output,filesModified:[...new Set(files)],summary,error})
+   const excerpt=[error,cleanTail(output.replace(/\s+/g,' '),280)||'No output captured.'].filter(Boolean).join(' ')
    const live=this.store.worker(worker.id)??worker
    if(!wasWaiting)this.queueWake(live.pane,'wake_coordinator',fallbackWake({workerId:worker.id,dispatchId:dispatch.id,excerpt}),worker.id)
   },this.opts.quietGraceMs??1500)
@@ -293,6 +367,7 @@ export class Broker implements RuntimeHooks{
   const wasWaiting=this.waitingDispatches.has(dispatch.id);this.finish(worker.id,dispatch.id,'failed',{error});const live=this.store.worker(worker.id)??worker;if(!wasWaiting)this.queueWake(live.pane,'wake_coordinator',compactWake({workerId:worker.id,outcome:'failed',subject:error,summary:'',dispatchId:dispatch.id}),worker.id)
  }
  tool(workerId:string,e:Omit<ToolUpdate,'workerId'>){
+  if(this.closed)return
   const w=this.store.worker(workerId)
   if(!w)return
   const {inserted,event}=this.store.upsertTool({...e,workerId})
@@ -301,7 +376,7 @@ export class Broker implements RuntimeHooks{
   this.store.updateWorker(workerId,{toolCount:w.toolCount+(inserted?1:0),currentDoing})
   this.emitTray(w.pane)
  }
- output(workerId:string,dispatchId:string,kind:'message'|'thought',text:string){
+ output(workerId:string,dispatchId:string,kind:'message'|'thought'|'system',text:string){
   if(!dispatchId||!text||this.closed)return
   this.store.transcript({workerId,dispatchId,kind,text,createdAt:now()})
   this.workerDirty(workerId)
@@ -317,13 +392,17 @@ export class Broker implements RuntimeHooks{
   },150)
   this.timers.add(timer)
  }
- usage(workerId:string,u:{tokens?:number;contextPct?:number}){this.store.updateWorker(workerId,u);this.workerDirty(workerId)}
- sessionReady(workerId:string,x:{acpSessionId?:string;executedModel?:string;executedEffort?:string}){this.store.updateWorker(workerId,x);const w=this.store.worker(workerId);if(w)this.emitTray(w.pane)}
+ usage(workerId:string,u:{tokens?:number;contextPct?:number}){if(!this.closed){this.store.updateWorker(workerId,u);this.workerDirty(workerId)}}
+ sessionReady(workerId:string,x:Parameters<NonNullable<RuntimeHooks['sessionReady']>>[1]){
+  if(this.closed||!Object.keys(x).length)return
+  const w=this.store.updateWorker(workerId,x)
+  this.emitTray(w.pane)
+ }
  progress(workerId:string,dispatchId:string|undefined,b:any){const rr=this.activeOrResolve(workerId,dispatchId);if('error'in rr)return{ok:false,error:rr.error};this.store.updateWorker(workerId,{currentDoing:String(b.text??b.doing??'progress')});return{ok:true,dispatch_id:rr.dispatch.id}}
  async permission(worker:WorkerRecord,dispatch:DispatchRecord,request:any){
   const tool=request.params?.toolCall
   const input=tool?.rawInput
-  const command=typeof input==='string'?input:input?.command??input?.cmd
+  const command=commandInput(input)
   const paths=tool?.locations?.map((location:{path?:string})=>location.path).filter(Boolean).join(', ')
   const detail=paths||(Array.isArray(command)?command.join(' '):command)||input?.file_path||input?.path
   const description=String(tool?.title||'Tool action').replace(/\s+/g,' ').trim().slice(0,180)
@@ -343,7 +422,17 @@ export class Broker implements RuntimeHooks{
   return answer
  }
  replyToWorker(questionId:string,answer:string){this.store.answerQuestion(questionId,answer);this.questions.get(questionId)?.(answer);this.questions.delete(questionId);return{ok:true}}
- async sendToWorker(workerId:string,task:string,mode:'queue'|'interrupt'='queue'){const rt=this.runtimes.get(workerId);if(mode==='interrupt'){await rt?.cancel?.();await new Promise(r=>setTimeout(r,100))}const prev=this.store.dispatchesFor(workerId).at(-1);const d=this.store.createDispatch({workerId,task,followUpOf:prev?.id});this.store.updateWorker(workerId,{status:'running',settledAt:undefined,summary:undefined,output:undefined});await this.startRuntime(workerId,d.id);return{worker_id:workerId,dispatch_id:d.id,reused_session:true,next:'Worker spawned as a live agent card in your Tern tray. Completion will wake this chat automatically — do not poll; continue other work or end your turn.'}}
+ async sendToWorker(workerId:string,task:string,mode:'queue'|'interrupt'='queue'){
+  const rt=this.runtimes.get(workerId)
+  if(mode==='interrupt'){await rt?.cancel?.();await new Promise(r=>setTimeout(r,100))}
+  const worker=this.store.worker(workerId)
+  if(!worker)throw new Error('unknown worker')
+  const prev=this.store.dispatchesFor(workerId).at(-1)
+  const d=this.store.createDispatch({workerId,task,followUpOf:prev?.id})
+  this.store.updateWorker(workerId,{status:'running',settledAt:undefined,summary:undefined,output:undefined,error:undefined})
+  await this.startRuntime(workerId,d.id,worker.summary)
+  return{worker_id:workerId,dispatch_id:d.id,reused_session:true,next:'Worker spawned as a live agent card in your Tern tray. Completion will wake this chat automatically — do not poll; continue other work or end your turn.'}
+ }
  async stopWorker(id:string,opts:{close?:boolean;removeWorktree?:boolean}|boolean=false){
   const o=typeof opts==='boolean'?{close:opts}:opts,w=this.store.worker(id)
   if(!w)return{ok:false}

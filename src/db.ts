@@ -1,5 +1,5 @@
 import {Database} from 'bun:sqlite'
-import type {DispatchRecord,HandoffRecord,QuestionRecord,ToolEvent,ToolUpdate,TranscriptEntry,WakeRecord,WorkerRecord} from './types'
+import type {AgentCatalogEntry,DispatchRecord,HandoffRecord,QuestionRecord,ToolEvent,ToolUpdate,TranscriptEntry,WakeRecord,WorkerRecord} from './types'
 import {now,rid} from './types'
 
 export class Store{
@@ -15,24 +15,29 @@ CREATE TABLE IF NOT EXISTS questions(id TEXT PRIMARY KEY,workerId TEXT,dispatchI
 CREATE TABLE IF NOT EXISTS transcript_entries(id INTEGER PRIMARY KEY AUTOINCREMENT,workerId TEXT,dispatchId TEXT,kind TEXT,text TEXT,createdAt INTEGER,report TEXT);
 CREATE TABLE IF NOT EXISTS wakes(id TEXT PRIMARY KEY,windowKey TEXT,pane TEXT,workerId TEXT,kind TEXT,text TEXT,status TEXT,createdAt INTEGER,deliveredAt INTEGER);
 CREATE TABLE IF NOT EXISTS idempotency_keys(key TEXT PRIMARY KEY,response TEXT,createdAt INTEGER);
+CREATE TABLE IF NOT EXISTS agent_catalog(agentId TEXT PRIMARY KEY,models TEXT,efforts TEXT,modes TEXT,capabilities TEXT,updatedAt INTEGER);
 CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY,sourcePane TEXT,sourceWindowKey TEXT,sourceAgent TEXT,targetPane TEXT,targetWindowKey TEXT,targetAgent TEXT,targetModel TEXT,targetEffort TEXT,targetMode TEXT,placement TEXT,cwd TEXT,brief TEXT,nextStep TEXT,transcriptPath TEXT,turnsIncluded INTEGER,turnsOmitted INTEGER,totalTurns INTEGER,workersTransferred TEXT,parentHandoffId TEXT,createdAt INTEGER)`)
   this.db.transaction(()=>{
-   for(const [table,column,definition] of [['tool_events','output','TEXT'],['transcript_entries','report','TEXT'],['workers','agent',"TEXT DEFAULT 'codex'"]]){
+   for(const [table,column,definition] of [
+    ['tool_events','output','TEXT'],['tool_events','kind','TEXT'],['tool_events','diffs','TEXT'],['tool_events','cwd','TEXT'],['tool_events','exitCode','INTEGER'],
+    ['transcript_entries','report','TEXT'],['workers','agent',"TEXT DEFAULT 'codex'"],
+    ['workers','plan','TEXT'],['workers','currentMode','TEXT'],['workers','sessionTitle','TEXT'],
+   ]){
     if(!this.db.query<{name:string},[]>(`PRAGMA table_info(${table})`).all().some(info=>info.name===column)){
      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`)
     }
    }
   }).immediate()
  }
- private rowWorker(r:any):WorkerRecord{return{...r,agent:r.agent??'codex',dismissed:!!r.dismissed,filesModified:JSON.parse(r.filesModified||'[]'),model:r.model??undefined,effort:r.effort??undefined,startedAt:r.startedAt??undefined,settledAt:r.settledAt??undefined,summary:r.summary??undefined,output:r.output??undefined,error:r.error??undefined,reportPath:r.reportPath??undefined,tokens:r.tokens??undefined,contextPct:r.contextPct??undefined,currentDoing:r.currentDoing??undefined,acpSessionId:r.acpSessionId??undefined,executedModel:r.executedModel??undefined,executedEffort:r.executedEffort??undefined,worktreePath:r.worktreePath??undefined,worktreeBranch:r.worktreeBranch??undefined}}
+ private rowWorker(r:any):WorkerRecord{return{...r,agent:r.agent??'codex',dismissed:!!r.dismissed,filesModified:JSON.parse(r.filesModified||'[]'),model:r.model??undefined,effort:r.effort??undefined,startedAt:r.startedAt??undefined,settledAt:r.settledAt??undefined,summary:r.summary??undefined,output:r.output??undefined,error:r.error??undefined,reportPath:r.reportPath??undefined,tokens:r.tokens??undefined,contextPct:r.contextPct??undefined,currentDoing:r.currentDoing??undefined,acpSessionId:r.acpSessionId??undefined,executedModel:r.executedModel??undefined,executedEffort:r.executedEffort??undefined,worktreePath:r.worktreePath??undefined,worktreeBranch:r.worktreeBranch??undefined,plan:r.plan?JSON.parse(r.plan):undefined,currentMode:r.currentMode??undefined,sessionTitle:r.sessionTitle??undefined}}
  createWorker(w:Partial<WorkerRecord>&{task:string;pane:string;cwd:string}):WorkerRecord{
   const t=now(),x:WorkerRecord={id:w.id??rid('w'),name:w.name??w.id??'worker',windowKey:w.windowKey??'',mode:'agent',status:'queued',dismissed:false,createdAt:t,updatedAt:t,filesModified:[],toolCount:0,...w,agent:w.agent??'codex'}
-  this.db.run('INSERT INTO workers (id,name,windowKey,pane,task,model,effort,mode,status,dismissed,createdAt,updatedAt,startedAt,settledAt,summary,output,error,reportPath,filesModified,toolCount,tokens,contextPct,currentDoing,acpSessionId,executedModel,executedEffort,worktreePath,worktreeBranch,cwd,agent) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',[x.id,x.name,x.windowKey,x.pane,x.task,x.model??null,x.effort??null,x.mode,x.status,x.dismissed?1:0,x.createdAt,x.updatedAt,x.startedAt??null,x.settledAt??null,x.summary??null,x.output??null,x.error??null,x.reportPath??null,JSON.stringify(x.filesModified),x.toolCount,x.tokens??null,x.contextPct??null,x.currentDoing??null,x.acpSessionId??null,x.executedModel??null,x.executedEffort??null,x.worktreePath??null,x.worktreeBranch??null,x.cwd,x.agent])
+  this.db.run('INSERT INTO workers (id,name,windowKey,pane,task,model,effort,mode,status,dismissed,createdAt,updatedAt,startedAt,settledAt,summary,output,error,reportPath,filesModified,toolCount,tokens,contextPct,currentDoing,acpSessionId,executedModel,executedEffort,worktreePath,worktreeBranch,cwd,agent,plan,currentMode,sessionTitle) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',[x.id,x.name,x.windowKey,x.pane,x.task,x.model??null,x.effort??null,x.mode,x.status,x.dismissed?1:0,x.createdAt,x.updatedAt,x.startedAt??null,x.settledAt??null,x.summary??null,x.output??null,x.error??null,x.reportPath??null,JSON.stringify(x.filesModified),x.toolCount,x.tokens??null,x.contextPct??null,x.currentDoing??null,x.acpSessionId??null,x.executedModel??null,x.executedEffort??null,x.worktreePath??null,x.worktreeBranch??null,x.cwd,x.agent,x.plan?JSON.stringify(x.plan):null,x.currentMode??null,x.sessionTitle??null])
   return x
  }
  updateWorker(id:string,p:Partial<WorkerRecord>){
   const cur=this.worker(id);if(!cur)throw new Error('unknown worker');const x={...cur,...p,agent:p.agent??cur.agent,updatedAt:now()}
-  this.db.run('UPDATE workers SET pane=?,task=?,model=?,effort=?,mode=?,status=?,dismissed=?,createdAt=?,updatedAt=?,startedAt=?,settledAt=?,summary=?,output=?,error=?,reportPath=?,filesModified=?,toolCount=?,tokens=?,contextPct=?,currentDoing=?,acpSessionId=?,executedModel=?,executedEffort=?,worktreePath=?,worktreeBranch=?,cwd=?,agent=? WHERE id=?',[x.pane,x.task,x.model??null,x.effort??null,x.mode,x.status,x.dismissed?1:0,x.createdAt,x.updatedAt,x.startedAt??null,x.settledAt??null,x.summary??null,x.output??null,x.error??null,x.reportPath??null,JSON.stringify(x.filesModified),x.toolCount,x.tokens??null,x.contextPct??null,x.currentDoing??null,x.acpSessionId??null,x.executedModel??null,x.executedEffort??null,x.worktreePath??null,x.worktreeBranch??null,x.cwd,x.agent,x.id])
+  this.db.run('UPDATE workers SET pane=?,task=?,model=?,effort=?,mode=?,status=?,dismissed=?,createdAt=?,updatedAt=?,startedAt=?,settledAt=?,summary=?,output=?,error=?,reportPath=?,filesModified=?,toolCount=?,tokens=?,contextPct=?,currentDoing=?,acpSessionId=?,executedModel=?,executedEffort=?,worktreePath=?,worktreeBranch=?,cwd=?,agent=?,plan=?,currentMode=?,sessionTitle=? WHERE id=?',[x.pane,x.task,x.model??null,x.effort??null,x.mode,x.status,x.dismissed?1:0,x.createdAt,x.updatedAt,x.startedAt??null,x.settledAt??null,x.summary??null,x.output??null,x.error??null,x.reportPath??null,JSON.stringify(x.filesModified),x.toolCount,x.tokens??null,x.contextPct??null,x.currentDoing??null,x.acpSessionId??null,x.executedModel??null,x.executedEffort??null,x.worktreePath??null,x.worktreeBranch??null,x.cwd,x.agent,x.plan?JSON.stringify(x.plan):null,x.currentMode??null,x.sessionTitle??null,x.id])
   return x
  }
  worker(id:string){const r=this.db.query('SELECT * FROM workers WHERE id=?').get(id)as any;return r?this.rowWorker(r):undefined}
@@ -40,7 +45,7 @@ CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY,sourcePane TEXT,sourceWi
  agentWorkers(pane?:string,windowKey?:string){
   return this.db.query<Pick<WorkerRecord,'id'|'name'|'agent'|'status'|'model'|'effort'|'mode'|'toolCount'|'createdAt'|'startedAt'|'settledAt'|'summary'>,[string|null,string|null]>(`WITH candidates AS (
    SELECT rowid AS seq,id,name,COALESCE(agent,'codex') AS agent,status,COALESCE(executedModel,model) AS model,
-    COALESCE(executedEffort,effort) AS effort,mode,toolCount,createdAt,startedAt,settledAt,summary,
+    COALESCE(executedEffort,effort) AS effort,COALESCE(currentMode,mode) AS mode,toolCount,createdAt,startedAt,settledAt,summary,
     COALESCE(settledAt,createdAt) AS recentAt,dismissed
    FROM workers WHERE (?1 IS NULL OR pane=?1) AND (?2 IS NULL OR windowKey=?2)
   ), recent_settled AS (
@@ -64,20 +69,22 @@ CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY,sourcePane TEXT,sourceWi
  getIdempotent(key:string){const r=this.db.query('SELECT response FROM idempotency_keys WHERE key=?').get(key)as any;return r?JSON.parse(r.response):undefined}
  putIdempotent(key:string,response:any){this.db.run('INSERT OR REPLACE INTO idempotency_keys VALUES (?,?,?)',[key,JSON.stringify(response),now()])}
  addTool(e:Omit<ToolEvent,'id'>){this.upsertTool(e)}
- private rowTool(r:any):ToolEvent{return{...r,files:JSON.parse(r.files||'[]'),output:r.output??undefined}}
+ private rowTool(r:any):ToolEvent{return{...r,files:JSON.parse(r.files||'[]'),output:r.output??undefined,kind:r.kind??undefined,diffs:r.diffs?JSON.parse(r.diffs):undefined,cwd:r.cwd??undefined,exitCode:r.exitCode??undefined}}
  upsertTool(e:ToolUpdate){
   const row=e.toolCallId&&this.db.query('SELECT * FROM tool_events WHERE workerId=? AND dispatchId=? AND toolCallId=?').get(e.workerId,e.dispatchId,e.toolCallId)
   if(row){
    const old=this.rowTool(row)
+   const diffs=e.diffs?new Map([...(old.diffs??[]),...e.diffs].map(diff=>[diff.path,diff])):undefined
    const event:ToolEvent={...old,label:e.label.trim()||old.label,target:e.target?.trim()||old.target,
-    state:e.state??old.state,t1:e.t1??old.t1,files:e.files?.length?e.files:old.files,output:e.output||old.output}
-   this.db.run('UPDATE tool_events SET label=?,state=?,t1=?,target=?,files=?,output=? WHERE id=?',
-    [event.label,event.state,event.t1??null,event.target??null,JSON.stringify(event.files??[]),event.output??null,event.id!])
+    state:e.state??old.state,t1:e.t1??old.t1,files:e.files?[...new Set([...(old.files??[]),...e.files])]:old.files,output:e.output||old.output,
+    kind:e.kind??old.kind,diffs:diffs?[...diffs.values()]:old.diffs,cwd:e.cwd??old.cwd,exitCode:e.exitCode??old.exitCode}
+   this.db.run('UPDATE tool_events SET label=?,state=?,t1=?,target=?,files=?,output=?,kind=?,diffs=?,cwd=?,exitCode=? WHERE id=?',
+    [event.label,event.state,event.t1??null,event.target??null,JSON.stringify(event.files??[]),event.output??null,event.kind??null,event.diffs?JSON.stringify(event.diffs):null,event.cwd??null,event.exitCode??null,event.id!])
    return{inserted:false,event}
   }
   const state=e.state??'run'
-  const insert=this.db.run('INSERT INTO tool_events(toolCallId,workerId,dispatchId,label,state,t0,t1,target,files,output) VALUES (?,?,?,?,?,?,?,?,?,?)',
-   [e.toolCallId??null,e.workerId,e.dispatchId,e.label,state,e.t0,e.t1??null,e.target??null,JSON.stringify(e.files??[]),e.output??null])
+  const insert=this.db.run('INSERT INTO tool_events(toolCallId,workerId,dispatchId,label,state,t0,t1,target,files,output,kind,diffs,cwd,exitCode) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+   [e.toolCallId??null,e.workerId,e.dispatchId,e.label,state,e.t0,e.t1??null,e.target??null,JSON.stringify(e.files??[]),e.output??null,e.kind??null,e.diffs?JSON.stringify(e.diffs):null,e.cwd??null,e.exitCode??null])
   return{inserted:true,event:{...e,state,id:Number(insert.lastInsertRowid)}}
  }
  tools(workerId:string,limit=20){return this.db.query('SELECT * FROM tool_events WHERE workerId=? ORDER BY id DESC LIMIT ?').all(workerId,limit).map(r=>this.rowTool(r))}
@@ -127,12 +134,24 @@ CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY,sourcePane TEXT,sourceWi
   ) WHERE (?1 IS NULL OR agent=LOWER(?1)) ORDER BY ts DESC,insertion DESC LIMIT 50`).all(agent??null)
   const seen=new Set<string>(),out:{agent:string;model:string;effort?:string}[]=[]
   for(const row of rows){
-   const key=JSON.stringify([row.agent,row.model])
+   const key=JSON.stringify([row.agent,row.model.toLowerCase()])
    if(seen.has(key))continue
    seen.add(key)
    out.push({agent:row.agent,model:row.model,effort:row.effort??undefined})
   }
   return out
+ }
+ agentCatalog(agentId?:string):AgentCatalogEntry[]{
+  return this.db.query('SELECT * FROM agent_catalog WHERE (?1 IS NULL OR agentId=LOWER(?1)) ORDER BY agentId').all(agentId??null).map((row:any)=>({
+   agentId:row.agentId,updatedAt:row.updatedAt,models:JSON.parse(row.models),efforts:JSON.parse(row.efforts),modes:JSON.parse(row.modes),capabilities:JSON.parse(row.capabilities),
+  }))
+ }
+ putAgentCatalog(entry:AgentCatalogEntry){
+  this.db.run(`INSERT INTO agent_catalog VALUES (?,?,?,?,?,?) ON CONFLICT(agentId) DO UPDATE SET
+   models=excluded.models,efforts=excluded.efforts,modes=excluded.modes,capabilities=excluded.capabilities,updatedAt=excluded.updatedAt
+   WHERE excluded.updatedAt>=agent_catalog.updatedAt`,[
+   entry.agentId.toLowerCase(),JSON.stringify(entry.models),JSON.stringify(entry.efforts),JSON.stringify(entry.modes),JSON.stringify(entry.capabilities),entry.updatedAt,
+  ])
  }
  close(){this.db.close()}
 }
