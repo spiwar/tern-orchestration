@@ -25,7 +25,7 @@ export type QueuedWorkerMessage={id:string;workerId:string;task:string;status:'q
 export interface WorkerView{worker:WorkerRecord;dispatches:DispatchRecord[];tools:ToolEvent[];transcript:TranscriptEntry[];plan?:PlanStep[];queuedMessages?:QueuedWorkerMessage[]}
 export interface WakeRecord{id:string;windowKey:string;pane:string;workerId?:string;kind:string;text:string;status:'pending'|'delivered'|'cancelled';createdAt:number;deliveredAt?:number}
 export interface ReportDoneInput{outcome:WorkerOutcome;subject:string;summary:string;files_modified?:string[];report_path?:string}
-export interface DelegateInput{task:string;pane?:string;cwd?:string;agent?:string;model?:string;effort?:string;mode?:PermissionMode;isolation?:'worktree'|'current';client_request_id?:string;name?:string;window_key?:string;wait?:boolean;timeout_ms?:number;quiet_grace_ms?:number}
+export interface DelegateInput{task:string;pane?:string;cwd?:string;agent?:string;model?:string;effort?:string;mode?:PermissionMode;isolation?:'worktree'|'current';client_request_id?:string;name?:string;window_key?:string;quiet_grace_ms?:number}
 export interface TrayWorkerSnapshot{id:string;name:string;agent:string;status:WorkerStatus;elapsedMs:number;activityAt?:number;toolCount:number;doing?:string;model?:string;effort?:string;mode?:string;tokens?:number;contextPct?:number;stats?:string;error?:string;task:string;summary?:string;output?:string;filesModified:string[];events:ToolEvent[];planDone?:number;queuedCount?:number}
 export interface HandoffToolSummary{label:string;state?:'run'|'ok'|'err';target?:string;output?:string}
 export interface HandoffTurn{role:'user'|'assistant';text:string;tools?:HandoffToolSummary[]}

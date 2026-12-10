@@ -1,4 +1,4 @@
-import {afterEach,expect,test} from 'bun:test'
+import {afterEach,expect,spyOn,test} from 'bun:test'
 import {mkdtempSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
@@ -7,6 +7,7 @@ import {Broker} from '../src/broker'
 import {mapMode} from '../src/acp-runtime'
 import {callTool,schemas,type McpEnv} from '../src/mcp-server'
 import {compactWake} from '../src/preamble'
+import {settledWorker} from './helpers/settled-worker'
 
 let broker:Broker|undefined,dataDir:string|undefined
 afterEach(async()=>{
@@ -25,87 +26,46 @@ async function setup(){
  return {b,env,prompts}
 }
 
-async function waitForRegistration(b:Broker,dispatchIds:string[]){
- const deadline=Date.now()+1000
- while(dispatchIds.some(id=>!b.waitingDispatches.has(id))&&Date.now()<deadline)await Bun.sleep(5)
- for(const id of dispatchIds)expect(b.waitingDispatches.has(id)).toBe(true)
-}
-
-test('wait_for_workers all returns each parallel result without completion wakes',async()=>{
- const {b,env}=await setup()
- const first=await callTool('delegate_task',{task:'First'},env)
- const second=await callTool('delegate_task',{task:'Second'},env)
- const worker_ids=[first.worker_id,second.worker_id]
- const pending=callTool('wait_for_workers',{worker_ids,mode:'all',timeout_ms:1000},env)
- let returned=false
- void pending.then(()=>{returned=true})
- await waitForRegistration(b,[first.dispatch_id,second.dispatch_id])
- b.reportDone(first.worker_id,first.dispatch_id,{outcome:'done',subject:'First',summary:'First complete'})
- const followup=await b.sendToWorker(first.worker_id,'Follow-up')
- if(followup.delivery!=='started')throw new Error(JSON.stringify(followup))
- await Bun.sleep(10)
- expect(returned).toBe(false)
- const w=b.store.worker(second.worker_id)!
- b.error(w,b.store.dispatch(second.dispatch_id)!,'Second failed')
- expect(await pending).toMatchObject({completed:true,timed_out:false,workers:[
-  {worker_id:first.worker_id,status:'done',summary:'First complete'},
-  {worker_id:second.worker_id,status:'failed',error:'Second failed'},
- ]})
- expect(b.store.pendingWakes('coordinator')).toHaveLength(0)
- b.reportDone(first.worker_id,followup.dispatch_id,{outcome:'done',subject:'Follow-up',summary:'Follow-up complete'})
- expect(b.store.pendingWakes('coordinator').map(wake=>wake.workerId)).toEqual([first.worker_id])
-})
-
-test('wait_for_workers any returns on first settlement and restores the other wake',async()=>{
- const {b,env}=await setup()
- const first=await callTool('delegate_task',{task:'First'},env)
- const second=await callTool('delegate_task',{task:'Second'},env)
- const pending=callTool('wait_for_workers',{worker_ids:[first.worker_id,second.worker_id],mode:'any',timeout_ms:1000},env)
- await waitForRegistration(b,[first.dispatch_id,second.dispatch_id])
- b.reportDone(second.worker_id,second.dispatch_id,{outcome:'done',subject:'Second',summary:'Second complete'})
- expect(await pending).toMatchObject({completed:true,timed_out:false,workers:[
-  {worker_id:first.worker_id,status:'running'},{worker_id:second.worker_id,status:'done'},
- ]})
- expect(b.store.pendingWakes('coordinator')).toHaveLength(0)
- expect(b.waitingDispatches.has(first.dispatch_id)).toBe(false)
- b.reportDone(first.worker_id,first.dispatch_id,{outcome:'done',subject:'First',summary:'First complete'})
- expect(b.store.pendingWakes('coordinator').map(wake=>wake.workerId)).toEqual([first.worker_id])
-})
-
-test('wait_for_workers defaults to the caller pane, cancels read wakes, and restores wakes on timeout',async()=>{
+test('asynchronous workers wake independently and reading one cancels its wake',async()=>{
  const {b,env}=await setup()
  env.TERN_PANE='here'
- const first=await callTool('delegate_task',{task:'Recent'},env)
- const second=await callTool('delegate_task',{task:'Running'},env)
- await callTool('delegate_task',{task:'Other pane',pane:'elsewhere'},env)
- await callTool('delegate_task',{task:'Other window'},{...env,TERN_WINDOW_KEY:'other'})
- b.reportDone(first.worker_id,first.dispatch_id,{outcome:'done',subject:'Recent',summary:'Already done'})
- const wake=b.store.pendingWakes('coordinator')[0]
+ const delegate=spyOn(b,'delegate')
+ const first=await callTool('delegate_task',{task:'First',wait:true,timeout_ms:1000},env)
+ const second=await callTool('delegate_task',{task:'Second'},env)
+ expect(first.status).toBe('running')
+ expect(second.status).toBe('running')
+ expect(delegate.mock.calls[0][0]).not.toHaveProperty('wait')
+ expect(delegate.mock.calls[0][0]).not.toHaveProperty('timeout_ms')
+ b.reportDone(first.worker_id,first.dispatch_id,{outcome:'done',subject:'First',summary:'First complete'})
+ const w=b.store.worker(second.worker_id)!
+ b.error(w,b.store.dispatch(second.dispatch_id)!,'Second failed')
+ expect(b.store.worker(second.worker_id)).toMatchObject({status:'failed',error:'Second failed'})
+ const wake=b.store.pendingWakesForWorker(first.worker_id)[0]
+ expect(wake.text).toContain('First complete')
+ expect(b.store.pendingWakesForWorker(second.worker_id)[0].text).toContain('Second failed')
  const events:unknown[]=[]
  b.winSubs.set('coordinator',new Set([event=>events.push(event)]))
- const start=performance.now()
- const result=await callTool('wait_for_workers',{timeout_ms:1},env)
- expect(performance.now()-start).toBeGreaterThanOrEqual(90)
- expect(result).toMatchObject({completed:false,timed_out:true})
- expect(result.workers.toSorted((a:{name:string},b:{name:string})=>a.name.localeCompare(b.name))).toEqual([
-  {worker_id:first.worker_id,name:'Recent',status:'done',summary:'Already done'},
-  {worker_id:second.worker_id,name:'Running',status:'running'},
- ])
+ expect(await callTool('read_worker',{worker_id:first.worker_id},env)).toMatchObject({status:'done',summary:'First complete'})
  expect(events).toContainEqual({type:'cancel_wake',wake:{id:wake.id,pane:'here'}})
- expect(b.store.pendingWakes('coordinator')).toHaveLength(0)
- b.reportDone(second.worker_id,second.dispatch_id,{outcome:'done',subject:'Running',summary:'After timeout'})
  expect(b.store.pendingWakes('coordinator').map(wake=>wake.workerId)).toEqual([second.worker_id])
+ const followup=await b.sendToWorker(first.worker_id,'Follow-up')
+ if(followup.delivery!=='started')throw new Error(JSON.stringify(followup))
+ b.reportDone(first.worker_id,followup.dispatch_id,{outcome:'done',subject:'Follow-up',summary:'Follow-up complete'})
+ expect(b.store.pendingWakesForWorker(first.worker_id)[0].text).toContain('Follow-up complete')
 })
 
-test('MCP accepts another request in the same input chunk while a worker wait is open',async()=>{
- const {env}=await setup()
- const {worker_id}=await callTool('delegate_task',{task:'Waiting'},env)
+test('MCP accepts another request in the same input chunk during a catalog refresh',async()=>{
+ const {b,env}=await setup()
+ const {worker_id}=await callTool('delegate_task',{task:'Running'},env)
+ const refresh=Promise.withResolvers<void>()
+ spyOn(b,'warmCatalog').mockReturnValue(refresh.promise)
  const cli=fileURLToPath(new URL('../src/cli.ts',import.meta.url))
  const processEnv={...process.env,...env}
  delete processEnv.TERN_ORCH_WORKER_ID
  const child=Bun.spawn({cmd:[process.execPath,cli,'mcp'],env:processEnv,stdin:'pipe',stdout:'pipe',stderr:'inherit'})
+ const timeout=setTimeout(()=>child.kill(),3000)
  try{
-  const calls=[['wait_for_workers',{worker_ids:[worker_id],timeout_ms:3000}],['stop_worker',{worker_id}]]
+  const calls=[['list_agents',{refresh:true}],['stop_worker',{worker_id}]]
   child.stdin.write(calls.map(([name,args],index)=>JSON.stringify({jsonrpc:'2.0',id:index,method:'tools/call',params:{name,arguments:args}})+'\n').join(''))
   const replies=new Map<number,unknown>()
   let buffer=''
@@ -116,12 +76,14 @@ test('MCP accepts another request in the same input chunk while a worker wait is
     const response=JSON.parse(buffer.slice(0,newline))
     buffer=buffer.slice(newline+1)
     replies.set(response.id,JSON.parse(response.result.content[0].text))
+    if(response.id===1)refresh.resolve()
    }
    if(replies.size===calls.length)break
   }
-  expect(replies.get(0)).toMatchObject({completed:true,workers:[{worker_id,status:'stopped'}]})
+  expect([...replies.keys()]).toEqual([1,0])
+  expect(replies.get(0)).toMatchObject({workers:[{id:worker_id,status:'stopped'}]})
   expect(replies.get(1)).toEqual({ok:true})
- }finally{child.kill();await child.exited}
+ }finally{clearTimeout(timeout);refresh.resolve();child.kill();await child.exited}
 })
 
 test('compact wakes keep a 900-character summary and truncate only at a word boundary',()=>{
@@ -299,9 +261,8 @@ test('fallback wake and tray summary use the conclusion and reading cancels the 
  const {worker_id,dispatch_id}=await callTool('delegate_task',{task:'Review structure',pane:'test'},env)
  const conclusion='The broker owns orchestration and the runtime runs ACP.'
  const text="I'll inspect the workspace's top-level structure.\n"+'Intermediate observation. '.repeat(100)+'\n'+conclusion
- const finished=b.waitFinish(dispatch_id)
  b.promptDone(b.store.worker(worker_id)!,b.store.dispatch(dispatch_id)!,text)
- await finished
+ await settledWorker(b,dispatch_id)
  const wake=b.store.pendingWakes('coordinator')[0]
  expect(wake.text).toContain(conclusion)
  expect(wake.text).not.toContain("I'll inspect")

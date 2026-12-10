@@ -181,6 +181,7 @@ test('native tools, receipts, wake acknowledgement, and widget work with a live 
  const {broker,dir}=await setup()
  env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'native-pane',TERN_WINDOW_PANE:'unused-pane',TERN_WINDOW_KEY:'native-window',TERN_ORCH_TSP_WRAPPED:undefined})
  const mock=mockPi(dir)
+ expect(mock.tools.size).toBe(9)
  expect([...mock.tools.keys()]).toEqual(toolsFor('coordinator').map(tool=>tool.name))
  expect([...mock.tools.values()].every(tool=>tool.loadMode==='essential')).toBe(true)
  mock.start()
@@ -199,7 +200,7 @@ test('native tools, receipts, wake acknowledgement, and widget work with a live 
  expect(tool.description).toContain('Prefer native subagents when available')
  expect(mock.tools.get('list_agents').description).toContain('external Tern ACP agents')
  const delegated=await mock.call('delegate_task',{task:'Review changes',name:'Review',model:'test-model',pane:'ignored',cwd:'ignored',wait:true,timeout_ms:50,mode:'read-only'})
- expect(delegated.details.result).toBeUndefined()
+ expect(delegated.details).toMatchObject({status:'running',worker:{status:'running'}})
  expect(delegated.details.next).toContain('Completion will wake this chat automatically.')
  const {worker_id,dispatch_id}=delegated.details
  expect(broker.store.worker(worker_id)).toMatchObject({
@@ -244,7 +245,7 @@ test('wrapped omp sends direct wakes and exposes worker controls without a widge
  await eventually(()=>broker.ompSubs.get('pane')?.size||undefined)
  const delegated=await mock.call('delegate_task',{task:'Review',model:'test-model'})
  const {worker_id,dispatch_id}=delegated.details
- expect(mock.tools.size).toBe(10)
+ expect(mock.tools.size).toBe(9)
  expect(mock.tools.get('delegate_task').renderResult(delegated).render(100)).toEqual([`delegate_task worker_id=${worker_id}`])
  broker.reportDone(worker_id,dispatch_id,{outcome:'done',subject:'Reviewed',summary:'Review complete'})
  const {message,options}=await eventually(()=>mock.messages[0])

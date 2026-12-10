@@ -1,9 +1,13 @@
 import {test,expect} from 'bun:test'
 import {roleFor,toolsFor,callTool} from '../src/mcp-server'
 
-test('coordinator exposes exactly ten coordinator tools',()=>{
+test('coordinator exposes exactly nine coordinator tools',()=>{
  expect(roleFor({})).toBe('coordinator')
- expect(toolsFor('coordinator').map(x=>x.name)).toEqual(['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','answer_worker','stop_worker','wait_for_workers','handoff_session','read_handoff'])
+ const tools=toolsFor('coordinator')
+ expect(tools.map(x=>x.name)).toEqual(['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','answer_worker','stop_worker','handoff_session','read_handoff'])
+ const delegate=tools.find(tool=>tool.name==='delegate_task')!
+ expect(delegate.inputSchema.properties).not.toHaveProperty('wait')
+ expect(delegate.inputSchema.properties).not.toHaveProperty('timeout_ms')
 })
 test('worker exposes exactly three worker tools',()=>{
  expect(roleFor({TERN_ORCH_WORKER_ID:'w'})).toBe('worker')
@@ -17,6 +21,7 @@ test('coordinator tool schemas leave ACP permissions to the pane',()=>{
 test('role scoping rejects cross-role tools before any broker call',async()=>{
  await expect(callTool('delegate_task',{}, {TERN_ORCH_WORKER_ID:'w'} as any)).rejects.toThrow('not available')
  await expect(callTool('report_done',{}, {} as any)).rejects.toThrow('not available')
+ await expect(callTool('wait_for_workers',{}, {})).rejects.toThrow('not available')
 })
 test('read_worker-style chunk contract remains below 6.5KB budget',()=>{
  const s='x'.repeat(9000),chunk=s.slice(0,6500),res={worker_id:'w',chunk,offset:6500,has_more:true}

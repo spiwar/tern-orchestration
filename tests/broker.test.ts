@@ -32,7 +32,7 @@ test('window stream replays pending wakes for every pane in the subscribed windo
  const fetchBroker=(path:string,init?:RequestInit)=>b.fetch(new Request(b.url+path,{
   ...init,headers:{authorization:`Bearer ${b.token}`}
  }))
- const {worker_id}=await b.delegate({task:'Snapshot worker',pane:'p1',window_key:'win',wait:true})
+ const {id:worker_id}=b.store.createWorker({task:'Snapshot worker',pane:'p1',windowKey:'win',cwd:'.'})
  const first=b.store.wake({windowKey:'win',pane:'p1',kind:'wake_coordinator',text:'First wake'})
  const second=b.store.wake({windowKey:'win',pane:'p2',kind:'wake_coordinator',text:'Second wake'})
  const other=b.store.wake({windowKey:'other',pane:'p1',kind:'wake_coordinator',text:'Other window'})
@@ -62,10 +62,11 @@ test('ask_coordinator blocks until reply and read budget paginates large output'
  b.store.updateWorker(r.worker_id,{output:'x'.repeat(9000)});const page=b.readWorker(r.worker_id,0) as any
  expect(page.total_bytes).toBeGreaterThan(6500);expect(JSON.stringify(page).length).toBeLessThan(6900);expect(page.has_more).toBe(true)
 })
-test('stop_worker and idempotent client_request_id and wait timeout upgrade',async()=>{
- const b=await setup();const r=await b.delegate({task:'slow',pane:'p',wait:true,timeout_ms:1,client_request_id:'abc'}) as any
- expect(r.waiting).toBe(true);expect(r.wake_upgraded).toBe(true)
- const again=await b.delegate({task:'slow',pane:'p',client_request_id:'abc'}) as any
- expect(again.idempotent_replay).toBe(true);expect(again.worker_id).toBe(r.worker_id)
- const st=await b.stopWorker(r.worker_id,true) as any;expect(st.ok).toBe(true);expect(b.store.worker(r.worker_id)?.status).toBe('stopped')
+test('stop_worker and idempotent client_request_id preserve the original dispatch',async()=>{
+ const b=await setup();const r=await b.delegate({task:'slow',pane:'p',client_request_id:'abc'})
+ expect(r.status).toBe('running')
+ expect(await b.delegate({task:'slow',pane:'p',client_request_id:'abc'})).toEqual({...r,idempotent_replay:true})
+ b.store.putIdempotent('legacy',{worker_id:r.worker_id,dispatch_id:r.dispatch_id,result:{status:'done'}})
+ expect(await b.delegate({task:'slow',pane:'p',client_request_id:'legacy'})).toEqual({...r,idempotent_replay:true})
+ const st=await b.stopWorker(r.worker_id,true);expect(st.ok).toBe(true);expect(b.store.worker(r.worker_id)?.status).toBe('stopped')
 })

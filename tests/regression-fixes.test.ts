@@ -34,13 +34,6 @@ test('follow-up report_done with stale initial dispatch id resolves to active ru
  const again=b.reportDone(r.worker_id,r.dispatch_id,{outcome:'done',subject:'too late',summary:'no stomp'}) as any
  expect(again.ok).toBe(false);expect(again.error).toContain('settled')
 })
-test('wait true completion does not also queue async coordinator wake',async()=>{
- const{b}=await setup();const pending=b.delegate({task:'blocking',pane:'p',window_key:'win',wait:true,timeout_ms:500}) as Promise<any>
- await sleep(10);const w=b.store.workers()[0];const d=b.store.activeDispatchFor(w.id)!
- const rep=b.reportDone(w.id,d.id,{outcome:'done',subject:'done',summary:'inside wait'}) as any;expect(rep.ok).toBe(true)
- const r=await pending;expect(r.result?.status).toBe('done')
- expect(b.store.pendingWakesForWorker(w.id)).toHaveLength(0);expect(b.store.pendingWakes('win')).toHaveLength(0)
-})
 test('read_worker marks pending wakes delivered and emits cancel_wake',async()=>{
  const{b}=await setup();const events:any[]=[];b.winSubs.set('win',new Set([(x:any)=>events.push(x)]))
  const r=await b.delegate({task:'first',pane:'p',window_key:'win'}) as any
@@ -94,7 +87,7 @@ test('MCP schemas include required properties enums and rich delegate fields',()
  expect(all.find(x=>x.name==='list_agents')?.inputSchema.properties).toMatchObject({refresh:{type:'boolean'},agent:{type:'string'}})
  const report=toolsFor('worker').find(x=>x.name==='report_done')!
  expect(report.inputSchema.required).toEqual(['outcome','subject','summary']);expect(report.inputSchema.properties.dispatch_id.type).toBe('string')
- expect(all).toHaveLength(10);expect(toolsFor('worker')).toHaveLength(3)
+ expect(all).toHaveLength(9);expect(toolsFor('worker')).toHaveLength(3)
  const handoff=all.find(x=>x.name==='handoff_session')!
  expect(handoff.inputSchema.required).toEqual(['agent'])
  expect(handoff.inputSchema.properties.placement.default).toBe('tab')
@@ -205,13 +198,6 @@ test('ACP stderr ring tail is included when child exits unexpectedly',async()=>{
  await expect(c.request('initialize',{})).rejects.toThrow(/boom tail/)
  await c.stop().catch(()=>{})
 },5000)
-
-test('wait timeout upgrades completion back to async wake delivery',async()=>{
- const{b}=await setup();const r=await b.delegate({task:'slow',pane:'p',window_key:'win',wait:true,timeout_ms:10}) as any
- expect(r.waiting).toBe(true)
- b.reportDone(r.worker_id,r.dispatch_id,{outcome:'done',subject:'done',summary:'after timeout'})
- expect(b.store.pendingWakes('win')).toHaveLength(1)
-})
 
 test('injection writer flushes immediately when child is idle and at child output boundaries',()=>{
  const written:string[]=[];const p=new TspProxy({workers:()=>[],action:()=>{}},()=>{})

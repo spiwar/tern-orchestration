@@ -1,7 +1,8 @@
 export function workerPreamble(o:{workerId:string;dispatchId:string;task:string}){
  return `You are worker ${o.workerId}, dispatch ${o.dispatchId}.
 Use the tern-orchestration MCP tools for all coordination.
-ALWAYS call report_done exactly once when your task is complete, including read-only analysis and research. Pass dispatch_id: "${o.dispatchId}" for this dispatch, outcome: "done" (or "failed"), a short subject, and a summary of 3–5 sentences and at most 800 characters. Include report_path if you wrote a longer report, and files_modified if you changed files.
+Do this task yourself; do not spawn subagents unless the task asks.
+ALWAYS call report_done exactly once when your task is complete, including read-only analysis and research. Pass dispatch_id: "${o.dispatchId}" for this dispatch, a short subject, and a summary of 3–5 concise sentences (at most 800 characters): what you did, what you found or verified, and what is left or any caveats. Use outcome: "failed" only if you could not finish the task; finished work that uncovered bugs or failing checks is still "done" — list the issues in summary. Include report_path and files_modified only for real files written or changed.
 If blocked and need a human/coordinator decision, call ask_coordinator({dispatch_id,question,options}) and use the returned answer.
 Do not dump large raw logs into MCP responses.
 Task:

@@ -159,9 +159,9 @@ export default function (pi:any){
   isolation:optional(choice(['current','worktree'],'Run in the current directory or an isolated git worktree.')),
   client_request_id:optional(text('Idempotency key for safe retries')),
  }), async(args,ctx,signal)=>{
-  const result=await api('/api/delegate?worker=1',{...args,mode:undefined,...scope,cwd:ctx.cwd||process.cwd(),wait:false},signal)
-  if(!result.result&&!result.error)result.next='End your turn so the user can keep chatting. Completion will wake this chat automatically.'
-  return result
+  const {task,name,agent,model,effort,isolation,client_request_id}=args
+  const result=await api('/api/delegate?worker=1',{task,name,agent,model,effort,isolation,client_request_id,...scope,cwd:ctx.cwd||process.cwd()},signal)
+  return {...result,next:'End your turn so the user can keep chatting. Completion will wake this chat automatically.'}
  },{
   renderCall:(args:Record<string,any>={})=>component(workerLabel({
    name:oneLine(args.name??args.task??'Worker',24),agent:args.agent??'auto',model:args.model,status:'delegating',
@@ -191,12 +191,6 @@ export default function (pi:any){
  register('stop_worker','Stop worker','Cancel the active turn or close the worker process.',object({
   worker_id:workerId,close:optional(Type.Boolean({description:'Close the worker process.'})),
  }), (args,_ctx,signal)=>api(target(args,'stop'),{close:args.close},signal))
-
- register('wait_for_workers','Wait for workers','Wait for workers in this pane and return their compact summaries. Use only if the user explicitly asks you to wait.',object({
-  worker_ids:optional(Type.Array(workerId,{description:'Defaults to active and recent workers in this pane.'})),
-  mode:optional(choice(['all','any'],'Return when all workers or any worker settles.')),
-  timeout_ms:optional(Type.Number({description:'Milliseconds to wait, clamped to 100–300000.'})),
- }), (args,_ctx,signal)=>api('/api/wait',{...args,...scope},signal))
 
  register('handoff_session','Hand off session','Open a new Tern agent session with this chat’s context and optionally transfer workers.',object({
   agent:text('Target Tern agent, including omp'),

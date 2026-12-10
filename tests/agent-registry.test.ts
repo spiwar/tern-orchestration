@@ -6,6 +6,7 @@ import {discoverAgents, providerIcon, resolveAgent} from '../src/agent-registry'
 import {createBroker} from '../src/broker'
 import {Store} from '../src/db'
 import {callTool} from '../src/mcp-server'
+import {settledWorker} from './helpers/settled-worker'
 
 let scratch: string | undefined
 function tempDir() {return scratch = mkdtempSync(join(tmpdir(), 'tern-agents-'))}
@@ -101,9 +102,9 @@ test('delegates to a custom ACP agent and lists it through status and MCP',async
    method:'POST',headers:{authorization:`Bearer ${broker.token}`},body:JSON.stringify({mode:'read-only'}),
   }))
   const result = await callTool('delegate_task',{
-   agent:custom.id,task:'complete the mock task',pane:'test',model:'mock-model',effort:'high',wait:true,timeout_ms:2000,
+   agent:custom.id,task:'complete the mock task',pane:'test',model:'mock-model',effort:'high',
   },mcpEnv)
-  expect(result.result).toMatchObject({status:'done',summary:'Finished prompt 1.'})
+  expect(await settledWorker(broker,result.dispatch_id)).toMatchObject({status:'done',summary:'Finished prompt 1.'})
   expect(broker.readWorker(result.worker_id)).toMatchObject({agent:custom.id})
   expect(broker.traySnapshot('test')[0].agent).toBe(custom.id)
   const calls = readFileSync(receipt,'utf8').trim().split('\n').map(line=>JSON.parse(line))
