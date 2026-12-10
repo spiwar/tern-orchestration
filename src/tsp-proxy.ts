@@ -298,12 +298,15 @@ function updateView(ops:any[],before:ViewNode,after:ViewNode){
  if(Object.keys(props).length)ops.push(['set',after.id,props])
  updateChildren(ops,after.id,before.c??[],after.c??[])
 }
-function updateChildren(ops:any[],parentId:string,before:ViewNode[],children:ViewNode[],anchor:string|null=null){
+function updateChildren(ops:any[],parentId:string,before:ViewNode[],children:ViewNode[],anchor:string|null=null,reorder=false){
  const oldChildren=new Map(before.map(node=>[node.id,node])),ids=new Set(children.map(node=>node.id))
  for(const id of oldChildren.keys())if(!ids.has(id))ops.push(['del',id])
  for(let i=children.length-1;i>=0;i--){
   const node=children[i],old=oldChildren.get(node.id)
-  if(old)updateView(ops,old,node)
+  if(old){
+   if(reorder)ops.push(['move',node.id,parentId,anchor])
+   updateView(ops,old,node)
+  }
   else ops.push(['add',node.id,parentId,anchor,node])
   anchor=node.id
  }
@@ -322,10 +325,11 @@ function actionTarget(act:string,j:any){
  return {name,value,ref:String(ref).replace(/^orch\.tray\./,'')}
 }
 type ToolCandidate={id:string;parentId:string;kind:string;text:string;status?:string;textId?:string;delegate?:boolean;workerId?:string;hidden?:boolean;sourceHidden?:boolean;originalPreview?:unknown}
-type InlineAgent={toolNodeId:string|null;parentId:string;mounted?:ViewNode}
+type InlineAgent={toolNodeId:string|null;parentId:string;mounted?:ViewNode;ompTurnId?:string;before?:string|null;tail?:string}
 type WakePrompt={texts:Map<string,string>;receipts:ViewNode[];hidden:boolean}
 type TrackedNode={id:string;parentId:string;k:string;role?:string;chatPart?:string;title?:string;target?:string;status?:string;text:string;children:string[]}
-type DockNode={parent:string;k:string;role?:string;hidden:boolean}
+type DockProps={role?:string|null;hidden?:boolean|null;quiet?:boolean|null;main?:boolean|null;peek?:string|null;focus?:number|null;hub?:boolean|null}
+type DockNode={parent:string;k:string;props:DockProps}
 const wakePattern=/^Worker (w_[a-f0-9]+) (done|failed|stopped|finished|asks)\b([\s\S]*)$/
 const ompReceiptMarker='[tern-orch-receipt] '
 function nodeContent(props:Record<string,unknown>){
@@ -361,8 +365,11 @@ export class TspProxy{
  private composerInputId:string|undefined
  private nativeHudActivityId:string|undefined
  private nativeTrayId:string|undefined
+ private nativePeekId:string|undefined
+ private suppressedNativePeekId:string|undefined
+ private nativeTrayOrderDirty=false
  private hudMounted=false
- private trayAnchor:string|undefined
+ private trayAnchor:string|null=null
  private nativeScreens=new Set<string>()
  private trayFocus=0
  private tray?:ViewNode
@@ -664,8 +671,15 @@ export class TspProxy{
   }
   const topParent=this.nodeParent.get(id)
   if(topParent)this.unlinkChild(topParent,id)
+  if(this.surfaceKind==='omp'&&id!=='main'){
+   for(const node of removed){
+    const tool=this.toolCandidates.get(node)
+    if(tool?.delegate&&tool.workerId)this.rememberOmpAgent(tool,tool.workerId)
+   }
+  }
   for(const [workerId,agent] of this.inlineAgents){
    if(!removed.has(agent.parentId)&&(!agent.toolNodeId||!removed.has(agent.toolNodeId)))continue
+   if(this.surfaceKind==='omp'&&id!=='main'){agent.toolNodeId=null;continue}
    if(agent.mounted&&!removed.has(agent.parentId))ops.push(['del',agent.mounted.id])
    this.inlineAgents.delete(workerId)
   }
@@ -680,16 +694,38 @@ export class TspProxy{
    this.nodeParent.delete(node);this.mainNodes.delete(node);this.toolCandidates.delete(node);this.userToolRows.delete(node)
   }
  }
+ private ompTurnBoundary(id:string){
+  const node=this.mainNodes.get(id)
+  return node?.role==='omp.user'||node?.chatPart==='prompt'
+   ||node?.role==='omp.custom'&&[...(this.wakePrompts.get(id)?.texts.values()??[])].join('').startsWith(ompReceiptMarker)
+ }
+ private ompTurnAt(id?:string){
+  const roots=[...this.mainChildIds]
+  if(!id)return roots.reverse().find(root=>this.ompTurnBoundary(root))
+  while(this.nodeParent.has(id)&&this.nodeParent.get(id)!=='main')id=this.nodeParent.get(id)!
+  const index=roots.indexOf(id)
+  return roots.slice(0,index+1).reverse().find(root=>this.ompTurnBoundary(root))
+ }
+ private rememberOmpAgent(tool:ToolCandidate,workerId:string){
+  const agent=this.inlineAgents.get(workerId)
+  if(agent?.toolNodeId)return
+  const ompTurnId=this.ompTurnAt(tool.id)
+  if(agent){agent.toolNodeId=tool.id;agent.ompTurnId=ompTurnId}
+  else this.inlineAgents.set(workerId,{toolNodeId:tool.id,parentId:'main',ompTurnId})
+ }
  private inlineAgentOps(workers=this.events.workers()){
   const ops:any[]=[],byId=new Map(workers.map(w=>[w.id,w]))
   for(const tool of this.toolCandidates.values()){
    const workerId=tool.workerId
-   if(tool.hidden||!tool.delegate||!workerId||(!byId.has(workerId)&&(this.surfaceKind==='omp'||workerId.length!==18)))continue
+   if(tool.hidden||!tool.delegate||!workerId)continue
+   if(this.surfaceKind==='omp'){
+    this.rememberOmpAgent(tool,workerId)
+    if(!byId.has(workerId))continue
+   }else if(!byId.has(workerId)&&workerId.length!==18)continue
    tool.hidden=true
    if(tool.parentId==='main')this.hiddenMainIds.add(tool.id)
    ops.push(['set',tool.id,{hidden:true}])
    const agent=this.inlineAgents.get(workerId)
-   if(this.surfaceKind==='omp')this.fallbackWorkers.add(workerId)
    if(!agent)this.inlineAgents.set(workerId,{toolNodeId:tool.id,parentId:tool.parentId})
    else if(agent.toolNodeId===null){
     agent.toolNodeId=tool.id;agent.parentId=tool.parentId
@@ -697,14 +733,34 @@ export class TspProxy{
    }
   }
   if(this.mainSeen&&this.composerSeen)for(const worker of workers){
-   if(this.fallbackWorkers.has(worker.id)&&!this.inlineAgents.has(worker.id))this.inlineAgents.set(worker.id,{toolNodeId:null,parentId:'main'})
+   if(this.fallbackWorkers.has(worker.id)&&!this.inlineAgents.has(worker.id)){
+    this.inlineAgents.set(worker.id,{toolNodeId:null,parentId:'main',ompTurnId:this.surfaceKind==='omp'?this.ompTurnAt():undefined})
+   }
   }
-  for(const [id,agent] of this.inlineAgents){
-   const worker=byId.get(id),before=agent.mounted,hidden=!!this.viewingWorkerId
-   const node=worker?inlineAgentNode(worker,before?.c?.[1]?.p?.stats?.age,hidden):before&&{...before,p:{...before.p,hidden}}
+  const agents=[...this.inlineAgents]
+  const omp=this.surfaceKind==='omp'
+  const roots=omp?[...this.mainChildIds]:[]
+  const turnStarts=roots.flatMap((root,index)=>this.ompTurnBoundary(root)?[index]:[])
+  const nextCard=new Map<string|undefined,string>()
+  if(omp)agents.reverse()
+  for(const [id,agent] of agents){
+   const worker=byId.get(id),mounted=agent.mounted,hidden=!!this.viewingWorkerId
+   const node=worker?inlineAgentNode(worker,mounted?.c?.[1]?.p?.stats?.age,hidden):mounted&&{...mounted,p:{...mounted.p,hidden}}
    if(!node)continue
-   if(before)updateView(ops,before,node)
-   else ops.push(['add',node.id,agent.parentId,agent.toolNodeId,node])
+   let before=agent.toolNodeId
+   if(omp){
+    const turn=agent.ompTurnId
+    const start=turn?roots.indexOf(turn):-1
+    const next=turnStarts.find(index=>index>(start<0?(turnStarts[0]??-1):start))??-1
+    const boundary=roots[next]
+    const tail=roots.at(next<0?-1:next-1)
+    before=nextCard.get(turn)??this.wakePrompts.get(boundary)?.receipts[0]?.id??boundary??null
+    if(mounted&&(before!==agent.before||tail!==agent.tail))ops.push(['move',node.id,'main',before])
+    agent.before=before;agent.tail=tail
+    nextCard.set(turn,node.id)
+   }
+   if(mounted)updateView(ops,mounted,node)
+   else ops.push(['add',node.id,agent.parentId,before,node])
    agent.mounted=node
   }
   return ops
@@ -712,40 +768,50 @@ export class TspProxy{
  private resetDock(){
   this.dockNodes.clear();this.composerControls.clear()
   this.composerId=undefined;this.composerLineId=undefined;this.composerBarId=undefined;this.composerInputId=undefined
-  this.nativeHudActivityId=undefined;this.nativeTrayId=undefined
-  this.composerSeen=false;this.trayActive=false;this.tray=undefined;this.trayAnchor=undefined
+  this.nativeHudActivityId=undefined;this.nativeTrayId=undefined;this.nativePeekId=undefined;this.suppressedNativePeekId=undefined
+  this.composerSeen=false;this.trayActive=false;this.tray=undefined;this.trayAnchor=null
+  this.nativeTrayOrderDirty=false
   this.hudMounted=false;this.workerComposer=undefined
  }
  private trackDockTree(node:ViewNode,parent:string){
   if(node.id.startsWith('orch.'))return
   if(node.id!=='dock'){
    if(parent!=='dock'&&!this.dockNodes.has(parent))return
-   this.dockNodes.set(node.id,{parent,k:node.k,role:node.p?.role,hidden:!!node.p?.hidden})
+   this.dockNodes.set(node.id,{parent,k:node.k,props:{...node.p}})
+   if(parent===this.nativeTrayId)this.nativeTrayOrderDirty=true
+   if(this.surfaceKind==='omp'&&this.peekRef&&this.dockNodes.get(parent)?.props.role==='omp.tray'&&node.p?.role==='omp.tray.peek'){
+    node.p={...node.p,hidden:true}
+   }
   }
   for(const child of node.c??[])this.trackDockTree(child,node.id)
  }
  private forgetDockTree(id:string){
+  if(this.nativeTrayId&&this.dockNodes.get(id)?.parent===this.nativeTrayId)this.nativeTrayOrderDirty=true
   if(!this.dockNodes.delete(id))return
+  if(id===this.tray?.id){this.tray=undefined;this.dirty=true}
+  if(id===this.suppressedNativePeekId)this.suppressedNativePeekId=undefined
   if(id===this.composerId)this.workerComposer=undefined
   for(const [child,node] of this.dockNodes)if(node.parent===id)this.forgetDockTree(child)
  }
  private discoverDock(hide:Set<string>){
   const nodes=[...this.dockNodes]
-  const findRole=(role:string)=>nodes.find(([,node])=>node.role===role)?.[0]
+  const findRole=(role:string)=>nodes.find(([,node])=>node.props.role===role)?.[0]
   const composer=findRole('omp.composer')??(this.dockNodes.has('dock.composer')?'dock.composer':undefined)
-   ??nodes.find(([,node])=>node.role==='omp.editor'&&this.dockNodes.get(node.parent)?.parent==='dock')?.[1].parent
+   ??nodes.find(([,node])=>node.props.role==='omp.editor'&&this.dockNodes.get(node.parent)?.parent==='dock')?.[1].parent
   if(composer!==this.composerId){
    this.composerId=composer;this.composerSeen=!!composer;this.dirty=true
   }
-  const hud=findRole('omp.hud.activity'),tray=findRole('omp.tray')
-  if(hud!==this.nativeHudActivityId||tray!==this.nativeTrayId){
-   this.nativeHudActivityId=hud;this.nativeTrayId=tray;this.dirty=true
+  const hud=findRole('omp.hud.activity')
+  const tray=this.surfaceKind==='omp'?nodes.find(([,node])=>node.parent==='dock'&&node.props.role==='omp.tray')?.[0]:undefined
+  const peek=tray?nodes.find(([,node])=>node.parent===tray&&node.props.role==='omp.tray.peek')?.[0]:undefined
+  if(hud!==this.nativeHudActivityId||tray!==this.nativeTrayId||peek!==this.nativePeekId||this.nativeTrayOrderDirty){
+   this.nativeHudActivityId=hud;this.nativeTrayId=tray;this.nativePeekId=peek;this.dirty=true
   }
   const inside=(id:string,root:string|undefined)=>{
    for(let parent=this.dockNodes.get(id)?.parent;parent;parent=this.dockNodes.get(parent)?.parent)if(parent===root)return true
    return false
   }
-  const control=(role:string,acp:string)=>nodes.find(([id,node])=>(id===acp||node.role===role)&&inside(id,composer))?.[0]
+  const control=(role:string,acp:string)=>nodes.find(([id,node])=>(id===acp||node.props.role===role)&&inside(id,composer))?.[0]
   this.composerLineId=control('omp.composer.line','dock.composer.line')
   this.composerBarId=control('omp.composer.bar','dock.composer.bar')
   const editor=(root:string|undefined)=>nodes.find(([id,node])=>node.k==='editor'&&inside(id,root))?.[0]
@@ -753,7 +819,7 @@ export class TspProxy{
   const controls=new Map<string,boolean>()
   for(const [id,node] of nodes){
    if(composer&&(node.parent===composer||id===this.composerLineId||id===this.composerBarId)){
-    controls.set(id,node.hidden)
+    controls.set(id,!!node.props.hidden)
     if(!this.composerControls.has(id))hide.add(id)
    }
   }
@@ -798,7 +864,10 @@ export class TspProxy{
     else this.forgetDockTree(id)
    }else if(op==='move'){
     const dockNode=this.dockNodes.get(id)
-    if(dockNode)dockNode.parent=parent
+    if(dockNode){
+     if(dockNode.parent===this.nativeTrayId||parent===this.nativeTrayId)this.nativeTrayOrderDirty=true
+     dockNode.parent=parent
+    }
     const candidate=this.toolCandidates.get(id)
     if(this.nodeParent.has(id)){
      const prevParent=this.nodeParent.get(id)
@@ -811,7 +880,7 @@ export class TspProxy{
     if(candidate){
      candidate.parentId=parent
      const agent=candidate.workerId&&this.inlineAgents.get(candidate.workerId)
-     if(agent&&agent.toolNodeId===id){
+     if(this.surfaceKind==='acp'&&agent&&agent.toolNodeId===id){
       agent.parentId=parent
       if(agent.mounted)ops.push(['move',agent.mounted.id,parent,id])
      }
@@ -841,8 +910,16 @@ export class TspProxy{
    if(op==='set'&&parent){
     const dockNode=this.dockNodes.get(id)
     if(dockNode){
-     if('role'in parent)dockNode.role=parent.role
-     if('hidden'in parent){dockNode.hidden=!!parent.hidden;hide.add(id)}
+     Object.assign(dockNode.props,parent)
+     if('hidden'in parent&&this.composerControls.has(id))hide.add(id)
+     if(this.surfaceKind==='omp'&&dockNode.parent==='dock'&&dockNode.props.role==='omp.tray'){
+      const merged=this.mergedTrayProps(dockNode.props,this.events.workers())
+      for(const key of Object.keys(merged))if(key in parent)parent[key]=merged[key as keyof typeof merged]
+      this.dirty=true
+     }else if(dockNode.props.role==='omp.tray.peek'&&this.dockNodes.get(dockNode.parent)?.props.role==='omp.tray'){
+      if(this.peekRef&&'hidden'in parent)parent.hidden=true
+      this.dirty=true
+     }
     }
     const tracked=this.mainNodes.get(id)
     if(tracked){
@@ -905,6 +982,7 @@ export class TspProxy{
   const workers=this.events.workers()
   if(paneKnown){
    const present=new Set(workers.map(w=>w.id))
+   if(this.peekRef&&!present.has(this.peekRef))this.peekRef=null
    for(const id of this.fallbackWorkers)if(!present.has(id))this.fallbackWorkers.delete(id)
    for(const worker of workers){
     if(isLive(worker.status)||(worker.activityAt??0)>=this.startedAt||(this.previousWorkers&&!this.previousWorkers.has(worker.id)))this.fallbackWorkers.add(worker.id)
@@ -918,38 +996,74 @@ export class TspProxy{
  }
  refreshTray(){this.dirty=true;this.flushTray()}
  private flushTray(){
-  if(this.inApc||(!this.dirty&&(!this.composerSeen||this.trayActive)))return
+  const dockReady=this.composerSeen||!!this.nativeTrayId
+  if(this.inApc||(!this.dirty&&(!dockReady||this.trayActive)))return
   this.dirty=false
   const ops=this.inlineAgentOps()
   if(this.surfaceKind==='omp')this.wakeReceiptOps(ops,new Set([...this.wakePrompts].filter(([,prompt])=>
    prompt.receipts.some(receipt=>receipt.c?.[0]?.c?.[0]?.k==='text')
   ).map(([id])=>id)))
-  if(this.composerSeen){this.trayActive=true;ops.push(...this.trayOps())}
+  if(dockReady){this.trayActive=true;ops.push(...this.trayOps())}
   this.injectOps(ops)
+ }
+ private mergedTrayProps(native:DockProps,workers:TrayWorkerSnapshot[]){
+  return {
+   hidden:!!native.hidden&&workers.length===0,
+   quiet:!this.viewingWorkerId&&!!native.quiet&&!workers.some(w=>['queued','running','failed'].includes(w.status)),
+   peek:this.peekRef??native.peek??null,
+   focus:this.trayFocus>0?Math.max(native.focus??0,this.trayFocus):native.focus??null,
+  }
  }
  private trayOps(){
   const elapsedSinceSnapshot=this.fetchedAt===undefined?0:Math.max(0,Date.now()-this.fetchedAt)
   const workers=this.events.workers().map(w=>isLive(w.status)?{...w,elapsedMs:w.elapsedMs+elapsedSinceSnapshot}:w)
   const tray=trayNode(workers,this.peekRef,!!this.viewingWorkerId,this.trayFocus)
-  const cards=(node:ViewNode)=>node.c?.filter(child=>child.id!=='orch.tray.peek').map(child=>child.id).join()
   const ops:any[]=[]
-  const anchor=this.nativeTrayId&&this.dockNodes.get(this.nativeTrayId)?.parent==='dock'?this.nativeTrayId:this.composerId
+  const previous=this.tray
+  const nativeId=this.nativeTrayId
+  const native=nativeId?this.dockNodes.get(nativeId):undefined
+  tray.id=nativeId??tray.id
+  const anchor=native?this.nativePeekId??null:this.composerId??null
   const activityId='orch.hud.activity'
   const showHud=workers.length>0&&!this.nativeHudActivityId
-  const remount=!this.tray||cards(this.tray)!==cards(tray)
-  if(this.tray&&!remount){
-   updateView(ops,this.tray,tray)
-   if(anchor!==this.trayAnchor)ops.push(['move',tray.id,'dock',anchor])
+  const sameTray=previous?.id===tray.id?previous:undefined
+  const oldChildren=sameTray?.c??[]
+  const cardIds=(node:ViewNode[])=>node.filter(child=>child.id!=='orch.tray.peek').map(child=>child.id).join()
+  const cardsChanged=cardIds(oldChildren)!==cardIds(tray.c)
+  if(previous&&!sameTray){
+   if(previous.id!=='orch.tray'){
+    for(const child of previous.c??[])ops.push(['del',child.id])
+    const source=this.dockNodes.get(previous.id)?.props
+    if(source)ops.push(['set',previous.id,{hidden:source.hidden??null,quiet:source.quiet??null,peek:source.peek??null,focus:source.focus??null}])
+   }else ops.push(['del',previous.id])
   }
-  else{
-   if(this.tray)ops.push(['del','orch.tray'])
+  if(nativeId&&native){
+   const merged=this.mergedTrayProps(native.props,workers)
+   tray.p=merged
+   const previousProps=sameTray?.p??{}
+   const changed=Object.fromEntries(Object.entries(merged).filter(([key,value])=>previousProps[key]!==value))
+   if(Object.keys(changed).length)ops.push(['set',nativeId,changed])
+   updateChildren(ops,nativeId,oldChildren,tray.c,anchor,cardsChanged||this.nativeTrayOrderDirty||anchor!==this.trayAnchor)
+  }else if(sameTray&&!cardsChanged){
+   updateView(ops,sameTray,tray)
+   if(anchor!==this.trayAnchor)ops.push(['move',tray.id,'dock',anchor])
+  }else{
+   if(sameTray)ops.push(['del',tray.id])
    ops.push(['add',tray.id,'dock',anchor,tray])
+  }
+  const suppressed=this.peekRef?this.nativePeekId:undefined
+  if(suppressed!==this.suppressedNativePeekId){
+   const old=this.suppressedNativePeekId
+   if(old&&this.dockNodes.has(old))ops.push(['set',old,{hidden:!!this.dockNodes.get(old)?.props.hidden}])
+   if(suppressed)ops.push(['set',suppressed,{hidden:true}])
+   this.suppressedNativePeekId=suppressed
   }
   if(showHud){
    if(!this.hudMounted)ops.push(['add',activityId,'dock',tray.id,row(activityId,'omp.hud.activity',[])])
-   else if(remount||anchor!==this.trayAnchor)ops.push(['move',activityId,'dock',tray.id])
+   else if(!sameTray||(!native&&cardsChanged)||anchor!==this.trayAnchor)ops.push(['move',activityId,'dock',tray.id])
   }else if(this.hudMounted)ops.push(['del',activityId])
   this.tray=tray;this.trayAnchor=anchor;this.hudMounted=showHud
+  this.nativeTrayOrderDirty=false
   return ops
  }
  openWorkerChat(id:string){
@@ -1014,7 +1128,8 @@ export class TspProxy{
     for(const id of [...this.mainChildIds,...this.composerControls.keys()])ops.push(['set',id,{hidden:true}])
     ops.push(...this.receiptVisibilityOps(true))
    }
-   this.viewingWorkerId=worker.id;this.peekRef=null;this.trayFocus++
+   const nativeFocus=this.nativeTrayId?this.dockNodes.get(this.nativeTrayId)?.props.focus:undefined
+   this.viewingWorkerId=worker.id;this.peekRef=null;this.trayFocus=Math.max(this.trayFocus,nativeFocus??0)+1
    if(this.tapeOpen){ops.push(['del','orch.overlay.tape']);this.tapeOpen=false}
    const line=this.composerLineId
    const anchor=line&&this.dockNodes.get(line)?.parent===this.composerId?line:null
@@ -1199,6 +1314,10 @@ export class TspProxy{
     const {name,value,ref}=actionTarget(act,j)
     const ours=id.startsWith('orch.')||name.startsWith('orch.')
     const worker=ref===this.viewingWorkerId||ref===this.peekRef||this.events.workers().some(w=>w.id===ref)
+    if(ref&&!worker&&(name==='tray.peek'||name==='tray.open')&&!ours){
+     if(this.peekRef!==null){this.peekRef=null;this.refreshTray()}
+     return false
+    }
     if(name==='tray.peek'){
      if(ref?!worker:this.peekRef===null)return false
     }else if(name==='fleet.tape'){
@@ -1216,7 +1335,7 @@ export class TspProxy{
  dispatch(act:string,j:any){
   const{name,value:val,ref:id}=actionTarget(act,j)
   if(name)this.events.traceAction?.(name,id)
-  if(name==='tray.peek'){this.peekRef=(val!==undefined?String(val):id)||null;this.refreshTray()}
+  if(name==='tray.peek'){this.peekRef=id||null;this.refreshTray()}
   else if(name==='tray.open'||name==='tray.thread'||name==='agent.steer')void this.openWorkerChat(id)
   else if(name==='orch.exit_worker')this.exitWorkerChat()
   else if(name==='orch.worker_send'&&this.viewingWorkerId)this.submitWorkerMessage(this.draft(this.viewingWorkerId).text)

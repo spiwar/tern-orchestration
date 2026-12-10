@@ -144,7 +144,7 @@ export default function (pi:any){
   })
  }
 
- register('list_agents','List agents','List ACP agents, readiness, models, and reasoning efforts.',object({
+ register('list_agents','List agents',"List external Tern ACP agents, readiness, models, and reasoning efforts for delegate_task. Not needed for omp's built-in task subagents.",object({
   refresh:optional(Type.Boolean({description:'Probe ready ACP agents for their current catalog.'})),
   agent:optional(text('ACP agent ID to list or probe')),
  }), (args,_ctx,signal)=>{
@@ -154,17 +154,15 @@ export default function (pi:any){
   return api('/api/agents?'+params,undefined,signal)
  })
 
- register('delegate_task','Delegate task','Delegate to a live Tern worker. Completions wake this chat automatically.',object({
+ register('delegate_task','Delegate task',"Delegate asynchronously to an external Tern ACP agent (agy / Antigravity / Hydrogen / Neon, Codex CLI, Claude Code, Copilot CLI, or custom ACP) and return immediately so the user can keep chatting. Completions wake this chat automatically. Prefer omp's built-in task tool for normal omp subagents, including models omp runs natively like gpt-6.2-sol, unless the user specifically asks for an external ACP agent, harness, or Tern orchestration.",object({
   task,name:optional(text('Short worker name')),agent:optional(text('Tern ACP agent ID')),
   model:optional(text('Model advertised by list_agents')),effort:optional(text('Reasoning effort advertised by list_agents')),
   mode:optional(mode()),
   isolation:optional(choice(['current','worktree'],'Run in the current directory or an isolated git worktree.')),
-  wait:optional(Type.Boolean({description:'Wait up to timeout_ms for completion.'})),
-  timeout_ms:optional(Type.Number({description:'Maximum milliseconds to wait when wait is true.'})),
   client_request_id:optional(text('Idempotency key for safe retries')),
  }), async(args,ctx,signal)=>{
-  const result=await api('/api/delegate?worker=1',{...args,...scope,cwd:ctx.cwd||process.cwd()},signal)
-  if(!result.result&&!result.error)result.next='Completion will wake this chat automatically. Continue other work or end your turn.'
+  const result=await api('/api/delegate?worker=1',{...args,...scope,cwd:ctx.cwd||process.cwd(),wait:false},signal)
+  if(!result.result&&!result.error)result.next='End your turn so the user can keep chatting. Completion will wake this chat automatically.'
   return result
  },{
   renderCall:(args:Record<string,any>={})=>component(workerLabel({
@@ -196,7 +194,7 @@ export default function (pi:any){
   worker_id:workerId,close:optional(Type.Boolean({description:'Close the worker process.'})),
  }), (args,_ctx,signal)=>api(target(args,'stop'),{close:args.close},signal))
 
- register('wait_for_workers','Wait for workers','Wait for workers in this pane and return their compact summaries.',object({
+ register('wait_for_workers','Wait for workers','Wait for workers in this pane and return their compact summaries. Use only if the user explicitly asks you to wait.',object({
   worker_ids:optional(Type.Array(workerId,{description:'Defaults to active and recent workers in this pane.'})),
   mode:optional(choice(['all','any'],'Return when all workers or any worker settles.')),
   timeout_ms:optional(Type.Number({description:'Milliseconds to wait, clamped to 100–300000.'})),

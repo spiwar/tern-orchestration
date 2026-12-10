@@ -84,6 +84,37 @@ const ompOpen=(p:TspProxy)=>p.output(Buffer.from(apc('o',{id:ompSurface,mode:'in
 const ompOps=(p:TspProxy,s:number,ops:any[])=>frameOps(p.output(Buffer.from(apc('f',{sf:ompSurface,s,ops}))))
 const ompEvent=(event:object)=>oscEvent({sf:ompSurface,...event})
 const ompAction=(act:string,id='dock/3~1')=>ompEvent({ev:'act',id,act})
+function wireTree(){
+ const nodes=new Map<string,{parent:string;children:string[];props:Record<string,unknown>}>()
+ const detach=(id:string)=>{
+  const siblings=nodes.get(nodes.get(id)?.parent??'')?.children
+  if(siblings?.includes(id))siblings.splice(siblings.indexOf(id),1)
+ }
+ const place=(id:string,parent:string,before:string|null)=>{
+  const siblings=nodes.get(parent)?.children
+  if(!siblings)return
+  if(before!==null)expect(siblings).toContain(before)
+  siblings.splice(before===null?siblings.length:siblings.indexOf(before),0,id)
+ }
+ const add=(node:any,parent:string,before:string|null)=>{
+  nodes.set(node.id,{parent,children:[],props:{...node.p}})
+  place(node.id,parent,before)
+  for(const child of node.c??[])add(child,node.id,null)
+ }
+ const remove=(id:string)=>{
+  for(const child of [...(nodes.get(id)?.children??[])])remove(child)
+  detach(id);nodes.delete(id)
+ }
+ const apply=(ops:any[])=>{
+  for(const [op,id,parent,before,node] of ops){
+   if(op==='add')add(node,parent,before??null)
+   if(op==='del')remove(id)
+   if(op==='move'){detach(id);place(id,parent,before??null);nodes.get(id)!.parent=parent}
+   if(op==='set'&&nodes.has(id))Object.assign(nodes.get(id)!.props,parent)
+  }
+ }
+ return {nodes,apply,children:(id:string)=>nodes.get(id)?.children,props:(id:string)=>nodes.get(id)?.props}
+}
 
 test('native omp chunked frames discover the composer, tray and HUD on their own surface',()=>{
  const frames:string[]=[]
@@ -96,15 +127,15 @@ test('native omp chunked frames discover the composer, tray and HUD on their own
  expect(tspFrameBody(Buffer.from(p.output(last)).toString())).toMatchObject({sf:ompSurface,s:1,ops:ompMount})
  expect(frames[0]).toContain(`"sf":"${ompSurface}","name":"orch-avatars"`)
  expect(tspFrameBody(frames[1])).toMatchObject({sf:ompSurface,s:2})
- expect(frameOps(frames[1])).toHaveLength(1)
- expect(frameOps(frames[1])[0].slice(0,4)).toEqual(['add','orch.tray','dock','dock/3~1'])
+ expect(frameOps(frames[1])[0]).toEqual(['set','dock/3~1',{hidden:false,quiet:false,peek:null,focus:null}])
+ expect(frameOps(frames[1])[1].slice(0,4)).toEqual(['add','orch.tray.w_123','dock/3~1',null])
  const ack=p.input(oscAck(2,ompSurface))
  expect(Buffer.from(ack)).toEqual(oscAck(1,ompSurface))
  const other=oscAck(2,'s:10')
  expect(Buffer.from(p.input(other))).toEqual(other)
  expect(p.input(oscAck(2,ompSurface))).toHaveLength(0)
  ompOps(p,2,[['set','dock/0/activity',{role:null}]])
- expect(frameOps(frames.at(-1)!)[0].slice(0,4)).toEqual(['add','orch.hud.activity','dock','orch.tray'])
+ expect(frameOps(frames.at(-1)!)[0].slice(0,4)).toEqual(['add','orch.hud.activity','dock','dock/3~1'])
  ompOps(p,3,[['set','dock/0/activity',{role:'omp.hud.activity'}]])
  expect(frameOps(frames.at(-1)!)).toEqual([['del','orch.hud.activity']])
  const separate=apc('f',{sf:'s:10',s:1,ops:[['del','dock']]})
@@ -114,7 +145,67 @@ test('native omp chunked frames discover the composer, tray and HUD on their own
   ['set','replacement',{role:'omp.composer'}],
   ['del','dock/3~1'],
  ])
- expect(frameOps(frames.at(-1)!)).toContainEqual(['move','orch.tray','dock','replacement'])
+ expect(frameOps(frames.at(-1)!).find(op=>op[0]==='add')?.slice(0,4)).toEqual(['add','orch.tray','dock','replacement'])
+})
+
+test('native omp shares tray visibility, card order, peek and focus with external workers',()=>{
+ const {p,injected,workers}=setup([w(workerId,'running')])
+ const ui=wireTree()
+ const flush=()=>{for(const frame of injected.splice(0))ui.apply(frameOps(frame))}
+ let sequence=0
+ const send=(ops:any[])=>{const rewritten=ompOps(p,++sequence,ops);ui.apply(rewritten);flush();return rewritten}
+ const nativeTray='dock/3~1',nativeCard='dock/3~1/0',nativePeek='dock/3~1/peek',externalCard='orch.tray.'+workerId
+ const externalPeek='orch.tray.peek'
+ ompOpen(p)
+ send([...ompMount,
+  ['set',nativeTray,{hidden:false,quiet:true,main:true,focus:17,peek:'native-ref',hub:true}],
+  ['add',nativeCard,nativeTray,null,{id:nativeCard,k:'col',p:{role:'omp.tray.card',ref:'native-ref'}}],
+  ['add',nativePeek,nativeTray,null,{id:nativePeek,k:'col',p:{role:'omp.tray.peek',hidden:false}}],
+ ])
+ expect(ui.children(nativeTray)).toEqual([nativeCard,externalCard,nativePeek])
+ expect(ui.nodes.has('orch.tray')).toBe(false)
+ expect(ui.nodes.has('orch.hud.activity')).toBe(false)
+ expect(ui.props(nativeTray)).toMatchObject({hidden:false,quiet:false,main:true,focus:17,peek:'native-ref',hub:true})
+ expect(send([['set',nativeTray,{hidden:true,quiet:true}]]))
+  .toContainEqual(['set',nativeTray,{hidden:false,quiet:false}])
+ for(const action of ['tray.peek','tray.open']){
+  expect(p.input(ompAction('tray.peek='+workerId,externalCard))).toHaveLength(0);flush()
+  expect(ui.children(nativeTray)).toEqual([nativeCard,externalCard,externalPeek,nativePeek])
+  expect(ui.props(nativeTray)?.peek).toBe(workerId)
+  expect(ui.props(nativePeek)?.hidden).toBe(true)
+  expect(send([['set',nativePeek,{hidden:false}],['set',nativeTray,{peek:'native-ref'}]]))
+   .toEqual([['set',nativePeek,{hidden:true}],['set',nativeTray,{peek:workerId}]])
+  const nativeAction=ompAction(action+'=native-ref',nativeCard)
+  expect(Buffer.from(p.input(nativeAction))).toEqual(nativeAction);flush()
+  expect(p.peekRef).toBeNull()
+  expect(ui.children(nativeTray)).toEqual([nativeCard,externalCard,nativePeek])
+  expect(ui.props(nativePeek)?.hidden).toBe(false)
+  expect(ui.props(nativeTray)?.peek).toBe('native-ref')
+ }
+ expect(p.input(ompAction('tray.open='+workerId,externalCard))).toHaveLength(0);flush()
+ expect(ui.props(nativeTray)?.focus).toBe(18)
+ send([['set',nativeTray,{focus:20}]])
+ expect(ui.props(nativeTray)?.focus).toBe(20)
+ p.exitWorkerChat();flush()
+ send([['del','dock'],...ompMount.slice(1)])
+ expect(ui.children(nativeTray)).toEqual([externalCard])
+ expect(ui.props(nativeTray)?.hidden).toBe(false)
+ expect(ui.nodes.has('orch.tray')).toBe(false)
+ workers.splice(0);p.workersUpdated();flush()
+ expect(ui.props(nativeTray)?.hidden).toBe(true)
+ send([['set',nativeTray,{hidden:null,quiet:true,focus:23}],
+  ['add',nativeCard,nativeTray,null,{id:nativeCard,k:'col',p:{role:'omp.tray.card'}}]])
+ expect(ui.children(nativeTray)).toEqual([nativeCard])
+ expect(ui.props(nativeTray)).toMatchObject({hidden:false,quiet:true,focus:23})
+ workers.push(w('a','running'),w('b','done'));p.workersUpdated();flush()
+ workers[0].status='stopped';workers[1].status='running'
+ workers.push(w('x','failed'),w('y','done'));p.workersUpdated();flush()
+ expect(ui.children(nativeTray)).toEqual([nativeCard,'orch.tray.x','orch.tray.b','orch.tray.y','orch.tray.a'])
+ send([['del',nativeTray]])
+ expect(ui.nodes.has('orch.tray')).toBe(true)
+ send([ompMount[3]])
+ expect(ui.nodes.has('orch.tray')).toBe(false)
+ expect(ui.children(nativeTray)).toEqual(['orch.tray.x','orch.tray.b','orch.tray.y','orch.tray.a'])
 })
 
 test('native omp worker and workplane actions pass through while external worker actions are local',()=>{
@@ -209,13 +300,39 @@ test('native omp retains Fold work and upgrades only delegation tools and marked
  const updated=ompOps(p,3,[prompt,delegate,receipt])
  expect(updated.some(op=>op[0]==='set'&&op[1]==='main/5')).toBe(false)
  expect(updated).toContainEqual(['set','main/6',{hidden:true}])
- expect(updated).toContainEqual(['move',inline,'main','main/6'])
+ expect(updated).toContainEqual(['move',inline,'main','orch.receipt.main/7.0'])
  expect(updated).toContainEqual(['set','main/7',{hidden:true}])
  const card=updated.find(op=>op[0]==='add'&&op[1]==='orch.receipt.main/7.0')?.[4]
  expect(card.p).toMatchObject({role:'omp.fleet.receipt',ref:id})
  expect(card.c[0].c[0].p).toMatchObject({role:'orch.avatar',icon:'provider:openai'})
  expect(card.c[1].p.text).toBe('Checked the result.')
  expect(card.c[2].c[0].p.actions.click).toBe('tray.open='+id)
+})
+
+test('native omp keeps delegation cards after their turns when tools move into folds or disappear',()=>{
+ const first=workerId,second='w_fedcba9876543210'
+ const {p,injected,workers}=setup([w(first,'running')])
+ const ui=wireTree()
+ const flush=()=>{for(const frame of injected.splice(0))ui.apply(frameOps(frame))}
+ const send=(s:number,ops:any[])=>{ui.apply(ompOps(p,s,ops));flush()}
+ const add=(id:string,p:Record<string,unknown>,before:string|null=null)=>['add',id,'main',before,{id,k:'col',p}]
+ const delegate=(id:string,worker:string)=>['add',id,'main',null,{
+  id,k:'tool',p:{role:'omp.tool.delegate_task'},c:[{id:id+'/result',k:'rows',p:{lines:[`delegate_task worker_id=${worker}`]}}],
+ }]
+ const firstCard='orch.agent.wrap.'+first,secondCard='orch.agent.wrap.'+second
+ ompOpen(p)
+ send(1,[...ompMount,add('main/0',{role:'omp.welcome.block'}),userPrompt('main/3','Find cats')])
+ send(2,[delegate('main/4',first)])
+ expect(ui.children('main')).toEqual(['main/0','main/3','main/4',firstCard])
+ send(3,[add('main/5',{title:'Worked for 1m 03s'},'main/4'),['move','main/4','main/5',null]])
+ expect(ui.children('main')).toEqual(['main/0','main/3','main/5',firstCard])
+ expect(ui.nodes.get(firstCard)?.parent).toBe('main')
+ send(4,[['del','main/4'],add('main/6',{role:'omp.assistant'})])
+ expect(ui.children('main')).toEqual(['main/0','main/3','main/5','main/6',firstCard])
+ send(5,[userPrompt('main/7','Find dogs'),delegate('main/8',second),['del','main/8'],
+  add('main/9',{title:'Worked for 5s'}),userPrompt('main/10','New turn')])
+ workers.push(w(second,'done'));p.workersUpdated();flush()
+ expect(ui.children('main')).toEqual(['main/0','main/3','main/5','main/6',firstCard,'main/7','main/9',secondCard,'main/10'])
 })
 
 test('tray insertion before dock.composer with urgent-first ordering',()=>{
