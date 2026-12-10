@@ -39,7 +39,7 @@ test.skipIf(process.platform!=='win32')('Windows ACP child resolves the adapter�
  }finally{rmSync(local,{recursive:true,force:true})}
 })
 
-const w=(id:string,status:TrayWorkerSnapshot['status']):TrayWorkerSnapshot=>({id,name:id,agent:'codex',status,elapsedMs:19700,toolCount:15,doing:'Grep shader',model:'gpt-6.2-sol',effort:'xhigh',stats:'2%',task:'task',filesModified:[],events:[]})
+const w=(id:string,status:TrayWorkerSnapshot['status']):TrayWorkerSnapshot=>({id,name:id,agent:'codex',status,elapsedMs:19700,toolCount:15,doing:'Grep shader',model:'gpt-5.4',effort:'xhigh',stats:'2%',task:'task',filesModified:[],events:[]})
 function setup(workers=[w('b','running'),w('a','failed')],workerView?:(id:string)=>Promise<WorkerView|undefined>,foldTools?:()=>boolean){
  const injected:string[]=[],actions:any[]=[],sent:any[]=[]
  const p=new TspProxy({workers:()=>workers,workerView,foldTools,action:(a,v)=>actions.push([a,v]),sendWorker:(id,text,mode)=>sent.push([id,text,mode])},s=>{if(s.startsWith('\x1b_tsp;f;'))injected.push(s)})
@@ -474,7 +474,7 @@ test('a coordinator wake becomes a native receipt and Open preserves the hidden 
     {id:receiptId+'.av',k:'avatar',p:{role:'orch.avatar',icon:'provider:openai',text:'BrokerWorkflow',seed:'codex',size:'xs',status:'success',title:'BrokerWorkflow'}},
     {id:receiptId+'.name',k:'text',p:{role:'omp.fleet.receipt.name',text:'BrokerWorkflow'}},
     {id:receiptId+'.verb',k:'text',p:{role:'omp.fleet.receipt.verb',text:'finished'}},
-    {id:receiptId+'.meta',k:'text',p:{role:'omp.fleet.receipt.meta',text:'gpt-6.2-sol · 19.7s · 15 tools'}},
+    {id:receiptId+'.meta',k:'text',p:{role:'omp.fleet.receipt.meta',text:'gpt-5.4 · 19.7s · 15 tools'}},
    ]},
    {id:receiptId+'.line',k:'text',p:{role:'omp.fleet.receipt.line',text:'Broker reviewed'}},
    {id:receiptId+'.acts',k:'row',p:{role:'omp.fleet.receipt.acts'},c:[
@@ -562,7 +562,7 @@ test('tray cards expose native metadata, tool spans, and failed-worker actions',
  for(const card of [active,ok]){
   expect(card.c.some((n:any)=>n.p.role==='omp.tray.acts')).toBe(false)
   const meta=card.c.find((n:any)=>n.p.role==='omp.tray.meta')
-  expect(meta.c.map((n:any)=>n.p.text)).toEqual(['gpt-6.2-sol · xhigh',card===active?'8%':'2%'])
+  expect(meta.c.map((n:any)=>n.p.text)).toEqual(['gpt-5.4 · xhigh',card===active?'8%':'2%'])
  }
  const role=(card:any,name:string)=>card.c.find((n:any)=>n.p.role===`omp.tray.${name}`)
  expect(role(bad,'why').p.text).toBe('Worker exited')
@@ -603,7 +603,7 @@ test('delegate subtree becomes a live native agent while ACP retains the origina
  expect(mount[4]).toMatchObject({id:wrap,k:'row',p:{role:'orch.agent.wrap',align:'start',gap:'xs',hidden:false}})
  const [avatar,nativeAgent]=mount[4].c
  expect(avatar).toEqual({id:`${agent}.av`,k:'avatar',p:{role:'orch.avatar',icon:'provider:openai',text:'WorkerRuntime',seed:'codex',size:'sm',status:'pending',title:'WorkerRuntime'}})
- expect(nativeAgent).toMatchObject({id:agent,k:'agent',p:{name:'WorkerRuntime',agent:'codex',status:'running',model:'gpt-6.2-sol',thinking:'thinkingXhigh',
+ expect(nativeAgent).toMatchObject({id:agent,k:'agent',p:{name:'WorkerRuntime',agent:'codex',status:'running',model:'gpt-5.4',thinking:'thinkingXhigh',
   badges:[{text:'read-only'},{text:'background'}],stats:{tools:15,context:0.08,age:19700},tool:{name:'Grep',intent:'shader'},collapsible:true,collapsed:true,hidden:false}})
  expect(nativeAgent.p.stats.tokens).toBeUndefined()
  expect(nativeAgent.p.task).toStartWith('Review TSP')
@@ -877,7 +877,7 @@ test('worker chat mounts in main, streams in place, switches workers and restore
  const bar=opened.find(op=>op[0]==='add'&&op[1]==='orch.worker.bar')!
  expect(bar.slice(2,4)).toEqual(['dock.composer','dock.composer.line'])
  expect(bar[4].p).toMatchObject({role:'omp.composer.bar',composerPart:'bar'})
- expect(bar[4].c.map((node:any)=>node.p.text)).toEqual(['a · gpt-6.2-sol · xhigh · done','Send','Main'])
+ expect(bar[4].c.map((node:any)=>node.p.text)).toEqual(['a · gpt-5.4 · xhigh · done','Send','Main'])
  expect(opened.indexOf(focus)).toBeLessThan(opened.indexOf(line))
  expect(opened.indexOf(line)).toBeLessThan(opened.indexOf(bar))
  expect(opened).toContainEqual(['focus','orch.worker.input'])

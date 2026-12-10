@@ -60,7 +60,7 @@ test('stop interrupt calls cancel and close calls runtime stop',async()=>{
  await b.stopWorker(r2.worker_id,{close:true});expect(rts[1].stops).toBe(1)
 })
 
-const snap=(id:string):TrayWorkerSnapshot=>({id,name:id,agent:'codex',status:'running',elapsedMs:1000,toolCount:1,doing:'Read',model:'gpt-6.2-sol',effort:'xhigh',task:'task',filesModified:[],events:[{workerId:id,dispatchId:'d',label:'Read',state:'ok',t0:100,t1:200,target:'a.ts',files:['a.ts']}]})
+const snap=(id:string):TrayWorkerSnapshot=>({id,name:id,agent:'codex',status:'running',elapsedMs:1000,toolCount:1,doing:'Read',model:'gpt-5.4',effort:'xhigh',task:'task',filesModified:[],events:[{workerId:id,dispatchId:'d',label:'Read',state:'ok',t0:100,t1:200,target:'a.ts',files:['a.ts']}]})
 function tspSetup(){const injected:string[]=[];const p=new TspProxy({workers:()=>[snap('w1')],action:()=>{}},s=>injected.push(s));return{p,injected}}
 const composer=()=>apc('f',{sf:'acp',s:1,ops:[['add','dock.composer','dock',null,{id:'dock.composer'}]]})
 test('inApc boundary safety delays tray injection until frame terminator arrives',()=>{

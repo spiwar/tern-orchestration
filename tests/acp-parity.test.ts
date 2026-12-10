@@ -41,19 +41,19 @@ async function until<T>(read:()=>T|undefined){
 
 test('catalog combines legacy models, modes, and grouped config options',()=>{
  const entry=parseAgentCatalog('agy',{agentCapabilities:{loadSession:true,sessionCapabilities:{fork:{}}}},{
-  models:{availableModels:[{modelId:'gemini-4-hydrogen'},{id:'legacy',name:'Legacy'}]},modes:{availableModes:[{id:'agent'}]},
+  models:{availableModels:[{modelId:'gemini-3-pro'},{id:'legacy',name:'Legacy'}]},modes:{availableModes:[{id:'agent'}]},
   configOptions:[
-   {id:'vendor-engine',category:'model',options:[{options:[{value:'gemini-4-hydrogen',name:'Gemini 4 Hydrogen'},{value:'new'}]}]},
+   {id:'vendor-engine',category:'model',options:[{options:[{value:'gemini-3-pro',name:'Gemini 3 Pro'},{value:'new'}]}]},
    {id:'thoughts',category:'thought_level',options:[{value:'low'}]},
    {id:'strategy',category:'thinking',options:[{options:[{value:'medium'}]}]},
    {id:'REASONING_EFFORT',options:[{value:'high'}]},
    {id:'vendor-mode',category:'mode',options:[{value:'plan'}]},
   ],
  })
- expect(entry).toMatchObject({models:[{id:'gemini-4-hydrogen',name:'Gemini 4 Hydrogen'},{id:'new'},{id:'legacy',name:'Legacy'}],efforts:['low','medium','high'],modes:['agent','plan'],capabilities:{loadSession:true,fork:true}})
- for(const alias of ['GEMINI-4-HYDROGEN','gemini4hydrogen','gemini_4 Hydrogen','hydrogen-4','hydrogen 4'])expect(matchCatalogModel(alias,entry.models)?.id).toBe('gemini-4-hydrogen')
- expect(matchCatalogModel('hydrogen-4',[...entry.models,{id:'other-4-hydrogen'}])).toBeUndefined()
- expect(matchCatalogModel('hydrogen-4',[{id:'gemini-4-hydrogen-low',name:'Gemini 4 Hydrogen (Low)'},...entry.models])?.id).toBe('gemini-4-hydrogen')
+ expect(entry).toMatchObject({models:[{id:'gemini-3-pro',name:'Gemini 3 Pro'},{id:'new'},{id:'legacy',name:'Legacy'}],efforts:['low','medium','high'],modes:['agent','plan'],capabilities:{loadSession:true,fork:true}})
+ for(const alias of ['GEMINI-3-PRO','gemini3pro','gemini_3 Pro','pro-3','pro 3'])expect(matchCatalogModel(alias,entry.models)?.id).toBe('gemini-3-pro')
+ expect(matchCatalogModel('pro-3',[...entry.models,{id:'other-3-pro'}])).toBeUndefined()
+ expect(matchCatalogModel('pro-3',[{id:'gemini-3-pro-low',name:'Gemini 3 Pro (Low)'},...entry.models])?.id).toBe('gemini-3-pro')
  expect(matchCatalogModel('   ',entry.models)).toBeUndefined()
 })
 
@@ -61,50 +61,50 @@ test('MCP probes only requested agents, caches discoveries, pins recent models, 
  const {b,env,calls}=await setup()
  expect((await callTool('list_agents',{agent:'agy'},env)).available_agents[0].models).toBeUndefined()
  const agy=(await callTool('list_agents',{agent:'AGY',refresh:true},env)).available_agents
- expect(agy).toEqual([{id:'agy',name:'agy',source:'custom',ready:true,models:[{id:'gemini-4-hydrogen',name:'Gemini 4 Hydrogen'},{id:'default-model'},{id:'gemini-4-hydrogen-low',name:'Gemini 4 Hydrogen (Low)'}],efforts:['Low','High']}])
+ expect(agy).toEqual([{id:'agy',name:'agy',source:'custom',ready:true,models:[{id:'gemini-3-pro',name:'Gemini 3 Pro'},{id:'default-model'},{id:'gemini-3-pro-low',name:'Gemini 3 Pro (Low)'}],efforts:['Low','High']}])
  expect(calls('agy').map(call=>call.method)).toEqual(['initialize','session/new'])
  expect(calls('agy')[1].params.mcpServers).toEqual([])
  expect(b.store.agentCatalog().map(entry=>entry.agentId)).toEqual(['agy'])
  await callTool('list_agents',{agent:'codex',refresh:true},env)
- await expect(callTool('delegate_task',{agent:'codex',model:'hydrogen-4',task:'Reject mismatch'},env)).rejects.toThrow('Matching model found on "agy": "gemini-4-hydrogen" (Gemini 4 Hydrogen)')
+ await expect(callTool('delegate_task',{agent:'codex',model:'pro-3',task:'Reject mismatch'},env)).rejects.toThrow('Matching model found on "agy": "gemini-3-pro" (Gemini 3 Pro)')
  expect(b.store.workers()).toHaveLength(0)
- const routed=await callTool('delegate_task',{model:'hydrogen-4',effort:'low',task:'Route to model'},env)
- expect(await settledWorker(b,routed.dispatch_id)).toMatchObject({status:'done',agent:'agy',model:'gemini-4-hydrogen',executedModel:'gemini-4-hydrogen',executedEffort:'Low'})
- expect(calls('agy').find(call=>call.params?.configId==='engine')?.params.value).toBe('gemini-4-hydrogen')
+ const routed=await callTool('delegate_task',{model:'pro-3',effort:'low',task:'Route to model'},env)
+ expect(await settledWorker(b,routed.dispatch_id)).toMatchObject({status:'done',agent:'agy',model:'gemini-3-pro',executedModel:'gemini-3-pro',executedEffort:'Low'})
+ expect(calls('agy').find(call=>call.params?.configId==='engine')?.params.value).toBe('gemini-3-pro')
  expect(calls('agy').find(call=>call.params?.configId==='reasoning_depth')?.params.value).toBe('Low')
  const options=await (await b.fetch(new Request(`${b.url}/api/handoff/options?agent=agy`,{headers:{authorization:`Bearer ${b.token}`}}))).json()
  expect(options.efforts).toEqual(['Low','High'])
- expect(options.recent_models).toEqual([{agent:'agy',model:'gemini-4-hydrogen',effort:'Low'},{agent:'agy',model:'default-model'},{agent:'agy',model:'gemini-4-hydrogen-low'}])
+ expect(options.recent_models).toEqual([{agent:'agy',model:'gemini-3-pro',effort:'Low'},{agent:'agy',model:'default-model'},{agent:'agy',model:'gemini-3-pro-low'}])
 })
 
 test('runtime rejects an unprobed incompatible agent without sending a prompt',async()=>{
  const {b,env,calls}=await setup()
  await callTool('list_agents',{agent:'agy',refresh:true},env)
- const {dispatch_id}=await b.delegate({agent:'codex',model:'hydrogen-4',task:'Runtime validates'})
+ const {dispatch_id}=await b.delegate({agent:'codex',model:'pro-3',task:'Runtime validates'})
  const result=await settledWorker(b,dispatch_id)
- expect(result.error).toContain('Matching model found on "agy": "gemini-4-hydrogen"')
+ expect(result.error).toContain('Matching model found on "agy": "gemini-3-pro"')
  expect(result.status).toBe('failed')
  expect(calls('codex').map(call=>call.method)).toEqual(['initialize','session/new'])
- expect(b.store.agentCatalog('codex')[0].models[0].id).toBe('gpt-6.2-sol')
+ expect(b.store.agentCatalog('codex')[0].models[0].id).toBe('gpt-5.4')
 })
 
 test('an ACP setter that reports a different model cannot fall through to prompting',async()=>{
  const {b,calls}=await setup({codex:{PARITY_REFUSE_MODEL:'1'}})
- const {dispatch_id}=await b.delegate({agent:'codex',model:'gpt-6.2-sol',task:'Guard model selection'})
- expect(await settledWorker(b,dispatch_id)).toMatchObject({status:'failed',error:'Agent "codex" selected "default-model" instead of requested model "gpt-6.2-sol".'})
+ const {dispatch_id}=await b.delegate({agent:'codex',model:'gpt-5.4',task:'Guard model selection'})
+ expect(await settledWorker(b,dispatch_id)).toMatchObject({status:'failed',error:'Agent "codex" selected "default-model" instead of requested model "gpt-5.4".'})
  expect(calls('codex').map(call=>call.method)).toEqual(['initialize','session/new','session/set_config_option'])
 })
 
 test('lazy configuration advertises and applies pending model and thought level',async()=>{
  const {b,calls}=await setup({agy:{PARITY_LAZY:'1'}})
- const {dispatch_id}=await b.delegate({agent:'agy',model:'hydrogen 4',effort:'low',task:'Lazy options'})
+ const {dispatch_id}=await b.delegate({agent:'agy',model:'pro 3',effort:'low',task:'Lazy options'})
  const worker=await settledWorker(b,dispatch_id)
  expect(worker.status).toBe('done')
  const settings=calls('agy').filter(call=>call.method==='session/set_config_option').map(call=>call.params)
- expect(settings).toContainEqual({sessionId:'parity-session',configId:'engine',value:'gemini-4-hydrogen'})
+ expect(settings).toContainEqual({sessionId:'parity-session',configId:'engine',value:'gemini-3-pro'})
  expect(settings).toContainEqual({sessionId:'parity-session',configId:'reasoning_depth',value:'Low'})
- expect(b.store.agentCatalog('agy')[0]).toMatchObject({models:[{id:'gemini-4-hydrogen',name:'Gemini 4 Hydrogen'},{id:'default-model'}],efforts:['Low','High']})
- expect(worker).toMatchObject({executedModel:'gemini-4-hydrogen',executedEffort:'Low'})
+ expect(b.store.agentCatalog('agy')[0]).toMatchObject({models:[{id:'gemini-3-pro',name:'Gemini 3 Pro'},{id:'default-model'}],efforts:['Low','High']})
+ expect(worker).toMatchObject({executedModel:'gemini-3-pro',executedEffort:'Low'})
 })
 
 test.each([

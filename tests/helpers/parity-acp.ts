@@ -3,11 +3,11 @@ import {appendFileSync} from 'node:fs'
 const sessionId='parity-session'
 const agent=process.env.PARITY_AGENT
 const resume=process.env.PARITY_LOAD
-const vendorModel=agent==='agy'?'gemini-4-hydrogen':agent==='copilot'?'copilot-model':'gpt-6.2-sol'
+const vendorModel=agent==='agy'?'gemini-3-pro':agent==='copilot'?'copilot-model':'gpt-5.4'
 const uri='https://agentclientprotocol.com/protocol/session-modes#'
 const modes=[{id:uri+'agent'},{id:uri+'plan'}]
 const configOptions=[
- {id:'engine',category:'model',currentValue:'default-model',options:[{options:[{value:vendorModel,name:agent==='agy'?'Gemini 4 Hydrogen':vendorModel},{value:'default-model'}]}]},
+ {id:'engine',category:'model',currentValue:'default-model',options:[{options:[{value:vendorModel,name:agent==='agy'?'Gemini 3 Pro':vendorModel},{value:'default-model'}]}]},
  {id:'reasoning_depth',category:'thinking',currentValue:'High',options:[{value:'Low'},{value:'High'}]},
  ...(process.env.PARITY_PERMISSIONS?[
   {id:'mode',category:'mode',currentValue:uri+'agent',options:modes.map(mode=>({value:mode.id}))},
@@ -67,7 +67,7 @@ process.stdin.setEncoding('utf8').on('data',(chunk:string)=>{
   if(m.method)appendFileSync(process.env.PARITY_RECEIPT!,JSON.stringify(m)+'\n')
   switch(m.method){
    case 'initialize': reply(m.id,{protocolVersion:1,agentCapabilities:{loadSession:!!resume,sessionCapabilities:{fork:{}}}});break
-   case 'session/new': reply(m.id,{sessionId,modes:{availableModes:modes,currentModeId:uri+'agent'},...(process.env.PARITY_LAZY?{}:{configOptions:options(),models:agent==='agy'?{availableModels:[{modelId:'gemini-4-hydrogen-low',name:'Gemini 4 Hydrogen (Low)'}]}:undefined})});break
+   case 'session/new': reply(m.id,{sessionId,modes:{availableModes:modes,currentModeId:uri+'agent'},...(process.env.PARITY_LAZY?{}:{configOptions:options(),models:agent==='agy'?{availableModels:[{modelId:'gemini-3-pro-low',name:'Gemini 3 Pro (Low)'}]}:undefined})});break
    case 'session/load':
     if(resume==='fail')send({id:m.id,error:{code:-32002,message:'Session missing'}})
     else{message('Replayed history.');reply(m.id,{configOptions:options()})}

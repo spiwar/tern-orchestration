@@ -35,7 +35,7 @@ async function waitFor<T>(read:()=>T|undefined){
 }
 test('codex runtime delegates to mock ACP, records tools/usage/report/wake',async()=>{
  const b=await setup('report')
- const r=await b.delegate({task:'do it',pane:'p',window_key:'p',model:'gpt-6.2-sol',effort:'xhigh',mode:'full-access'})
+ const r=await b.delegate({task:'do it',pane:'p',window_key:'p',model:'gpt-5.4',effort:'xhigh',mode:'full-access'})
  const w=await settledWorker(b,r.dispatch_id)
  expect(w.status).toBe('done');expect(w.summary).toContain('Finished prompt');expect(w.filesModified).toContain('src/a.ts');expect(w.toolCount).toBe(1);expect(w.tokens).toBe(3200);expect(w.contextPct).toBe(2);expect(w.executedModel).toBe('mock-model');expect(w.executedEffort).toBe('high')
  expect(w.currentDoing).toBe('Grep rg normal src/a.ts')

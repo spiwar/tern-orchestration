@@ -213,7 +213,7 @@ local function pick_handoff_model(b, input, options, cx)
 	cx:pick({items = models, placeholder = "Target model"}):next(function(choice, _, next_cx)
 		if not choice or not next_cx then return end
 		if choice.custom then
-			next_cx:prompt({placeholder = "Enter model ID (e.g. gpt-6.2-sol, opus)", action = "use"}):next(function(model, _, model_cx)
+			next_cx:prompt({placeholder = "Enter model ID (e.g. gpt-5.4, opus)", action = "use"}):next(function(model, _, model_cx)
 				if model ~= nil and model_cx then pick_effort(string.match(model, "^%s*(.-)%s*$"), model_cx) end
 			end)
 		else
