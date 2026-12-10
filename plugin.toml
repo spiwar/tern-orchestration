@@ -1,0 +1,8 @@
+schema = 1
+id = "tern-orchestration"
+name = "Tern Orchestration"
+version = "0.1.0"
+description = "Native multi-agent orchestration and cross-agent session handoff across omp and ACP chats."
+icon = "sparkle"
+host = "plugin/host.luau"
+window = "plugin/window.luau"

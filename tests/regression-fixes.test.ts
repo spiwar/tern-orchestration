@@ -93,6 +93,21 @@ test('MCP schemas include required properties enums and rich delegate fields',()
  expect(handoff.inputSchema.properties.placement.default).toBe('tab')
  expect(all.find(x=>x.name==='read_handoff')?.inputSchema.required).toEqual(['handoff_id'])
 })
+test('repository root is a Tern plugin package',()=>{
+ const manifest={
+  schema:1,
+  id:'tern-orchestration',
+  name:'Tern Orchestration',
+  version:'0.1.0',
+  description:'Native multi-agent orchestration and cross-agent session handoff across omp and ACP chats.',
+  icon:'sparkle',
+  host:'plugin/host.luau',
+  window:'plugin/window.luau',
+ }
+ expect(Bun.TOML.parse(readFileSync(new URL('../plugin.toml',import.meta.url),'utf8'))).toEqual(manifest)
+ for(const entry of [manifest.host,manifest.window])expect(existsSync(new URL(`../${entry}`,import.meta.url))).toBe(true)
+ expect(existsSync(new URL('../plugin/plugin.toml',import.meta.url))).toBe(false)
+})
 test('skill has valid YAML frontmatter for discovery',()=>{
  const markdown=readFileSync(new URL('../skill/SKILL.md',import.meta.url),'utf8')
  const frontmatter=markdown.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/)

@@ -49,7 +49,7 @@ export async function install(settingsPath=defaultSettingsPath(),skipLink=false,
   copyFileSync(join(root,'omp-extension','tern-orchestration.ts'),path)
  }
  syncShellHook(shellHookOptions)
- if(!skipLink)await runTern(['plugin','link',join(root,'plugin')])
+ if(!skipLink)await runTern(['plugin','link',root])
  return{settingsPath,installed:true}
 }
 export async function uninstall(settingsPath=defaultSettingsPath(),skipLink=false,skipSkill=false,ompDir=defaultOmpDir(),shellHookOptions?:ShellHookOptions){

@@ -1,7 +1,7 @@
 local broker_child = nil
 local backoff = 200
 local windows = tern.runtime.os == "windows"
-local root = string.gsub(tern.plugin.dir, "[/\\][^/\\]+[/\\]*$", "")
+local root = tern.fs.exists(tern.plugin.dir .. "/src/cli.ts") and tern.plugin.dir or (tern.plugin.dir .. "/..")
 local cli = windows and (string.gsub(root, "/", "\\") .. "\\src\\cli.ts") or (root .. "/src/cli.ts")
 local shims = windows and (string.gsub(root, "/", "\\") .. "\\shims") or (root .. "/shims")
 local function broker_path() return tern.plugin.data .. "/broker.json" end
@@ -175,6 +175,23 @@ local function sync_omp_extension()
 end
 local omp_synced, omp_sync_error = pcall(sync_omp_extension)
 if not omp_synced then tern.log.warn("omp extension", tostring(omp_sync_error)) end
+local function sync_skill()
+	local home = tern.getenv(windows and "USERPROFILE" or "HOME")
+	if not home or home == "" then return end
+	local text = tern.fs.read(root .. "/skill/SKILL.md", 1048576)
+	local function sync(base)
+		local dir = base .. "/skills/tern-orchestration"
+		local path = dir .. "/SKILL.md"
+		if tern.fs.exists(path) and tern.fs.read(path, 1048576) == text then return end
+		tern.fs.mkdir(dir)
+		tern.fs.write(path, text)
+	end
+	sync(home .. "/.agents")
+	local gemini = home .. "/.gemini/config"
+	if tern.fs.exists(gemini) then sync(gemini) end
+end
+local skill_synced, skill_sync_error = pcall(sync_skill)
+if not skill_synced then tern.log.warn("skill", tostring(skill_sync_error)) end
 tern.process.run({find_bun(), "run", cli, "sync-shell-hook"}, function() end)
 local function prepend_shims(path)
 	local separator = windows and ";" or ":"

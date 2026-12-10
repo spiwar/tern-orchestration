@@ -1,6 +1,0 @@
-schema = 1
-id = "tern-orchestration"
-name = "Tern Orchestration"
-version = "0.1.0"
-host = "host.luau"
-window = "window.luau"

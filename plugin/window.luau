@@ -29,7 +29,8 @@ local function ensure_mcp_registered(cx)
 	if type(list) ~= "table" then list = {} end
 
 	local bun_exe = find_bun()
-	local cli_path = tern.plugin.dir .. "/../src/cli.ts"
+	local root = tern.fs.exists(tern.plugin.dir .. "/src/cli.ts") and tern.plugin.dir or (tern.plugin.dir .. "/..")
+	local cli_path = root .. "/src/cli.ts"
 	local entry = {
 		name = "tern-orchestration",
 		enabled = true,
