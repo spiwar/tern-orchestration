@@ -2,11 +2,11 @@ import {afterEach,test,expect,spyOn} from 'bun:test'
 import {mkdtempSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os';import {join} from 'node:path'
 import {Broker} from '../src/broker'
-import {CodexRuntime,mapMode} from '../src/codex-runtime'
+import {AcpWorkerRuntime,mapMode} from '../src/acp-runtime'
 import {callTool} from '../src/mcp-server'
 
 const mock=join(process.cwd(),'tests','helpers','mock-worker-acp.ts')
-function factory(){return (w:any,h:any,o:any)=>new CodexRuntime(w,h,{...o,command:[process.execPath,mock]}) as any}
+function factory(){return (w:any,h:any,o:any)=>new AcpWorkerRuntime(w,h,{...o,command:[process.execPath,mock]}) as any}
 let dir:string|undefined,broker:Broker|undefined
 const priorBehavior=process.env.MOCK_WORKER_BEHAVIOR
 afterEach(async()=>{
@@ -46,6 +46,9 @@ test('codex runtime delegates to mock ACP, records tools/usage/report/wake',asyn
 },10000)
 test('mode mapping and follow-up reuses live runtime/session',async()=>{
  expect(mapMode('full-access')).toBe('agent-full-access');expect(mapMode('auto')).toBe('agent');expect(mapMode('read-only')).toBe('read-only')
+ expect(mapMode('agent')).toBe('workspace-write')
+ expect(mapMode('agent-full-access','claude')).toBe('bypassPermissions')
+ expect(mapMode('read-only','agy')).toBe('plan')
  const b=await setup('report')
  const r=await b.delegate({task:'first',pane:'p',wait:true,timeout_ms:5000}) as any
  const rt=b.runtimes.get(r.worker_id)!;expect(rt.sessionId).toBe('sess-1')

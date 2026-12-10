@@ -13,10 +13,11 @@ export interface AcpSessionConfig{
  currentModelId?:string
 }
 
-export function configOptions(res:AcpSessionConfig,category:'model'|'effort'|'mode'){
+export function configOptions(res:AcpSessionConfig,category:'model'|'effort'|'mode'|'permissions'){
  return (res.configOptions??[]).filter(option=>{
   if(category==='model')return option.category==='model'||option.id==='model'
-  if(category==='mode')return option.category==='mode'
+  if(category==='mode')return option.category==='mode'||option.id==='mode'
+  if(category==='permissions')return option.category==='permissions'||option.id==='allow_all'
   return option.category==='thought_level'||option.category==='thinking'||/^(reasoning_effort|thought_level|thinking_level|effort)$/i.test(option.id)
  })
 }

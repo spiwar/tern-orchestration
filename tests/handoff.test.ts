@@ -117,7 +117,9 @@ test('captures ACP history from the tray and launches once in the source window'
  const b=await setup(),tray=await subscribe(b,'/tray/stream?pane=source'),window=await subscribe(b,'/window/stream?windowKey=source-window')
  const other:any[]=[]
  b.winSubs.set('other',new Set([event=>other.push(event)]))
- const pending=request(b,'/api/handoff',{agent:'handoff-test',pane:'source',window_key:'source-window',source_agent:'omp',model:'latest-model',effort:'high',mode:'read-only',placement:'split',next_step:'Verify the launch'})
+ await request(b,'/api/panes/source/mode',{mode:'read-only'})
+ const pending=callTool('handoff_session',{agent:'handoff-test',source_agent:'omp',model:'latest-model',effort:'high',mode:'full-access',placement:'split',next_step:'Verify the launch'},
+  {TERN_ORCH_BROKER:join(dir!,'broker.json'),TERN_PANE:'source',TERN_WINDOW_KEY:'source-window'})
  const capture=await tray('capture_transcript')
  await request(b,'/api/panes/source/transcript',{request_id:capture.requestId,turns:[{role:'user',text:'Captured from tray'}],cwd:dir,source_agent:'codex'})
  const launch=await window('launch_handoff')
@@ -126,10 +128,12 @@ test('captures ACP history from the tray and launches once in the source window'
  expect(launch.handoff.prompt).toContain('Captured from tray')
  expect(launch.handoff.prompt).toContain('Next step:\nVerify the launch')
  await answerLaunch(b,launch)
- const receipt=await (await pending).json()
+ const receipt=await pending
  expect(receipt).toMatchObject({launched:true,target_pane:'target',turns_included:1})
  expect(other.filter(event=>event.type==='launch_handoff'||event.type==='capture_transcript')).toEqual([])
- expect(b.store.handoff(receipt.handoff_id)).toMatchObject({sourceAgent:'codex',targetWindowKey:'destination'})
+ expect(b.store.handoff(receipt.handoff_id)).toMatchObject({sourceAgent:'codex',targetWindowKey:'destination',targetMode:'read-only'})
+ const delegated=await b.delegate({task:'Inherit the transferred mode',pane:'target'})
+ expect(b.store.worker(delegated.worker_id)?.mode).toBe('read-only')
  const unrelated=await request(b,'/api/handoff',{agent:'handoff-test',pane:'missing',window_key:'missing',cwd:dir})
  expect(await unrelated.json()).toMatchObject({launched:false})
  expect(other.filter(event=>event.type==='launch_handoff'||event.type==='capture_transcript')).toEqual([])

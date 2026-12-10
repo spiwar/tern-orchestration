@@ -3,10 +3,10 @@ import {join,dirname} from 'node:path'
 import {Store} from './db'
 import {compactWake,fallbackWake,workerPreamble} from './preamble'
 import {createWorktree,removeWorktree} from './worktree'
-import type {AgentCatalogEntry,DelegateInput,DispatchRecord,HandoffInput,HandoffTurn,ReportDoneInput,ToolEvent,ToolUpdate,TranscriptEntry,TrayWorkerSnapshot,WakeRecord,WorkerOutcome,WorkerRecord,WorkerView} from './types'
-import {now,rid} from './types'
+import type {AgentCatalogEntry,DelegateInput,DispatchRecord,HandoffInput,HandoffTurn,PermissionMode,ReportDoneInput,ToolEvent,ToolUpdate,TranscriptEntry,TrayWorkerSnapshot,WakeRecord,WorkerOutcome,WorkerRecord,WorkerView} from './types'
+import {normalizePermissionMode,now,rid} from './types'
 import {fileURLToPath} from 'node:url'
-import {AcpWorkerRuntime,commandInput,isAllowOption,permissionOptions,permissionResult,type RuntimeHooks,type RuntimeStartOptions} from './codex-runtime'
+import {AcpWorkerRuntime,commandInput,isAllowOption,permissionOptions,permissionResult,type RuntimeHooks,type RuntimeStartOptions} from './acp-runtime'
 import {discoverAgents,effortsForAgent,handoffAgents} from './agent-registry'
 import {matchCatalogModel,ModelUnavailableError,probeAgentCatalog,unavailableModel} from './agent-catalog'
 import {buildHandoffPacket,captureGitSnapshot} from './handoff'
@@ -76,6 +76,7 @@ export class Broker implements RuntimeHooks{
  private interrupting=new Set<string>()
  private finishes=new Map<string,Set<FinishListener>>()
  private transcriptCaptures=new Map<string,(x:{turns?:HandoffTurn[];cwd?:string;sourceAgent?:string})=>void>()
+ private paneModes=new Map<string,PermissionMode>()
  private handoffLaunches=new Map<string,(x:{ok:boolean;targetPane?:string;targetWindowKey?:string;error?:string})=>void>()
  private shutdown=new AbortController()
  private catalogProbes=new Map<string,Promise<void>>()
@@ -139,6 +140,13 @@ export class Broker implements RuntimeHooks{
     return json({ok:true})
    }
   }
+  const paneMode=p.match(/^\/api\/panes\/([^/]+)\/mode$/)
+  if(paneMode&&req.method==='POST'){
+   const mode=normalizePermissionMode((await body(req))?.mode)
+   if(!mode)return json({error:'invalid permission mode'},{status:400})
+   this.paneModes.set(decodeURIComponent(paneMode[1]),mode)
+   return json({ok:true})
+  }
   const pm=p.match(/^\/api\/panes\/([^/]+)\/transcript$/)
   if(pm&&req.method==='POST'){
    const b=await body(req)
@@ -200,6 +208,7 @@ export class Broker implements RuntimeHooks{
   return json({error:'not found'},{status:404})
  }
  windowEvent(x:any){
+  if(x.kind==='pane_closed'&&x.ev?.pane!=null)this.paneModes.delete(String(x.ev.pane))
   const ids=x.ev?.wake_ids??(x.ev?.wake_id?[x.ev.wake_id]:[])
   if(x.kind==='wake_delivered')for(const id of ids)this.store.markWake(id,'delivered',x.ev?.pane!=null?String(x.ev.pane):undefined)
   if(x.kind==='wake_failed')for(const id of ids)this.store.markWake(id,'cancelled')
@@ -275,7 +284,11 @@ export class Broker implements RuntimeHooks{
   }
   const workerId=rid('w');let cwd=input.cwd??process.cwd(),worktreePath:string|undefined,worktreeBranch:string|undefined
   if(input.isolation==='worktree'){worktreePath=await createWorktree(cwd,workerId);worktreeBranch=`tern-orch-${workerId}`;cwd=worktreePath}
-  const w=this.store.createWorker({id:workerId,name:shortName(input.task,input.name),windowKey:input.window_key??'',task:input.task,pane,cwd,agent,model,effort:input.effort,mode:input.mode??'full-access',status:'queued',worktreePath,worktreeBranch})
+  const requestedOverride=process.env.TERN_ORCH_WORKER_MODE
+  const override=normalizePermissionMode(requestedOverride)
+  const mode=(override===requestedOverride?override:undefined)
+   ??normalizePermissionMode(input.mode)??this.paneModes.get(pane)??'full-access'
+  const w=this.store.createWorker({id:workerId,name:shortName(input.task,input.name),windowKey:input.window_key??'',task:input.task,pane,cwd,agent,model,effort:input.effort,mode,status:'queued',worktreePath,worktreeBranch})
   const d=this.store.createDispatch({workerId:w.id,task:input.task,clientRequestId:input.client_request_id})
   if(input.wait){
    const result=await new Promise<FinishResult|undefined>(resolve=>{
@@ -705,13 +718,14 @@ export class Broker implements RuntimeHooks{
   if(this.closed)throw new Error('broker stopped')
   const handoffId=rid('h')
   const launch=[...this.winSubs.get(sourceWindowKey)??[]].at(-1)
+  const mode=normalizePermissionMode(input.mode)??this.paneModes.get(sourcePane)
   const packet=buildHandoffPacket({
    handoffId,dataDir:this.opts.dataDir,sourceAgent,targetAgent:target.id,cwd,
    rawTurns:captured.turns,workers,transferWorkers:transferWorkers&&!!launch,git,brief:input.brief,nextStep:input.next_step,
   })
   this.store.createHandoff({
    id:handoffId,sourcePane,sourceWindowKey,sourceAgent,
-   targetAgent:target.id,targetModel:input.model,targetEffort:input.effort,targetMode:input.mode,
+   targetAgent:target.id,targetModel:input.model,targetEffort:input.effort,targetMode:mode,
    placement,cwd,brief:input.brief,nextStep:input.next_step,
    transcriptPath:packet.transcriptPath,turnsIncluded:packet.turnsIncluded,
    turnsOmitted:packet.turnsOmitted,totalTurns:packet.totalTurns,
@@ -731,13 +745,16 @@ export class Broker implements RuntimeHooks{
    this.handoffLaunches.set(requestId,result=>{clearTimeout(timer);this.timers.delete(timer);resolve(result)})
    launch({
     type:'launch_handoff',requestId,
-    handoff:{id:handoffId,sourcePane,cwd,agent:target.id,model:input.model,effort:input.effort,mode:input.mode,placement,prompt:packet.prompt},
+    handoff:{id:handoffId,sourcePane,cwd,agent:target.id,model:input.model,effort:input.effort,mode,placement,prompt:packet.prompt},
    })
   })
   if(this.closed||!launched.ok||!launched.targetPane)throw new Error(launched.error||'failed to launch handoff target')
   let workersTransferred:string[]=[]
   const targetPane=launched.targetPane
   const targetWindowKey=launched.targetWindowKey??sourceWindowKey
+  if(mode&&sourcePane!==targetPane&&!this.paneModes.has(targetPane)){
+   this.paneModes.set(targetPane,target.id==='copilot'&&mode==='read-only'?'ask':mode)
+  }
   if(transferWorkers&&sourcePane&&sourcePane!==targetPane){
    const moved=this.store.transferPaneWorkers(sourcePane,targetPane,targetWindowKey)
    workersTransferred=moved.workerIds

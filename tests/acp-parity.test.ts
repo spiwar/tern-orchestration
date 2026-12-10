@@ -105,6 +105,20 @@ test('lazy configuration advertises and applies pending model and thought level'
  expect(b.store.worker(result.worker_id)).toMatchObject({executedModel:'gemini-4-hydrogen',executedEffort:'Low'})
 })
 
+test.each([
+ ['full-access','agent','on','off'],['auto','agent','auto','off'],['ask','agent','off','on'],['read-only','plan','off','on'],
+] as const)('Copilot %s selects the worker ACP mode and approval level before prompting',async (mode,acpMode,permission,initial)=>{
+ const {b,calls}=await setup({copilot:{PARITY_PERMISSIONS:initial}})
+ const delegated=await b.delegate({agent:'copilot',mode,task:'Check approval settings',wait:true})
+ expect(delegated.result?.status).toBe('done')
+ const selections=calls('copilot').filter(call=>call.method==='session/set_config_option'||call.method==='session/prompt')
+ expect(selections).toEqual([
+  expect.objectContaining({method:'session/set_config_option',params:{sessionId:'parity-session',configId:'mode',value:`https://agentclientprotocol.com/protocol/session-modes#${acpMode}`}}),
+  expect.objectContaining({method:'session/set_config_option',params:{sessionId:'parity-session',configId:'allow_all',value:permission}}),
+  expect.objectContaining({method:'session/prompt'}),
+ ])
+})
+
 test.each(['agy','copilot'])('%s stores plan, diffs, normalized tools, mode and compaction, then clears the plan',async agent=>{
  const {b,calls}=await setup()
  const sessionReady=spyOn(b,'sessionReady')

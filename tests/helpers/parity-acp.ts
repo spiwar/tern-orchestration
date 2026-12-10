@@ -9,6 +9,10 @@ const modes=[{id:uri+'agent'},{id:uri+'plan'}]
 const configOptions=[
  {id:'engine',category:'model',currentValue:'default-model',options:[{options:[{value:vendorModel,name:agent==='agy'?'Gemini 4 Hydrogen':vendorModel},{value:'default-model'}]}]},
  {id:'reasoning_depth',category:'thinking',currentValue:'High',options:[{value:'Low'},{value:'High'}]},
+ ...(process.env.PARITY_PERMISSIONS?[
+  {id:'mode',category:'mode',currentValue:uri+'agent',options:modes.map(mode=>({value:mode.id}))},
+  {id:'allow_all',category:'permissions',currentValue:process.env.PARITY_PERMISSIONS,options:['off','auto','on'].map(value=>({value}))},
+ ]:[]),
 ]
 const selected=new Map<string,string>()
 const options=()=>configOptions.map(option=>({...option,currentValue:selected.get(option.id)??option.currentValue}))

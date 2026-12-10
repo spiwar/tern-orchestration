@@ -3,7 +3,7 @@ import {TspProxy,acpChildEnv,apc,createInjectionWriter,readFoldWorkSetting,strip
 import {defaultSettingsPath,ternSettingsPath} from '../src/cli'
 import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
-import {join} from 'node:path'
+import {delimiter,join} from 'node:path'
 import type {TrayWorkerSnapshot,WorkerView} from '../src/types'
 
 test('stripShimsFromPath removes Windows shim entries while preserving the remaining PATH',()=>{
@@ -47,6 +47,46 @@ function setup(workers=[w('b','running'),w('a','failed')],workerView?:(id:string
 }
 const frameOps=(frame:string|Uint8Array)=>JSON.parse(Buffer.from(frame).toString().slice(8,-2)).ops as any[]
 const acpOps=(proxy:TspProxy,s:number,ops:any[])=>frameOps(proxy.output(Buffer.from(apc('f',{sf:'acp',s,ops}))))
+
+test('reports ACP mode changes from dock props, spans and descendant text',()=>{
+ const modes:string[]=[]
+ const p=new TspProxy({workers:()=>[],action(){},modeChanged:mode=>modes.push(mode)},()=>{})
+ const pill='mode',label='mode.label'
+ acpOps(p,1,[['add','dock','root',null,{id:'dock',k:'col',c:[
+  {id:pill,k:'button',p:{role:'omp.composer.mode'},c:[{id:label,k:'text',p:{text:'Full access'}}]},
+ ]}]])
+ acpOps(p,2,[['text',label,'replace','Auto review']])
+ acpOps(p,3,[['set',label,{label:'Plan mode'}]])
+ acpOps(p,4,[['set',label,{spans:[{t:'Ask for '},{t:'approval'}]}]])
+ acpOps(p,5,[['set',label,{text:'Default'}]])
+ acpOps(p,6,[['text',label,'replace','Auto']])
+ acpOps(p,7,[['text',label,'replace','Workspace write']])
+ acpOps(p,8,[['set',label,{text:'Bypass permissions'}]])
+ acpOps(p,9,[['set',label,{text:'Read-only'}]])
+ acpOps(p,10,[['set',label,{text:'Manual'}]])
+ expect(modes).toEqual(['full-access','auto','read-only','ask','auto','full-access','read-only','ask'])
+ expect(p.coordinatorMode).toBe('ask')
+})
+
+test('only Copilot ACP receives the isolated Copilot shim directory',()=>{
+ const previous=process.env.TERN_COPILOT_BIN
+ process.env.TERN_COPILOT_BIN=process.execPath
+ try{
+  const shims=join(process.cwd(),'shims'),bridge=join(shims,'copilot-acp')
+  const env={PATH:[shims,bridge,process.cwd()].join(delimiter),TERN_PATH_PREPEND:[shims,bridge].join(delimiter)}
+  const copilot=acpChildEnv(env,shims,process.platform,'copilot')
+  expect(copilot.Path??copilot.PATH).toBe([bridge,process.cwd()].join(delimiter))
+  expect(copilot.TERN_ORCH_REAL_COPILOT).toBe(process.execPath)
+  expect(copilot.TERN_ORCH_COPILOT_PATH).toBe(process.cwd())
+  expect(copilot.TERN_PATH_PREPEND).toBe('')
+  const claude=acpChildEnv(env,shims,process.platform,'claude')
+  expect(claude.Path??claude.PATH).toBe(process.cwd())
+  expect(claude.TERN_ORCH_REAL_COPILOT).toBeUndefined()
+ }finally{
+  if(previous===undefined)delete process.env.TERN_COPILOT_BIN
+  else process.env.TERN_COPILOT_BIN=previous
+ }
+})
 const oscEvent=(event:object)=>Buffer.from('\x1b]877;tsp;e;'+JSON.stringify(event)+'\x1b\\')
 const oscAck=(s:number,sf='acp')=>oscEvent({ev:'ack',sf,s})
 const mappedAck=(p:TspProxy,s:number)=>{

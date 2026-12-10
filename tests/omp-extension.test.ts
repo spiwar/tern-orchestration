@@ -192,16 +192,18 @@ test('native tools, receipts, wake acknowledgement, and widget work with a live 
  const tool=mock.tools.get('delegate_task')
  expect(tool.parameters.properties).not.toHaveProperty('wait')
  expect(tool.parameters.properties).not.toHaveProperty('timeout_ms')
+ expect(tool.parameters.properties).not.toHaveProperty('mode')
+ expect(mock.tools.get('handoff_session').parameters.properties).not.toHaveProperty('mode')
  expect(tool.description).toContain('Delegate asynchronously to an external Tern ACP agent')
  expect(tool.description).toContain('return immediately so the user can keep chatting')
  expect(tool.description).toContain('Prefer native subagents when available')
  expect(mock.tools.get('list_agents').description).toContain('external Tern ACP agents')
- const delegated=await mock.call('delegate_task',{task:'Review changes',name:'Review',model:'test-model',pane:'ignored',cwd:'ignored',wait:true,timeout_ms:50})
+ const delegated=await mock.call('delegate_task',{task:'Review changes',name:'Review',model:'test-model',pane:'ignored',cwd:'ignored',wait:true,timeout_ms:50,mode:'read-only'})
  expect(delegated.details.result).toBeUndefined()
  expect(delegated.details.next).toContain('Completion will wake this chat automatically.')
  const {worker_id,dispatch_id}=delegated.details
  expect(broker.store.worker(worker_id)).toMatchObject({
-  pane:'native-pane',windowKey:'native-window',cwd:dir,agent:'codex',model:'test-model',
+  pane:'native-pane',windowKey:'native-window',cwd:dir,agent:'codex',model:'test-model',mode:'full-access',
  })
  expect(tool.renderCall({name:'Review',agent:'codex',model:'test-model'},{},{}).render(100)).toEqual(['Review · codex · test-model · delegating'])
  expect(tool.renderResult(delegated,{},{}).render(100)).toEqual(['Review · codex · test-model · running'])

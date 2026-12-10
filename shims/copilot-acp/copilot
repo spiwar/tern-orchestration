@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+: "${TERN_ORCH_REAL_COPILOT:?Missing real Copilot executable}"
+export PATH="${TERN_ORCH_COPILOT_PATH:-$PATH}"
+if [ "${TERN_ORCH_COPILOT_BRIDGED:-}" != 1 ]; then
+ for arg do
+  if [ "$arg" = --acp ]; then
+   export TERN_ORCH_COPILOT_BRIDGED=1
+   cli=${TERN_ORCH_CLI:-"$(dirname "$0")/../../src/cli.ts"}
+   exec "${TERN_ORCH_BUN:-bun}" run "$cli" copilot-acp-bridge -- "$TERN_ORCH_REAL_COPILOT" "$@"
+  fi
+ done
+fi
+exec "$TERN_ORCH_REAL_COPILOT" "$@"

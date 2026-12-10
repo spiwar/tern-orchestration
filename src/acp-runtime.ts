@@ -2,7 +2,7 @@ import {AcpClient} from './acp-client'
 import {acpInitialize,configOptions,matchCatalogModel,mergeSessionConfig,modeName,parseAgentCatalog,selectChoices,unavailableModel,type AcpSessionConfig,type ModelSuggestion} from './agent-catalog'
 import {resolveAgent} from './agent-registry'
 import type {AgentCatalogEntry,DispatchRecord,PermissionMode,PlanStep,ToolDiff,ToolUpdate,WorkerRecord} from './types'
-import {now} from './types'
+import {normalizePermissionMode,now} from './types'
 
 export interface RuntimeHooks{
  tool(workerId:string,e:Omit<ToolUpdate,'workerId'>):void
@@ -17,16 +17,27 @@ export interface RuntimeHooks{
  permission(worker:WorkerRecord,dispatch:DispatchRecord,request:any):Promise<any>
 }
 export interface RuntimeStartOptions{brokerJsonPath:string;cliPath:string;bunExe:string;settingsPath?:string;codexAcpPath?:string;command?:string[];catalog?:AgentCatalogEntry;priorContext?:string}
-function fullAccess(mode:PermissionMode){return mode==='full-access'||mode==='agent-full-access'}
+const candidatesByMode={
+ 'full-access':{
+  codex:['agent-full-access','full-access','bypassPermissions','approveAll'],
+  claude:['bypassPermissions','full-access','agent-full-access','approveAll'],
+  agy:['auto','full-access','default'],copilot:['agent'],
+  fallback:['full-access','bypassPermissions','agent-full-access','approveAll','auto'],
+ },
+ auto:{
+  codex:['agent','auto'],claude:['auto','acceptEdits','default'],
+  agy:['auto','accept-edits','default'],copilot:['agent'],fallback:['auto','agent','default'],
+ },
+ ask:{
+  codex:['workspace-write','agent','default'],claude:['default'],agy:['default'],copilot:['agent'],fallback:['default','agent'],
+ },
+ 'read-only':{
+  codex:['read-only','plan'],claude:['plan','read-only'],agy:['plan','read-only'],copilot:['plan'],fallback:['read-only','plan'],
+ },
+}
 function modeCandidates(mode:PermissionMode,agent:string){
- if(fullAccess(mode)){
-  if(agent==='codex')return ['agent-full-access','full-access','bypassPermissions','approveAll']
-  if(agent==='claude')return ['bypassPermissions','full-access','agent-full-access','approveAll']
-  return ['full-access','bypassPermissions','agent-full-access','approveAll']
- }
- if(mode==='read-only')return agent==='claude'?['plan','read-only']:['read-only','plan']
- if(agent==='codex')return ['agent','auto']
- return mode==='auto'?['auto','agent','default']:['agent','default','auto']
+ const candidates:Record<string,string[]>=candidatesByMode[normalizePermissionMode(mode)??'ask']
+ return Object.hasOwn(candidates,agent)?candidates[agent]:candidates.fallback
 }
 export function mapMode(mode:PermissionMode='full-access',agent='codex'){return modeCandidates(mode,agent.toLowerCase())[0]}
 
@@ -273,6 +284,7 @@ export class AcpWorkerRuntime{
   }
  }
  private async applyMode(agent:string){
+  const permissions=configOptions(this.config,'permissions').find(option=>option.id==='allow_all')??configOptions(this.config,'permissions')[0]
   const option=configOptions(this.config,'mode')[0]
   const available=option?selectChoices(option).map(choice=>choice.value):this.config.modes?.availableModes?.map(mode=>mode.id)
   for(const candidate of modeCandidates(this.worker.mode,agent)){
@@ -288,6 +300,12 @@ export class AcpWorkerRuntime{
     this.hooks.sessionReady?.(this.worker.id,{currentMode:modeName(selected)})
     break
    }catch{}
+  }
+  if(permissions){
+   const mode=normalizePermissionMode(this.worker.mode)
+   const value=mode==='full-access'?'on':mode==='auto'?'auto':'off'
+   const response=await this.client!.request('session/set_config_option',{sessionId:this.sessionId,configId:permissions.id,value})
+   this.config=mergeSessionConfig(this.config,response)
   }
  }
  private notification(m:any){
@@ -405,7 +423,7 @@ export class AcpWorkerRuntime{
    const correlatedTitle=toolCall?.title||(toolCallId?this.toolTitles.get(toolCallId):undefined)
    const title=correlatedTitle??this.lastToolTitle
    const result=typeof toolCallId==='string'&&toolCallId.startsWith('interaction_')?await this.interaction(m,title)
-    :fullAccess(this.worker.mode)||isOrchestrationTool(correlatedTitle??'',m.params)
+    :normalizePermissionMode(this.worker.mode)==='full-access'||isOrchestrationTool(correlatedTitle??'',m.params)
     ?permissionResult(permissionOptions(m).find(isAllowOption)?.id)
     :await this.hooks.permission(this.worker,{id:this.currentDispatch}as DispatchRecord,
      !toolCall?.title&&title?{...m,params:{...m.params,toolCall:{...toolCall,title}}}:m)
@@ -419,4 +437,3 @@ export class AcpWorkerRuntime{
  async stop(){await this.cancel();await this.client?.stop()}
 }
 
-export class CodexRuntime extends AcpWorkerRuntime{}

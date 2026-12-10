@@ -1,6 +1,16 @@
 export type WorkerStatus='queued'|'running'|'done'|'failed'|'stopped';
 export type WorkerOutcome='done'|'failed'|'stopped';
-export type PermissionMode='full-access'|'agent-full-access'|'auto'|'agent'|'read-only';
+export type NormalizedPermissionMode='full-access'|'auto'|'ask'|'read-only';
+export type PermissionMode=NormalizedPermissionMode|'agent-full-access'|'agent';
+export function normalizePermissionMode(mode:PermissionMode):NormalizedPermissionMode
+export function normalizePermissionMode(mode:unknown):NormalizedPermissionMode|undefined
+export function normalizePermissionMode(mode:unknown):NormalizedPermissionMode|undefined{
+ switch(mode){
+  case 'full-access':case 'agent-full-access':return 'full-access'
+  case 'auto':case 'read-only':return mode
+  case 'ask':case 'agent':return 'ask'
+ }
+}
 export type CatalogModel={id:string;name?:string}
 export type AgentCatalogEntry={agentId:string;models:CatalogModel[];efforts:string[];modes:string[];capabilities:{loadSession?:boolean;fork?:boolean};updatedAt:number}
 export type PlanStep={content:string;status:'pending'|'in_progress'|'completed';priority?:string}

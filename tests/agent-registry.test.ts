@@ -97,8 +97,11 @@ test('delegates to a custom ACP agent and lists it through status and MCP',async
  const broker = await createBroker({dataDir:dir,settingsPath})
  try {
   const mcpEnv = {TERN_ORCH_BROKER:join(dir,'broker.json')}
+  await broker.fetch(new Request(broker.url+'/api/panes/test/mode',{
+   method:'POST',headers:{authorization:`Bearer ${broker.token}`},body:JSON.stringify({mode:'read-only'}),
+  }))
   const result = await callTool('delegate_task',{
-   agent:custom.id,task:'complete the mock task',pane:'test',mode:'read-only',model:'mock-model',effort:'high',wait:true,timeout_ms:2000,
+   agent:custom.id,task:'complete the mock task',pane:'test',model:'mock-model',effort:'high',wait:true,timeout_ms:2000,
   },mcpEnv)
   expect(result.result).toMatchObject({status:'done',summary:'Finished prompt 1.'})
   expect(broker.readWorker(result.worker_id)).toMatchObject({agent:custom.id})

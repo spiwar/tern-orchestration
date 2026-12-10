@@ -139,6 +139,12 @@ local function capture_transcript(x, cx)
 		request_id = x.requestId, turns = turns, cwd = cwd, source_agent = source,
 	})
 end
+local handoff_modes = {
+	codex = {["full-access"] = "agent-full-access", auto = "agent", ["read-only"] = "read-only", ask = "workspace-write"},
+	claude = {["full-access"] = "bypassPermissions", auto = "auto", ["read-only"] = "plan", ask = "default"},
+	agy = {["full-access"] = "auto", auto = "auto", ["read-only"] = "plan", ask = "default"},
+	copilot = {["full-access"] = "copilot:full-access", auto = "copilot:auto", ["read-only"] = "copilot:ask", ask = "copilot:ask"},
+}
 local function handoff_command(h)
 	local function quote(arg)
 		return "'" .. string.gsub(arg, "'", tern.runtime.os == "windows" and "''" or "'\\''") .. "'"
@@ -153,7 +159,8 @@ local function handoff_command(h)
 		if text_value(h.model) then table.insert(parts, "--model"); table.insert(parts, quote(h.model)) end
 		if text_value(h.mode) then
 			table.insert(parts, "--mode")
-			table.insert(parts, quote(string.lower(h.agent) == "codex" and h.mode == "full-access" and "agent-full-access" or h.mode))
+			local modes = handoff_modes[string.lower(h.agent)]
+			table.insert(parts, quote(modes and modes[h.mode] or h.mode))
 		end
 		if text_value(h.effort) then table.insert(parts, "--orch-effort"); table.insert(parts, quote(h.effort)) end
 	end

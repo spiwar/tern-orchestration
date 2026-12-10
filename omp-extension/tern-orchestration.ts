@@ -122,7 +122,6 @@ export default function (pi:any){
  const optional=Type.Optional
  const choice=(values:string[],description:string)=>Type.Union(values.map(value=>Type.Literal(value)),{description})
  const object=(properties:Record<string,unknown>)=>Type.Object(properties,{additionalProperties:false})
- const mode=()=>choice(['full-access','auto','agent','read-only'],'Worker permission mode. Defaults to full-access.')
  const workerId=text('Worker ID')
  const task=text('Task for the worker')
  const question={
@@ -157,11 +156,10 @@ export default function (pi:any){
  register('delegate_task','Delegate task','Delegate asynchronously to an external Tern ACP agent and return immediately so the user can keep chatting. Completions wake this chat automatically. Prefer native subagents when available, unless the user asks for a specific external agent or provider, a model not offered natively, or Tern orchestration.',object({
   task,name:optional(text('Short worker name')),agent:optional(text('Tern ACP agent ID')),
   model:optional(text('Model advertised by list_agents')),effort:optional(text('Reasoning effort advertised by list_agents')),
-  mode:optional(mode()),
   isolation:optional(choice(['current','worktree'],'Run in the current directory or an isolated git worktree.')),
   client_request_id:optional(text('Idempotency key for safe retries')),
  }), async(args,ctx,signal)=>{
-  const result=await api('/api/delegate?worker=1',{...args,...scope,cwd:ctx.cwd||process.cwd(),wait:false},signal)
+  const result=await api('/api/delegate?worker=1',{...args,mode:undefined,...scope,cwd:ctx.cwd||process.cwd(),wait:false},signal)
   if(!result.result&&!result.error)result.next='End your turn so the user can keep chatting. Completion will wake this chat automatically.'
   return result
  },{
@@ -202,11 +200,11 @@ export default function (pi:any){
 
  register('handoff_session','Hand off session','Open a new Tern agent session with this chat’s context and optionally transfer workers.',object({
   agent:text('Target Tern agent, including omp'),
-  model:optional(text('Target model ID')),effort:optional(text('Target reasoning effort')),mode:optional(mode()),
+  model:optional(text('Target model ID')),effort:optional(text('Target reasoning effort')),
   placement:optional(choice(['tab','split'],'Open the target in a tab or split.')),
   brief:optional(text('Concise notes to include before the transcript')),next_step:optional(text('What the target should do next')),
   transfer_workers:optional(Type.Boolean({description:'Move active and recent workers to the new pane. Defaults to true.'})),
- }), (args,ctx,signal)=>api('/api/handoff',{...args,...scope,cwd:ctx.cwd||process.cwd(),source_agent:'omp'},signal))
+ }), (args,ctx,signal)=>api('/api/handoff',{...args,mode:undefined,...scope,cwd:ctx.cwd||process.cwd(),source_agent:'omp'},signal))
 
  register('read_handoff','Read handoff','Read a page of a saved handoff transcript.',object({
   handoff_id:text('Handoff ID from the Tern Handoff header'),offset,

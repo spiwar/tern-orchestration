@@ -14,7 +14,7 @@ export interface AgentSpec {
  detail?: string
 }
 
-interface DiscoveryOptions {settingsPath?: string; localAppData?: string}
+interface DiscoveryOptions {settingsPath?: string; localAppData?: string; path?: string}
 
 const windows = process.platform === 'win32'
 const shimDir = fileURLToPath(new URL('../shims', import.meta.url))
@@ -34,9 +34,10 @@ function pathKey(path: string) {
  return windows ? absolute.toLowerCase() : absolute
 }
 
-function executable(command: string) {
- const PATH = (process.env.PATH ?? '').split(delimiter)
-  .filter(dir => pathKey(dir.replace(/^"|"$/g, '')) !== pathKey(shimDir)).join(delimiter)
+function executable(command: string,path=process.env.PATH??'') {
+ const shimPaths=[shimDir,join(shimDir,'copilot-acp')].map(pathKey)
+ const PATH = path.split(delimiter)
+  .filter(dir => !shimPaths.includes(pathKey(dir.replace(/^"|"$/g, '')))).join(delimiter)
  return Bun.which(command, {PATH}) ?? undefined
 }
 
@@ -78,9 +79,9 @@ export function discoverAgents(opts: DiscoveryOptions = {}): AgentSpec[] {
   const detail = !isFile(script) ? `ACP entry point not found: ${script}` : undefined
   return {id, name, source: 'builtin', command: launcher, args: [script], ready: !detail, detail}
  }
- const copilot = process.env.TERN_COPILOT_BIN || executable('copilot')
+ const copilot = process.env.TERN_COPILOT_BIN || executable('copilot',opts.path)
   || (windows ? join(localAppData, 'Programs', 'Microsoft VS Code', 'bin', 'copilot-shim', 'copilot.exe') : 'copilot')
- const copilotReady = !!executable(copilot)
+ const copilotReady = !!executable(copilot,opts.path)
  const agy = process.env.TERN_AGY_BIN || executable('agy')
   || (windows ? join(localAppData, 'agy', 'bin', 'agy.exe') : 'agy')
  const agyReady = !!executable(agy)

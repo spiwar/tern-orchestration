@@ -9,6 +9,11 @@ test('worker exposes exactly three worker tools',()=>{
  expect(roleFor({TERN_ORCH_WORKER_ID:'w'})).toBe('worker')
  expect(toolsFor('worker').map(x=>x.name)).toEqual(['report_done','ask_coordinator','report_progress'])
 })
+test('coordinator tool schemas leave ACP permissions to the pane',()=>{
+ const tools=toolsFor('coordinator')
+ for(const name of ['delegate_task','handoff_session'])expect(tools.find(tool=>tool.name===name)?.inputSchema.properties).not.toHaveProperty('mode')
+ expect(tools.find(tool=>tool.name==='send_to_worker')?.inputSchema.properties).toHaveProperty('mode')
+})
 test('role scoping rejects cross-role tools before any broker call',async()=>{
  await expect(callTool('delegate_task',{}, {TERN_ORCH_WORKER_ID:'w'} as any)).rejects.toThrow('not available')
  await expect(callTool('report_done',{}, {} as any)).rejects.toThrow('not available')

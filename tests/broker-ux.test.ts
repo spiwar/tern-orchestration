@@ -4,7 +4,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {Broker} from '../src/broker'
-import {mapMode} from '../src/codex-runtime'
+import {mapMode} from '../src/acp-runtime'
 import {callTool,schemas,type McpEnv} from '../src/mcp-server'
 import {compactWake} from '../src/preamble'
 
@@ -136,21 +136,39 @@ test('compact wakes keep a 900-character summary and truncate only at a word bou
  expect(compactWake({...wake,summary:'x'.repeat(901)})).toBe(prefix+'…'+hint)
 })
 
-test('delegate_task defaults to full access and preserves explicit modes',async()=>{
+test('delegate_task inherits live mode, with internal mode and environment overrides',async()=>{
  const {b,env}=await setup()
- const result=await callTool('delegate_task',{task:'Implement the fix'},env)
- expect(b.store.worker(result.worker_id)?.mode).toBe('full-access')
- expect(mapMode()).toBe('agent-full-access')
- expect(schemas.delegate_task.properties.mode.default).toBe('full-access')
- for(const mode of ['auto','agent','read-only'] as const){
-  const result=await callTool('delegate_task',{task:'Inspect permissions',mode},env)
-  expect(b.store.worker(result.worker_id)?.mode).toBe(mode)
+ const previous=process.env.TERN_ORCH_WORKER_MODE
+ const pane='mode/pane',task='Inspect permissions'
+ const post=(path:string,body:unknown)=>b.fetch(new Request(b.url+path,{
+  method:'POST',headers:{authorization:`Bearer ${b.token}`},body:JSON.stringify(body),
+ }))
+ const mode=(result:{worker_id:string})=>b.store.worker(result.worker_id)?.mode
+ try{
+  delete process.env.TERN_ORCH_WORKER_MODE
+  expect(mode(await callTool('delegate_task',{task,pane},env))).toBe('full-access')
+  expect(mapMode()).toBe('agent-full-access')
+  expect(schemas.delegate_task.properties).not.toHaveProperty('mode')
+  expect((await post('/api/panes/mode%2Fpane/mode',{mode:'auto'})).status).toBe(200)
+  expect((await post('/api/panes/mode%2Fpane/mode',{mode:'invalid'})).status).toBe(400)
+  expect(mode(await callTool('delegate_task',{task,pane,mode:'full-access'},env))).toBe('auto')
+  expect(mode(await b.delegate({task,pane,mode:'agent'}))).toBe('ask')
+  process.env.TERN_ORCH_WORKER_MODE='read-only'
+  expect(mode(await b.delegate({task,pane,mode:'full-access'}))).toBe('read-only')
+  process.env.TERN_ORCH_WORKER_MODE='agent-full-access'
+  expect(mode(await b.delegate({task,pane}))).toBe('auto')
+  await post('/window/event',{kind:'pane_closed',ev:{pane}})
+  expect(mode(await b.delegate({task,pane}))).toBe('full-access')
+ }finally{
+  if(previous===undefined)delete process.env.TERN_ORCH_WORKER_MODE
+  else process.env.TERN_ORCH_WORKER_MODE=previous
  }
 })
 
 test('interactive ACP permission wakes show the tool and resolve with real option IDs',async()=>{
  const {b,env}=await setup()
- const {worker_id,dispatch_id}=await callTool('delegate_task',{task:'Fix a file',mode:'auto'},env)
+ await b.fetch(new Request(b.url+'/api/panes/permissions/mode',{method:'POST',headers:{authorization:`Bearer ${b.token}`},body:JSON.stringify({mode:'auto'})}))
+ const {worker_id,dispatch_id}=await callTool('delegate_task',{task:'Fix a file',pane:'permissions'},env)
  const worker=b.store.worker(worker_id)!,dispatch=b.store.dispatch(dispatch_id)!
  const request={
   method:'session/request_permission',
@@ -299,7 +317,7 @@ test('fallback wake and tray summary use the conclusion and reading cancels the 
 
 test('report_done accepts succeeded and the follow-up preamble names the current dispatch',async()=>{
  const {b,env,prompts}=await setup()
- const {worker_id,dispatch_id}=await callTool('delegate_task',{task:'Inspect',mode:'read-only'},env)
+ const {worker_id,dispatch_id}=await b.delegate({task:'Inspect',mode:'read-only',window_key:env.TERN_WINDOW_KEY})
  const workerEnv={...env,TERN_ORCH_WORKER_ID:worker_id,TERN_ORCH_DISPATCH_ID:dispatch_id}
  const report={outcome:'succeeded',subject:'Complete',summary:'Inspection complete.'}
  expect(schemas.report_done.properties.outcome.enum).toContain('succeeded')
