@@ -29,7 +29,7 @@ interface Context {
  cwd?:string
  isIdle():boolean
  ui:{
-  setWidget(id:string,lines:string[]|undefined):void
+  setWidget(id:string,lines:string[]|undefined,options:{placement:'belowEditor'}):void
   notify(message:string,level:'info'):void
  }
 }
@@ -53,8 +53,8 @@ function oneLine(text:string,limit=140){
  return characters.length>limit?characters.slice(0,limit-1).join('')+'…':line
 }
 
-function component(text:string){
- const line=oneLine(text)
+function component(text:string,limit=140){
+ const line=oneLine(text,limit)
  return {render:()=>[line],invalidate(){},isTranscriptBlockCompact:()=>true}
 }
 
@@ -98,6 +98,7 @@ export default function (pi:any){
  const windowKey=process.env.TERN_WINDOW_KEY||''
  const brokerPath=process.env.TERN_ORCH_BROKER||defaultBrokerPath()
  if(!readBroker(brokerPath))return
+ const wrapped=process.env.TERN_ORCH_TSP_WRAPPED==='1'
 
  async function api(path:string,payload?:unknown,signal?:AbortSignal){
   const broker=readBroker(brokerPath)
@@ -169,9 +170,11 @@ export default function (pi:any){
   renderCall:(args:Record<string,any>={})=>component(workerLabel({
    name:oneLine(args.name??args.task??'Worker',24),agent:args.agent??'auto',model:args.model,status:'delegating',
   })),
-  renderResult:(result:{details?:{worker?:Worker};content?:{text?:string}[]})=>component(
-   result.details?.worker?workerLabel(result.details.worker):result.content?.[0]?.text??'Delegating worker',
-  ),
+  renderResult:(result:{details?:{worker_id?:string;worker?:Worker};content?:{text?:string}[]})=>{
+   const {worker_id,worker}=result.details??{}
+   if(wrapped&&worker_id)return component(`delegate_task worker_id=${worker_id}`)
+   return component(worker?workerLabel(worker):result.content?.[0]?.text??'Delegating worker')
+  },
  })
 
  register('send_to_worker','Send to worker','Send a follow-up task to an existing worker.',object({
@@ -217,7 +220,10 @@ export default function (pi:any){
  let workers:Worker[]=[]
  let stopSession:(()=>void)|undefined
 
- pi.registerMessageRenderer(receiptType,(message:{content:string;details?:Receipt})=>component(receiptLine(message)))
+ pi.registerMessageRenderer(receiptType,(message:{content:string;details?:Receipt})=>{
+  if(wrapped&&/^Worker w_[a-f0-9]+ /.test(message.content))return component('[tern-orch-receipt] '+message.content,1200)
+  return component(receiptLine(message))
+ })
  pi.registerCommand('workers',{
   description:'Show current Tern workers',
   handler(_args:string,ctx:Context){
@@ -238,8 +244,9 @@ export default function (pi:any){
 
   function setWorkers(list:Worker[]){
    workers=list
+   if(wrapped)return
    const lines=currentWorkers(workers).map(worker=>oneLine(workerLabel(worker)+' · '+toolCount(worker.toolCount)))
-   ctx.ui.setWidget(extensionId,lines.length?lines:undefined)
+   ctx.ui.setWidget(extensionId,lines.length?lines:undefined,{placement:'belowEditor'})
   }
 
   function acknowledge(id:string){

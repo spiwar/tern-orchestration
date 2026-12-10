@@ -63,6 +63,161 @@ const composerMount=['add','dock.composer','dock',null,{id:'dock.composer',c:[{i
 const workerId='w_0123456789abcdef'
 const delegation=(id:string,c:any[]=[],k='tool')=>({id,k,p:{title:'call_mcp_tool',target:'ServerName="tern-orchestration", ToolName="delegate_task"'},c})
 const resultNode=(id:string,text:string)=>({id,k:'md',p:{text}})
+const ompSurface='s:9'
+const ompComposer='dock/composer',ompEditor=ompComposer+'/0',ompLine=ompEditor+'/line',ompBar=ompEditor+'/bar',ompInput=ompLine+'/input'
+const ompMount=[
+ ['add','main',ompSurface,null,{id:'main',k:'col'}],
+ ['add','dock',ompSurface,null,{id:'dock',k:'col'}],
+ ['add',ompComposer,'dock',null,{id:ompComposer,k:'col',c:[
+  {id:ompEditor,k:'col',p:{role:'omp.editor'},c:[
+   {id:ompLine,k:'row',p:{role:'omp.composer.line'},c:[{id:ompInput,k:'editor',p:{sendable:false}}]},
+   {id:ompBar,k:'row',p:{role:'omp.composer.bar'}},
+   {id:ompEditor+'/chips',k:'row',p:{role:'omp.composer.chips',hidden:true}},
+  ]},
+ ]}],
+ ['add','dock/3~1','dock',ompComposer,{id:'dock/3~1',k:'col',p:{role:'omp.tray',hidden:true}}],
+ ['add','dock/0','dock','dock/3~1',{id:'dock/0',k:'row',p:{role:'omp.hud'},c:[
+  {id:'dock/0/activity',k:'row',p:{role:'omp.hud.activity'}},
+ ]}],
+]
+const ompOpen=(p:TspProxy)=>p.output(Buffer.from(apc('o',{id:ompSurface,mode:'inline',title:'omp',role:'omp.session'})))
+const ompOps=(p:TspProxy,s:number,ops:any[])=>frameOps(p.output(Buffer.from(apc('f',{sf:ompSurface,s,ops}))))
+const ompEvent=(event:object)=>oscEvent({sf:ompSurface,...event})
+const ompAction=(act:string,id='dock/3~1')=>ompEvent({ev:'act',id,act})
+
+test('native omp chunked frames discover the composer, tray and HUD on their own surface',()=>{
+ const frames:string[]=[]
+ const p=new TspProxy({workers:()=>[w('w_123','running')],action:()=>{}},frame=>frames.push(frame))
+ ompOpen(p)
+ const body=Buffer.from(JSON.stringify({sf:ompSurface,s:1,ops:ompMount}))
+ const [first,last]=childChunks('f','native',body,body.length-50)
+ expect(p.output(first)).toHaveLength(0)
+ expect(frames).toEqual([])
+ expect(tspFrameBody(Buffer.from(p.output(last)).toString())).toMatchObject({sf:ompSurface,s:1,ops:ompMount})
+ expect(frames[0]).toContain(`"sf":"${ompSurface}","name":"orch-avatars"`)
+ expect(tspFrameBody(frames[1])).toMatchObject({sf:ompSurface,s:2})
+ expect(frameOps(frames[1])).toHaveLength(1)
+ expect(frameOps(frames[1])[0].slice(0,4)).toEqual(['add','orch.tray','dock','dock/3~1'])
+ const ack=p.input(oscAck(2,ompSurface))
+ expect(Buffer.from(ack)).toEqual(oscAck(1,ompSurface))
+ const other=oscAck(2,'s:10')
+ expect(Buffer.from(p.input(other))).toEqual(other)
+ expect(p.input(oscAck(2,ompSurface))).toHaveLength(0)
+ ompOps(p,2,[['set','dock/0/activity',{role:null}]])
+ expect(frameOps(frames.at(-1)!)[0].slice(0,4)).toEqual(['add','orch.hud.activity','dock','orch.tray'])
+ ompOps(p,3,[['set','dock/0/activity',{role:'omp.hud.activity'}]])
+ expect(frameOps(frames.at(-1)!)).toEqual([['del','orch.hud.activity']])
+ const separate=apc('f',{sf:'s:10',s:1,ops:[['del','dock']]})
+ expect(Buffer.from(p.output(Buffer.from(separate))).toString()).toBe(separate)
+ ompOps(p,4,[
+  ['add','replacement','dock',null,{id:'replacement',k:'col'}],
+  ['set','replacement',{role:'omp.composer'}],
+  ['del','dock/3~1'],
+ ])
+ expect(frameOps(frames.at(-1)!)).toContainEqual(['move','orch.tray','dock','replacement'])
+})
+
+test('native omp worker and workplane actions pass through while external worker actions are local',()=>{
+ const id='w_123'
+ const {p,injected,actions}=setup([w(id,'running')])
+ ompOpen(p)
+ ompOps(p,1,ompMount)
+ for(const act of ['tray.open=subagent-1','tray.peek=subagent-1','tray.stop=subagent-1','tray.dismiss=subagent-1',
+  'tray.kill=subagent-1','tray.thread=subagent-1','agent.steer=subagent-1','fleet.tape','fleet.open=subagent-1','tray.peek=']){
+  const event=ompAction(act)
+  expect(Buffer.from(p.input(event))).toEqual(event)
+ }
+ expect(actions).toEqual([])
+ expect(p.input(ompAction('tray.peek='+id))).toHaveLength(0)
+ expect(injected.at(-1)).toContain('orch.tray.peek.dismiss')
+ expect(p.input(ompAction('tray.peek='))).toHaveLength(0)
+ expect(p.input(ompAction('tray.stop='+id))).toHaveLength(0)
+ expect(actions).toEqual([['tray.stop',id]])
+ expect(p.input(ompAction('fleet.tape','orch.test'))).toHaveLength(0)
+ expect(p.input(ompAction('fleet.tape=off'))).toHaveLength(0)
+ expect(p.input(ompAction('tray.open='+id))).toHaveLength(0)
+ expect(frameOps(injected.at(-1)!)).toContainEqual(['focus','orch.worker.input'])
+ p.output(Buffer.from(apc('o',{id:'s:10',mode:'screen',role:'omp.app.workplanes'})))
+ const workplane=oscEvent({sf:'s:10',ev:'act',act:'tray.open=w_123',id:'main/1'})
+ expect(Buffer.from(p.input(workplane))).toEqual(workplane)
+ expect(Buffer.from(p.input(Buffer.from('q'))).toString()).toBe('q')
+ p.output(Buffer.from(apc('x',{id:'s:10'})))
+ expect(p.input(Buffer.from('worker draft'))).toHaveLength(0)
+})
+
+test('native omp worker chat keeps edits, paste, undo, send and Escape local and restores its editor',()=>{
+ const id='w_123'
+ const {p,injected,sent,actions,workers}=setup([w(id,'running')])
+ ompOpen(p)
+ ompOps(p,1,[...ompMount,userPrompt('main/3','A human prompt')])
+ expect(p.input(ompAction('tray.open='+id))).toHaveLength(0)
+ const opened=frameOps(injected.at(-1)!)
+ expect(opened.find(op=>op[0]==='add'&&op[1]==='orch.worker.line')?.slice(2,4)).toEqual([ompComposer,null])
+ for(const node of [ompEditor,ompLine,ompBar,'main/3'])expect(opened).toContainEqual(['set',node,{hidden:true}])
+ expect(ompOps(p,2,[['focus',ompInput],['set',ompLine,{hidden:false}]])).toEqual([
+  ['set',ompLine,{hidden:false}],['set',ompLine,{hidden:true}],
+ ])
+ expect(p.input(ompEvent({ev:'edit',id:ompInput,from:0,to:0,text:'stale',cursor:5}))).toHaveLength(0)
+ expect(p.input(ompEvent({ev:'send',id:ompInput,text:'stale'}))).toHaveLength(0)
+ expect(p.input(ompEvent({ev:'edit',id:'orch.worker.input',from:0,to:0,text:'hello',cursor:5}))).toHaveLength(0)
+ expect(p.input(Buffer.from('\x1b[200~ world\x1b[201~'))).toHaveLength(0)
+ expect(p.input(ompEvent({ev:'undo',id:'orch.worker.input'}))).toHaveLength(0)
+ expect(frameOps(injected.at(-1)!)).toEqual([['set','orch.worker.input',{text:'hello',cursor:5}]])
+ expect(p.input(Buffer.from('\r'))).toHaveLength(0)
+ expect(sent).toEqual([[id,'hello','interrupt']])
+ expect(p.input(Buffer.from('\x1b'))).toHaveLength(0)
+ expect(actions).toEqual([['tray.stop',id]])
+ workers[0].status='done';p.workersUpdated()
+ expect(p.input(Buffer.from('\x1b'))).toHaveLength(0)
+ const exited=frameOps(injected.at(-1)!)
+ expect(exited).toContainEqual(['set','main/3',{hidden:false}])
+ expect(exited).toContainEqual(['set',ompLine,{hidden:false}])
+ expect(exited.some(op=>op[1]===ompEditor+'/chips')).toBe(false)
+ expect(exited).toContainEqual(['focus',ompInput])
+ expect(p.input(ompAction('tray.open='+id))).toHaveLength(0)
+ expect(p.input(ompAction('orch.exit_worker','orch.composer.main'))).toHaveLength(0)
+ expect(frameOps(injected.at(-1)!)).toContainEqual(['focus',ompInput])
+ const nativeEdit=ompEvent({ev:'edit',id:ompInput,from:0,to:0,text:'main',cursor:4})
+ expect(Buffer.from(p.input(nativeEdit))).toEqual(nativeEdit)
+})
+
+test('native omp retains Fold work and upgrades only delegation tools and marked receipts',()=>{
+ const id='w_123'
+ const {p,injected,workers}=setup([],undefined,()=>true)
+ ompOpen(p)
+ const nativeTool=['add','main/4','main',null,{id:'main/4',k:'tool',p:{
+  name:'task',role:'omp.tool.task',collapsed:false,preview:{lines:10},
+ }}]
+ expect(ompOps(p,1,[...ompMount,nativeTool])).toContainEqual(nativeTool)
+ const fold=['set','main/4',{collapsed:false,preview:{lines:2}}]
+ expect(ompOps(p,2,[fold])).toEqual([fold])
+ const before=injected.length
+ p.setFoldTools(false);p.setFoldTools(true)
+ expect(injected).toHaveLength(before)
+ workers.push({...w(id,'running'),summary:'Checked the result.'})
+ p.workersUpdated()
+ const inline='orch.agent.wrap.'+id
+ expect(frameOps(injected.at(-1)!).find(op=>op[0]==='add'&&op[1]===inline)?.slice(0,4)).toEqual(['add',inline,'main',null])
+ const wake=`Worker ${id} done: Review complete. Checked the result.`
+ const prompt=userPrompt('main/5',wake)
+ const delegate=['add','main/6','main',null,{id:'main/6',k:'tool',p:{name:'delegate_task',role:'omp.tool.delegate_task'},c:[
+  {id:'main/6/0',k:'rows',p:{lines:[`delegate_task worker_id=${id}`]}},
+ ]}]
+ const receipt=['add','main/7','main',null,{id:'main/7',k:'col',p:{role:'omp.custom'},c:[
+  {id:'main/7/0',k:'rows',p:{lines:['[tern-orch-receipt] '+wake]}},
+ ]}]
+ const updated=ompOps(p,3,[prompt,delegate,receipt])
+ expect(updated.some(op=>op[0]==='set'&&op[1]==='main/5')).toBe(false)
+ expect(updated).toContainEqual(['set','main/6',{hidden:true}])
+ expect(updated).toContainEqual(['move',inline,'main','main/6'])
+ expect(updated).toContainEqual(['set','main/7',{hidden:true}])
+ const card=updated.find(op=>op[0]==='add'&&op[1]==='orch.receipt.main/7.0')?.[4]
+ expect(card.p).toMatchObject({role:'omp.fleet.receipt',ref:id})
+ expect(card.c[0].c[0].p).toMatchObject({role:'orch.avatar',icon:'provider:openai'})
+ expect(card.c[1].p.text).toBe('Checked the result.')
+ expect(card.c[2].c[0].p.actions.click).toBe('tray.open='+id)
+})
+
 test('tray insertion before dock.composer with urgent-first ordering',()=>{
  const{p,injected}=setup();const frame=apc('f',{sf:'acp',s:41,ops:[['add','dock.composer','dock',null,{id:'dock.composer'}]]})
  const out=p.output(Buffer.from(frame));expect(Buffer.from(out).toString()).toBe(frame)

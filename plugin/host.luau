@@ -54,6 +54,18 @@ local function is_tern(program)
 	local b = basename(program)
 	return b == "tern" or b == "tern.exe" or b == "tern.com"
 end
+local function is_omp(program)
+	local b = basename(program)
+	return b == "omp" or b == "omp.exe" or b == "omp.cmd"
+end
+local function real_omp(program, env)
+	local normalized = string.lower(string.gsub(program, "\\", "/"))
+	local shim = string.lower(string.gsub(shims, "\\", "/")) .. "/omp"
+	if string.find(program, "[/\\]") and normalized ~= shim and normalized ~= shim .. ".cmd" then return program end
+	local configured = (env and env.TERN_OMP_BIN) or tern.getenv("TERN_OMP_BIN")
+	if configured and configured ~= "" then return configured end
+	return windows and "omp.exe" or "omp"
+end
 local function real_tern(program)
 	if program and string.find(program, "[/\\]") then return program end
 	if windows then
@@ -72,6 +84,31 @@ local function wraps_agent(arg, excluded)
 	if not agent then return false end
 	for id in string.gmatch(excluded, "[^,%s]+") do
 		if string.lower(id) == string.lower(agent) then return false end
+	end
+	return true
+end
+local function words_set(words)
+	local set = {}
+	for word in string.gmatch(words, "%S+") do set[word] = true end
+	return set
+end
+local omp_commands = words_set("acp agents anonymize auth auth-broker auth-gateway bash bench browser-relay cleanse clip collab commit completions compress config debug dry-balance find gallery gc git grep grievances if-bench images install join login models mv play plugin predict ps read render render-system say search secrets session setup sh share shell size-bench skill spot ssh stats stream tiny-models token toks ttsr update usage wm-bench worktree zsh")
+local omp_value_flags = words_set("--model --smol --slow --plan --preset --goal --prewalk-into --plan-yolo-into --provider --api-key --system-prompt --system-prompt-template --append-system-prompt --agent-name --profile --cwd --config --add-dir --resume -r --restore --session-dir --session-id --models --tools --thinking --service-tier --hook --extension -e --skills --skill --only-mcp --spinner-interval --max-fps --motion --prepaint --max-time --warn-cost --max-cost --approval-mode --plugin-dir")
+local omp_noninteractive_flags = words_set("-p --print -h --help -v --version --export --alias --mode")
+local function interactive_omp(args)
+	local positional = false
+	local i = 1
+	while i <= #args do
+		local arg = args[i]
+		local option = string.match(arg, "^([^=]+)=") or arg
+		if omp_noninteractive_flags[option] then return false end
+		if string.sub(arg, 1, 1) == "-" then
+			if omp_value_flags[arg] and args[i + 1] and string.sub(args[i + 1], 1, 1) ~= "-" then i += 1 end
+		elseif not positional then
+			if omp_commands[arg] then return false end
+			positional = true
+		end
+		i += 1
 	end
 	return true
 end
@@ -200,7 +237,7 @@ local function command_words(command, shell)
 	local program = table.remove(words, 1)
 	return program, words
 end
-local function shell_tern(program, args)
+local function shell_agent(program, args)
 	local shell = shell_kind(program)
 	if not shell then return nil end
 	for i = 1, #args - 1 do
@@ -209,8 +246,8 @@ local function shell_tern(program, args)
 			local child, words = command_words(args[i + 1], shell)
 			if not child or not words then return nil end
 			for j = i + 2, #args do table.insert(words, args[j]) end
-			if is_tern(child) then return child, words end
-			return shell_tern(child, words)
+			if is_tern(child) or is_omp(child) then return child, words end
+			return shell_agent(child, words)
 		end
 	end
 	return nil
@@ -246,9 +283,20 @@ tern.on("spawn", function(spec)
 	if (env.TERN_ORCH_TSP_WRAPPED or tern.getenv("TERN_ORCH_TSP_WRAPPED")) == "1" then return spec end
 	if windows and env.TERN_ACP and env.TERN_ACP ~= "" then env.TERN_ACP = shims .. "\\tern.cmd" end
 
-	local program, args = spec.program, spec.args
-	if not is_tern(program) then program, args = shell_tern(program, args) end
-	if not program or not args or args[1] ~= "acp" then return spec end
+	local program, args = spec.program, spec.args or {}
+	if not is_tern(program) and not is_omp(program) then program, args = shell_agent(program, args) end
+	if not program then return spec end
+	local excluded = env.TERN_ORCH_NO_WRAP_AGENTS or tern.getenv("TERN_ORCH_NO_WRAP_AGENTS") or ""
+	if is_omp(program) then
+		if interactive_omp(args) and wraps_agent("omp", excluded) then
+			spec.program = env.TERN_ORCH_BUN
+			spec.args = {"run", cli, "tsp-wrap", "--", real_omp(program, env)}
+			for _, arg in ipairs(args) do table.insert(spec.args, arg) end
+			env.TERN_ORCH_TSP_WRAPPED = "1"
+		end
+		return spec
+	end
+	if args[1] ~= "acp" then return spec end
 	local agent = acp_agent(args)
 	local count = #args
 	local effort = take_effort(args)
@@ -261,7 +309,7 @@ tern.on("spawn", function(spec)
 			env.CODEX_CONFIG = tern.json.encode(config)
 		end
 	end
-	if wraps_agent(agent, env.TERN_ORCH_NO_WRAP_AGENTS or tern.getenv("TERN_ORCH_NO_WRAP_AGENTS") or "") then
+	if wraps_agent(agent, excluded) then
 		local wrapped = {"run", cli, "tsp-wrap", "--", console_tern(program, env.TERN_ORCH_REAL_TERN)}
 		for _, arg in ipairs(args) do table.insert(wrapped, arg) end
 		spec.program = env.TERN_ORCH_BUN
@@ -278,9 +326,18 @@ tern.on("reopen", function(ev)
 	if string.find(ev.command, "tsp-wrap", 1, true) then return nil end
 	local shell = shell_kind(ev.shell) or (windows and "powershell" or "sh")
 	local program, args = command_words(ev.command, shell)
-	if not program or not is_tern(program) or args[1] ~= "acp" then return nil end
-	local agent = acp_agent(args, ev.agent == "acp" and ev.session or nil)
-	local effort = take_effort(args)
+	if not program then return nil end
+	if not is_tern(program) and not is_omp(program) then program, args = shell_agent(program, args) end
+	if not program then return nil end
+	local omp = is_omp(program)
+	local agent, effort
+	if omp then
+		if not interactive_omp(args) then return nil end
+		agent = "omp"
+	elseif args[1] == "acp" then
+		agent = acp_agent(args, ev.agent == "acp" and ev.session or nil)
+		effort = take_effort(args)
+	else return nil end
 	if not effort and not wraps_agent(agent, tern.getenv("TERN_ORCH_NO_WRAP_AGENTS") or "") then return nil end
 
 	local cmd = shell == "cmd"
@@ -296,7 +353,7 @@ tern.on("reopen", function(ev)
 		table.insert(parts, string.match(agent or "", "^([^:]+)") or "")
 	end
 	table.insert(parts, "--")
-	table.insert(parts, console_tern(program, real_tern(tern.getenv("TERN_EXE"))))
+	table.insert(parts, omp and real_omp(program) or console_tern(program, real_tern(tern.getenv("TERN_EXE"))))
 	for _, arg in ipairs(args) do table.insert(parts, arg) end
 	for i, arg in ipairs(parts) do parts[i] = quote(arg) end
 	return (shell == "powershell" and "& " or "") .. table.concat(parts, " ")

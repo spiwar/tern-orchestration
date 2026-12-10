@@ -99,10 +99,13 @@ function mockPi(cwd:string){
  const commands=new Map<string,Function>()
  const messages:{message:any;options:any}[]=[]
  const widgets:(string[]|undefined)[]=[]
+ const widgetPlacements:string[]=[]
  const notices:string[]=[]
  const context={
   cwd,isIdle:()=>true,ui:{
-   setWidget(id:string,lines:string[]|undefined){expect(id).toBe('tern-orchestration'); widgets.push(lines)},
+   setWidget(id:string,lines:string[]|undefined,options:{placement:string}){
+    expect(id).toBe('tern-orchestration'); widgets.push(lines);widgetPlacements.push(options.placement)
+   },
    notify(message:string){notices.push(message)},
   },
  }
@@ -124,7 +127,7 @@ function mockPi(cwd:string){
  extension(pi)
  cleanups.push(()=>{handlers.get('session_shutdown')?.()})
  return {
-  handlers,tools,renderers,commands,messages,widgets,notices,context,
+  handlers,tools,renderers,commands,messages,widgets,widgetPlacements,notices,context,
   start:()=>handlers.get('session_start')?.({},context),
   call:(name:string,args:object)=>tools.get(name).execute('call',args,undefined,undefined,context),
  }
@@ -176,7 +179,7 @@ test('extension stays dormant without a pane or broker file',async()=>{
 
 test('native tools, receipts, wake acknowledgement, and widget work with a live broker',async()=>{
  const {broker,dir}=await setup()
- env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'native-pane',TERN_WINDOW_PANE:'unused-pane',TERN_WINDOW_KEY:'native-window'})
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'native-pane',TERN_WINDOW_PANE:'unused-pane',TERN_WINDOW_KEY:'native-window',TERN_ORCH_TSP_WRAPPED:undefined})
  const mock=mockPi(dir)
  expect([...mock.tools.keys()]).toEqual(toolsFor('coordinator').map(tool=>tool.name))
  expect([...mock.tools.values()].every(tool=>tool.loadMode==='essential')).toBe(true)
@@ -195,6 +198,7 @@ test('native tools, receipts, wake acknowledgement, and widget work with a live 
  expect(tool.renderCall({name:'Review',agent:'codex',model:'test-model'},{},{}).render(100)).toEqual(['Review · codex · test-model · delegating'])
  expect(tool.renderResult(delegated,{},{}).render(100)).toEqual(['Review · codex · test-model · running'])
  await eventually(()=>mock.widgets.at(-1)?.[0]?.includes('running'))
+ expect(mock.widgetPlacements.every(placement=>placement==='belowEditor')).toBe(true)
 
  mock.context.isIdle=()=>false
  const cancelled=broker.queueWake('native-pane','wake_coordinator','Should never display',worker_id)
@@ -220,6 +224,29 @@ test('native tools, receipts, wake acknowledgement, and widget work with a live 
  expect(mock.notices).toEqual(['Review · codex · test-model · done · 0 tools — Reviewed changes'])
  broker.dismissWorker(worker_id)
  await eventually(()=>mock.widgets.at(-1)===undefined)
+})
+
+test('wrapped omp sends direct wakes and exposes worker controls without a widget',async()=>{
+ const {broker,dir}=await setup()
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'pane',TERN_WINDOW_KEY:'window',TERN_ORCH_TSP_WRAPPED:'1'})
+ const mock=mockPi(dir)
+ mock.start()
+ await eventually(()=>broker.ompSubs.get('pane')?.size||undefined)
+ const delegated=await mock.call('delegate_task',{task:'Review',model:'test-model'})
+ const {worker_id,dispatch_id}=delegated.details
+ expect(mock.tools.size).toBe(10)
+ expect(mock.tools.get('delegate_task').renderResult(delegated).render(100)).toEqual([`delegate_task worker_id=${worker_id}`])
+ broker.reportDone(worker_id,dispatch_id,{outcome:'done',subject:'Reviewed',summary:'Review complete'})
+ const {message,options}=await eventually(()=>mock.messages[0])
+ expect(message.customType).toBe('tern-orch-receipt')
+ expect(message.content).toStartWith(`Worker ${worker_id} done`)
+ expect(message.content).toContain('Review complete')
+ expect(options).toEqual({triggerTurn:true,deliverAs:'followUp'})
+ expect(mock.renderers.get('tern-orch-receipt')!(message).render(100)[0]).toStartWith(`[tern-orch-receipt] Worker ${worker_id} done`)
+ mock.commands.get('workers')?.('',mock.context)
+ expect(mock.notices[0]).toContain('Review complete')
+ mock.handlers.get('session_shutdown')?.()
+ expect(mock.widgets).toEqual([])
 })
 
 test('extension replays snapshot wakes once and disconnects on shutdown',async()=>{

@@ -1,0 +1,67 @@
+#!/bin/sh
+real_omp=${TERN_OMP_BIN:-}
+if [ -z "$real_omp" ]; then
+    remaining=${PATH-}
+    while :; do
+        directory=${remaining%%:*}
+        candidate=${directory:-.}/omp
+        if [ -x "$candidate" ] && [ ! -d "$candidate" ] && [ ! "$candidate" -ef "$0" ]; then
+            real_omp=$candidate
+            break
+        fi
+        case $remaining in
+            *:*) remaining=${remaining#*:} ;;
+            *) break ;;
+        esac
+    done
+    if [ -z "$real_omp" ] && [ -n "${LOCALAPPDATA:-}" ] && [ -x "$LOCALAPPDATA/Tern/omp/bin/omp.exe" ]; then
+        real_omp=$LOCALAPPDATA/Tern/omp/bin/omp.exe
+    fi
+    if [ -z "$real_omp" ] && [ -n "${HOME:-}" ] && [ -x "$HOME/.bun/bin/omp" ]; then
+        real_omp=$HOME/.bun/bin/omp
+    fi
+    if [ -z "$real_omp" ]; then
+        echo 'omp: real executable not found' >&2
+        exit 127
+    fi
+fi
+
+interactive_omp() {
+    positional=
+    skip_value=
+    for arg do
+        case ${arg%%=*} in
+            -p|--print|-h|--help|-v|--version|--export|--alias|--mode) return 1 ;;
+        esac
+        if [ -n "$skip_value" ]; then
+            skip_value=
+            case $arg in -*) ;; *) continue ;; esac
+        fi
+        case $arg in
+            --model|--smol|--slow|--plan|--preset|--goal|--prewalk-into|--plan-yolo-into|--provider|--api-key|--system-prompt|--system-prompt-template|--append-system-prompt|--agent-name|--profile|--cwd|--config|--add-dir|--resume|-r|--restore|--session-dir|--session-id|--models|--tools|--thinking|--service-tier|--hook|--extension|-e|--skills|--skill|--only-mcp|--spinner-interval|--max-fps|--motion|--prepaint|--max-time|--warn-cost|--max-cost|--approval-mode|--plugin-dir) skip_value=1 ;;
+            -*) ;;
+            *)
+                if [ -z "$positional" ]; then
+                    case $arg in
+                        acp|agents|anonymize|auth|auth-broker|auth-gateway|bash|bench|browser-relay|cleanse|clip|collab|commit|completions|compress|config|debug|dry-balance|find|gallery|gc|git|grep|grievances|if-bench|images|install|join|login|models|mv|play|plugin|predict|ps|read|render|render-system|say|search|secrets|session|setup|sh|share|shell|size-bench|skill|spot|ssh|stats|stream|tiny-models|token|toks|ttsr|update|usage|wm-bench|worktree|zsh) return 1 ;;
+                    esac
+                    positional=1
+                fi
+                ;;
+        esac
+    done
+    return 0
+}
+
+excluded=$(printf '%s' "${TERN_ORCH_NO_WRAP_AGENTS:-}" | tr '[:upper:][:space:]' '[:lower:],')
+case ",$excluded," in
+    *,omp,*) ;;
+    *)
+        if [ "${TERN_ORCH_TSP_WRAPPED:-}" != 1 ] && [ -n "${TERN_PANE:-}" ] && interactive_omp "$@"; then
+            shim_dir=$(dirname -- "$0")
+            exec "${TERN_ORCH_BUN:-bun}" run "${TERN_ORCH_CLI:-$shim_dir/../src/cli.ts}" tsp-wrap -- "$real_omp" "$@"
+        fi
+        ;;
+esac
+
+exec "$real_omp" "$@"

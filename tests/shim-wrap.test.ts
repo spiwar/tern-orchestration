@@ -68,6 +68,31 @@ test.skipIf(!windows)('agent shims wrap inside a Tern pane',()=>{
  }
 })
 
+test.skipIf(!windows)('omp shim wraps interactive Tern launches and preserves the argument list',()=>{
+ const scope={TERN_PANE:'123',TERN_OMP_BIN:mockBun}
+ for(const args of [[],['--model','models','prompt with spaces'],['--resume=sample'],['--goal','Check the output']]){
+  const result=runShim('omp',args,scope)
+  expect(result.exitCode).toBe(23)
+  expect(result.stdout.toString().trim()).toBe(
+   [`run "test cli.ts" tsp-wrap -- "${mockBun}"`,...args.map(arg=>arg.includes(' ')?`"${arg}"`:arg)].join(' '),
+  )
+ }
+})
+
+test.skipIf(!windows)('omp shim forwards noninteractive, excluded, and already wrapped launches',()=>{
+ const scope={TERN_PANE:'123',TERN_OMP_BIN:mockBun}
+ for(const args of [['--version'],['-p','prompt'],['--mode','rpc'],['--mode=json'],['--help'],['--export','session'],['--alias','profile'],['config','list'],['--profile','isolated','models']]){
+  const result=runShim('omp',args,scope)
+  expect(result.exitCode).toBe(23)
+  expect(result.stdout.toString().trim()).toBe(args.join(' '))
+ }
+ for(const [key,value] of [['TERN_ORCH_TSP_WRAPPED','1'],['TERN_ORCH_NO_WRAP_AGENTS','codex, OMP'],['TERN_PANE','']]){
+  const result=runShim('omp',['prompt'],{...scope,[key]:value})
+  expect(result.exitCode).toBe(23)
+  expect(result.stdout.toString().trim()).toBe('prompt')
+ }
+})
+
 test.skipIf(!windows)('agent shims forward to the real CLI outside Tern and in already wrapped sessions',()=>{
  writeFileSync(join(scratch,'codex.cmd'),'@echo off\r\necho CODEX %*\r\nexit /b 24\r\n')
  const PATH=`${resolve('shims')};${scratch};${process.env.PATH}`
