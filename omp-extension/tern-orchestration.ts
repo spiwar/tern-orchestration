@@ -144,7 +144,7 @@ export default function (pi:any){
   })
  }
 
- register('list_agents','List agents',"List external Tern ACP agents, readiness, models, and reasoning efforts for delegate_task. Not needed for omp's built-in task subagents.",object({
+ register('list_agents','List agents','List external Tern ACP agents, readiness, models, and reasoning efforts for delegate_task. Not needed for native subagents.',object({
   refresh:optional(Type.Boolean({description:'Probe ready ACP agents for their current catalog.'})),
   agent:optional(text('ACP agent ID to list or probe')),
  }), (args,_ctx,signal)=>{
@@ -154,7 +154,7 @@ export default function (pi:any){
   return api('/api/agents?'+params,undefined,signal)
  })
 
- register('delegate_task','Delegate task',"Delegate asynchronously to an external Tern ACP agent (agy / Antigravity / Hydrogen / Neon, Codex CLI, Claude Code, Copilot CLI, or custom ACP) and return immediately so the user can keep chatting. Completions wake this chat automatically. Prefer omp's built-in task tool for normal omp subagents, including models omp runs natively like gpt-6.2-sol, unless the user specifically asks for an external ACP agent, harness, or Tern orchestration.",object({
+ register('delegate_task','Delegate task','Delegate asynchronously to an external Tern ACP agent and return immediately so the user can keep chatting. Completions wake this chat automatically. Prefer native subagents when available, unless the user asks for a specific external agent or provider, a model not offered natively, or Tern orchestration.',object({
   task,name:optional(text('Short worker name')),agent:optional(text('Tern ACP agent ID')),
   model:optional(text('Model advertised by list_agents')),effort:optional(text('Reasoning effort advertised by list_agents')),
   mode:optional(mode()),

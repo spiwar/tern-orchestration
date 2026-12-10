@@ -25,8 +25,8 @@ export const schemas:Record<string,any>={
  read_handoff:obj({handoff_id:str('Handoff ID from a [Tern Handoff ...] header'),offset:{type:'integer',minimum:0,default:0,description:'Use next_offset to read the next page of the saved full transcript'}},['handoff_id'])
 }
 const descriptions:Record<string,string>={
- list_agents:'List ACP agents, their readiness, discovered models and efforts, and worker sessions.',
- delegate_task:'Delegate to a live worker. Always delegate asynchronously (omit wait or leave it false) and end your turn so the user can keep chatting. Completions wake this chat automatically. Only use wait_for_workers or wait: true if the user explicitly asks you to wait or your harness cannot end a turn for async wakes. Defaults to full-access, with auto or agent for interactive approvals and read-only for inspection.',
+ list_agents:'List external Tern ACP agents, their readiness, discovered models and efforts, and worker sessions.',
+ delegate_task:'Delegate asynchronously to an external Tern ACP agent and return immediately so the user can keep chatting. Completions wake this chat automatically. Prefer native subagents when available, unless the user asks for a specific external agent or provider, a model not offered natively, or Tern orchestration. Omit wait or leave it false unless the user asks to wait or your harness cannot end a turn for async wakes. Defaults to full-access, with auto or agent for interactive approvals and read-only for inspection.',
  read_worker:'Read a compact worker summary, a page of plain-text transcript, or a page of tool history.',
  wait_for_workers:'Wait for workers to settle and return compact summaries. Use only if the user explicitly asks you to wait or your harness cannot end a turn for async wakes.',
  handoff_session:'Hand off this session to another Tern agent/model in a new tab (or split) with a budgeted transcript, full saved transcript file, live git state, and optional transfer of active workers.',

@@ -194,7 +194,7 @@ test('native tools, receipts, wake acknowledgement, and widget work with a live 
  expect(tool.parameters.properties).not.toHaveProperty('timeout_ms')
  expect(tool.description).toContain('Delegate asynchronously to an external Tern ACP agent')
  expect(tool.description).toContain('return immediately so the user can keep chatting')
- expect(tool.description).toContain("Prefer omp's built-in task tool for normal omp subagents")
+ expect(tool.description).toContain('Prefer native subagents when available')
  expect(mock.tools.get('list_agents').description).toContain('external Tern ACP agents')
  const delegated=await mock.call('delegate_task',{task:'Review changes',name:'Review',model:'test-model',pane:'ignored',cwd:'ignored',wait:true,timeout_ms:50})
  expect(delegated.details.result).toBeUndefined()
