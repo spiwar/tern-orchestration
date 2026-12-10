@@ -122,6 +122,7 @@ CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY,sourcePane TEXT,sourceWi
   this.db.run('INSERT INTO wakes VALUES (?,?,?,?,?,?,?,?,?)',[x.id,x.windowKey,x.pane,x.workerId??null,x.kind,x.text,x.status,x.createdAt,x.deliveredAt??null]);return x
  }
  pendingWakes(windowKey:string){return this.db.query('SELECT * FROM wakes WHERE windowKey=? AND status=? ORDER BY createdAt').all(windowKey,'pending')as WakeRecord[]}
+ pendingWakesForPane(pane:string){return this.db.query('SELECT * FROM wakes WHERE pane=? AND status=? ORDER BY createdAt').all(pane,'pending')as WakeRecord[]}
  markWake(id:string,status:'delivered'|'cancelled',pane?:string){
   this.db.run('UPDATE wakes SET status=?,deliveredAt=? WHERE id=? AND (? IS NULL OR pane=?)',[status,now(),id,pane??null,pane??null])
  }

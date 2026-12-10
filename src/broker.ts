@@ -3,7 +3,7 @@ import {join,dirname} from 'node:path'
 import {Store} from './db'
 import {compactWake,fallbackWake,workerPreamble} from './preamble'
 import {createWorktree,removeWorktree} from './worktree'
-import type {AgentCatalogEntry,DelegateInput,DispatchRecord,HandoffInput,HandoffTurn,ReportDoneInput,ToolEvent,ToolUpdate,TranscriptEntry,TrayWorkerSnapshot,WorkerOutcome,WorkerRecord,WorkerView} from './types'
+import type {AgentCatalogEntry,DelegateInput,DispatchRecord,HandoffInput,HandoffTurn,ReportDoneInput,ToolEvent,ToolUpdate,TranscriptEntry,TrayWorkerSnapshot,WakeRecord,WorkerOutcome,WorkerRecord,WorkerView} from './types'
 import {now,rid} from './types'
 import {fileURLToPath} from 'node:url'
 import {AcpWorkerRuntime,commandInput,isAllowOption,permissionOptions,permissionResult,type RuntimeHooks,type RuntimeStartOptions} from './codex-runtime'
@@ -46,6 +46,12 @@ function fitText(text:string,budget:number,tail=false){
  return slice(min)
 }
 function toolRow(e:ToolEvent){return{label:fitText(e.label,50),state:e.state,target:e.target?fitText(e.target,80):null}}
+function ompWorker(w:WorkerRecord){
+ return {
+  name:w.name,agent:w.agent,model:w.executedModel??w.model,effort:w.executedEffort??w.effort,status:w.status,
+  elapsedMs:(w.settledAt??now())-(w.startedAt??w.createdAt),toolCount:w.toolCount,summary:w.summary??w.error,
+ }
+}
 function mergeTranscript(entries:TranscriptEntry[],tools?:ToolEvent[]){
  const timeline=tools?[...tools,...entries].sort((a,b)=>('t0'in a?a.t0:a.createdAt)-('t0'in b?b.t0:b.createdAt)):entries
  const blocks:TranscriptEntry[]=[]
@@ -62,6 +68,7 @@ export class Broker implements RuntimeHooks{
  store:Store; server?:ReturnType<typeof Bun.serve>; token:string; url=''
  runtimes=new Map<string,RuntimeLike>(); questions=new Map<string,(x:string)=>void>()
  traySubs=new Map<string,Set<(x:any)=>void>>(); winSubs=new Map<string,Set<(x:any)=>void>>()
+ ompSubs=new Map<string,Set<(x:any)=>void>>()
  reported=new Set<string>(); waitingDispatches=new Set<string>(); generations=new Map<string,number>(); timers=new Set<ReturnType<typeof setTimeout>>(); closed=false
  private dirtyWorkers=new Set<string>()
  private inFlight=new Map<string,Promise<void>>()
@@ -97,7 +104,12 @@ export class Broker implements RuntimeHooks{
    return json(this.listAgents(agent))
   }
   if(p==='/api/delegate'&&req.method==='POST'){
-   try{return json(await this.delegate(await body(req)))}
+   server?.timeout(req,0)
+   try{
+    const result=await this.delegate(await body(req))
+    const worker=u.searchParams.get('worker')==='1'?this.store.worker(result.worker_id):undefined
+    return json(worker?{...result,worker:ompWorker(worker)}:result)
+   }
    catch(error){if(error instanceof ModelUnavailableError)return json({error:error.message},{status:400});throw error}
   }
   if(p==='/api/handoff/options'&&req.method==='GET'){
@@ -166,7 +178,17 @@ export class Broker implements RuntimeHooks{
   if(p==='/window/stream'){
    server?.timeout(req,0)
    const windowKey=u.searchParams.get('windowKey')??''
-   return this.stream(this.winSubs,windowKey,()=>({type:'snapshot',workers:this.statusSnapshot(),wakes:this.store.pendingWakes(windowKey)}))
+   return this.stream(this.winSubs,windowKey,()=>({type:'snapshot',workers:this.statusSnapshot(),wakes:this.store.pendingWakes(windowKey).filter(wake=>!this.ompSubs.get(wake.pane)?.size)}))
+  }
+  if(p==='/omp/stream'&&req.method==='GET'){
+   const pane=u.searchParams.get('pane')
+   if(!pane)return json({error:'pane is required'},{status:400})
+   server?.timeout(req,0)
+   return this.stream(this.ompSubs,pane,()=>{
+    const wakes=this.store.pendingWakesForPane(pane)
+    for(const wake of wakes)this.emitMap(this.winSubs,wake.windowKey,{type:'cancel_wake',wake:{id:wake.id,pane}})
+    return{type:'snapshot',workers:this.traySnapshot(pane),wakes}
+   })
   }
   if(p==='/window/event'&&req.method==='POST'){const x=await body(req);this.windowEvent(x);return json({ok:true})}
   if(p==='/status')return json({
@@ -585,7 +607,9 @@ export class Broker implements RuntimeHooks{
   for(const wake of this.store.pendingWakesForWorker(w.id)){
    if(wakeIds&&!wakeIds.has(wake.id))continue
    this.store.markWake(wake.id,'delivered')
-   this.queueWindow(w,{type:'cancel_wake',wake:{id:wake.id,pane:wake.pane}})
+   const event={type:'cancel_wake',wake:{id:wake.id,pane:wake.pane}}
+   if(this.ompSubs.get(w.pane)?.size)this.emitMap(this.ompSubs,w.pane,event)
+   else this.queueWindow(w,event)
   }
  }
  readWorker(id:string,offset=0,view='summary'){
@@ -718,8 +742,11 @@ export class Broker implements RuntimeHooks{
    const moved=this.store.transferPaneWorkers(sourcePane,targetPane,targetWindowKey)
    workersTransferred=moved.workerIds
    for(const wake of moved.wakes){
-    this.emitMap(this.winSubs,wake.windowKey,{type:'cancel_wake',wake:{id:wake.id,pane:sourcePane}})
-    this.emitMap(this.winSubs,targetWindowKey,{type:wake.kind,wake:{...wake,pane:targetPane,windowKey:targetWindowKey}})
+    const cancel={type:'cancel_wake',wake:{id:wake.id,pane:sourcePane}}
+    this.emitMap(this.winSubs,wake.windowKey,cancel)
+    this.emitMap(this.ompSubs,sourcePane,cancel)
+    const targetWake={...wake,pane:targetPane,windowKey:targetWindowKey}
+    if(!this.emitOmpWake(targetWake))this.emitMap(this.winSubs,targetWindowKey,{type:wake.kind,wake:targetWake})
    }
    this.emitTray(sourcePane)
    this.emitTray(targetPane)
@@ -746,7 +773,22 @@ export class Broker implements RuntimeHooks{
    ...page,text,next_offset,has_more:next_offset<full.length,
   }
  }
- queueWake(pane:string,kind:string,text:string,workerId?:string){const w=workerId?this.store.worker(workerId):undefined,windowKey=w?.windowKey??pane;const wake=this.store.wake({windowKey,pane,workerId,kind,text});this.queueWindow(w??{windowKey}as WorkerRecord,{type:kind,wake});return wake}
- emitTray(pane:string){this.emitMap(this.traySubs,pane,{type:'update',workers:this.traySnapshot(pane)});this.broadcastWin({type:'status_snapshot',workers:this.statusSnapshot()})}
+ private emitOmpWake(wake:WakeRecord,worker=wake.workerId?this.store.worker(wake.workerId):undefined){
+  if(!this.ompSubs.get(wake.pane)?.size)return false
+  this.emitMap(this.ompSubs,wake.pane,{type:wake.kind,wake,worker:worker&&ompWorker(worker)})
+  return true
+ }
+ queueWake(pane:string,kind:string,text:string,workerId?:string){
+  const worker=workerId?this.store.worker(workerId):undefined,windowKey=worker?.windowKey??pane
+  const wake=this.store.wake({windowKey,pane,workerId,kind,text})
+  if(!this.emitOmpWake(wake,worker))this.queueWindow(worker??{windowKey}as WorkerRecord,{type:kind,wake})
+  return wake
+ }
+ emitTray(pane:string){
+  const update={type:'update',workers:this.traySnapshot(pane)}
+  this.emitMap(this.traySubs,pane,update)
+  this.emitMap(this.ompSubs,pane,update)
+  this.broadcastWin({type:'status_snapshot',workers:this.statusSnapshot()})
+ }
 }
 export async function createBroker(opts:BrokerOpts){return new Broker(opts).start()}

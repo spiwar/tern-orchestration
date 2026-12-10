@@ -26,7 +26,9 @@ export function ternExe(){if(process.platform==='win32'){const p=join(process.en
 async function runTern(args:string[]){const p=Bun.spawn({cmd:[ternExe(),...args],stdout:'pipe',stderr:'pipe'});const rc=await p.exited;const stderr=await new Response(p.stderr).text();if(rc!==0)throw new Error(`tern ${args.join(' ')} failed (${rc}): ${stderr}`);return{rc,stderr}}
 function skillRoots(){const home=homedir();return [join(home,'.agents'),join(home,'.gemini','config')]}
 function skillDir(base:string){return join(base,'skills','tern-orchestration')}
-export async function install(settingsPath=defaultSettingsPath(),skipLink=false,skipSkill=false){
+function defaultOmpDir(){return process.env.PI_CODING_AGENT_DIR||join(homedir(),'.omp','agent')}
+function ompExtensionPath(ompDir:string){return join(ompDir,'extensions','tern-orchestration.ts')}
+export async function install(settingsPath=defaultSettingsPath(),skipLink=false,skipSkill=false,ompDir=defaultOmpDir()){
  const settings=readSettings(settingsPath),cliPath=join(root,'src','cli.ts'),bunExe=findBun()
  if(!existsSync(settingsPath+'.tern-orch.bak')&&existsSync(settingsPath))copyFileSync(settingsPath,settingsPath+'.tern-orch.bak')
  upsertMcp(settings,mcpEntry(bunExe,cliPath));if(Array.isArray(settings.plugins_disabled))settings.plugins_disabled=settings.plugins_disabled.filter((x:string)=>x!=='tern-orchestration')
@@ -39,10 +41,15 @@ export async function install(settingsPath=defaultSettingsPath(),skipLink=false,
    copyFileSync(join(root,'skill','SKILL.md'),join(dir,'SKILL.md'))
   }
  }
+ if(existsSync(ompDir)){
+  const path=ompExtensionPath(ompDir)
+  mkdirSync(dirname(path),{recursive:true})
+  copyFileSync(join(root,'omp-extension','tern-orchestration.ts'),path)
+ }
  if(!skipLink)await runTern(['plugin','link',join(root,'plugin')])
  return{settingsPath,installed:true}
 }
-export async function uninstall(settingsPath=defaultSettingsPath(),skipLink=false,skipSkill=false){
+export async function uninstall(settingsPath=defaultSettingsPath(),skipLink=false,skipSkill=false,ompDir=defaultOmpDir()){
  const settings=readSettings(settingsPath)
  if(Array.isArray(settings?.agents?.mcp))settings.agents.mcp=settings.agents.mcp.filter((x:any)=>x.name!=='tern-orchestration')
  else if(settings?.agents?.mcp)delete settings.agents.mcp['tern-orchestration']
@@ -51,6 +58,7 @@ export async function uninstall(settingsPath=defaultSettingsPath(),skipLink=fals
  if(!skipSkill){
   for(const base of skillRoots())rmSync(skillDir(base),{recursive:true,force:true})
  }
+ rmSync(ompExtensionPath(ompDir),{force:true})
  return{settingsPath,installed:false}
 }
 
@@ -80,8 +88,8 @@ async function main(){
   if(agent.source!=='custom')throw new Error(`The ${agent.id} CLI executable was not found on PATH`)
   process.exitCode=await Bun.spawn([agent.command,...args.slice(2)],{stdin:'inherit',stdout:'inherit',stderr:'inherit',env:{...process.env,...agent.env,TERN_ORCH_TSP_WRAPPED:'1'}}).exited
  }
- else if(cmd==='install'){console.log(JSON.stringify(await install(opt('settings',defaultSettingsPath()),args.includes('--skip-link'),args.includes('--skip-skill'))))}
- else if(cmd==='uninstall'){console.log(JSON.stringify(await uninstall(opt('settings',defaultSettingsPath()),args.includes('--skip-link'),args.includes('--skip-skill'))))}
+ else if(cmd==='install'){console.log(JSON.stringify(await install(opt('settings',defaultSettingsPath()),args.includes('--skip-link'),args.includes('--skip-skill'),opt('omp-dir',defaultOmpDir()))))}
+ else if(cmd==='uninstall'){console.log(JSON.stringify(await uninstall(opt('settings',defaultSettingsPath()),args.includes('--skip-link'),args.includes('--skip-skill'),opt('omp-dir',defaultOmpDir()))))}
  else if(cmd==='status'||cmd==='doctor'){const broker=process.env.TERN_ORCH_BROKER;console.log(JSON.stringify({ok:true,broker:broker&&existsSync(broker)?JSON.parse(readFileSync(broker,'utf8')):null,bun:Bun.version,platform:process.platform}))}
  else if(['list','delegate','send','read','reply','stop','handoff','read-handoff'].includes(cmd)){
   const {callTool}=await import('./mcp-server');const map:any={list:'list_agents',delegate:'delegate_task',send:'send_to_worker',read:'read_worker',reply:'reply_to_worker',stop:'stop_worker',handoff:'handoff_session','read-handoff':'read_handoff'};const payload=args[1]?JSON.parse(args[1]):{};console.log(JSON.stringify(await callTool(map[cmd],payload),null,2))

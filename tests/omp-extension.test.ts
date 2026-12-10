@@ -1,0 +1,255 @@
+import {afterEach,expect,test} from 'bun:test'
+import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {setTimeout as delay} from 'node:timers/promises'
+import extension from '../omp-extension/tern-orchestration'
+import {Broker} from '../src/broker'
+import {install,uninstall} from '../src/cli'
+import {toolsFor} from '../src/mcp-server'
+
+const directories:string[]=[]
+const brokers:Broker[]=[]
+const cleanups:(()=>void|Promise<void>)[]=[]
+const environment=new Map<string,string|undefined>()
+
+function tempDir(){
+ const dir=mkdtempSync(join(tmpdir(),'orch-omp-'))
+ directories.push(dir)
+ return dir
+}
+
+function env(values:Record<string,string|undefined>){
+ for(const [key,value] of Object.entries(values)){
+  if(!environment.has(key))environment.set(key,process.env[key])
+  if(value===undefined)delete process.env[key]
+  else process.env[key]=value
+ }
+}
+
+afterEach(async()=>{
+ try{
+  for(const cleanup of cleanups.splice(0).reverse())await cleanup()
+ }finally{
+  try{
+   for(const broker of brokers.splice(0))await broker.stop()
+  }finally{
+   for(const dir of directories.splice(0))rmSync(dir,{recursive:true,force:true})
+   for(const [key,value] of environment){
+    if(value===undefined)delete process.env[key]
+    else process.env[key]=value
+   }
+   environment.clear()
+  }
+ }
+})
+
+async function setup(){
+ const dir=tempDir()
+ const broker=new Broker({dataDir:dir,settingsPath:join(dir,'settings.json'),runtimeFactory:()=>({
+  async start(){},async stop(){},
+ })})
+ brokers.push(broker)
+ await broker.start()
+ return {broker,dir}
+}
+
+async function eventually<T>(check:()=>T|undefined|false):Promise<T>{
+ const deadline=Date.now()+2400
+ do{
+  const found=check()
+  if(found!==undefined&&found!==false)return found
+  await delay(10)
+ }while(Date.now()<deadline)
+ throw new Error('Timed out waiting for broker or extension state')
+}
+
+async function stream(broker:Broker,path:string){
+ const controller=new AbortController()
+ const response=await fetch(broker.url+path+'&token='+broker.token,{signal:controller.signal})
+ expect(response.ok).toBe(true)
+ const reader=response.body!.getReader()
+ const decoder=new TextDecoder()
+ let buffer=''
+ async function close(){
+  controller.abort()
+  await reader.cancel().catch(()=>{})
+ }
+ cleanups.push(close)
+ return {
+  close,
+  async next(){
+   while(!buffer.includes('\n')){
+    const {done,value}=await reader.read()
+    if(done)throw new Error('Broker stream closed')
+    buffer+=decoder.decode(value,{stream:true})
+   }
+   const newline=buffer.indexOf('\n')
+   const event=JSON.parse(buffer.slice(0,newline))
+   buffer=buffer.slice(newline+1)
+   return event
+  },
+ }
+}
+
+function mockPi(cwd:string){
+ const handlers=new Map<string,Function>()
+ const tools=new Map<string,any>()
+ const renderers=new Map<string,Function>()
+ const commands=new Map<string,Function>()
+ const messages:{message:any;options:any}[]=[]
+ const widgets:(string[]|undefined)[]=[]
+ const notices:string[]=[]
+ const context={
+  cwd,isIdle:()=>true,ui:{
+   setWidget(id:string,lines:string[]|undefined){expect(id).toBe('tern-orchestration'); widgets.push(lines)},
+   notify(message:string){notices.push(message)},
+  },
+ }
+ const schema=(type:string)=> (options={})=>({type,...options})
+ const pi={
+  typebox:{Type:{
+   Object:(properties:object,options:object)=>({type:'object',properties,...options}),
+   String:schema('string'),Boolean:schema('boolean'),Integer:schema('integer'),Number:schema('number'),
+   Array:(items:object,options:object)=>({type:'array',items,...options}),
+   Literal:(value:string)=>({const:value}),Union:(anyOf:object[],options:object)=>({anyOf,...options}),
+   Optional:(value:object)=>({...value,optional:true}),
+  }},
+  on:(name:string,handler:Function)=>handlers.set(name,handler),
+  registerTool:(tool:any)=>tools.set(tool.name,tool),
+  registerMessageRenderer:(name:string,renderer:Function)=>renderers.set(name,renderer),
+  registerCommand:(name:string,command:{handler:Function})=>commands.set(name,command.handler),
+  sendMessage:(message:any,options:any)=>messages.push({message,options}),
+ }
+ extension(pi)
+ cleanups.push(()=>{handlers.get('session_shutdown')?.()})
+ return {
+  handlers,tools,renderers,commands,messages,widgets,notices,context,
+  start:()=>handlers.get('session_start')?.({},context),
+  call:(name:string,args:object)=>tools.get(name).execute('call',args,undefined,undefined,context),
+ }
+}
+
+test('omp stream snapshots, routes, cancels and falls back pane by pane',async()=>{
+ const {broker}=await setup()
+ const {worker_id}=await broker.delegate({task:'Review changes',name:'Review',agent:'codex',model:'test-model',effort:'low',pane:'omp-pane',window_key:'window'})
+ broker.store.updateWorker(worker_id,{status:'done',summary:'Reviewed changes',toolCount:2,settledAt:Date.now()})
+ const oldWake=broker.store.wake({pane:'omp-pane',windowKey:'window',kind:'wake_coordinator',text:'Earlier completion',workerId:worker_id})
+ const otherWake=broker.store.wake({pane:'other',windowKey:'window',kind:'wake_coordinator',text:'Other pane'})
+ const windowEvents:any[]=[]
+ broker.winSubs.set('window',new Set([event=>windowEvents.push(event)]))
+ const omp=await stream(broker,'/omp/stream?pane=omp-pane&windowKey=window')
+ expect(await omp.next()).toMatchObject({type:'snapshot',workers:[{id:worker_id}],wakes:[{id:oldWake.id}]})
+ expect(windowEvents).toEqual([{type:'cancel_wake',wake:{id:oldWake.id,pane:'omp-pane'}}])
+
+ const window=await stream(broker,'/window/stream?windowKey=window')
+ expect(await window.next()).toMatchObject({type:'snapshot',wakes:[{id:otherWake.id}]})
+ broker.emitTray('omp-pane')
+ expect(await omp.next()).toMatchObject({type:'update',workers:[{id:worker_id,status:'done'}]})
+ const direct=broker.queueWake('omp-pane','wake_coordinator','Completion',worker_id)
+ expect(await omp.next()).toMatchObject({
+  type:'wake_coordinator',wake:{id:direct.id},
+  worker:{name:'Review',agent:'codex',model:'test-model',effort:'low',status:'done',toolCount:2,summary:'Reviewed changes',elapsedMs:expect.any(Number)},
+ })
+ expect(windowEvents.some(event=>event.type==='wake_coordinator')).toBe(false)
+ await fetch(broker.url+'/api/workers/'+worker_id+'/read',{headers:{authorization:'Bearer '+broker.token}})
+ expect(await omp.next()).toMatchObject({type:'cancel_wake',wake:{id:oldWake.id,pane:'omp-pane'}})
+ expect(await omp.next()).toMatchObject({type:'cancel_wake',wake:{id:direct.id,pane:'omp-pane'}})
+ expect(broker.store.pendingWakesForPane('omp-pane')).toEqual([])
+
+ await omp.close()
+ await eventually(()=>!broker.ompSubs.get('omp-pane')?.size)
+ const fallback=broker.queueWake('omp-pane','wake_coordinator','Window fallback',worker_id)
+ expect(windowEvents.at(-1)).toEqual({type:'wake_coordinator',wake:fallback})
+})
+
+test('extension stays dormant without a pane or broker file',async()=>{
+ const {dir}=await setup()
+ const path=join(dir,'broker.json')
+ env({TERN_ORCH_BROKER:path,TERN_PANE:undefined,TERN_WINDOW_PANE:undefined})
+ expect(mockPi(dir).tools.size).toBe(0)
+ env({TERN_ORCH_BROKER:undefined,TERN_PANE:'pane',LOCALAPPDATA:dir,HOME:dir})
+ const dormant=mockPi(dir)
+ expect(dormant.tools.size).toBe(0)
+ expect(dormant.handlers.size).toBe(0)
+})
+
+test('native tools, receipts, wake acknowledgement, and widget work with a live broker',async()=>{
+ const {broker,dir}=await setup()
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'native-pane',TERN_WINDOW_PANE:'unused-pane',TERN_WINDOW_KEY:'native-window'})
+ const mock=mockPi(dir)
+ expect([...mock.tools.keys()]).toEqual(toolsFor('coordinator').map(tool=>tool.name))
+ expect([...mock.tools.values()].every(tool=>tool.loadMode==='essential')).toBe(true)
+ mock.start()
+ await eventually(()=>mock.widgets.length>0)
+ expect(mock.widgets[0]).toBeUndefined()
+ const agents=await mock.call('list_agents',{agent:'codex'})
+ expect(agents.details).toEqual(broker.listAgents('codex'))
+
+ const delegated=await mock.call('delegate_task',{task:'Review changes',name:'Review',model:'test-model',pane:'ignored',cwd:'ignored'})
+ const {worker_id,dispatch_id}=delegated.details
+ expect(broker.store.worker(worker_id)).toMatchObject({
+  pane:'native-pane',windowKey:'native-window',cwd:dir,agent:'codex',model:'test-model',
+ })
+ const tool=mock.tools.get('delegate_task')
+ expect(tool.renderCall({name:'Review',agent:'codex',model:'test-model'},{},{}).render(100)).toEqual(['Review · codex · test-model · delegating'])
+ expect(tool.renderResult(delegated,{},{}).render(100)).toEqual(['Review · codex · test-model · running'])
+ await eventually(()=>mock.widgets.at(-1)?.[0]?.includes('running'))
+
+ mock.context.isIdle=()=>false
+ const cancelled=broker.queueWake('native-pane','wake_coordinator','Should never display',worker_id)
+ expect((await mock.call('read_worker',{worker_id})).details).toMatchObject({worker_id,status:'running'})
+ await eventually(()=>!broker.store.pendingWakesForPane('native-pane').some(wake=>wake.id===cancelled.id))
+ mock.context.isIdle=()=>true
+ broker.reportDone(worker_id,dispatch_id,{outcome:'done',subject:'Finished',summary:'Reviewed changes'})
+ const [{message,options}]=await eventually(()=>mock.messages.length?mock.messages:undefined)
+ expect(message).toMatchObject({
+  customType:'tern-orch-receipt',display:true,content:expect.stringContaining('Reviewed changes'),
+  details:{worker:{name:'Review',status:'done',model:'test-model',toolCount:0}},
+ })
+ expect(options).toEqual({triggerTurn:true,deliverAs:'followUp'})
+ const {id}=message.details.wake
+ await eventually(()=>broker.store.db.query('SELECT status FROM wakes WHERE id=?').get(id)&&
+  (broker.store.db.query('SELECT status FROM wakes WHERE id=?').get(id) as {status:string}).status==='delivered')
+ expect(mock.messages).toHaveLength(1)
+ const renderer=mock.renderers.get('tern-orch-receipt')!
+ expect(renderer(message,{expanded:false},{}).render(100)).toEqual([
+  expect.stringMatching(/^✓ Review finished · test-model · \ds · 0 tools — Reviewed changes$/),
+ ])
+ mock.commands.get('workers')?.('',mock.context)
+ expect(mock.notices).toEqual(['Review · codex · test-model · done · 0 tools — Reviewed changes'])
+ broker.dismissWorker(worker_id)
+ await eventually(()=>mock.widgets.at(-1)===undefined)
+})
+
+test('extension replays snapshot wakes once and disconnects on shutdown',async()=>{
+ const {broker,dir}=await setup()
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:undefined,TERN_WINDOW_PANE:'pane',TERN_WINDOW_KEY:undefined})
+ const wake=broker.store.wake({pane:'pane',windowKey:'',kind:'wake_coordinator',text:'Pending completion'})
+ const mock=mockPi(dir)
+ mock.start()
+ await eventually(()=>mock.messages.length===1&&broker.store.pendingWakesForPane('pane').length===0)
+ expect(mock.messages[0].message.details.wake.id).toBe(wake.id)
+ broker.store.db.run("UPDATE wakes SET status='pending' WHERE id=?",[wake.id])
+ mock.start()
+ await eventually(()=>broker.store.pendingWakesForPane('pane').length===0)
+ expect(mock.messages).toHaveLength(1)
+ mock.handlers.get('session_shutdown')?.()
+ await eventually(()=>!broker.ompSubs.get('pane')?.size)
+ expect(mock.widgets.at(-1)).toBeUndefined()
+})
+
+test('install and uninstall manage the companion in the selected omp directory',async()=>{
+ const dir=tempDir()
+ const settings=join(dir,'settings.json')
+ const ompDir=join(dir,'omp')
+ const extensionPath=join(ompDir,'extensions','tern-orchestration.ts')
+ await install(settings,true,true,ompDir)
+ expect(existsSync(ompDir)).toBe(false)
+ mkdirSync(ompDir)
+ await install(settings,true,true,ompDir)
+ expect(readFileSync(extensionPath,'utf8')).toBe(readFileSync(new URL('../omp-extension/tern-orchestration.ts',import.meta.url),'utf8'))
+ await uninstall(settings,true,true,ompDir)
+ expect(existsSync(extensionPath)).toBe(false)
+ expect(existsSync(ompDir)).toBe(true)
+})

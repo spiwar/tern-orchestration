@@ -121,6 +121,23 @@ local function sync_custom_shims()
 end
 local synced, sync_error = pcall(sync_custom_shims)
 if not synced then tern.log.warn("custom agent shims", tostring(sync_error)) end
+local function sync_omp_extension()
+	local omp_dir = tern.getenv("PI_CODING_AGENT_DIR")
+	if not omp_dir or omp_dir == "" then
+		local home = tern.getenv(windows and "USERPROFILE" or "HOME")
+		if not home or home == "" then return end
+		omp_dir = home .. "/.omp/agent"
+	end
+	if not tern.fs.exists(omp_dir) then return end
+	local extensions = omp_dir .. "/extensions"
+	local path = extensions .. "/tern-orchestration.ts"
+	local text = tern.fs.read(root .. "/omp-extension/tern-orchestration.ts", 1048576)
+	if tern.fs.exists(path) and tern.fs.read(path, 1048576) == text then return end
+	if not tern.fs.exists(extensions) then tern.fs.mkdir(extensions) end
+	tern.fs.write(path, text)
+end
+local omp_synced, omp_sync_error = pcall(sync_omp_extension)
+if not omp_synced then tern.log.warn("omp extension", tostring(omp_sync_error)) end
 local function prepend_shims(path)
 	local separator = windows and ";" or ":"
 	local function path_key(p)
