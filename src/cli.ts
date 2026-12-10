@@ -3,6 +3,7 @@ import {createBroker} from './broker'
 import {serveMcp} from './mcp-server'
 import {runTspWrap} from './tsp-proxy'
 import {defaultSettingsPath,resolveAgent} from './agent-registry'
+import {syncShellHook,removeShellHook,type ShellHookOptions} from './shell-hook'
 import {existsSync,mkdirSync,copyFileSync,readFileSync,writeFileSync,renameSync,rmSync} from 'node:fs'
 import {join,dirname} from 'node:path'
 import {homedir} from 'node:os'
@@ -28,7 +29,7 @@ function skillRoots(){const home=homedir();return [join(home,'.agents'),join(hom
 function skillDir(base:string){return join(base,'skills','tern-orchestration')}
 function defaultOmpDir(){return process.env.PI_CODING_AGENT_DIR||join(homedir(),'.omp','agent')}
 function ompExtensionPath(ompDir:string){return join(ompDir,'extensions','tern-orchestration.ts')}
-export async function install(settingsPath=defaultSettingsPath(),skipLink=false,skipSkill=false,ompDir=defaultOmpDir()){
+export async function install(settingsPath=defaultSettingsPath(),skipLink=false,skipSkill=false,ompDir=defaultOmpDir(),shellHookOptions?:ShellHookOptions){
  const settings=readSettings(settingsPath),cliPath=join(root,'src','cli.ts'),bunExe=findBun()
  if(!existsSync(settingsPath+'.tern-orch.bak')&&existsSync(settingsPath))copyFileSync(settingsPath,settingsPath+'.tern-orch.bak')
  upsertMcp(settings,mcpEntry(bunExe,cliPath));if(Array.isArray(settings.plugins_disabled))settings.plugins_disabled=settings.plugins_disabled.filter((x:string)=>x!=='tern-orchestration')
@@ -46,10 +47,11 @@ export async function install(settingsPath=defaultSettingsPath(),skipLink=false,
   mkdirSync(dirname(path),{recursive:true})
   copyFileSync(join(root,'omp-extension','tern-orchestration.ts'),path)
  }
+ syncShellHook(shellHookOptions)
  if(!skipLink)await runTern(['plugin','link',join(root,'plugin')])
  return{settingsPath,installed:true}
 }
-export async function uninstall(settingsPath=defaultSettingsPath(),skipLink=false,skipSkill=false,ompDir=defaultOmpDir()){
+export async function uninstall(settingsPath=defaultSettingsPath(),skipLink=false,skipSkill=false,ompDir=defaultOmpDir(),shellHookOptions?:ShellHookOptions){
  const settings=readSettings(settingsPath)
  if(Array.isArray(settings?.agents?.mcp))settings.agents.mcp=settings.agents.mcp.filter((x:any)=>x.name!=='tern-orchestration')
  else if(settings?.agents?.mcp)delete settings.agents.mcp['tern-orchestration']
@@ -59,6 +61,7 @@ export async function uninstall(settingsPath=defaultSettingsPath(),skipLink=fals
   for(const base of skillRoots())rmSync(skillDir(base),{recursive:true,force:true})
  }
  rmSync(ompExtensionPath(ompDir),{force:true})
+ removeShellHook(shellHookOptions)
  return{settingsPath,installed:false}
 }
 
@@ -67,6 +70,17 @@ async function main(){
  else if(cmd==='tsp-wrap'){
   const i=args.indexOf('--')
   const options=args.slice(1,i)
+  const command=args.slice(i+1)
+  if(options.includes('--omp-args')){
+   const ompArgs:unknown=JSON.parse(process.env.TERN_ORCH_OMP_ARGS??'null')
+   delete process.env.TERN_ORCH_OMP_ARGS
+   if(!Array.isArray(ompArgs)||!ompArgs.every(arg=>typeof arg==='string'))throw new Error('Expected a list of omp arguments')
+   command.push(...ompArgs)
+   if(options.includes('--omp-forward')){
+    process.exitCode=await Bun.spawn(command,{stdin:'inherit',stdout:'inherit',stderr:'inherit'}).exited
+    return
+   }
+  }
   const effortIndex=options.indexOf('--orch-effort'),agentIndex=options.indexOf('--orch-agent')
   const effort=effortIndex>=0?options[effortIndex+1]:undefined
   if(effort){
@@ -80,7 +94,7 @@ async function main(){
     process.env.CODEX_CONFIG=JSON.stringify({...config,model_reasoning_effort:effort})
    }
   }
-  await runTspWrap(args.slice(i+1))
+  await runTspWrap(command)
  }
  else if(cmd==='mcp')await serveMcp()
  else if(cmd==='agent-cli'){
@@ -88,11 +102,16 @@ async function main(){
   if(agent.source!=='custom')throw new Error(`The ${agent.id} CLI executable was not found on PATH`)
   process.exitCode=await Bun.spawn([agent.command,...args.slice(2)],{stdin:'inherit',stdout:'inherit',stderr:'inherit',env:{...process.env,...agent.env,TERN_ORCH_TSP_WRAPPED:'1'}}).exited
  }
- else if(cmd==='install'){console.log(JSON.stringify(await install(opt('settings',defaultSettingsPath()),args.includes('--skip-link'),args.includes('--skip-skill'),opt('omp-dir',defaultOmpDir()))))}
- else if(cmd==='uninstall'){console.log(JSON.stringify(await uninstall(opt('settings',defaultSettingsPath()),args.includes('--skip-link'),args.includes('--skip-skill'),opt('omp-dir',defaultOmpDir()))))}
+ else if(cmd==='install'||cmd==='uninstall'){
+  const operation=cmd==='install'?install:uninstall
+  const shellHookOptions=args.includes('--skip-shell-hook')?{profilePaths:[]}:undefined
+  console.log(JSON.stringify(await operation(opt('settings',defaultSettingsPath()),args.includes('--skip-link'),args.includes('--skip-skill'),opt('omp-dir',defaultOmpDir()),shellHookOptions)))
+ }
+ else if(cmd==='sync-shell-hook')syncShellHook()
+ else if(cmd==='remove-shell-hook')removeShellHook()
  else if(cmd==='status'||cmd==='doctor'){const broker=process.env.TERN_ORCH_BROKER;console.log(JSON.stringify({ok:true,broker:broker&&existsSync(broker)?JSON.parse(readFileSync(broker,'utf8')):null,bun:Bun.version,platform:process.platform}))}
  else if(['list','delegate','send','read','reply','stop','handoff','read-handoff'].includes(cmd)){
   const {callTool}=await import('./mcp-server');const map:any={list:'list_agents',delegate:'delegate_task',send:'send_to_worker',read:'read_worker',reply:'reply_to_worker',stop:'stop_worker',handoff:'handoff_session','read-handoff':'read_handoff'};const payload=args[1]?JSON.parse(args[1]):{};console.log(JSON.stringify(await callTool(map[cmd],payload),null,2))
- }else console.error('usage: cli.ts broker|tsp-wrap -- <cmd>|mcp|install|uninstall|status|doctor|list|delegate|send|read|reply|stop|handoff|read-handoff')
+ }else console.error('usage: cli.ts broker|tsp-wrap -- <cmd>|mcp|install|uninstall|sync-shell-hook|remove-shell-hook|status|doctor|list|delegate|send|read|reply|stop|handoff|read-handoff')
 }
 if(import.meta.main)await main()

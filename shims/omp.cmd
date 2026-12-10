@@ -42,9 +42,20 @@ goto scan
 if not defined TERN_ORCH_BUN set "TERN_ORCH_BUN=%APPDATA%\npm\node_modules\bun\bin\bun.exe"
 if not exist "%TERN_ORCH_BUN%" if "%TERN_ORCH_BUN%"=="%APPDATA%\npm\node_modules\bun\bin\bun.exe" set "TERN_ORCH_BUN=bun"
 if not defined TERN_ORCH_CLI set "TERN_ORCH_CLI=%~dp0..\src\cli.ts"
+if defined TERN_ORCH_OMP_ARGS goto wrap_omp_args
 "%TERN_ORCH_BUN%" run "%TERN_ORCH_CLI%" tsp-wrap -- "%real_omp%" %*
 exit /b %errorlevel%
 
 :forward
+if defined TERN_ORCH_OMP_ARGS goto forward_omp_args
 "%real_omp%" %*
+exit /b %errorlevel%
+
+:wrap_omp_args
+"%TERN_ORCH_BUN%" run "%TERN_ORCH_CLI%" tsp-wrap --omp-args -- "%real_omp%"
+exit /b %errorlevel%
+
+:forward_omp_args
+if not defined TERN_ORCH_BUN set "TERN_ORCH_BUN=bun"
+"%TERN_ORCH_BUN%" run "%TERN_ORCH_CLI%" tsp-wrap --omp-args --omp-forward -- "%real_omp%"
 exit /b %errorlevel%

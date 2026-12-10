@@ -175,6 +175,7 @@ local function sync_omp_extension()
 end
 local omp_synced, omp_sync_error = pcall(sync_omp_extension)
 if not omp_synced then tern.log.warn("omp extension", tostring(omp_sync_error)) end
+tern.process.run({find_bun(), "run", cli, "sync-shell-hook"}, function() end)
 local function prepend_shims(path)
 	local separator = windows and ";" or ":"
 	local function path_key(p)

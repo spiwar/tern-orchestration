@@ -118,7 +118,7 @@ test('CLI installs and removes both skill copies when Gemini is configured',()=>
  const cli=fileURLToPath(new URL('../src/cli.ts',import.meta.url))
  const env={...process.env,HOME:home,USERPROFILE:home}
  const run=(operation:string,...flags:string[])=>
-  execFileSync(process.execPath,['run',cli,operation,'--settings',path,'--skip-link',...flags],{env})
+  execFileSync(process.execPath,['run',cli,operation,'--settings',path,'--skip-link','--skip-shell-hook',...flags],{env})
  try{
   run('install','--skip-skill')
   expect(existsSync(agents)).toBe(false)
@@ -147,11 +147,11 @@ test('install and uninstall atomically merge temp settings without touching real
  const path=join(tempDir('orch-settings-'),'settings.json')
  const ompDir=join(dirname(path),'omp')
  writeFileSync(path,JSON.stringify({agents:{mcp:[{name:'other',enabled:true}]},plugins_disabled:['tern-orchestration','x']},null,2))
- await install(path,true,true,ompDir)
+ await install(path,true,true,ompDir,{profilePaths:[]})
  const x=JSON.parse(readFileSync(path,'utf8'));const entry=x.agents.mcp.find((m:any)=>m.name==='tern-orchestration')
  expect(entry).toBeTruthy();expect(entry.transport).toBe('stdio');expect(entry.env.TERN_WINDOW_KEY).toBe('${TERN_WINDOW_KEY}');expect(x.agents.mcp.some((m:any)=>m.name==='other')).toBe(true)
  expect(x.plugins_disabled).toEqual(['x']);expect(existsSync(path+'.tern-orch.bak')).toBe(true)
- await uninstall(path,true,true,ompDir)
+ await uninstall(path,true,true,ompDir,{profilePaths:[]})
  const y=JSON.parse(readFileSync(path,'utf8'));expect(y.agents.mcp.some((m:any)=>m.name==='tern-orchestration')).toBe(false);expect(y.agents.mcp.some((m:any)=>m.name==='other')).toBe(true)
 })
 
