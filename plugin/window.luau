@@ -238,6 +238,48 @@ tern.command({id = "handoff_session", title = "Orchestration: Handoff Session to
 		end)
 	end)
 end})
+local function wraps_omp()
+	local excluded = tern.getenv("TERN_ORCH_NO_WRAP_AGENTS") or ""
+	for item in string.gmatch(excluded, "[^,%s;]+") do
+		if string.lower(item) == "omp" then return false end
+	end
+	return true
+end
+local function setting_string(cx, key)
+	local ok, value = pcall(function() return cx.settings:get(key) end)
+	return ok and text_value(value) or nil
+end
+local function default_omp_agent(cx)
+	if not wraps_omp() then return false end
+	local cmd = setting_string(cx, "agent_command")
+	if not cmd then return true end
+	local lower = string.lower(string.match(cmd, "^%s*(.-)%s*$") or "")
+	return lower == "" or lower == "omp" or lower == "omp.exe"
+end
+local function open_wrapped_omp(cx, placement)
+	local launch = {command = "omp"}
+	local focused = cx.session:focused()
+	if placement == "new_tab" or not focused then
+		return cx.layout:new_tab(launch) ~= nil
+	end
+	local dir = (placement == "down" or placement == "below") and "down"
+		or (placement == "left" and "left")
+		or (placement == "up" and "up")
+		or "right"
+	return cx.layout:split(focused, dir, launch) ~= nil
+end
+tern.override("new_agent_block", function(cx)
+	if not default_omp_agent(cx) then return false end
+	local placement = setting_string(cx, "agent_placement") or "split"
+	if placement == "split" or placement == "beside" then
+		placement = setting_string(cx, "new_splits") or "right"
+	end
+	return open_wrapped_omp(cx, placement)
+end)
+tern.override("new_tab", function(cx)
+	if setting_string(cx, "new_blocks") ~= "agent" or not default_omp_agent(cx) then return false end
+	return open_wrapped_omp(cx, "new_tab")
+end)
 local function post_event(kind, ev)
 	local b = read_broker(); if not b then return end
 	tern.fetch(b.url .. "/window/event", {method = "POST", headers = {authorization = "Bearer " .. b.token, ["content-type"] = "application/json"}, body = tern.json.encode({kind = kind, ev = ev, windowKey = window_key})}, function() end)
@@ -366,7 +408,9 @@ tern.chrome.widget("worker", {name = "Workers", description = "Tern orchestratio
 	for _, w in ipairs(orch_workers) do
 		if w.status == "running" or w.status == "queued" then active = active + 1 end
 		if w.status == "failed" or w.status == "stopped" then warn = true end
-		table.insert(rows, {id = w.id, label = w.name or w.id, text = tostring(w.status or "unknown") .. " · " .. tostring(w.model or "")})
+		if #rows < 32 then
+			table.insert(rows, {id = w.id, label = w.name or w.id, text = tostring(w.status or "unknown") .. " · " .. tostring(w.model or "")})
+		end
 	end
 	local tone = active > 0 and "accent" or (warn and "warn" or "muted")
 	return {text = tostring(active > 0 and active or n) .. " worker" .. ((active > 0 and active or n) == 1 and "" or "s"), tone = tone, card = rows}
