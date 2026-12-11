@@ -2,7 +2,30 @@ agent=${0##*/}
 shim_dir=$(dirname -- "$0")
 id=$(printf '%s' "$agent" | tr '[:upper:]' '[:lower:]')
 excluded=$(printf '%s' "${TERN_ORCH_NO_WRAP_AGENTS:-}" | tr '[:upper:][:space:]' '[:lower:],')
-if [ "${TERN_ORCH_TSP_WRAPPED:-}" != 1 ] && [ "${TERN_TSP:-}" != 0 ] && { [ -n "${TERN_PANE:-}" ] || [ -n "${TERN_ACP:-}" ]; }; then
+
+interactive_agent() {
+    positional=
+    for arg do
+        [ "$arg" = -- ] && break
+        case ${arg%%=*} in
+            -p|--print|-h|--help|-v|-V|--version|--acp|--output-format|--input-format|--sdk-url) return 1 ;;
+        esac
+        case $arg in
+            -*) ;;
+            *)
+                if [ -z "$positional" ]; then
+                    case $(printf '%s' "$arg" | tr '[:upper:]' '[:lower:]') in
+                        exec|e|acp|mcp|auth|login|logout|config|doctor|update|upgrade|install|uninstall|plugin|plugins|completion|completions|setup-token|app-server|apply|review|cloud|sandbox|debug|features|init|help|version) return 1 ;;
+                    esac
+                    positional=1
+                fi
+                ;;
+        esac
+    done
+    return 0
+}
+
+if [ "${TERN_ORCH_TSP_WRAPPED:-}" != 1 ] && [ "${TERN_TSP:-}" != 0 ] && { [ -n "${TERN_PANE:-}" ] || [ -n "${TERN_ACP:-}" ]; } && interactive_agent "$@"; then
     case ",$excluded," in
         *,"$id",*) ;;
         *) exec "$shim_dir/tern" acp "$agent" "$@" ;;

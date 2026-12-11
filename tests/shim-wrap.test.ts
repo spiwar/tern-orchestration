@@ -56,19 +56,41 @@ test.skipIf(!windows)('tern shim forwards excluded, already wrapped, and TERN_TS
  }
 })
 
-test.skipIf(!windows)('tern shim wraps PowerShell auto-ACP calls and keeps typed arguments intact',()=>{
+test.skipIf(!windows)('tern shim wraps PowerShell auto-ACP calls and skips tsp-wrap for non-interactive typed commands',()=>{
  for(const agent of ['claude','codex','copilot']){
   const typed=runShim('tern',['acp',`--typed=${agent}`,'--resume','with spaces'])
   expect(typed.exitCode).toBe(23)
   expect(typed.stdout.toString().trim()).toBe(`run "test cli.ts" tsp-wrap -- "${realTern}" acp --typed=${agent} --resume "with spaces"`)
  }
+ for(const args of [
+  ['acp','--typed=codex','--version'],
+  ['acp','--typed=claude','-p','probe'],
+  ['acp','--typed=codex','exec','probe'],
+  ['acp','--typed=copilot','--help'],
+ ]){
+  const result=runShim('tern',args,{TERN_ORCH_REAL_TERN:mockBun})
+  expect(result.exitCode).toBe(23)
+  expect(result.stdout.toString().trim()).toBe(args.join(' '))
+ }
 })
 
-test.skipIf(!windows)('agent shims wrap inside a Tern pane',()=>{
+test.skipIf(!windows)('agent shims wrap interactive launches and forward non-interactive CLI commands',()=>{
  for(const id of ['agy','codex','claude','copilot']){
   const result=runShim(id,['--flag','with spaces'],{TERN_PANE:'123'})
   expect(result.exitCode).toBe(23)
   expect(result.stdout.toString().trim()).toBe(`run "test cli.ts" tsp-wrap -- "${realTern}" acp ${id} --flag "with spaces"`)
+ }
+ for(const [id,args] of [
+  ['claude',['-p','probe']],
+  ['codex',['exec','probe']],
+  ['copilot',['--version']],
+  ['agy',['--help']],
+ ] as [string,string[]][]){
+  writeFileSync(join(scratch,`${id}.cmd`),`@echo off\r\necho REAL-${id.toUpperCase()} %*\r\nexit /b 24\r\n`)
+  const PATH=`${resolve('shims')};${scratch};${process.env.PATH}`
+  const result=runShim(id,args,{PATH,TERN_PANE:'123'})
+  expect(result.exitCode).toBe(24)
+  expect(result.stdout.toString().trim()).toBe(`REAL-${id.toUpperCase()} ${args.join(' ')}`)
  }
 })
 

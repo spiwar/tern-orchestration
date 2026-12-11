@@ -12,6 +12,8 @@ if "%TERN_ORCH_TSP_WRAPPED%"=="1" goto forward
 if "%TERN_TSP%"=="0" goto forward
 if not "%~1"=="acp" goto forward
 set "session_agent="
+set "typed_mode="
+set "positional="
 :scan
 shift /1
 set "agent=%~1"
@@ -20,8 +22,10 @@ if not defined agent (
     goto decide
 )
 if "%agent%"=="--typed" (
+    set "typed_mode=1"
     set "agent=%~2"
-    goto decide
+    shift /1
+    goto scan_typed
 )
 for %%O in (--resume --restore --fork) do if "%agent%"=="%%O" (
     set "session_agent=%~2"
@@ -30,6 +34,17 @@ for %%O in (--resume --restore --fork) do if "%agent%"=="%%O" (
 for %%O in (--model --mode --prompt --add-dir --handoff --effort) do if "%agent%"=="%%O" goto skip_value
 if "%agent:~0,1%"=="-" goto scan
 goto decide
+
+:scan_typed
+shift /1
+if [%1]==[] goto decide
+set "targ=%~1"
+if "%targ%"=="--" goto decide
+for /f "tokens=1 delims==" %%F in ("%targ%") do for %%A in (-p --print -h --help -v -V --version --acp --output-format --input-format --sdk-url) do if "%%F"=="%%A" goto forward
+if "%targ:~0,1%"=="-" goto scan_typed
+if not defined positional for %%A in (exec e acp mcp auth login logout config doctor update upgrade install uninstall plugin plugins completion completions setup-token app-server apply review cloud sandbox debug features init help version) do if /i "%targ%"=="%%A" goto forward
+set "positional=1"
+goto scan_typed
 
 :skip_value
 shift /1

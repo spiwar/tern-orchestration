@@ -120,7 +120,10 @@ local function acp_agent(args, session)
 		local typed = string.match(arg, "^%-%-typed=(.+)$")
 		if typed then return typed end
 		if string.sub(arg, 1, 1) ~= "-" then return arg end
-		if arg == "--resume" or arg == "--restore" or arg == "--fork" then
+		local inline_session = string.match(arg, "^%-%-resume=(.+)$") or string.match(arg, "^%-%-restore=(.+)$") or string.match(arg, "^%-%-fork=(.+)$")
+		if inline_session then
+			session = inline_session
+		elseif arg == "--resume" or arg == "--restore" or arg == "--fork" then
 			session = args[i + 1] or session
 			i += 1
 		elseif arg == "--model" or arg == "--mode" or arg == "--prompt" or arg == "--add-dir" or arg == "--handoff" or arg == "--effort" or arg == "--orch-effort" then
@@ -272,20 +275,28 @@ local function shell_agent(program, args)
 end
 local function extract_effort(args)
 	local effort
+	local had_legacy = false
 	local i = 2
 	while i <= #args do
 		local arg = args[i]
-		local inline = string.match(arg, "^%-%-effort=(.+)$") or string.match(arg, "^%-%-orch%-effort=(.+)$")
-		if inline then
-			effort = inline
-			args[i] = "--effort=" .. inline
+		local inline_effort = string.match(arg, "^%-%-effort=(.+)$")
+		local inline_legacy = string.match(arg, "^%-%-orch%-effort=(.+)$")
+		if inline_effort then
+			effort = inline_effort
+			i += 1
+		elseif inline_legacy then
+			effort = inline_legacy
+			had_legacy = true
+			args[i] = "--effort=" .. inline_legacy
 			i += 1
 		elseif arg == "--orch-effort" or arg == "--effort" then
 			if args[i + 1] and not string.match(args[i + 1], "^%-%-") then
+				if arg == "--orch-effort" then had_legacy = true end
 				args[i] = "--effort"
 				effort = args[i + 1]
 				i += 2
 			elseif arg == "--orch-effort" then
+				had_legacy = true
 				table.remove(args, i)
 			else
 				i += 1
@@ -298,7 +309,7 @@ local function extract_effort(args)
 			i += 1
 		end
 	end
-	return effort
+	return effort, had_legacy
 end
 tern.on("spawn", function(spec)
 	local env = spec.env or {}
@@ -312,7 +323,7 @@ tern.on("spawn", function(spec)
 	env.TERN_PATH_PREPEND = prepend_shims(env.TERN_PATH_PREPEND or tern.getenv("TERN_PATH_PREPEND"))
 	if (env.TERN_ORCH_TSP_WRAPPED or tern.getenv("TERN_ORCH_TSP_WRAPPED")) == "1" then return spec end
 	if (env.TERN_TSP or tern.getenv("TERN_TSP")) == "0" then return spec end
-	if windows and env.TERN_ACP and env.TERN_ACP ~= "" then env.TERN_ACP = shims .. "\\tern.cmd" end
+	if env.TERN_ACP and env.TERN_ACP ~= "" then env.TERN_ACP = shims .. (windows and "\\tern.cmd" or "/tern") end
 
 	local program, args = spec.program, spec.args or {}
 	if not is_tern(program) and not is_omp(program) then program, args = shell_agent(program, args) end
@@ -329,11 +340,7 @@ tern.on("spawn", function(spec)
 	end
 	if args[1] ~= "acp" then return spec end
 	local agent = acp_agent(args)
-	local had_legacy = false
-	for _, arg in ipairs(args) do
-		if arg == "--orch-effort" or string.match(arg, "^%-%-orch%-effort=") then had_legacy = true; break end
-	end
-	local effort = extract_effort(args)
+	local effort, had_legacy = extract_effort(args)
 	if effort and effort ~= "" then
 		env.TERN_ORCH_EFFORT = effort
 		if string.lower(string.match(agent or "", "^([^:]+)") or "") == "codex" then

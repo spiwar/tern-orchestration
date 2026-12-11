@@ -348,7 +348,10 @@ export class TspProxy{
  private mainSeen?:boolean
  private startedAt=Date.now()
  private fallbackWorkers=new Set<string>()
+ private rewoundWorkers=new Set<string>()
  private previousWorkers?:Set<string>
+ currentCwd?:string
+ private osc7Pending=''
  private mainChildIds=new Set<string>()
  private hiddenMainIds=new Set<string>()
  private nodeParent=new Map<string,string>()
@@ -393,7 +396,10 @@ export class TspProxy{
   this.outBuf=this.outBuf.length?Buffer.concat([this.outBuf,chunk]):Buffer.from(chunk)
   const out:Buffer[]=[]
   const plain=(bytes:Buffer)=>{
-   if(bytes.length)out.push(bytes.includes(DA1)?Buffer.from(bytes.toString('latin1').replaceAll(DA1,''),'latin1'):bytes)
+   if(bytes.length){
+    this.trackOsc7(bytes)
+    out.push(bytes.includes(DA1)?Buffer.from(bytes.toString('latin1').replaceAll(DA1,''),'latin1'):bytes)
+   }
   }
   for(;;){
    const at=this.outBuf.indexOf(INPUT_APC)
@@ -459,7 +465,7 @@ export class TspProxy{
       this.avatarStylesInstalled=false;this.mainSeen=false
       this.outToChildS.clear()
       this.wakePrompts.clear();this.forgetMainTree('main',[],new Set())
-      this.mainChildIds.clear();this.hiddenMainIds.clear()
+      this.mainChildIds.clear();this.hiddenMainIds.clear();this.rewoundWorkers.clear()
       this.nativeScreens.clear();this.peekRef=null;this.tapeOpen=false
       this.resetDock()
      }
@@ -659,7 +665,7 @@ export class TspProxy{
    if(this.surfaceKind==='omp'&&id!=='main'&&!turnRemoved){agent.toolNodeId=null;continue}
    if(agent.mounted&&!removed.has(agent.parentId))ops.push(['del',agent.mounted.id])
    this.inlineAgents.delete(workerId)
-   if(id!=='main')this.fallbackWorkers.delete(workerId)
+   if(id!=='main'){this.fallbackWorkers.delete(workerId);this.rewoundWorkers.add(workerId)}
   }
   for(const node of removed){
    const prompt=this.wakePrompts.get(node)
@@ -701,6 +707,7 @@ export class TspProxy{
     if(!byId.has(workerId))continue
    }else if(!byId.has(workerId)&&workerId.length!==18)continue
    tool.hidden=true
+   this.rewoundWorkers.delete(workerId)
    if(tool.parentId==='main')this.hiddenMainIds.add(tool.id)
    ops.push(['set',tool.id,{hidden:true}])
    const agent=this.inlineAgents.get(workerId)
@@ -964,8 +971,9 @@ export class TspProxy{
    const present=new Set(workers.map(w=>w.id))
    if(this.peekRef&&!present.has(this.peekRef))this.peekRef=null
    for(const id of this.fallbackWorkers)if(!present.has(id))this.fallbackWorkers.delete(id)
+   for(const id of this.rewoundWorkers)if(!present.has(id))this.rewoundWorkers.delete(id)
    for(const worker of workers){
-    if(isLive(worker.status)||(worker.activityAt??0)>=this.startedAt||(this.previousWorkers&&!this.previousWorkers.has(worker.id)))this.fallbackWorkers.add(worker.id)
+    if(!this.rewoundWorkers.has(worker.id)&&(isLive(worker.status)||(worker.activityAt??0)>=this.startedAt||(this.previousWorkers&&!this.previousWorkers.has(worker.id))))this.fallbackWorkers.add(worker.id)
    }
    this.previousWorkers=present
   }
@@ -1312,6 +1320,31 @@ export class TspProxy{
   }catch{}
   return false
  }
+ private trackOsc7(bytes:Buffer){
+  const prefix='\x1b]7;'
+  const text=this.osc7Pending+bytes.toString('utf8')
+  this.osc7Pending=''
+  let pos=0
+  for(;;){
+   const at=text.indexOf(prefix,pos)
+   if(at<0){
+    const esc=text.lastIndexOf('\x1b')
+    if(esc>=pos&&prefix.startsWith(text.slice(esc)))this.osc7Pending=text.slice(esc)
+    return
+   }
+   const bodyStart=at+prefix.length
+   const bel=text.indexOf('\x07',bodyStart),st=text.indexOf(ST,bodyStart)
+   const end=bel>=0&&(st<0||bel<st)?bel:st
+   if(end<0){
+    const rest=text.slice(at)
+    if(rest.length<=4096)this.osc7Pending=rest
+    return
+   }
+   const path=parseOsc7Path(text.slice(bodyStart,end))
+   if(path)this.currentCwd=path
+   pos=end+(end===st?2:1)
+  }
+ }
  dispatch(act:string,j:any){
   const{name,value:val,ref:id}=actionTarget(act,j)
   if(name)this.events.traceAction?.(name,id)
@@ -1376,17 +1409,35 @@ export function acpChildEnv(env:NodeJS.ProcessEnv,shimsDir:string,platform=proce
  child.Path=copilotPath(claude?[win32.dirname(claude),path].filter(Boolean).join(';'):path)
  return child
 }
-const acpArgvAgent=(argv:string[])=>{
+export function parseOsc7Path(uri:string,platform=process.platform):string|undefined{
+ let url:URL
+ try{url=new URL(uri.trim())}catch{return}
+ if(url.protocol!=='file:')return
+ let pathname:string
+ try{pathname=decodeURIComponent(url.pathname)}catch{return}
+ if(platform==='win32'){
+  if(/^\/[A-Za-z]:(?:\/|$)/.test(pathname))return win32.normalize(pathname.slice(1))
+  if(url.hostname&&url.hostname.toLowerCase()!=='localhost')return win32.normalize(`\\\\${url.hostname}${pathname}`)
+  return pathname?win32.normalize(pathname):undefined
+ }
+ return pathname||undefined
+}
+export function acpArgvAgent(argv:string[]){
  if(/^(omp|omp\.exe|omp\.cmd)$/i.test(argv[0]?.split(/[/\\]/).at(-1)??''))return 'omp'
  const i=argv.indexOf('acp')
  if(i<0)return
+ let session:string|undefined
  for(let j=i+1;j<argv.length;j++){
   const arg=argv[j]
   const typed=arg.match(/^--typed=(.+)$/)
   if(typed)return typed[1]
+  const inlineSession=arg.match(/^--(?:resume|restore|fork)=(.+)$/)
+  if(inlineSession){session=inlineSession[1];continue}
+  if(['--resume','--restore','--fork'].includes(arg)){session=argv[++j]??session;continue}
+  if(['--model','--mode','--prompt','--add-dir','--handoff','--effort','--orch-effort'].includes(arg)){j++;continue}
   if(!arg.startsWith('-'))return arg
-  if(['--resume','--restore','--fork','--model','--mode','--prompt','--add-dir','--handoff','--effort','--orch-effort'].includes(arg))j++
  }
+ return session?.split(':')[0]||undefined
 }
 export async function runTspWrap(argv:string[]){
  const sourceAgent=acpArgvAgent(argv)
@@ -1450,7 +1501,7 @@ export async function runTspWrap(argv:string[]){
    if(proxy.coordinatorMode)reportMode(proxy.coordinatorMode)
    delay=250;const reader=r.body.getReader();let buf='';const dec=new TextDecoder()
    while(!stream.signal.aborted){const x=await reader.read();if(x.done)break;buf+=dec.decode(x.value,{stream:true});let i
-    while((i=buf.indexOf('\n'))>=0){const line=buf.slice(0,i);buf=buf.slice(i+1);if(!line.trim())continue;try{const m=JSON.parse(line);if(m.workers){workers=m.workers;proxy.workersUpdated(!!pane)}else if(m.type==='worker_dirty')proxy.workerDirty(m.workerId);else if(m.type==='capture_transcript'&&m.requestId)void post(`/api/panes/${encodeURIComponent(pane)}/transcript`,{request_id:m.requestId,turns:proxy.captureTranscript(),cwd:process.cwd(),source_agent:sourceAgent})}catch{}}
+    while((i=buf.indexOf('\n'))>=0){const line=buf.slice(0,i);buf=buf.slice(i+1);if(!line.trim())continue;try{const m=JSON.parse(line);if(m.workers){workers=m.workers;proxy.workersUpdated(!!pane)}else if(m.type==='worker_dirty')proxy.workerDirty(m.workerId);else if(m.type==='capture_transcript'&&m.requestId)void post(`/api/panes/${encodeURIComponent(pane)}/transcript`,{request_id:m.requestId,turns:proxy.captureTranscript(),cwd:proxy.currentCwd??process.cwd(),source_agent:sourceAgent})}catch{}}
    }
   }catch(e){if(!stream.signal.aborted)debug({event:'broker-loop-error',error:String(e)})}
   finally{reportMode=undefined}

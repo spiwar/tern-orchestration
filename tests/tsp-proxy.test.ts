@@ -1,5 +1,5 @@
 import {test,expect} from 'bun:test'
-import {TspProxy,acpChildEnv,apc,createInjectionWriter,stripShimsFromPath,trayFrame,trayNode} from '../src/tsp-proxy'
+import {TspProxy,acpArgvAgent,acpChildEnv,apc,createInjectionWriter,parseOsc7Path,stripShimsFromPath,trayFrame,trayNode} from '../src/tsp-proxy'
 import {defaultSettingsPath,ternSettingsPath} from '../src/cli'
 import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
@@ -667,20 +667,28 @@ test('ACP retains Tern native Fold work and tool previews while upgrading delega
  expect(acpOps(p,2,[update])).toEqual([update])
 })
 
-test('rewinding a turn removes its inline worker card in ACP and omp without resurrecting a fallback',()=>{
- const acpWorkers=[w(workerId,'done')]
+test('rewinding a turn removes its inline worker card in ACP and omp without resurrecting on broker updates',()=>{
+ const acpWorkers=[w(workerId,'running')]
  const acpProxy=setup(acpWorkers)
  acpOps(acpProxy.p,1,[['add','main','acp',null,{id:'main',k:'col'}],composerMount])
- acpProxy.p.workersUpdated()
  const del=delegation('main.tool:del',[resultNode('main.tool:del.result',`{"worker_id":"${workerId}"}`)])
  expect(acpOps(acpProxy.p,2,[['add',del.id,'main',null,del]])).toContainEqual(
   expect.arrayContaining(['add',`orch.agent.wrap.${workerId}`,'main',del.id]),
  )
+ acpProxy.p.workersUpdated()
  const rewoundAcp=acpOps(acpProxy.p,3,[['del',del.id]])
  expect(rewoundAcp).toContainEqual(['del',`orch.agent.wrap.${workerId}`])
  expect(rewoundAcp.some((op:any)=>op[0]==='add'&&op[1]===`orch.agent.wrap.${workerId}`)).toBe(false)
+ const acpInjectedBefore=acpProxy.injected.length
+ acpProxy.p.workersUpdated()
+ const acpAfter=acpProxy.injected.slice(acpInjectedBefore).flatMap(frameOps)
+ expect(acpAfter.some((op:any)=>op[0]==='add'&&op[1]===`orch.agent.wrap.${workerId}`)).toBe(false)
+ const del2=delegation('main.tool:del2',[resultNode('main.tool:del2.result',`{"worker_id":"${workerId}"}`)])
+ expect(acpOps(acpProxy.p,4,[['add',del2.id,'main',null,del2]])).toContainEqual(
+  expect.arrayContaining(['add',`orch.agent.wrap.${workerId}`,'main',del2.id]),
+ )
 
- const ompWorkers=[w(workerId,'done')]
+ const ompWorkers=[w(workerId,'running')]
  const ompProxy=setup(ompWorkers)
  ompProxy.p.output(Buffer.from(apc('o',{id:'s1',mode:'inline',role:'omp.session'})))
  ompProxy.p.output(Buffer.from(apc('f',{sf:'s1',s:1,ops:[
@@ -698,6 +706,32 @@ test('rewinding a turn removes its inline worker card in ACP and omp without res
  const rewoundOmp=frameOps(ompProxy.p.output(Buffer.from(apc('f',{sf:'s1',s:3,ops:[['del','u1']]}))).toString())
  expect(rewoundOmp).toContainEqual(['del',`orch.agent.wrap.${workerId}`])
  expect(rewoundOmp.some((op:any)=>op[0]==='add'&&op[1]===`orch.agent.wrap.${workerId}`)).toBe(false)
+ const ompInjectedBefore=ompProxy.injected.length
+ ompProxy.p.workersUpdated()
+ const ompAfter=ompProxy.injected.slice(ompInjectedBefore).flatMap(frameOps)
+ expect(ompAfter.some((op:any)=>op[0]==='add'&&op[1]===`orch.agent.wrap.${workerId}`)).toBe(false)
+})
+
+test('TspProxy tracks OSC 7 directory moves across chunks and acpArgvAgent detects resumed providers',()=>{
+ expect(parseOsc7Path('file:///C:/Users/example/my%20repo','win32')).toBe('C:\\Users\\example\\my repo')
+ expect(parseOsc7Path('file://WORKSTATION/D:/work/app','win32')).toBe('D:\\work\\app')
+ expect(parseOsc7Path('file://fileserver/share/repo','win32')).toBe('\\\\fileserver\\share\\repo')
+ expect(parseOsc7Path('file://host/home/user/my%20repo','linux')).toBe('/home/user/my repo')
+
+ const {p}=setup([])
+ const bel=Buffer.from('\x1b]7;file:///C:/Projects/first%20dir\x07')
+ expect(p.output(bel.subarray(0,12)).toString()).toBe(bel.subarray(0,12).toString())
+ expect(p.currentCwd).toBeUndefined()
+ expect(p.output(bel.subarray(12)).toString()).toBe(bel.subarray(12).toString())
+ expect(p.currentCwd).toBe(parseOsc7Path('file:///C:/Projects/first%20dir'))
+ p.output(Buffer.from('\x1b]7;file://HOST/D:/Projects/moved\x1b\\'))
+ expect(p.currentCwd).toBe(parseOsc7Path('file://HOST/D:/Projects/moved'))
+
+ expect(acpArgvAgent(['tern','acp','--restore','copilot:abc'])).toBe('copilot')
+ expect(acpArgvAgent(['tern','acp','--resume=claude:xyz'])).toBe('claude')
+ expect(acpArgvAgent(['tern','acp','--fork','agy:123'])).toBe('agy')
+ expect(acpArgvAgent(['tern','acp','--effort','high','codex'])).toBe('codex')
+ expect(acpArgvAgent(['tern','acp','--typed=copilot','--resume','abc'])).toBe('copilot')
 })
 test('OSC877 orch actions intercepted and non-orch passthrough preserved',()=>{
  const{p,injected,actions}=setup([w('w1','running')])

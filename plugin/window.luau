@@ -90,26 +90,55 @@ end
 local function text_value(value)
 	return type(value) == "string" and value ~= "" and value or nil
 end
+local function shell_tokens(text)
+	local words = {}
+	local i = 1
+	while i <= #text do
+		local pos = string.find(text, "%S", i)
+		if not pos then break end
+		local parts = {}
+		while pos <= #text do
+			local ch = string.sub(text, pos, pos)
+			if string.match(ch, "%s") then break end
+			if ch == "'" or ch == '"' then
+				local last = string.find(text, ch, pos + 1, true)
+				if not last then table.insert(parts, string.sub(text, pos + 1)); pos = #text + 1; break end
+				table.insert(parts, string.sub(text, pos + 1, last - 1))
+				pos = last + 1
+			else
+				table.insert(parts, ch)
+				pos += 1
+			end
+		end
+		table.insert(words, table.concat(parts))
+		i = pos + 1
+	end
+	return words
+end
 local function acp_source_from_args(acp)
-	local typed = string.match(acp, "%-%-typed=([%w_.-]+)")
-	if typed then return typed end
-	local skip = false
-	for token in string.gmatch(acp, "%S+") do
-		local word = string.gsub(token, "^['\"]", "")
-		word = string.gsub(word, "['\"]$", "")
-		if skip then
-			skip = false
-		elseif word == "--model" or word == "--mode" or word == "--prompt" or word == "--add-dir" or word == "--handoff" or word == "--effort" or word == "--orch-effort" then
-			skip = true
+	local session
+	local tokens = shell_tokens(acp)
+	local i = 1
+	while i <= #tokens do
+		local word = tokens[i]
+		local typed = string.match(word, "^%-%-typed=([%w_.-]+)$")
+		if typed then return typed end
+		local inline_session = string.match(word, "^%-%-resume=([%w_.-]+):")
+			or string.match(word, "^%-%-restore=([%w_.-]+):")
+			or string.match(word, "^%-%-fork=([%w_.-]+):")
+		if inline_session then
+			session = inline_session
 		elseif word == "--resume" or word == "--restore" or word == "--fork" then
-			skip = true
+			session = (tokens[i + 1] and string.match(tokens[i + 1], "^([%w_.-]+):")) or session
+			i += 1
+		elseif word == "--model" or word == "--mode" or word == "--prompt" or word == "--add-dir" or word == "--handoff" or word == "--effort" or word == "--orch-effort" then
+			i += 1
 		elseif string.sub(word, 1, 1) ~= "-" then
 			return string.match(word, "^([%w_][%w_.-]*)")
 		end
+		i += 1
 	end
-	return string.match(acp, "%-%-resume%s+['\"]?([%w_.-]+):")
-		or string.match(acp, "%-%-restore%s+['\"]?([%w_.-]+):")
-		or string.match(acp, "%-%-fork%s+['\"]?([%w_.-]+):")
+	return session
 end
 local function pane_agent(cx, pane)
 	for _, agent in ipairs(cx.agents:list()) do
@@ -296,6 +325,7 @@ end
 tern.override("new_agent_block", function(cx)
 	if not default_omp_agent(cx) then return false end
 	local placement = setting_string(cx, "agent_placement") or "split"
+	if placement == "replace" or placement == "replace_if_alone" then return false end
 	if placement == "split" or placement == "beside" then
 		placement = setting_string(cx, "new_splits") or "right"
 	end
