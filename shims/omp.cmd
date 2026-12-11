@@ -15,6 +15,8 @@ if not defined real_omp (
 
 :ready
 if "%TERN_ORCH_TSP_WRAPPED%"=="1" goto forward
+if "%TERN_TSP%"=="0" goto forward
+if "%PI_TUI_NATIVE%"=="0" goto forward
 if not defined TERN_PANE goto forward
 if defined TERN_ORCH_NO_WRAP_AGENTS for %%A in (%TERN_ORCH_NO_WRAP_AGENTS%) do if /i "%%~A"=="omp" goto forward
 set "positional="
@@ -24,7 +26,7 @@ set "skip_value="
 if [%1]==[] goto wrap
 set "arg=%~1"
 shift /1
-for /f "tokens=1 delims==" %%F in ("%arg%") do for %%A in (-p --print -h --help -v --version --export --alias --mode) do if "%%F"=="%%A" goto forward
+for /f "tokens=1 delims==" %%F in ("%arg%") do for %%A in (-p --print -h --help -v --version --export --alias --mode --output-schema --output-schema-mode) do if "%%F"=="%%A" goto forward
 if defined skip_value (
     set "skip_value="
     if not "%arg:~0,1%"=="-" goto scan

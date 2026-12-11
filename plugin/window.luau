@@ -90,16 +90,33 @@ end
 local function text_value(value)
 	return type(value) == "string" and value ~= "" and value or nil
 end
+local function acp_source_from_args(acp)
+	local typed = string.match(acp, "%-%-typed=([%w_.-]+)")
+	if typed then return typed end
+	local skip = false
+	for token in string.gmatch(acp, "%S+") do
+		local word = string.gsub(token, "^['\"]", "")
+		word = string.gsub(word, "['\"]$", "")
+		if skip then
+			skip = false
+		elseif word == "--model" or word == "--mode" or word == "--prompt" or word == "--add-dir" or word == "--handoff" or word == "--effort" or word == "--orch-effort" then
+			skip = true
+		elseif word == "--resume" or word == "--restore" or word == "--fork" then
+			skip = true
+		elseif string.sub(word, 1, 1) ~= "-" then
+			return string.match(word, "^([%w_][%w_.-]*)")
+		end
+	end
+	return string.match(acp, "%-%-resume%s+['\"]?([%w_.-]+):")
+		or string.match(acp, "%-%-restore%s+['\"]?([%w_.-]+):")
+		or string.match(acp, "%-%-fork%s+['\"]?([%w_.-]+):")
+end
 local function pane_agent(cx, pane)
 	for _, agent in ipairs(cx.agents:list()) do
 		if pane_key(agent.pane) == pane_key(pane) then
 			local command = text_value(agent.command)
 			local acp = command and string.match(command, "%f[%w]acp['\"]?%s+(.+)")
-			local source = acp and (string.match(acp, "%-%-typed=([%w_.-]+)")
-				or string.match(acp, "^['\"]?([%w_][%w_.-]*)")
-				or string.match(acp, "%-%-resume%s+['\"]?([%w_.-]+):")
-				or string.match(acp, "%-%-restore%s+['\"]?([%w_.-]+):")
-				or string.match(acp, "%-%-fork%s+['\"]?([%w_.-]+):"))
+			local source = acp and acp_source_from_args(acp)
 			if command and string.match(command, "%f[%w]omp%f[%W]") then source = source or "omp" end
 			return text_value(agent.cwd), source
 		end
@@ -163,7 +180,7 @@ local function handoff_command(h)
 			local modes = handoff_modes[string.lower(h.agent)]
 			table.insert(parts, quote(modes and modes[h.mode] or h.mode))
 		end
-		if text_value(h.effort) then table.insert(parts, "--orch-effort"); table.insert(parts, quote(h.effort)) end
+		if text_value(h.effort) then table.insert(parts, "--effort"); table.insert(parts, quote(h.effort)) end
 	end
 	return table.concat(parts, " ")
 end

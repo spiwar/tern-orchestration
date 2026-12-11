@@ -36,17 +36,21 @@ test.skipIf(!windows||!existsSync(realTern))('tern shim forwards --version uncha
  expect(result.stdout.toString()).toMatch(/^tern \d+\.\d+\.\d+/)
 })
 
-test.skipIf(!windows)('tern shim wraps new, resumed, and forked sessions',()=>{
- for(const args of [['acp','agy'],['acp','--resume','agy:123'],['acp','--fork','extra:123'],['acp','--model','test-model','claude']]){
+test.skipIf(!windows)('tern shim wraps new, resumed, forked, and effort-configured sessions',()=>{
+ for(const args of [['acp','agy'],['acp','--resume','agy:123'],['acp','--fork','extra:123'],['acp','--model','test-model','claude'],['acp','--effort','high','codex']]){
   const result=runShim('tern',args)
   expect(result.exitCode).toBe(23)
   expect(result.stdout.toString().trim()).toBe(`run "test cli.ts" tsp-wrap -- "${realTern}" ${args.join(' ')}`)
  }
 })
 
-test.skipIf(!windows)('tern shim forwards excluded and already wrapped agents',()=>{
- for(const [agent,wrapped] of [['copilot',''],['agy','1']]){
-  const result=runShim('tern',['acp',agent],{TERN_ORCH_REAL_TERN:mockBun,TERN_ORCH_TSP_WRAPPED:wrapped,TERN_ORCH_NO_WRAP_AGENTS:'claude, COPILOT'})
+test.skipIf(!windows)('tern shim forwards excluded, already wrapped, and TERN_TSP=0 agents',()=>{
+ for(const [agent,overrides] of [
+  ['copilot',{TERN_ORCH_NO_WRAP_AGENTS:'claude, COPILOT'}],
+  ['agy',{TERN_ORCH_TSP_WRAPPED:'1'}],
+  ['codex',{TERN_TSP:'0'}],
+ ] as [string,Record<string,string>][]){
+  const result=runShim('tern',['acp',agent],{TERN_ORCH_REAL_TERN:mockBun,...overrides})
   expect(result.exitCode).toBe(23)
   expect(result.stdout.toString().trim()).toBe(`acp ${agent}`)
  }
@@ -79,24 +83,25 @@ test.skipIf(!windows)('omp shim wraps interactive Tern launches and preserves th
  }
 })
 
-test.skipIf(!windows)('omp shim forwards noninteractive, excluded, and already wrapped launches',()=>{
+test.skipIf(!windows)('omp shim forwards noninteractive, excluded, already wrapped, and plain-mode launches',()=>{
  const scope={TERN_PANE:'123',TERN_OMP_BIN:mockBun}
- for(const args of [['--version'],['-p','prompt'],['--mode','rpc'],['--mode=json'],['--help'],['--export','session'],['--alias','profile'],['config','list'],['--profile','isolated','models']]){
+ for(const args of [['--version'],['-p','prompt'],['--mode','rpc'],['--mode=json'],['--help'],['--export','session'],['--alias','profile'],['--output-schema','schema.json'],['config','list'],['--profile','isolated','models']]){
   const result=runShim('omp',args,scope)
   expect(result.exitCode).toBe(23)
   expect(result.stdout.toString().trim()).toBe(args.join(' '))
  }
- for(const [key,value] of [['TERN_ORCH_TSP_WRAPPED','1'],['TERN_ORCH_NO_WRAP_AGENTS','codex, OMP'],['TERN_PANE','']]){
+ for(const [key,value] of [['TERN_ORCH_TSP_WRAPPED','1'],['TERN_ORCH_NO_WRAP_AGENTS','codex, OMP'],['TERN_PANE',''],['TERN_TSP','0'],['PI_TUI_NATIVE','0']]){
   const result=runShim('omp',['prompt'],{...scope,[key]:value})
   expect(result.exitCode).toBe(23)
   expect(result.stdout.toString().trim()).toBe('prompt')
  }
 })
 
-test.skipIf(!windows)('agent shims forward to the real CLI outside Tern and in already wrapped sessions',()=>{
+test.skipIf(!windows)('agent shims forward to the real CLI outside Tern, in already wrapped sessions, and under TERN_TSP=0',()=>{
  writeFileSync(join(scratch,'codex.cmd'),'@echo off\r\necho CODEX %*\r\nexit /b 24\r\n')
  const PATH=`${resolve('shims')};${scratch};${process.env.PATH}`
- for(const env of [{TERN_PANE:'',TERN_ORCH_TSP_WRAPPED:''},{TERN_PANE:'123',TERN_ORCH_TSP_WRAPPED:'1'}]){
+ const cases:Record<string,string>[]=[{TERN_PANE:'',TERN_ORCH_TSP_WRAPPED:''},{TERN_PANE:'123',TERN_ORCH_TSP_WRAPPED:'1'},{TERN_PANE:'123',TERN_TSP:'0'}]
+ for(const env of cases){
   const result=runShim('codex',['--flag','with spaces'],{PATH,...env})
   expect(result.exitCode).toBe(24)
   expect(result.stdout.toString().trim()).toBe('CODEX --flag "with spaces"')

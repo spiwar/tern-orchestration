@@ -9,6 +9,7 @@ if not exist "%TERN_ORCH_REAL_TERN%" if "%TERN_ORCH_REAL_TERN%"=="%LOCALAPPDATA%
 )
 :ready
 if "%TERN_ORCH_TSP_WRAPPED%"=="1" goto forward
+if "%TERN_TSP%"=="0" goto forward
 if not "%~1"=="acp" goto forward
 set "session_agent="
 :scan
@@ -26,7 +27,7 @@ for %%O in (--resume --restore --fork) do if "%agent%"=="%%O" (
     set "session_agent=%~2"
     goto skip_value
 )
-for %%O in (--model --mode --prompt --add-dir --handoff) do if "%agent%"=="%%O" goto skip_value
+for %%O in (--model --mode --prompt --add-dir --handoff --effort) do if "%agent%"=="%%O" goto skip_value
 if "%agent:~0,1%"=="-" goto scan
 goto decide
 

@@ -96,7 +96,7 @@ if (args.includes('--omp-forward')) {
 
    const prepend = [ompDir, dirname(shim)].join(delimiter)
    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => ![
-    'path', 'psmodulepath', 'tern_omp_bin', 'tern_orch_no_wrap_agents', 'tern_orch_omp_args', 'tern_orch_tsp_wrapped', 'tern_pane',
+    'path', 'pi_tui_native', 'psmodulepath', 'tern_omp_bin', 'tern_orch_no_wrap_agents', 'tern_orch_omp_args', 'tern_orch_tsp_wrapped', 'tern_pane', 'tern_tsp',
    ].includes(key.toLowerCase())))
    function invoke(command: string, overrides: Record<string, string>) {
     const script = `$ProgressPreference = 'SilentlyContinue'\n. $env:TEST_OMP_PROFILE\n${command}\nif ($env:TERN_ORCH_OMP_ARGS) { exit 98 }\nexit $LASTEXITCODE`
@@ -134,6 +134,8 @@ if (args.includes('--omp-forward')) {
    const poisonShim = {TERN_OMP_BIN: join(dir, 'no such omp.exe')}
    expect(invoke('omp --version', poisonShim)).toEqual(version)
    expect(invoke('omp --version', {...poisonShim, TERN_PANE: '123', TERN_ORCH_TSP_WRAPPED: '1'})).toEqual(version)
+   expect(invoke('omp --version', {...poisonShim, TERN_PANE: '123', TERN_TSP: '0'})).toEqual(version)
+   expect(invoke('omp --version', {...poisonShim, TERN_PANE: '123', PI_TUI_NATIVE: '0'})).toEqual(version)
   })
  }, 20000)
 }

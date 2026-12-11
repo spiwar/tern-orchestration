@@ -14,7 +14,7 @@ const fencedBlock = new RegExp(`^${start}\\r?\\n(?:(?!^${start}\\r?$)[\\s\\S])*?
 
 const powerShellBlock = String.raw`${start}
 function global:omp {
-    if ($env:TERN_PANE -and $env:TERN_ORCH_CLI -and $env:TERN_ORCH_TSP_WRAPPED -ne '1') {
+    if ($env:TERN_PANE -and $env:TERN_ORCH_CLI -and $env:TERN_ORCH_TSP_WRAPPED -ne '1' -and $env:TERN_TSP -ne '0' -and $env:PI_TUI_NATIVE -ne '0') {
         $shim = Join-Path (Split-Path (Split-Path $env:TERN_ORCH_CLI -Parent) -Parent) 'shims\omp.cmd'
         if (Test-Path -LiteralPath $shim) {
             if (($args -contains '') -or ($args -match '["&|<>^()%!\r\n]') -or ($args -match '\s.*\\$')) {
@@ -44,7 +44,7 @@ ${end}`
 
 const posixBlock = `${start}
 omp() {
-    if [ -n "\${TERN_PANE:-}" ] && [ -n "\${TERN_ORCH_CLI:-}" ] && [ "\${TERN_ORCH_TSP_WRAPPED:-}" != "1" ]; then
+    if [ -n "\${TERN_PANE:-}" ] && [ -n "\${TERN_ORCH_CLI:-}" ] && [ "\${TERN_ORCH_TSP_WRAPPED:-}" != "1" ] && [ "\${TERN_TSP:-}" != "0" ] && [ "\${PI_TUI_NATIVE:-}" != "0" ]; then
         local _tern_orch_shim="$(dirname "$(dirname "$TERN_ORCH_CLI")")/shims/omp"
         if [ -x "$_tern_orch_shim" ]; then
             "$_tern_orch_shim" "$@"

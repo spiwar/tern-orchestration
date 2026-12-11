@@ -23,8 +23,9 @@ acp_agent() {
         arg=$1
         shift
         case $arg in
+            --typed=*) printf '%s' "${arg#--typed=}"; return ;;
             --resume|--restore|--fork) session=${1:-}; [ "$#" -eq 0 ] || shift ;;
-            --model|--mode|--prompt|--add-dir|--handoff) [ "$#" -eq 0 ] || shift ;;
+            --model|--mode|--prompt|--add-dir|--handoff|--effort) [ "$#" -eq 0 ] || shift ;;
             -*) ;;
             *) printf '%s' "$arg"; return ;;
         esac
@@ -32,7 +33,7 @@ acp_agent() {
     printf '%s' "$session"
 }
 
-if [ "${TERN_ORCH_TSP_WRAPPED:-}" != 1 ] && [ "${1:-}" = acp ]; then
+if [ "${TERN_ORCH_TSP_WRAPPED:-}" != 1 ] && [ "${TERN_TSP:-}" != 0 ] && [ "${1:-}" = acp ]; then
     agent=$(acp_agent "$@")
     agent=$(printf '%s' "${agent%%:*}" | tr '[:upper:]' '[:lower:]')
     excluded=$(printf '%s' "${TERN_ORCH_NO_WRAP_AGENTS:-}" | tr '[:upper:][:space:]' '[:lower:],')

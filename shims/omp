@@ -31,7 +31,7 @@ interactive_omp() {
     skip_value=
     for arg do
         case ${arg%%=*} in
-            -p|--print|-h|--help|-v|--version|--export|--alias|--mode) return 1 ;;
+            -p|--print|-h|--help|-v|--version|--export|--alias|--mode|--output-schema|--output-schema-mode) return 1 ;;
         esac
         if [ -n "$skip_value" ]; then
             skip_value=
@@ -57,7 +57,7 @@ excluded=$(printf '%s' "${TERN_ORCH_NO_WRAP_AGENTS:-}" | tr '[:upper:][:space:]'
 case ",$excluded," in
     *,omp,*) ;;
     *)
-        if [ "${TERN_ORCH_TSP_WRAPPED:-}" != 1 ] && [ -n "${TERN_PANE:-}" ] && interactive_omp "$@"; then
+        if [ "${TERN_ORCH_TSP_WRAPPED:-}" != 1 ] && [ "${TERN_TSP:-}" != 0 ] && [ "${PI_TUI_NATIVE:-}" != 0 ] && [ -n "${TERN_PANE:-}" ] && interactive_omp "$@"; then
             shim_dir=$(dirname -- "$0")
             exec "${TERN_ORCH_BUN:-bun}" run "${TERN_ORCH_CLI:-$shim_dir/../src/cli.ts}" tsp-wrap -- "$real_omp" "$@"
         fi

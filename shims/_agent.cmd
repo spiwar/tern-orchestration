@@ -1,6 +1,7 @@
 @echo off
 setlocal DisableDelayedExpansion
 if "%TERN_ORCH_TSP_WRAPPED%"=="1" goto forward
+if "%TERN_TSP%"=="0" goto forward
 if not defined TERN_PANE if not defined TERN_ACP goto forward
 if defined TERN_ORCH_NO_WRAP_AGENTS for %%A in (%TERN_ORCH_NO_WRAP_AGENTS%) do if /i "%TERN_ORCH_SHIM_AGENT%"=="%%~A" goto forward
 "%~dp0tern.cmd" acp %TERN_ORCH_SHIM_AGENT% %*

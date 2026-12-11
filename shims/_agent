@@ -2,7 +2,7 @@ agent=${0##*/}
 shim_dir=$(dirname -- "$0")
 id=$(printf '%s' "$agent" | tr '[:upper:]' '[:lower:]')
 excluded=$(printf '%s' "${TERN_ORCH_NO_WRAP_AGENTS:-}" | tr '[:upper:][:space:]' '[:lower:],')
-if [ "${TERN_ORCH_TSP_WRAPPED:-}" != 1 ] && { [ -n "${TERN_PANE:-}" ] || [ -n "${TERN_ACP:-}" ]; }; then
+if [ "${TERN_ORCH_TSP_WRAPPED:-}" != 1 ] && [ "${TERN_TSP:-}" != 0 ] && { [ -n "${TERN_PANE:-}" ] || [ -n "${TERN_ACP:-}" ]; }; then
     case ",$excluded," in
         *,"$id",*) ;;
         *) exec "$shim_dir/tern" acp "$agent" "$@" ;;

@@ -1,5 +1,5 @@
 import {test,expect} from 'bun:test'
-import {TspProxy,acpChildEnv,apc,createInjectionWriter,readFoldWorkSetting,stripShimsFromPath,trayFrame,trayNode} from '../src/tsp-proxy'
+import {TspProxy,acpChildEnv,apc,createInjectionWriter,stripShimsFromPath,trayFrame,trayNode} from '../src/tsp-proxy'
 import {defaultSettingsPath,ternSettingsPath} from '../src/cli'
 import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
@@ -40,9 +40,9 @@ test.skipIf(process.platform!=='win32')('Windows ACP child resolves the adapter�
 })
 
 const w=(id:string,status:TrayWorkerSnapshot['status']):TrayWorkerSnapshot=>({id,name:id,agent:'codex',status,elapsedMs:19700,toolCount:15,doing:'Grep shader',model:'gpt-5.4',effort:'xhigh',stats:'2%',task:'task',filesModified:[],events:[]})
-function setup(workers=[w('b','running'),w('a','failed')],workerView?:(id:string)=>Promise<WorkerView|undefined>,foldTools?:()=>boolean){
+function setup(workers=[w('b','running'),w('a','failed')],workerView?:(id:string)=>Promise<WorkerView|undefined>){
  const injected:string[]=[],actions:any[]=[],sent:any[]=[]
- const p=new TspProxy({workers:()=>workers,workerView,foldTools,action:(a,v)=>actions.push([a,v]),sendWorker:(id,text,mode)=>sent.push([id,text,mode])},s=>{if(s.startsWith('\x1b_tsp;f;'))injected.push(s)})
+ const p=new TspProxy({workers:()=>workers,workerView,action:(a,v)=>actions.push([a,v]),sendWorker:(id,text,mode)=>sent.push([id,text,mode])},s=>{if(s.startsWith('\x1b_tsp;f;'))injected.push(s)})
  return{p,injected,actions,workers,sent}
 }
 const frameOps=(frame:string|Uint8Array)=>JSON.parse(Buffer.from(frame).toString().slice(8,-2)).ops as any[]
@@ -314,7 +314,7 @@ test('native omp worker chat keeps edits, paste, undo, send and Escape local and
 
 test('native omp retains Fold work and upgrades only delegation tools and marked receipts',()=>{
  const id='w_123'
- const {p,injected,workers}=setup([],undefined,()=>true)
+ const {p,injected,workers}=setup([])
  ompOpen(p)
  const nativeTool=['add','main/4','main',null,{id:'main/4',k:'tool',p:{
   name:'task',role:'omp.tool.task',collapsed:false,preview:{lines:10},
@@ -322,9 +322,6 @@ test('native omp retains Fold work and upgrades only delegation tools and marked
  expect(ompOps(p,1,[...ompMount,nativeTool])).toContainEqual(nativeTool)
  const fold=['set','main/4',{collapsed:false,preview:{lines:2}}]
  expect(ompOps(p,2,[fold])).toEqual([fold])
- const before=injected.length
- p.setFoldTools(false);p.setFoldTools(true)
- expect(injected).toHaveLength(before)
  workers.push({...w(id,'running'),summary:'Checked the result.'})
  p.workersUpdated()
  const inline='orch.agent.wrap.'+id
@@ -649,155 +646,58 @@ for(const kind of ['append','replace','add','set'])test(`delegate worker id arri
  expect(acpOps(p,3,[unrelated])).toEqual([unrelated])
 })
 
-function withFoldToolsOverride(value:string|undefined,run:()=>void){
- const previous=process.env.TERN_ORCH_FOLD_TOOLS
- if(value===undefined)delete process.env.TERN_ORCH_FOLD_TOOLS
- else process.env.TERN_ORCH_FOLD_TOOLS=value
- try{run()}finally{
-  if(previous===undefined)delete process.env.TERN_ORCH_FOLD_TOOLS
-  else process.env.TERN_ORCH_FOLD_TOOLS=previous
- }
-}
-
-test('Fold work resolves the current Tern setting, legacy fallback and default',()=>{
- const config=mkdtempSync(join(tmpdir(),'tern-fold-work-'))
- const settings=ternSettingsPath({TERN_CONFIG_DIR:config})
- try{
-  expect(ternSettingsPath({})).toBe(defaultSettingsPath())
-  expect(settings).toBe(join(config,'settings.json'))
-  expect(readFoldWorkSetting(settings)).toBe(true)
-  const cases:[unknown,boolean][]=[
-   [{surface_fold_work:false,surface_fold:true},false],
-   [{surface_fold_work:true,surface_fold:false},true],
-   [{surface_fold:false},false],
-   [{surface_fold_work:'true',surface_fold:false},false],
-   [{},true],
-   [null,true],
-  ]
-  for(const [content,enabled] of cases){
-   writeFileSync(settings,JSON.stringify(content))
-   expect(readFoldWorkSetting(settings)).toBe(enabled)
-  }
-  writeFileSync(settings,'{')
-  expect(readFoldWorkSetting(settings)).toBe(true)
- }finally{rmSync(config,{recursive:true,force:true})}
+test('ternSettingsPath respects TERN_CONFIG_DIR and falls back to default',()=>{
+ expect(ternSettingsPath({})).toBe(defaultSettingsPath())
+ expect(ternSettingsPath({TERN_CONFIG_DIR:'/custom/tern'})).toBe(join('/custom/tern','settings.json'))
 })
 
-test('ACP tools fold and open on error or approval without rewriting other updates',()=>{
- withFoldToolsOverride(undefined,()=>{
-  const {p}=setup([],undefined,()=>true)
-  const tool=(id:string,props:object)=>({id,k:'tool',p:props})
-  const read=tool('read',{title:'Read',status:'running',collapsed:false,preview:['Showing lines 1-150']})
-  const mcp=tool('mcp',{title:'call_mcp_tool',status:'running',preview:['Output stored at file:///result.json']})
-  const error=tool('error',{status:'error',collapsed:false,preview:['Read failed']})
-  const ask=tool('ask',{status:'ask',preview:['Permission needed']})
-  const folded=tool('folded',{status:'done',collapsed:true,preview:['More lines']})
-  const orch=tool('orch.chat.test.tool',{status:'running'})
-  const overlay=tool('overlay.tool',{status:'running'})
-  const nodeWithoutProps={id:'read.bare',k:'tool'}
-  const main={id:'main',k:'col',c:[{id:'turn',k:'col',c:[read,error,ask,folded,orch,nodeWithoutProps]}]}
-  const ops=acpOps(p,1,[
-   ['add','main','acp',null,main],['add',mcp.id,'turn',null,mcp],['add',overlay.id,'layer',null,overlay]
-  ])
-  expect(ops[0][4].c[0].c).toEqual([
-   {...read,p:{title:'Read',status:'running',collapsible:true,collapsed:true}},error,ask,
-   {...folded,p:{status:'done',collapsible:true,collapsed:true}},orch,
-   {...nodeWithoutProps,p:{collapsible:true,collapsed:true}}
-  ])
-  expect(ops[1][4]).toEqual({...mcp,p:{title:'call_mcp_tool',status:'running',collapsible:true,collapsed:true}})
-  expect(ops[2][4]).toEqual(overlay)
-  const done=['set',read.id,{status:'done'}]
-  const statusText=['set',mcp.id,{target:'result.json'}]
-  const text=['text',read.id,'append','output']
-  expect(acpOps(p,2,[done,statusText,text])).toEqual([done,statusText,text])
-  expect(acpOps(p,3,[
-   ['set',read.id,{status:'error'}],['set',mcp.id,{status:'ask',collapsed:true}],
-   ['set',orch.id,{status:'error'}],['set',overlay.id,{status:'ask'}]
-  ])).toEqual([
-   ['set',read.id,{status:'error',collapsed:false}],['set',mcp.id,{status:'ask',collapsed:false}],
-   ['set',orch.id,{status:'error'}],['set',overlay.id,{status:'ask'}]
-  ])
-  expect(acpOps(p,4,[['set',read.id,{status:'error',title:'Could not read'}]])).toEqual([
-   ['set',read.id,{status:'error',title:'Could not read'}]
-  ])
-  expect(acpOps(p,5,[
-   ['set',folded.id,{preview:['More lines'],collapsed:true}],
-   ['set',folded.id,{preview:['Still more lines'],collapsed:false}],
-   ['set',mcp.id,{preview:['Permission needed'],collapsed:false}],
-   ['set',mcp.id,{status:'done',preview:['Result'],collapsed:false}],
-  ])).toEqual([
-   ['set',folded.id,{preview:null,collapsed:true}],
-   ['set',folded.id,{preview:null,collapsed:true}],
-   ['set',mcp.id,{preview:['Permission needed'],collapsed:false}],
-   ['set',mcp.id,{status:'done',preview:null,collapsed:true}],
-  ])
- })
+test('ACP retains Tern native Fold work and tool previews while upgrading delegate_task',()=>{
+ const {p}=setup([w(workerId,'running')])
+ const read={id:'main.tool:read',k:'tool',p:{name:'read',role:'omp.tool.read',title:'Read',status:'done',collapsed:true,preview:'none',took:12,at:1000}}
+ const bash={id:'main.tool:bash',k:'tool',p:{name:'bash',role:'omp.tool.bash',title:'Bash',status:'done',collapsed:true,preview:'children',took:50,at:1012}}
+ const delegate=delegation('main.tool:del',[resultNode('main.tool:del.result',`{"worker_id":"${workerId}"}`)])
+ const ops=acpOps(p,1,[
+  ['add','main','acp',null,{id:'main',k:'col',c:[read,bash,delegate]}],
+ ])
+ expect(ops[0][4].c[0]).toEqual(read)
+ expect(ops[0][4].c[1]).toEqual(bash)
+ expect(ops).toContainEqual(['set','main.tool:del',{hidden:true}])
+ expect(ops.some((op:any)=>op[0]==='add'&&op[1]===`orch.agent.wrap.${workerId}`)).toBe(true)
+ const update=['set','main.tool:bash',{status:'done',preview:{lines:10},collapsed:false}]
+ expect(acpOps(p,2,[update])).toEqual([update])
 })
 
-test('ACP folding uses the callback unless the environment overrides it',()=>{
- const cases:[string|undefined,boolean,boolean][]=[
-  [undefined,false,false],['invalid',true,true],['0',true,false],['1',false,true],
- ]
- for(const [override,setting,enabled] of cases)withFoldToolsOverride(override,()=>{
-  const {p,injected}=setup([],undefined,()=>setting)
-  const add=['add','tool','main',null,{id:'tool',k:'tool',p:{title:'Read',collapsed:false,preview:['Showing lines 1-150']}}]
-  const update=['set','tool',{status:'done',preview:['More lines'],collapsed:false}]
-  const ask=['set','tool',{status:'ask'}]
-  const foldedAdd=['add','tool','main',null,{id:'tool',k:'tool',p:{title:'Read',collapsible:true,collapsed:true}}]
-  const foldedUpdate=['set','tool',{status:'done',preview:null,collapsed:true}]
-  expect(acpOps(p,1,[add,update])).toEqual(enabled?[foldedAdd,foldedUpdate]:[add,update])
-  if(override==='0'||override==='1'){
-   p.setFoldTools(!enabled)
-   expect(injected).toHaveLength(0)
-  }
-  expect(acpOps(p,2,[ask])).toEqual([enabled?['set','tool',{status:'ask',collapsed:false}]:ask])
- })
-})
+test('rewinding a turn removes its inline worker card in ACP and omp without resurrecting a fallback',()=>{
+ const acpWorkers=[w(workerId,'done')]
+ const acpProxy=setup(acpWorkers)
+ acpOps(acpProxy.p,1,[['add','main','acp',null,{id:'main',k:'col'}],composerMount])
+ acpProxy.p.workersUpdated()
+ const del=delegation('main.tool:del',[resultNode('main.tool:del.result',`{"worker_id":"${workerId}"}`)])
+ expect(acpOps(acpProxy.p,2,[['add',del.id,'main',null,del]])).toContainEqual(
+  expect.arrayContaining(['add',`orch.agent.wrap.${workerId}`,'main',del.id]),
+ )
+ const rewoundAcp=acpOps(acpProxy.p,3,[['del',del.id]])
+ expect(rewoundAcp).toContainEqual(['del',`orch.agent.wrap.${workerId}`])
+ expect(rewoundAcp.some((op:any)=>op[0]==='add'&&op[1]===`orch.agent.wrap.${workerId}`)).toBe(false)
 
-test('live Fold work changes update visible tools and their previews in one frame',()=>{
- withFoldToolsOverride(undefined,()=>{
-  const {p,injected}=setup([w(workerId,'running')],undefined,()=>true)
-  const add=(id:string,parent:string,props:object)=>['add',id,parent,null,{id,k:'tool',p:props}]
-  const delegate=delegation('delegate',[resultNode('delegate.result',`{"worker_id":"${workerId}"}`)])
-  const initial=acpOps(p,1,[
-   ['add','turn','main',null,{id:'turn',k:'col'}],
-   add('read','turn',{preview:['Initial']}),add('bare','turn',{}),
-   add('error','turn',{status:'error',preview:['Failed']}),add('ask','turn',{status:'ask',preview:['Approval']}),
-   add('hidden','turn',{preview:['Hidden']}),add('overlay','layer',{preview:['Overlay']}),
-   ['add','delegate','main',null,delegate],
-  ])
-  expect(initial).toContainEqual(['set','delegate',{hidden:true}])
-  expect(acpOps(p,2,[['set','read',{preview:['Latest folded output']}],['set','hidden',{hidden:true}]])).toContainEqual(['set','read',{preview:null}])
-  p.setFoldTools(false)
-  expect(injected).toHaveLength(1)
-  expect(frameOps(injected[0])).toEqual([
-   ['set','read',{collapsed:false,preview:['Latest folded output']}],['set','bare',{collapsed:false}],
-  ])
-  p.setFoldTools(false)
-  expect(injected).toHaveLength(1)
-  const update=['set','read',{preview:['Latest unfolded output']}]
-  expect(acpOps(p,3,[update])).toEqual([update])
-  p.setFoldTools(true)
-  expect(injected).toHaveLength(2)
-  expect(frameOps(injected[1])).toEqual([
-   ['set','read',{collapsible:true,collapsed:true,preview:null}],['set','bare',{collapsible:true,collapsed:true}],
-  ])
-  p.setFoldTools(false)
-  expect(frameOps(injected[2])).toContainEqual(['set','read',{collapsed:false,preview:['Latest unfolded output']}])
- })
-})
-
-test('a Fold work toggle crossing a split ACP frame uses the completed update and a later sequence',()=>{
- withFoldToolsOverride(undefined,()=>{
-  const {p,injected}=setup([],undefined,()=>true)
-  acpOps(p,1,[['add','read','main',null,{id:'read',k:'tool',p:{preview:['Initial']}}]])
-  const frame=apc('f',{sf:'acp',s:2,ops:[['set','read',{preview:['Latest']}]]})
-  p.output(Buffer.from(frame.slice(0,-2)))
-  p.setFoldTools(false)
-  expect(injected).toHaveLength(0)
-  expect(frameOps(p.output(Buffer.from(frame.slice(-2))))).toEqual([['set','read',{preview:null}]])
-  expect(injected).toEqual([trayFrame(3,[['set','read',{collapsed:false,preview:['Latest']}]])])
- })
+ const ompWorkers=[w(workerId,'done')]
+ const ompProxy=setup(ompWorkers)
+ ompProxy.p.output(Buffer.from(apc('o',{id:'s1',mode:'inline',role:'omp.session'})))
+ ompProxy.p.output(Buffer.from(apc('f',{sf:'s1',s:1,ops:[
+  ['add','main','s1',null,{id:'main',k:'col',c:[
+   {id:'u1',k:'card',p:{role:'omp.user'}},
+   {id:'t1',k:'tool',p:{name:'delegate_task',role:'omp.tool.delegate_task',title:'delegate_task'},c:[
+    {id:'t1.r',k:'text',p:{text:`delegate_task worker_id=${workerId}`}},
+   ]},
+  ]}],
+  ['add','dock','s1',null,{id:'dock',k:'col',c:[{id:'omp.composer',k:'col',p:{role:'omp.composer'}}]}],
+ ]})))
+ ompProxy.p.workersUpdated()
+ const folded=frameOps(ompProxy.p.output(Buffer.from(apc('f',{sf:'s1',s:2,ops:[['del','t1']]}))).toString())
+ expect(folded.some((op:any)=>op[0]==='del'&&op[1]===`orch.agent.wrap.${workerId}`)).toBe(false)
+ const rewoundOmp=frameOps(ompProxy.p.output(Buffer.from(apc('f',{sf:'s1',s:3,ops:[['del','u1']]}))).toString())
+ expect(rewoundOmp).toContainEqual(['del',`orch.agent.wrap.${workerId}`])
+ expect(rewoundOmp.some((op:any)=>op[0]==='add'&&op[1]===`orch.agent.wrap.${workerId}`)).toBe(false)
 })
 test('OSC877 orch actions intercepted and non-orch passthrough preserved',()=>{
  const{p,injected,actions}=setup([w('w1','running')])
@@ -1072,7 +972,7 @@ test('monotonic child and injected sequence rewriting maps acknowledgements back
 
 test('chunked completion frames consume fresh sequence numbers and unblock the two-credit child',()=>{
  const written:string[]=[],workers:TrayWorkerSnapshot[]=[]
- const p=new TspProxy({workers:()=>workers,action:()=>{},foldTools:()=>true},frame=>writer.writeInjected(frame))
+ const p=new TspProxy({workers:()=>workers,action:()=>{}},frame=>writer.writeInjected(frame))
  const writer=createInjectionWriter(p,frame=>written.push(frame))
  const output=(bytes:Uint8Array)=>{
   writer.beginChild()
@@ -1087,7 +987,7 @@ test('chunked completion frames consume fresh sequence numbers and unblock the t
  expect(mappedAck(p,2)).toBe(1)
  const [first,last]=childChunks('f','finish',Buffer.from(JSON.stringify({sf:'acp',s:2,ops:[
   ['add','final','main',null,{id:'final',k:'md',p:{text:'Finished 🧪 '+('value=1; '.repeat(160))}}],
-  ['add','read','main',null,{id:'read',k:'tool',p:{status:'done'}}],
+  ['add','read','main',null,{id:'read',k:'tool',p:{status:'done',collapsed:true,preview:'none'}}],
   ['set','dock.composer',{busy:false}],
  ]})),85)
  const initial=written.length
@@ -1096,7 +996,6 @@ test('chunked completion frames consume fresh sequence numbers and unblock the t
  expect(p.inApc).toBe(true)
  output(first.subarray(4))
  workers.push(w(workerId,'done'));p.workersUpdated()
- p.setFoldTools(false)
  p.openWorkerChat(workerId)
  p.dispatch('fleet.tape',{})
  expect(written).toHaveLength(initial)
@@ -1107,12 +1006,11 @@ test('chunked completion frames consume fresh sequence numbers and unblock the t
  expect(written[initial].split('\x1b\\').filter(Boolean).every(chunk=>Buffer.byteLength(chunk)+2<=512)).toBe(true)
  expect(completion.s).toBe(3)
  expect(completion.ops).toContainEqual(['set','dock.composer',{busy:false}])
- expect(completion.ops.find((op:any)=>op[1]==='read')?.[4].p.collapsed).toBe(true)
+ expect(completion.ops.find((op:any)=>op[1]==='read')?.[4].p).toEqual({status:'done',collapsed:true,preview:'none'})
  expect(completion.ops.find((op:any)=>op[1]==='final')?.[4].p.text).toBe('Finished 🧪 '+('value=1; '.repeat(160)))
  expect(p.outToChildS.get(3)).toBe(2)
  const injections=written.slice(initial+1).map(tspFrameBody)
  expect(injections.map(frame=>frame.s)).toEqual(injections.map((_,i)=>i+4))
- expect(injections.flatMap(frame=>frame.ops)).toContainEqual(['set','read',{collapsed:false}])
  expect(mappedAck(p,injections.at(-1)!.s)).toBe(2)
  expect(p.outToChildS.size).toBe(0)
 })
@@ -1163,7 +1061,7 @@ test('cumulative credits map across more than 256 mixed output frames and free a
 })
 
 test('Code Mode workers mount on main, move to a late delegate anchor, and follow worker chat visibility',()=>{
- const {p,injected,workers}=setup([{...w('history','done'),activityAt:1}],undefined,()=>false)
+ const {p,injected,workers}=setup([{...w('history','done'),activityAt:1}])
  const main=['add','main','acp',null,{id:'main',k:'col'}]
  const wrap=`orch.agent.wrap.${workerId}`,tool='main.delegate'
  p.workersUpdated()

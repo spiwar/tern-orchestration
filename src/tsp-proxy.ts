@@ -1,25 +1,12 @@
 import type {HandoffToolSummary,HandoffTurn,NormalizedPermissionMode,ToolDiff,TrayWorkerSnapshot,WorkerStatus,WorkerView} from './types'
 import {createSocket} from 'node:dgram'
-import {appendFileSync,existsSync,readFileSync,watch,type FSWatcher} from 'node:fs'
+import {appendFileSync,existsSync} from 'node:fs'
 import {basename,dirname,join,posix,resolve,win32} from 'node:path'
 import {homedir} from 'node:os'
 import {fileURLToPath} from 'node:url'
-import {providerIcon,resolveAgent,ternSettingsPath} from './agent-registry'
+import {providerIcon,resolveAgent} from './agent-registry'
 import {handoffNextStep,parseHandoffHeader,type ParsedHandoffHeader} from './handoff'
 import {defaultBrokerPath} from './mcp-server'
-
-export function readFoldWorkSetting(settingsPath=ternSettingsPath()):boolean{
- try{
-  const settings=JSON.parse(readFileSync(settingsPath,'utf8'))
-  if(typeof settings?.surface_fold_work==='boolean')return settings.surface_fold_work
-  if(typeof settings?.surface_fold==='boolean')return settings.surface_fold
- }catch{}
- return true
-}
-function foldToolsOverride(){
- const value=process.env.TERN_ORCH_FOLD_TOOLS
- if(value==='0'||value==='1')return value==='1'
-}
 
 const ST='\x1b\\'
 const INPUT_OSC='\x1b]877;tsp;',INPUT_APC='\x1b_tsp;'
@@ -317,14 +304,13 @@ export function tapeNode(workers:TrayWorkerSnapshot[]){
  return{id:'orch.overlay.tape',k:'overlay',p:{role:'omp.overlay.tape',size:'full',modal:true},c:[col('orch.tape','omp.tape',workers.map(w=>({id:`orch.tape.${w.id}`,k:'col',p:{role:'omp.tape.lane',ref:w.id,name:w.name,kind:'agent',status:w.status,meta:modelLine(w)},c:w.events.map((e,i)=>({id:`orch.tape.${w.id}.${e.id??i}`,k:'row',p:{role:'omp.tape.span',t0:e.t0,t1:e.t1,state:e.state,label:e.label}}))})),{start,now:nowMs,follow:true})]}
 }
 type SendMode='interrupt'|'queue'
-export interface TspEvents{workers():TrayWorkerSnapshot[];workerView?(id:string):Promise<WorkerView|undefined>;sendWorker?(id:string,text:string,mode:SendMode):void;action(act:string,value?:string):void;resize?(cols:number,rows:number):void;traceAction?(action:string,id:string):void;foldTools?():boolean;modeChanged?(mode:NormalizedPermissionMode):void}
-function needsAttention(status:unknown){return status==='error'||status==='ask'}
+export interface TspEvents{workers():TrayWorkerSnapshot[];workerView?(id:string):Promise<WorkerView|undefined>;sendWorker?(id:string,text:string,mode:SendMode):void;action(act:string,value?:string):void;resize?(cols:number,rows:number):void;traceAction?(action:string,id:string):void;modeChanged?(mode:NormalizedPermissionMode):void}
 function actionTarget(act:string,j:any){
  const [name,value]=act.split('=')
  const ref=value??(name==='agent.steer'?j.value:undefined)??j.ref??j.item??j.value??j.id??''
  return {name,value,ref:String(ref).replace(/^orch\.tray\./,'')}
 }
-type ToolCandidate={id:string;parentId:string;kind:string;text:string;status?:string;textId?:string;delegate?:boolean;workerId?:string;hidden?:boolean;sourceHidden?:boolean;originalPreview?:unknown}
+type ToolCandidate={id:string;parentId:string;kind:string;text:string;textId?:string;delegate?:boolean;workerId?:string;hidden?:boolean}
 type InlineAgent={toolNodeId:string|null;parentId:string;mounted?:ViewNode;ompTurnId?:string;before?:string|null;tail?:string}
 type WakePrompt={texts:Map<string,string>;receipts:ViewNode[];hidden:boolean}
 type TrackedNode={id:string;parentId:string;k:string;role?:string;chatPart?:string;title?:string;target?:string;status?:string;text:string;children:string[]}
@@ -402,26 +388,7 @@ export class TspProxy{
  private inputBuf=''
  private localInputPending=false
  private fetchedAt:number|undefined
- private foldTools:boolean
- private pendingFoldTools?:boolean
- constructor(private events:TspEvents,private writeInjected:(s:string)=>void){
-  this.foldTools=foldToolsOverride()??events.foldTools?.()??readFoldWorkSetting()
- }
- setFoldTools(enabled:boolean){
-  if(this.surfaceKind!=='acp')return
-  enabled=foldToolsOverride()??enabled
-  if(this.inApc){this.pendingFoldTools=enabled;return}
-  this.pendingFoldTools=undefined
-  if(this.foldTools===enabled)return
-  this.foldTools=enabled
-  const ops:any[]=[]
-  for(const {id,kind,hidden,sourceHidden,status,originalPreview} of this.toolCandidates.values()){
-   if(kind!=='tool'||hidden||sourceHidden||needsAttention(status)||!this.underMain(id))continue
-   const props=enabled?{collapsible:true,collapsed:true}:{collapsed:false}
-   ops.push(['set',id,originalPreview===undefined?props:{...props,preview:enabled?null:originalPreview}])
-  }
-  this.injectOps(ops)
- }
+ constructor(private events:TspEvents,private writeInjected:(s:string)=>void){}
  output(chunk:Uint8Array):Uint8Array{
   this.outBuf=this.outBuf.length?Buffer.concat([this.outBuf,chunk]):Buffer.from(chunk)
   const out:Buffer[]=[]
@@ -450,7 +417,6 @@ export class TspProxy{
    this.avatarStylesInstalled=true
    this.writeInjected(tspOutput('s',{sf:this.surfaceId,name:'orch-avatars',css:avatarCss},'orch-avatars',this.apcLimit))
   }
-  if(!this.inApc&&this.pendingFoldTools!==undefined)this.setFoldTools(this.pendingFoldTools)
   this.flushWorkerChat()
   this.flushTray()
   return Buffer.concat(out)
@@ -665,14 +631,10 @@ export class TspProxy{
   const content=nodeContent(p)
   if(content)this.trackWakeText(node.id,content,changedWakes)
   if(node.k==='tool'||node.k==='card'||node.p?.role?.startsWith?.('omp.tool.')||node.p?.title==='call_mcp_tool'){
-   this.toolCandidates.set(node.id,{id:node.id,parentId,kind:node.k,text:'',status:p.status,sourceHidden:!!p.hidden,originalPreview:p.preview,
+   this.toolCandidates.set(node.id,{id:node.id,parentId,kind:node.k,text:'',
     delegate:p.name==='delegate_task'||p.role==='omp.tool.delegate_task'||p.title==='delegate_task'})
   }
   if(node.p)this.trackToolProps(node.id,node.p)
-  if(this.surfaceKind==='acp'&&this.foldTools&&node.k==='tool'&&!needsAttention(node.p?.status)&&this.underMain(node.id)){
-   const {preview:_preview,...rest}=node.p??{}
-   node.p={...rest,collapsible:true,collapsed:true}
-  }
   for(const child of node.c??[])this.trackMainTree(child,node.id,changedWakes)
  }
  private forgetMainTree(id:string,ops:any[],changedWakes:Set<string>){
@@ -688,14 +650,16 @@ export class TspProxy{
   if(this.surfaceKind==='omp'&&id!=='main'){
    for(const node of removed){
     const tool=this.toolCandidates.get(node)
-    if(tool?.delegate&&tool.workerId)this.rememberOmpAgent(tool,tool.workerId)
+    if(tool?.delegate&&tool.workerId&&!tool.hidden)this.rememberOmpAgent(tool,tool.workerId)
    }
   }
   for(const [workerId,agent] of this.inlineAgents){
-   if(!removed.has(agent.parentId)&&(!agent.toolNodeId||!removed.has(agent.toolNodeId)))continue
-   if(this.surfaceKind==='omp'&&id!=='main'){agent.toolNodeId=null;continue}
+   const turnRemoved=this.surfaceKind==='omp'&&!!agent.ompTurnId&&removed.has(agent.ompTurnId)
+   if(!turnRemoved&&!removed.has(agent.parentId)&&(!agent.toolNodeId||!removed.has(agent.toolNodeId)))continue
+   if(this.surfaceKind==='omp'&&id!=='main'&&!turnRemoved){agent.toolNodeId=null;continue}
    if(agent.mounted&&!removed.has(agent.parentId))ops.push(['del',agent.mounted.id])
    this.inlineAgents.delete(workerId)
+   if(id!=='main')this.fallbackWorkers.delete(workerId)
   }
   for(const node of removed){
    const prompt=this.wakePrompts.get(node)
@@ -962,18 +926,6 @@ export class TspProxy{
     }
     this.trackToolProps(id,parent)
     if('text'in parent||'lines'in parent)this.trackWakeText(id,nodeContent(parent)||null,changedWakes)
-    if(candidate?.kind==='tool'){
-     const nextStatus='status'in parent?parent.status:candidate.status
-     if('hidden'in parent)candidate.sourceHidden=!!parent.hidden
-     if('preview'in parent)candidate.originalPreview=parent.preview
-     if(this.surfaceKind==='acp'&&this.foldTools&&this.underMain(id)){
-      if(!needsAttention(nextStatus)){
-       if('preview'in parent)parent.preview=null
-       if(parent.collapsed===false)parent.collapsed=true
-      }else if(candidate.status!==nextStatus)parent.collapsed=false
-     }
-     candidate.status=typeof nextStatus==='string'?nextStatus:undefined
-    }
     if(candidate?.hidden&&'hidden'in parent)ops.push(['set',id,{hidden:true}])
    }else if(op==='text'&&typeof value==='string'){
     const dockNode=this.dockNodes.get(id)
@@ -1433,13 +1385,11 @@ const acpArgvAgent=(argv:string[])=>{
   const typed=arg.match(/^--typed=(.+)$/)
   if(typed)return typed[1]
   if(!arg.startsWith('-'))return arg
-  if(['--resume','--restore','--fork','--model','--mode','--prompt','--add-dir','--handoff'].includes(arg))j++
+  if(['--resume','--restore','--fork','--model','--mode','--prompt','--add-dir','--handoff','--effort','--orch-effort'].includes(arg))j++
  }
 }
 export async function runTspWrap(argv:string[]){
  const sourceAgent=acpArgvAgent(argv)
- const settingsPath=ternSettingsPath()
- let foldWork=sourceAgent!=='omp'&&readFoldWorkSetting(settingsPath)
  const debug=(x:any)=>{if(process.env.TERN_ORCH_DEBUG)try{appendFileSync(process.env.TERN_ORCH_DEBUG,JSON.stringify({t:Date.now(),...x})+'\n')}catch{}}
  debug({event:'start',argv,env:{pane:process.env.TERN_PANE,windowPane:process.env.TERN_WINDOW_PANE,broker:process.env.TERN_ORCH_BROKER,py:process.env.TERN_ORCH_PYTHON},stdin:{isTTY:(process.stdin as any).isTTY,hasRaw:typeof (process.stdin as any).setRawMode}})
  const stdinRaw=process.stdin as any
@@ -1470,26 +1420,8 @@ export async function runTspWrap(argv:string[]){
  let workerView:TspEvents['workerView']
  let sendWorker:TspEvents['sendWorker']
  let reportMode:TspEvents['modeChanged']
- const events:TspEvents={workers:()=>workers,workerView:async id=>workerView?.(id),sendWorker:(id,text,mode)=>sendWorker?.(id,text,mode),action:(a,id)=>void actions[a]?.(id),resize:sendResize,traceAction:(act,id)=>debug({event:'tray-action',act,id}),foldTools:()=>foldWork,modeChanged:mode=>reportMode?.(mode)}
+ const events:TspEvents={workers:()=>workers,workerView:async id=>workerView?.(id),sendWorker:(id,text,mode)=>sendWorker?.(id,text,mode),action:(a,id)=>void actions[a]?.(id),resize:sendResize,traceAction:(act,id)=>debug({event:'tray-action',act,id}),modeChanged:mode=>reportMode?.(mode)}
  let writer!:ReturnType<typeof createInjectionWriter>;const proxy=new TspProxy(events,s=>writer.writeInjected(s));writer=createInjectionWriter(proxy,s=>process.stdout.write(Buffer.from(s)))
- let settingsWatcher:FSWatcher|undefined,settingsTimer:ReturnType<typeof setTimeout>|undefined
- const stopWatchingSettings=()=>{clearTimeout(settingsTimer);settingsWatcher?.close()}
- if(sourceAgent!=='omp'&&foldToolsOverride()===undefined){
-  const filename=basename(settingsPath).toLowerCase()
-  const watchError=(error:unknown)=>debug({event:'fold-work-watch-error',error:String(error)})
-  try{
-   settingsWatcher=watch(dirname(settingsPath),{persistent:false},(_,name)=>{
-    if(name&&name.toLowerCase()!==filename)return
-    clearTimeout(settingsTimer)
-    settingsTimer=setTimeout(()=>{
-     const next=readFoldWorkSetting(settingsPath)
-     if(proxy.surfaceKind==='acp'&&next!==foldWork){foldWork=next;proxy.setFoldTools(next)}
-    },100)
-   })
-   settingsWatcher.on('error',watchError)
-   process.once('exit',stopWatchingSettings)
-  }catch(error){watchError(error)}
- }
  const stream=new AbortController()
  let reportingMode=Promise.resolve()
  ;(async()=>{let delay=250;while(!stream.signal.aborted){
@@ -1539,9 +1471,7 @@ export async function runTspWrap(argv:string[]){
   process.stdin.pause()
   stream.abort()
   udp.close()
-  stopWatchingSettings()
   restoreRaw()
-  process.off('exit',stopWatchingSettings)
   process.off('exit',restoreRaw)
   process.off('SIGINT',interrupt)
  }

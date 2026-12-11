@@ -94,7 +94,7 @@ local function words_set(words)
 end
 local omp_commands = words_set("acp agents anonymize auth auth-broker auth-gateway bash bench browser-relay cleanse clip collab commit completions compress config debug dry-balance find gallery gc git grep grievances if-bench images install join login models mv play plugin predict ps read render render-system say search secrets session setup sh share shell size-bench skill spot ssh stats stream tiny-models token toks ttsr update usage wm-bench worktree zsh")
 local omp_value_flags = words_set("--model --smol --slow --plan --preset --goal --prewalk-into --plan-yolo-into --provider --api-key --system-prompt --system-prompt-template --append-system-prompt --agent-name --profile --cwd --config --add-dir --resume -r --restore --session-dir --session-id --models --tools --thinking --service-tier --hook --extension -e --skills --skill --only-mcp --spinner-interval --max-fps --motion --prepaint --max-time --warn-cost --max-cost --approval-mode --plugin-dir")
-local omp_noninteractive_flags = words_set("-p --print -h --help -v --version --export --alias --mode")
+local omp_noninteractive_flags = words_set("-p --print -h --help -v --version --export --alias --mode --output-schema --output-schema-mode")
 local function interactive_omp(args)
 	local positional = false
 	local i = 1
@@ -123,7 +123,7 @@ local function acp_agent(args, session)
 		if arg == "--resume" or arg == "--restore" or arg == "--fork" then
 			session = args[i + 1] or session
 			i += 1
-		elseif arg == "--model" or arg == "--mode" or arg == "--prompt" or arg == "--add-dir" or arg == "--handoff" or arg == "--orch-effort" then
+		elseif arg == "--model" or arg == "--mode" or arg == "--prompt" or arg == "--add-dir" or arg == "--handoff" or arg == "--effort" or arg == "--orch-effort" then
 			i += 1
 		end
 		i += 1
@@ -270,17 +270,29 @@ local function shell_agent(program, args)
 	end
 	return nil
 end
-local function take_effort(args)
+local function extract_effort(args)
 	local effort
 	local i = 2
 	while i <= #args do
-		if args[i] == "--orch-effort" then
-			table.remove(args, i)
-			if args[i] and not string.match(args[i], "^%-%-") then effort = table.remove(args, i) end
-		elseif args[i] == "--" then
+		local arg = args[i]
+		local inline = string.match(arg, "^%-%-effort=(.+)$") or string.match(arg, "^%-%-orch%-effort=(.+)$")
+		if inline then
+			effort = inline
+			args[i] = "--effort=" .. inline
+			i += 1
+		elseif arg == "--orch-effort" or arg == "--effort" then
+			if args[i + 1] and not string.match(args[i + 1], "^%-%-") then
+				args[i] = "--effort"
+				effort = args[i + 1]
+				i += 2
+			elseif arg == "--orch-effort" then
+				table.remove(args, i)
+			else
+				i += 1
+			end
+		elseif arg == "--" then
 			break
 		else
-			local arg = args[i]
 			if arg == "--model" or arg == "--mode" or arg == "--prompt" or arg == "--add-dir" or arg == "--handoff"
 				or arg == "--resume" or arg == "--restore" or arg == "--fork" then i += 1 end
 			i += 1
@@ -299,6 +311,7 @@ tern.on("spawn", function(spec)
 	env.TERN_ORCH_REAL_TERN = console_tern(tern_program, tern_program)
 	env.TERN_PATH_PREPEND = prepend_shims(env.TERN_PATH_PREPEND or tern.getenv("TERN_PATH_PREPEND"))
 	if (env.TERN_ORCH_TSP_WRAPPED or tern.getenv("TERN_ORCH_TSP_WRAPPED")) == "1" then return spec end
+	if (env.TERN_TSP or tern.getenv("TERN_TSP")) == "0" then return spec end
 	if windows and env.TERN_ACP and env.TERN_ACP ~= "" then env.TERN_ACP = shims .. "\\tern.cmd" end
 
 	local program, args = spec.program, spec.args or {}
@@ -306,7 +319,7 @@ tern.on("spawn", function(spec)
 	if not program then return spec end
 	local excluded = env.TERN_ORCH_NO_WRAP_AGENTS or tern.getenv("TERN_ORCH_NO_WRAP_AGENTS") or ""
 	if is_omp(program) then
-		if interactive_omp(args) and wraps_agent("omp", excluded) then
+		if (env.PI_TUI_NATIVE or tern.getenv("PI_TUI_NATIVE")) ~= "0" and interactive_omp(args) and wraps_agent("omp", excluded) then
 			spec.program = env.TERN_ORCH_BUN
 			spec.args = {"run", cli, "tsp-wrap", "--", real_omp(program, env)}
 			for _, arg in ipairs(args) do table.insert(spec.args, arg) end
@@ -316,8 +329,11 @@ tern.on("spawn", function(spec)
 	end
 	if args[1] ~= "acp" then return spec end
 	local agent = acp_agent(args)
-	local count = #args
-	local effort = take_effort(args)
+	local had_legacy = false
+	for _, arg in ipairs(args) do
+		if arg == "--orch-effort" or string.match(arg, "^%-%-orch%-effort=") then had_legacy = true; break end
+	end
+	local effort = extract_effort(args)
 	if effort and effort ~= "" then
 		env.TERN_ORCH_EFFORT = effort
 		if string.lower(string.match(agent or "", "^([^:]+)") or "") == "codex" then
@@ -333,14 +349,14 @@ tern.on("spawn", function(spec)
 		spec.program = env.TERN_ORCH_BUN
 		spec.args = wrapped
 		env.TERN_ORCH_TSP_WRAPPED = "1"
-	elseif count ~= #args then
+	elseif had_legacy then
 		spec.program = console_tern(program, env.TERN_ORCH_REAL_TERN)
 		spec.args = args
 	end
 	return spec
 end)
 tern.on("reopen", function(ev)
-	if tern.getenv("TERN_ORCH_TSP_WRAPPED") == "1" then return nil end
+	if tern.getenv("TERN_ORCH_TSP_WRAPPED") == "1" or tern.getenv("TERN_TSP") == "0" then return nil end
 	if string.find(ev.command, "tsp-wrap", 1, true) then return nil end
 	local shell = shell_kind(ev.shell) or (windows and "powershell" or "sh")
 	local program, args = command_words(ev.command, shell)
@@ -350,13 +366,13 @@ tern.on("reopen", function(ev)
 	local omp = is_omp(program)
 	local agent, effort
 	if omp then
-		if not interactive_omp(args) then return nil end
+		if tern.getenv("PI_TUI_NATIVE") == "0" or not interactive_omp(args) then return nil end
 		agent = "omp"
 	elseif args[1] == "acp" then
 		agent = acp_agent(args, ev.agent == "acp" and ev.session or nil)
-		effort = take_effort(args)
+		effort = extract_effort(args)
 	else return nil end
-	if not effort and not wraps_agent(agent, tern.getenv("TERN_ORCH_NO_WRAP_AGENTS") or "") then return nil end
+	if not wraps_agent(agent, tern.getenv("TERN_ORCH_NO_WRAP_AGENTS") or "") then return nil end
 
 	local cmd = shell == "cmd"
 	local function quote(arg)
