@@ -1,7 +1,7 @@
 import {afterEach, expect, test} from 'bun:test'
 import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
-import {dirname, join, resolve} from 'node:path'
+import {delimiter, dirname, join, resolve} from 'node:path'
 import {discoverAgents, providerIcon, resolveAgent} from '../src/agent-registry'
 import {createBroker} from '../src/broker'
 import {Store} from '../src/db'
@@ -66,6 +66,33 @@ test('discovers built-in and custom agents with case-insensitive overrides',()=>
    if(prior[key]===undefined)delete process.env[key]
    else process.env[key]=prior[key]
   }
+ }
+})
+
+test('built-in Codex prefers an explicit executable, then native Codex outside shims, then the adapter bundle',()=>{
+ const dir = tempDir()
+ const settingsPath = join(dir,'settings.json')
+ const native = join(dir, process.platform === 'win32' ? 'codex.exe' : 'codex')
+ const shim = resolve('shims')
+ const codexPath = (path:string)=>discoverAgents({settingsPath,localAppData:dir,path})
+  .find(agent=>agent.id==='codex')?.env?.CODEX_PATH
+ const prior = process.env.CODEX_PATH
+ try {
+  delete process.env.CODEX_PATH
+  expect(codexPath([shim,dir].join(delimiter))).toBeUndefined()
+  writeFileSync(native,'',{mode:0o755})
+  expect(codexPath([shim,dir].join(delimiter))).toBe(native)
+  if(process.platform==='win32'){
+   const installed = join(dir,'Programs','OpenAI','Codex','bin','codex.exe')
+   mkdirSync(dirname(installed),{recursive:true})
+   writeFileSync(installed,'')
+   expect(codexPath(shim)).toBe(installed)
+  }
+  process.env.CODEX_PATH = process.execPath
+  expect(codexPath(dir)).toBe(process.execPath)
+ } finally {
+  if(prior===undefined)delete process.env.CODEX_PATH
+  else process.env.CODEX_PATH=prior
  }
 })
 

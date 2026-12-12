@@ -79,6 +79,10 @@ export function discoverAgents(opts: DiscoveryOptions = {}): AgentSpec[] {
   const detail = !isFile(script) ? `ACP entry point not found: ${script}` : undefined
   return {id, name, source: 'builtin', command: launcher, args: [script], ready: !detail, detail}
  }
+ const codex = nodeAgent('codex', 'Codex', 'codex-acp', process.env.TERN_CODEX_ACP)
+ const codexPath = process.env.CODEX_PATH || executable(windows ? 'codex.exe' : 'codex', opts.path)
+  || (windows && executable(join(localAppData, 'Programs', 'OpenAI', 'Codex', 'bin', 'codex.exe'), opts.path))
+ if (codexPath) codex.env = {CODEX_PATH: codexPath}
  const copilot = process.env.TERN_COPILOT_BIN || executable('copilot',opts.path)
   || (windows ? join(localAppData, 'Programs', 'Microsoft VS Code', 'bin', 'copilot-shim', 'copilot.exe') : 'copilot')
  const copilotReady = !!executable(copilot,opts.path)
@@ -86,7 +90,7 @@ export function discoverAgents(opts: DiscoveryOptions = {}): AgentSpec[] {
   || (windows ? join(localAppData, 'agy', 'bin', 'agy.exe') : 'agy')
  const agyReady = !!executable(agy)
  const builtins: AgentSpec[] = [
-  nodeAgent('codex', 'Codex', 'codex-acp', process.env.TERN_CODEX_ACP),
+  codex,
   nodeAgent('claude', 'Claude Code', 'claude-agent-acp', process.env.TERN_CLAUDE_ACP),
   {id: 'copilot', name: 'GitHub Copilot', source: 'builtin', command: copilot, args: ['--acp'], ready: copilotReady,
    detail: copilotReady ? undefined : `Executable not found: ${copilot}`},
