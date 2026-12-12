@@ -143,14 +143,22 @@ export default function (pi:any){
   })
  }
 
- register('list_agents','List agents','List external Tern ACP agents, readiness, models, and reasoning efforts for delegate_task. Not needed for native subagents.',object({
+ register('list_agents','List agents','List external Tern ACP agents, models, efforts and this pane’s workers. Continue with next_offset if present. Not needed for native subagents.',object({
   refresh:optional(Type.Boolean({description:'Probe ready ACP agents for their current catalog.'})),
-  agent:optional(text('ACP agent ID to list or probe')),
- }), (args,_ctx,signal)=>{
-  const params=new URLSearchParams()
+  agent:optional(text('ACP agent ID to list or probe, including model variants')),offset,
+ }), async(args,_ctx,signal)=>{
+  const params=new URLSearchParams(scope)
   if(args.refresh===true)params.set('refresh','1')
   if(args.agent)params.set('agent',args.agent)
-  return api('/api/agents?'+params,undefined,signal)
+  if(args.offset!==undefined)params.set('offset',String(args.offset))
+  const deadline=AbortSignal.timeout(args.refresh===true?7000:3000)
+  const started=performance.now()
+  try{
+   return await api('/api/agents?'+params,undefined,signal?AbortSignal.any([signal,deadline]):deadline)
+  }catch(error){
+   if(deadline.aborted)throw new Error(`list_agents: broker timed out after ${Math.round(performance.now()-started)}ms`)
+   throw error
+  }
  })
 
  register('delegate_task','Delegate task','Delegate asynchronously to an external Tern ACP agent and return immediately so the user can keep chatting. Completions wake this chat automatically. Prefer native subagents when available, unless the user asks for a specific external agent or provider, a model not offered natively, or Tern orchestration.',object({

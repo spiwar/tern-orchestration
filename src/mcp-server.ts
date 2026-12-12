@@ -12,7 +12,7 @@ export const schemas:Record<string,any>={
  report_done:obj({outcome:{type:'string',enum:['done','succeeded','failed','stopped'],description:'Terminal outcome for the active dispatch. succeeded is an alias for done.'},subject:str('Short outcome subject'),summary:str('Result summary in 3–5 sentences and at most 800 characters'),files_modified:{type:'array',items:{type:'string'},description:'Files modified'},report_path:str('Optional full report path'),dispatch_id:str('Current dispatch ID from the task prompt. Pass it explicitly for follow-ups.')},['outcome','subject','summary']),
  ask_coordinator:obj({question:str('Question that blocks this worker until the coordinator answers'),options:{type:'array',items:{type:'string'},description:'Optional answer choices'},dispatch_id:str('Optional dispatch id')},['question']),
  report_progress:obj({text:str('Brief progress update'),dispatch_id:str('Optional dispatch id')},['text']),
- list_agents:obj({refresh:bool('Probe ready ACP agents for their current models and efforts'),agent:str('Optional ACP agent ID to list or probe')}),
+ list_agents:obj({refresh:bool('Probe ready ACP agents for their current models and efforts'),agent:str('Optional ACP agent ID to list or probe, including model variants'),offset:{type:'integer',minimum:0,description:'Continue with next_offset using the same agent filter.'}}),
  delegate_task:obj({task:str('Task to delegate to a live worker agent'),name:str('Short readable worker name'),agent:str('Tern ACP agent ID. If omitted, use the unique ready agent matching the model, or default to codex.'),model:str('Model ID or name advertised by list_agents'),effort:str('Reasoning effort advertised by list_agents'),cwd:str('Working directory; defaults to the coordinator cwd'),isolation:{type:'string',enum:['current','worktree'],description:'Run in current directory or isolated git worktree'},pane:str('Tern pane'),client_request_id:str('Idempotency key for safe retries')},['task']),
  send_to_worker:obj({worker_id:str('Worker id'),task:str('Follow-up task'),mode:{type:'string',enum:['queue','steer','interrupt'],default:'queue',description:'Queue coalesces follow-ups into the next turn. Steer delivers mid-turn when supported and queues otherwise. Interrupt cancels the current turn before delivery.'}},['worker_id','task']),
  reply_to_worker:obj({worker_id:str('Worker id'),question_id:str('Question id from the worker'),answer:str('Answer to deliver')},['question_id','answer']),
@@ -23,7 +23,7 @@ export const schemas:Record<string,any>={
  read_handoff:obj({handoff_id:str('Handoff ID from a [Tern Handoff ...] header'),offset:{type:'integer',minimum:0,default:0,description:'Use next_offset to read the next page of the saved full transcript'}},['handoff_id'])
 }
 const descriptions:Record<string,string>={
- list_agents:'List external Tern ACP agents, their readiness, discovered models and efforts, and worker sessions.',
+ list_agents:'List external Tern ACP agents, their models and efforts, and this pane’s workers. Continue with next_offset if present.',
  delegate_task:'Delegate asynchronously to an external Tern ACP agent and return immediately so the user can keep chatting. Completions wake this chat automatically. Prefer native subagents when available, unless the user asks for a specific external agent or provider, a model not offered natively, or Tern orchestration.',
  read_worker:'Read a compact worker summary, a page of plain-text transcript, or a page of tool history.',
  handoff_session:'Hand off this session to another Tern agent/model in a new tab (or split) with a budgeted transcript, full saved transcript file, live git state, and optional transfer of active workers.',
@@ -32,9 +32,9 @@ const descriptions:Record<string,string>={
 export function toolsFor(role:string){const names=role==='worker'?workerTools:coordTools;return names.map(name=>({name,description:descriptions[name]??`tern-orchestration ${name}`,inputSchema:schemas[name]}))}
 export function defaultBrokerPath(){return process.platform==='win32'?join(process.env.LOCALAPPDATA??join(homedir(),'AppData','Local'),'Tern','plugin-data','tern-orchestration','broker.json'):join(homedir(),'.local','share','tern','plugin-data','tern-orchestration','broker.json')}
 export function brokerInfo(env:McpEnv=process.env){const p=env.TERN_ORCH_BROKER??defaultBrokerPath();if(!existsSync(p))throw new Error(`broker info not found at ${p}`);return JSON.parse(readFileSync(p,'utf8'))}
-async function api(env:McpEnv,path:string,body:any={},method='POST'){
+async function api(env:McpEnv,path:string,body:any={},method='POST',signal?:AbortSignal){
  const b=brokerInfo(env)
- const r=await fetch(b.url+path,{method,headers:{'content-type':'application/json',authorization:`Bearer ${b.token}`},body:method==='GET'?undefined:JSON.stringify(body)})
+ const r=await fetch(b.url+path,{method,headers:{'content-type':'application/json',authorization:`Bearer ${b.token}`},body:method==='GET'?undefined:JSON.stringify(body),signal})
  if(!r.ok){
   const raw=await r.text()
   let message=raw
@@ -51,14 +51,26 @@ export async function callTool(name:string,args:any,env:McpEnv=process.env){
   if(name==='report_progress')return api(env,'/api/worker/progress',{worker_id,dispatch_id,...args})
   return api(env,'/api/worker/ask',{worker_id,dispatch_id,...args})
  }
+ const pane=env.TERN_PANE||env.TERN_WINDOW_PANE||'pane'
  if(name==='list_agents'){
-  const query=new URLSearchParams()
+  const query=new URLSearchParams({pane,window_key:env.TERN_WINDOW_KEY??''})
   if(args.refresh===true)query.set('refresh','1')
   if(args.agent)query.set('agent',args.agent)
-  return api(env,`/api/agents?${query}`,{},'GET')
+  if(args.offset!==undefined)query.set('offset',String(args.offset))
+  const started=performance.now()
+  const signal=AbortSignal.timeout(args.refresh===true?7000:3000)
+  try{
+   return await api(env,`/api/agents?${query}`,{},'GET',signal)
+  }catch(error){
+   if(signal.aborted)throw new Error(`list_agents: broker timed out after ${Math.round(performance.now()-started)}ms`)
+   throw error
+  }finally{
+   const ms=Math.round(performance.now()-started)
+   if(ms>=500)console.warn(`list_agents: MCP waited ${ms}ms (refresh=${args.refresh===true}, timeout=${signal.aborted})`)
+  }
  }
  if(name==='delegate_task'){
-  const r=await api(env,'/api/delegate',{...args,mode:undefined,wait:undefined,timeout_ms:undefined,pane:args.pane??env.TERN_PANE??env.TERN_WINDOW_PANE,window_key:env.TERN_WINDOW_KEY??'',cwd:args.cwd??process.cwd()})
+  const r=await api(env,'/api/delegate',{...args,mode:undefined,wait:undefined,timeout_ms:undefined,pane:args.pane??pane,window_key:env.TERN_WINDOW_KEY??'',cwd:args.cwd??process.cwd()})
   return {...r,next:'Worker spawned as a live agent card in your Tern tray. End your turn so the user can keep chatting. Completion will wake this chat automatically.'}
  }
  if(name==='send_to_worker')return api(env,`/api/workers/${args.worker_id}/followup`,args)

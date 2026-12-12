@@ -198,6 +198,37 @@ test('stopping cancels queued messages even while an interrupt waits for ACP',as
  expect(b.store.pendingWakes('win')).toHaveLength(0)
 })
 
+test('restart stops abandoned dispatches and drops unanswerable questions without losing saved work',async()=>{
+ const {b,dataDir,worker_id,dispatch_id}=await setup()
+ b.output(worker_id,dispatch_id,'message','saved before restart')
+ void b.askCoordinator(worker_id,dispatch_id,'Proceed?')
+ const question=b.store.db.query<{id:string},[]>('SELECT id FROM questions').get()!
+ await b.stop()
+ broker=undefined
+ const restarted=await start(dataDir)
+ expect(restarted.store.worker(worker_id)?.status).toBe('stopped')
+ expect(restarted.store.activeDispatchFor(worker_id)).toBeNull()
+ expect(restarted.store.getQuestion(question.id)?.status).toBe('cancelled')
+ expect(restarted.store.pendingWakes('win')).toHaveLength(0)
+ expect(restarted.store.transcriptFor(worker_id)[0].text).toBe('saved before restart')
+ expect((await restarted.sendToWorker(worker_id,'continue')).delivery).toBe('started')
+})
+
+test('idle cleanup waits for completion and leaves the worker available for follow-up',async()=>{
+ const {b,worker_id,dispatch_id,rt}=await setup()
+ b.opts.idleRuntimeMs=0
+ const stopped=Promise.withResolvers<void>()
+ rt.stop=async()=>stopped.resolve()
+ b.reportDone(worker_id,dispatch_id,report)
+ expect(b.runtimes.get(worker_id)).toBe(rt)
+ rt.prompts[0].resolve()
+ await stopped.promise
+ expect(b.store.worker(worker_id)?.status).toBe('done')
+ expect((await b.sendToWorker(worker_id,'next task')).delivery).toBe('started')
+ expect(b.runtimes.get(worker_id)).not.toBe(rt)
+ expect(b.store.activeDispatchFor(worker_id)?.followUpOf).toBe(dispatch_id)
+})
+
 test('a restarted broker resumes persisted follow-ups from an abandoned dispatch',async()=>{
  const {b,dataDir,worker_id,dispatch_id}=await setup()
  await b.sendToWorker(worker_id,'Outlast the broker')

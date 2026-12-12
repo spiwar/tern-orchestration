@@ -33,6 +33,9 @@ test('window stream replays pending wakes for every pane in the subscribed windo
   ...init,headers:{authorization:`Bearer ${b.token}`}
  }))
  const {id:worker_id}=b.store.createWorker({task:'Snapshot worker',pane:'p1',windowKey:'win',cwd:'.'})
+ const active=b.store.createWorker({task:'Running',pane:'p2',windowKey:'win',cwd:'.',status:'running'})
+ for(const status of ['done','stopped','failed'] as const)b.store.createWorker({task:'History',pane:'p1',windowKey:'win',cwd:'.',status})
+ b.store.createWorker({task:'Dismissed',pane:'p1',windowKey:'win',cwd:'.',status:'running',dismissed:true})
  const first=b.store.wake({windowKey:'win',pane:'p1',kind:'wake_coordinator',text:'First wake'})
  const second=b.store.wake({windowKey:'win',pane:'p2',kind:'wake_coordinator',text:'Second wake'})
  const other=b.store.wake({windowKey:'other',pane:'p1',kind:'wake_coordinator',text:'Other window'})
@@ -40,7 +43,11 @@ test('window stream replays pending wakes for every pane in the subscribed windo
  try{
   const {value}=await stream.read()
   const snapshot=JSON.parse(new TextDecoder().decode(value))
-  expect(snapshot).toMatchObject({type:'snapshot',workers:[{id:worker_id}],wakes:[{id:first.id},{id:second.id}]})
+  expect(snapshot).toMatchObject({type:'snapshot',wakes:[{id:first.id},{id:second.id}]})
+  expect(snapshot.workers.map((w:{id:string})=>w.id).sort()).toEqual([worker_id,active.id].sort())
+  b.finish(active.id,b.store.createDispatch({workerId:active.id,task:'Running'}).id,'done')
+  const update=JSON.parse(new TextDecoder().decode((await stream.read()).value))
+  expect(update).toMatchObject({type:'status_snapshot',workers:[{id:worker_id,status:'queued'}]})
   expect(await (await fetchBroker('/status')).json()).toMatchObject({windowSubscribers:1,traySubscribers:0})
   await fetchBroker('/window/event',{method:'POST',body:JSON.stringify({kind:'wake_delivered',ev:{wake_ids:[first.id]},windowKey:'win'})})
   expect(b.store.pendingWakes('win').map(wake=>wake.id)).toEqual([second.id])

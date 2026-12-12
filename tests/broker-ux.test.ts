@@ -22,7 +22,7 @@ async function setup(){
   runtimeFactory:()=>({async start(_,prompt){prompts.push(prompt)},async stop(){}})
  })
  const b=await broker.start()
- const env:McpEnv={TERN_ORCH_BROKER:join(dataDir,'broker.json'),TERN_WINDOW_KEY:'coordinator'}
+ const env:McpEnv={TERN_ORCH_BROKER:join(dataDir,'broker.json'),TERN_WINDOW_KEY:'coordinator',TERN_PANE:'test'}
  return {b,env,prompts}
 }
 
@@ -163,6 +163,71 @@ test('interactive ACP permission wakes show the tool and resolve with real optio
  }
 })
 
+test('list_agents bounds UTF-8 pages and scopes both active and settled workers to their coordinator',async()=>{
+ const {b,env}=await setup()
+ const models=Array.from({length:125},(_,i)=>({id:`model-${i}`,name:'模型'.repeat(15)}))
+ b.catalog({agentId:'codex',models,efforts:['high'],modes:[],capabilities:{},updatedAt:1})
+ const owned=Array.from({length:32},(_,i)=>b.store.createWorker({
+  pane:'test',windowKey:'coordinator',cwd:'.',status:i===0?'done':'running',task:'mine',summary:'測試'.repeat(80),
+ }))
+ b.store.createWorker({pane:'test',windowKey:'elsewhere',cwd:'.',status:'running',task:'other window'})
+ b.store.createWorker({pane:'other',windowKey:'coordinator',cwd:'.',status:'done',task:'other pane'})
+ const rows:string[]=[],ids:string[]=[]
+ let offset=0
+ for(;;){
+  const page=await callTool('list_agents',{agent:'codex',offset},env)
+  expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThan(6500)
+  for(const a of page.available_agents)for(const m of a.models)rows.push(m.id)
+  for(const w of page.workers)ids.push(w.id)
+  if(page.next_offset===undefined)break
+  expect(page.next_offset).toBeGreaterThan(offset)
+  offset=page.next_offset
+ }
+ expect(rows).toEqual(models.map(m=>m.id))
+ expect(ids.sort()).toEqual(owned.map(w=>w.id).sort())
+})
+
+test('list_agents omits redundant Codex effort variants only on the overview',async()=>{
+ const {b,env}=await setup()
+ const models=[{id:'gpt'},{id:'gpt[high]'},{id:'other[high]'}]
+ b.catalog({agentId:'codex',models,efforts:['high'],modes:[],capabilities:{},updatedAt:1})
+ const page=await callTool('list_agents',{},env)
+ expect(page.available_agents.find((a:any)=>a.id==='codex').models).toEqual([models[0],models[2]])
+ expect((await callTool('list_agents',{agent:'codex'},env)).available_agents[0].models).toEqual(models)
+})
+
+test('list_agents times out on a stalled response without blocking subsequent requests',async()=>{
+ const {b,env}=await setup()
+ const release=Promise.withResolvers<Response>()
+ const deadline=new AbortController()
+ const timeout=spyOn(AbortSignal,'timeout').mockReturnValueOnce(deadline.signal)
+ const handler=spyOn(b,'fetch').mockImplementationOnce(()=>{
+  deadline.abort(new DOMException('Deadline expired','TimeoutError'))
+  return release.promise
+ })
+ try{
+  await expect(callTool('list_agents',{},env)).rejects.toThrow(/list_agents: broker timed out/)
+ }finally{
+  release.resolve(Response.json({}))
+  handler.mockRestore()
+  timeout.mockRestore()
+ }
+ expect((await callTool('list_agents',{},env)).available_agents).toContainEqual(expect.objectContaining({id:'codex'}))
+},8000)
+
+test('slow stream consumers keep only the latest pending snapshot and never lose wakes',async()=>{
+ const {b}=await setup()
+ const reader=b.stream(b.winSubs,'win',()=>({type:'snapshot'})).body!.getReader()
+ try{
+  for(let i=0;i<50;i++)b.emitMap(b.winSubs,'win',{type:'status_snapshot',i})
+  b.emitMap(b.winSubs,'win',{type:'wake_coordinator',wake:{id:'w'}})
+  const messages=[]
+  for(let i=0;i<3;i++)messages.push(JSON.parse(new TextDecoder().decode((await reader.read()).value)))
+  expect(messages).toContainEqual({type:'wake_coordinator',wake:{id:'w'}})
+  expect(messages).toContainEqual({type:'status_snapshot',i:49})
+ }finally{await reader.cancel()}
+})
+
 test('list_agents returns compact agent metadata and the newest ten visible settled workers',async()=>{
  const {b,env}=await setup()
  const summary='Finished the inspection. '.repeat(20)
@@ -178,6 +243,7 @@ test('list_agents returns compact agent metadata and the newest ten visible sett
  const queued=b.store.createWorker({task:'Waiting',pane:'test',cwd:'.',status:'queued',createdAt:1,model:'queued-model',effort:'low'})
  const running=b.store.createWorker({task:'Working',pane:'test',cwd:'.',status:'running',createdAt:60})
  const headers={authorization:`Bearer ${b.token}`}
+ env.TERN_WINDOW_KEY=''
  const response=await fetch(`${b.url}/api/agents`,{headers})
  expect(response.status).toBe(200)
  const result=await response.json() as {available_agents:unknown[];workers:{id:string}[]}

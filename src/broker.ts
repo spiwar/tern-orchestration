@@ -13,7 +13,7 @@ import {buildHandoffPacket,captureGitSnapshot} from './handoff'
 
 export interface RuntimeLike{start(d:DispatchRecord,prompt:string):Promise<void>;stop():Promise<void>;cancel?():Promise<void>;steer?(prompt:string):Promise<boolean>;supportsSteer?:boolean;sessionId?:string}
 export type RuntimeFactory=(w:WorkerRecord,h:RuntimeHooks,o:RuntimeStartOptions)=>RuntimeLike
-export interface BrokerOpts{dataDir:string;port?:number;token?:string;quietGraceMs?:number;runtimeFactory?:RuntimeFactory;cliPath?:string;bunExe?:string;settingsPath?:string}
+export interface BrokerOpts{dataDir:string;port?:number;token?:string;quietGraceMs?:number;idleRuntimeMs?:number;runtimeFactory?:RuntimeFactory;cliPath?:string;bunExe?:string;settingsPath?:string}
 const defaultCliPath=fileURLToPath(new URL('./cli.ts',import.meta.url))
 const defaultFactory:RuntimeFactory=(w,h,o)=>new AcpWorkerRuntime(w,h,o)
 const workerCompletion='Completion will wake this chat automatically — do not poll; continue other work or end your turn.'
@@ -43,6 +43,7 @@ function fitText(text:string,budget:number,tail=false){
  return slice(min)
 }
 function toolRow(e:ToolEvent){return{label:fitText(e.label,50),state:e.state,target:e.target?fitText(e.target,80):null}}
+type ListedWorker=Pick<WorkerRecord,'id'|'name'|'agent'|'status'|'model'|'effort'|'mode'|'summary'>&{tool_count:number;elapsed_ms:number}
 function ompWorker(w:WorkerRecord){
  return {
   name:w.name,agent:w.agent,model:w.executedModel??w.model,effort:w.executedEffort??w.effort,status:w.status,
@@ -68,6 +69,7 @@ export class Broker implements RuntimeHooks{
  ompSubs=new Map<string,Set<(x:any)=>void>>()
  reported=new Set<string>(); generations=new Map<string,number>(); timers=new Set<ReturnType<typeof setTimeout>>(); closed=false
  private dirtyWorkers=new Set<string>()
+ private dirtyTrays=new Set<string>()
  private inFlight=new Map<string,Promise<void>>()
  private draining=new Set<string>()
  private interrupting=new Set<string>()
@@ -82,13 +84,7 @@ export class Broker implements RuntimeHooks{
   this.server=Bun.serve({hostname:'127.0.0.1',port:this.opts.port??0,fetch:(r,s)=>this.fetch(r,s)})
   this.url=`http://127.0.0.1:${this.server.port}`
   writeFileSync(join(this.opts.dataDir,'broker.json'),JSON.stringify({url:this.url,token:this.token},null,2))
-  for(const worker of this.store.workers(undefined,true)){
-   if(!this.store.queuedWorkerMessages(worker.id).length)continue
-   for(const dispatch of this.store.dispatchesFor(worker.id)){
-    if(dispatch.status==='running')this.store.finishDispatch(dispatch.id,'stopped')
-   }
-   this.drainQueuedMessages(worker.id)
-  }
+  for(const {workerId} of this.store.recoverWorkers())this.drainQueuedMessages(workerId)
   return this
  }
  async stop(){this.closed=true;this.shutdown.abort();for(const t of this.timers)clearTimeout(t);for(const resolve of this.transcriptCaptures.values())resolve({});this.transcriptCaptures.clear();for(const resolve of this.handoffLaunches.values())resolve({ok:false,error:'broker stopped'});this.handoffLaunches.clear();for(const r of this.runtimes.values())await r.stop().catch(()=>{});this.server?.stop();this.store.close()}
@@ -96,9 +92,15 @@ export class Broker implements RuntimeHooks{
  async fetch(req:Request,server?:Bun.Server<unknown>){
   const u=new URL(req.url);if(!this.auth(req))return json({error:'unauthorized'},{status:401});const p=u.pathname
   if(p==='/api/agents'&&req.method==='GET'){
+   const started=performance.now()
    const agent=u.searchParams.get('agent')??undefined
+   const offset=Number(u.searchParams.get('offset')??0)
+   if(!Number.isSafeInteger(offset)||offset<0)return json({error:'Invalid list_agents offset'},{status:400})
    if(u.searchParams.get('refresh')==='1')await this.warmCatalog(agent)
-   return json(this.listAgents(agent))
+   const page=this.listAgents(agent,u.searchParams.get('pane')??undefined,u.searchParams.get('window_key')??undefined,offset)
+   const ms=Math.round(performance.now()-started)
+   if(ms>=500)console.warn(`list_agents: broker took ${ms}ms`)
+   return json(page)
   }
   if(p==='/api/delegate'&&req.method==='POST'){
    server?.timeout(req,0)
@@ -206,7 +208,25 @@ export class Broker implements RuntimeHooks{
  stream(map:Map<string,Set<(x:any)=>void>>,key:string,initial:()=>any){
   let closed=false,ping:any,send:(x:any)=>void=()=>{}
   const subs=map.get(key)??new Set();map.set(key,subs)
-  const rs=new ReadableStream({start:c=>{send=x=>{if(!closed)c.enqueue(new TextEncoder().encode(JSON.stringify(x)+'\n'))};subs.add(send);send(initial());ping=setInterval(()=>send({type:'ping'}),10000)},cancel:()=>{closed=true;clearInterval(ping);subs.delete(send)}})
+  const encoder=new TextEncoder()
+  let latest:unknown
+  const rs=new ReadableStream({
+   start:c=>{
+    send=x=>{
+     if(closed)return
+     if((c.desiredSize??0)<=0){
+      if(x.type==='ping')return
+      if(x.type==='update'||x.type==='status_snapshot'){latest=x;return}
+     }
+     c.enqueue(encoder.encode(JSON.stringify(x)+'\n'))
+    }
+    subs.add(send)
+    send(initial())
+    ping=setInterval(()=>send({type:'ping'}),10000)
+   },
+   pull(){if(latest){const update=latest;latest=undefined;send(update)}},
+   cancel(){closed=true;clearInterval(ping);subs.delete(send);if(!subs.size)map.delete(key)},
+  })
   return new Response(rs,{headers:{'content-type':'application/x-ndjson'}})
  }
  emitMap(map:Map<string,Set<(x:any)=>void>>,key:string,x:any){for(const f of map.get(key)??[])f(x)}
@@ -222,18 +242,48 @@ export class Broker implements RuntimeHooks{
    return probe
   }))
  }
- listAgents(agent?:string){
+ listAgents(agent?:string,pane?:string,windowKey?:string,offset=0){
   const catalog=new Map(this.store.agentCatalog(agent).map(entry=>[entry.agentId,entry]))
-  return {
-   available_agents:this.agentSpecs(agent).map(({id,name,source,ready})=>{
-    const entry=catalog.get(id.toLowerCase())
-    return {id,name,source,ready,...(entry?{models:entry.models.slice(0,25),efforts:entry.efforts}:{})}
-   }),
-   workers:this.store.agentWorkers().map(w=>({
-    id:w.id,name:w.name,agent:w.agent,status:w.status,model:w.model??undefined,effort:w.effort??undefined,mode:w.mode,
-    tool_count:w.toolCount,elapsed_ms:(w.settledAt??now())-(w.startedAt??w.createdAt),summary:w.summary?.slice(0,160),
-   })),
+  const available_agents: {id:string;name:string;source:string;ready:boolean;models?:AgentCatalogEntry['models'];efforts?:string[]}[]=[]
+  const workers:ListedWorker[]=[]
+  let index=0,budget=6300
+  for(const {id,name,source,ready} of this.agentSpecs(agent)){
+   const entry=catalog.get(id.toLowerCase())
+   let models=entry?.models
+   if(!agent&&entry&&id==='codex'){
+    const ids=new Set(entry.models.map(m=>m.id))
+    models=entry.models.filter(m=>{
+     const variant=/^(.+)\[([^\]]+)\]$/.exec(m.id)
+     return !variant||!ids.has(variant[1])||!entry.efforts.includes(variant[2])
+    })
+   }
+   const row={id,name,source,ready,models:entry?[] as AgentCatalogEntry['models']:undefined,efforts:entry?.efforts}
+   let header=jsonBytes(row)+1
+   for(let i=0;i<Math.max(1,models?.length??0);i++){
+    if(index++<offset)continue
+    const model=models?.[i]
+    const bytes=header+(model?jsonBytes(model)+1:0)
+    if(bytes>budget){
+     if(index-1===offset)throw new Error(`Agent ${id} has a catalog entry too large for list_agents`)
+     return {available_agents,workers,next_offset:index-1}
+    }
+    if(header){available_agents.push(row);header=0}
+    if(model)row.models!.push(model)
+    budget-=bytes
+   }
   }
+  for(const w of this.store.agentWorkers(pane,windowKey)){
+   if(index++<offset)continue
+   const row={id:w.id,name:w.name,agent:w.agent,status:w.status,model:w.model??undefined,effort:w.effort??undefined,mode:w.mode,
+    tool_count:w.toolCount,elapsed_ms:(w.settledAt??now())-(w.startedAt??w.createdAt),summary:w.summary?fitText(w.summary,160):undefined}
+   budget-=jsonBytes(row)+1
+   if(budget<0){
+    if(index-1===offset)throw new Error(`Worker ${w.id} has metadata too large for list_agents`)
+    return {available_agents,workers,next_offset:index-1}
+   }
+   workers.push(row)
+  }
+  return {available_agents,workers}
  }
  catalog(entry:AgentCatalogEntry){if(!this.closed)this.store.putAgentCatalog(entry)}
  private modelMatches(model:string){
@@ -247,8 +297,12 @@ export class Broker implements RuntimeHooks{
   const ready=new Set(this.agentSpecs().filter(spec=>spec.ready).map(spec=>spec.id.toLowerCase()))
   return matches.find(match=>ready.has(match.agentId))??matches[0]
  }
- statusSnapshot(){return this.store.workers(undefined,false).map(w=>({id:w.id,name:w.name,agent:w.agent,pane:w.pane,status:w.status,model:w.executedModel??w.model,effort:w.executedEffort??w.effort,elapsedMs:(w.settledAt??now())-(w.startedAt??w.createdAt)}))}
- traySnapshot(pane:string):TrayWorkerSnapshot[]{return this.store.workers(pane).map(w=>{const events=this.store.tools(w.id,8).reverse().map(({output,diffs,...event})=>event);return{id:w.id,name:w.name,agent:w.agent,status:w.status,elapsedMs:(w.settledAt??now())-(w.startedAt??w.createdAt),activityAt:w.settledAt??w.startedAt??w.createdAt,toolCount:w.toolCount,doing:w.currentDoing,model:w.executedModel??w.model,effort:w.executedEffort??w.effort,mode:w.currentMode??w.mode,tokens:w.tokens,contextPct:w.contextPct,stats:w.contextPct!=null?`${Math.round(w.contextPct)}%`:w.tokens?`${Math.round(w.tokens/1000)}k tok`:undefined,error:w.error,task:w.task,summary:w.summary,output:w.output,filesModified:w.filesModified,events,planDone:w.plan?.length?w.plan.filter(step=>step.status==='completed').length/w.plan.length:undefined,queuedCount:this.store.queuedWorkerMessages(w.id).length||undefined}})}
+ statusSnapshot(){
+  return this.store.db.query(`SELECT id,name,agent,pane,status,COALESCE(executedModel,model) AS model,
+   COALESCE(executedEffort,effort) AS effort,? - COALESCE(startedAt,createdAt) AS elapsedMs
+   FROM workers WHERE status IN ('running','queued') AND NOT COALESCE(dismissed,0)`).all(now())
+ }
+ traySnapshot(pane:string):TrayWorkerSnapshot[]{return this.store.workers(pane).map(w=>{const events=this.store.trayEvents(w.id);return{id:w.id,name:w.name,agent:w.agent,status:w.status,elapsedMs:(w.settledAt??now())-(w.startedAt??w.createdAt),activityAt:w.settledAt??w.startedAt??w.createdAt,toolCount:w.toolCount,doing:w.currentDoing,model:w.executedModel??w.model,effort:w.executedEffort??w.effort,mode:w.currentMode??w.mode,tokens:w.tokens,contextPct:w.contextPct,stats:w.contextPct!=null?`${Math.round(w.contextPct)}%`:w.tokens?`${Math.round(w.tokens/1000)}k tok`:undefined,error:w.error,task:w.task,summary:w.summary,output:w.output,filesModified:w.filesModified,events,planDone:w.plan?.length?w.plan.filter(step=>step.status==='completed').length/w.plan.length:undefined,queuedCount:this.store.queuedWorkerMessages(w.id).length||undefined}})}
  workerView(id:string):WorkerView|undefined{
   const worker=this.store.worker(id)
   if(!worker)return
@@ -298,7 +352,17 @@ export class Broker implements RuntimeHooks{
   const {promise,resolve}=Promise.withResolvers<void>()
   this.inFlight.set(workerId,promise.finally(()=>{
    this.inFlight.delete(workerId)
+   if(this.closed)return
    this.drainQueuedMessages(workerId)
+   const runtime=this.runtimes.get(workerId)
+   if(!runtime||this.inFlight.has(workerId))return
+   const timer=setTimeout(()=>{
+    this.timers.delete(timer)
+    if(this.runtimes.get(workerId)!==runtime||this.workerBusy(workerId)||this.store.dispatchesFor(workerId).at(-1)?.id!==dispatchId)return
+    this.runtimes.delete(workerId)
+    void runtime.stop().catch(error=>console.warn('Closing idle worker failed',workerId,error))
+   },this.opts.idleRuntimeMs??60_000)
+   this.timers.add(timer)
   }))
   this.emitTray(w.pane)
   void this.runPrompt(w,d).finally(resolve)
@@ -383,7 +447,7 @@ export class Broker implements RuntimeHooks{
   const target=event.target&&!event.label.includes(event.target)?event.target:undefined
   const currentDoing=[event.label,target].filter(Boolean).join(' ')||w.currentDoing
   this.store.updateWorker(workerId,{toolCount:w.toolCount+(inserted?1:0),currentDoing})
-  this.emitTray(w.pane)
+  this.scheduleTray(w.pane)
  }
  output(workerId:string,dispatchId:string,kind:'message'|'thought'|'system',text:string){
   if(!dispatchId||!text||this.closed)return
@@ -405,7 +469,7 @@ export class Broker implements RuntimeHooks{
  sessionReady(workerId:string,x:Parameters<NonNullable<RuntimeHooks['sessionReady']>>[1]){
   if(this.closed||!Object.keys(x).length)return
   const w=this.store.updateWorker(workerId,x)
-  this.emitTray(w.pane)
+  this.scheduleTray(w.pane)
  }
  progress(workerId:string,dispatchId:string|undefined,b:any){const rr=this.activeOrResolve(workerId,dispatchId);if('error'in rr)return{ok:false,error:rr.error};this.store.updateWorker(workerId,{currentDoing:String(b.text??b.doing??'progress')});return{ok:true,dispatch_id:rr.dispatch.id}}
  async permission(worker:WorkerRecord,dispatch:DispatchRecord,request:any){
@@ -727,11 +791,23 @@ export class Broker implements RuntimeHooks{
   if(!this.emitOmpWake(wake,worker))this.queueWindow(worker??{windowKey}as WorkerRecord,{type:kind,wake})
   return wake
  }
+ private scheduleTray(pane:string){
+  if(this.dirtyTrays.has(pane))return
+  this.dirtyTrays.add(pane)
+  const timer=setTimeout(()=>{
+   this.timers.delete(timer)
+   if(this.dirtyTrays.has(pane))this.emitTray(pane)
+  },100)
+  this.timers.add(timer)
+ }
  emitTray(pane:string){
-  const update={type:'update',workers:this.traySnapshot(pane)}
-  this.emitMap(this.traySubs,pane,update)
-  this.emitMap(this.ompSubs,pane,update)
-  this.broadcastWin({type:'status_snapshot',workers:this.statusSnapshot()})
+  this.dirtyTrays.delete(pane)
+  if(this.traySubs.get(pane)?.size||this.ompSubs.get(pane)?.size){
+   const update={type:'update',workers:this.traySnapshot(pane)}
+   this.emitMap(this.traySubs,pane,update)
+   this.emitMap(this.ompSubs,pane,update)
+  }
+  if(this.winSubs.size)this.broadcastWin({type:'status_snapshot',workers:this.statusSnapshot()})
  }
 }
 export async function createBroker(opts:BrokerOpts){return new Broker(opts).start()}

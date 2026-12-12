@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS dispatches(id TEXT PRIMARY KEY,workerId TEXT,task TEX
 CREATE TABLE IF NOT EXISTS worker_messages(id TEXT PRIMARY KEY,workerId TEXT,task TEXT,status TEXT,createdAt INTEGER,deliveredAt INTEGER,dispatchId TEXT);
 CREATE INDEX IF NOT EXISTS worker_messages_pending ON worker_messages(workerId,createdAt) WHERE status='queued';
 CREATE TABLE IF NOT EXISTS tool_events(id INTEGER PRIMARY KEY AUTOINCREMENT,toolCallId TEXT,workerId TEXT,dispatchId TEXT,label TEXT,state TEXT,t0 INTEGER,t1 INTEGER,target TEXT,files TEXT,output TEXT);
+CREATE INDEX IF NOT EXISTS tool_events_worker ON tool_events(workerId,id);
 CREATE TABLE IF NOT EXISTS questions(id TEXT PRIMARY KEY,workerId TEXT,dispatchId TEXT,question TEXT,options TEXT,status TEXT,answer TEXT,createdAt INTEGER,answeredAt INTEGER);
 CREATE TABLE IF NOT EXISTS transcript_entries(id INTEGER PRIMARY KEY AUTOINCREMENT,workerId TEXT,dispatchId TEXT,kind TEXT,text TEXT,createdAt INTEGER,report TEXT);
 CREATE TABLE IF NOT EXISTS wakes(id TEXT PRIMARY KEY,windowKey TEXT,pane TEXT,workerId TEXT,kind TEXT,text TEXT,status TEXT,createdAt INTEGER,deliveredAt INTEGER);
@@ -44,6 +45,18 @@ CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY,sourcePane TEXT,sourceWi
  }
  worker(id:string){const r=this.db.query('SELECT * FROM workers WHERE id=?').get(id)as any;return r?this.rowWorker(r):undefined}
  workers(pane?:string,includeDismissed=false){const rows=(pane?this.db.query('SELECT * FROM workers WHERE pane=?').all(pane):this.db.query('SELECT * FROM workers').all())as any[];return rows.map(r=>this.rowWorker(r)).filter(w=>includeDismissed||!w.dismissed)}
+ recoverWorkers(){
+  return this.db.transaction(()=>{
+   const t=now()
+   this.db.run(`UPDATE wakes SET status='cancelled',deliveredAt=? WHERE status='pending'
+    AND text LIKE 'Worker % asks: %' AND workerId IN (SELECT workerId FROM questions WHERE status='pending')`,[t])
+   this.db.run("UPDATE questions SET status='cancelled',answeredAt=? WHERE status='pending'",[t])
+   this.db.run("UPDATE dispatches SET status='stopped',finishedAt=? WHERE status='running'",[t])
+   this.db.run(`UPDATE workers SET status='stopped',settledAt=updatedAt,currentDoing=NULL,
+    error='Broker restarted before this worker finished' WHERE status IN ('running','queued')`)
+   return this.db.query<{workerId:string},[]>("SELECT DISTINCT workerId FROM worker_messages WHERE status='queued'").all()
+  }).immediate()
+ }
  agentWorkers(pane?:string,windowKey?:string){
   return this.db.query<Pick<WorkerRecord,'id'|'name'|'agent'|'status'|'model'|'effort'|'mode'|'toolCount'|'createdAt'|'startedAt'|'settledAt'|'summary'>,[string|null,string|null]>(`WITH candidates AS (
    SELECT rowid AS seq,id,name,COALESCE(agent,'codex') AS agent,status,COALESCE(executedModel,model) AS model,
@@ -106,6 +119,10 @@ CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY,sourcePane TEXT,sourceWi
   const insert=this.db.run('INSERT INTO tool_events(toolCallId,workerId,dispatchId,label,state,t0,t1,target,files,output,kind,diffs,cwd,exitCode) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
    [e.toolCallId??null,e.workerId,e.dispatchId,e.label,state,e.t0,e.t1??null,e.target??null,JSON.stringify(e.files??[]),e.output??null,e.kind??null,e.diffs?JSON.stringify(e.diffs):null,e.cwd??null,e.exitCode??null])
   return{inserted:true,event:{...e,state,id:Number(insert.lastInsertRowid)}}
+ }
+ trayEvents(workerId:string){
+  return this.db.query(`SELECT id,workerId,dispatchId,toolCallId,label,state,t0,t1,target,files,kind,cwd,exitCode
+   FROM tool_events WHERE workerId=? ORDER BY id DESC LIMIT 8`).all(workerId).reverse().map(row=>this.rowTool(row))
  }
  tools(workerId:string,limit=20){return this.db.query('SELECT * FROM tool_events WHERE workerId=? ORDER BY id DESC LIMIT ?').all(workerId,limit).map(r=>this.rowTool(r))}
  toolsForView(workerId:string){return this.db.query('SELECT * FROM tool_events WHERE workerId=? ORDER BY t0 DESC,id DESC LIMIT 200').all(workerId).reverse().map(r=>this.rowTool(r))}

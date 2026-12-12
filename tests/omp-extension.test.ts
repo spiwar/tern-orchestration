@@ -187,8 +187,10 @@ test('native tools, receipts, wake acknowledgement, and widget work with a live 
  mock.start()
  await eventually(()=>mock.widgets.length>0)
  expect(mock.widgets[0]).toBeUndefined()
+ broker.store.createWorker({task:'other',pane:'other-pane',windowKey:'native-window',cwd:dir,status:'running'})
  const agents=await mock.call('list_agents',{agent:'codex'})
- expect(agents.details).toEqual(broker.listAgents('codex'))
+ expect(agents.details.workers).toEqual([])
+ expect(agents.details.available_agents).toMatchObject([{id:'codex'}])
 
  const tool=mock.tools.get('delegate_task')
  expect(tool.parameters.properties).not.toHaveProperty('wait')

@@ -455,19 +455,19 @@ end)
 tern.on("agent_finished", function(ev) post_event("agent_finished", ev) end)
 tern.on("pane_closed", function(ev) pane_state[pane_key(ev.pane)] = nil; post_event("pane_closed", ev) end)
 tern.chrome.widget("worker", {name = "Workers", description = "Tern orchestration workers", icon = "sparkle", render = function(pane)
-	local n = #orch_workers
-	if n == 0 then return nil end
+	if not pane then return nil end
+	local focused = pane_key(pane.pane)
 	local active = 0
-	local warn = false
 	local rows = {}
 	for _, w in ipairs(orch_workers) do
-		if w.status == "running" or w.status == "queued" then active = active + 1 end
-		if w.status == "failed" or w.status == "stopped" then warn = true end
-		if #rows < 32 then
-			table.insert(rows, {id = w.id, label = w.name or w.id, text = tostring(w.status or "unknown") .. " · " .. tostring(w.model or "")})
+		if w.pane == focused and (w.status == "running" or w.status == "queued") then
+			active += 1
+			if #rows < 32 then
+				table.insert(rows, {id = w.id, label = w.name or w.id, text = w.status .. " · " .. tostring(w.model or "")})
+			end
 		end
 	end
-	local tone = active > 0 and "accent" or (warn and "warn" or "muted")
-	return {text = tostring(active > 0 and active or n) .. " worker" .. ((active > 0 and active or n) == 1 and "" or "s"), tone = tone, card = rows}
+	if active == 0 then return nil end
+	return {text = tostring(active) .. (active == 1 and " worker" or " workers"), tone = "accent", card = rows}
 end})
 tern.on("unload", function() stopped = true end)

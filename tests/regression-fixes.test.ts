@@ -187,7 +187,7 @@ test('worktree isolation stores branch path and stop can remove it',async()=>{
 
 test('window stream cancellation removes subscriber and wake routing uses exact window key with broadcast fallback',async()=>{
  const{b}=await setup()
- const res=b.stream(b.winSubs,'exact',()=>({type:'snapshot'}));const reader=res.body!.getReader();await reader.read();expect(b.winSubs.get('exact')?.size).toBe(1);await reader.cancel();expect(b.winSubs.get('exact')?.size).toBe(0)
+ const res=b.stream(b.winSubs,'exact',()=>({type:'snapshot'}));const reader=res.body!.getReader();await reader.read();expect(b.winSubs.get('exact')?.size).toBe(1);await reader.cancel();expect(b.winSubs.has('exact')).toBe(false)
  const exactEvents:any[]=[];const otherEvents:any[]=[];b.winSubs.set('exact',new Set([(x:any)=>exactEvents.push(x)]));b.winSubs.set('other',new Set([(x:any)=>otherEvents.push(x)]))
  const r=await b.delegate({task:'routing',pane:'p',window_key:'exact'}) as any
  b.reportDone(r.worker_id,r.dispatch_id,{outcome:'done',subject:'done',summary:'route'})
