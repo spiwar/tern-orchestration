@@ -111,6 +111,15 @@ export function resolveAgent(agentId: string, opts?: DiscoveryOptions): AgentSpe
  throw new Error(`${reason}. Available agent IDs: ${available}`)
 }
 
+export function codexConfig(raw?: string, effort?: string) {
+ const config = raw ? JSON.parse(raw) : {}
+ if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('CODEX_CONFIG must be a JSON object')
+ // Codex clamps the requested window to the active model's max_context_window.
+ config.model_context_window ??= 1_000_000
+ if (effort) config.model_reasoning_effort = effort
+ return JSON.stringify(config)
+}
+
 export function providerIcon(agentId?: string): string {
  const id = agentId?.trim().toLowerCase() ?? ''
  switch (id) {

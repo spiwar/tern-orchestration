@@ -1,6 +1,6 @@
 import {AcpClient} from './acp-client'
 import {acpInitialize,configOptions,matchCatalogModel,mergeSessionConfig,modeName,parseAgentCatalog,selectChoices,unavailableModel,type AcpSessionConfig,type ModelSuggestion} from './agent-catalog'
-import {resolveAgent} from './agent-registry'
+import {codexConfig,resolveAgent} from './agent-registry'
 import type {AgentCatalogEntry,DispatchRecord,PermissionMode,PlanStep,ToolDiff,ToolUpdate,WorkerRecord} from './types'
 import {normalizePermissionMode,now} from './types'
 
@@ -177,7 +177,7 @@ export class AcpWorkerRuntime{
    TERN_ORCH_DISPATCH_ID:this.currentDispatch,
    TERN_ORCH_TSP_WRAPPED:'1',
   }
-  if(agent==='codex'&&this.worker.effort)env.CODEX_CONFIG=JSON.stringify({model_reasoning_effort:this.worker.effort})
+  if(agent==='codex')env.CODEX_CONFIG=codexConfig(env.CODEX_CONFIG??process.env.CODEX_CONFIG,this.worker.effort)
   const client=this.client=new AcpClient(cmd,this.worker.cwd,env)
   client.on('notification',m=>this.notification(m))
   client.on('request',m=>{void this.request(client,m).catch(()=>client.respondError(m.id,-32603,'ACP client could not handle the request'))})

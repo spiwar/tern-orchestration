@@ -82,19 +82,9 @@ async function main(){
     return
    }
   }
-  const effortIndex=options.indexOf('--orch-effort'),agentIndex=options.indexOf('--orch-agent')
+  const effortIndex=options.indexOf('--orch-effort')
   const effort=effortIndex>=0?options[effortIndex+1]:undefined
-  if(effort){
-   process.env.TERN_ORCH_EFFORT=effort
-   if(agentIndex>=0&&options[agentIndex+1]?.toLowerCase()==='codex'){
-    let config:Record<string,unknown>={}
-    try{
-     const existing=JSON.parse(process.env.CODEX_CONFIG??'{}')
-     if(existing&&typeof existing==='object'&&!Array.isArray(existing))config=existing
-    }catch{}
-    process.env.CODEX_CONFIG=JSON.stringify({...config,model_reasoning_effort:effort})
-   }
-  }
+  if(effort)process.env.TERN_ORCH_EFFORT=effort
   await runTspWrap(command)
  }
  else if(cmd==='copilot-acp-bridge'){

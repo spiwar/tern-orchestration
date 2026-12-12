@@ -1,5 +1,5 @@
 import {afterEach,test,expect,spyOn} from 'bun:test'
-import {mkdtempSync,rmSync} from 'node:fs'
+import {mkdtempSync,readFileSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os';import {join} from 'node:path'
 import {Broker} from '../src/broker'
 import {AcpWorkerRuntime,mapMode} from '../src/acp-runtime'
@@ -44,6 +44,29 @@ test('codex runtime delegates to mock ACP, records tools/usage/report/wake',asyn
  expect(tool.output).toStartWith('match\n');expect(tool.output).toHaveLength(2000)
  expect(b.store.pendingWakes('p')).toHaveLength(1)
 },10000)
+test('Codex workers keep inherited configuration when setting context and reasoning effort',async()=>{
+ const b=await setup()
+ const previous={CODEX_CONFIG:process.env.CODEX_CONFIG,MOCK_WORKER_RECEIPT:process.env.MOCK_WORKER_RECEIPT}
+ const receipt=join(dir!,'worker.jsonl')
+ try{
+  process.env.MOCK_WORKER_RECEIPT=receipt
+  process.env.CODEX_CONFIG=JSON.stringify({service_tier:'priority',model_reasoning_effort:'low'})
+  for(const effort of [undefined,'high']){
+   const r=await b.delegate({agent:'codex',task:'check settings',pane:'p',effort})
+   expect((await settledWorker(b,r.dispatch_id)).status).toBe('done')
+  }
+  const sessions=readFileSync(receipt,'utf8').trim().split('\n').map(line=>JSON.parse(line)).filter(call=>call.method==='session/new')
+  expect(sessions.map(call=>JSON.parse(call.codexConfig))).toEqual(['low','high'].map(model_reasoning_effort=>({
+   model_context_window:1_000_000,service_tier:'priority',model_reasoning_effort,
+  })))
+ }finally{
+  for(const [key,value] of Object.entries(previous)){
+   if(value===undefined)delete process.env[key]
+   else process.env[key]=value
+  }
+ }
+})
+
 test('mode mapping and follow-up reuses live runtime/session',async()=>{
  expect(mapMode('full-access')).toBe('agent-full-access');expect(mapMode('auto')).toBe('agent');expect(mapMode('read-only')).toBe('read-only')
  expect(mapMode('agent')).toBe('workspace-write')

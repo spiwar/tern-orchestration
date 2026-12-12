@@ -4,7 +4,7 @@ import {appendFileSync,existsSync} from 'node:fs'
 import {basename,dirname,join,posix,resolve,win32} from 'node:path'
 import {homedir} from 'node:os'
 import {fileURLToPath} from 'node:url'
-import {providerIcon,resolveAgent} from './agent-registry'
+import {codexConfig,providerIcon,resolveAgent} from './agent-registry'
 import {handoffNextStep,parseHandoffHeader,type ParsedHandoffHeader} from './handoff'
 import {defaultBrokerPath} from './mcp-server'
 
@@ -1378,6 +1378,7 @@ export function stripShimsFromPath(envPath:string|undefined,shimsDir:string,plat
 }
 export function acpChildEnv(env:NodeJS.ProcessEnv,shimsDir:string,platform=process.platform,sourceAgent?:string):NodeJS.ProcessEnv{
  const child:NodeJS.ProcessEnv={...env,TERM_PROGRAM:env.TERM_PROGRAM??'tern',TERN_ORCH_TSP_WRAPPED:'1'}
+ if(sourceAgent?.toLowerCase()==='codex')child.CODEX_CONFIG=codexConfig(env.CODEX_CONFIG,env.TERN_ORCH_EFFORT)
  const pane=env.TERN_PANE||env.TERN_WINDOW_PANE
  if(pane)child.TERN_PANE=pane
  for(const key of ['TERN_WINDOW_PANE','TERN_WINDOW_SOCKET','TERN_PROMPT_FILE'])delete child[key]

@@ -341,16 +341,17 @@ tern.on("spawn", function(spec)
 	if args[1] ~= "acp" then return spec end
 	local agent = acp_agent(args)
 	local effort, had_legacy = extract_effort(args)
+	local wrap = wraps_agent(agent, excluded)
 	if effort and effort ~= "" then
 		env.TERN_ORCH_EFFORT = effort
-		if string.lower(string.match(agent or "", "^([^:]+)") or "") == "codex" then
+		if not wrap and string.lower(string.match(agent or "", "^([^:]+)") or "") == "codex" then
 			local ok, config = pcall(tern.json.decode, env.CODEX_CONFIG or tern.getenv("CODEX_CONFIG") or "{}")
 			if not ok or type(config) ~= "table" then config = {} end
 			config.model_reasoning_effort = effort
 			env.CODEX_CONFIG = tern.json.encode(config)
 		end
 	end
-	if wraps_agent(agent, excluded) then
+	if wrap then
 		local wrapped = {"run", cli, "tsp-wrap", "--", console_tern(program, env.TERN_ORCH_REAL_TERN)}
 		for _, arg in ipairs(args) do table.insert(wrapped, arg) end
 		spec.program = env.TERN_ORCH_BUN
@@ -390,8 +391,6 @@ tern.on("reopen", function(ev)
 	if effort and effort ~= "" then
 		table.insert(parts, "--orch-effort")
 		table.insert(parts, effort)
-		table.insert(parts, "--orch-agent")
-		table.insert(parts, string.match(agent or "", "^([^:]+)") or "")
 	end
 	table.insert(parts, "--")
 	table.insert(parts, omp and real_omp(program) or console_tern(program, real_tern(tern.getenv("TERN_EXE"))))

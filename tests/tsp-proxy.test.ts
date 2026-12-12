@@ -3,7 +3,7 @@ import {TspProxy,acpArgvAgent,acpChildEnv,apc,createInjectionWriter,parseOsc7Pat
 import {defaultSettingsPath,ternSettingsPath} from '../src/cli'
 import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
-import {delimiter,join} from 'node:path'
+import {delimiter,join,resolve} from 'node:path'
 import type {TrayWorkerSnapshot,WorkerView} from '../src/types'
 
 test('stripShimsFromPath removes Windows shim entries while preserving the remaining PATH',()=>{
@@ -66,6 +66,18 @@ test('reports ACP mode changes from dock props, spans and descendant text',()=>{
  acpOps(p,10,[['set',label,{text:'Manual'}]])
  expect(modes).toEqual(['full-access','auto','read-only','ask','auto','full-access','read-only','ask'])
  expect(p.coordinatorMode).toBe('ask')
+})
+
+test('Codex requests extended context on new, typed and restored chats without overriding explicit settings',()=>{
+ const launch=(args:string[],env:NodeJS.ProcessEnv={})=>acpChildEnv(env,resolve('shims'),process.platform,acpArgvAgent(['tern','acp',...args]))
+ for(const args of [['codex'],['--typed=codex'],['--restore','codex:abc'],['--resume=codex:abc'],['--fork','codex:abc']]){
+  expect(JSON.parse(launch(args).CODEX_CONFIG!)).toEqual({model_context_window:1_000_000})
+ }
+ const config={model_context_window:400_000,model_auto_compact_token_limit:300_000,service_tier:'priority'}
+ const env={CODEX_CONFIG:JSON.stringify(config),TERN_ORCH_EFFORT:'high'}
+ expect(JSON.parse(launch(['--restore','codex:abc'],env).CODEX_CONFIG!)).toEqual({...config,model_reasoning_effort:'high'})
+ expect(launch(['claude'],env).CODEX_CONFIG).toBe(env.CODEX_CONFIG)
+ expect(launch(['agy']).CODEX_CONFIG).toBeUndefined()
 })
 
 test('only Copilot ACP receives the isolated Copilot shim directory',()=>{
