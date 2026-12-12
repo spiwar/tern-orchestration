@@ -4,7 +4,9 @@ import {defaultSettingsPath,ternSettingsPath} from '../src/cli'
 import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {delimiter,join,resolve} from 'node:path'
-import type {TrayWorkerSnapshot,WorkerView} from '../src/types'
+import {SessionIdentityTracker} from '../src/session-identity'
+import {TraySession} from '../src/tray-session'
+import type {CoordinatorBinding,TrayWorkerSnapshot,WorkerView} from '../src/types'
 
 test('stripShimsFromPath removes Windows shim entries while preserving the remaining PATH',()=>{
  const before='C:\\Program Files (x86)\\Agent Tools\\bin'
@@ -745,6 +747,163 @@ test('TspProxy tracks OSC 7 directory moves across chunks and acpArgvAgent detec
  expect(acpArgvAgent(['tern','acp','--effort','high','codex'])).toBe('codex')
  expect(acpArgvAgent(['tern','acp','--typed=copilot','--resume','abc'])).toBe('copilot')
 })
+test('an ACP identity switch clears worker state and rejects late detail without losing TSP credits',async()=>{
+ const worker=w(workerId,'running'),injected:string[]=[]
+ const first=Promise.withResolvers<WorkerView>(),late=Promise.withResolvers<WorkerView>()
+ const detail=(text:string):WorkerView=>({
+  worker:{...worker,windowKey:'window',pane:'pane',cwd:'.',mode:'read-only',dismissed:false,createdAt:1,updatedAt:2},
+  dispatches:[{id:'dispatch',workerId,task:'Task',status:'running',createdAt:1,reported:false}],
+  tools:[],transcript:[{id:1,workerId,dispatchId:'dispatch',kind:'message',text,createdAt:2}],
+ })
+ let workers=[worker],request=first.promise
+ const tracker=new SessionIdentityTracker('codex',()=>{workers=[];proxy.resetSession()})
+ const proxy=new TspProxy({workers:()=>workers,workerView:()=>request,action(){}},s=>{if(s.startsWith('\x1b_tsp;f;'))injected.push(s)},tracker)
+ acpOps(proxy,1,[
+  ['add','main','acp',null,{id:'main',k:'col',c:[{id:'old',k:'text',p:{text:'Old coordinator transcript'}}]}],
+  composerMount,
+  ['add','mode','dock.composer',null,{id:'mode',k:'text',p:{role:'omp.composer.mode',text:'Full access'}}],
+ ])
+ expect(proxy.captureTranscript().map(turn=>turn.text)).toEqual(['Old coordinator transcript'])
+ expect(proxy.coordinatorMode).toBe('full-access')
+ const opening=proxy.openWorkerChat(workerId)
+ first.resolve(detail('old worker transcript'));await opening
+ proxy.input(Buffer.from('old draft'))
+ proxy.input(Buffer.from('\x1b[200~partial old paste'))
+ request=late.promise
+ proxy.workerDirty(workerId)
+
+ const marker=Buffer.from(`\x1b]1337;SetUserVar=tern_acp_session=${Buffer.from('codex:next').toString('base64')}\x1b\\`)
+ proxy.output(marker.subarray(0,-1))
+ const rendered=Buffer.from(proxy.output(Buffer.concat([marker.subarray(-1),Buffer.from(apc('f',{
+  sf:'acp',s:2,ops:[['add','new','main',null,{id:'new',k:'text',p:{role:'omp.assistant',text:'New coordinator transcript'}}]],
+ }))]))).toString()
+ const frames=rendered.match(/\x1b_tsp;f;[\s\S]*?\x1b\\/g)??[]
+ const reset=frameOps(frames[0]!)
+ expect(reset).toContainEqual(['del','orch.worker.line'])
+ expect(reset).toContainEqual(['del','orch.tray'])
+ expect(reset.some(([op,id])=>op==='del'&&id.startsWith('orch.chat.'))).toBe(true)
+ expect(proxy.captureTranscript().map(turn=>turn.text)).toEqual(['New coordinator transcript'])
+ expect(proxy.coordinatorMode).toBeUndefined()
+ const firstAck=JSON.parse(frames[0]!.slice(8,-2)).s,secondAck=JSON.parse(frames[1]!.slice(8,-2)).s
+ expect(mappedAck(proxy,firstAck)).toBe(1)
+ expect(proxy.input(Buffer.from('old suffix\x1b[20'))).toHaveLength(0)
+ const ack=oscAck(secondAck)
+ expect(proxy.input(ack.subarray(0,1))).toHaveLength(0)
+ expect(proxy.input(ack.subarray(1,-1))).toHaveLength(0)
+ expect(Buffer.from(proxy.input(ack.subarray(-1)))).toEqual(oscAck(2))
+
+ workers=[worker]
+ request=Promise.resolve(detail('current worker transcript'))
+ proxy.workersUpdated()
+ const start=injected.length
+ const reopened=proxy.openWorkerChat(workerId)
+ expect(proxy.input(Buffer.from('1~fresh'))).toHaveLength(0)
+ late.resolve(detail('late transcript from old binding'))
+ await reopened
+ const updates=injected.slice(start).flatMap(frameOps)
+ expect(updates.find(([op,id])=>op==='add'&&id==='orch.worker.line')?.[4].c[0].p.text).toBe('')
+ expect(updates).toContainEqual(['set','orch.worker.input',{text:'fresh',cursor:5}])
+ expect(JSON.stringify(updates)).toContain('current worker transcript')
+ expect(JSON.stringify(updates)).not.toMatch(/old draft|old paste|old suffix|late transcript/)
+})
+
+test('read-only viewers can inspect workers but cannot steer, stop, dismiss or send',async()=>{
+ const worker=w(workerId,'running'),sent:unknown[]=[],actions:unknown[]=[],injected:string[]=[]
+ const proxy=new TspProxy({
+  workers:()=>[worker],readOnly:()=>true,
+  workerView:async()=>({
+   worker:{...worker,windowKey:'window',pane:'pane',cwd:'.',mode:'read-only',dismissed:false,createdAt:1,updatedAt:2},
+   dispatches:[{id:'dispatch',workerId,task:'Task',status:'running',createdAt:1,reported:false}],
+   tools:[],transcript:[{id:1,workerId,dispatchId:'dispatch',kind:'message',text:'Inspection is available.',createdAt:2}],
+  }),
+  sendWorker:(...args)=>sent.push(args),action:(...args)=>actions.push(args),
+ },s=>{if(s.startsWith('\x1b_tsp;f;'))injected.push(s)})
+ acpOps(proxy,1,[composerMount])
+ proxy.dispatch(`tray.peek=${workerId}`,{})
+ expect(injected.at(-1)).toContain('orch.tray.peek.open')
+ expect(injected.at(-1)).not.toMatch(/orch\.tray\.peek\.(stop|dismiss)/)
+ proxy.dispatch(`agent.steer=${workerId}`,{})
+ expect(injected.at(-1)).not.toContain('orch.worker.input')
+ await proxy.openWorkerChat(workerId)
+ expect(injected.join('')).toContain('Inspection is available.')
+ expect(injected.join('')).not.toMatch(/orch\.chat\.[^.]+\.(stop|dismiss)/)
+ const opened=injected.flatMap(frameOps)
+ expect(opened.find(([op,id])=>op==='add'&&id==='orch.worker.line')?.[4].c[0].p.readonly).toBe(true)
+ expect(opened.find(([op,id])=>op==='add'&&id==='orch.worker.bar')?.[4].c.map((node:any)=>node.id)).toEqual(['orch.worker.status','orch.worker.main'])
+ for(const act of [`tray.stop=${workerId}`,`tray.kill=${workerId}`,`tray.dismiss=${workerId}`,'orch.worker_send'])
+  expect(proxy.input(oscEvent({ev:'act',id:'orch.tray',act}))).toHaveLength(0)
+ expect(proxy.input(oscEvent({ev:'send',id:'orch.worker.input',text:'explicit follow-up'}))).toHaveLength(0)
+ expect(proxy.input(Buffer.from('typed follow-up\r'))).toHaveLength(0)
+ expect(proxy.input(Buffer.from('\x1b'))).toHaveLength(0)
+ expect(injected.at(-1)).toContain('orch.worker.line')
+ expect(proxy.input(Buffer.from('main input')).toString()).toBe('main input')
+ expect(sent).toEqual([])
+ expect(actions).toEqual([])
+})
+
+test('wrapped omp follows extension bindings, including one switched while its tray stream was down',async()=>{
+ const route={pane:'omp-pane',windowKey:'window',connection:crypto.randomUUID(),provider:'omp'}
+ const binding=(generation:number,readOnly=false):CoordinatorBinding=>({...route,id:`coord-${generation}`,generation,readOnly,sessionId:`/sessions/${generation}.jsonl`})
+ let current=binding(1),sub:ReadableStreamDefaultController<Uint8Array>|undefined,attempts=0
+ const snapshots=[1,2,3].map(()=>Promise.withResolvers<void>())
+ const detached:unknown[]=[],opened:number[]=[],scope:unknown[]=[]
+ const started=Promise.withResolvers<void>(),release=Promise.withResolvers<void>()
+ const encoder=new TextEncoder()
+ const packet=(type:string)=>encoder.encode(JSON.stringify({type,binding:current,workers:[]})+'\n')
+ const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
+  const url=new URL(req.url)
+  if(url.pathname==='/api/coordinators/current')return Response.json(current)
+  if(url.pathname==='/api/coordinators/attach'){++attempts;return new Response(null,{status:409})}
+  if(url.pathname==='/api/coordinators/detach'){detached.push(await req.json());return Response.json({ok:true})}
+  if(url.pathname==='/tray/stream'){
+   if(url.searchParams.get('connection')!==route.connection||url.searchParams.get('generation')!==String(current.generation))
+    return new Response(null,{status:409})
+   opened.push(current.generation)
+   return new Response(new ReadableStream({start(controller){sub=controller;controller.enqueue(packet('snapshot'))}}))
+  }
+  if(url.pathname==='/api/workers/shared/view'){
+   const generation=req.headers.get('x-tern-generation')
+   scope.push([req.headers.get('x-tern-pane'),req.headers.get('x-tern-connection'),generation])
+   if(generation==='1'){started.resolve();await release.promise;return Response.json({text:'old owner'})}
+   if(generation!=='2')return new Response(null,{status:409})
+   return Response.json({text:'viewer detail'})
+  }
+  return new Response(null,{status:404})
+ }})
+ const tray=new TraySession(route,async()=>({url:server.url.origin,token:'fixture'}),()=>'.',()=>{},
+  m=>{if(m.binding)snapshots[m.binding.generation-1]?.resolve()},()=>{})
+ const deadline=Promise.withResolvers<never>()
+ AbortSignal.timeout(3500).addEventListener('abort',()=>deadline.reject(new Error('tray handshake timed out')),{once:true})
+ const wait=(p:Promise<void>)=>Promise.race([p,deadline.promise])
+ try{
+  tray.start()
+  await wait(snapshots[0].promise)
+  const old=tray.request('/api/workers/shared/view')
+  await wait(started.promise)
+  current=binding(2,true)
+  sub!.enqueue(packet('update'))
+  await wait(snapshots[1].promise)
+  release.resolve()
+  expect(await old).toBeUndefined()
+  expect(tray.readOnly).toBe(true)
+  expect(tray.request('/api/workers/shared/stop',{})).toBeUndefined()
+  expect(await (await tray.request('/api/workers/shared/view'))?.json()).toEqual({text:'viewer detail'})
+  expect(scope).toEqual([[route.pane,route.connection,'1'],[route.pane,route.connection,'2']])
+  current=binding(3)
+  sub!.close()
+  await wait(snapshots[2].promise)
+  expect(opened).toEqual([1,3])
+  expect(attempts).toBe(0)
+  expect(tray.readOnly).toBe(false)
+  await tray.close(true)
+  expect(detached).toEqual([{pane:route.pane,connection:route.connection,generation:3,retire:true}])
+ }finally{
+  release.resolve()
+  await tray.close(true)
+  server.stop(true)
+ }
+})
+
 test('OSC877 orch actions intercepted and non-orch passthrough preserved',()=>{
  const{p,injected,actions}=setup([w('w1','running')])
  const osc=(x:any)=>`\x1b]877;tsp;e;${JSON.stringify(x)}\x1b\\`
@@ -984,6 +1143,15 @@ test('a partial worker paste remains local if its worker closes before the termi
  p.exitWorkerChat()
  expect(p.input(Buffer.from(' remaining bytes\x1b[201~'))).toHaveLength(0)
  expect(Buffer.from(p.input(Buffer.from('Main'))).toString()).toBe('Main')
+})
+
+test('a session reset discards a split worker paste without consuming the following coordinator input',()=>{
+ const{p}=setup([w('a','running')])
+ acpOps(p,1,[composerMount]);p.openWorkerChat('a')
+ expect(p.input(Buffer.from('\x1b[20'))).toHaveLength(0)
+ p.resetSession()
+ expect(p.input(Buffer.from('0~partial\x1b]877;tsp;e;incomplete\x1b[20'))).toHaveLength(0)
+ expect(Buffer.from(p.input(Buffer.from('1~Main'))).toString()).toBe('Main')
 })
 
 test('long worker transcript frames stay atomic across TSP chunks',()=>{

@@ -1,7 +1,7 @@
 import {readFileSync,existsSync} from 'node:fs'
 import {join} from 'node:path'
 import {homedir} from 'node:os'
-export interface McpEnv{TERN_ORCH_BROKER?:string;TERN_ORCH_WORKER_ID?:string;TERN_ORCH_DISPATCH_ID?:string;TERN_PANE?:string;TERN_WINDOW_PANE?:string;TERN_WINDOW_KEY?:string;[k:string]:any}
+export interface McpEnv{TERN_ORCH_BROKER?:string;TERN_ORCH_WORKER_ID?:string;TERN_ORCH_DISPATCH_ID?:string;TERN_ORCH_CONNECTION?:string;TERN_ORCH_GENERATION?:string;TERN_PANE?:string;TERN_WINDOW_PANE?:string;TERN_WINDOW_KEY?:string;[k:string]:any}
 const workerTools=['report_done','ask_coordinator','report_progress']
 const coordTools=['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','answer_worker','stop_worker','handoff_session','read_handoff']
 export function roleFor(env:McpEnv=process.env){return env.TERN_ORCH_WORKER_ID?'worker':'coordinator'}
@@ -34,7 +34,15 @@ export function defaultBrokerPath(){return process.platform==='win32'?join(proce
 export function brokerInfo(env:McpEnv=process.env){const p=env.TERN_ORCH_BROKER??defaultBrokerPath();if(!existsSync(p))throw new Error(`broker info not found at ${p}`);return JSON.parse(readFileSync(p,'utf8'))}
 async function api(env:McpEnv,path:string,body:any={},method='POST',signal?:AbortSignal){
  const b=brokerInfo(env)
- const r=await fetch(b.url+path,{method,headers:{'content-type':'application/json',authorization:`Bearer ${b.token}`},body:method==='GET'?undefined:JSON.stringify(body),signal})
+ const headers:Record<string,string>={'content-type':'application/json',authorization:`Bearer ${b.token}`}
+ if(roleFor(env)==='coordinator'&&env.TERN_ORCH_CONNECTION){
+  const pane=env.TERN_PANE||env.TERN_WINDOW_PANE
+  if(!pane)throw new Error('coordinator connection requires a pane')
+  headers['x-tern-pane']=pane
+  headers['x-tern-connection']=env.TERN_ORCH_CONNECTION
+  if(env.TERN_ORCH_GENERATION!==undefined)headers['x-tern-generation']=env.TERN_ORCH_GENERATION
+ }
+ const r=await fetch(b.url+path,{method,headers,body:method==='GET'?undefined:JSON.stringify(body),signal})
  if(!r.ok){
   const raw=await r.text()
   let message=raw
@@ -52,6 +60,7 @@ export async function callTool(name:string,args:any,env:McpEnv=process.env){
   return api(env,'/api/worker/ask',{worker_id,dispatch_id,...args})
  }
  const pane=env.TERN_PANE||env.TERN_WINDOW_PANE||'pane'
+ if(env.TERN_ORCH_CONNECTION&&args.pane!==undefined&&args.pane!==pane)throw new Error('tool pane does not match the coordinator pane')
  if(name==='list_agents'){
   const query=new URLSearchParams({pane,window_key:env.TERN_WINDOW_KEY??''})
   if(args.refresh===true)query.set('refresh','1')
@@ -81,7 +90,7 @@ export async function callTool(name:string,args:any,env:McpEnv=process.env){
   return api(env,`/api/workers/${args.worker_id}/read?${query}`,{},'GET')
  }
  if(name==='stop_worker')return api(env,`/api/workers/${args.worker_id}/stop`,{close:args.close})
- if(name==='handoff_session')return api(env,'/api/handoff',{...args,mode:undefined,pane:env.TERN_PANE??env.TERN_WINDOW_PANE,window_key:env.TERN_WINDOW_KEY??'',cwd:process.cwd()})
+ if(name==='handoff_session')return api(env,'/api/handoff',{...args,mode:undefined,pane:env.TERN_ORCH_CONNECTION?pane:env.TERN_PANE??env.TERN_WINDOW_PANE,window_key:env.TERN_WINDOW_KEY??'',cwd:process.cwd()})
  if(name==='read_handoff'){
   const query=new URLSearchParams({offset:String(args.offset??0)})
   return api(env,`/api/handoffs/${encodeURIComponent(args.handoff_id)}/read?${query}`,{},'GET')

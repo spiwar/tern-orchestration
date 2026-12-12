@@ -1,9 +1,14 @@
+import {randomUUID} from 'node:crypto'
 import {readFileSync} from 'node:fs'
 import {homedir} from 'node:os'
-import {join} from 'node:path'
+import {isAbsolute,join} from 'node:path'
 import {setTimeout as delay} from 'node:timers/promises'
 
 interface BrokerInfo {url:string; token:string}
+interface Binding {id:string; pane:string; windowKey:string; connection:string; provider:string; sessionId?:string; generation:number; readOnly:boolean}
+interface Access {broker:BrokerInfo; binding?:Binding}
+interface Registration extends Access {binding:Binding}
+type Request=(path:string,payload?:unknown,signal?:AbortSignal)=>Promise<any>
 interface Worker {
  id?:string
  name:string
@@ -17,16 +22,20 @@ interface Worker {
  summary?:string
  error?:string
 }
-interface Wake {id:string; kind:string; text:string; workerId?:string}
+interface Wake {id:string; kind:string; text:string; workerId?:string; coordinatorId?:string; generation?:number}
 interface Receipt {wake:Wake; worker?:Worker}
 type StreamEvent=
- | {type:'snapshot'; workers:Worker[]; wakes:Wake[]}
- | {type:'update'; workers:Worker[]}
+ | {type:'snapshot'; workers:Worker[]; wakes:Wake[]; binding?:Binding}
+ | {type:'update'; workers:Worker[]; binding?:Binding}
  | ({type:'wake_coordinator'}&Receipt)
- | {type:'cancel_wake'; wake:{id:string}}
+ | {type:'cancel_wake'; wake:Pick<Wake,'id'|'coordinatorId'|'generation'>}
  | {type:'ping'}
 interface Context {
  cwd?:string
+ sessionManager?:{
+  getSessionFile():string|undefined
+  getSessionId():string
+ }
  isIdle():boolean
  ui:{
   setWidget(id:string,lines:string[]|undefined,options:{placement:'belowEditor'}):void
@@ -92,22 +101,59 @@ function currentWorkers(workers:Worker[]){
 
 function query(values:Record<string,string>){return new URLSearchParams(values).toString()}
 
+function sessionIdentity(ctx:Context){
+ const file=ctx.sessionManager?.getSessionFile()
+ return file&&isAbsolute(file)?file:ctx.sessionManager?.getSessionId()||undefined
+}
+
+async function untilAborted<T>(pending:Promise<T>,signal:AbortSignal){
+ signal.throwIfAborted()
+ const {promise,reject}=Promise.withResolvers<never>()
+ const abort=()=>reject(signal.reason)
+ signal.addEventListener('abort',abort,{once:true})
+ try{return await Promise.race([pending,promise])}
+ finally{signal.removeEventListener('abort',abort)}
+}
+
 export default function (pi:any){
- const pane=process.env.TERN_PANE||process.env.TERN_WINDOW_PANE
- if(!pane)return
+ const pane=process.env.TERN_PANE||process.env.TERN_WINDOW_PANE||''
+ if(!pane||process.env.TERN_ORCH_WORKER_ID)return
  const windowKey=process.env.TERN_WINDOW_KEY||''
  const brokerPath=process.env.TERN_ORCH_BROKER||defaultBrokerPath()
  if(!readBroker(brokerPath))return
  const wrapped=process.env.TERN_ORCH_TSP_WRAPPED==='1'
+ const connection=(wrapped&&process.env.TERN_ORCH_CONNECTION)||randomUUID()
+ const currentPath='/api/coordinators/current?'+query({pane,connection})
+ let registration:Registration|undefined
+ let registrationLane=Promise.resolve()
+ let active:{
+  ctx:Context
+  sessionId?:string
+  signal:AbortSignal
+  authorize(signal:AbortSignal):Promise<Registration|undefined>
+  stop():void
+ }|undefined
 
- async function api(path:string,payload?:unknown,signal?:AbortSignal){
-  const broker=readBroker(brokerPath)
-  if(!broker)throw new Error('Tern orchestration broker is unavailable')
-  const response=await fetch(broker.url+path,{
-   method:payload===undefined?'GET':'POST',
-   headers:{authorization:'Bearer '+broker.token,'content-type':'application/json'},
+ function serializeRegistration<T>(operation:()=>Promise<T>){
+  const next=registrationLane.then(operation)
+  registrationLane=next.then(()=>{},()=>{})
+  return next
+ }
+
+ function send(broker:BrokerInfo,path:string,payload?:unknown,signal?:AbortSignal,access?:Access){
+  const headers:Record<string,string>={authorization:'Bearer '+broker.token,'content-type':'application/json'}
+  if(access){
+   headers['x-tern-pane']=pane
+   headers['x-tern-connection']=connection
+   if(access.binding)headers['x-tern-generation']=String(access.binding.generation)
+  }
+  return fetch(broker.url+path,{
+   method:payload===undefined?'GET':'POST',headers,
    body:payload===undefined?undefined:JSON.stringify(payload),signal,
   })
+ }
+
+ async function json(response:Response){
   const raw=await response.text()
   if(!response.ok){
    let error:string|undefined
@@ -115,6 +161,16 @@ export default function (pi:any){
    throw new Error(error||raw||'Broker HTTP '+response.status)
   }
   return JSON.parse(raw)
+ }
+
+ async function api(path:string,payload?:unknown,signal?:AbortSignal,access?:Access){
+  const broker=access?.broker??readBroker(brokerPath)
+  if(!broker)throw new Error('Tern orchestration broker is unavailable')
+  return json(await send(broker,path,payload,signal,access))
+ }
+
+ function matches(binding:Binding|undefined,sessionId:string|undefined):binding is Binding{
+  return !!binding&&binding.provider==='omp'&&binding.pane===pane&&binding.connection===connection&&binding.sessionId===sessionId
  }
 
  const {Type}=pi.typebox
@@ -132,12 +188,20 @@ export default function (pi:any){
  const offset=optional(Type.Integer({minimum:0,description:'Use next_offset to read the next page.'}))
  const target=(args:Record<string,any>,action:string)=>'/api/workers/'+encodeURIComponent(args.worker_id??'x')+'/'+action
  const scope={pane,window_key:windowKey}
- type Execute=(args:Record<string,any>,ctx:Context,signal?:AbortSignal)=>Promise<any>
+ type Execute=(args:Record<string,any>,ctx:Context,request:Request,signal?:AbortSignal)=>Promise<any>
  function register(name:string,label:string,description:string,parameters:unknown,execute:Execute,renderers={}){
   pi.registerTool({
    name,label,description,parameters,loadMode:'essential',...renderers,
    async execute(_id:string,args:Record<string,any>,signal:AbortSignal|undefined,_onUpdate:unknown,ctx:Context){
-    const details=await execute(args,ctx,signal)
+    const session=active
+    if(ctx.sessionManager&&(!session||session.sessionId!==sessionIdentity(ctx)))throw new Error('Tern orchestration session is not active')
+    const cancellation=session?(signal?AbortSignal.any([signal,session.signal]):session.signal):signal
+    cancellation?.throwIfAborted()
+    const access=await session?.authorize(cancellation!)
+    cancellation?.throwIfAborted()
+    if(ctx.sessionManager&&session?.sessionId!==sessionIdentity(ctx))throw new Error('Tern orchestration session changed')
+    const details=await execute(args,ctx,(path,payload,signal)=>api(path,payload,signal,access),cancellation)
+    cancellation?.throwIfAborted()
     return {content:[{type:'text',text:JSON.stringify(details)}],details}
    },
   })
@@ -146,7 +210,7 @@ export default function (pi:any){
  register('list_agents','List agents','List external Tern ACP agents, models, efforts and this pane’s workers. Continue with next_offset if present. Not needed for native subagents.',object({
   refresh:optional(Type.Boolean({description:'Probe ready ACP agents for their current catalog.'})),
   agent:optional(text('ACP agent ID to list or probe, including model variants')),offset,
- }), async(args,_ctx,signal)=>{
+ }), async(args,_ctx,request,signal)=>{
   const params=new URLSearchParams(scope)
   if(args.refresh===true)params.set('refresh','1')
   if(args.agent)params.set('agent',args.agent)
@@ -154,7 +218,7 @@ export default function (pi:any){
   const deadline=AbortSignal.timeout(args.refresh===true?7000:3000)
   const started=performance.now()
   try{
-   return await api('/api/agents?'+params,undefined,signal?AbortSignal.any([signal,deadline]):deadline)
+   return await request('/api/agents?'+params,undefined,signal?AbortSignal.any([signal,deadline]):deadline)
   }catch(error){
    if(deadline.aborted)throw new Error(`list_agents: broker timed out after ${Math.round(performance.now()-started)}ms`)
    throw error
@@ -166,9 +230,9 @@ export default function (pi:any){
   model:optional(text('Model advertised by list_agents')),effort:optional(text('Reasoning effort advertised by list_agents')),
   isolation:optional(choice(['current','worktree'],'Run in the current directory or an isolated git worktree.')),
   client_request_id:optional(text('Idempotency key for safe retries')),
- }), async(args,ctx,signal)=>{
+ }), async(args,ctx,request,signal)=>{
   const {task,name,agent,model,effort,isolation,client_request_id}=args
-  const result=await api('/api/delegate?worker=1',{task,name,agent,model,effort,isolation,client_request_id,...scope,cwd:ctx.cwd||process.cwd()},signal)
+  const result=await request('/api/delegate?worker=1',{task,name,agent,model,effort,isolation,client_request_id,...scope,cwd:ctx.cwd||process.cwd()},signal)
   return {...result,next:'End your turn so the user can keep chatting. Completion will wake this chat automatically.'}
  },{
   renderCall:(args:Record<string,any>={})=>component(workerLabel({
@@ -183,14 +247,14 @@ export default function (pi:any){
 
  register('send_to_worker','Send to worker','Send a follow-up task to an existing worker.',object({
   worker_id:workerId,task,mode:optional(choice(['queue','steer','interrupt'],'Queue a follow-up, steer mid-turn, or interrupt first.')),
- }), (args,_ctx,signal)=>api(target(args,'followup'),args,signal))
+ }), (args,_ctx,request,signal)=>request(target(args,'followup'),args,signal))
 
- const reply:Execute=(args,_ctx,signal)=>api(target(args,'reply'),args,signal)
+ const reply:Execute=(args,_ctx,request,signal)=>request(target(args,'reply'),args,signal)
  register('reply_to_worker','Reply to worker','Answer a question from a worker.',object(question),reply)
 
  register('read_worker','Read worker','Read the summary, transcript, or tool history of a worker.',object({
   worker_id:workerId,view:optional(choice(['summary','transcript','tools'],'Worker output to read.')),offset,
- }), (args,_ctx,signal)=>api(target(args,'read')+'?'+query({
+ }), (args,_ctx,request,signal)=>request(target(args,'read')+'?'+query({
   view:args.view??'summary',offset:String(args.offset??0),
  }),undefined,signal))
 
@@ -198,7 +262,7 @@ export default function (pi:any){
 
  register('stop_worker','Stop worker','Cancel the active turn or close the worker process.',object({
   worker_id:workerId,close:optional(Type.Boolean({description:'Close the worker process.'})),
- }), (args,_ctx,signal)=>api(target(args,'stop'),{close:args.close},signal))
+ }), (args,_ctx,request,signal)=>request(target(args,'stop'),{close:args.close},signal))
 
  register('handoff_session','Hand off session','Open a new Tern agent session with this chat’s context and optionally transfer workers.',object({
   agent:text('Target Tern agent, including omp'),
@@ -206,17 +270,16 @@ export default function (pi:any){
   placement:optional(choice(['tab','split'],'Open the target in a tab or split.')),
   brief:optional(text('Concise notes to include before the transcript')),next_step:optional(text('What the target should do next')),
   transfer_workers:optional(Type.Boolean({description:'Move active and recent workers to the new pane. Defaults to true.'})),
- }), (args,ctx,signal)=>api('/api/handoff',{...args,mode:undefined,...scope,cwd:ctx.cwd||process.cwd(),source_agent:'omp'},signal))
+ }), (args,ctx,request,signal)=>request('/api/handoff',{...args,mode:undefined,...scope,cwd:ctx.cwd||process.cwd(),source_agent:'omp'},signal))
 
  register('read_handoff','Read handoff','Read a page of a saved handoff transcript.',object({
   handoff_id:text('Handoff ID from the Tern Handoff header'),offset,
- }), (args,_ctx,signal)=>api('/api/handoffs/'+encodeURIComponent(args.handoff_id)+'/read?'+query({
+ }), (args,_ctx,request,signal)=>request('/api/handoffs/'+encodeURIComponent(args.handoff_id)+'/read?'+query({
   offset:String(args.offset??0),
  }),undefined,signal))
 
  const delivered=new Set<string>()
  let workers:Worker[]=[]
- let stopSession:(()=>void)|undefined
 
  pi.registerMessageRenderer(receiptType,(message:{content:string;details?:Receipt})=>{
   if(wrapped&&/^Worker w_[a-f0-9]+ /.test(message.content))return component('[tern-orch-receipt] '+message.content,1200)
@@ -232,13 +295,38 @@ export default function (pi:any){
   },
  })
 
- pi.on('session_start',(_event:unknown,ctx:Context)=>{
-  stopSession?.()
+ function startSession(_event:unknown,ctx:Context){
+  const managed=!!ctx.sessionManager
+  const sessionId=sessionIdentity(ctx)
+  if(managed&&active&&active.ctx.sessionManager===ctx.sessionManager&&active.sessionId===sessionId)return
+  active?.stop()
   const controller=new AbortController()
   const {signal}=controller
   const pending=new Map<string,Receipt>()
-  const unacknowledged=new Set<string>()
+  const unacknowledged=new Map<string,Wake>()
+  let access:Registration|undefined
+  let attempt:Promise<Registration>|undefined
   let flushTimer:ReturnType<typeof setTimeout>|undefined
+
+  function currentSession(){
+   return !signal.aborted&&(!managed||sessionIdentity(ctx)===sessionId)
+  }
+
+  function registerWith(broker:BrokerInfo){
+   return serializeRegistration(async()=>{
+    if(!currentSession())throw new Error('Tern orchestration session changed')
+    const deadline=AbortSignal.timeout(1500)
+    const response=await send(broker,currentPath,undefined,deadline,{broker})
+    let binding:Binding|undefined=response.status===404?undefined:await json(response)
+    if(response.status===404)await response.body?.cancel()
+    if(!matches(binding,sessionId)){
+     if(!currentSession())throw new Error('Tern orchestration session changed')
+     binding=await api('/api/coordinators/attach',{pane,windowKey,connection,provider:'omp',sessionId,cwd:ctx.cwd??process.cwd()},deadline,{broker})
+    }
+    if(!matches(binding,sessionId))throw new Error('Broker returned a different Tern orchestration session')
+    return registration={broker,binding}
+   })
+  }
 
   function setWorkers(list:Worker[]){
    workers=list
@@ -247,41 +335,77 @@ export default function (pi:any){
    ctx.ui.setWidget(extensionId,lines.length?lines:undefined,{placement:'belowEditor'})
   }
 
-  function acknowledge(id:string){
-   unacknowledged.add(id)
-   void api('/window/event',{kind:'wake_delivered',ev:{wake_ids:[id],pane}},signal)
-    .then(()=>unacknowledged.delete(id)).catch(()=>{})
+  function canReceive(wake:Pick<Wake,'coordinatorId'|'generation'>){
+   if(!currentSession())return false
+   const binding=access?.binding
+   return managed?!!binding&&!binding.readOnly&&wake.coordinatorId===binding.id&&wake.generation===binding.generation:
+    wake.coordinatorId===undefined&&wake.generation===undefined
+  }
+
+  function acknowledge(wake:Wake){
+   if(!canReceive(wake))return
+   const {id,coordinatorId,generation}=wake
+   unacknowledged.set(id,wake)
+   const deadline=AbortSignal.any([signal,AbortSignal.timeout(1500)])
+   void api('/window/event',{kind:'wake_delivered',ev:{wake_ids:[id],pane,coordinatorId,generation}},deadline,access)
+    .then(result=>{if(result.ok&&unacknowledged.get(id)===wake)unacknowledged.delete(id)}).catch(()=>{})
+  }
+
+  async function flush(){
+   if(!currentSession()||!ctx.isIdle())return
+   const receipt=pending.values().next().value
+   if(!receipt)return
+   const {wake}=receipt
+   const {id,coordinatorId,generation}=wake
+   if(!canReceive(wake)){pending.delete(id);return}
+   const source=access
+   if(source){
+    const deadline=AbortSignal.any([signal,AbortSignal.timeout(1500)])
+    const valid=await api('/api/coordinators/validate',{pane,coordinatorId,generation},deadline,source)
+    if(pending.get(id)!==receipt||access!==source||!currentSession())return
+    if(!valid.ok){pending.delete(id);return}
+    if(!ctx.isIdle())return
+   }
+   pi.sendMessage({customType:receiptType,content:wake.text,display:true,details:receipt},{
+    triggerTurn:true,deliverAs:'followUp',
+   })
+   pending.delete(id)
+   delivered.add((coordinatorId??'')+':'+id)
+   acknowledge(wake)
   }
 
   function scheduleFlush(){
-   if(signal.aborted||flushTimer||!pending.size)return
+   if(!currentSession()||flushTimer||!pending.size)return
    flushTimer=setTimeout(()=>{
-    flushTimer=undefined
-    if(!signal.aborted&&ctx.isIdle()){
-     const next=pending.entries().next().value
-     if(next){
-      const [id,receipt]=next
-      pi.sendMessage({customType:receiptType,content:receipt.wake.text,display:true,details:receipt},{
-       triggerTurn:true,deliverAs:'followUp',
-      })
-      pending.delete(id)
-      delivered.add(id)
-      acknowledge(id)
-     }
-    }
-    scheduleFlush()
+    void flush().catch(()=>{}).finally(()=>{
+     flushTimer=undefined
+     scheduleFlush()
+    })
    },100)
   }
 
   function queue(receipt:Receipt){
-   const {id}=receipt.wake
-   if(delivered.has(id)){acknowledge(id);return}
-   pending.set(id,receipt)
+   const {id,coordinatorId}=receipt.wake
+   if(!canReceive(receipt.wake))return
+   if(delivered.has((coordinatorId??'')+':'+id)){acknowledge(receipt.wake);return}
+   if(!pending.has(id))pending.set(id,receipt)
    scheduleFlush()
   }
 
-  function handle(event:StreamEvent){
-   if(event.type==='snapshot'||event.type==='update')setWorkers(event.workers)
+  function handle(event:StreamEvent,broker:BrokerInfo){
+   if(event.type==='snapshot'||event.type==='update'){
+    if(managed){
+     const binding=event.binding
+     if(!matches(binding,sessionId))throw new Error('Broker stream changed Tern orchestration sessions')
+     const previous=access?.binding
+     if(!previous||binding.generation!==previous.generation||binding.id!==previous.id||binding.readOnly!==previous.readOnly||binding.windowKey!==previous.windowKey){
+      pending.clear()
+      unacknowledged.clear()
+      access=registration={broker,binding}
+     }
+    }
+    setWorkers(event.workers)
+   }
    if(event.type==='snapshot'){
     for(const wake of event.wakes){
      if(wake.kind==='wake_coordinator')queue({wake,worker:workers.find(worker=>worker.id===wake.workerId)})
@@ -289,32 +413,42 @@ export default function (pi:any){
    }else if(event.type==='wake_coordinator'){
     queue({wake:event.wake,worker:event.worker})
    }else if(event.type==='cancel_wake'){
-    pending.delete(event.wake.id)
+    const {id,coordinatorId,generation}=event.wake
+    if((coordinatorId!==undefined||generation!==undefined)&&!canReceive(event.wake))return
+    pending.delete(id)
+    unacknowledged.delete(id)
    }else if(event.type==='ping'){
-    for(const id of unacknowledged)acknowledge(id)
+    for(const wake of unacknowledged.values())acknowledge(wake)
    }
   }
 
   async function connect(){
    let backoff=200
-   while(!signal.aborted){
+   while(currentSession()){
     try{
      const broker=readBroker(brokerPath)
      if(!broker)throw new Error('Tern orchestration broker is unavailable')
-     const response=await fetch(broker.url+'/omp/stream?'+query({pane:pane!,windowKey,token:broker.token}),{signal})
+     if(managed){
+      attempt=registerWith(broker)
+      access=await attempt
+      attempt=undefined
+      if(!currentSession())return
+     }
+     const params={pane,windowKey:access?.binding.windowKey??windowKey,token:broker.token,...(access?{connection,generation:String(access.binding.generation)}:{})}
+     const response=await send(broker,'/omp/stream?'+query(params),undefined,signal,access)
      if(!response.ok||!response.body)throw new Error('Broker stream HTTP '+response.status)
      const reader=response.body.getReader()
      const decoder=new TextDecoder()
      let buffer=''
      try{
-      while(!signal.aborted){
+      while(currentSession()){
        const {done,value}=await reader.read()
-       if(done||signal.aborted)break
+       if(done||!currentSession())break
        const lines=(buffer+decoder.decode(value,{stream:true})).split('\n')
        buffer=lines.pop()??''
        for(const line of lines){
         if(!line)continue
-        handle(JSON.parse(line) as StreamEvent)
+        handle(JSON.parse(line) as StreamEvent,broker)
         backoff=200
        }
       }
@@ -323,23 +457,49 @@ export default function (pi:any){
       reader.releaseLock()
      }
     }catch{}
+    attempt=undefined
+    access=undefined
     pending.clear()
-    if(signal.aborted)return
+    unacknowledged.clear()
+    if(!currentSession())return
+    if(managed&&workers.length)setWorkers([])
     await delay(backoff,undefined,{signal,ref:false}).catch(()=>{})
     backoff=Math.min(backoff*2,5000)
    }
   }
 
-  stopSession=()=>{
-   controller.abort()
-   clearTimeout(flushTimer)
-   pending.clear()
-   setWorkers([])
+  active={
+   ctx,sessionId,signal,
+   async authorize(cancellation){
+    if(!managed)return
+    if(!currentSession())throw new Error('Tern orchestration session changed')
+    if(access)return access
+    if(attempt)return untilAborted(attempt,cancellation)
+    throw new Error('Tern orchestration session is reconnecting')
+   },
+   stop(){
+    controller.abort()
+    clearTimeout(flushTimer)
+    pending.clear()
+    unacknowledged.clear()
+    setWorkers([])
+   },
   }
   void connect()
- })
- pi.on('session_shutdown',()=>{
-  stopSession?.()
-  stopSession=undefined
+ }
+ pi.on('session_start',startSession)
+ pi.on('session_switch',startSession)
+ pi.on('session_fork',startSession)
+ pi.on('session_shutdown',(_event:unknown,ctx?:Context)=>{
+  if(!active||ctx?.sessionManager&&active.ctx.sessionManager!==ctx.sessionManager)return
+  active.stop()
+  active=undefined
+  return serializeRegistration(async()=>{
+   if(active||!registration)return
+   const access=registration
+   registration=undefined
+   const {generation}=access.binding
+   await api('/api/coordinators/detach',{pane,connection,generation},AbortSignal.timeout(400),access).catch(()=>{})
+  })
  })
 }

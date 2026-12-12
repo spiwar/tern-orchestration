@@ -1,0 +1,358 @@
+import {afterEach,expect,test} from 'bun:test'
+import {mkdtempSync,rmSync,writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {Broker} from '../src/broker'
+import type {CoordinatorBinding,DispatchRecord,WorkerRecord} from '../src/types'
+import {widgetSnapshot} from '../src/worker-widget'
+
+let dir:string|undefined,broker:Broker|undefined
+const turns:{worker:WorkerRecord;dispatch:DispatchRecord;prompt:string}[]=[]
+afterEach(async()=>{
+ try{await broker?.stop()}finally{
+  if(dir)rmSync(dir,{recursive:true,force:true})
+  dir=undefined;broker=undefined;turns.length=0
+ }
+})
+async function setup(){
+ if(broker){await broker.stop();broker=undefined}
+ dir??=mkdtempSync(join(tmpdir(),'orch-widget-'))
+ broker=new Broker({dataDir:dir,settingsPath:join(dir,'settings.json'),runtimeFactory:worker=>({async start(dispatch,prompt){turns.push({worker,dispatch,prompt})},async stop(){}})})
+ return broker.start()
+}
+const binding=(pane:string,sessionId?:string,provider='codex')=>({pane,windowKey:`win-${pane}`,connection:`launch-${pane}`,provider,sessionId,cwd:'.'})
+function scope(target:Pick<CoordinatorBinding,'pane'|'windowKey'>,source?:CoordinatorBinding,expected?:CoordinatorBinding){
+ return{pane:target.pane,windowKey:target.windowKey,coordinatorId:source?.id,generation:source?.generation,targetCoordinatorId:expected?.id,targetGeneration:expected?.generation}
+}
+function post(b:Broker,action:string,payload:object){
+ return b.fetch(new Request(`${b.url}/api/widget/action`,{method:'POST',headers:{authorization:`Bearer ${b.token}`,'content-type':'application/json'},body:JSON.stringify({action,...payload})}))
+}
+function addWorker(b:Broker,owner:CoordinatorBinding,status:WorkerRecord['status']='running',fields:Partial<WorkerRecord>={}){
+ return b.store.createWorker({coordinatorId:owner.id,pane:owner.pane,windowKey:owner.windowKey,cwd:'.',task:`Task in ${owner.pane}`,status,...fields})
+}
+
+test('widget reports global active work and actionable detached state but excludes settled history',async()=>{
+ const b=await setup()
+ const current=b.attachCoordinator(binding('current','Current'))
+ const other=b.attachCoordinator(binding('other','Other'))
+ const viewer=b.attachCoordinator(binding('viewer','Other'))
+ const idle=b.attachCoordinator(binding('idle','Idle'))
+ const detached=b.attachCoordinator(binding('detached','Detached'))
+ const unbound=b.attachCoordinator(binding('unbound'))
+ const active=addWorker(b,current)
+ const waiting=addWorker(b,other,'queued',{model:'selected-model',effort:'low',executedModel:'used-model',executedEffort:'high'})
+ const legacy=b.store.createWorker({pane:'legacy',windowKey:'legacy-win',cwd:'.',task:'Unmanaged work'})
+ const result=addWorker(b,detached,'done',{summary:'Detached result'})
+ const interrupted=addWorker(b,unbound,'stopped',{interruptedAt:12})
+ const d=b.store.createDispatch({workerId:waiting.id,task:waiting.task})
+ b.store.question({workerId:waiting.id,dispatchId:d.id,question:'Waiting for an answer',kind:'question'})
+ b.store.wake({pane:detached.pane,windowKey:detached.windowKey,workerId:result.id,kind:'wake_coordinator',text:'Detached result'})
+ for(let i=0;i<95;i++)addWorker(b,idle,i%2?'done':'stopped')
+ addWorker(b,current,'queued',{dismissed:true})
+ b.sessions.detach(detached)
+ b.sessions.detach(unbound)
+ const snapshot=widgetSnapshot(b)
+ expect(snapshot.workers.map(w=>w.id)).toEqual([active.id,waiting.id,legacy.id])
+ expect(snapshot.workers[1]).toMatchObject({coordinatorId:other.id,waiting:true,model:'used-model',effort:'high'})
+ expect(snapshot.workers[2]).toMatchObject({pane:'legacy',windowKey:'legacy-win'})
+ expect(snapshot.recoverable).toMatchObject([{id:interrupted.id,coordinatorId:unbound.id,interrupted:true}])
+ expect(snapshot.coordinators).toEqual(expect.arrayContaining([
+  expect.objectContaining({id:current.id,activeCount:1}),
+  expect.objectContaining({id:other.id,waitingCount:1,viewers:[viewer.pane]}),
+  expect.objectContaining({id:detached.id,state:'detached',activeCount:0,unreadCount:1}),
+  expect.objectContaining({id:unbound.id,state:'unbound',interruptedCount:1}),
+ ]))
+ expect(snapshot.coordinators).toHaveLength(4)
+ expect(snapshot.bindings).toContainEqual({id:idle.id,pane:idle.pane,windowKey:idle.windowKey,generation:idle.generation,readOnly:false})
+ expect(snapshot.bindings.every(row=>!('connection'in row))).toBe(true)
+ expect(await (await post(b,'inspect',scope(current,detached))).json()).toEqual({ok:true,summary:'Detached result'})
+})
+
+test('attach fences old source and target generations and moves the explicit detached group with a briefing',async()=>{
+ const b=await setup()
+ const source=b.attachCoordinator(binding('source','Source'))
+ const target=b.attachCoordinator(binding('target','Target'))
+ const worker=addWorker(b,source,'done',{name:'Finished task',summary:'Retained completed result'})
+ const existing=addWorker(b,target)
+ const wake=b.store.wake({pane:source.pane,windowKey:source.windowKey,workerId:worker.id,kind:'wake_coordinator',text:'Original result'})
+ expect((await post(b,'attach',scope(target,source,target))).ok).toBe(false)
+ b.sessions.detach(source)
+ const reopened=b.attachCoordinator(binding('reopened','Source'))
+ b.sessions.detach(reopened)
+ expect((await post(b,'attach',scope(target,source,target))).ok).toBe(false)
+ const replacement=b.attachCoordinator(binding('target','Replacement'))
+ const targetWorker=addWorker(b,replacement)
+ expect((await post(b,'attach',scope(target,reopened,target))).ok).toBe(false)
+ expect((await post(b,'attach',{...scope(replacement,reopened,replacement),windowKey:'wrong'})).ok).toBe(false)
+ expect(b.store.worker(worker.id)?.coordinatorId).toBe(source.id)
+ expect(await (await post(b,'attach',scope(replacement,reopened,replacement))).json()).toMatchObject({ok:true,workerIds:[worker.id]})
+ expect(b.store.worker(worker.id)).toMatchObject({coordinatorId:replacement.id,pane:replacement.pane,status:'done'})
+ expect(b.store.worker(existing.id)?.coordinatorId).toBe(target.id)
+ expect(b.store.worker(targetWorker.id)?.coordinatorId).toBe(replacement.id)
+ expect(b.store.pendingWakesForCoordinator(replacement.id).map(w=>w.id)).toContain(wake.id)
+ const brief=b.store.pendingWakesForCoordinator(replacement.id).find(w=>w.id!==wake.id)
+ expect(brief?.text).toContain(worker.name)
+ expect(turns).toEqual([])
+})
+
+test('viewer takeover is explicit and inspection follows the live owner or falls back to detached metadata',async()=>{
+ const b=await setup()
+ const owner=b.attachCoordinator(binding('owner','Shared'))
+ const view=b.attachCoordinator(binding('viewer','Shared'))
+ const worker=addWorker(b,owner,'running',{task:'Original task',summary:'Available output'})
+ const events:unknown[]=[]
+ b.traySubs.set(owner.pane,new Set([event=>events.push(event)]))
+ expect(await (await post(b,'inspect',{...scope(view,owner,view),workerId:worker.id})).json()).toMatchObject({ok:true,pane:owner.pane,windowKey:owner.windowKey})
+ expect(events).toEqual([{type:'inspect_worker',workerId:worker.id}])
+ expect((await post(b,'stop',{...scope(view,owner,view),workerId:worker.id})).ok).toBe(false)
+ expect((await post(b,'takeover',{...scope(view,owner,view),targetGeneration:view.generation+1})).ok).toBe(false)
+ expect((await post(b,'takeover',scope(view,owner,view))).ok).toBe(true)
+ const taken=b.coordinators.current(view.pane)!
+ expect(taken).toMatchObject({id:owner.id,readOnly:false})
+ expect(b.coordinators.current(owner.pane)?.readOnly).toBe(true)
+ expect((await post(b,'inspect',{...scope(taken,owner,taken),workerId:worker.id})).ok).toBe(false)
+ b.sessions.detach(taken)
+ expect(await (await post(b,'inspect',{...scope(view,taken),workerId:worker.id})).json()).toEqual({ok:true,summary:'Available output',task:'Original task'})
+ expect(await (await post(b,'resume',scope(view,taken))).json()).toEqual({ok:true,provider:'codex',sessionId:'Shared',cwd:'.'})
+ const temporary=b.attachCoordinator(binding('temporary'))
+ expect((await post(b,'resume',scope(view,temporary))).ok).toBe(false)
+ const unsupported=b.attachCoordinator(binding('unsupported','Stored identity','unsupported'))
+ expect((await post(b,'resume',scope(view,unsupported))).ok).toBe(false)
+})
+
+test('resume is offered only for verified sessions of registered providers',async()=>{
+ const b=await setup()
+ writeFileSync(b.opts.settingsPath!,JSON.stringify({agents:{custom:[
+  {id:'Fixture-Custom',command:process.execPath},
+  {id:'fixture:unsafe',command:process.execPath},
+ ]}}))
+ const focus=b.attachCoordinator(binding('focus','Focus'))
+ const source=(provider:string,sessionId:string|undefined,pane=provider)=>{
+  const owner=b.attachCoordinator(binding(pane,sessionId,provider))
+  addWorker(b,owner)
+  b.sessions.detach(owner)
+  return owner
+ }
+ const custom=source('fixture-custom','Fixture session')
+ const omp=source('omp','/fixture/session.jsonl')
+ const rejected=[
+  source('custom','Fake provider'),
+  source('fixture:unsafe','Invalid provider token'),
+  source('codex','Unsafe\nsession','control'),
+  source('omp','relative.jsonl','relative'),
+  source('codex',undefined,'provisional'),
+ ]
+ expect(widgetSnapshot(b).coordinators.filter(c=>c.resumable).map(c=>c.id)).toEqual([omp.id,custom.id])
+ expect(await (await post(b,'resume',scope(focus,custom,focus))).json()).toEqual({ok:true,provider:'fixture-custom',sessionId:'Fixture session',cwd:'.'})
+ expect(await (await post(b,'resume',scope(focus,omp,focus))).json()).toEqual({ok:true,provider:'omp',sessionId:'/fixture/session.jsonl',cwd:'.'})
+ for(const owner of rejected)expect((await post(b,'resume',scope(focus,owner,focus))).ok).toBe(false)
+})
+
+test('review and answer accept only pending questions and exact permission choices; stop leaves siblings alone',async()=>{
+ const b=await setup()
+ const owner=b.attachCoordinator(binding('owner','Owner'))
+ const focus=b.attachCoordinator(binding('focus','Focus'))
+ const worker=addWorker(b,owner),sibling=addWorker(b,owner)
+ const d=b.store.createDispatch({workerId:worker.id,task:worker.task})
+ b.store.createDispatch({workerId:sibling.id,task:sibling.task})
+ const pending=b.permission(worker,d,{params:{toolCall:{title:'Write file'},options:[{optionId:'allow-once',name:'Allow once',kind:'allow_once'}]}})
+ const request={...scope(focus,owner,focus),workerId:worker.id}
+ const review=await (await post(b,'review',request)).json()
+ expect(review).toMatchObject({ok:true,kind:'permission',question:'Permission requested: Write file',options:['Allow once [allow-once]','deny']})
+ const {questionId}=review
+ expect((await post(b,'answer',{...request,workerId:sibling.id,questionId,answer:'Allow once [allow-once]'})).ok).toBe(false)
+ expect((await post(b,'answer',{...request,questionId,answer:'sure'})).ok).toBe(false)
+ expect(b.store.getQuestion(questionId)?.status).toBe('pending')
+ expect((await post(b,'answer',{...request,questionId,answer:'Allow once [allow-once]'})).ok).toBe(true)
+ expect(await Promise.race([pending,Promise.resolve(undefined)])).toEqual({outcome:{outcome:'selected',optionId:'allow-once'}})
+ expect((await post(b,'review',request)).ok).toBe(false)
+ expect((await post(b,'answer',{...request,questionId,answer:'deny'})).ok).toBe(false)
+ const open=b.askCoordinator(worker.id,d.id,'What now?',undefined,'permission')
+ const openReview=await (await post(b,'review',request)).json()
+ expect(openReview).toMatchObject({ok:true,kind:'permission',question:'What now?'})
+ expect((await post(b,'answer',{...scope(focus,owner),questionId:openReview.questionId,answer:'Read existing output'})).ok).toBe(true)
+ expect(await Promise.race([open,Promise.resolve(undefined)])).toBe('Read existing output')
+ expect((await post(b,'stop',request)).ok).toBe(true)
+ expect(b.store.worker(worker.id)?.status).toBe('stopped')
+ expect(b.store.worker(sibling.id)?.status).toBe('running')
+})
+
+test('restart recovery transfers only the selected interrupted worker and sends a reconciliation follow-up',async()=>{
+ let b=await setup()
+ let source=b.attachCoordinator(binding('source','Source'))
+ const first=addWorker(b,source,'running',{task:'Original potentially destructive instruction',acpSessionId:'saved-acp-session'})
+ const sibling=addWorker(b,source,'running',{task:'Unrelated original instruction'})
+ const original=b.store.createDispatch({workerId:first.id,task:first.task})
+ b.store.createDispatch({workerId:sibling.id,task:sibling.task})
+ const firstWake=b.store.wake({pane:source.pane,windowKey:source.windowKey,workerId:first.id,kind:'wake_coordinator',text:'First saved notice'})
+ const siblingWake=b.store.wake({pane:source.pane,windowKey:source.windowKey,workerId:sibling.id,kind:'wake_coordinator',text:'Sibling saved notice'})
+ b=await setup()
+ expect(turns).toEqual([])
+ expect(widgetSnapshot(b).recoverable.map(w=>w.id)).toEqual([first.id,sibling.id])
+ source=b.attachCoordinator(binding('source','Source'))
+ const focus=b.attachCoordinator(binding('focus','Focus'))
+ const request={...scope(focus,source,focus),workerId:first.id}
+ expect((await post(b,'recover',request)).ok).toBe(false)
+ b.sessions.detach(source)
+ expect((await post(b,'recover',{...request,targetGeneration:focus.generation+1})).ok).toBe(false)
+ expect((await post(b,'recover',request)).ok).toBe(true)
+ expect((await post(b,'recover',request)).ok).toBe(false)
+ expect(turns).toHaveLength(1)
+ expect(turns[0].worker).toMatchObject({id:first.id,acpSessionId:'saved-acp-session',coordinatorId:focus.id})
+ expect(turns[0].dispatch).toMatchObject({followUpOf:original.id})
+ expect(turns[0].dispatch.task).toContain('Reconcile the interrupted turn')
+ expect(turns[0].prompt).not.toContain(first.task)
+ expect(b.store.dispatch(original.id)).toMatchObject({task:first.task,status:'stopped'})
+ expect(b.store.worker(first.id)?.interruptedAt).toBeUndefined()
+ expect(b.store.worker(sibling.id)).toMatchObject({status:'stopped',coordinatorId:source.id})
+ expect(b.store.pendingWakesForCoordinator(focus.id).map(w=>w.id)).toEqual([firstWake.id])
+ expect(b.store.pendingWakesForCoordinator(source.id).map(w=>w.id)).toEqual([siblingWake.id])
+})
+
+test('restart exposes actionable ordinary questions without recovering or stopping pending workers',async()=>{
+ let b=await setup()
+ const source=b.attachCoordinator(binding('source','Source'))
+ const worker=addWorker(b,source,'running',{task:'Original instruction',summary:'Saved result',acpSessionId:'saved-session'})
+ const d=b.store.createDispatch({workerId:worker.id,task:worker.task})
+ const pending=b.askCoordinator(worker.id,d.id,'Which result should I use?',['Existing result'],'question')
+ const q=b.store.pendingQuestionsForWorker(worker.id)[0]
+ const stale=['recover','dismiss'].map(action=>{
+  const staleWorker=addWorker(b,source)
+  const old=b.store.createDispatch({workerId:staleWorker.id,task:staleWorker.task,status:'done',createdAt:1})
+  const question=b.store.question({workerId:staleWorker.id,dispatchId:old.id,question:'Question from an earlier turn',kind:'question'})
+  const wake=b.store.wake({pane:source.pane,windowKey:source.windowKey,workerId:staleWorker.id,kind:'wake_coordinator',
+   text:`Worker ${staleWorker.id} asks: ${question.question} Use reply_to_worker("${question.id}", answer).`})
+  const latest=b.store.createDispatch({workerId:staleWorker.id,task:'Later turn',createdAt:old.createdAt})
+  return{action,staleWorker,question,wake,latest}
+ })
+
+ b=await setup()
+ await pending
+ const focus=b.attachCoordinator(binding('focus','Focus'))
+ const request={...scope(focus,source,focus),workerId:worker.id}
+ expect(widgetSnapshot(b).recoverable).toMatchObject([
+  {id:worker.id,interrupted:true,waiting:true,reviewable:true},
+  ...stale.map(({staleWorker})=>({id:staleWorker.id,interrupted:true,waiting:false,reviewable:false})),
+ ])
+ expect(await (await post(b,'review',request)).json()).toMatchObject({
+  ok:true,questionId:q.id,question:q.question,options:['Existing result'],kind:'question',
+ })
+ for(const action of ['recover','stop','dismiss'])expect((await post(b,action,request)).ok).toBe(false)
+ expect((await post(b,'answer',{...request,questionId:q.id,answer:'Wrong option'})).ok).toBe(false)
+ expect(turns).toEqual([])
+
+ for(const {action,staleWorker,question,wake} of stale){
+  const staleRequest={...request,workerId:staleWorker.id}
+  expect(b.store.getQuestion(question.id)).toMatchObject({status:'cancelled',question:question.question,dispatchId:question.dispatchId})
+  expect(b.store.db.query('SELECT status FROM wakes WHERE id=?').get(wake.id)).toEqual({status:'cancelled'})
+  expect((await post(b,'review',staleRequest)).ok).toBe(false)
+  expect((await post(b,'answer',{...staleRequest,questionId:question.id,answer:'Not actionable'})).ok).toBe(false)
+  expect((await post(b,action,staleRequest)).ok).toBe(true)
+  expect(b.store.worker(staleWorker.id)?.interruptedAt).toBeUndefined()
+ }
+ expect(turns.map(({worker})=>worker.id)).toEqual([stale[0].staleWorker.id])
+ expect(turns[0].dispatch.followUpOf).toBe(stale[0].latest.id)
+ expect(b.store.getQuestion(q.id)?.status).toBe('pending')
+ expect(b.store.pendingWakesForQuestion(worker.id,q.id)).toHaveLength(1)
+ expect(b.store.worker(worker.id)).toMatchObject({status:'stopped',coordinatorId:source.id,summary:'Saved result'})
+
+ expect((await post(b,'answer',{...request,questionId:q.id,answer:'Existing result'})).ok).toBe(true)
+ expect(b.store.getQuestion(q.id)).toMatchObject({status:'answered',answer:'Existing result'})
+ expect(b.store.dispatch(d.id)).toMatchObject({task:worker.task,status:'stopped'})
+ expect(turns).toHaveLength(2)
+ const reply=turns[1]
+ expect(reply.worker).toMatchObject({id:worker.id,coordinatorId:source.id,acpSessionId:'saved-session',summary:'Saved result'})
+ expect(reply.dispatch.followUpOf).toBe(d.id)
+ expect(reply.dispatch.task).toContain('Answer: Existing result')
+ expect(reply.dispatch.task).not.toContain(worker.task)
+})
+
+test('legacy history stays out of the idle widget and can be attached without a wake or worker turn',async()=>{
+ let b=await setup()
+ const past={pane:'past',windowKey:'past-win'}
+ for(let i=0;i<33;i++)b.store.createWorker({id:`old-${i}`,...past,cwd:'.',task:`Saved task ${i}`,status:'done',settledAt:i+1})
+ const summary='Saved historical result'
+ b.store.updateWorker('old-1',{summary})
+ const completed=b.store.createDispatch({workerId:'old-1',task:'Saved task 1',status:'done'})
+ b.store.transcript({workerId:'old-1',dispatchId:completed.id,kind:'message',text:'Full saved transcript',createdAt:1})
+ const report=b.store.wake({...past,workerId:'old-1',kind:'wake_coordinator',text:`Worker old-1 done: ${summary}`,createdAt:2})
+ const otherReport=b.store.wake({...past,workerId:'old-0',kind:'wake_coordinator',text:'Another old result',createdAt:1})
+ const approval=b.store.createWorker({...past,cwd:'.',task:'Old approval',status:'done',settledAt:100})
+ const d=b.store.createDispatch({workerId:approval.id,task:approval.task,status:'done'})
+ const q=b.store.question({workerId:approval.id,dispatchId:d.id,question:'Obsolete permission'})
+ b.store.wake({pane:approval.pane,windowKey:approval.windowKey,workerId:approval.id,kind:'wake_coordinator',text:`Worker ${approval.id} asks: Obsolete permission. Use reply_to_worker("${q.id}", answer).`})
+ b=await setup()
+ expect(widgetSnapshot(b)).toEqual({workers:[],coordinators:[],recoverable:[],bindings:[]})
+ expect(b.store.getQuestion(q.id)?.status).toBe('cancelled')
+ const focus=b.attachCoordinator({...binding('focus','Focus'),windowKey:''})
+ const wakes:string[]=[]
+ b.winSubs.set(focus.windowKey,new Set([event=>{if(event.type==='wake_coordinator')wakes.push(event.wake.id)}]))
+ const list={...scope(focus),legacyHistory:true}
+ const first=await (await post(b,'inspect',list)).json()
+ const last=await (await post(b,'inspect',{...list,offset:first.nextOffset})).json()
+ expect(first.workers).toHaveLength(32)
+ expect(last.workers.map((worker:{id:string})=>worker.id)).toEqual(['old-1','old-0'])
+ expect(last.nextOffset).toBeUndefined()
+ const saved=last.workers[0]
+ const selection={...scope(focus,undefined,focus),workerId:saved.id,coordinatorId:saved.coordinatorId,generation:saved.generation}
+ expect((await post(b,'recover',selection)).ok).toBe(false)
+ expect(await (await post(b,'attach',selection)).json()).toEqual({ok:true,workerIds:[saved.id]})
+ expect((await post(b,'attach',selection)).ok).toBe(false)
+ expect(b.store.worker(saved.id)).toMatchObject({coordinatorId:focus.id,task:'Saved task 1',status:'done'})
+ expect(b.store.worker('old-0')?.coordinatorId).toBe('legacy-worker:old-0')
+ expect(b.store.pendingWakesForCoordinator(focus.id)).toEqual([])
+ expect(b.store.pendingWakesForWorker('old-0').map(w=>w.id)).toEqual([otherReport.id])
+ expect(b.store.db.query('SELECT status,text,deliveredAt FROM wakes WHERE id=?').get(report.id))
+  .toEqual({status:'delivered',text:report.text,deliveredAt:expect.any(Number)})
+ expect(wakes).toEqual([])
+ expect(b.store.dispatchesFor(saved.id).map(d=>d.id)).toEqual([completed.id])
+ expect(turns).toEqual([])
+ expect(await (await post(b,'inspect',{...scope(focus,focus,focus),workerId:saved.id})).json()).toMatchObject({ok:true,summary})
+ const read=await b.fetch(new Request(`${b.url}/api/workers/${saved.id}/read?view=transcript&mark=false`,{headers:{
+  authorization:`Bearer ${b.token}`,'x-tern-pane':focus.pane,'x-tern-connection':focus.connection,'x-tern-generation':String(focus.generation),
+ }}))
+ expect(await read.json()).toMatchObject({worker_id:saved.id,text:'[message] Full saved transcript'})
+})
+
+test('legacy history attach transfers question mail without replaying an old report for the same worker',async()=>{
+ let b=await setup()
+ const past={pane:'past',windowKey:'past-win'}
+ const worker=b.store.createWorker({...past,cwd:'.',task:'Saved task',status:'done'})
+ const dispatch=b.store.createDispatch({workerId:worker.id,task:worker.task,status:'done'})
+ const q=b.store.question({workerId:worker.id,dispatchId:dispatch.id,kind:'question',question:'Keep this question'})
+ b.store.wake({...past,workerId:worker.id,kind:'wake_coordinator',text:'Old completion',createdAt:1})
+ const question=b.store.wake({...past,workerId:worker.id,kind:'wake_coordinator',text:`Worker ${worker.id} asks: ${q.question}. Use reply_to_worker("${q.id}", answer).`})
+ b=await setup()
+ const focus=b.attachCoordinator(binding('focus','Focus'))
+ const source=b.coordinators.byId(`legacy-worker:${worker.id}`)!
+ const wakes:string[]=[]
+ b.winSubs.set(focus.windowKey,new Set([event=>{if(event.type==='wake_coordinator')wakes.push(event.wake.id)}]))
+ expect((await post(b,'attach',{...scope(focus,source,focus),workerId:worker.id})).ok).toBe(true)
+ expect(wakes).toEqual([question.id])
+ expect(b.store.pendingWakesForCoordinator(focus.id).map(w=>w.id)).toEqual([question.id])
+ expect(b.store.getQuestion(q.id)?.status).toBe('pending')
+})
+
+test('dismiss clears detached notices and the selected recovery badge without deleting history or pending questions',async()=>{
+ const b=await setup()
+ const source=b.attachCoordinator(binding('source','Source'))
+ const focus=b.attachCoordinator(binding('focus','Focus'))
+ const settled=addWorker(b,source,'done',{summary:'Keep this result'})
+ const restore=addWorker(b,source,'stopped',{interruptedAt:1})
+ const waiting=addWorker(b,source,'running')
+ const d=b.store.createDispatch({workerId:waiting.id,task:waiting.task})
+ const q=b.store.question({workerId:waiting.id,dispatchId:d.id,question:'Keep this question',kind:'question'})
+ const notice=b.store.wake({pane:source.pane,windowKey:source.windowKey,workerId:settled.id,kind:'wake_coordinator',text:'Stale notification'})
+ const questionWake=b.store.wake({pane:source.pane,windowKey:source.windowKey,workerId:waiting.id,kind:'wake_coordinator',text:'Pending question'})
+ expect((await post(b,'dismiss',scope(focus,source))).ok).toBe(false)
+ b.sessions.detach(source)
+ expect((await post(b,'dismiss',scope(focus,source))).ok).toBe(true)
+ expect(b.store.pendingWakesForCoordinator(source.id).map(w=>w.id)).toEqual([questionWake.id])
+ expect(b.store.pendingWakesForWorker(settled.id).map(w=>w.id)).not.toContain(notice.id)
+ expect(b.store.worker(settled.id)?.summary).toBe('Keep this result')
+ expect(b.store.getQuestion(q.id)?.status).toBe('pending')
+ expect((await post(b,'dismiss',{...scope(focus,source),workerId:restore.id})).ok).toBe(true)
+ expect(widgetSnapshot(b).recoverable).toEqual([])
+ expect(b.store.worker(restore.id)).toMatchObject({status:'stopped',coordinatorId:source.id})
+ expect((await post(b,'recover',{...scope(focus,source),workerId:restore.id})).ok).toBe(false)
+})

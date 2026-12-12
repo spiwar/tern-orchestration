@@ -1,7 +1,7 @@
 import {AcpClient} from './acp-client'
 import {acpInitialize,configOptions,matchCatalogModel,mergeSessionConfig,modeName,parseAgentCatalog,selectChoices,unavailableModel,type AcpSessionConfig,type ModelSuggestion} from './agent-catalog'
 import {codexConfig,resolveAgent} from './agent-registry'
-import type {AgentCatalogEntry,DispatchRecord,PermissionMode,PlanStep,ToolDiff,ToolUpdate,WorkerRecord} from './types'
+import type {AgentCatalogEntry,DispatchRecord,PermissionMode,PlanStep,QuestionRecord,ToolDiff,ToolUpdate,WorkerRecord} from './types'
 import {normalizePermissionMode,now} from './types'
 
 export interface RuntimeHooks{
@@ -11,7 +11,7 @@ export interface RuntimeHooks{
  sessionReady?(workerId:string,x:Partial<Pick<WorkerRecord,'acpSessionId'|'executedModel'|'executedEffort'|'currentMode'|'sessionTitle'|'plan'>>):void
  catalog?(entry:AgentCatalogEntry):void
  findModelSuggestion?(model:string,agent:string):ModelSuggestion|undefined
- askCoordinator?(workerId:string,dispatchId:string,question:string,options?:string[]):Promise<string>
+ askCoordinator?(workerId:string,dispatchId:string,question:string,options?:string[],kind?:QuestionRecord['kind']):Promise<string>
  promptDone(worker:WorkerRecord,dispatch:DispatchRecord,output:string,stopReason?:string):void
  error(worker:WorkerRecord,dispatch:DispatchRecord,error:string):void
  permission(worker:WorkerRecord,dispatch:DispatchRecord,request:any):Promise<any>
@@ -97,6 +97,11 @@ function toolDiffs(content:unknown):ToolDiff[]{
 }
 function cancelAnswer(answer:string){return /^(?:cancel$|error:)/i.test(answer)}
 
+function workId(id:unknown):id is string{return typeof id==='string'&&id.length>0}
+function workEnded(state:unknown){
+ return state==='completed'||state==='failed'||state==='cancelled'||state==='stopped'||state==='canceled'
+}
+
 function elicitationValue(value:unknown,field:any):boolean{
  if(field.enum&&!field.enum.includes(value))return false
  if(field.oneOf&&!field.oneOf.some((choice:any)=>choice.const===value))return false
@@ -124,15 +129,27 @@ export class AcpWorkerRuntime{
  private effortApplied?:string
  private optionError?:Error
  private optionUpdate=Promise.resolve()
+ private newSessionUpdates?:any[]
+ private readonly children=new Set<string>()
+ private readonly activeChildren=new Set<string>()
+ private readonly asyncTasks=new Map<string,Set<string>>()
+ private readonly backgroundInventory=new Map<string,Set<string>>()
+ private readonly codexChildren=new Set<string>()
+ private readonly agyCommands=new Set<string>()
+ private readonly agyBackground=new Set<string>()
  constructor(public worker:WorkerRecord,private hooks:RuntimeHooks,private opts:RuntimeStartOptions){}
  get supportsSteer(){return this.worker.agent.toLowerCase()==='agy'}
+ get hasBackgroundWork(){
+  return !!this.client&&!this.client.closed&&(this.activeChildren.size>0||this.asyncTasks.size>0||this.backgroundInventory.size>0
+   ||this.codexChildren.size>0||this.agyBackground.size>0)
+ }
  async start(dispatch:DispatchRecord,prompt:string){
   this.currentDispatch=dispatch.id
   this.toolTitles.clear()
   this.lastToolTitle=''
   this.executing=true;this.cancelled=false;this.output=''
   try{
-   if(!this.client){
+   if(!this.client||this.client.closed){
     await this.open()
     if(dispatch.followUpOf&&!this.resumed&&this.opts.priorContext)prompt+=`\n\nPrior work (saved reference only):\n${this.opts.priorContext}`
    }
@@ -144,16 +161,17 @@ export class AcpWorkerRuntime{
    })
    await this.optionUpdate
    if(this.optionError)throw this.optionError
+   if(pr?.stopReason==='end_turn')for(const id of this.agyCommands)this.agyBackground.add(id)
    if(pr?.usage)this.hooks.usage(this.worker.id,{tokens:pr.usage.totalTokens??pr.usage.total_tokens,contextPct:pr.usage.contextPct})
    this.hooks.promptDone({...this.worker,acpSessionId:this.sessionId},dispatch,this.output,pr?.stopReason)
   }catch(e){
    const error=this.optionError??e
    if(this.opening||this.optionError||this.client?.closed){
     await this.client?.stop()
-    this.client=undefined;this.sessionId=undefined
+    this.client=undefined;this.resetConnection()
    }
    this.hooks.error({...this.worker,acpSessionId:this.sessionId},dispatch,error instanceof Error?error.message:String(error))
-  }finally{this.executing=false;this.opening=false}
+  }finally{this.agyCommands.clear();this.executing=false;this.opening=false}
  }
  private prompt(text:string){return this.client!.request('session/prompt',{sessionId:this.sessionId,prompt:[{type:'text',text}]})}
  async steer(text:string):Promise<boolean>{
@@ -162,9 +180,15 @@ export class AcpWorkerRuntime{
   this.steers.add(pending)
   try{return await pending}finally{this.steers.delete(pending)}
  }
+ private resetConnection(){
+  this.sessionId=undefined
+  this.children.clear();this.activeChildren.clear();this.asyncTasks.clear();this.backgroundInventory.clear()
+  this.codexChildren.clear();this.agyCommands.clear();this.agyBackground.clear()
+ }
  private async open(){
   this.opening=true
-  this.resumed=false;this.modelApplied=false;this.effortApplied=undefined;this.optionError=undefined;this.config={}
+  this.resetConnection()
+  this.resumed=false;this.modelApplied=false;this.effortApplied=undefined;this.optionError=undefined;this.optionUpdate=Promise.resolve();this.config={}
   const agent=(this.worker.agent||'codex').toLowerCase()
   const override=this.opts.command??(agent==='codex'&&this.opts.codexAcpPath
    ?[Bun.which('node')??process.execPath,this.opts.codexAcpPath]:undefined)
@@ -179,9 +203,12 @@ export class AcpWorkerRuntime{
   }
   if(agent==='codex')env.CODEX_CONFIG=codexConfig(env.CODEX_CONFIG??process.env.CODEX_CONFIG,this.worker.effort)
   const client=this.client=new AcpClient(cmd,this.worker.cwd,env)
-  client.on('notification',m=>this.notification(m))
-  client.on('request',m=>{void this.request(client,m).catch(()=>client.respondError(m.id,-32603,'ACP client could not handle the request'))})
-  this.init=await client.request('initialize',acpInitialize)
+  client.on('notification',m=>{if(this.client===client)this.notification(m)})
+  client.on('request',m=>{if(this.client===client)void this.request(client,m).catch(()=>client.respondError(m.id,-32603,'ACP client could not handle the request'))})
+  const initialize=agent==='codex'||agent==='claude'?{...acpInitialize,clientCapabilities:{
+   ...acpInitialize.clientCapabilities,_meta:{jetbrains:{air:{version:1,capabilities:['asyncTasks']}}},
+  }}:acpInitialize
+  this.init=await client.request('initialize',initialize)
   const mcp={name:'tern-orchestration',command:this.opts.bunExe,args:['run',this.opts.cliPath,'mcp'],env:[{name:'TERN_ORCH_BROKER',value:this.opts.brokerJsonPath},{name:'TERN_ORCH_WORKER_ID',value:this.worker.id},{name:'TERN_ORCH_DISPATCH_ID',value:this.currentDispatch||''}]}
   const params={cwd:this.worker.cwd,mcpServers:[mcp]}
   let res:any
@@ -192,11 +219,15 @@ export class AcpWorkerRuntime{
     res=await client.request('session/load',{...params,sessionId:this.worker.acpSessionId})
     this.sessionId=this.worker.acpSessionId
     this.resumed=true
-   }catch{this.config={}}finally{this.replaying=false}
+   }catch{this.config={};this.children.clear()}finally{this.replaying=false}
   }
   if(!this.resumed){
-   res=await client.request('session/new',params)
-   this.sessionId=res?.sessionId??res?.id
+   const updates=this.newSessionUpdates=[]
+   try{
+    res=await client.request('session/new',params)
+    this.sessionId=res?.sessionId??res?.id
+   }finally{this.newSessionUpdates=undefined}
+   if(this.sessionId)for(const update of updates)this.notification(update)
   }
   if(!this.sessionId)throw new Error(`ACP agent ${agent} did not return a session ID`)
   this.config=mergeSessionConfig(mergeSessionConfig(this.init??{},res),this.config)
@@ -308,19 +339,80 @@ export class AcpWorkerRuntime{
    this.config=mergeSessionConfig(this.config,response)
   }
  }
+ private childState(id:string,patch:unknown){
+  const state=patch&&typeof patch==='object'&&'state' in patch?patch.state:patch
+  if(state==='running'||state==='requires_action')this.activeChildren.add(id)
+  else if(state===null||state==='idle'||state==='unknown'||state==='disconnected'||workEnded(state))this.activeChildren.delete(id)
+ }
+ private removeBackground(source:Map<string,Set<string>>,session:string,id:string){
+  const entries=source.get(session)
+  if(entries?.delete(id)&&!entries.size)source.delete(session)
+ }
+ private backgroundUpdate(root:string,session:string,typ:string,u:any){
+  if(typ==='subagent_update'||typ==='subagent_spawned'||typ==='subagent_state_update'){
+   const id=typ==='subagent_update'?u.sessionId:u.subagentSessionId
+   if(!workId(id)||id===session||id===root)return
+   if(typ!=='subagent_state_update')this.children.add(id)
+   if(!this.replaying&&this.children.has(id))this.childState(id,typ==='subagent_spawned'?'running':u.state)
+   return
+  }
+  if(this.replaying)return
+  if(typ==='state_update'){
+   if(this.children.has(session))this.childState(session,u.state)
+   if(Array.isArray(u.background)&&u.background.length){
+    const entries=new Set<string>()
+    for(const item of u.background){
+     if(!workId(item?.type))continue
+     const id=item.type==='terminal'?item.terminalId:item.type==='tool_call'?item.toolCallId:item.type==='subagent'?item.sessionId:undefined
+     entries.add(workId(id)?`${item.type}:${id}`:'unknown')
+    }
+    if(entries.size)this.backgroundInventory.set(session,entries)
+    else this.backgroundInventory.delete(session)
+   }else this.backgroundInventory.delete(session)
+  }else if((typ==='async_task_spawned'||typ==='async_task_state_update')&&workId(u.asyncTaskId)){
+   if(typ==='async_task_spawned'||u.state==='running'||u.state==='paused'){
+    let tasks=this.asyncTasks.get(session)
+    if(!tasks)this.asyncTasks.set(session,tasks=new Set())
+    tasks.add(u.asyncTaskId)
+   }else if(workEnded(u.state))this.removeBackground(this.asyncTasks,session,u.asyncTaskId)
+  }else if(typ==='terminal_update'&&workId(u.terminalId)&&u.exitStatus!=null){
+   this.removeBackground(this.backgroundInventory,session,`terminal:${u.terminalId}`)
+  }else if(typ==='tool_call'||typ==='tool_call_update'){
+   if(workId(u.toolCallId)&&workEnded(u.status))this.removeBackground(this.backgroundInventory,session,`tool_call:${u.toolCallId}`)
+   const input=u.rawInput
+   const agents=this.worker.agent.toLowerCase()==='codex'&&(u._meta?.codex?.collaboration
+    ||(workId(input?.senderThreadId)&&Array.isArray(input.receiverThreadIds)))?input?.agentsStates:undefined
+   if(agents&&typeof agents==='object'&&!Array.isArray(agents))for(const [id,agent] of Object.entries(agents)){
+    const status=(agent as {status?:unknown}|null)?.status
+    if(status==='running'||status==='pendingInit')this.codexChildren.add(id)
+    else if(status==='interrupted'||status==='errored'||status==='shutdown'||status==='notFound'||workEnded(status))this.codexChildren.delete(id)
+   }
+  }
+ }
  private notification(m:any){
   if(this.client?.closed)return
   const u=m.params?.update??m.params??{}
   const typ=u.sessionUpdate??u.type??u.update??u.kind
+  const root=this.replaying?this.worker.acpSessionId:this.sessionId
+  const session=workId(m.params?.sessionId)?m.params.sessionId:root
+  if(session&&!root){
+   this.newSessionUpdates?.push(m)
+   return
+  }
+  const parent=session===root
+  if(root&&session&&(parent||this.children.has(session)))this.backgroundUpdate(root,session,typ,u)
+  if(!parent||u._meta?.claudeCode?.parentToolUseId)return
   if(typ==='config_option_update'){
    this.config=mergeSessionConfig(this.config,u)
    if(this.sessionId&&!this.opening){
+    const client=this.client!
     this.publishConfig()
     this.optionUpdate=this.optionUpdate.then(async()=>{
-     if(!this.client?.closed&&!this.optionError)await this.applyRequestedOptions()
+     if(this.client===client&&!client.closed&&!this.optionError)await this.applyRequestedOptions()
     }).catch(async error=>{
+     if(this.client!==client||client.closed)return
      this.optionError=error
-     await this.client?.stop()
+     await client.stop()
     })
    }
    return
@@ -362,6 +454,15 @@ export class AcpWorkerRuntime{
    const trailer=rawOutput.match(/(?:\r?\n|^)[ \t]*<shellId:[^\r\n]*? completed with exit code (-?\d+)>\s*$/i)
    const rawExit=u.rawOutput?.exitCode??u.rawOutput?.exit_code??trailer?.[1]
    const exitCode=rawExit!=null&&rawExit!==''&&Number.isInteger(Number(rawExit))?Number(rawExit):undefined
+   if(this.supportsSteer&&workId(u.toolCallId)){
+    if(workEnded(u.status)||exitCode!==undefined){
+     this.agyCommands.delete(u.toolCallId)
+     this.agyBackground.delete(u.toolCallId)
+    }else if(this.prompting&&u.status==='in_progress'&&(u.name==='run_command'||title==='run_command')){
+     // Antigravity keeps a backgrounded run_command in progress across a successful turn result.
+     this.agyCommands.add(u.toolCallId)
+    }
+   }
    const output=(trailer?rawOutput.slice(0,trailer.index):rawOutput).slice(0,2000).replace(/[\uD800-\uDBFF]$/,'')
    const state=u.status==='failed'||(exitCode!==undefined&&exitCode!==0)?'err':u.status==='completed'||exitCode===0?'ok':u.status||typ==='tool_call'?'run':undefined
    const files=[...(u.locations?.map((location:any)=>location.path)??[]),...(u.files??[]),...(path?[path]:[]),...diffs.map(diff=>diff.path)].filter(value=>typeof value==='string'&&value)
@@ -377,7 +478,7 @@ export class AcpWorkerRuntime{
  }
  currentDispatch=''
  private ask(question:string,options?:string[]){
-  return this.hooks.askCoordinator?.(this.worker.id,this.currentDispatch,question,options)??Promise.resolve('cancel')
+  return this.hooks.askCoordinator?.(this.worker.id,this.currentDispatch,question,options,'permission')??Promise.resolve('cancel')
  }
  private async elicit(params:any){
   const fields=Object.entries<any>(params.requestedSchema?.properties??{})
@@ -420,8 +521,10 @@ export class AcpWorkerRuntime{
   }else if(m.method==='session/request_permission'){
    const toolCall=m.params?.toolCall
    const toolCallId=toolCall?.toolCallId??m.params?.toolCallId
-   const correlatedTitle=toolCall?.title||(toolCallId?this.toolTitles.get(toolCallId):undefined)
-   const title=correlatedTitle??this.lastToolTitle
+   const session=m.params?.sessionId
+   const parent=!workId(session)||session===(this.replaying?this.worker.acpSessionId:this.sessionId)
+   const correlatedTitle=toolCall?.title||(parent&&toolCallId?this.toolTitles.get(toolCallId):undefined)
+   const title=correlatedTitle??(parent?this.lastToolTitle:undefined)
    const result=typeof toolCallId==='string'&&toolCallId.startsWith('interaction_')?await this.interaction(m,title)
     :normalizePermissionMode(this.worker.mode)==='full-access'||isOrchestrationTool(correlatedTitle??'',m.params)
     ?permissionResult(permissionOptions(m).find(isAllowOption)?.id)
@@ -434,6 +537,11 @@ export class AcpWorkerRuntime{
   this.cancelled=true
   if(this.sessionId)this.client?.send({jsonrpc:'2.0',method:'session/cancel',params:{sessionId:this.sessionId}})
  }
- async stop(){await this.cancel();await this.client?.stop()}
+ async stop(){
+  const client=this.client
+  await this.cancel()
+  await client?.stop()
+  if(this.client===client){this.client=undefined;this.resetConnection()}
+ }
 }
 

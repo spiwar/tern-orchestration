@@ -7,6 +7,8 @@ import {fileURLToPath} from 'node:url'
 import {codexConfig,providerIcon,resolveAgent} from './agent-registry'
 import {handoffNextStep,parseHandoffHeader,type ParsedHandoffHeader} from './handoff'
 import {defaultBrokerPath} from './mcp-server'
+import {SessionIdentityTracker} from './session-identity'
+import {TraySession} from './tray-session'
 
 const ST='\x1b\\'
 const INPUT_OSC='\x1b]877;tsp;',INPUT_APC='\x1b_tsp;'
@@ -108,13 +110,14 @@ function trayTime(id:string,w:TrayWorkerSnapshot){
 }
 const trayName=(id:string,name:string)=>txt(id,'omp.tray.name',oneLine(name),{wrap:'none'})
 function eventRows(w:TrayWorkerSnapshot){return w.events.slice(-8).map((e,i)=>row(`orch.tray.peek.ev.${w.id}.${i}`,'omp.tray.ev',[txt(`orch.tray.peek.ev.${w.id}.${i}.label`,'',`${e.label}${e.target?' '+e.target:''}`)],{state:e.state}))}
-function peekNode(w:TrayWorkerSnapshot){
+function peekNode(w:TrayWorkerSnapshot,readOnly:boolean){
  return col('orch.tray.peek','omp.tray.peek',[
   row('orch.tray.peek.head','omp.tray.peek.head',[
    providerAvatar('orch.tray.peek.av',w.agent,w.name,w.status,'sm'),trayName('orch.tray.peek.name',w.name),
    txt('orch.tray.peek.meta','omp.tray.peek.meta',modelLine(w)),trayTime('orch.tray.peek.time',w),
-   btn('orch.tray.peek.open','Open',`tray.open=${w.id}`),btn('orch.tray.peek.stop','Stop',`tray.stop=${w.id}`),
-   btn('orch.tray.peek.dismiss','Dismiss',`tray.dismiss=${w.id}`),btn('orch.tray.peek.close','Close','tray.peek=')
+   btn('orch.tray.peek.open','Open',`tray.open=${w.id}`),
+   ...(readOnly?[]:[btn('orch.tray.peek.stop','Stop',`tray.stop=${w.id}`),btn('orch.tray.peek.dismiss','Dismiss',`tray.dismiss=${w.id}`)]),
+   btn('orch.tray.peek.close','Close','tray.peek=')
   ]),
   txt('orch.tray.peek.task','omp.tray.peek.task',w.task),
   col('orch.tray.peek.tail','omp.tray.tail',eventRows(w)),
@@ -130,11 +133,11 @@ function card(w:TrayWorkerSnapshot){
  if(w.status==='failed')c.push(txt(`${w.id}.why`,'omp.tray.why',w.error??'failed'),row(`${w.id}.acts`,'omp.tray.acts',[btn(`${w.id}.result`,'Result',`tray.thread=${w.id}`)]))
  return{id:`orch.tray.${w.id}`,k:'col',p:{role:'omp.tray.card',item:'agent',ref:w.id,status:w.status,look:true},c}
 }
-export function trayNode(workers:TrayWorkerSnapshot[],peekRef:string|null=null,viewingWorker=false,focus=0){
+export function trayNode(workers:TrayWorkerSnapshot[],peekRef:string|null=null,viewingWorker=false,focus=0,readOnly=false){
  const ws=[...workers].sort((a,b)=>rank[a.status]-rank[b.status]||a.id.localeCompare(b.id))
  const node=col('orch.tray','omp.tray',ws.map(card),{quiet:!viewingWorker&&!ws.some(w=>['queued','running','failed'].includes(w.status)),hidden:ws.length===0,peek:peekRef??undefined,focus})
  const peek=peekRef?ws.find(w=>w.id===peekRef):undefined
- if(peek)node.c.push(peekNode(peek))
+ if(peek)node.c.push(peekNode(peek,readOnly))
  return node
 }
 function textNode(id:string,k:'md'|'code',text:string){return{id,k,p:{text}}}
@@ -171,17 +174,16 @@ function composerFocus(workerId:string){
  ])
 }
 type WorkerDraft={text:string;cursor:number}
-function workerComposer(w:TrayWorkerSnapshot,draft:WorkerDraft):ViewNode{
+function workerComposer(w:TrayWorkerSnapshot,draft:WorkerDraft,readOnly:boolean):ViewNode{
  const running=isLive(w.status)
  return {id:'dock.composer',k:'col',c:[
   row('orch.worker.line','omp.composer.line',[{id:'orch.worker.input',k:'editor',p:{
-   ...draft,maxLines:8,readonly:false,sendable:false,
-   placeholder:running?`Message ${w.name} (interrupts turn) · Enter send · Esc stop`:`Message ${w.name} (same session) · Enter send · Esc Main`
+   ...draft,maxLines:8,readonly:readOnly,sendable:false,
+   placeholder:readOnly?'Read-only worker view · Esc Main':running?`Message ${w.name} (interrupts turn) · Enter send · Esc stop`:`Message ${w.name} (same session) · Enter send · Esc Main`
   }}],{composerPart:'fold-row'}),
   row('orch.worker.bar','omp.composer.bar',[
    txt('orch.worker.status','',[w.name,modelLine(w),w.status].filter(Boolean).join(' · '),{tone:'muted'}),
-   btn('orch.worker.send','Send','orch.worker_send'),
-   ...(running?[btn('orch.worker.stop','Stop',`tray.stop=${w.id}`)]:[]),
+   ...(readOnly?[]:[btn('orch.worker.send','Send','orch.worker_send'),...(running?[btn('orch.worker.stop','Stop',`tray.stop=${w.id}`)]:[])]),
    btn('orch.worker.main','Main','orch.exit_worker')
   ],{composerPart:'bar'})
  ]}
@@ -197,7 +199,7 @@ function toolDiffNode(id:string,diff:ToolDiff):ViewNode{
   ...next.slice(first,next.length-last).map(line=>'+'+line),...old.slice(old.length-last,old.length-last+3).map(line=>' '+line)]
  return {id,k:'diff',p:{path:diff.path,title:diff.path,hunks:first===old.length&&first===next.length?[]:[{oldStart:start+1,newStart:start+1,lines:patch}]}}
 }
-export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.plan,queuedMessages}:WorkerView):ViewNode[]{
+export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.plan,queuedMessages}:WorkerView,readOnly=false):ViewNode[]{
  const id=`orch.chat.${w.id}`,running=w.status==='running'||w.status==='queued'
  const age=Math.max(0,(w.settledAt??Date.now())-(w.startedAt??w.createdAt))
  const badgeTone={queued:'pending',running:'info',done:'success',failed:'error',stopped:'warning'}[w.status]
@@ -207,7 +209,7 @@ export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.pl
    txt(`${id}.name`,'',w.name,{tone:'accent'}),
    {id:`${id}.badge`,k:'badge',p:{text:w.status,tone:badgeTone}},
    btn(`${id}.back`,'Back to Main','orch.exit_worker'),
-   running?btn(`${id}.stop`,'Stop',`tray.stop=${w.id}`):btn(`${id}.dismiss`,'Dismiss',`tray.dismiss=${w.id}`)
+   ...(readOnly?[]:[running?btn(`${id}.stop`,'Stop',`tray.stop=${w.id}`):btn(`${id}.dismiss`,'Dismiss',`tray.dismiss=${w.id}`)])
   ],{gap:'sm'}),
   txt(`${id}.meta`,'',[w.executedModel??w.model,w.executedEffort??w.effort,w.currentMode??w.mode].filter(Boolean).join(' · '),{tone:'muted'}),
   row(`${id}.stats`,'',[
@@ -304,7 +306,7 @@ export function tapeNode(workers:TrayWorkerSnapshot[]){
  return{id:'orch.overlay.tape',k:'overlay',p:{role:'omp.overlay.tape',size:'full',modal:true},c:[col('orch.tape','omp.tape',workers.map(w=>({id:`orch.tape.${w.id}`,k:'col',p:{role:'omp.tape.lane',ref:w.id,name:w.name,kind:'agent',status:w.status,meta:modelLine(w)},c:w.events.map((e,i)=>({id:`orch.tape.${w.id}.${e.id??i}`,k:'row',p:{role:'omp.tape.span',t0:e.t0,t1:e.t1,state:e.state,label:e.label}}))})),{start,now:nowMs,follow:true})]}
 }
 type SendMode='interrupt'|'queue'
-export interface TspEvents{workers():TrayWorkerSnapshot[];workerView?(id:string):Promise<WorkerView|undefined>;sendWorker?(id:string,text:string,mode:SendMode):void;action(act:string,value?:string):void;resize?(cols:number,rows:number):void;traceAction?(action:string,id:string):void;modeChanged?(mode:NormalizedPermissionMode):void}
+export interface TspEvents{workers():TrayWorkerSnapshot[];readOnly?():boolean;workerView?(id:string):Promise<WorkerView|undefined>;sendWorker?(id:string,text:string,mode:SendMode):void;action(act:string,value?:string):void;resize?(cols:number,rows:number):void;traceAction?(action:string,id:string):void;modeChanged?(mode:NormalizedPermissionMode):void}
 function actionTarget(act:string,j:any){
  const [name,value]=act.split('=')
  const ref=value??(name==='agent.steer'?j.value:undefined)??j.ref??j.item??j.value??j.id??''
@@ -342,9 +344,10 @@ export class TspProxy{
  surfaceKind:'acp'|'omp'='acp'
  coordinatorMode?:NormalizedPermissionMode
  private outBuf:Buffer<ArrayBufferLike>=Buffer.alloc(0)
- private activeChunk?:{id:string;verb:string;frames:Buffer[];bodies:Buffer[]}
+ private activeChunk?:{id:string;verb:string;frames:Buffer[];bodies:Buffer[];sessionEnded?:boolean}
  private apcLimit=65_536
  private pendingInjectedOps:any[][]=[]
+ private rawOutput?:Buffer[]
  private mainSeen?:boolean
  private startedAt=Date.now()
  private fallbackWorkers=new Set<string>()
@@ -390,8 +393,10 @@ export class TspProxy{
  private inputDecoder=new TextDecoder('utf-8',{ignoreBOM:true})
  private inputBuf=''
  private localInputPending=false
+ private discardLocalInput=false
+ private discardPasteEnd:number|undefined
  private fetchedAt:number|undefined
- constructor(private events:TspEvents,private writeInjected:(s:string)=>void){}
+ constructor(private events:TspEvents,private writeInjected:(s:string)=>void,private identity?:SessionIdentityTracker){}
  output(chunk:Uint8Array):Uint8Array{
   this.outBuf=this.outBuf.length?Buffer.concat([this.outBuf,chunk]):Buffer.from(chunk)
   const out:Buffer[]=[]
@@ -399,6 +404,10 @@ export class TspProxy{
    if(bytes.length){
     this.trackOsc7(bytes)
     out.push(bytes.includes(DA1)?Buffer.from(bytes.toString('latin1').replaceAll(DA1,''),'latin1'):bytes)
+    if(this.identity){
+     this.rawOutput=out
+     try{this.identity.feed(bytes)}finally{this.rawOutput=undefined}
+    }
    }
   }
   for(;;){
@@ -415,6 +424,7 @@ export class TspProxy{
    const end=this.outBuf.indexOf(ST,INPUT_APC.length)
    if(end<0)break
    const frame=this.outBuf.subarray(0,end+2);this.outBuf=this.outBuf.subarray(end+2)
+   this.identity?.feed(frame)
    this.rewriteOutputFrame(frame,out)
   }
   this.inApc=!!this.activeChunk||this.outBuf.length>0
@@ -446,13 +456,13 @@ export class TspProxy{
   if(this.activeChunk&&(this.activeChunk.id!==id||this.activeChunk.verb!==verb)){
    out.push(...this.activeChunk.frames);this.activeChunk=undefined
   }
-  let frames=[frame],payload=frame.subarray(offset,-2)
+  let frames=[frame],payload=frame.subarray(offset,-2),sessionEnded=false
   if(id!==undefined){
    const chunk=this.activeChunk??={id,verb,frames:[],bodies:[]}
    chunk.frames.push(frame);chunk.bodies.push(payload)
    if(more)return
    this.activeChunk=undefined
-   frames=chunk.frames;payload=Buffer.concat(chunk.bodies)
+   frames=chunk.frames;payload=Buffer.concat(chunk.bodies);sessionEnded=!!chunk.sessionEnded
   }
   if(verb!=='f'&&verb!=='o'&&verb!=='x'){out.push(...frames);return}
   try{
@@ -482,7 +492,7 @@ export class TspProxy{
    const assigned=this.nextOutS(childS)
    j.s=assigned
    this.outToChildS.set(assigned,childS)
-   this.trackChildOps(j.ops)
+   if(!sessionEnded)this.trackChildOps(j.ops)
    out.push(Buffer.from(tspOutput('f',j,`orch${assigned}`,this.apcLimit)))
   }catch{out.push(...frames)}
  }
@@ -959,11 +969,57 @@ export class TspProxy{
  }
  private injectOps(ops:any[]){
   if(!ops.length)return
-  if(this.inApc)this.pendingInjectedOps.push(ops)
+  const out=this.activeChunk?undefined:this.rawOutput
+  if((this.inApc||this.activeChunk)&&!out)this.pendingInjectedOps.push(ops)
   else{
    const s=this.nextOutS()
-   this.writeInjected(tspOutput('f',{sf:this.surfaceId,s,ops},`orch${s}`,this.apcLimit))
+   const frame=tspOutput('f',{sf:this.surfaceId,s,ops},`orch${s}`,this.apcLimit)
+   if(out)out.push(Buffer.from(frame))
+   else this.writeInjected(frame)
   }
+ }
+ resetSession(transcript=true){
+  if(transcript&&this.activeChunk)this.activeChunk.sessionEnded=true
+  this.workerRequest=undefined;this.pendingView=undefined;this.pendingExit=false
+  this.workerDrafts.clear();this.workerUndo.clear()
+  this.discardLocalInput=this.localInputPending
+  this.pendingInjectedOps.length=0
+  const ops:any[]=[]
+  this.clearWorkerChat(ops)
+  if(this.workerComposer){
+   ops.push(['del','orch.composer.focus'],['del','orch.worker.line'],['del','orch.worker.bar'])
+   for(const [id,hidden] of this.composerControls)ops.push(['set',id,{hidden}])
+   if(this.composerInputId&&!this.nativeScreens.size)ops.push(['focus',this.composerInputId])
+  }
+  if(this.viewingWorkerId){
+   for(const id of this.mainChildIds)ops.push(['set',id,{hidden:this.hiddenMainIds.has(id)}])
+   if(!transcript)ops.push(...this.receiptVisibilityOps(false))
+  }
+  this.viewingWorkerId=null;this.workerComposer=undefined
+  if(this.tapeOpen)ops.push(['del','orch.overlay.tape'])
+  this.tapeOpen=false;this.peekRef=null;this.trayFocus=0
+  this.previousWorkers=undefined;this.fetchedAt=undefined
+  this.fallbackWorkers.clear();this.rewoundWorkers.clear()
+  for(const agent of this.inlineAgents.values()){
+   if(agent.mounted)ops.push(['del',agent.mounted.id])
+   agent.mounted=undefined
+  }
+  if(transcript){
+   for(const {receipts} of this.wakePrompts.values())for(const receipt of receipts)ops.push(['del',receipt.id])
+   this.wakePrompts.clear();this.inlineAgents.clear();this.toolCandidates.clear();this.userToolRows.clear()
+   this.mainChildIds.clear();this.hiddenMainIds.clear();this.nodeParent.clear();this.mainNodes.clear()
+   this.coordinatorMode=undefined
+   for(const [id] of this.dockNodes){
+    for(let parent:string|undefined=id;parent;parent=this.dockNodes.get(parent)?.parent){
+     if(this.dockNodes.get(parent)?.props.role!=='omp.composer.mode')continue
+     const props=this.dockNodes.get(id)!.props
+     delete props.label;delete props.text;delete props.spans
+     break
+    }
+   }
+  }
+  if(this.composerSeen||this.nativeTrayId)ops.push(...this.trayOps([]))
+  this.injectOps(ops)
  }
  workersUpdated(paneKnown=true){
   const workers=this.events.workers()
@@ -1002,10 +1058,10 @@ export class TspProxy{
    focus:this.trayFocus>0?Math.max(native.focus??0,this.trayFocus):native.focus??null,
   }
  }
- private trayOps(){
+ private trayOps(snapshot=this.events.workers()){
   const elapsedSinceSnapshot=this.fetchedAt===undefined?0:Math.max(0,Date.now()-this.fetchedAt)
-  const workers=this.events.workers().map(w=>isLive(w.status)?{...w,elapsedMs:w.elapsedMs+elapsedSinceSnapshot}:w)
-  const tray=trayNode(workers,this.peekRef,!!this.viewingWorkerId,this.trayFocus)
+  const workers=snapshot.map(w=>isLive(w.status)?{...w,elapsedMs:w.elapsedMs+elapsedSinceSnapshot}:w)
+  const tray=trayNode(workers,this.peekRef,!!this.viewingWorkerId,this.trayFocus,this.events.readOnly?.())
   const ops:any[]=[]
   const previous=this.tray
   const nativeId=this.nativeTrayId
@@ -1106,7 +1162,7 @@ export class TspProxy{
   if(!this.workerRequest)return
   const worker=this.events.workers().find(w=>w.id===this.workerRequest?.id)
   if(!worker)return
-  const ops:any[]=[],composer=workerComposer(worker,this.draft(worker.id))
+  const ops:any[]=[],composer=workerComposer(worker,this.draft(worker.id),this.events.readOnly?.()??false)
   if(this.viewingWorkerId!==worker.id||!this.workerComposer){
    if(this.workerComposer){
     this.clearWorkerChat(ops)
@@ -1127,7 +1183,7 @@ export class TspProxy{
   }else if(this.workerComposer)updateView(ops,this.workerComposer,composer)
   this.workerComposer=composer
   if(this.pendingView&&this.mainSeen!==false){
-   const blocks=workerChatBlocks(this.pendingView)
+   const blocks=workerChatBlocks(this.pendingView,this.events.readOnly?.())
    updateChildren(ops,'main',this.workerChat,blocks)
    this.workerChat=blocks
    this.workerViewIds=blocks.map(node=>node.id)
@@ -1164,7 +1220,7 @@ export class TspProxy{
  }
  private submitWorkerMessage(message:string){
   const id=this.viewingWorkerId,task=message.trim()
-  if(!id||!task)return
+  if(!id||!task||this.events.readOnly?.())return
   const status=this.events.workers().find(w=>w.id===id)?.status
   this.workerUndo.delete(id)
   this.setWorkerDraft('',0,false)
@@ -1174,6 +1230,10 @@ export class TspProxy{
   const id=this.viewingWorkerId
   if(!id||this.workerRequest?.id!==id)return
   key=workerKeyText(key)
+  if(this.events.readOnly?.()){
+   if(key==='\x1b'||key==='\x03')this.exitWorkerChat()
+   return
+  }
   const {text,cursor}=this.draft(id)
   const left=()=>Math.max(0,cursor-((text.codePointAt(cursor-2)??0)>0xffff?2:1))
   const right=()=>Math.min(text.length,cursor+((text.codePointAt(cursor)??0)>0xffff?2:1))
@@ -1208,10 +1268,18 @@ export class TspProxy{
   const workerInput=()=>!this.nativeScreens.size&&!!(this.viewingWorkerId||this.workerRequest)
   let out='',i=0,local=this.localInputPending||workerInput()
   while(i<s.length){
-   const rest=s.slice(i),osc=rest.startsWith(INPUT_OSC)
+   const rest=s.slice(i),osc=rest.startsWith(INPUT_OSC),pasteEnd=this.discardPasteEnd
    if(osc||rest.startsWith(INPUT_APC)){
     const end=rest.indexOf(ST,2),bel=osc?rest.indexOf('\x07',2):-1
     const finish=end>=0&&(bel<0||end<bel)?end:bel
+    if(pasteEnd!==undefined){
+     const esc=rest.indexOf('\x1b',2)
+     if(esc>=0&&esc+1<rest.length&&(finish<0||esc<finish)){
+      this.discardPasteEnd=0
+      i+=esc
+      continue
+     }
+    }
     if(finish<0)break
     const length=finish+(finish===end?2:1)
     const frame=this.rewriteAckFrame(rest.slice(0,length),osc)
@@ -1219,41 +1287,70 @@ export class TspProxy{
      const handled=this.handleInputFrame(frame,osc)
      if(handled!==true)out+=handled||frame
     }
-    local||=workerInput()
+    if(pasteEnd===undefined){
+     this.discardLocalInput=false
+     local||=workerInput()
+    }
     i+=length
-   }else if(rest.length>1&&(INPUT_OSC.startsWith(rest)||INPUT_APC.startsWith(rest)))break
-   else if(!local){
+   }else if((rest.length>1||pasteEnd!==undefined)&&(INPUT_OSC.startsWith(rest)||INPUT_APC.startsWith(rest)))break
+   else if(pasteEnd!==undefined){
+    if(s[i]===PASTE_END[pasteEnd]){
+     i++
+     if(pasteEnd+1===PASTE_END.length){
+      this.discardPasteEnd=undefined
+      this.discardLocalInput=false
+      local=workerInput()
+     }else this.discardPasteEnd=pasteEnd+1
+    }else if(s[i]==='\x1b'){
+     this.discardPasteEnd=1
+     i++
+    }else{
+     this.discardPasteEnd=0
+     const next=s.indexOf('\x1b',i+1)
+     i=next<0?s.length:next
+    }
+   }else if(!local){
     const next=s.indexOf('\x1b',i+1),end=next<0?s.length:next
     out+=s.slice(i,end);i=end
    }else if(rest.startsWith(PASTE_START)){
+    if(this.discardLocalInput){
+     this.discardPasteEnd=0
+     i+=PASTE_START.length
+     continue
+    }
     const end=rest.indexOf(PASTE_END,PASTE_START.length)
     if(end<0)break
     const id=this.viewingWorkerId
-    if(id&&this.workerRequest?.id===id){
+    if(id&&this.workerRequest?.id===id&&!this.events.readOnly?.()){
      const {cursor}=this.draft(id)
      this.editWorkerDraft(cursor,cursor,rest.slice(PASTE_START.length,end))
     }
     i+=end+PASTE_END.length
+    this.discardLocalInput=false
    }else{
     const key=rest.match(/^(?:\x1b\[[0-?]*[ -/]*[@-~]|\x1bO[@-~]|[^\x00-\x1f\x7f]+)/)?.[0]
     if(!key&&/^\x1b(?:\[[0-?]*[ -/]*|O)$/.test(rest))break
-    this.workerKey(key??rest[0])
+    if(!this.discardLocalInput)this.workerKey(key??rest[0])
+    this.discardLocalInput=false
     i+=key?.length??1
    }
   }
   this.inputBuf=s.slice(i)
   this.localInputPending=local&&!!this.inputBuf
+  if(!this.localInputPending)this.discardLocalInput=false
   return Buffer.from(out)
  }
  private rewriteAckFrame(frame:string,osc:boolean){
+  const other=this.discardPasteEnd===undefined?frame:''
   try{
    const start=(osc?INPUT_OSC:INPUT_APC).length
    const verb=frame.slice(start,start+2)
-   if(verb!=='e;'&&verb!=='r;')return frame
+   if(verb!=='e;'&&verb!=='r;')return other
    const prefix=frame.slice(0,start+2),suffix=frame.endsWith(ST)?ST:'\x07'
    const j=JSON.parse(frame.slice(prefix.length,-suffix.length))
-   if(j.r==='hello'&&Number.isSafeInteger(j.apc)&&j.apc>=128)this.apcLimit=Math.min(j.apc,65_536)
-   if((j.ev!=='ack'&&j.r!=='ack')||(j.sf!==undefined&&j.sf!==this.surfaceId))return frame
+   if(other&&j.r==='hello'&&Number.isSafeInteger(j.apc)&&j.apc>=128)this.apcLimit=Math.min(j.apc,65_536)
+   if(j.ev!=='ack'&&j.r!=='ack')return other
+   if(j.sf!==undefined&&j.sf!==this.surfaceId)return frame
    if(!Number.isSafeInteger(j.s)||j.s>this.outS)return ''
    let mapped:number|undefined
    for(const [outS,childS] of this.outToChildS){
@@ -1264,7 +1361,7 @@ export class TspProxy{
    if(mapped===undefined)return ''
    j.s=mapped
    return prefix+JSON.stringify(j)+suffix
-  }catch{return frame}
+  }catch{return other}
  }
  private handleInputFrame(frame:string,osc:boolean){
   try{
@@ -1274,6 +1371,8 @@ export class TspProxy{
    const j=JSON.parse(frame.slice(prefix.length,-suffix.length))
    if(j.ev==='resize'){this.events.resize?.(j.cols,j.rows);return false}
    if(j.sf!==undefined&&j.sf!==this.surfaceId)return false
+   if(['ack','hello','theme','visible','features'].includes(j.ev))return false
+   if(this.discardLocalInput)return true
    const act=String(j.act??j.action??''),id=String(j.id??'')
    if(j.ev==='send'){
     if(this.composerInputId&&typeof j.text==='string'&&(
@@ -1288,7 +1387,7 @@ export class TspProxy{
     return true
    }
    if(['edit','undo'].includes(j.ev)&&(this.viewingWorkerId||id==='orch.worker.input')){
-    if(id==='orch.worker.input'&&this.viewingWorkerId&&this.workerRequest?.id===this.viewingWorkerId){
+    if(id==='orch.worker.input'&&this.viewingWorkerId&&this.workerRequest?.id===this.viewingWorkerId&&!this.events.readOnly?.()){
      if(j.ev==='undo')this.undoWorkerDraft()
      else if(typeof j.text==='string'&&Number.isInteger(j.from)&&Number.isInteger(j.to)&&Number.isInteger(j.cursor)){
       const {text}=this.draft(this.viewingWorkerId)
@@ -1297,7 +1396,6 @@ export class TspProxy{
     }
     return true
    }
-   if(['ack','hello','theme','visible','features'].includes(j.ev))return false
    if(this.surfaceKind==='omp'){
     const {name,value,ref}=actionTarget(act,j)
     const ours=id.startsWith('orch.')||name.startsWith('orch.')
@@ -1316,7 +1414,7 @@ export class TspProxy{
      return !!this.viewingWorkerId&&name==='submit'&&this.dockNodes.has(id)
     }
    }
-   if(/^(orch|tray|fleet)\./.test(act)||act==='agent.steer'||id.startsWith('orch.')){this.dispatch(act,j);return true}
+   if(/^(?:(?:orch|tray|fleet)\.|agent\.steer(?:=|$))/.test(act)||id.startsWith('orch.')){this.dispatch(act,j);return true}
   }catch{}
   return false
  }
@@ -1347,6 +1445,7 @@ export class TspProxy{
  }
  dispatch(act:string,j:any){
   const{name,value:val,ref:id}=actionTarget(act,j)
+  if(this.events.readOnly?.()&&/^(tray\.(stop|kill|dismiss)|agent\.steer|orch\.worker_send)$/.test(name))return
   if(name)this.events.traceAction?.(name,id)
   if(name==='tray.peek'){this.peekRef=id||null;this.refreshTray()}
   else if(name==='tray.open'||name==='tray.thread'||name==='agent.steer')void this.openWorkerChat(id)
@@ -1448,13 +1547,14 @@ export async function runTspWrap(argv:string[]){
  if(stdinRaw.isTTY&&typeof stdinRaw.setRawMode==='function')stdinRaw.setRawMode(true)
  if(typeof stdinRaw.resume==='function')stdinRaw.resume()
  const restoreRaw=()=>{try{if(stdinRaw.isTTY&&typeof stdinRaw.setRawMode==='function')stdinRaw.setRawMode(false)}catch{}}
- const interrupt=()=>{restoreRaw();process.exit(130)}
- process.once('exit',restoreRaw);process.once('SIGINT',interrupt)
+ process.once('exit',restoreRaw)
  const helper=fileURLToPath(new URL(process.platform==='win32'?'./conpty-helper.py':'./pty-helper.py',import.meta.url))
  const py=process.env.TERN_ORCH_PYTHON??(process.platform==='win32'?'python':'python3')
  const pane=process.env.TERN_PANE||process.env.TERN_WINDOW_PANE||''
+ const connection=crypto.randomUUID()
  const shimsDir=resolve(dirname(fileURLToPath(import.meta.url)),'..','shims')
  const childEnv=acpChildEnv(process.env,shimsDir,process.platform,sourceAgent)
+ childEnv.TERN_ORCH_CONNECTION=connection
  if(sourceAgent==='omp'&&!/[/\\]/.test(argv[0])){
   const exe=process.platform==='win32'?'omp.exe':'omp'
   const bundled=process.platform==='win32'&&childEnv.LOCALAPPDATA&&join(childEnv.LOCALAPPDATA,'Tern','omp','bin',exe)
@@ -1468,47 +1568,45 @@ export async function runTspWrap(argv:string[]){
  let resizePort=0;(async()=>{const r=(p.stderr as ReadableStream<Uint8Array>).getReader();const dec=new TextDecoder();let s='';for(;;){const x=await r.read();if(x.done)break;s+=dec.decode(x.value);const m=s.match(/TERN_ORCH_RESIZE_PORT=(\d+)/);if(m)resizePort=Number(m[1]);if(/error|traceback|winerror/i.test(s))debug({event:'stderr',text:s.slice(-4000)})}})().catch(e=>debug({event:'stderr-error',error:String(e)}))
  const udp=createSocket('udp4')
  const sendResize=(cols:number,rows:number)=>{if(resizePort)udp.send(`${cols},${rows}\n`,resizePort,'127.0.0.1')}
- let workers:TrayWorkerSnapshot[]=[];const actions:Record<string,(id?:string)=>void>={}
- let workerView:TspEvents['workerView']
- let sendWorker:TspEvents['sendWorker']
- let reportMode:TspEvents['modeChanged']
- const events:TspEvents={workers:()=>workers,workerView:async id=>workerView?.(id),sendWorker:(id,text,mode)=>sendWorker?.(id,text,mode),action:(a,id)=>void actions[a]?.(id),resize:sendResize,traceAction:(act,id)=>debug({event:'tray-action',act,id}),modeChanged:mode=>reportMode?.(mode)}
- let writer!:ReturnType<typeof createInjectionWriter>;const proxy=new TspProxy(events,s=>writer.writeInjected(s));writer=createInjectionWriter(proxy,s=>process.stdout.write(Buffer.from(s)))
- const stream=new AbortController()
- let reportingMode=Promise.resolve()
- ;(async()=>{let delay=250;while(!stream.signal.aborted){
-  try{
-   const brokerPath=process.env.TERN_ORCH_BROKER??defaultBrokerPath()
-   const info=JSON.parse(await Bun.file(brokerPath).text())
-   workerView=async id=>{
-    try{
-     const result=await fetch(`${info.url}/api/workers/${encodeURIComponent(id)}/view`,{headers:{authorization:`Bearer ${info.token}`},signal:stream.signal})
-     if(result.ok)return await result.json() as WorkerView
-    }catch(e){if(!stream.signal.aborted)debug({event:'worker-view-error',error:String(e)})}
-   }
-   const post=async(path:string,body:any={})=>fetch(info.url+path,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${info.token}`},body:JSON.stringify(body),signal:stream.signal}).catch(()=>{})
-   sendWorker=async(id,task,mode)=>{
-    await post(`/api/workers/${encodeURIComponent(id)}/followup`,{task,mode})
-    proxy.workerDirty(id)
-   }
-   actions['tray.stop']=id=>void post(`/api/workers/${id}/stop`,{close:false})
-   actions['tray.kill']=id=>void post(`/api/workers/${id}/stop`,{close:true})
-   actions['tray.dismiss']=id=>void post(`/api/workers/${id}/dismiss`,{})
-   const r=await fetch(`${info.url}/tray/stream?pane=${encodeURIComponent(pane)}&token=${info.token}`,{signal:stream.signal})
-   if(!r.ok||!r.body)throw new Error('tray stream unavailable')
-   reportMode=mode=>{
-    if(pane)reportingMode=reportingMode.then(async()=>{await post(`/api/panes/${encodeURIComponent(pane)}/mode`,{mode})})
-   }
-   if(proxy.coordinatorMode)reportMode(proxy.coordinatorMode)
-   delay=250;const reader=r.body.getReader();let buf='';const dec=new TextDecoder()
-   while(!stream.signal.aborted){const x=await reader.read();if(x.done)break;buf+=dec.decode(x.value,{stream:true});let i
-    while((i=buf.indexOf('\n'))>=0){const line=buf.slice(0,i);buf=buf.slice(i+1);if(!line.trim())continue;try{const m=JSON.parse(line);if(m.workers){workers=m.workers;proxy.workersUpdated(!!pane)}else if(m.type==='worker_dirty')proxy.workerDirty(m.workerId);else if(m.type==='capture_transcript'&&m.requestId)void post(`/api/panes/${encodeURIComponent(pane)}/transcript`,{request_id:m.requestId,turns:proxy.captureTranscript(),cwd:proxy.currentCwd??process.cwd(),source_agent:sourceAgent})}catch{}}
-   }
-  }catch(e){if(!stream.signal.aborted)debug({event:'broker-loop-error',error:String(e)})}
-  finally{reportMode=undefined}
-  if(!stream.signal.aborted)await new Promise(r=>setTimeout(r,delay).unref());delay=Math.min(delay*2,2000)
- }})()
- const output=(async()=>{for await(const c of p.stdout){writer.beginChild();const out=proxy.output(new Uint8Array(c));const os=out.toString();if(os.includes('_tsp;'))debug({event:'child-tsp',kinds:['_tsp;q','_tsp;o','_tsp;f','_tsp;s'].filter(x=>os.includes(x)),bytes:c.length});process.stdout.write(out);writer.endChild()}})()
+ let workers:TrayWorkerSnapshot[]=[]
+ const events:TspEvents={
+  workers:()=>workers,readOnly:()=>tray.readOnly,
+  workerView:async id=>{
+   const result=await tray.request(`/api/workers/${encodeURIComponent(id)}/view`)
+   if(result)try{return await result.json() as WorkerView}catch{}
+  },
+  sendWorker:async(id,task,mode)=>{
+   if(await tray.request(`/api/workers/${encodeURIComponent(id)}/followup`,{task,mode}))proxy.workerDirty(id)
+  },
+  action:(action,id)=>{
+   if(!id||!workers.some(worker=>worker.id===id))return
+   const base=`/api/workers/${encodeURIComponent(id)}`
+   if(action==='tray.stop'||action==='tray.kill')void tray.request(base+'/stop',{close:action==='tray.kill'})
+   else if(action==='tray.dismiss')void tray.request(base+'/dismiss',{})
+  },
+  resize:sendResize,traceAction:(act,id)=>debug({event:'tray-action',act,id}),
+  modeChanged:mode=>{if(pane)void tray.request(`/api/panes/${encodeURIComponent(pane)}/mode`,{mode},true)}
+ }
+ const identity=sourceAgent&&sourceAgent!=='omp'?new SessionIdentityTracker(sourceAgent,id=>tray.switchTo(id)):undefined
+ const proxy=new TspProxy(events,s=>writer.writeInjected(s),identity)
+ const writer=createInjectionWriter(proxy,s=>process.stdout.write(Buffer.from(s)))
+ const tray=new TraySession({pane,connection,windowKey:process.env.TERN_WINDOW_KEY??'',provider:sourceAgent?.toLowerCase()},
+  ()=>Bun.file(process.env.TERN_ORCH_BROKER??defaultBrokerPath()).json(),
+  ()=>proxy.currentCwd??process.cwd(),
+  transcript=>{workers=[];proxy.resetSession(transcript)},
+  m=>{
+   if(m.workers){workers=m.workers;proxy.workersUpdated(!!pane)}
+   if(m.type==='snapshot'&&proxy.coordinatorMode)events.modeChanged?.(proxy.coordinatorMode)
+   if(m.type==='worker_dirty'&&m.workerId)proxy.workerDirty(m.workerId)
+   if(m.type==='inspect_worker'&&m.workerId)void proxy.openWorkerChat(m.workerId)
+   if(m.type==='capture_transcript'&&m.requestId&&!tray.readOnly)
+    void tray.request(`/api/panes/${encodeURIComponent(pane)}/transcript`,{request_id:m.requestId,turns:proxy.captureTranscript(),cwd:proxy.currentCwd??process.cwd(),source_agent:sourceAgent})
+  },
+  error=>debug({event:'broker-loop-error',error:String(error)}))
+ const interrupt=()=>{restoreRaw();void tray.close(p.exitCode!==null).finally(()=>process.exit(130))}
+ process.once('SIGINT',interrupt)
+ tray.start()
+ const output=(async()=>{for await(const c of p.stdout){writer.beginChild();const out=proxy.output(c);const os=out.toString();if(os.includes('_tsp;'))debug({event:'child-tsp',kinds:['_tsp;q','_tsp;o','_tsp;f','_tsp;s'].filter(x=>os.includes(x)),bytes:c.length});process.stdout.write(out);writer.endChild()}})()
  const forwardInput=(c:Uint8Array)=>{
   const inp=proxy.input(new Uint8Array(c));const is=inp.toString()
   if(is.includes('877')||is.includes('_tsp;'))debug({event:'host-input',bytes:inp.length,hello:is.includes('hello')})
@@ -1521,10 +1619,10 @@ export async function runTspWrap(argv:string[]){
  }finally{
   process.stdin.off('data',forwardInput)
   process.stdin.pause()
-  stream.abort()
   udp.close()
   restoreRaw()
   process.off('exit',restoreRaw)
   process.off('SIGINT',interrupt)
+  await tray.close(p.exitCode!==null)
  }
 }

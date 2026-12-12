@@ -2,17 +2,17 @@ import {afterEach,expect,test} from 'bun:test'
 import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {Broker} from '../src/broker'
+import {Broker,type RuntimeFactory} from '../src/broker'
 import {buildHandoffPacket,parseHandoffHeader,quoteSlashCommands,selectHandoffTurns} from '../src/handoff'
 import {callTool} from '../src/mcp-server'
 import {apc,TspProxy} from '../src/tsp-proxy'
-import type {HandoffTurn} from '../src/types'
+import type {CoordinatorBinding,DispatchRecord,HandoffTurn} from '../src/types'
 
 let dir:string|undefined,broker:Broker|undefined
-const readers:ReadableStreamDefaultReader<Uint8Array>[]=[]
+const readers:ReadableStreamDefaultReader<string>[]=[]
 afterEach(async()=>{
  try{
-  await Promise.all(readers.splice(0).map(reader=>reader.cancel()))
+  await Promise.allSettled(readers.splice(0).map(reader=>reader.cancel()))
  }finally{
   try{await broker?.stop()}finally{
    if(dir)rmSync(dir,{recursive:true,force:true})
@@ -22,25 +22,33 @@ afterEach(async()=>{
  }
 })
 function dataDir(){return dir??=mkdtempSync(join(tmpdir(),'orch-handoff-'))}
-async function setup(){
+async function setup(runtimeFactory:RuntimeFactory=()=>({async start(){},async stop(){}}),targetAgent='handoff-test'){
  const data=dataDir(),settingsPath=join(data,'settings.json')
- writeFileSync(settingsPath,JSON.stringify({agents:{custom:[{id:'handoff-test',command:process.execPath}]}}))
- broker=new Broker({dataDir:data,settingsPath,quietGraceMs:1,runtimeFactory:()=>({async start(){},async stop(){}})})
+ writeFileSync(settingsPath,JSON.stringify({agents:{custom:[{id:targetAgent,command:process.execPath}]}}))
+ broker=new Broker({dataDir:data,settingsPath,quietGraceMs:1,runtimeFactory})
  return broker.start()
 }
-function request(b:Broker,path:string,payload?:unknown){
- return b.fetch(new Request(b.url+path,{method:payload===undefined?'GET':'POST',headers:{authorization:`Bearer ${b.token}`},body:payload===undefined?undefined:JSON.stringify(payload)}))
+function request(b:Broker,path:string,payload?:unknown,signal?:AbortSignal){
+ return fetch(b.url+path,{method:payload===undefined?'GET':'POST',headers:{authorization:`Bearer ${b.token}`,'content-type':'application/json'},body:payload===undefined?undefined:JSON.stringify(payload),signal})
 }
 async function subscribe(b:Broker,path:string){
- const response=await request(b,path),reader=response.body!.getReader()
+ const response=await request(b,path,undefined,AbortSignal.timeout(6000))
+ expect(response.ok).toBe(true)
+ const reader=response.body!.pipeThrough(new TextDecoderStream()).getReader()
  readers.push(reader)
- const decoder=new TextDecoder()
+ let buffer=''
  const next=async(type:string)=>{
   while(true){
+   const end=buffer.indexOf('\n')
+   if(end>=0){
+    const event=JSON.parse(buffer.slice(0,end))
+    buffer=buffer.slice(end+1)
+    if(event.type===type)return event
+    continue
+   }
    const {value,done}=await reader.read()
    if(done)throw new Error(`Stream ended before ${type}`)
-   const event=JSON.parse(decoder.decode(value))
-   if(event.type===type)return event
+   buffer+=value
   }
  }
  await next('snapshot')
@@ -178,6 +186,85 @@ test('falls back to the window transcript, transfers live workers and reroutes w
  expect(b.store.worker(running.worker_id)).toMatchObject({status:'done',pane:'target',windowKey:'destination'})
  expect(b.store.pendingWakes('origin')).toEqual([])
 })
+
+test('managed handoff merges workers into the launched session and routes later turns only there',async()=>{
+ type Turn={dispatch:DispatchRecord;release:()=>void}
+ const turns=new Map<string,Turn[]>(),targetAgent='codex'
+ const followupTurn=Promise.withResolvers<DispatchRecord>()
+ const b=await setup(worker=>{
+  const history:Turn[]=[]
+  turns.set(worker.id,history)
+  return{
+   start(dispatch){
+    const {promise,resolve}=Promise.withResolvers<void>()
+    history.push({dispatch,release:resolve})
+    if(dispatch.followUpOf)followupTurn.resolve(dispatch)
+    return promise
+   },
+   async stop(){for(const turn of history)turn.release()},
+  }
+ },targetAgent)
+ const attach=async(pane:string,windowKey:string,connection:string,provider:string,sessionId?:string):Promise<CoordinatorBinding>=>{
+  const response=await request(b,'/api/coordinators/attach',{pane,windowKey,connection,provider,sessionId,cwd:dir})
+  expect(response.ok).toBe(true)
+  return response.json()
+ }
+ const source=await attach('managed-source','origin',crypto.randomUUID(),'agy','source-chat')
+ const sourceWindow=await subscribe(b,`/window/stream?windowKey=${source.windowKey}`)
+ const targetWindow=await subscribe(b,'/window/stream?windowKey=destination')
+ const sourceTray=await subscribe(b,`/tray/stream?${new URLSearchParams({pane:source.pane,windowKey:source.windowKey,connection:source.connection,generation:String(source.generation)})}`)
+ const brokerPath=join(dir!,'broker.json')
+ const env=({pane,windowKey,connection}:CoordinatorBinding)=>({TERN_ORCH_BROKER:brokerPath,TERN_PANE:pane,TERN_WINDOW_KEY:windowKey,TERN_ORCH_CONNECTION:connection})
+ const delegate=(binding:CoordinatorBinding,task:string)=>callTool('delegate_task',{task,agent:'agy',cwd:dir},env(binding))
+ const report=async(worker_id:string,dispatch_id:string,summary:string)=>{
+  expect(await callTool('report_done',{dispatch_id,outcome:'done',subject:'Complete',summary},{TERN_ORCH_BROKER:brokerPath,TERN_ORCH_WORKER_ID:worker_id})).toMatchObject({ok:true})
+  turns.get(worker_id)!.find(turn=>turn.dispatch.id===dispatch_id)!.release()
+ }
+ const listed=async(binding:CoordinatorBinding)=>(await callTool('list_agents',{agent:'agy'},env(binding))).workers.map((worker:{id:string})=>worker.id).sort()
+
+ const settled=await delegate(source,'Review complete'),moved=await delegate(source,'Review still in progress')
+ await report(settled.worker_id,settled.dispatch_id,'Completed before handoff')
+ const oldWake=(await sourceWindow('wake_coordinator')).wake
+ expect(oldWake).toMatchObject({workerId:settled.worker_id,coordinatorId:source.id,generation:source.generation})
+
+ const pending=callTool('handoff_session',{agent:targetAgent,next_step:'Complete the remaining review'},env(source))
+ void pending.catch(()=>{})
+ const capture=await sourceTray('capture_transcript')
+ expect((await request(b,`/api/panes/${source.pane}/transcript`,{request_id:capture.requestId,turns:[{role:'user',text:'Review this change'}],cwd:dir,source_agent:'agy'})).ok).toBe(true)
+ const launch=await sourceWindow('launch_handoff')
+ expect(launch.handoff.prompt).toContain('Review this change')
+ const target=await attach('managed-target','destination',crypto.randomUUID(),targetAgent)
+ const existing=await delegate(target,'Work already in the destination')
+ expect(await listed(target)).toEqual([existing.worker_id])
+ expect((await answerLaunch(b,launch,target.pane,target.windowKey)).ok).toBe(true)
+ const receipt=await pending
+ expect(receipt).toMatchObject({launched:true,target_pane:target.pane})
+ expect(receipt.workers_transferred.sort()).toEqual([settled.worker_id,moved.worker_id].sort())
+ expect((await sourceWindow('cancel_wake')).wake).toMatchObject({id:oldWake.id,pane:source.pane})
+ const movedWake=(await targetWindow('wake_coordinator')).wake
+ expect(movedWake).toMatchObject({id:oldWake.id,pane:target.pane,coordinatorId:target.id,generation:target.generation})
+
+ const verified=await attach(target.pane,target.windowKey,target.connection,targetAgent,'launched-chat')
+ expect(verified).toMatchObject({id:target.id,sessionId:'launched-chat'})
+ const replay=(await targetWindow('wake_coordinator')).wake
+ expect(replay).toMatchObject({id:oldWake.id,pane:verified.pane,coordinatorId:verified.id,generation:verified.generation})
+ expect(await listed(verified)).toEqual([settled.worker_id,moved.worker_id,existing.worker_id].sort())
+ expect(await listed(source)).toEqual([])
+ await expect(callTool('read_worker',{worker_id:settled.worker_id},env(source))).rejects.toThrow()
+ await expect(callTool('send_to_worker',{worker_id:moved.worker_id,task:'Late source update'},env(source))).rejects.toThrow()
+
+ const followup=await callTool('send_to_worker',{worker_id:moved.worker_id,task:'Review the next revision'},env(verified))
+ expect(followup).toMatchObject({delivery:'queued',queued_count:1})
+ await report(moved.worker_id,moved.dispatch_id,'First review completed after transfer')
+ const next=await followupTurn.promise
+ expect(next).toMatchObject({workerId:moved.worker_id,task:'Review the next revision',followUpOf:moved.dispatch_id})
+ await report(moved.worker_id,next.id,'Next revision reviewed in the destination')
+ expect((await targetWindow('wake_coordinator')).wake).toMatchObject({workerId:moved.worker_id,pane:verified.pane,coordinatorId:verified.id,generation:verified.generation,text:expect.stringContaining('Next revision reviewed')})
+ expect(await callTool('read_worker',{worker_id:moved.worker_id},env(verified))).toMatchObject({summary:'Next revision reviewed in the destination'})
+ const sourceOnly=await delegate(source,'Work started after handoff')
+ await report(sourceOnly.worker_id,sourceOnly.dispatch_id,'Original conversation only')
+ expect((await sourceWindow('wake_coordinator')).wake).toMatchObject({workerId:sourceOnly.worker_id,pane:source.pane,coordinatorId:source.id})
+},8000)
 
 test('captures chronological TSP text and tools and substitutes a collapsed handoff card',()=>{
  const opts={dataDir:dataDir(),cwd:process.cwd(),sourceAgent:'agy',targetAgent:'codex',workers:[],transferWorkers:false}

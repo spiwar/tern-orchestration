@@ -1,0 +1,236 @@
+import {afterEach,expect,test,vi} from 'bun:test'
+import {mkdtempSync,rmSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {Broker} from '../src/broker'
+import {Store} from '../src/db'
+import type {CoordinatorBinding,WakeRecord} from '../src/types'
+
+type Event={type:string;wake?:WakeRecord&{generation?:number};worker?:{id:string}}
+const launch={pane:'pane-a',windowKey:'window-a',connection:'launch-a',provider:'codex',sessionId:'A',cwd:'.'}
+const duplicate={...launch,pane:'pane-b',windowKey:'window-b',connection:'launch-b'}
+let broker:Broker|undefined,dir:string|undefined
+
+afterEach(async()=>{
+ await broker?.stop();broker=undefined
+ if(dir){rmSync(dir,{recursive:true,force:true});dir=undefined}
+})
+
+function setup(){
+ dir=mkdtempSync(join(tmpdir(),'tern-session-router-'))
+ return broker=new Broker({dataDir:dir,token:'router-test-token'},new Store())
+}
+function request(path:string,body?:unknown,headers:HeadersInit={}){
+ return new Request('http://localhost'+path,{method:body===undefined?'GET':'POST',headers,body:body===undefined?undefined:JSON.stringify(body)})
+}
+function api(b:Broker,path:string,body?:unknown){
+ return b.fetch(request('/api/coordinators/'+path,body,{authorization:`Bearer ${b.token}`,'content-type':'application/json'}))
+}
+function actor(binding:CoordinatorBinding,stamp=true){
+ const headers:Record<string,string>={'x-tern-pane':binding.pane,'x-tern-connection':binding.connection}
+ if(stamp)headers['x-tern-generation']=String(binding.generation)
+ return request('/api/workers',undefined,headers)
+}
+function record(subs:Broker['winSubs'],key:string){
+ const events:Event[]=[]
+ subs.set(key,new Set([x=>events.push(x)]))
+ return events
+}
+
+test('authenticated routes fence a replaced launch and scope workers to its current session',async()=>{
+ const b=setup(),s=b.sessions
+ expect((await b.fetch(request('/api/coordinators/attach',launch))).status).toBe(401)
+ const attached=await api(b,'attach',launch)
+ expect(attached.status).toBe(200)
+ const first=await attached.json() as CoordinatorBinding
+ expect(await (await api(b,'current?pane=pane-a&connection=launch-a')).json()).toEqual(first)
+ expect(await (await api(b,'attach',launch)).json()).toEqual(first)
+ expect((await api(b,'attach',{...duplicate,takeover:true})).status).toBe(403)
+ const protectedWorker=b.store.createWorker({...launch,task:'owned',coordinatorId:first.id})
+ const legacy=b.store.createWorker({...launch,task:'legacy'})
+ expect(s.current(actor(first),true)).toEqual(first)
+ expect(s.current(request('/api/workers'),false)).toBeUndefined()
+ expect(()=>s.guardWorker(undefined,protectedWorker.id)).toThrow('another coordinator')
+ expect(()=>s.guardWorker(first,legacy.id)).toThrow('another coordinator')
+ s.guardWorker(undefined,legacy.id)
+ s.guardWorker(first,protectedWorker.id)
+ expect(()=>s.current(request('/tray/stream?pane=pane-b&connection=launch-a',undefined,actor(first).headers),false)).toThrow('conflicting coordinator pane')
+ expect(()=>s.current(request('/tray/stream?pane=pane-a&connection=launch-a&generation=1e3'),false)).toThrow('invalid coordinator generation')
+ b.paneModes.set(first.pane,'ask')
+ const fork=s.attach({...launch,sessionId:'B'})
+ expect(b.paneModes.has(first.pane)).toBe(false)
+ expect(s.current(actor(first,false),true)?.id).toBe(fork.id)
+ expect(()=>s.current(actor(first),true)).toThrow('stale coordinator attachment')
+ expect(()=>s.guardWorker(fork,protectedWorker.id)).toThrow('another coordinator')
+ expect(await (await api(b,'detach',{...first,retire:true})).json()).toEqual({ok:false})
+ const late=request('/api/coordinators/attach',launch,{authorization:`Bearer ${b.token}`,'x-tern-generation':String(first.generation)})
+ expect((await b.fetch(late)).status).toBe(409)
+ const replacementInput={...launch,sessionId:'C',connection:'replacement'}
+ const replacement=s.attach(replacementInput)
+ expect((await api(b,'current?pane=pane-a&connection=launch-a')).status).toBe(404)
+ expect((await api(b,'attach',launch)).status).toBe(409)
+ expect(s.current(actor(replacement),true)).toEqual(replacement)
+ expect(await (await api(b,'detach',replacement)).json()).toEqual({ok:true})
+ const resumed=s.attach(replacementInput)
+ expect(resumed.id).toBe(replacement.id)
+ expect(await (await api(b,'detach',{...replacement,retire:true})).json()).toEqual({ok:false})
+ expect(await (await api(b,'detach',{...resumed,retire:true})).json()).toEqual({ok:true})
+ expect((await api(b,'attach',replacementInput)).status).toBe(409)
+})
+
+test('provisional-only wrapped omp attach cannot overwrite an extension registration',async()=>{
+ const b=setup(),input={...launch,provider:'omp'}
+ const exact=b.sessions.attach(input)
+ const requestBody={...input,sessionId:undefined,provisionalOnly:true}
+ expect(await (await api(b,'attach',requestBody)).json()).toEqual(exact)
+ expect((await api(b,'attach',{...requestBody,connection:'other-launch'})).status).toBe(409)
+ expect(b.coordinators.current(input.pane)).toEqual(exact)
+})
+
+test('duplicate viewers read without receiving mail, and takeover fences both old generations',async()=>{
+ const b=setup(),s=b.sessions,oldWindow=record(b.winSubs,launch.windowKey),newWindow=record(b.winSubs,duplicate.windowKey)
+ const owner=s.attach(launch),view=s.attach(duplicate)
+ const worker=b.store.createWorker({...launch,coordinatorId:owner.id,task:'owned by the session'})
+ expect(view).toMatchObject({id:owner.id,readOnly:true})
+ expect(s.viewers(owner.id)).toEqual([owner,view])
+ expect(s.current(actor(view),false)).toEqual(view)
+ s.guardWorker(view,worker.id)
+ expect(()=>s.current(actor(view),true)).toThrow('read-only')
+ const wake=b.queueWake(owner.pane,'wake_coordinator','do not deliver to both windows',worker.id)
+ s.wake(wake)
+ expect(oldWindow.filter(e=>e.type==='wake_coordinator')).toMatchObject([{wake:{id:wake.id,generation:owner.generation}}])
+ expect(newWindow.filter(e=>e.type==='wake_coordinator')).toEqual([])
+ const taken=s.attach({...view,takeover:true})
+ expect(oldWindow.filter(e=>e.type==='cancel_wake')).toMatchObject([{wake:{id:wake.id,pane:owner.pane,generation:owner.generation}}])
+ expect(newWindow.filter(e=>e.type==='wake_coordinator')).toMatchObject([{wake:{id:wake.id,pane:taken.pane,generation:taken.generation}}])
+ expect(await (await api(b,'validate',{pane:owner.pane,coordinatorId:owner.id,generation:owner.generation})).json()).toEqual({ok:false})
+ expect(await (await api(b,'validate',{pane:taken.pane,coordinatorId:taken.id,generation:taken.generation})).json()).toEqual({ok:true})
+ expect(()=>s.current(actor(owner),true)).toThrow('stale coordinator attachment')
+ expect(()=>s.current(actor(view),true)).toThrow('stale coordinator attachment')
+ expect(s.detach(taken)).toBe(true)
+ expect(s.attach(launch).readOnly).toBe(true)
+})
+
+test('pane switch cancels pending mail and redrives only pending messages to a verified reconnect',()=>{
+ const b=setup(),s=b.sessions,windowEvents=record(b.winSubs,launch.windowKey)
+ const owner=s.attach(launch)
+ const worker=b.store.createWorker({...launch,coordinatorId:owner.id,task:'owned by A'})
+ const dispatch=b.store.createDispatch({workerId:worker.id,task:worker.task})
+ const pending=b.queueWake(owner.pane,'wake_coordinator','previously offered',worker.id)
+ const seen=b.queueWake(owner.pane,'wake_coordinator','already seen',worker.id)
+ b.store.markWakeForCoordinator(owner.id,seen.id,'delivered')
+ windowEvents.length=0
+ const fork=s.attach({...launch,sessionId:'fork'})
+ expect(windowEvents.filter(e=>e.wake)).toMatchObject([{type:'cancel_wake',wake:{id:pending.id,generation:owner.generation}}])
+ const deferred=b.queueWake(owner.pane,'wake_coordinator','finished while detached',worker.id)
+ const question=b.store.question({workerId:worker.id,dispatchId:dispatch.id,kind:'question',question:'Which branch?',options:['main','topic']})
+ expect(windowEvents.some(e=>e.type==='wake_coordinator')).toBe(false)
+ const reopened=s.attach({...duplicate,windowKey:launch.windowKey})
+ expect(reopened.id).toBe(owner.id)
+ expect(s.stamped(pending).generation).toBeUndefined()
+ expect(s.current(actor(fork),true)).toEqual(fork)
+ const redriven=windowEvents.filter(e=>e.type==='wake_coordinator')
+ expect(redriven.slice(0,2)).toMatchObject([pending,deferred].map(({id})=>({wake:{id,pane:reopened.pane,generation:reopened.generation}})))
+ expect(redriven[2]?.wake?.text).toContain(`Use reply_to_worker("${question.id}", answer).`)
+ expect(redriven).toHaveLength(3)
+ s.attach({...duplicate,windowKey:launch.windowKey})
+ s.wake(pending)
+ s.wake(seen)
+ expect(windowEvents.filter(e=>e.type==='wake_coordinator')).toEqual(redriven)
+})
+
+test('moving the same pane to a different window revokes the prior window delivery route',async()=>{
+ const b=setup(),s=b.sessions,oldWindow=record(b.winSubs,launch.windowKey),newWindow=record(b.winSubs,duplicate.windowKey)
+ const old=s.attach(launch),worker=b.store.createWorker({...launch,task:'moving',coordinatorId:old.id})
+ const wake=b.queueWake(old.pane,'wake_coordinator','moving with worker',worker.id)
+ const moved=s.attach({...launch,windowKey:duplicate.windowKey})
+ expect(oldWindow.filter(e=>e.type==='cancel_wake')).toMatchObject([{wake:{id:wake.id,generation:old.generation}}])
+ expect(newWindow.filter(e=>e.type==='wake_coordinator')).toMatchObject([{wake:{id:wake.id,windowKey:moved.windowKey,generation:moved.generation}}])
+ const lookup={pane:moved.pane,coordinatorId:moved.id,generation:moved.generation}
+ expect(await (await api(b,'validate',{...lookup,windowKey:old.windowKey})).json()).toEqual({ok:false})
+ expect(await (await api(b,'validate',{...lookup,windowKey:moved.windowKey})).json()).toEqual({ok:true})
+})
+
+test('native mail waits for its direct stream and does not also go to the window',()=>{
+ const b=setup(),s=b.sessions,windowEvents=record(b.winSubs,launch.windowKey),direct=record(b.ompSubs,launch.pane)
+ const binding=s.attach({...launch,provider:'omp'})
+ const worker=b.store.createWorker({...launch,task:'native worker',coordinatorId:binding.id})
+ const initial=b.queueWake(binding.pane,'wake_coordinator','snapshot only',worker.id)
+ expect(direct.filter(e=>e.type==='wake_coordinator')).toEqual([])
+ const disconnect=s.watch(binding,'omp')
+ expect(s.stamped(initial).generation).toBe(binding.generation)
+ s.wake(initial)
+ const live=b.queueWake(binding.pane,'wake_coordinator','direct only',worker.id)
+ expect(direct.filter(e=>e.type==='wake_coordinator')).toMatchObject([{wake:{id:live.id,generation:binding.generation},worker:{id:worker.id}}])
+ expect(windowEvents.filter(e=>e.type==='wake_coordinator')).toEqual([])
+ disconnect()
+ expect(s.current(actor(binding),true)).toEqual(binding)
+})
+
+test('handoff waits on the launched pane, rejects unrelated launches, and cancels on shutdown',async()=>{
+ const b=setup(),s=b.sessions
+ const waiting=s.waitForTarget(launch.pane,' CODEX ')
+ const wrong=s.waitForTarget(duplicate.pane,'codex').catch((error:unknown)=>error)
+ s.attach({...duplicate,provider:'claude'})
+ const candidate=s.attach({...launch,sessionId:undefined})
+ expect(await waiting).toEqual(candidate)
+ expect(await s.waitForTarget(launch.pane,'codex')).toEqual(candidate)
+ expect(s.attach(launch)).toMatchObject({id:candidate.id,sessionId:launch.sessionId})
+ const rejected=await wrong
+ expect(rejected).toBeInstanceOf(Error)
+ expect(rejected).toHaveProperty('message','handoff target is not the expected coordinator controller')
+ const pending=s.waitForTarget('missing','codex').catch((error:unknown)=>error)
+ s.close()
+ const closed=await pending
+ expect(closed).toBeInstanceOf(Error)
+ expect(closed).toHaveProperty('message','broker stopped')
+})
+
+test('transfer validates its selection atomically and briefs only explicit attach',()=>{
+ const b=setup(),s=b.sessions,old=record(b.winSubs,launch.windowKey),next=record(b.winSubs,duplicate.windowKey)
+ const source=s.attach(launch),target=s.attach({...duplicate,sessionId:'target'})
+ const selected=b.store.createWorker({...launch,task:'selected',name:'Selected',coordinatorId:source.id})
+ const siblings=b.store.createWorker({...launch,task:'Review the remaining changes',name:'Reviewer',status:'running',coordinatorId:source.id})
+ const existing=b.store.createWorker({...duplicate,task:'already there',coordinatorId:target.id})
+ const one=b.queueWake(source.pane,'wake_coordinator','selected result',selected.id)
+ const two=b.queueWake(source.pane,'wake_coordinator','other result',siblings.id)
+ expect(()=>s.transfer(source.id,target.id,false,[selected.id,existing.id])).toThrow('no longer belongs')
+ expect(b.store.worker(selected.id)?.coordinatorId).toBe(source.id)
+ expect(s.transfer(source.id,target.id,false,[selected.id])).toEqual([selected.id])
+ expect(old.filter(e=>e.type==='cancel_wake')).toMatchObject([{wake:{id:one.id,generation:source.generation}}])
+ expect(next.filter(e=>e.type==='wake_coordinator')).toMatchObject([{wake:{id:one.id,coordinatorId:target.id,generation:target.generation}}])
+ expect(b.store.pendingWakesForCoordinator(source.id)).toMatchObject([{id:two.id}])
+ expect(b.store.worker(siblings.id)?.coordinatorId).toBe(source.id)
+ expect(b.store.worker(existing.id)?.coordinatorId).toBe(target.id)
+ expect(s.detach(source)).toBe(true)
+ expect(s.transfer(source.id,target.id,true)).toEqual([siblings.id])
+ expect(()=>s.transfer(source.id,target.id,true)).toThrow('no work left to attach')
+ const deliveries=next.filter(e=>e.type==='wake_coordinator')
+ expect(deliveries).toMatchObject([
+  {wake:{id:one.id}},{wake:{id:two.id}},{wake:{coordinatorId:target.id,workerId:siblings.id}},
+ ])
+ const brief=deliveries[2]?.wake?.text
+ expect(brief).toContain('Attached 1 worker:')
+ expect(brief).toContain(`${siblings.id} (running, Reviewer): Review the remaining changes`)
+ expect(brief).toContain('list_agents')
+})
+
+test('grace expiry detaches only after both streams close and ignores a replaced launch',()=>{
+ vi.useFakeTimers()
+ try{
+  const b=setup(),s=b.sessions,detached=b.coordinators
+  const owner=s.attach(launch),other=s.attach({...duplicate,sessionId:'other'})
+  const stopTray=s.watch(owner,'tray'),stopOmp=s.watch(owner,'omp'),stopOther=s.watch(other,'tray')
+  stopTray()
+  vi.runOnlyPendingTimers()
+  expect(s.current(actor(owner),true)).toEqual(owner)
+  stopOmp()
+  stopOther()
+  const replacement=s.attach({...duplicate,sessionId:'replacement',connection:'new-launch'})
+  s.watch(replacement,'tray')
+  expect(s.current(actor(owner),true)).toEqual(owner)
+  vi.runOnlyPendingTimers()
+  expect(detached.current(owner.pane)).toBeUndefined()
+  expect(s.current(actor(replacement),true)).toEqual(replacement)
+ }finally{vi.useRealTimers()}
+})

@@ -92,7 +92,7 @@ async function stream(broker:Broker,path:string){
  }
 }
 
-function mockPi(cwd:string){
+function mockPi(cwd:string,sessionManager?:{getSessionFile():string|undefined;getSessionId():string}){
  const handlers=new Map<string,Function>()
  const tools=new Map<string,any>()
  const renderers=new Map<string,Function>()
@@ -102,7 +102,7 @@ function mockPi(cwd:string){
  const widgetPlacements:string[]=[]
  const notices:string[]=[]
  const context={
-  cwd,isIdle:()=>true,ui:{
+  cwd,sessionManager,isIdle:()=>true,ui:{
    setWidget(id:string,lines:string[]|undefined,options:{placement:string}){
     expect(id).toBe('tern-orchestration'); widgets.push(lines);widgetPlacements.push(options.placement)
    },
@@ -125,7 +125,7 @@ function mockPi(cwd:string){
   sendMessage:(message:any,options:any)=>messages.push({message,options}),
  }
  extension(pi)
- cleanups.push(()=>{handlers.get('session_shutdown')?.()})
+ cleanups.push(()=>handlers.get('session_shutdown')?.({},context))
  return {
   handlers,tools,renderers,commands,messages,widgets,widgetPlacements,notices,context,
   start:()=>handlers.get('session_start')?.({},context),
@@ -277,6 +277,85 @@ test('extension replays snapshot wakes once and disconnects on shutdown',async()
  mock.handlers.get('session_shutdown')?.()
  await eventually(()=>!broker.ompSubs.get('pane')?.size)
  expect(mock.widgets.at(-1)).toBeUndefined()
+})
+
+test('native session switches isolate tools and queued receipts',async()=>{
+ const {broker,dir}=await setup()
+ const pane='switch-pane',firstFile=join(dir,'first.jsonl'),forkFile=join(dir,'fork.jsonl')
+ let file:string|undefined=firstFile
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:pane,TERN_WINDOW_KEY:'window',TERN_ORCH_TSP_WRAPPED:undefined,TERN_ORCH_CONNECTION:'inherited'})
+ const mock=mockPi(dir,{getSessionFile:()=>file,getSessionId:()=>'in-memory-session'})
+ mock.start()
+ const first=(await mock.call('delegate_task',{name:'First',task:'Review first'})).details.worker_id
+ const original=broker.coordinators.current(pane)!
+ expect(original).toMatchObject({provider:'omp',sessionId:firstFile,readOnly:false})
+ expect(original.connection).not.toBe('inherited')
+ expect(broker.store.worker(first)?.coordinatorId).toBe(original.id)
+ await eventually(()=>mock.widgets.at(-1)?.[0]?.startsWith('First ·'))
+
+ const release=Promise.withResolvers<void>()
+ cleanups.push(()=>release.resolve())
+ const handle=broker.sessions.handle.bind(broker.sessions)
+ let validating=false
+ broker.sessions.handle=async(req,path)=>{
+  const response=await handle(req,path)
+  if(!validating&&path==='/api/coordinators/validate'){
+   validating=true
+   await release.promise
+  }
+  return response
+ }
+ const pending=broker.queueWake(pane,'wake_coordinator','Only for the first conversation',first)
+ await eventually(()=>validating)
+ file=undefined
+ mock.handlers.get('session_switch')?.({reason:'new'},mock.context)
+ expect(mock.widgets.at(-1)).toBeUndefined()
+ expect((await mock.call('list_agents',{})).details.workers).toEqual([])
+ const current=broker.coordinators.current(pane)!
+ expect(current).toMatchObject({sessionId:'in-memory-session',connection:original.connection})
+ expect(current.id).not.toBe(original.id)
+ release.resolve()
+ await expect(mock.call('read_worker',{worker_id:first})).rejects.toThrow()
+
+ const second=(await mock.call('delegate_task',{name:'Second',task:'Review second'})).details.worker_id
+ const fresh=broker.queueWake(pane,'wake_coordinator','Only for the second conversation',second)
+ const receipt=await eventually(()=>mock.messages[0])
+ expect(receipt.message.details.wake).toMatchObject({id:fresh.id,coordinatorId:current.id,generation:current.generation})
+ expect(broker.store.pendingWakesForCoordinator(original.id)).toMatchObject([{id:pending.id}])
+
+ file=forkFile
+ mock.handlers.get('session_fork')?.({},mock.context)
+ expect((await mock.call('list_agents',{})).details.workers).toEqual([])
+ expect(broker.coordinators.current(pane)).toMatchObject({sessionId:forkFile,connection:original.connection})
+ await mock.handlers.get('session_shutdown')?.({},mock.context)
+ expect(broker.coordinators.current(pane)).toBeUndefined()
+})
+
+test('managed wrapped receipts remain compact and acknowledge replay without another turn',async()=>{
+ const {broker,dir}=await setup()
+ const pane='wrapped-managed',connection='shared-launch'
+ const file=join(dir,'session.jsonl')
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:pane,TERN_WINDOW_KEY:'window',TERN_ORCH_TSP_WRAPPED:'1',TERN_ORCH_CONNECTION:connection})
+ const mock=mockPi(dir,{getSessionFile:()=>file,getSessionId:()=>'unused'})
+ mock.start()
+ await eventually(()=>broker.ompSubs.get(pane)?.size||undefined)
+ const binding=broker.coordinators.current(pane)!
+ expect(binding).toMatchObject({connection,sessionId:file})
+ const {worker_id,dispatch_id}=(await mock.call('delegate_task',{task:'Review',model:'test-model'})).details
+ broker.reportDone(worker_id,dispatch_id,{outcome:'done',subject:'Reviewed',summary:'Review complete'})
+ const {message,options}=await eventually(()=>mock.messages[0])
+ expect(message.details.wake).toMatchObject({coordinatorId:binding.id,generation:binding.generation})
+ expect(options).toEqual({triggerTurn:true,deliverAs:'followUp'})
+ const rendered=mock.renderers.get('tern-orch-receipt')!(message)
+ expect(rendered.isTranscriptBlockCompact()).toBe(true)
+ expect(rendered.render(100)[0]).toStartWith(`[tern-orch-receipt] Worker ${worker_id} done`)
+ await eventually(()=>broker.store.pendingWakesForCoordinator(binding.id).length===0)
+
+ const {wake,worker}=message.details
+ broker.store.db.run("UPDATE wakes SET status='pending' WHERE id=?",[wake.id])
+ broker.emitMap(broker.ompSubs,pane,{type:'wake_coordinator',wake,worker})
+ await eventually(()=>broker.store.pendingWakesForCoordinator(binding.id).length===0)
+ expect(mock.messages).toHaveLength(1)
 })
 
 test('install and uninstall manage the companion in the selected omp directory',async()=>{

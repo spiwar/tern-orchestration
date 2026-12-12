@@ -229,6 +229,62 @@ test('idle cleanup waits for completion and leaves the worker available for foll
  expect(b.store.activeDispatchFor(worker_id)?.followUpOf).toBe(dispatch_id)
 })
 
+test('an HTTP worker question survives restart and delivers its answer without replaying the interrupted turn',async()=>{
+ const {b,dataDir,worker_id,dispatch_id}=await setup()
+ const pending=b.fetch(new Request(b.url+'/api/worker/ask',{
+  method:'POST',headers:{authorization:`Bearer ${b.token}`},
+  body:JSON.stringify({worker_id,dispatch_id,question:'Which config should I update?'}),
+ }))
+ const question=await until(()=>b.store.pendingQuestionsForWorker(worker_id)[0])
+ await b.sendToWorker(worker_id,'Keep the previous configuration as a backup')
+ await b.stop()
+ broker=undefined
+ expect(await (await pending).json()).toMatchObject({answer:expect.stringContaining('broker stopped')})
+ const restarted=await start(dataDir)
+ expect(restarted.runtimes.has(worker_id)).toBe(false)
+ expect(restarted.store.activeDispatchFor(worker_id)).toBeNull()
+ expect(restarted.store.getQuestion(question.id)).toMatchObject({kind:'question',status:'pending'})
+ expect(restarted.replyToWorker(question.id,'the staging config')).toEqual({ok:true})
+ const next=restarted.store.activeDispatchFor(worker_id)!
+ expect(next.followUpOf).toBe(dispatch_id)
+ expect(next.task).toContain('Answer: the staging config')
+ expect(next.task).toContain('Keep the previous configuration as a backup')
+ expect(next.task).not.toContain('Initial task')
+ expect(restarted.replyToWorker(question.id,'the production config')).toMatchObject({ok:false})
+ expect(restarted.store.dispatchesFor(worker_id)).toHaveLength(2)
+})
+
+test('idle cleanup reconciles after delayed fallback settlement',async()=>{
+ const {b,worker_id,dispatch_id,rt}=await setup()
+ b.opts.idleRuntimeMs=0
+ const stopped=Promise.withResolvers<void>()
+ rt.stop=async()=>stopped.resolve()
+ rt.prompts[0].resolve()
+ await stopped.promise
+ expect(b.store.dispatch(dispatch_id)?.status).toBe('done')
+ expect(b.runtimes.has(worker_id)).toBe(false)
+})
+
+test.each(['background work','live decision'])('expired idle TTL cannot evict a runtime pinned by %s',async pin=>{
+ const {b,worker_id,dispatch_id,rt}=await setup()
+ b.opts.idleRuntimeMs=0
+ const checked=Promise.withResolvers<void>(),stopped=Promise.withResolvers<void>()
+ Object.defineProperty(rt,'hasBackgroundWork',{get(){checked.resolve();return pin==='background work'}})
+ rt.stop=async()=>stopped.resolve()
+ const answer=pin==='live decision'?b.askCoordinator(worker_id,dispatch_id,'Continue?', ['yes','no']):undefined
+ b.reportDone(worker_id,dispatch_id,report)
+ rt.prompts[0].resolve()
+ await checked.promise
+ expect(b.runtimes.get(worker_id)).toBe(rt)
+ if(answer){
+  const [question]=b.store.pendingQuestionsForWorker(worker_id)
+  expect(b.replyToWorker(question.id,'no')).toEqual({ok:true})
+  expect(await answer).toBe('no')
+  await stopped.promise
+  expect(b.runtimes.has(worker_id)).toBe(false)
+ }
+})
+
 test('a restarted broker resumes persisted follow-ups from an abandoned dispatch',async()=>{
  const {b,dataDir,worker_id,dispatch_id}=await setup()
  await b.sendToWorker(worker_id,'Outlast the broker')

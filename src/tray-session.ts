@@ -1,0 +1,176 @@
+import {setTimeout as sleep} from 'node:timers/promises'
+import type {CoordinatorBinding,TrayWorkerSnapshot} from './types'
+
+type Route={pane:string;windowKey:string;connection:string;provider?:string}
+type Endpoint={url:string;token:string}
+type TrayMessage={type:string;workers?:TrayWorkerSnapshot[];binding?:CoordinatorBinding;workerId?:string;requestId?:string}
+
+export class TraySession{
+ private target={sessionId:undefined as string|undefined,controller:new AbortController()}
+ private scope=new AbortController()
+ private endpoint?:Endpoint
+ private binding?:CoordinatorBinding
+ private ompRegistered=false
+ private listening?:Promise<void>
+ private closing?:Promise<void>
+ private ordered=Promise.resolve<Response|undefined>(undefined)
+
+ constructor(private route:Route,private broker:()=>Promise<Endpoint>,private cwd:()=>string,
+  private reset:(transcript:boolean)=>void,private event:(message:TrayMessage)=>void,private onError:(error:unknown)=>void){}
+
+ private get managed(){return !!(this.route.pane&&this.route.provider)}
+ get readOnly(){return this.managed&&(!this.binding||this.scope.signal.aborted||this.binding.readOnly)}
+
+ switchTo(sessionId:string|undefined){
+  if(this.closing||sessionId===this.target.sessionId)return
+  this.target.controller.abort()
+  this.target={sessionId,controller:new AbortController()}
+  this.binding=undefined
+  this.clear(true)
+ }
+
+ private clear(transcript:boolean){
+  this.scope.abort()
+  this.ordered=Promise.resolve(undefined)
+  this.reset(transcript)
+ }
+
+ private accept(binding:CoordinatorBinding){
+  if(binding.pane!==this.route.pane||binding.connection!==this.route.connection||binding.provider!==this.route.provider)
+   throw new Error('unexpected tray binding')
+  const old=this.binding
+  if(old&&(old.id!==binding.id||old.sessionId!==binding.sessionId||old.generation!==binding.generation||old.readOnly!==binding.readOnly))
+   this.clear(old.sessionId!==binding.sessionId||old.id!==binding.id)
+  if(this.scope.signal.aborted)this.scope=new AbortController()
+  this.binding=binding
+ }
+
+ private headers(endpoint:Endpoint,binding?:CoordinatorBinding){
+  return {authorization:`Bearer ${endpoint.token}`,...(this.managed?{
+   'x-tern-pane':this.route.pane,'x-tern-connection':this.route.connection,
+   ...(binding?{'x-tern-generation':String(binding.generation)}:{})
+  }:{})}
+ }
+
+ request(path:string,body?:object,ordered=false){
+  const endpoint=this.endpoint,binding=this.binding,signal=this.scope.signal
+  if(!endpoint||this.closing||signal.aborted||(this.managed&&(!binding||(body!==undefined&&binding.readOnly))))return
+  const headers=this.headers(endpoint,binding)
+  const send=async()=>{
+   if(signal.aborted)return
+   try{
+    const options=body===undefined?{headers}:{method:'POST',headers:{...headers,'content-type':'application/json'},body:JSON.stringify(body)}
+    const result=await fetch(endpoint.url+path,{...options,signal:AbortSignal.any([signal,AbortSignal.timeout(4000)])})
+    if(!signal.aborted&&result.ok)return result
+   }catch{}
+  }
+  if(ordered)return this.ordered=this.ordered.then(send)
+  return send()
+ }
+
+ private async current(endpoint:Endpoint){
+  const {pane,connection}=this.route
+  const query=new URLSearchParams({pane,connection})
+  const result=await fetch(`${endpoint.url}/api/coordinators/current?${query}`,{headers:this.headers(endpoint),signal:AbortSignal.timeout(2000)})
+  if(result.status===404)return
+  if(!result.ok)throw new Error(`coordinator lookup failed (${result.status})`)
+  return await result.json() as CoordinatorBinding
+ }
+
+ private async attach(endpoint:Endpoint,sessionId:string|undefined,signal:AbortSignal){
+  const omp=this.route.provider==='omp'
+  const current=await this.current(endpoint)
+  if(signal.aborted)return
+  if(omp&&current){this.ompRegistered=true;return current}
+  if(!omp&&current&&current.provider===this.route.provider&&current.sessionId===sessionId)return current
+  if(omp&&this.ompRegistered)return
+  const result=await fetch(`${endpoint.url}/api/coordinators/attach`,{
+   method:'POST',headers:{...this.headers(endpoint,current),'content-type':'application/json'},
+   body:JSON.stringify({...this.route,sessionId,cwd:this.cwd(),...(omp?{provisionalOnly:true}:{})}),signal:AbortSignal.timeout(2000)
+  })
+  if(!result.ok)throw new Error(`coordinator attach failed (${result.status})`)
+  const binding=await result.json() as CoordinatorBinding
+  if(omp)this.ompRegistered=true
+  return binding
+ }
+
+ start(){this.listening=this.listen()}
+
+ private async listen(){
+  let delay=250
+  while(!this.closing){
+   const {sessionId,controller}=this.target
+   const signal=controller.signal
+   const stream=new AbortController()
+   const streamSignal=AbortSignal.any([signal,stream.signal])
+   try{
+    const endpoint=this.endpoint=await this.broker()
+    if(signal.aborted)continue
+    if(this.managed){
+     const binding=await this.attach(endpoint,sessionId,signal)
+     if(signal.aborted)continue
+     if(!binding)throw new Error('waiting for omp coordinator')
+     this.accept(binding)
+    }
+    const query=new URLSearchParams({pane:this.route.pane,windowKey:this.route.windowKey,token:endpoint.token})
+    if(this.binding){query.set('connection',this.binding.connection);query.set('generation',String(this.binding.generation))}
+    let timeout=setTimeout(()=>stream.abort(),4000).unref()
+    try{
+     const result=await fetch(`${endpoint.url}/tray/stream?${query}`,{headers:this.headers(endpoint,this.binding),signal:streamSignal})
+     if(!result.ok||!result.body)throw new Error(`tray stream unavailable (${result.status})`)
+     delay=250
+     const reader=result.body.getReader(),decoder=new TextDecoder()
+     let buf=''
+     while(!streamSignal.aborted){
+      clearTimeout(timeout)
+      timeout=setTimeout(()=>stream.abort(),30_000).unref()
+      const {done,value}=await reader.read()
+      if(done||streamSignal.aborted)break
+      buf+=decoder.decode(value,{stream:true})
+      for(let i;(i=buf.indexOf('\n'))>=0&&!streamSignal.aborted;){
+       const line=buf.slice(0,i);buf=buf.slice(i+1)
+       if(!line.trim())continue
+       const message=JSON.parse(line) as TrayMessage
+       if(this.managed){
+        if(message.binding){
+         if(this.binding&&message.binding.generation<this.binding.generation)continue
+         if(this.route.provider!=='omp'&&message.binding.sessionId!==sessionId)throw new Error('tray identity changed')
+         this.accept(message.binding)
+        }else if(message.workers)throw new Error('tray binding missing')
+       }
+       this.event(message)
+      }
+     }
+    }finally{clearTimeout(timeout)}
+   }catch(error){if(!signal.aborted)this.onError(error)}
+   finally{
+    stream.abort()
+    if(!signal.aborted&&this.binding&&!this.scope.signal.aborted)this.clear(false)
+   }
+   if(!signal.aborted){
+    await sleep(delay,undefined,{signal,ref:false}).catch(()=>{})
+    delay=Math.min(delay*2,2000)
+   }
+  }
+ }
+
+ close(retire:boolean){
+  if(this.closing)return this.closing
+  this.target.controller.abort()
+  this.scope.abort()
+  return this.closing=this.detach(retire)
+ }
+
+ private async detach(retire:boolean){
+  await this.listening
+  if(!this.managed||!this.endpoint)return
+  const endpoint=this.endpoint
+  try{
+   const binding=await this.current(endpoint)
+   if(binding)await fetch(`${endpoint.url}/api/coordinators/detach`,{
+    method:'POST',headers:{...this.headers(endpoint,binding),'content-type':'application/json'},
+    body:JSON.stringify({pane:binding.pane,connection:binding.connection,generation:binding.generation,...(retire?{retire:true}:{})}),signal:AbortSignal.timeout(2000)
+   })
+  }catch(error){this.onError(error)}
+ }
+}

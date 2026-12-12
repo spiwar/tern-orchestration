@@ -1,5 +1,25 @@
 import {test,expect} from 'bun:test'
-import {roleFor,toolsFor,callTool} from '../src/mcp-server'
+import {mkdtempSync,rmSync,writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {roleFor,toolsFor,callTool,type McpEnv} from '../src/mcp-server'
+
+type BrokerRequest={path:string;method:string;headers:Headers;body:any}
+async function withBroker(run:(env:McpEnv,requests:BrokerRequest[])=>Promise<void>){
+ const dir=mkdtempSync(join(tmpdir(),'orch-mcp-')),path=join(dir,'broker.json'),requests:BrokerRequest[]=[]
+ const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
+  const url=new URL(req.url)
+  requests.push({path:url.pathname+url.search,method:req.method,headers:req.headers,body:req.method==='POST'?await req.json():undefined})
+  return Response.json({ok:true})
+ }})
+ try{
+  writeFileSync(path,JSON.stringify({url:server.url.origin,token:'test-token'}))
+  await run({TERN_ORCH_BROKER:path},requests)
+ }finally{
+  await server.stop(true)
+  rmSync(dir,{recursive:true,force:true})
+ }
+}
 
 test('coordinator exposes exactly nine coordinator tools',()=>{
  expect(roleFor({})).toBe('coordinator')
@@ -22,6 +42,61 @@ test('role scoping rejects cross-role tools before any broker call',async()=>{
  await expect(callTool('delegate_task',{}, {TERN_ORCH_WORKER_ID:'w'} as any)).rejects.toThrow('not available')
  await expect(callTool('report_done',{}, {} as any)).rejects.toThrow('not available')
  await expect(callTool('wait_for_workers',{}, {})).rejects.toThrow('not available')
+})
+test('managed coordinator sends its launch authority on every broker call without pinning a generation',async()=>{
+ await withBroker(async(env,requests)=>{
+  const coord={...env,TERN_PANE:'active',TERN_WINDOW_PANE:'other',TERN_WINDOW_KEY:'window',TERN_ORCH_CONNECTION:'launch'}
+  const calls:Array<[string,any,string,string]>=[
+   ['list_agents',{agent:'codex'},'GET','/api/agents?pane=active&window_key=window&agent=codex'],
+   ['delegate_task',{task:'task',pane:'active'},'POST','/api/delegate'],
+   ['send_to_worker',{worker_id:'w',task:'follow up'},'POST','/api/workers/w/followup'],
+   ['reply_to_worker',{worker_id:'w',question_id:'q',answer:'yes'},'POST','/api/workers/w/reply'],
+   ['answer_worker',{question_id:'q',answer:'yes'},'POST','/api/workers/x/reply'],
+   ['read_worker',{worker_id:'w'},'GET','/api/workers/w/read?view=summary&offset=0'],
+   ['stop_worker',{worker_id:'w'},'POST','/api/workers/w/stop'],
+   ['handoff_session',{agent:'codex'},'POST','/api/handoff'],
+   ['read_handoff',{handoff_id:'h'},'GET','/api/handoffs/h/read?offset=0'],
+  ]
+  for(const [name,args] of calls)await callTool(name,args,coord)
+  expect(requests.map(({method,path})=>[method,path])).toEqual(calls.map(([, ,method,path])=>[method,path]))
+  for(const {headers} of requests){
+   expect(headers.get('authorization')).toBe('Bearer test-token')
+   expect(headers.get('x-tern-pane')).toBe('active')
+   expect(headers.get('x-tern-connection')).toBe('launch')
+   expect(headers.has('x-tern-generation')).toBe(false)
+  }
+  for(const request of requests.filter(r=>r.path==='/api/delegate'||r.path==='/api/handoff')){
+   expect(request.body).toMatchObject({pane:'active',window_key:'window'})
+  }
+ })
+})
+test('managed coordinator rejects a foreign pane before broker I/O and forwards only explicit generation',async()=>{
+ await withBroker(async(env,requests)=>{
+  const coord={...env,TERN_PANE:'',TERN_WINDOW_PANE:'active',TERN_ORCH_CONNECTION:'launch',TERN_ORCH_GENERATION:'12'}
+  await expect(callTool('delegate_task',{task:'task',pane:'foreign'},coord)).rejects.toThrow('tool pane does not match the coordinator pane')
+  await expect(callTool('handoff_session',{agent:'codex',pane:'foreign'},coord)).rejects.toThrow('tool pane does not match the coordinator pane')
+  await expect(callTool('list_agents',{}, {...coord,TERN_WINDOW_PANE:undefined})).rejects.toThrow('coordinator connection requires a pane')
+  expect(requests).toHaveLength(0)
+  await callTool('handoff_session',{agent:'codex'},coord)
+  expect(requests[0].headers.get('x-tern-pane')).toBe('active')
+  expect(requests[0].headers.get('x-tern-generation')).toBe('12')
+  expect(requests[0].body.pane).toBe('active')
+ })
+})
+test('worker reports do not inherit coordinator authority and legacy delegation keeps its pane override',async()=>{
+ await withBroker(async(env,requests)=>{
+  const worker={...env,TERN_PANE:'active',TERN_ORCH_CONNECTION:'launch',TERN_ORCH_GENERATION:'12',TERN_ORCH_WORKER_ID:'w'}
+  await callTool('report_done',{outcome:'done',subject:'done',summary:'done'},worker)
+  await callTool('report_progress',{text:'working'},worker)
+  await callTool('ask_coordinator',{question:'continue?'},worker)
+  await callTool('delegate_task',{task:'task',pane:'override'},{...env,TERN_PANE:'legacy'})
+  expect(requests.map(r=>r.path)).toEqual(['/api/worker/report','/api/worker/progress','/api/worker/ask','/api/delegate'])
+  for(const {headers} of requests){
+   expect(headers.get('authorization')).toBe('Bearer test-token')
+   for(const name of ['x-tern-pane','x-tern-connection','x-tern-generation'])expect(headers.has(name)).toBe(false)
+  }
+  expect(requests[3].body.pane).toBe('override')
+ })
 })
 test('read_worker-style chunk contract remains below 6.5KB budget',()=>{
  const s='x'.repeat(9000),chunk=s.slice(0,6500),res={worker_id:'w',chunk,offset:6500,has_more:true}

@@ -23,7 +23,7 @@ function upsertMcp(settings:any,entry:any){
  else settings.agents.mcp['tern-orchestration']=entry
  return settings
 }
-export function mcpEntry(bunExe:string,cliPath:string){return{name:'tern-orchestration',enabled:true,transport:'stdio',command:bunExe,args:['run',cliPath,'mcp'],env:{TERN_PANE:'${TERN_PANE}',TERN_WINDOW_KEY:'${TERN_WINDOW_KEY}',TERN_ORCH_BROKER:'${TERN_ORCH_BROKER}'}}}
+export function mcpEntry(bunExe:string,cliPath:string){return{name:'tern-orchestration',enabled:true,transport:'stdio',command:bunExe,args:['run',cliPath,'mcp'],env:{TERN_PANE:'${TERN_PANE}',TERN_WINDOW_KEY:'${TERN_WINDOW_KEY}',TERN_ORCH_BROKER:'${TERN_ORCH_BROKER}',TERN_ORCH_CONNECTION:'${TERN_ORCH_CONNECTION}'}}}
 export function ternExe(){if(process.platform==='win32'){const p=join(process.env.LOCALAPPDATA??join(homedir(),'AppData','Local'),'Programs','Tern','tern.com');if(existsSync(p))return p}return 'tern'}
 async function runTern(args:string[]){const p=Bun.spawn({cmd:[ternExe(),...args],stdout:'pipe',stderr:'pipe'});const rc=await p.exited;const stderr=await new Response(p.stderr).text();if(rc!==0)throw new Error(`tern ${args.join(' ')} failed (${rc}): ${stderr}`);return{rc,stderr}}
 function skillRoots(){const home=homedir();return [join(home,'.agents'),join(home,'.gemini','config')]}
