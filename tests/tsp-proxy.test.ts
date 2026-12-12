@@ -923,6 +923,104 @@ test('peek, dismiss, kill and tape handling',()=>{
  expect(actions).toContainEqual(['tray.kill','w1']);expect(actions).toContainEqual(['tray.dismiss','w1']);expect(injected.at(-1)).toContain('omp.tape')
 })
 
+const inlineHello=Buffer.from(apc('r',{r:'hello',features:['inline','tray','dock'],credits:2}))
+const screenDetail=(id:string):WorkerView=>({
+ worker:{...w(id,'running'),windowKey:'window',pane:'pane',cwd:'.',mode:'read-only',dismissed:false,createdAt:1,updatedAt:2},
+ dispatches:[{id:'d',workerId:id,task:`Task for ${id}`,status:'running',createdAt:1,reported:false}],
+ tools:[],transcript:[{id:1,workerId:id,dispatchId:'d',kind:'message',text:`Reply from ${id}`,createdAt:2}],
+})
+test('a late session marker cannot leave replayed coordinator turns above a worker, even without inline screens',async()=>{
+ for(const features of [['inline','dock'],['dock','tray'],[]]){
+  const frames:string[]=[]
+  const tracker=new SessionIdentityTracker('agy',()=>proxy.resetSession())
+  const proxy=new TspProxy({workers:()=>[w('a','running')],workerView:async id=>screenDetail(id),action(){}},s=>frames.push(s),tracker)
+  proxy.input(Buffer.from(apc('r',{r:'hello',features})))
+  acpOps(proxy,1,[['add','main','acp',null,{id:'main',k:'col',c:[
+   {id:'replay',k:'md',p:{text:'Wave 2 coordinator reply'}},
+   {id:'collapsed',k:'md',p:{hidden:true,text:'Already hidden'}},
+  ]}],userPrompt('old','Wave 2 user prompt'),composerMount])
+  proxy.output(Buffer.from(`\x1b]1337;SetUserVar=tern_acp_session=${Buffer.from('agy:resumed').toString('base64')}\x07`))
+  acpOps(proxy,2,[userPrompt('latest','Wave 5 prompt')])
+  expect(proxy.captureTranscript().map(t=>t.text)).toEqual(['Wave 5 prompt'])
+  frames.length=0
+  await proxy.openWorkerChat('a')
+  const ops=frames.filter(s=>s.startsWith('\x1b_tsp;f;')).flatMap(frameOps)
+  expect(frames.join('')).toContain('Reply from a')
+  expect(frames.join('')).not.toContain('Wave 2')
+  if(features.length){
+   const open=JSON.parse(frames[0].slice(8,-2))
+   expect(open).toMatchObject({mode:'screen',inline:true,chat:true})
+   expect(frames.slice(1).every(s=>JSON.parse(s.slice(8,-2)).sf===open.id)).toBe(true)
+   expect(ops.some(op=>op[1]==='old'||op[1]==='replay'||op[1]==='latest')).toBe(false)
+   expect(acpOps(proxy,3,[userPrompt('new','Coordinator still working')])).toEqual([userPrompt('new','Coordinator still working')])
+   proxy.exitWorkerChat()
+   expect(frames.at(-1)).toBe(apc('x',{id:open.id}))
+  }else{
+   for(const id of ['old','replay','latest'])expect(ops).toContainEqual(['set',id,{hidden:true}])
+   proxy.exitWorkerChat()
+   const restore=frameOps(frames.at(-1)!)
+   expect(restore).toContainEqual(['set','old',{hidden:false}])
+   expect(restore).toContainEqual(['set','collapsed',{hidden:true}])
+  }
+ }
+})
+
+test('worker screen isolates acknowledgments, drafts, late events, coordinator wakes and worker switches',async()=>{
+ const frames:string[]=[],sent:string[]=[]
+ const p=new TspProxy({workers:()=>[w('a','running'),w('b','running')],workerView:async id=>screenDetail(id),
+  sendWorker:(id,text)=>sent.push(`${id}:${text}`),action(){}},s=>frames.push(s))
+ p.input(inlineHello)
+ acpOps(p,1,[composerMount])
+ frames.length=0
+ await p.openWorkerChat('a')
+ const sf=JSON.parse(frames[0].slice(8,-2)).id
+ const send=(ev:object)=>p.input(oscEvent({sf,...ev}))
+ expect(send({ev:'edit',id:'orch.worker.input',text:'check',from:0,to:0,cursor:5})).toHaveLength(0)
+ expect(p.input(Buffer.from(' now'))).toHaveLength(0)
+ expect(frames.join('')).not.toContain('check now')
+ expect(p.input(oscAck(2,sf))).toHaveLength(0)
+ expect(frameOps(frames.at(-1)!)).toContainEqual(['set','orch.worker.input',{text:'check now',cursor:9}])
+ expect(mappedAck(p,1)).toBe(1)
+ const text=`Worker ${workerId} done: Update`
+ expect(Buffer.from(send({ev:'send',id:'orch.worker.input',text}))).toEqual(oscEvent({sf:'acp',ev:'send',id:'dock.composer.line.input',text}))
+ expect(send({ev:'action',act:'orch.worker_send',id:'orch.worker.send'})).toHaveLength(0)
+ expect(sent).toEqual(['a:check now'])
+ frames.length=0
+ await p.openWorkerChat('b')
+ expect(frames[0]).toBe(apc('x',{id:sf}))
+ const next=JSON.parse(frames[1].slice(8,-2)).id
+ expect(next).not.toBe(sf)
+ expect(frames.join('')).toContain('Reply from b')
+ expect(frames.join('')).not.toContain('Reply from a')
+ expect(send({ev:'send',id:'orch.worker.input',text:'late'})).toHaveLength(0)
+ expect(p.input(oscEvent({sf:next,ev:'action',id:'orch.worker.main',act:'orch.exit_worker'}))).toHaveLength(0)
+ expect(frames.at(-1)).toBe(apc('x',{id:next}))
+ expect(sent).toEqual(['a:check now'])
+ expect(Buffer.from(p.input(Buffer.from('coordinator'))).toString()).toBe('coordinator')
+})
+
+test('native omp cards remain reachable from an external worker screen and session changes close it',async()=>{
+ const frames:string[]=[]
+ const p=new TspProxy({workers:()=>[w('a','running')],workerView:async id=>screenDetail(id),action(){}},s=>frames.push(s))
+ p.input(inlineHello)
+ ompOpen(p)
+ ompOps(p,1,[...ompMount,['add','native','dock/3~1',null,{id:'native',k:'col',p:{role:'omp.tray.card',ref:'native-agent'}}]])
+ frames.length=0
+ await p.openWorkerChat('a')
+ const sf=JSON.parse(frames[0].slice(8,-2)).id
+ expect(frames.join('')).toContain('native-agent')
+ const native={ev:'action',id:'orch.tray',act:'tray.open',value:'native-agent'}
+ expect(Buffer.from(p.input(oscEvent({sf,...native})))).toEqual(oscEvent({sf:ompSurface,...native,id:'dock/3~1'}))
+ expect(frames.at(-1)).toBe(apc('x',{id:sf}))
+ frames.length=0
+ await p.openWorkerChat('a')
+ const second=JSON.parse(frames[0].slice(8,-2)).id
+ p.resetSession()
+ expect(frames).toContain(apc('x',{id:second}))
+ expect(p.input(oscAck(2,second))).toHaveLength(0)
+ expect(Buffer.from(p.input(Buffer.from('main'))).toString()).toBe('main')
+})
+
 test('worker chat mounts in main, streams in place, switches workers and restores MAIN',async()=>{
  const detail=(id:string):WorkerView=>({
   worker:{...w(id,'done'),windowKey:'window',pane:'p',cwd:'.',mode:'full-access',dismissed:false,createdAt:1,updatedAt:20,settledAt:20,summary:'Reviewed the result.',reportPath:'review.md',filesModified:['src/a.ts'],tokens:1200,contextPct:3},
