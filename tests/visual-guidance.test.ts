@@ -1,0 +1,177 @@
+import {expect,test} from 'bun:test'
+import {dirname,join,resolve} from 'node:path'
+import {mkdtempSync,mkdirSync,readFileSync,writeFileSync,rmSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {AcpClient} from '../src/acp-client'
+import {configureVisuals,isVisualAdapter,visualGuidance} from '../src/visual-guidance'
+import {cleanEnv} from './helpers/clean-env'
+
+const shims=resolve('shims')
+
+test('only interactive Tern coordinators on the MCP route receive visual instructions',async()=>{
+ for(const [hint,connection,worker,enabled] of [['1','launch','',true],['0','launch','',false],['1','','',false],['1','launch','child',false]] as const){
+  const child=Bun.spawn([process.execPath,resolve('src/cli.ts'),'mcp'],{env:cleanEnv({TERN_ORCH_VISUALS:'1',TERN_ORCH_VISUAL_HINT:hint,TERN_ORCH_CONNECTION:connection,TERN_ORCH_WORKER_ID:worker}),stdin:'pipe',stdout:'pipe',stderr:'pipe'})
+  try{
+   child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-11-25'}})+'\n')
+   child.stdin.end()
+   const result=JSON.parse(await new Response(child.stdout).text()).result
+   expect(result.capabilities).toHaveProperty('tools')
+   if(enabled)expect(result.instructions).toContain('var(--accent)')
+   else expect(result).not.toHaveProperty('instructions')
+  }finally{if(child.exitCode===null)child.kill();await child.exited}
+ }
+})
+
+test('adapter shims bypass unrelated commands and provider login/version invocations',()=>{
+ const codex=join('install','node_modules','@agentclientprotocol','codex-acp','dist','index.js')
+ const claude=codex.replace('codex-acp','claude-agent-acp')
+ expect(isVisualAdapter('codex',[codex])).toBe(true)
+ expect(isVisualAdapter('claude',[claude])).toBe(true)
+ expect(isVisualAdapter('claude',[claude,'--cli','--help'])).toBe(false)
+ expect(isVisualAdapter('codex',[codex,'login'])).toBe(false)
+ expect(isVisualAdapter('codex',['-e','process.exit(1)'])).toBe(false)
+ expect(isVisualAdapter('codex',[claude])).toBe(false)
+ expect(isVisualAdapter('agy',['acp','--sandbox'])).toBe(true)
+ expect(isVisualAdapter('agy',['acp','--login'])).toBe(false)
+ expect(isVisualAdapter('agy',['--help'])).toBe(false)
+})
+
+test('opt-out does not intercept provider executables, and native omp stays untouched',()=>{
+ const original={PATH:'test',COPILOT_CUSTOM_INSTRUCTIONS_DIRS:'existing',TERN_ORCH_VISUALS:'0'}
+ for(const provider of ['codex','claude','agy','copilot','devin','zcode','custom']){
+  const env:NodeJS.ProcessEnv={...original}
+  configureVisuals(env,provider,shims)
+  expect(env).toEqual({...original,TERN_ORCH_VISUAL_HINT:'0'})
+ }
+ const native={...original,TERN_ORCH_VISUALS:'1'}
+ configureVisuals(native,'omp',shims)
+ expect(native).toEqual({...original,TERN_ORCH_VISUALS:'1'})
+})
+
+test('native launcher forwards Node normally but supplies visual guidance to the installed adapter path',async()=>{
+ const temp=mkdtempSync(join(tmpdir(),'visual adapter '))
+ const script=join(temp,'node_modules','@agentclientprotocol','codex-acp','dist','index.js')
+ const env:NodeJS.ProcessEnv=cleanEnv({TERN_ORCH_CONNECTION:'visual-fixture',TERN_ORCH_VISUALS:'1'})
+ const previous=process.env.TERN_ORCH_VISUALS
+ try{
+  process.env.TERN_ORCH_VISUALS='1'
+  mkdirSync(dirname(script),{recursive:true})
+  writeFileSync(script,`require('node:readline').createInterface({input:process.stdin}).on('line',l=>{
+   const {id,method,params}=JSON.parse(l)
+   const result=method==='initialize'?{agentCapabilities:{sessionCapabilities:{systemPrompt:{}}}}:
+    {sessionId:'fixture',instructions:params.systemPrompt,path:process.env.PATH}
+   console.log(JSON.stringify({jsonrpc:'2.0',id,result}))
+  })`)
+  configureVisuals(env,'codex',shims)
+  const win=process.platform==='win32'
+  const executable=join(shims,'visual-node',win?'node.cmd':'node')
+  const cmd=(arg:string)=>win?['cmd.exe','/d','/c','call',executable,arg]:[executable,arg]
+  const client=new AcpClient(cmd(script),temp,env as Record<string,string>)
+  try{
+   await client.request('initialize',{protocolVersion:1})
+   const result=await client.request('session/new',{cwd:temp,mcpServers:[]})
+   expect(result.sessionId).toBe('fixture')
+   expect(result.instructions?.mode).toBe('append')
+   expect(result.instructions?.content[0].text).toContain('var(--surface)')
+   expect(result.path).toBe(env.TERN_ORCH_VISUAL_PATH)
+  }finally{await client.stop()}
+  const version=Bun.spawnSync({cmd:cmd('--version'),env,cwd:temp})
+  expect(version.exitCode).toBe(0)
+  expect(version.stdout.toString()).toMatch(/^v\d+\./)
+ }finally{
+  if(previous===undefined)delete process.env.TERN_ORCH_VISUALS;else process.env.TERN_ORCH_VISUALS=previous
+  rmSync(temp,{recursive:true,force:true,maxRetries:5})
+ }
+},10000)
+
+test('Copilot receives a single extra instruction directory and preserves existing ones',()=>{
+ const before=process.env.TERN_ORCH_VISUALS
+ try{
+  process.env.TERN_ORCH_VISUALS='1'
+  const env={COPILOT_CUSTOM_INSTRUCTIONS_DIRS:'first,second'}
+  configureVisuals(env,'copilot',shims)
+  configureVisuals(env,'copilot',shims)
+  const dirs=env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS.split(',')
+  expect(dirs.slice(0,2)).toEqual(['first','second'])
+  expect(dirs).toHaveLength(3)
+  expect(visualGuidance()).toContain('currentColor')
+  expect(visualGuidance()).not.toContain('applyTo:')
+  expect(Bun.file(join(dirs[2],'.github','instructions','tern.instructions.md')).size).toBeGreaterThan(0)
+ }finally{if(before===undefined)delete process.env.TERN_ORCH_VISUALS;else process.env.TERN_ORCH_VISUALS=before}
+})
+
+test('configureVisuals falls back to visual hints when executable or shim is missing',()=>{
+ const before=process.env.TERN_ORCH_VISUALS
+ const temp=mkdtempSync(join(tmpdir(),'visual missing '))
+ try{
+  process.env.TERN_ORCH_VISUALS='1'
+  const empty=join(temp,'empty'),bin=join(temp,'bin'),missingShims=join(temp,'missing-shims')
+  mkdirSync(empty,{recursive:true})
+  mkdirSync(bin,{recursive:true})
+  mkdirSync(missingShims,{recursive:true})
+  const suffix=process.platform==='win32'?'.exe':''
+  for(const name of ['node','agy'])writeFileSync(join(bin,name+suffix),'',{mode:0o755})
+  for(const agent of ['codex','agy'] as const){
+   const env:NodeJS.ProcessEnv={PATH:empty,TERN_ORCH_VISUALS:'1'}
+   configureVisuals(env,agent,shims)
+   expect(env.TERN_ORCH_VISUAL_HINT).toBe('1')
+   expect(env.TERN_ORCH_VISUAL_PATH).toBeUndefined()
+   expect(env.PATH).toBe(empty)
+  }
+  for(const agent of ['codex','agy'] as const){
+   const env:NodeJS.ProcessEnv={PATH:bin,TERN_ORCH_VISUALS:'1'}
+   configureVisuals(env,agent,missingShims)
+   expect(env.TERN_ORCH_VISUAL_HINT).toBe('1')
+   expect(env.TERN_ORCH_VISUAL_PATH).toBeUndefined()
+   expect(env.PATH).toBe(bin)
+  }
+ }finally{
+  if(before===undefined)delete process.env.TERN_ORCH_VISUALS;else process.env.TERN_ORCH_VISUALS=before
+  rmSync(temp,{recursive:true,force:true,maxRetries:5})
+ }
+})
+
+test('Copilot instruction path matching tolerates whitespace and case without duplicating entries',()=>{
+ const before=process.env.TERN_ORCH_VISUALS
+ try{
+  process.env.TERN_ORCH_VISUALS='1'
+  const copilotRoot=resolve('skill','visuals')
+  const variants=[`  ${copilotRoot}  `]
+  if(process.platform==='win32')variants.push(join(dirname(dirname(copilotRoot)),'SKILL','visuals'))
+  for(const existing of variants){
+   const original=`first,${existing},second`
+   const env={COPILOT_CUSTOM_INSTRUCTIONS_DIRS:original,TERN_ORCH_VISUALS:'1'}
+   configureVisuals(env,'copilot',shims)
+   expect(env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS).toBe(original)
+  }
+  const env={COPILOT_CUSTOM_INSTRUCTIONS_DIRS:copilotRoot,TERN_ORCH_VISUALS:'1'}
+  configureVisuals(env,'copilot',shims)
+  configureVisuals(env,'copilot',shims)
+  expect(env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS.split(',')).toEqual([copilotRoot])
+ }finally{if(before===undefined)delete process.env.TERN_ORCH_VISUALS;else process.env.TERN_ORCH_VISUALS=before}
+})
+
+test('install preserves fork-owned and body-mentioned tern-visuals skills',()=>{
+ const temp=mkdtempSync(join(tmpdir(),'visual skills '))
+ try{
+  const cli=resolve('src','cli.ts')
+  const source=readFileSync(resolve('skill','visuals','SKILL.md'),'utf8')
+  const cases=[
+   ['fork','---\nname: tern-visuals\nmetadata:\n  managed-by: tern-orchestration-fork\n---\n\nFork-owned skill\n',false],
+   ['body','# User-owned skill\n\nExample metadata:\n\n  managed-by: tern-orchestration\n',false],
+   ['owned','---\nname: tern-visuals\nmetadata:\n  managed-by: tern-orchestration\n---\n\nOld managed skill\n',true],
+  ] as const
+  for(const [name,content,managed] of cases){
+   const home=join(temp,name)
+   const file=join(home,'.agents','skills','tern-visuals','SKILL.md')
+   mkdirSync(dirname(file),{recursive:true})
+   writeFileSync(file,content)
+   const result=Bun.spawnSync({
+    cmd:[process.execPath,'run',cli,'install','--settings',join(home,'settings.json'),'--skip-link','--skip-shell-hook'],
+    env:cleanEnv({HOME:home,USERPROFILE:home,TERN_ORCH_VISUALS:'1'}),stdout:'pipe',stderr:'pipe',
+   })
+   expect(result.exitCode).toBe(0)
+   expect(readFileSync(file,'utf8')).toBe(managed?source:content)
+  }
+ }finally{rmSync(temp,{recursive:true,force:true,maxRetries:5})}
+})

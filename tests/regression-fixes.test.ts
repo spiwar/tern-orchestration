@@ -9,6 +9,7 @@ import type {TrayWorkerSnapshot} from '../src/types'
 import {toolsFor} from '../src/mcp-server'
 import {install,uninstall} from '../src/cli'
 import {AcpClient} from '../src/acp-client'
+import {cleanEnv} from './helpers/clean-env'
 
 class ManualRuntime implements RuntimeLike{starts:string[]=[];cancels=0;stops=0;async start(d:any,prompt:string){this.starts.push(prompt)}async cancel(){this.cancels++}async stop(){this.stops++}}
 let broker:Broker|undefined
@@ -123,14 +124,19 @@ test('CLI installs and removes both skill copies when Gemini is configured',()=>
  const agents=join(home,'.agents','skills','tern-orchestration')
  const geminiConfig=join(home,'.gemini','config')
  const gemini=join(geminiConfig,'skills','tern-orchestration')
+ const visuals=join(home,'.agents','skills','tern-visuals','SKILL.md')
+ const geminiVisuals=join(geminiConfig,'skills','tern-visuals','SKILL.md')
  const cli=fileURLToPath(new URL('../src/cli.ts',import.meta.url))
- const env={...process.env,HOME:home,USERPROFILE:home}
+ const env=cleanEnv({HOME:home,USERPROFILE:home,TERN_ORCH_VISUALS:'1'})
  const run=(operation:string,...flags:string[])=>
   execFileSync(process.execPath,['run',cli,operation,'--settings',path,'--skip-link','--skip-shell-hook',...flags],{env})
  try{
   run('install','--skip-skill')
   expect(existsSync(agents)).toBe(false)
+  expect(existsSync(visuals)).toBe(false)
   run('install')
+  const visualSkill=readFileSync(visuals,'utf8')
+  expect(Bun.YAML.parse(visualSkill.split('---')[1])).toMatchObject({name:'tern-visuals'})
   const source=readFileSync(new URL('../skill/SKILL.md',import.meta.url),'utf8')
   expect(readFileSync(join(agents,'SKILL.md'),'utf8')).toBe(source)
   expect(existsSync(geminiConfig)).toBe(false)
@@ -139,6 +145,7 @@ test('CLI installs and removes both skill copies when Gemini is configured',()=>
   run('install')
   expect(readFileSync(join(agents,'SKILL.md'),'utf8')).toBe(source)
   expect(readFileSync(join(gemini,'SKILL.md'),'utf8')).toBe(source)
+  expect(readFileSync(geminiVisuals,'utf8')).toBe(visualSkill)
 
   run('uninstall','--skip-skill')
   expect(existsSync(agents)).toBe(true)
@@ -146,7 +153,14 @@ test('CLI installs and removes both skill copies when Gemini is configured',()=>
   run('uninstall')
   expect(existsSync(agents)).toBe(false)
   expect(existsSync(gemini)).toBe(false)
+  expect(existsSync(visuals)).toBe(false)
+  expect(existsSync(geminiVisuals)).toBe(false)
   expect(existsSync(geminiConfig)).toBe(true)
+  mkdirSync(dirname(visuals),{recursive:true})
+  writeFileSync(visuals,'User-owned skill')
+  run('install')
+  run('uninstall')
+  expect(readFileSync(visuals,'utf8')).toBe('User-owned skill')
  }finally{
   rmSync(home,{recursive:true,force:true})
  }
@@ -177,7 +191,7 @@ test('generation guard prevents quiet fallback from stomping an already reported
 })
 test('worktree isolation stores branch path and stop can remove it',async()=>{
  const repo=tempDir('orch-repo-')
- const git=async(...args:string[])=>{const p=Bun.spawn({cmd:['git','-C',repo,...args],stdout:'pipe',stderr:'pipe'});expect(await p.exited).toBe(0)}
+ const git=async(...args:string[])=>{const p=Bun.spawn({cmd:['git','-C',repo,...args],stdout:'pipe',stderr:'pipe',env:cleanEnv()});expect(await p.exited).toBe(0)}
  await git('init');await git('config','user.email','test@example.com');await git('config','user.name','test');writeFileSync(join(repo,'a.txt'),'a');await git('add','a.txt');await git('commit','-m','init')
  const{b}=await setup();const r=await b.delegate({task:'isolated',pane:'p',cwd:repo,isolation:'worktree'}) as any
  const w=b.store.worker(r.worker_id)!

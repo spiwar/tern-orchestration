@@ -1,6 +1,7 @@
 import {readFileSync,existsSync} from 'node:fs'
 import {join} from 'node:path'
 import {homedir} from 'node:os'
+import {visualGuidance} from './visual-guidance'
 export interface McpEnv{TERN_ORCH_BROKER?:string;TERN_ORCH_WORKER_ID?:string;TERN_ORCH_DISPATCH_ID?:string;TERN_ORCH_CONNECTION?:string;TERN_ORCH_GENERATION?:string;TERN_PANE?:string;TERN_WINDOW_PANE?:string;TERN_WINDOW_KEY?:string;[k:string]:any}
 const workerTools=['report_done','ask_coordinator','report_progress']
 const coordTools=['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','answer_worker','stop_worker','handoff_session','read_handoff']
@@ -23,13 +24,19 @@ export const schemas:Record<string,any>={
  read_handoff:obj({handoff_id:str('Handoff ID from a [Tern Handoff ...] header'),offset:{type:'integer',minimum:0,default:0,description:'Use next_offset to read the next page of the saved full transcript'}},['handoff_id'])
 }
 const descriptions:Record<string,string>={
- list_agents:'List external Tern ACP agents, their models and efforts, and this pane’s workers. Continue with next_offset if present.',
+ list_agents:'List external Tern ACP agents, their models and efforts, and this conversation’s workers. Filter by agent for its full catalog. Continue with next_offset. If catalog_status is refreshing, read again without refresh.',
  delegate_task:'Delegate asynchronously to an external Tern ACP agent and return immediately so the user can keep chatting. Completions wake this chat automatically. Prefer native subagents when available, unless the user asks for a specific external agent or provider, a model not offered natively, or Tern orchestration.',
  read_worker:'Read a compact worker summary, a page of plain-text transcript, or a page of tool history.',
  handoff_session:'Hand off this session to another Tern agent/model in a new tab (or split) with a budgeted transcript, full saved transcript file, live git state, and optional transfer of active workers.',
  read_handoff:'Read pages of a saved full handoff transcript by handoff_id.'
 }
-export function toolsFor(role:string){const names=role==='worker'?workerTools:coordTools;return names.map(name=>({name,description:descriptions[name]??`tern-orchestration ${name}`,inputSchema:schemas[name]}))}
+export function toolsFor(role:string){
+ const names=role==='worker'?workerTools:coordTools
+ return names.map(name=>({
+  name,description:descriptions[name]??`tern-orchestration ${name}`,inputSchema:schemas[name],
+  ...(name==='list_agents'||name==='read_handoff'?{annotations:{readOnlyHint:true}}:{}),
+ }))
+}
 export function defaultBrokerPath(){return process.platform==='win32'?join(process.env.LOCALAPPDATA??join(homedir(),'AppData','Local'),'Tern','plugin-data','tern-orchestration','broker.json'):join(homedir(),'.local','share','tern','plugin-data','tern-orchestration','broker.json')}
 export function brokerInfo(env:McpEnv=process.env){const p=env.TERN_ORCH_BROKER??defaultBrokerPath();if(!existsSync(p))throw new Error(`broker info not found at ${p}`);return JSON.parse(readFileSync(p,'utf8'))}
 async function api(env:McpEnv,path:string,body:any={},method='POST',signal?:AbortSignal){
@@ -101,7 +108,10 @@ export async function serveMcp(env:McpEnv=process.env){
  async function respond(m:any){
   try{
    let res={}
-   if(m.method==='initialize')res={protocolVersion:m.params?.protocolVersion??'2024-11-05',capabilities:{tools:{}},serverInfo:{name:'tern-orchestration',version:'0.1.0'}}
+   if(m.method==='initialize'){
+    const instructions=env.TERN_ORCH_VISUAL_HINT==='1'&&env.TERN_ORCH_CONNECTION&&roleFor(env)==='coordinator'?visualGuidance():''
+    res={protocolVersion:m.params?.protocolVersion??'2024-11-05',capabilities:{tools:{}},serverInfo:{name:'tern-orchestration',version:'0.1.0'},...(instructions?{instructions}:{})}
+   }
    else if(m.method==='tools/list')res={tools:toolsFor(roleFor(env))}
    else if(m.method==='tools/call'){
     const {name,arguments:args}=m.params

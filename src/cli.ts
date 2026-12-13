@@ -3,6 +3,8 @@ import {createBroker} from './broker'
 import {serveMcp} from './mcp-server'
 import {runTspWrap} from './tsp-proxy'
 import {runCopilotAcpBridge} from './copilot-acp-bridge'
+import {runVisualBridge} from './visual-bridge'
+import {isVisualAdapter} from './visual-guidance'
 import {defaultSettingsPath,resolveAgent} from './agent-registry'
 import {syncShellHook,removeShellHook,type ShellHookOptions} from './shell-hook'
 import {existsSync,mkdirSync,copyFileSync,readFileSync,writeFileSync,renameSync,rmSync} from 'node:fs'
@@ -23,11 +25,16 @@ function upsertMcp(settings:any,entry:any){
  else settings.agents.mcp['tern-orchestration']=entry
  return settings
 }
-export function mcpEntry(bunExe:string,cliPath:string){return{name:'tern-orchestration',enabled:true,transport:'stdio',command:bunExe,args:['run',cliPath,'mcp'],env:{TERN_PANE:'${TERN_PANE}',TERN_WINDOW_KEY:'${TERN_WINDOW_KEY}',TERN_ORCH_BROKER:'${TERN_ORCH_BROKER}',TERN_ORCH_CONNECTION:'${TERN_ORCH_CONNECTION}'}}}
+export function mcpEntry(bunExe:string,cliPath:string){return{name:'tern-orchestration',enabled:true,transport:'stdio',command:bunExe,args:['run',cliPath,'mcp'],env:{TERN_PANE:'${TERN_PANE}',TERN_WINDOW_KEY:'${TERN_WINDOW_KEY}',TERN_ORCH_BROKER:'${TERN_ORCH_BROKER}',TERN_ORCH_CONNECTION:'${TERN_ORCH_CONNECTION}',TERN_ORCH_VISUAL_HINT:'${TERN_ORCH_VISUAL_HINT}'}}}
 export function ternExe(){if(process.platform==='win32'){const p=join(process.env.LOCALAPPDATA??join(homedir(),'AppData','Local'),'Programs','Tern','tern.com');if(existsSync(p))return p}return 'tern'}
 async function runTern(args:string[]){const p=Bun.spawn({cmd:[ternExe(),...args],stdout:'pipe',stderr:'pipe'});const rc=await p.exited;const stderr=await new Response(p.stderr).text();if(rc!==0)throw new Error(`tern ${args.join(' ')} failed (${rc}): ${stderr}`);return{rc,stderr}}
 function skillRoots(){const home=homedir();return [join(home,'.agents'),join(home,'.gemini','config')]}
-function skillDir(base:string){return join(base,'skills','tern-orchestration')}
+const skills=[['tern-orchestration','skill'],['tern-visuals','skill/visuals']] as const
+function ownedSkill(name:string,file:string){
+ if(name==='tern-orchestration'||!existsSync(file))return true
+ const frontmatter=readFileSync(file,'utf8').match(/^---\r?\n([\s\S]*?)\r?\n---/)
+ return !!frontmatter&&/^  managed-by: tern-orchestration\r?$/m.test(frontmatter[1])
+}
 function defaultOmpDir(){return process.env.PI_CODING_AGENT_DIR||join(homedir(),'.omp','agent')}
 function ompExtensionPath(ompDir:string){return join(ompDir,'extensions','tern-orchestration.ts')}
 export async function install(settingsPath=defaultSettingsPath(),skipLink=false,skipSkill=false,ompDir=defaultOmpDir(),shellHookOptions?:ShellHookOptions){
@@ -37,10 +44,12 @@ export async function install(settingsPath=defaultSettingsPath(),skipLink=false,
  atomicWrite(settingsPath,JSON.stringify(settings,null,2))
  if(!skipSkill){
   const [agents,gemini]=skillRoots()
-  for(const base of existsSync(gemini)?[agents,gemini]:[agents]){
-   const dir=skillDir(base)
+  for(const base of existsSync(gemini)?[agents,gemini]:[agents])for(const [name,source] of skills){
+   const dir=join(base,'skills',name),file=join(dir,'SKILL.md')
+   if(!ownedSkill(name,file))continue
+   if(name==='tern-visuals'&&process.env.TERN_ORCH_VISUALS==='0'){rmSync(file,{force:true});continue}
    mkdirSync(dir,{recursive:true})
-   copyFileSync(join(root,'skill','SKILL.md'),join(dir,'SKILL.md'))
+   copyFileSync(join(root,source,'SKILL.md'),file)
   }
  }
  if(existsSync(ompDir)){
@@ -59,7 +68,11 @@ export async function uninstall(settingsPath=defaultSettingsPath(),skipLink=fals
  atomicWrite(settingsPath,JSON.stringify(settings,null,2))
  if(!skipLink)await runTern(['plugin','unlink','tern-orchestration'])
  if(!skipSkill){
-  for(const base of skillRoots())rmSync(skillDir(base),{recursive:true,force:true})
+  for(const base of skillRoots())for(const [name] of skills){
+   const dir=join(base,'skills',name),file=join(dir,'SKILL.md')
+   if(name==='tern-orchestration')rmSync(dir,{recursive:true,force:true})
+   else if(ownedSkill(name,file))rmSync(file,{force:true})
+  }
  }
  rmSync(ompExtensionPath(ompDir),{force:true})
  removeShellHook(shellHookOptions)
@@ -87,6 +100,24 @@ async function main(){
   if(effort)process.env.TERN_ORCH_EFFORT=effort
   await runTspWrap(command)
  }
+ else if(cmd==='visual-launch'||cmd==='visual-bridge'){
+  const automatic=cmd==='visual-launch'
+  const agent=automatic?process.env.TERN_ORCH_VISUAL_AGENT:args[1]
+  const i=automatic?1:2
+  if(!agent||args[i]!=='--'||!args[i+1])throw new Error('Usage: cli.ts visual-bridge <agent> -- <command> [args]')
+  const command=args.slice(i+1)
+  if(automatic&&process.env.TERN_ORCH_VISUAL_PATH){
+   const path=process.env.TERN_ORCH_VISUAL_PATH
+   if(process.platform==='win32')delete process.env.Path
+   process.env.PATH=path
+  }
+  delete process.env.TERN_ORCH_VISUAL_AGENT
+  delete process.env.TERN_ORCH_VISUAL_PATH
+  delete process.env.TERN_ORCH_VISUAL_EXE
+  if(!process.env.TERN_ORCH_CONNECTION||process.env.TERN_ORCH_VISUALS==='0'||automatic&&!isVisualAdapter(agent,command.slice(1))){
+   process.exitCode=await Bun.spawn(command,{stdin:'inherit',stdout:'inherit',stderr:'inherit'}).exited
+  }else process.exitCode=await runVisualBridge(agent,command)
+ }
  else if(cmd==='copilot-acp-bridge'){
   if(args[1]!=='--'||!args[2])throw new Error('Usage: copilot-acp-bridge -- <real-copilot> [args]')
   process.exitCode=await runCopilotAcpBridge(args.slice(2))
@@ -95,7 +126,7 @@ async function main(){
  else if(cmd==='agent-cli'){
   const agent=resolveAgent(args[1])
   if(agent.source!=='custom')throw new Error(`The ${agent.id} CLI executable was not found on PATH`)
-  process.exitCode=await Bun.spawn([agent.command,...args.slice(2)],{stdin:'inherit',stdout:'inherit',stderr:'inherit',env:{...process.env,...agent.env,TERN_ORCH_TSP_WRAPPED:'1'}}).exited
+  process.exitCode=await Bun.spawn([agent.command,...agent.args,...args.slice(2)],{stdin:'inherit',stdout:'inherit',stderr:'inherit',env:{...process.env,...agent.env,TERN_ORCH_TSP_WRAPPED:'1'}}).exited
  }
  else if(cmd==='install'||cmd==='uninstall'){
   const operation=cmd==='install'?install:uninstall

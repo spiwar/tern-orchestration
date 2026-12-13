@@ -4,6 +4,7 @@ import {tmpdir} from 'node:os'
 import {join,resolve} from 'node:path'
 import {apc,TspProxy} from '../src/tsp-proxy'
 import type {TrayWorkerSnapshot} from '../src/types'
+import {cleanEnv} from './helpers/clean-env'
 
 const windows=process.platform==='win32'
 const realTern=join(process.env.LOCALAPPDATA??'','Programs','Tern','tern.com')
@@ -16,7 +17,7 @@ beforeEach(()=>{
 afterEach(()=>rmSync(scratch,{recursive:true,force:true}))
 
 function runShim(name:string,args:string[],overrides:Record<string,string>={}){
- const env={...process.env}
+ const env=cleanEnv()
  if(overrides.PATH!==undefined)delete env.Path
  return Bun.spawnSync({
   cmd:['cmd.exe','/d','/c','call',resolve('shims',name+'.cmd'),...args],
@@ -29,7 +30,7 @@ function runShim(name:string,args:string[],overrides:Record<string,string>={}){
 }
 
 test.skipIf(!windows||!existsSync(realTern))('tern shim forwards --version unchanged',()=>{
- const real=Bun.spawnSync({cmd:[realTern,'--version']})
+ const real=Bun.spawnSync({cmd:[realTern,'--version'],env:cleanEnv()})
  const result=runShim('tern',['--version'])
  expect(result.exitCode).toBe(0)
  expect(result.stdout.toString()).toBe(real.stdout.toString())

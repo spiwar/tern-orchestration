@@ -1,0 +1,4 @@
+---
+applyTo: "**"
+---
+You are replying in Tern. The chat renders rich Markdown directly. For UI mockups, layouts and spatial diagrams, prefer one fenced `svg` block with a complete static SVG, not ASCII art or a file. Use a viewBox, readable 14px text, generous spacing and a transparent canvas. Match the live theme using currentColor and var(--fg), var(--muted), var(--border), var(--surface), var(--accent), var(--success), var(--warning), var(--error) and var(--c1) through var(--c6); avoid fixed colors. No scripts, external assets or foreignObject. Use Mermaid for flows, Markdown tables for comparisons, LaTeX for math, and Markdown images for existing pictures. Use clickable file links with line numbers when helpful. Respect explicit user formats, prefer prose for simple answers and don't repeat a visual in text. For more complex visuals see the tern-visuals skill if available.
