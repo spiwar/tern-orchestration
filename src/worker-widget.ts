@@ -1,17 +1,27 @@
 import {win32} from 'node:path'
-import {discoverAgents,type AgentSpec} from './agent-registry'
+import {discoverAgents,providerIcon,type AgentSpec} from './agent-registry'
 import {workspaceDirectory} from './workspace'
 import type {Broker} from './broker'
 import {now,type CoordinatorBinding,type WorkerRecord} from './types'
 
-type WidgetWorker=Pick<WorkerRecord,'id'|'name'|'agent'|'pane'|'windowKey'|'status'>&{
- model:string|null;effort:string|null;elapsedMs:number;coordinatorId:string|null;waiting:number;interrupted:number;summary:string|null
+type WidgetWorker=Pick<WorkerRecord,'id'|'name'|'agent'|'pane'|'windowKey'|'status'|'cwd'|'toolCount'>&{
+ model:string|null;effort:string|null;startedAt:number;elapsedMs:number;coordinatorId:string|null
+ summary:string|null;error:string|null;doing:string|null
 }
+const widgetFields=`w.id,w.name,COALESCE(w.agent,'codex') AS agent,w.pane,w.windowKey,w.status,w.cwd,w.coordinatorId,
+ COALESCE(w.executedModel,w.model) AS model,COALESCE(w.executedEffort,w.effort) AS effort,
+ COALESCE(w.startedAt,w.createdAt) AS startedAt,COALESCE(w.toolCount,0) AS toolCount,
+ substr(w.currentDoing,1,200) AS doing,substr(w.error,1,200) AS error,substr(w.summary,1,200) AS summary`
 const recoveryTask='Reconcile the interrupted turn using the current working tree, saved outputs and session history. Continue only work you can verify is unfinished and safe to retry. Do not repeat actions with uncertain effects; report what happened and ask before retrying them.'
 const pageSize=32
 
 function compact(text?:string|null){
  return text?.slice(0,200).replace(/[\uD800-\uDBFF]$/,'').replace(/\s+/g,' ').trim()||undefined
+}
+
+function widgetWorker({coordinatorId,summary,error,doing,...row}:WidgetWorker){
+ return{...row,icon:providerIcon(row.agent),coordinatorId:coordinatorId??undefined,
+  summary:compact(summary),error:compact(error),doing:compact(doing)}
 }
 
 function resumeTarget({provider,sessionId,cwd}:Pick<CoordinatorBinding,'provider'|'sessionId'|'cwd'>,agents:()=>AgentSpec[]){
@@ -37,26 +47,30 @@ function reviewableQuestionId(b:Broker,workerId:string,interrupted:boolean,quest
 
 export function widgetSnapshot(b:Broker){
  const workers=[],recoverable=[]
- const rows=b.store.db.query<WidgetWorker,[number]>(`SELECT w.id,w.name,COALESCE(w.agent,'codex') AS agent,w.pane,w.windowKey,w.status,
-  COALESCE(w.executedModel,w.model) AS model,COALESCE(w.executedEffort,w.effort) AS effort,
-  COALESCE(w.settledAt,?)-COALESCE(w.startedAt,w.createdAt) AS elapsedMs,w.coordinatorId,
-  EXISTS(SELECT 1 FROM questions q WHERE q.workerId=w.id AND q.status='pending') AS waiting,
-  w.interruptedAt IS NOT NULL AND w.status='stopped' AS interrupted,
-  CASE WHEN w.interruptedAt IS NOT NULL THEN substr(COALESCE(w.error,w.summary),1,200) END AS summary
+ const rows=b.store.db.query<WidgetWorker&{waiting:number},[number]>(`SELECT ${widgetFields},
+  MAX(0,COALESCE(w.settledAt,w.interruptedAt,?)-COALESCE(w.startedAt,w.createdAt)) AS elapsedMs,
+  EXISTS(SELECT 1 FROM questions q WHERE q.workerId=w.id AND q.status='pending') AS waiting
   FROM workers w WHERE NOT COALESCE(w.dismissed,0) AND (w.status IN ('running','queued') OR (w.status='stopped' AND w.interruptedAt IS NOT NULL))
   ORDER BY w.rowid`).all(now())
- for(const {waiting,interrupted,summary,coordinatorId,...row} of rows){
-  const item={...row,coordinatorId:coordinatorId??undefined,waiting:!!waiting}
-  if(interrupted)recoverable.push({...item,interrupted:true,reviewable:!!waiting&&!!reviewableQuestionId(b,row.id,true),summary:compact(summary)})
+ for(const {waiting,...row} of rows){
+  const item={...widgetWorker(row),waiting:!!waiting}
+  if(row.status==='stopped')recoverable.push({...item,interrupted:true,reviewable:!!waiting&&!!reviewableQuestionId(b,row.id,true),summary:item.error??item.summary})
   else workers.push(item)
  }
+ const recent=b.store.db.query<WidgetWorker&{generation:number|null},[]>(`SELECT ${widgetFields},c.generation,
+  MAX(0,COALESCE(w.settledAt,w.updatedAt)-COALESCE(w.startedAt,w.createdAt)) AS elapsedMs
+  FROM workers w LEFT JOIN coordinators c ON c.id=w.coordinatorId
+  WHERE w.status IN ('done','failed','stopped') AND w.interruptedAt IS NULL AND NOT COALESCE(w.dismissed,0)
+   AND (c.id IS NULL OR c.provider<>'' OR c.id<>'legacy-worker:'||w.id)
+  ORDER BY COALESCE(w.settledAt,w.updatedAt) DESC,w.rowid DESC LIMIT 10`).all()
+  .map(({generation,...row})=>({...widgetWorker(row),generation:generation??undefined}))
  const bindings=b.store.db.query<Pick<CoordinatorBinding,'pane'|'windowKey'|'id'|'generation'>&{readOnly:number},[]>(`SELECT pane,windowKey,coordinatorId AS id,generation,readOnly
   FROM coordinator_bindings ORDER BY generation`).all().map(binding=>({...binding,readOnly:!!binding.readOnly}))
  let agents:AgentSpec[]|undefined
  const coordinators=b.coordinators.summaries().map(owner=>({
   ...owner,resumable:owner.state==='detached'&&!!resumeTarget(owner,()=>agents??=discoverAgents({settingsPath:b.opts.settingsPath})),
  }))
- return{workers,coordinators,recoverable,bindings}
+ return{workers,coordinators,recoverable,bindings,recent}
 }
 
 function legacyHistory(b:Broker,offset:number){

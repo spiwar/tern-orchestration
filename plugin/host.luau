@@ -412,6 +412,126 @@ tern.on("reopen", function(ev)
 	for i, arg in ipairs(parts) do parts[i] = quote(arg) end
 	return (shell == "powershell" and "& " or "") .. table.concat(parts, " ")
 end)
+local ui = tern.ui
+local worker_tabs = {
+	{id = "all", label = "All"},
+	{id = "attention", label = "Attention"},
+	{id = "history", label = "History"},
+}
+local worker_states = {
+	Running = {status = "running", tone = "accent"},
+	Queued = {status = "pending", tone = "muted"},
+	Waiting = {status = "pending", tone = "pending"},
+	Interrupted = {status = "aborted", tone = "warning"},
+	Done = {status = "done", tone = "success"},
+	Failed = {status = "failed", tone = "error"},
+	Stopped = {status = "aborted", tone = "muted"},
+}
+local function worker_buttons(state, entry)
+	local buttons = {}
+	for _, action in ipairs(entry.actions) do
+		local route = state.data.context .. "/" .. entry.id .. "/" .. action.id
+		state.routes[route] = true
+		table.insert(buttons, ui.button(action.label, {
+			key = action.id, size = "sm", actions = {click = "worker=" .. route},
+		}))
+	end
+	if #buttons == 0 then return nil end
+	return ui.node("buttons", {label = entry.name or entry.label}, buttons)
+end
+local function worker_view(state, worker)
+	local status = worker_states[worker.status]
+	local stats = {tools = worker.tools}
+	if status.status == "running" or status.status == "pending" then
+		stats.age = worker.elapsed + math.floor(tern.now() - state.received)
+	else
+		stats.took = worker.elapsed
+	end
+	local meta = {ui.span(worker.agent, "strong")}
+	if worker.effort then table.insert(meta, ui.span(" · " .. worker.effort, "muted")) end
+	if worker.project then table.insert(meta, ui.span(" · " .. worker.project, "muted")) end
+	local agent = ui.node("agent", {
+		name = worker.name, status = status.status, badges = {{text = worker.status, tone = status.tone}},
+		model = worker.model, stats = stats, task = worker.detail,
+	})
+	return ui.node("col", {key = worker.id, gap = "xs"}, {
+		agent,
+		ui.node("row", {gap = "sm", justify = "between", align = "center", wrap = true}, {
+			ui.row({ui.node("avatar", {icon = worker.icon, text = worker.agent, size = "sm"}), ui.text(meta)}),
+			worker_buttons(state, worker),
+		}),
+	})
+end
+local function worker_panel_view(state)
+	state.routes = {}
+	local data = state.data
+	local head = {ui.span("Workers", "title")}
+	local main = {ui.node("row", {key = "head", justify = "between", align = "center"}, {
+		ui.text(head), data and data.target and ui.text(ui.span(data.target, "muted")) or nil,
+	})}
+	if not data or data.offline then
+		table.insert(main, ui.text(ui.span(data and "Disconnected · Reconnecting to the broker…" or "Connecting to the broker…", "muted")))
+		return {main = ui.col(main)}
+	end
+	table.insert(main, ui.stats({
+		{label = "Running", value = tostring(data.running)},
+		{label = "Attention", value = tostring(data.attention), tone = data.attention > 0 and "warning" or nil},
+		{label = "Done", value = tostring(data.done), sub = "Recent history"},
+	}))
+	local active = worker_tabs[state.tab].id
+	table.insert(main, ui.node("tabs", {key = "tabs", items = worker_tabs, active = active}))
+	local entries = {}
+	if active == "history" then
+		for _, worker in ipairs(data.recent) do table.insert(entries, worker_view(state, worker)) end
+	else
+		for _, group in ipairs(data.groups) do
+			if active == "all" or group.attention then
+				local label = {ui.span(group.label, "strong")}
+				if group.state ~= "" then table.insert(label, ui.span(" · " .. group.state, "warning")) end
+				table.insert(entries, ui.node("row", {key = group.id, gap = "sm", justify = "between", wrap = true}, {
+					ui.text(label), worker_buttons(state, group),
+				}))
+				for _, worker in ipairs(group.workers) do
+					if active == "all" or worker.attention then table.insert(entries, worker_view(state, worker)) end
+				end
+			end
+		end
+	end
+	if #entries == 0 then
+		local empty = {all = "No active workers", attention = "Nothing needs attention", history = "No recent results"}
+		table.insert(entries, ui.text(ui.span(empty[active], "muted")))
+	end
+	table.insert(main, ui.node("col", {key = active, gap = "md"}, entries))
+	return {
+		main = ui.col(main),
+		dock = ui.row({ui.text({ui.span("Tab", "key"), ui.span(" Next view    ", "muted"),
+			ui.span("Shift Tab", "key"), ui.span(" Previous view", "muted")})}),
+	}
+end
+tern.block.define("workers", {
+	font = "sans",
+	init = function() return {tab = 1} end,
+	view = worker_panel_view,
+	key = function(state, key)
+		if key.name ~= "tab" or key.ctrl or key.alt or key.meta then return false end
+		state.tab = (state.tab - 1 + (key.shift and -1 or 1)) % #worker_tabs + 1
+		return true
+	end,
+	event = function(state, ev, cx)
+		if ev.ev == "select" and ev.id == "main.tabs" then
+			for index, tab in ipairs(worker_tabs) do
+				if ev.item == tab.id then state.tab = index; break end
+			end
+		elseif ev.ev == "action" and ev.id == "main" and ev.act == "workers_snapshot" then
+			local ok, data = pcall(tern.json.decode, ev.value)
+			if ok and type(data) == "table" and (data.offline or type(data.groups) == "table") then
+				state.data, state.received = data, tern.now()
+			end
+		elseif ev.ev == "action" and ev.act == "worker" and state.routes[ev.value] then
+			cx:open("tern-tern-orchestration:workers/" .. ev.value)
+		end
+	end,
+})
 tern.on("unload", function()
 	if broker_child then broker_child:kill(); broker_child = nil end
 end)

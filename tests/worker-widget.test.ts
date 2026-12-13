@@ -68,6 +68,58 @@ test('widget reports global active work and actionable detached state but exclud
  expect(await (await post(b,'inspect',scope(current,detached))).json()).toEqual({ok:true,summary:'Detached result'})
 })
 
+test('live and interrupted rows show execution details and bounded progress without exposing transcripts',async()=>{
+ const b=await setup()
+ const owner=b.attachCoordinator(binding('work','Work'))
+ const startedAt=Date.now()-3000
+ const running=addWorker(b,owner,'running',{agent:'claude',model:'requested',executedModel:'sonnet',effort:'low',executedEffort:'high',
+  toolCount:7,startedAt,currentDoing:'Running\n  tests',cwd:dir!,summary:'Latest update',output:'Full transcript'})
+ const interrupted=addWorker(b,owner,'stopped',{agent:'codex',model:'gpt-6.3-astra',effort:'medium',toolCount:3,
+  startedAt:100,settledAt:1600,interruptedAt:3000,cwd:dir!,currentDoing:'a'.repeat(300),error:'Broker restarted',summary:'Prior turn'})
+ const snapshot=widgetSnapshot(b)
+ expect(snapshot.workers[0]).toMatchObject({id:running.id,agent:'claude',icon:'provider:anthropic',model:'sonnet',effort:'high',
+  startedAt,toolCount:7,doing:'Running tests',cwd:dir,summary:'Latest update'})
+ expect(snapshot.workers[0].elapsedMs).toBeGreaterThanOrEqual(3000)
+ expect(snapshot.workers[0]).not.toHaveProperty('output')
+ expect(snapshot.recoverable[0]).toMatchObject({id:interrupted.id,agent:'codex',model:'gpt-6.3-astra',effort:'medium',
+  elapsedMs:1500,startedAt:100,toolCount:3,doing:'a'.repeat(200),cwd:dir,error:'Broker restarted',summary:'Broker restarted'})
+ expect(snapshot.recent).toEqual([])
+})
+
+test('recent history is globally ordered, limited, inspectable and excludes active, dismissed and interrupted work',async()=>{
+ const b=await setup()
+ const a=b.attachCoordinator(binding('first','First')),other=b.attachCoordinator(binding('second','Second'))
+ const older=Array.from({length:12},(_,i)=>addWorker(b,a,'done',{startedAt:1,settledAt:100+i}))
+ const stopped=addWorker(b,a,'stopped',{startedAt:2,settledAt:500})
+ const failed=addWorker(b,other,'failed',{startedAt:20,settledAt:500,error:'Build failed'})
+ const newest=addWorker(b,other,'done',{agent:'codex',model:'requested',executedModel:'actual',effort:'medium',startedAt:10,
+  settledAt:750,summary:'Verified\n output',cwd:dir!,toolCount:2})
+ addWorker(b,a,'stopped',{settledAt:900,interruptedAt:905})
+ addWorker(b,a,'done',{settledAt:910,dismissed:true})
+ addWorker(b,a,'running')
+ const {recent,coordinators}=widgetSnapshot(b)
+ expect(coordinators.some(c=>c.id===other.id)).toBe(false)
+ expect(recent.map(w=>w.id)).toEqual([newest.id,failed.id,stopped.id,...older.slice(-7).reverse().map(w=>w.id)])
+ expect(recent[0]).toMatchObject({agent:'codex',model:'actual',effort:'medium',status:'done',toolCount:2,elapsedMs:740,
+  cwd:dir,summary:'Verified output',coordinatorId:other.id,generation:other.generation})
+ expect(recent[1]).toMatchObject({status:'failed',elapsedMs:480,error:'Build failed'})
+ expect((await post(b,'inspect',{...scope(a),workerId:newest.id,coordinatorId:recent[0].coordinatorId,generation:recent[0].generation})).ok).toBe(true)
+})
+
+test('the window stream moves completed workers into history on the next status snapshot',async()=>{
+ const b=await setup(),owner=b.attachCoordinator(binding('panel','Panel'))
+ const worker=addWorker(b,owner,'running',{currentDoing:'Testing',toolCount:2})
+ const response=await b.fetch(new Request(`${b.url}/window/stream?windowKey=${owner.windowKey}`,{headers:{authorization:`Bearer ${b.token}`}}))
+ const reader=response.body!.getReader()
+ const next=async()=>JSON.parse(new TextDecoder().decode((await reader.read()).value))
+ try{
+  expect(await next()).toMatchObject({type:'snapshot',workers:[{id:worker.id,doing:'Testing',toolCount:2}],recent:[]})
+  b.store.updateWorker(worker.id,{status:'done',settledAt:Date.now(),summary:'Tests passed'})
+  b.notifyStatus()
+  expect(await next()).toMatchObject({type:'status_snapshot',workers:[],recent:[{id:worker.id,summary:'Tests passed',generation:owner.generation}]})
+ }finally{await reader.cancel()}
+})
+
 test('attach fences old source and target generations and moves the explicit detached group with a briefing',async()=>{
  const b=await setup()
  const source=b.attachCoordinator(binding('source','Source'))
@@ -332,7 +384,7 @@ test('legacy history stays out of the idle widget and can be attached without a 
  const q=b.store.question({workerId:approval.id,dispatchId:d.id,question:'Obsolete permission'})
  b.store.wake({pane:approval.pane,windowKey:approval.windowKey,workerId:approval.id,kind:'wake_coordinator',text:`Worker ${approval.id} asks: Obsolete permission. Use reply_to_worker("${q.id}", answer).`})
  b=await setup()
- expect(widgetSnapshot(b)).toEqual({workers:[],coordinators:[],recoverable:[],bindings:[]})
+ expect(widgetSnapshot(b)).toEqual({workers:[],coordinators:[],recoverable:[],bindings:[],recent:[]})
  expect(b.store.getQuestion(q.id)?.status).toBe('cancelled')
  const focus=b.attachCoordinator({...binding('focus','Focus'),windowKey:''})
  const wakes:string[]=[]

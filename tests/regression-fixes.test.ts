@@ -104,6 +104,7 @@ test('repository root is a Tern plugin package',()=>{
   icon:'sparkle',
   host:'plugin/host.luau',
   window:'plugin/window.luau',
+  blocks:[{id:'workers',title:'Workers',icon:'sparkle',palette:true}],
  }
  expect(Bun.TOML.parse(readFileSync(new URL('../plugin.toml',import.meta.url),'utf8'))).toEqual(manifest)
  for(const entry of [manifest.host,manifest.window])expect(existsSync(new URL(`../${entry}`,import.meta.url))).toBe(true)

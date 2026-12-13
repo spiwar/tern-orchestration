@@ -89,7 +89,8 @@ end
 local function focus_unchanged(scope, cx)
 	if stopped or not cx then return false end
 	if stream_ready and scope.epoch == focus_epoch and scope.windowKey == cx:window_key()
-		and scope.pane == pane_key(cx.session:focused()) and same_binding(scope.binding, local_binding(scope.pane)) then
+		and (scope.panel or scope.pane) == pane_key(cx.session:focused()) and same_binding(scope.binding, local_binding(scope.pane))
+		and (not scope.panel or cx.session:pane(tonumber(scope.pane))) then
 		return true
 	end
 	cx:toast("info", "Workers: context changed", "Refocus the intended pane and try again.")
@@ -473,7 +474,54 @@ tern.override("new_tab", function(cx)
 	if setting_string(cx, "new_blocks") ~= "agent" or not default_omp_agent(cx) then return false end
 	return open_wrapped_omp(cx, "new_tab")
 end)
-local widget = {attached = {}, detached = {}, interrupted = {}, groups = {}, entries = {}, active = 0}
+local panel_kind = "tern-orchestration.workers"
+local panel_target, focused_panel
+local function remember_target(cx)
+	local pane = cx.session:focused()
+	local info = pane and cx.session:pane(pane)
+	focused_panel = info and info.block == panel_kind and pane_key(pane) or nil
+	if info and not focused_panel then panel_target = pane_key(pane) end
+end
+local function local_panels(cx)
+	local panels = {}
+	for _, pane in ipairs(cx.session:panes()) do
+		if pane.block == panel_kind then table.insert(panels, pane.pane) end
+	end
+	if #panels == 0 then return panels end
+	for _, host in ipairs(cx.hosts:list()) do
+		if host.kind == "local" then
+			for i = #panels, 1, -1 do
+				if not table.find(host.panes, panels[i]) then table.remove(panels, i) end
+			end
+			return panels
+		end
+	end
+	return {}
+end
+local function open_panel(cx)
+	remember_target(cx)
+	local existing = local_panels(cx)[1]
+	if existing then cx.layout:focus(existing); return end
+	if cx.hosts:current().kind ~= "local" or not cx.layout:new_tab({block = panel_kind}) then
+		cx:toast("info", "Open Workers in a local session with Tern Orchestration enabled")
+	end
+end
+tern.command({id = "open_panel", title = "Open Workers panel", icon = "sparkle", run = open_panel})
+local function worker_scope(cx)
+	local scope = focus_scope(cx)
+	local pane = cx.session:focused()
+	local info = pane and cx.session:pane(pane)
+	if info and info.block == panel_kind then
+		scope.panel = scope.pane
+		scope.binding = local_binding(panel_target)
+		if scope.binding then scope.pane = panel_target end
+	end
+	return scope
+end
+local function empty_widget()
+	return {attached = {}, detached = {}, recent = {}, groups = {}, entries = {}, active = 0, interrupted = 0}
+end
+local widget = empty_widget()
 local widget_page = 1
 local widget_detail
 local page_size = 27
@@ -483,26 +531,48 @@ end
 local function legacy_key(pane, key)
 	return "legacy:" .. #key .. ":" .. key .. pane
 end
+local function concise(text, limit)
+	local clean = string.match(string.gsub(text, "%s+", " "), "^%s*(.-)%s*$")
+	local cut = utf8.offset(clean, limit + 1)
+	if not cut or cut > #clean then return clean end
+	return string.sub(clean, 1, utf8.offset(clean, limit) - 1) .. "…"
+end
+local function project(cwd)
+	return string.match(cwd or "", "([^/\\]+)[/\\]*$")
+end
+local function short_model(w)
+	local model = text_value(w.model) or w.agent or "Worker"
+	model = string.match(model, "[^/]+$") or model
+	model = string.gsub(model, "^[Gg][Pp][Tt]%-", "")
+	model = string.gsub(model, "[-_]([a-z])", function(letter) return " " .. string.upper(letter) end)
+	return concise(model, 16)
+end
+local function row_id(value)
+	if #value > 64 or string.find(value, "[^%w:_%-]") then return tern.sha256(value) end
+	return value
+end
+local status_names = {running = "Running", queued = "Queued", done = "Done", failed = "Failed", stopped = "Stopped"}
 local function widget_pages()
-	return math.max(1, math.ceil((#widget.attached + #widget.detached + #widget.interrupted) / page_size))
+	return math.max(1, math.ceil((#widget.attached + #widget.detached) / page_size))
 end
 local function set_widget(x)
-	local view = {attached = {}, detached = {}, interrupted = {}, groups = {}, entries = {}, active = 0}
+	local view = empty_widget()
+	view.received = tern.now()
 	local groups, owners = {}, {}
-	local function worker_row(w, interrupted)
+	local function worker_row(w, history)
 		local owner = owners[w.coordinatorId]
-		local id = (interrupted and "r:" or "w:") .. w.id
+		if history and not owner and w.coordinatorId then owner = {id = w.coordinatorId, generation = w.generation} end
+		local id = (history and "h:" or w.interrupted and "r:" or "w:") .. w.id
 		if owner then id ..= ":" .. tostring(owner.generation) end
-		local status = interrupted and "Interrupted" or (w.waiting and "Waiting" or w.status)
-		if interrupted and w.waiting then
-			status ..= w.reviewable and " · Waiting" or " · Waiting (review unavailable)"
-		end
+		id = row_id(id)
+		local status = w.interrupted and "Interrupted" or w.waiting and "Waiting" or status_names[w.status]
+		local name = text_value(w.name) or w.agent
+		if name == w.id then name = w.agent end
 		local row = {
-			id = id, label = clip(w.name or w.id),
-			text = clip(status .. " · " .. (text_value(w.model) or w.agent or "Worker")),
-			tone = (interrupted or w.waiting) and "warn" or nil,
+			id = id, label = concise(name, 22), text = status .. " · " .. short_model(w),
+			tone = (w.interrupted or w.waiting) and "warn" or nil,
 		}
-		local entry = {row = row, worker = w, owner = owner, interrupted = interrupted}
+		local entry = {row = row, worker = w, owner = owner, name = name, interrupted = w.interrupted, history = history, status = status}
 		view.entries[id] = entry
 		return entry
 	end
@@ -522,43 +592,42 @@ local function set_widget(x)
 			if detached or owner.waitingCount > 0 then view.warn = true end
 		end
 	end
-	for _, w in ipairs(x.workers or {}) do
-		if w.status == "running" or w.status == "queued" then
-			local group = view.groups[w.coordinatorId]
-			if not group and not w.coordinatorId then
-				local pane, key = pane_key(w.pane), w.windowKey or window_key
-				group = add_group(legacy_key(pane, key), nil, pane, key)
-			end
-			if group then table.insert(group.workers, worker_row(w, false)) end
-			view.active += 1
-			if w.waiting then view.warn = true end
+	local function add_worker(w)
+		local group = view.groups[w.coordinatorId]
+		if not group then
+			local pane, key = pane_key(w.pane), w.windowKey or window_key
+			group = add_group(w.coordinatorId or legacy_key(pane, key), owners[w.coordinatorId], pane, key)
 		end
+		table.insert(group.workers, worker_row(w, false))
+		if w.interrupted then view.interrupted += 1 else view.active += 1 end
+		if w.waiting or w.interrupted then view.warn = true end
 	end
+	for _, w in ipairs(x.workers or {}) do
+		if w.status == "running" or w.status == "queued" then add_worker(w) end
+	end
+	for _, w in ipairs(x.recoverable or {}) do add_worker(w) end
+	for _, w in ipairs(x.recent or {}) do table.insert(view.recent, worker_row(w, true)) end
 	for _, group in ipairs(groups) do
 		local owner = group.owner
 		local detached = owner and owner.state ~= "attached"
-		local id = owner and ("c:" .. owner.id .. ":" .. tostring(owner.generation)) or group.key
-		local text = tostring(#group.workers) .. " active"
-		if owner then
-			if owner.waitingCount > 0 then text ..= " · " .. tostring(owner.waitingCount) .. " waiting" end
-			if detached and owner.unreadCount > 0 then text ..= " · " .. tostring(owner.unreadCount) .. " unread" end
-			if owner.interruptedCount > 0 then text ..= " · " .. tostring(owner.interruptedCount) .. " interrupted" end
-		end
-		local label = owner and (text_value(owner.provider) or "Previous worker history") or "Coordinator"
-		if group.pane then label ..= " · Pane " .. pane_key(group.pane) end
-		if owner and owner.cwd then label ..= " · " .. owner.cwd end
-		group.row = {id = id, label = clip(label), text = text, tone = detached and "warn" or "muted"}
+		local id = row_id(owner and ("c:" .. owner.id .. ":" .. tostring(owner.generation)) or group.key)
+		local first = group.workers[1]
+		local folder = project(owner and owner.cwd) or project(first and first.worker.cwd)
+		local provider = owner and text_value(owner.provider) or (first and first.worker.agent) or "Coordinator"
+		local label = folder and (concise(folder, 24) .. " · " .. concise(provider, 14)) or concise(provider, 24)
+		local text = detached and "Detached" or ""
+		if detached and owner.unreadCount > 0 then text ..= " · " .. tostring(owner.unreadCount) .. " unread" end
+		group.row = {id = id, label = label, text = text, tone = detached and "warn" or "muted"}
 		group.detached = detached
 		view.entries[id] = group
 		local section = detached and view.detached or view.attached
 		group.first = #section + 1
 		table.insert(section, group)
-		for _, entry in ipairs(group.workers) do table.insert(section, entry) end
+		for _, entry in ipairs(group.workers) do
+			entry.group = group
+			table.insert(section, entry)
+		end
 		group.last = #section
-	end
-	for _, w in ipairs(x.recoverable or {}) do
-		table.insert(view.interrupted, worker_row(w, true))
-		view.warn = true
 	end
 	widget = view
 	widget_page = math.min(widget_page, widget_pages())
@@ -569,7 +638,8 @@ local function entry_actions(entry, binding)
 	local owner, worker = entry.owner, entry.worker
 	local viewer = owner and binding and binding.readOnly and binding.id == owner.id
 	if worker then
-		local actions = {action("inspect", "Inspect")}
+		local actions = {action("inspect", entry.interrupted and "Inspect" or "Open")}
+		if entry.history then return actions end
 		if worker.waiting and (not entry.interrupted or worker.reviewable) then
 			table.insert(actions, action("review", "Review"))
 		end
@@ -594,7 +664,8 @@ local function entry_actions(entry, binding)
 			table.insert(actions, action("takeover", "Take over"))
 		elseif binding and not binding.readOnly and binding.id ~= owner.id then
 			table.insert(actions, action("attach", "Attach"))
-		elseif owner.unreadCount > 0 then
+		end
+		if not viewer and owner.unreadCount > 0 then
 			table.insert(actions, action("dismiss", "Clear unread"))
 		end
 	else
@@ -603,40 +674,50 @@ local function entry_actions(entry, binding)
 	end
 	return actions
 end
+local function panel_link()
+	return {id = "panel", text = "", actions = {action("open_panel", "Open Workers panel")}}
+end
 local function widget_card(focused)
 	if widget_detail and focused == widget_detail.pane then return widget_detail.rows end
-	local binding = local_binding(focused)
+	local binding = local_binding(focused == focused_panel and panel_target or focused)
 	local group = widget.groups[binding and binding.id or legacy_key(focused, window_key)]
 	if group and group.detached then group = nil end
 	local rows = {}
 	local page = math.min(widget_page, widget_pages())
 	local skip, left = (page - 1) * page_size, page_size
-	local function section(label, entries, first, last, continued)
-		if left == 0 or last < first then return false end
+	local function append(entry)
+		local row = table.clone(entry.row)
+		local actions = entry_actions(entry, binding)
+		if #actions > 2 then
+			if entry.interrupted then table.remove(actions, 1) end
+			while #actions > 2 do table.remove(actions) end
+		end
+		if entry == group then
+			row.text = binding and binding.readOnly and "Viewing" or "Current"
+			row.tone = "accent"
+		end
+		if #actions > 0 then row.actions = actions end
+		table.insert(rows, row)
+	end
+	local function section(entries, first, last)
+		if left == 0 or last < first then return end
 		local count = last - first + 1
-		if skip >= count then skip -= count; return false end
-		if not continued then table.insert(rows, {label = label, text = "", tone = "muted"}) end
+		if skip >= count then skip -= count; return end
 		local start = first + skip
 		local finish = math.min(last, start + left - 1)
-		for i = start, finish do
-			local entry = entries[i]
-			local row = table.clone(entry.row)
-			row.actions = entry_actions(entry, binding)
-			table.insert(rows, row)
-		end
+		if entries[start].group then append(entries[start].group) end
+		for i = start, finish do append(entries[i]) end
 		skip, left = 0, left - (finish - start + 1)
-		return true
 	end
 	local attached = widget.attached
 	if group then
-		section("Current coordinator", attached, group.first, group.last)
-		local shown = section("Other coordinators", attached, 1, group.first - 1)
-		section("Other coordinators", attached, group.last + 1, #attached, shown)
+		section(attached, group.first, group.last)
+		section(attached, 1, group.first - 1)
+		section(attached, group.last + 1, #attached)
 	else
-		section("Other coordinators", attached, 1, #attached)
+		section(attached, 1, #attached)
 	end
-	section("Detached coordinators", widget.detached, 1, #widget.detached)
-	section("Interrupted workers", widget.interrupted, 1, #widget.interrupted)
+	section(widget.detached, 1, #widget.detached)
 	local pages = widget_pages()
 	if pages > 1 then
 		local actions = {}
@@ -644,13 +725,76 @@ local function widget_card(focused)
 		if page < pages then table.insert(actions, action("next", "Next")) end
 		table.insert(rows, {id = "pages", label = "Page", text = tostring(page) .. " of " .. tostring(pages), actions = actions})
 	end
+	table.insert(rows, panel_link())
 	return rows
+end
+local function panel_context(binding)
+	return tern.sha256(tern.json.encode({window_key, panel_target or "", binding and binding.generation or 0, focus_epoch}))
+end
+local function panel_data(cx)
+	if not stream_ready then return {offline = true} end
+	local age = math.floor(tern.now() - widget.received)
+	local binding = local_binding(panel_target)
+	local data = {context = panel_context(binding), groups = {}, recent = {}, running = 0, attention = 0, done = 0}
+	if binding then
+		local current = widget.groups[binding.id]
+		local pane = cx.session:pane(tonumber(panel_target))
+		local name = current and current.row.label or (pane and pane.title) or "Coordinator"
+		data.target = (binding.readOnly and "Viewing · " or "Controller · ") .. concise(name, 44)
+	elseif widget.interrupted > 0 or #widget.detached > 0 then
+		data.target = "Open from a coordinator to attach or recover workers"
+	end
+	local function worker_data(entry)
+		local w = entry.worker
+		local live = not entry.history and not entry.interrupted
+		return {
+			id = entry.row.id, name = concise(entry.name, 64),
+			agent = w.agent, icon = w.icon, model = text_value(w.model), effort = text_value(w.effort),
+			project = project(w.cwd), status = entry.status, elapsed = w.elapsedMs + (live and age or 0), tools = w.toolCount,
+			detail = (live and w.doing) or w.error or w.summary,
+			attention = w.waiting or w.interrupted or (entry.group and entry.group.detached),
+			actions = entry_actions(entry, binding),
+		}
+	end
+	for _, entries in ipairs({widget.attached, widget.detached}) do
+		for _, entry in ipairs(entries) do
+			if not entry.worker then
+				local group = {
+					id = entry.row.id, label = entry.row.label, state = entry.row.text,
+					actions = entry_actions(entry, binding), workers = {}, attention = entry.detached,
+				}
+				for _, worker in ipairs(entry.workers) do
+					local item = worker_data(worker)
+					if item.status == "Running" then data.running += 1 end
+					if item.attention then data.attention += 1; group.attention = true end
+					table.insert(group.workers, item)
+				end
+				if entry.detached and #entry.workers == 0 then data.attention += 1 end
+				table.insert(data.groups, group)
+			end
+		end
+	end
+	for _, entry in ipairs(widget.recent) do
+		local item = worker_data(entry)
+		if item.status == "Done" then data.done += 1 end
+		table.insert(data.recent, item)
+	end
+	return data
+end
+local function refresh_panels(cx)
+	if not cx or stopped then return end
+	local panels = local_panels(cx)
+	if #panels == 0 then return end
+	local payload = tern.json.encode(panel_data(cx))
+	for _, pane in ipairs(panels) do
+		cx.session:event(pane, {ev = "action", id = "main", act = "workers_snapshot", value = payload})
+	end
 end
 local function can_clear_unread(entry, binding)
 	return entry.detached and entry.owner.unreadCount > 0
 		and not (binding and binding.readOnly and binding.id == entry.owner.id)
 end
-local function show_details(entry, scope, data)
+local function show_details(entry, scope, data, cx)
 	local id = entry.row.id
 	local rows = {{label = entry.row.label, text = "", tone = "accent"}}
 	for _, field in ipairs({"task", "summary"}) do
@@ -658,10 +802,17 @@ local function show_details(entry, scope, data)
 		if value then table.insert(rows, {label = field == "task" and "Task" or "Summary", text = clip(value)}) end
 	end
 	if #rows == 1 then table.insert(rows, {text = "No task summary is available."}) end
+	if scope.panel then
+		local items = {}
+		for i = 2, #rows do table.insert(items, {label = rows[i].label or "Worker", detail = rows[i].text}) end
+		cx:pick({placeholder = entry.row.label, items = items})
+		return
+	end
 	if can_clear_unread(entry, scope.binding) then
 		table.insert(rows, {id = id, text = "", actions = {action("dismiss", "Clear unread")}})
 	end
 	table.insert(rows, {id = "details", text = "", actions = {action("back", "Back")}})
+	table.insert(rows, panel_link())
 	widget_detail = {id = id, pane = scope.pane, rows = rows}
 	tern.chrome.refresh()
 end
@@ -742,21 +893,10 @@ local confirmations = {
 	dismiss = {"Dismiss this recovery item?", "Dismiss"},
 	stop = {"Stop this worker?", "Stop worker"},
 }
-tern.on("widget_action", function(ev, cx)
-	if ev.widget ~= "worker" then return false end
-	if ev.row == "pages" and (ev.act == "prev" or ev.act == "next") then
-		widget_page = math.clamp(math.min(widget_page, widget_pages()) + (ev.act == "prev" and -1 or 1), 1, widget_pages())
-		tern.chrome.refresh()
-		return true
-	elseif ev.row == "details" and ev.act == "back" then
-		widget_detail = nil
-		tern.chrome.refresh()
-		return true
-	end
+local function worker_action(ev, cx, scope)
 	local entry = widget.entries[ev.row]
-	local scope = focus_scope(cx)
 	if not entry or not focus_unchanged(scope, cx) then return true end
-	local allowed = ev.act == "dismiss" and widget_detail and widget_detail.id == ev.row and can_clear_unread(entry, scope.binding)
+	local allowed = false
 	for _, choice in ipairs(entry_actions(entry, scope.binding)) do if choice.id == ev.act then allowed = true; break end end
 	if not allowed then return true end
 	local b = read_broker()
@@ -774,7 +914,7 @@ tern.on("widget_action", function(ev, cx)
 			if data.pane and not entry.interrupted then
 				go_to(b, scope, next_cx, pane_key(data.pane), data.windowKey or (owner and owner.windowKey) or window_key, owner)
 			else
-				show_details(widget.entries[ev.row], scope, data)
+				show_details(widget.entries[ev.row], scope, data, next_cx)
 			end
 		end)
 	elseif ev.act == "review" then
@@ -798,6 +938,35 @@ tern.on("widget_action", function(ev, cx)
 		end)
 	end
 	return true
+end
+tern.on("widget_action", function(ev, cx)
+	if ev.widget ~= "worker" then return false end
+	if ev.row == "panel" and ev.act == "open_panel" then
+		open_panel(cx)
+	elseif ev.row == "pages" and (ev.act == "prev" or ev.act == "next") then
+		widget_page = math.clamp(math.min(widget_page, widget_pages()) + (ev.act == "prev" and -1 or 1), 1, widget_pages())
+		tern.chrome.refresh()
+	elseif ev.row == "details" and ev.act == "back" then
+		widget_detail = nil
+		tern.chrome.refresh()
+	else
+		return worker_action(ev, cx, worker_scope(cx))
+	end
+	return true
+end)
+tern.route.link(function(link, cx)
+	local context, row, act = string.match(link.url, "^tern%-tern%-orchestration:workers/(%x+)/([%w:_%-]+)/(%w+)$")
+	if not context then return nil end
+	if link.pane and link.pane == cx.session:focused() and table.find(local_panels(cx), link.pane) then
+		local scope = worker_scope(cx)
+		if scope.panel and context == panel_context(scope.binding) and widget.entries[row] then
+			worker_action({row = row, act = act}, cx, scope)
+		else
+			cx:toast("info", "Workers changed", "Review the refreshed panel and try again.")
+			refresh_panels(cx)
+		end
+	end
+	return {handled = true}
 end)
 local function post_event(kind, ev, b, callback)
 	b = b or read_broker()
@@ -942,7 +1111,7 @@ local function cancel_wake(wake)
 			and (wake.coordinatorId == nil or item.coordinatorId == wake.coordinatorId)
 	end)
 end
-local function update_snapshot(x)
+local function update_snapshot(x, cx)
 	local old = bindings
 	bindings = {}
 	for _, binding in ipairs(x.bindings or {}) do bindings[pane_key(binding.pane)] = binding end
@@ -964,6 +1133,7 @@ local function update_snapshot(x)
 		if pending_wakes[pane] then schedule_recheck(pane, 0) end
 	end
 	set_widget(x)
+	refresh_panels(cx)
 end
 local function handle(line, cx)
 	if line == "" then return true end
@@ -972,7 +1142,7 @@ local function handle(line, cx)
 	elseif x.type == "cancel_wake" and x.wake then cancel_wake(x.wake)
 	elseif x.type == "capture_transcript" and cx then capture_transcript(x, cx)
 	elseif x.type == "launch_handoff" and cx then launch_handoff(x, cx)
-	elseif x.type == "status_snapshot" or x.type == "snapshot" then update_snapshot(x) end
+	elseif x.type == "status_snapshot" or x.type == "snapshot" then update_snapshot(x, cx) end
 	return true
 end
 local function connect()
@@ -990,10 +1160,11 @@ local function connect()
 			handle(line, cx)
 		end
 		return not stopped
-	end}, function()
+	end}, function(_, cx)
 		if stopped then return end
 		stream_ready = false
 		focus_epoch += 1
+		refresh_panels(cx)
 		if received then backoff = 200 end
 		tern.timer(backoff, connect)
 		if not received then backoff = math.min(backoff * 2, 2000) end
@@ -1002,6 +1173,7 @@ end
 local function boot(cx)
 	if booted or stopped or not cx then return end
 	booted = true
+	remember_target(cx)
 	ensure_mcp_registered(cx)
 	local ok, key = pcall(function() return cx:window_key() end)
 	if ok and key then window_key = key end
@@ -1011,8 +1183,10 @@ end
 tern.on("window_start", boot)
 -- Reloads replace the plugin VM without firing window_start again.
 tern.timer(0, boot)
-tern.on("focus", function()
+tern.on("focus", function(_, cx)
 	focus_epoch += 1
+	remember_target(cx)
+	if focused_panel then tern.timer(0, refresh_panels) end
 	widget_page, widget_detail = 1, nil
 	tern.chrome.refresh()
 end)
@@ -1035,11 +1209,24 @@ tern.on("pane_closed", function(ev)
 	end
 	post_event("pane_closed", ev)
 end)
+tern.css("worker-card", [[
+:root:has(#widgetbar .wg.open[data-widget="tern-orchestration/worker"]) .kit-popover.wgc {
+	width: 448px;
+	max-width: calc(100vw - 32px);
+}
+]])
 tern.chrome.widget("worker", {name = "Workers", description = "Tern orchestration workers", icon = "sparkle", render = function(pane)
 	local active = widget.active
-	if active == 0 and #widget.detached == 0 and #widget.interrupted == 0 then return nil end
+	if active == 0 and #widget.detached == 0 and widget.interrupted == 0 then return nil end
+	local text = active > 0 and (tostring(active) .. " live") or ""
+	if widget.interrupted > 0 then
+		text ..= (active > 0 and " · " or "") .. tostring(widget.interrupted) .. " interrupted"
+	elseif active == 0 then
+		text = "Workers · Detached"
+	end
 	return {
-		text = active == 0 and "Workers need attention" or (tostring(active) .. (active == 1 and " worker" or " workers")),
+		text = text,
+		command = "plugin.tern-orchestration.open_panel",
 		tone = widget.warn and "warn" or "accent",
 		card = widget_card(pane_key(pane and pane.pane)),
 	}
