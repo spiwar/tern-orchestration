@@ -127,6 +127,8 @@ export function providerIcon(agentId?: string): string {
   case 'claude': case 'anthropic': return 'provider:anthropic'
   case 'copilot': case 'github-copilot': return 'provider:github-copilot'
   case 'agy': case 'antigravity': return 'provider:google-antigravity'
+  case 'zcode': case 'zcode-acp': return 'provider:zai'
+  case 'devin-acp': return 'provider:devin'
   case 'omp': return 'app-omp'
  }
  const slug = id.replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')

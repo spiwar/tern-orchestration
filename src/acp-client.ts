@@ -41,11 +41,15 @@ export class AcpClient extends EventEmitter{
    while((i=this.buf.indexOf('\n'))>=0){
     const line=this.buf.slice(0,i).trim();this.buf=this.buf.slice(i+1)
     // A session/load response separates historical updates from live updates even within one read.
-    if(line&&this.handle(line))await Promise.resolve()
+    if(line&&this.handleLine(line))await Promise.resolve()
    }
   }
+  this.buf+=dec.decode()
+  const trailing=this.buf.trim()
+  this.buf=''
+  if(trailing)this.handleLine(trailing)
  }
- private handle(line:string){
+ private handleLine(line:string){
   if(this.closed)return
   let m:any; try{m=JSON.parse(line)}catch{return}
   if(m.id!==undefined&&(m.result!==undefined||m.error!==undefined)){

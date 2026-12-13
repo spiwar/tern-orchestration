@@ -21,25 +21,28 @@ const candidatesByMode={
  'full-access':{
   codex:['agent-full-access','full-access','bypassPermissions','approveAll'],
   claude:['bypassPermissions','full-access','agent-full-access','approveAll'],
-  agy:['auto','full-access','default'],copilot:['agent'],
+  agy:['auto','full-access','default'],copilot:['agent'],devin:['bypass'],zcode:['yolo'],
   fallback:['full-access','bypassPermissions','agent-full-access','approveAll','auto'],
  },
  auto:{
   codex:['agent','auto'],claude:['auto','acceptEdits','default'],
-  agy:['auto','accept-edits','default'],copilot:['agent'],fallback:['auto','agent','default'],
+  agy:['auto','accept-edits','default'],copilot:['agent'],devin:['smart'],zcode:['guarded'],fallback:['auto','agent','default'],
  },
  ask:{
-  codex:['workspace-write','agent','default'],claude:['default'],agy:['default'],copilot:['agent'],fallback:['default','agent'],
+  codex:['workspace-write','agent','default'],claude:['default'],agy:['default'],copilot:['agent'],devin:['ask'],zcode:['build'],fallback:['default','agent'],
  },
  'read-only':{
-  codex:['read-only','plan'],claude:['plan','read-only'],agy:['plan','read-only'],copilot:['plan'],fallback:['read-only','plan'],
+  codex:['read-only','plan'],claude:['plan','read-only'],agy:['plan','read-only'],copilot:['plan'],devin:['plan'],zcode:['plan'],fallback:['read-only','plan'],
  },
 }
 function modeCandidates(mode:PermissionMode,agent:string){
- const candidates:Record<string,string[]>=candidatesByMode[normalizePermissionMode(mode)??'ask']
+ const normalized=normalizePermissionMode(mode)??'ask'
+ if(normalized==='accept-edits'&&agent==='devin')return ['accept-edits']
+ if(normalized==='accept-edits'&&agent==='zcode')return ['edit']
+ const candidates:Record<string,string[]>=candidatesByMode[normalized==='accept-edits'?'ask':normalized]
  return Object.hasOwn(candidates,agent)?candidates[agent]:candidates.fallback
 }
-export function mapMode(mode:PermissionMode='full-access',agent='codex'){return modeCandidates(mode,agent.toLowerCase())[0]}
+export function mapMode(mode:PermissionMode='ask',agent='codex'){return modeCandidates(mode,agent.toLowerCase())[0]}
 
 export function permissionOptions(request:any){
  const options: {id:string;name?:string;kind?:string}[]=[]
@@ -52,11 +55,18 @@ export function permissionOptions(request:any){
 export function isAllowOption(option:ReturnType<typeof permissionOptions>[number]){
  return ['allow_once','allow_session','allow_always'].includes(option.kind??option.id)
 }
+function leastPrivilegedAllow(options:ReturnType<typeof permissionOptions>){
+ for(const kind of ['allow_once','allow_session','allow_always']){
+  const option=options.find(option=>(option.kind??option.id)===kind)
+  if(option)return option
+ }
+}
 export function permissionResult(optionId?:string){
  return optionId?{outcome:{outcome:'selected',optionId}}:{outcome:{outcome:'cancelled'}}
 }
 
-function isOrchestrationTool(title:string,params:any){
+type ToolIdentity={serverName?:string;toolName?:string}
+function isOrchestrationTool(title:string,params:ToolIdentity&{toolCall?:ToolIdentity&{name?:string;rawInput?:ToolIdentity&{server?:string;tool?:string}}},agent:string){
  const toolCall=params?.toolCall
  const input=toolCall?.rawInput
  const server=toolCall?.serverName??params?.serverName??input?.serverName??input?.server
@@ -64,6 +74,7 @@ function isOrchestrationTool(title:string,params:any){
  if(typeof server==='string')return /^tern-orchestration$/i.test(server)
  const orchestrationTool=/^(?:(?:tern-orchestration:\s*|mcp__tern[-_]orchestration__)?(?:report_done|ask_coordinator|report_progress)|tern-orchestration)$/i
  if(typeof tool==='string'&&/^mcp__/i.test(tool))return orchestrationTool.test(tool)
+ if(agent==='devin'&&/^Calling (?:report_done|report_progress|ask_coordinator) from tern-orchestration$/i.test(title.trim()))return true
  return orchestrationTool.test(title.trim()) || (typeof tool==='string'&&orchestrationTool.test(tool))
 }
 
@@ -82,6 +93,11 @@ function outputText(value:any):string{
 export function commandInput(input:any){return typeof input==='string'?input:input?.command??input?.cmd??input?.CommandLine??input?.command_line??input?.commandLine}
 function configValue(option:ReturnType<typeof configOptions>[number]|undefined){return option?.currentValue??option?.value}
 function currentModel(config:AcpSessionConfig){return configValue(configOptions(config,'model')[0])??config.models?.currentModelId??config.currentModelId}
+function currentMode(config:AcpSessionConfig){return modeName(configValue(configOptions(config,'mode')[0])??config.modes?.currentModeId??'')}
+function reportedMode(response:any){
+ const value=configValue(configOptions(response??{},'mode')[0])??response?.currentModeId??response?.modes?.currentModeId
+ return typeof value==='string'&&value?modeName(value):undefined
+}
 function planSteps(entries:unknown):PlanStep[]{
  if(!Array.isArray(entries))return []
  return entries.flatMap((step):PlanStep[]=>{
@@ -113,6 +129,7 @@ function elicitationValue(value:unknown,field:any):boolean{
  return field.type==null&&(Array.isArray(field.enum)||Array.isArray(field.oneOf))
 }
 
+export type SteerResult=boolean|'startedNewTurn'
 export class AcpWorkerRuntime{
  client?:AcpClient; sessionId?:string; output=''; executing=false
  private toolTitles=new Map<string,string>()
@@ -122,7 +139,7 @@ export class AcpWorkerRuntime{
  private opening=false
  private prompting=false
  private cancelled=false
- private steers=new Set<Promise<boolean>>()
+ private steers=new Set<Promise<SteerResult>>()
  private replaying=false
  private resumed=false
  private modelApplied=false
@@ -138,7 +155,14 @@ export class AcpWorkerRuntime{
  private readonly agyCommands=new Set<string>()
  private readonly agyBackground=new Set<string>()
  constructor(public worker:WorkerRecord,private hooks:RuntimeHooks,private opts:RuntimeStartOptions){}
- get supportsSteer(){return this.worker.agent.toLowerCase()==='agy'}
+ private get strictOptions(){
+  const agent=this.worker.agent.toLowerCase()
+  return agent==='devin'||agent==='zcode'
+ }
+ private get antigravity(){return this.worker.agent.toLowerCase()==='agy'}
+ get supportsSteer(){
+  return this.antigravity||this.worker.agent.toLowerCase()==='codex'&&this.init?._meta?.steering?.supported===true
+ }
  get hasBackgroundWork(){
   return !!this.client&&!this.client.closed&&(this.activeChildren.size>0||this.asyncTasks.size>0||this.backgroundInventory.size>0
    ||this.codexChildren.size>0||this.agyBackground.size>0)
@@ -154,6 +178,13 @@ export class AcpWorkerRuntime{
     if(dispatch.followUpOf&&!this.resumed&&this.opts.priorContext)prompt+=`\n\nPrior work (saved reference only):\n${this.opts.priorContext}`
    }
    if(this.cancelled)return
+   if(this.strictOptions){
+    const mode=mapMode(this.worker.mode,this.worker.agent)
+    if(currentMode(this.config)!==mode){
+     this.optionError=new Error(`Agent "${this.worker.agent}" did not retain permission mode "${mode}".`)
+     throw this.optionError
+    }
+   }
    this.prompting=true
    const pr=await this.prompt(prompt).finally(async()=>{
     this.prompting=false
@@ -174,13 +205,17 @@ export class AcpWorkerRuntime{
   }finally{this.agyCommands.clear();this.executing=false;this.opening=false}
  }
  private prompt(text:string){return this.client!.request('session/prompt',{sessionId:this.sessionId,prompt:[{type:'text',text}]})}
- async steer(text:string):Promise<boolean>{
+ async steer(text:string):Promise<SteerResult>{
   if(!this.supportsSteer||!this.prompting||this.cancelled)return false
-  const pending=this.prompt(text).then(()=>true,()=>false)
+  const pending=this.antigravity?this.prompt(text).then(()=>true,()=>false)
+   :this.client!.request('_session/steering',{
+    sessionId:this.sessionId,prompt:[{type:'text',text}],_meta:{steering:{idleBehavior:'promptRequired'}},
+   }).then((result):SteerResult=>result?.outcome==='startedNewTurn'?'startedNewTurn':result?.outcome==='injected',()=>false)
   this.steers.add(pending)
   try{return await pending}finally{this.steers.delete(pending)}
  }
  private resetConnection(){
+  this.init=undefined
   this.sessionId=undefined
   this.children.clear();this.activeChildren.clear();this.asyncTasks.clear();this.backgroundInventory.clear()
   this.codexChildren.clear();this.agyCommands.clear();this.agyBackground.clear()
@@ -230,11 +265,12 @@ export class AcpWorkerRuntime{
    if(this.sessionId)for(const update of updates)this.notification(update)
   }
   if(!this.sessionId)throw new Error(`ACP agent ${agent} did not return a session ID`)
-  this.config=mergeSessionConfig(mergeSessionConfig(this.init??{},res),this.config)
+  const strict=this.strictOptions
+  this.config=mergeSessionConfig(mergeSessionConfig(strict?{}:this.init??{},res),this.config)
   this.publishConfig()
-  await this.applyRequestedOptions(true)
-  if(!this.resumed)await this.applyMode(agent)
-  await this.applyRequestedOptions()
+  if(!strict)await this.applyRequestedOptions(true)
+  if(strict||!this.resumed)await this.applyMode(agent)
+  await this.applyRequestedOptions(strict)
   this.hooks.sessionReady?.(this.worker.id,{acpSessionId:this.sessionId})
   this.opening=false
  }
@@ -249,22 +285,22 @@ export class AcpWorkerRuntime{
   })
   const executedModel=currentModel(this.config)
   const executedEffort=configValue(configOptions(this.config,'effort')[0])
-  const mode=configValue(configOptions(this.config,'mode')[0])??this.config.modes?.currentModeId
+  const mode=currentMode(this.config)
   this.hooks.sessionReady?.(this.worker.id,{
-   ...(executedModel?{executedModel}:{}),...(executedEffort?{executedEffort}:{}),...(mode?{currentMode:modeName(mode)}:{}),
+   ...(executedModel?{executedModel}:{}),...(executedEffort?{executedEffort}:{}),...(mode?{currentMode:mode}:{}),
   })
  }
  private async applyRequestedOptions(allowLegacy=false){
-  const client=this.client!,sessionId=this.sessionId
+  const client=this.client!,sessionId=this.sessionId,strict=this.strictOptions
   const requested=this.worker.model
   if(requested&&!this.modelApplied){
    const {models}=parseAgentCatalog(this.worker.agent,this.init,this.config)
    const match=matchCatalogModel(requested,models)
    if(models.length&&!match)throw new Error(unavailableModel(requested,this.worker.agent,models,this.hooks.findModelSuggestion?.(requested,this.worker.agent)))
    const modelId=match?.id??requested
-   const current=currentModel(this.config)??(this.resumed?this.worker.executedModel:undefined)
+   const current=currentModel(this.config)??(!strict&&this.resumed?this.worker.executedModel:undefined)
    const alreadySelected=current?.toLowerCase()===modelId.toLowerCase()
-   if(alreadySelected&&(this.resumed||!match))this.modelApplied=!!match
+   if(alreadySelected&&(strict||this.resumed||!match))this.modelApplied=strict||!!match
    else if(match||allowLegacy){
     const options=configOptions(this.config,'model')
     const option=options.find(option=>selectChoices(option).some(choice=>choice.value===modelId))??(!match?options[0]:undefined)
@@ -280,14 +316,15 @@ export class AcpWorkerRuntime{
     try{result=await (option?select:legacy)()}
     catch(e){
      try{result=await (option?legacy:select)()}
-     catch{if(match&&!alreadySelected)throw new Error(`Agent "${this.worker.agent}" could not select model "${modelId}": ${e instanceof Error?e.message:String(e)}`)}
+     catch{if(strict||match&&!alreadySelected)throw new Error(`Agent "${this.worker.agent}" could not select model "${modelId}": ${e instanceof Error?e.message:String(e)}`)}
     }
     if(result){
-     const {response,selected}=result
-     if(match&&selected&&selected.toLowerCase()!==modelId.toLowerCase())throw new Error(`Agent "${this.worker.agent}" selected "${selected}" instead of requested model "${modelId}".`)
+     const {response}=result
      this.config=mergeSessionConfig(this.config,response)
+     const selected=result.selected??(strict?currentModel(this.config):undefined)
+     if((strict||match&&selected)&&selected?.toLowerCase()!==modelId.toLowerCase())throw new Error(`Agent "${this.worker.agent}" selected "${selected??'unknown'}" instead of requested model "${modelId}".`)
      this.effortApplied=undefined
-     this.modelApplied=!!match
+     this.modelApplied=strict||!!match
      this.publishConfig()
      if(selected||match)this.hooks.sessionReady?.(this.worker.id,{executedModel:selected??modelId})
     }else if(alreadySelected)this.modelApplied=!!match
@@ -297,45 +334,82 @@ export class AcpWorkerRuntime{
   if(!effort)return
   for(const option of configOptions(this.config,'effort')){
    const choices=selectChoices(option)
-   const selected=choices.find(choice=>choice.value.toLowerCase()===effort.toLowerCase())?.value??(!option.options&&allowLegacy?effort:undefined)
+   const selected=choices.find(choice=>choice.value.toLowerCase()===effort.toLowerCase())?.value??(!strict&&!option.options&&allowLegacy?effort:undefined)
    if(!selected)continue
    const selection=`${option.id}:${selected}`
-   if(this.effortApplied===selection)return
+   if(!strict&&this.effortApplied===selection)return
    this.effortApplied=selection
    if(configValue(option)!==selected){
     try{
      const response=await client.request('session/set_config_option',{sessionId,configId:option.id,value:selected})
      this.config=mergeSessionConfig(this.config,response)
+     const actual=configValue(configOptions(strict?this.config:response??{},'effort').find(item=>item.id===option.id))
+     if(strict&&actual!==selected)throw new Error(`Agent reported "${actual??'unknown'}".`)
      this.publishConfig()
-     const actual=configValue(configOptions(response??{},'effort').find(item=>item.id===option.id))
      if(actual||choices.length)this.hooks.sessionReady?.(this.worker.id,{executedEffort:actual??selected})
-    }catch{this.effortApplied=undefined}
+    }catch(e){
+     this.effortApplied=undefined
+     if(strict)throw new Error(`Agent "${this.worker.agent}" could not select effort "${effort}": ${e instanceof Error?e.message:String(e)}`)
+    }
    }
    return
   }
+  if(strict)throw new Error(`Effort "${effort}" is not available for the active model on agent "${this.worker.agent}".`)
  }
  private async applyMode(agent:string){
-  const permissions=configOptions(this.config,'permissions').find(option=>option.id==='allow_all')??configOptions(this.config,'permissions')[0]
-  const option=configOptions(this.config,'mode')[0]
-  const available=option?selectChoices(option).map(choice=>choice.value):this.config.modes?.availableModes?.map(mode=>mode.id)
-  for(const candidate of modeCandidates(this.worker.mode,agent)){
-   const modeId=available?.find(id=>modeName(id)===candidate)??(!available?candidate:undefined)
-   if(!modeId)continue
+  const strict=this.strictOptions
+  const candidates=modeCandidates(this.worker.mode,agent)
+  if(strict&&currentMode(this.config)===candidates[0])return
+  const config=this.config
+  const option=configOptions(config,'mode')[0]
+  const available=option?selectChoices(option).map(choice=>choice.value):config.modes?.availableModes?.map(mode=>mode.id)
+  const advertised=!!available?.length
+  const normalized=normalizePermissionMode(this.worker.mode)??'ask'
+  const failClosed=!strict&&advertised&&(normalized==='read-only'||normalized==='ask'||normalized==='accept-edits')
+  const matched=advertised?candidates.flatMap(candidate=>{const modeId=available.find(id=>modeName(id)===candidate);return modeId?[{candidate,modeId}]:[]}):[]
+  const attempts=strict||matched.length?matched:!advertised||failClosed?candidates.map(candidate=>({candidate,modeId:candidate})):[]
+  let applied=false
+  let failure:Error|undefined
+  for(const {candidate,modeId} of attempts){
    try{
     const params={sessionId:this.sessionId}
     const response=option
      ?await this.client!.request('session/set_config_option',{...params,configId:option.id,value:modeId})
      :await this.client!.request('session/set_mode',{...params,modeId})
     this.config=mergeSessionConfig(this.config,response)
-    const selected=configValue(configOptions(response??{},'mode')[0])??response?.currentModeId??modeId
-    this.hooks.sessionReady?.(this.worker.id,{currentMode:modeName(selected)})
+    if(!option&&typeof response?.currentModeId==='string')this.config=mergeSessionConfig(this.config,{modes:{currentModeId:response.currentModeId}})
+    if(strict){
+     const selected=currentMode(this.config)
+     if(selected!==candidate)throw new Error(`Agent reported "${selected||'unknown'}".`)
+     this.publishConfig()
+     return
+    }
+    const reported=reportedMode(response)
+    this.hooks.sessionReady?.(this.worker.id,{currentMode:reported??candidate})
+    if(reported&&reported!==candidate&&failClosed){
+     failure=new Error(`Agent "${agent}" reported "${reported}" instead of permission mode "${candidate}".`)
+     continue
+    }
+    const empty=!response||typeof response==='object'&&!Array.isArray(response)&&Object.keys(response).length===0
+    if(!reported&&failClosed&&(option||!empty)){
+     failure=new Error(`Agent "${agent}" did not confirm permission mode "${candidate}".`)
+     continue
+    }
+    applied=true
     break
-   }catch{}
+   }catch(e){
+    failure=e instanceof Error?e:new Error(String(e))
+    if(strict)throw new Error(`Agent "${agent}" could not enforce permission mode "${candidate}": ${failure.message}`)
+   }
   }
-  if(permissions){
+  if(strict)throw new Error(`Agent "${agent}" did not advertise permission mode "${candidates[0]}".`)
+  if(failClosed&&!applied)throw new Error(`Agent "${agent}" could not enforce permission mode "${candidates[0]}": ${failure?.message??'no advertised mode was accepted'}`)
+  const permissions=configOptions(config,'permissions')
+  const permission=permissions.find(option=>option.id==='allow_all')??permissions[0]
+  if(permission){
    const mode=normalizePermissionMode(this.worker.mode)
    const value=mode==='full-access'?'on':mode==='auto'?'auto':'off'
-   const response=await this.client!.request('session/set_config_option',{sessionId:this.sessionId,configId:permissions.id,value})
+   const response=await this.client!.request('session/set_config_option',{sessionId:this.sessionId,configId:permission.id,value})
    this.config=mergeSessionConfig(this.config,response)
   }
  }
@@ -421,7 +495,7 @@ export class AcpWorkerRuntime{
   if(typ==='current_mode_update'){
    const modeId=u.currentModeId??u.modeId
    if(typeof modeId==='string'){
-    const options=this.config.configOptions?.map(option=>option.category==='mode'?{...option,currentValue:modeId}:option)
+    const options=this.config.configOptions?.map(option=>option.category==='mode'||option.id==='mode'?{...option,currentValue:modeId}:option)
     this.config=mergeSessionConfig(this.config,{modes:{currentModeId:modeId},configOptions:options})
     sessionPatch?.({currentMode:modeName(modeId)})
    }
@@ -454,7 +528,7 @@ export class AcpWorkerRuntime{
    const trailer=rawOutput.match(/(?:\r?\n|^)[ \t]*<shellId:[^\r\n]*? completed with exit code (-?\d+)>\s*$/i)
    const rawExit=u.rawOutput?.exitCode??u.rawOutput?.exit_code??trailer?.[1]
    const exitCode=rawExit!=null&&rawExit!==''&&Number.isInteger(Number(rawExit))?Number(rawExit):undefined
-   if(this.supportsSteer&&workId(u.toolCallId)){
+   if(this.antigravity&&workId(u.toolCallId)){
     if(workEnded(u.status)||exitCode!==undefined){
      this.agyCommands.delete(u.toolCallId)
      this.agyBackground.delete(u.toolCallId)
@@ -506,7 +580,7 @@ export class AcpWorkerRuntime{
  private async interaction(m:any,title?:string){
   const tool=m.params?.toolCall
   const input=tool?.rawInput??{}
-  const question=input.question??input.Question??input.message??m.params?.message??title??'Input requested by the worker.'
+  const question=input.question??input.Question??input.questions??input.message??m.params?.question??m.params?.message??title??'Input requested by the worker.'
   const options=permissionOptions(m)
   const answer=(await this.ask(`${this.worker.agent} requests input: ${outputText(question)}`,options.map(option=>option.name??option.id))).trim()
   if(cancelAnswer(answer)||/^decline$/i.test(answer))return permissionResult()
@@ -525,11 +599,26 @@ export class AcpWorkerRuntime{
    const parent=!workId(session)||session===(this.replaying?this.worker.acpSessionId:this.sessionId)
    const correlatedTitle=toolCall?.title||(parent&&toolCallId?this.toolTitles.get(toolCallId):undefined)
    const title=correlatedTitle??(parent?this.lastToolTitle:undefined)
-   const result=typeof toolCallId==='string'&&toolCallId.startsWith('interaction_')?await this.interaction(m,title)
-    :normalizePermissionMode(this.worker.mode)==='full-access'||isOrchestrationTool(correlatedTitle??'',m.params)
-    ?permissionResult(permissionOptions(m).find(isAllowOption)?.id)
-    :await this.hooks.permission(this.worker,{id:this.currentDispatch}as DispatchRecord,
+   const strict=this.strictOptions
+   if(strict&&this.opening){await client.respond(m.id,permissionResult());return}
+   const input=toolCall?.rawInput
+   const interaction=typeof toolCallId==='string'&&toolCallId.startsWith('interaction_')
+    ||strict&&(typeof (input?.question??input?.Question??m.params?.question)==='string'||Array.isArray(input?.questions)
+     ||/^(?:ask[ _]?user(?:[ _]?question)?|question|request[ _]?(?:user[ _]?)?input)$/i.test(toolCall?.toolName??toolCall?.name??correlatedTitle??''))
+   const fullAccess=normalizePermissionMode(this.worker.mode)==='full-access'
+   let result
+   if(isOrchestrationTool(correlatedTitle??'',m.params,this.worker.agent.toLowerCase())){
+    const allowed=permissionOptions(m).filter(isAllowOption)
+    result=permissionResult(leastPrivilegedAllow(allowed)?.id)
+   }else if(interaction)result=await this.interaction(m,title)
+   else if(fullAccess&&!strict)result=permissionResult(leastPrivilegedAllow(permissionOptions(m).filter(isAllowOption))?.id)
+   else{
+    const options=strict&&fullAccess&&/^(?:read|edit|delete|move|search|execute|fetch)$/.test(toolCall?.kind??'')?permissionOptions(m):undefined
+    const allowOnce=options?.some(option=>/^reject_(?:once|always)$/.test(option.kind??option.id))
+     ?options.find(option=>(option.kind??option.id)==='allow_once'):undefined
+    result=allowOnce?permissionResult(allowOnce.id):await this.hooks.permission(this.worker,{id:this.currentDispatch}as DispatchRecord,
      !toolCall?.title&&title?{...m,params:{...m.params,toolCall:{...toolCall,title}}}:m)
+   }
    await client.respond(m.id,result)
   }else client.respondError(m.id,-32601,'Method not found')
  }

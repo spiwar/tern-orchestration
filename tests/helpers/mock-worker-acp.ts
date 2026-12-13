@@ -1,6 +1,9 @@
 import {appendFileSync} from 'node:fs'
 
 let buf='';let session='sess-1';let prompts=0
+const behavior=process.env.MOCK_WORKER_BEHAVIOR??'report'
+const steering=behavior.startsWith('steer-')?behavior.slice(6):undefined
+let heldPrompt:number|undefined
 let resolvePermission:((result:any)=>void)|undefined
 function send(x:any){process.stdout.write(JSON.stringify(x)+'\n')}
 function notify(update:any){send({jsonrpc:'2.0',method:'session/update',params:{sessionId:session,update}})}
@@ -18,7 +21,11 @@ async function prompt(id:number,params:any){
  notify({sessionUpdate:'tool_call',toolCallId:'tc1',title:'Grep',rawInput:{command:'rg  normal\n src/a.ts'},locations:[{path:'src/a.ts'}]})
  notify({sessionUpdate:'tool_call_update',toolCallId:'tc1',status:'completed',content:[{type:'content',content:{type:'text',text:'match\n'+'x'.repeat(3000)}}]})
  notify({sessionUpdate:'usage_update',used:3200,size:160000})
- const behavior=process.env.MOCK_WORKER_BEHAVIOR??'report'
+ if(steering&&prompts===1){
+  heldPrompt=id
+  notify({sessionUpdate:'tool_call',toolCallId:'command',name:'run_command',status:'in_progress'})
+  return
+ }
  let shouldReport=behavior==='report'||behavior==='report-hold'
  if(behavior==='report-permission'){
   notify({sessionUpdate:'tool_call',toolCallId:'tc-rd',title:process.env.MOCK_WORKER_RECEIPT?'Report result':'tern-orchestration: report_done'})
@@ -45,7 +52,16 @@ process.stdin.on('data',d=>{
   const m=JSON.parse(line)
   if(process.env.MOCK_WORKER_RECEIPT&&m.method)appendFileSync(process.env.MOCK_WORKER_RECEIPT,JSON.stringify({method:m.method,params:m.params,codexConfig:process.env.CODEX_CONFIG})+'\n')
   if(m.id==='permission'){resolvePermission?.(m.result);resolvePermission=undefined}
-  else if(m.method==='initialize')send({jsonrpc:'2.0',id:m.id,result:{protocolVersion:1}})
+  else if(m.method==='initialize')send({jsonrpc:'2.0',id:m.id,result:{protocolVersion:1,
+   _meta:steering&&steering!=='unsupported'?{steering:{supported:true}}:undefined}})
+  else if(m.method==='_session/steering'){
+   if(steering==='rejected')send({jsonrpc:'2.0',id:m.id,error:{code:-32600,message:'Turn cannot be steered'}})
+   else send({jsonrpc:'2.0',id:m.id,result:{outcome:steering,reason:steering==='promptRequired'?'noRunningTurn':undefined}})
+  }else if(m.method==='test/finish'&&heldPrompt!==undefined){
+   send({jsonrpc:'2.0',id:heldPrompt,result:{stopReason:'end_turn'}})
+   heldPrompt=undefined
+   send({jsonrpc:'2.0',id:m.id,result:{}})
+  }
   else if(m.method==='session/new')send({jsonrpc:'2.0',id:m.id,result:{sessionId:session,models:{currentModelId:'mock-model'},configOptions:[{id:'reasoning_effort',value:'high'}],modes:process.env.MOCK_WORKER_RECEIPT?{availableModes:[{id:'plan'}]}:undefined}})
   else if(m.method==='session/prompt')void prompt(m.id,m.params)
   else if(m.id!==undefined)send({jsonrpc:'2.0',id:m.id,result:{}})

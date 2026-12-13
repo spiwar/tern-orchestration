@@ -1,4 +1,9 @@
-export function workerPreamble(o:{workerId:string;dispatchId:string;task:string}){
+export function workerPreamble(o:{workerId:string;dispatchId:string;task:string;textOnly?:boolean}){
+ if(o.textOnly)return `You are worker ${o.workerId}, dispatch ${o.dispatchId}.
+You are in a read-only Devin session. Work independently without modifying files or spawning agents.
+Report directly in your final answer (up to 800 characters). Do not call coordination tools: the broker delivers that answer automatically. If blocked, begin with FAILED: and explain why.
+Task:
+${o.task}`
  return `You are worker ${o.workerId}, dispatch ${o.dispatchId}.
 Use the tern-orchestration MCP tools for all coordination.
 Do this task yourself; do not spawn subagents unless the task asks.

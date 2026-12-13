@@ -3,24 +3,40 @@ import {appendFileSync} from 'node:fs'
 const sessionId='parity-session'
 const agent=process.env.PARITY_AGENT
 const resume=process.env.PARITY_LOAD
-const vendorModel=agent==='agy'?'gemini-3-pro':agent==='copilot'?'copilot-model':'gpt-5.4'
+const nativeMode=agent==='devin'||agent==='zcode'
+const vendorModel=agent==='devin'?'swe-2-high':agent==='zcode'?'account:parity\\GLM-5.4':agent==='agy'?'gemini-3-pro':agent==='copilot'?'copilot-model':'gpt-5.4'
+const vendorName=agent==='zcode'?'GLM-5.4':agent==='agy'?'Gemini 3 Pro':vendorModel
+const modelId=nativeMode?'model':'engine'
+const effortId=agent==='devin'?'thought_level':agent==='zcode'?'thought':'reasoning_depth'
+const initialEffort=agent==='devin'?'medium':agent==='zcode'?'low':'High'
+const modeBehavior=process.env.PARITY_MODE
+const effortBehavior=process.env.PARITY_EFFORT
 const uri='https://agentclientprotocol.com/protocol/session-modes#'
 const modes=[{id:uri+'agent'},{id:uri+'plan'}]
+const nativeModes=agent==='devin'?['accept-edits','smart','ask','plan','bypass']:['yolo','plan','build','edit','guarded']
+const initialMode=nativeMode?nativeModes[0]:uri+'agent'
 const configOptions=[
- {id:'engine',category:'model',currentValue:'default-model',options:[{options:[{value:vendorModel,name:agent==='agy'?'Gemini 3 Pro':vendorModel},{value:'default-model'}]}]},
- {id:'reasoning_depth',category:'thinking',currentValue:'High',options:[{value:'Low'},{value:'High'}]},
- ...(process.env.PARITY_PERMISSIONS?[
-  {id:'mode',category:'mode',currentValue:uri+'agent',options:modes.map(mode=>({value:mode.id}))},
-  {id:'allow_all',category:'permissions',currentValue:process.env.PARITY_PERMISSIONS,options:['off','auto','on'].map(value=>({value}))},
+ {id:modelId,category:'model',currentValue:'default-model',options:[{options:[{value:vendorModel,name:vendorName},{value:'default-model'}]}]},
+ {id:effortId,category:nativeMode?'thought_level':'thinking',currentValue:initialEffort,options:nativeMode?[{value:initialEffort},{value:'high'}]:[{value:'Low'},{value:'High'}]},
+ ...(nativeMode||process.env.PARITY_PERMISSIONS?[
+  {id:'mode',category:'mode',currentValue:initialMode,options:nativeMode?(modeBehavior==='missing'?[initialMode]:nativeModes).map(value=>({value})):modes.map(mode=>({value:mode.id}))},
  ]:[]),
+ ...(process.env.PARITY_PERMISSIONS?[
+  {id:nativeMode?'search_approval':'allow_all',category:'permissions',currentValue:process.env.PARITY_PERMISSIONS,options:(nativeMode?['enabled','disabled']:['off','auto','on']).map(value=>({value}))},
+ ]:[]),
+ ...(agent==='devin'?[{id:'speed',category:'speed',currentValue:'standard',options:[{value:'standard'},{value:'fast'}]}]:[]),
 ]
 const selected=new Map<string,string>()
-const options=()=>configOptions.map(option=>({...option,currentValue:selected.get(option.id)??option.currentValue}))
+const options=()=>configOptions.map(option=>({
+ ...option,currentValue:selected.get(option.id)??option.currentValue,
+ options:nativeMode&&option.id===effortId&&selected.get(modelId)===vendorModel?[...option.options,{value:'max'}]:option.options,
+}))
 const send=(m:object)=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',...m})+'\n')
 const reply=(id:unknown,result:object)=>send({id,result})
 const update=(sessionUpdate:string,fields:object={})=>send({method:'session/update',params:{sessionId,update:{sessionUpdate,...fields}}})
 const message=(text:string)=>update('agent_message_chunk',{content:{type:'text',text}})
 let finishQuestion:((result:any)=>void)|undefined
+let loaded=false
 
 async function prompt(m:any){
  const task=String(m.params.prompt[0].text).split('Prior work')[0]
@@ -43,15 +59,23 @@ async function prompt(m:any){
   update('current_mode_update',{currentModeId:uri+'agent'})
   update('session_info_update',{title:'Provider-generated title'})
  }
- if(task.includes('Ask question')){
-  const answer=await new Promise<any>(resolve=>{
-   finishQuestion=resolve
-   if(agent==='agy')send({id:'input',method:'session/request_permission',params:{sessionId,
-    toolCall:{toolCallId:'interaction_choice',rawInput:{question:'Pick a plan'}},options:[{optionId:'accept-a',name:'Plan A',kind:'allow_once'},{optionId:'accept-b',name:'Plan B',kind:'allow_once'}],
-   }})
-   else send({id:'input',method:'elicitation/create',params:{sessionId,mode:'form',message:'Choose a strategy',requestedSchema:{type:'object',required:['strategy'],properties:{strategy:{type:'string',enum:['fast','careful']}}}}})
-  })
-  message(JSON.stringify(answer))
+ if(task.includes('Ask question')||task.includes('Approve tool')||task.includes('Report permission')){
+  const {promise,resolve}=Promise.withResolvers<unknown>()
+  finishQuestion=resolve
+  if(task.includes('Report permission'))send({id:'input',method:'session/request_permission',params:{sessionId,
+   toolCall:{toolCallId:'mcp-report',title:'Calling report_done from tern-orchestration',kind:'other',...(task.includes('foreign')?{serverName:'other'}:{})},
+   options:[{optionId:'always',kind:'allow_always'},{optionId:'once',kind:'allow_once'},{optionId:'reject',kind:'reject_once'}],
+  }})
+  else if(task.includes('Approve tool'))send({id:'input',method:'session/request_permission',params:{sessionId,
+   toolCall:{toolCallId:'file-write',title:'Write foo.txt',kind:'edit'},options:[
+    {optionId:'always',name:'Always allow',kind:'allow_always'},{optionId:'once',name:'Allow once',kind:'allow_once'},{optionId:'reject',name:'Reject',kind:'reject_once'},
+   ],
+  }})
+  else if(agent==='agy'||nativeMode)send({id:'input',method:'session/request_permission',params:{sessionId,
+   toolCall:{toolCallId:nativeMode?'choice-1':'interaction_choice',rawInput:{question:'Pick a plan'}},options:[{optionId:'accept-a',name:'Plan A',kind:'allow_once'},{optionId:'accept-b',name:'Plan B',kind:'allow_once'}],
+  }})
+  else send({id:'input',method:'elicitation/create',params:{sessionId,mode:'form',message:'Choose a strategy',requestedSchema:{type:'object',required:['strategy'],properties:{strategy:{type:'string',enum:['fast','careful']}}}}})
+  message(JSON.stringify(await promise))
  }else message('Existing worker result.')
  reply(m.id,{stopReason:task.includes('Exhaust tokens')?'max_tokens':task.includes('Refuse request')?'refusal':'end_turn'})
 }
@@ -67,15 +91,23 @@ process.stdin.setEncoding('utf8').on('data',(chunk:string)=>{
   if(m.method)appendFileSync(process.env.PARITY_RECEIPT!,JSON.stringify(m)+'\n')
   switch(m.method){
    case 'initialize': reply(m.id,{protocolVersion:1,agentCapabilities:{loadSession:!!resume,sessionCapabilities:{fork:{}}}});break
-   case 'session/new': reply(m.id,{sessionId,modes:{availableModes:modes,currentModeId:uri+'agent'},...(process.env.PARITY_LAZY?{}:{configOptions:options(),models:agent==='agy'?{availableModels:[{modelId:'gemini-3-pro-low',name:'Gemini 3 Pro (Low)'}]}:undefined})});break
+   case 'session/new': reply(m.id,{sessionId,...(!nativeMode?{modes:{availableModes:modes,currentModeId:initialMode}}:{}),...(process.env.PARITY_LAZY?{}:{configOptions:options(),models:agent==='agy'?{availableModels:[{modelId:'gemini-3-pro-low',name:'Gemini 3 Pro (Low)'}]}:undefined})});break
    case 'session/load':
     if(resume==='fail')send({id:m.id,error:{code:-32002,message:'Session missing'}})
-    else{message('Replayed history.');reply(m.id,{configOptions:options()})}
+    else{loaded=true;message('Replayed history.');reply(m.id,{configOptions:options()})}
     break
-   case 'session/set_config_option':
-    if(!configOptions.some(option=>option.id===m.params.configId)){send({id:m.id,error:{code:-32602,message:'Unknown option'}});break}
-    selected.set(m.params.configId,process.env.PARITY_REFUSE_MODEL&&m.params.configId==='engine'?'default-model':m.params.value)
+   case 'session/set_config_option':{
+    const {configId,value}=m.params
+    if(!configOptions.some(option=>option.id===configId)){send({id:m.id,error:{code:-32602,message:'Unknown option'}});break}
+    if(configId==='mode'&&(modeBehavior==='reject'||modeBehavior==='reject-load'&&loaded)||configId===effortId&&effortBehavior==='reject'){
+     send({id:m.id,error:{code:-32602,message:'Selection rejected'}});break
+    }
+    if(configId==='mode'&&modeBehavior==='unconfirmed'){reply(m.id,{});break}
+    if(configId===modelId&&process.env.PARITY_REFUSE_MODEL)selected.set(configId,'default-model')
+    else if(!(configId==='mode'&&modeBehavior==='ignore'||configId===effortId&&effortBehavior==='ignore'))selected.set(configId,value)
+    if(configId===modelId&&modeBehavior==='reset')selected.delete('mode')
     reply(m.id,{configOptions:options()});break
+   }
    case 'session/set_model':send({id:m.id,error:{code:-32601,message:'Use configuration options'}});break
    case 'session/prompt':void prompt(m);break
    default:

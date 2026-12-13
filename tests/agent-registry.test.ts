@@ -7,6 +7,7 @@ import {createBroker} from '../src/broker'
 import {Store} from '../src/db'
 import {callTool} from '../src/mcp-server'
 import {settledWorker} from './helpers/settled-worker'
+import {cleanEnv} from './helpers/clean-env'
 
 let scratch: string | undefined
 function tempDir() {return scratch = mkdtempSync(join(tmpdir(), 'tern-agents-'))}
@@ -18,6 +19,8 @@ test('provider icons resolve aliases and normalize custom agent IDs',()=>{
   [['claude','ANTHROPIC'],'provider:anthropic'],
   [['copilot','github-copilot'],'provider:github-copilot'],
   [['agy','antigravity'],'provider:google-antigravity'],
+  [['devin','devin-acp'],'provider:devin'],
+  [['zcode','zcode-acp'],'provider:zai'],
   [['omp'],'app-omp'],
   [['gemini'],'provider:gemini'],
   [['Cursor'],'provider:cursor'],
@@ -114,12 +117,29 @@ test('migrates an existing workers table and preserves legacy rows',()=>{
  finally {reopened.close()}
 })
 
+test('a failed custom catalog refresh keeps the last usable model and reports the failed refresh',async()=>{
+ const dir=tempDir(),settingsPath=join(dir,'settings.json')
+ writeFileSync(settingsPath,JSON.stringify({agents:{custom:[{id:'zcode',command:process.execPath,args:['-e','process.exit(1)']}]}}))
+ const broker=await createBroker({dataDir:dir,settingsPath})
+ try{
+  const env={TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'test'}
+  const catalog={agentId:'zcode',models:[{id:'plan\\GLM-5.4'}],efforts:['high'],modes:['plan'],capabilities:{},updatedAt:1}
+  broker.catalog(catalog)
+  const {available_agents}=await callTool('list_agents',{agent:'ZCode',refresh:true},env)
+  expect(available_agents[0]).toMatchObject({ready:true,catalog_status:'refresh_failed',models:catalog.models})
+  broker.catalog({...catalog,updatedAt:Date.now()})
+  const current=await callTool('list_agents',{agent:'zcode'},env)
+  expect(current.available_agents[0]).not.toHaveProperty('catalog_status')
+ }finally{await broker.stop()}
+})
+
 test('delegates to a custom ACP agent and lists it through status and MCP',async()=>{
  const dir = tempDir()
  const settingsPath = join(dir,'settings.json')
  const receipt = join(dir,'acp.jsonl')
+ const propagatedConfig='{"test_propagation":true}'
  const custom = {id:'custom-mock',command:process.execPath,args:[resolve('tests/helpers/mock-worker-acp.ts')],env:{
-  MOCK_WORKER_BEHAVIOR:'report-permission',MOCK_WORKER_RECEIPT:receipt,
+  MOCK_WORKER_BEHAVIOR:'report-permission',MOCK_WORKER_RECEIPT:receipt,CODEX_CONFIG:propagatedConfig,
  }}
  writeFileSync(settingsPath,JSON.stringify({agents:{custom:[custom]}}))
  const broker = await createBroker({dataDir:dir,settingsPath})
@@ -135,7 +155,8 @@ test('delegates to a custom ACP agent and lists it through status and MCP',async
   expect(broker.readWorker(result.worker_id)).toMatchObject({agent:custom.id})
   expect(broker.traySnapshot('test')[0].agent).toBe(custom.id)
   const calls = readFileSync(receipt,'utf8').trim().split('\n').map(line=>JSON.parse(line))
-  expect(calls.every(call=>call.codexConfig===process.env.CODEX_CONFIG)).toBe(true)
+  expect(calls.length).toBeGreaterThan(0)
+  expect(calls.every(call=>call.codexConfig===propagatedConfig)).toBe(true)
   expect(calls).toContainEqual(expect.objectContaining({method:'session/set_mode',params:{sessionId:'sess-1',modeId:'plan'}}))
   const server = calls.find(call=>call.method==='session/new').params.mcpServers[0]
   expect(server.name).toBe('tern-orchestration')
@@ -161,7 +182,7 @@ test.skipIf(process.platform!=='win32')('tern.cmd wraps any ACP agent and forwar
  writeFileSync(mockBun,'@echo off\r\necho WRAP %*\r\nexit /b 23\r\n')
  const run = (...args: string[])=>Bun.spawnSync({
   cmd:['cmd.exe','/d','/c','call',resolve('shims/tern.cmd'),...args],
-  env:{...process.env,TERN_ORCH_BUN:mockBun,TERN_ORCH_CLI:'test cli.ts',TERN_ORCH_REAL_TERN:realTern,TERN_ORCH_TSP_WRAPPED:'',TERN_ORCH_NO_WRAP_AGENTS:''},
+  env:cleanEnv({TERN_ORCH_BUN:mockBun,TERN_ORCH_CLI:'test cli.ts',TERN_ORCH_REAL_TERN:realTern,TERN_ORCH_TSP_WRAPPED:'',TERN_ORCH_NO_WRAP_AGENTS:''}),
  })
  for(const id of ['claude','copilot','codex','custom-agent']){
   const result = run('acp',id)

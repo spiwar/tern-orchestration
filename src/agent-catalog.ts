@@ -58,7 +58,7 @@ export function matchCatalogModel(requested:string,models:CatalogModel[]):Catalo
  const idMatch=models.find(model=>model.id.toLowerCase()===lower)
  if(idMatch)return idMatch
  const labels=(model:CatalogModel)=>[model.id,model.name??''].map(value=>value.toLowerCase())
- const names=models.filter(model=>model.name?.toLowerCase()===lower)
+ const names=models.filter(model=>model.name?.toLowerCase()===lower||model.id.toLowerCase().endsWith('\\'+lower))
  if(names.length)return names.length===1?names[0]:undefined
  const normalize=(value:string)=>value.replace(/[-_\s]+/g,'')
  const normalized=normalize(lower)
@@ -92,7 +92,8 @@ export function unavailableModel(requested:string,agent:string,models:CatalogMod
 
 export async function probeAgentCatalog(spec:AgentSpec,opts:{cwd?:string;signal?:AbortSignal}={}):Promise<AgentCatalogEntry>{
  const cwd=opts.cwd??process.cwd()
- const signal=opts.signal?AbortSignal.any([opts.signal,AbortSignal.timeout(5000)]):AbortSignal.timeout(5000)
+ const deadline=AbortSignal.timeout(spec.source==='custom'?20_000:5000)
+ const signal=opts.signal?AbortSignal.any([opts.signal,deadline]):deadline
  signal.throwIfAborted()
  const client=new AcpClient([spec.command,...spec.args],cwd,{...spec.env,TERN_ORCH_TSP_WRAPPED:'1'})
  const stop=()=>{void client.stop()}

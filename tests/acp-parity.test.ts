@@ -74,7 +74,7 @@ test('MCP probes only requested agents, caches discoveries, pins recent models, 
  expect(calls('agy').find(call=>call.params?.configId==='reasoning_depth')?.params.value).toBe('Low')
  const options=await (await b.fetch(new Request(`${b.url}/api/handoff/options?agent=agy`,{headers:{authorization:`Bearer ${b.token}`}}))).json()
  expect(options.efforts).toEqual(['Low','High'])
- expect(options.recent_models).toEqual([{agent:'agy',model:'gemini-3-pro',effort:'Low'},{agent:'agy',model:'default-model'},{agent:'agy',model:'gemini-3-pro-low'}])
+ expect(options.recent_models).toEqual([{agent:'agy',model:'gemini-3-pro',name:'Gemini 3 Pro',effort:'Low'},{agent:'agy',model:'default-model'},{agent:'agy',model:'gemini-3-pro-low',name:'Gemini 3 Pro (Low)'}])
 })
 
 test('runtime rejects an unprobed incompatible agent without sending a prompt',async()=>{
@@ -119,6 +119,98 @@ test.each([
   expect.objectContaining({method:'session/set_config_option',params:{sessionId:'parity-session',configId:'allow_all',value:permission}}),
   expect.objectContaining({method:'session/prompt'}),
  ])
+})
+
+test.each([
+ ['devin','read-only','plan','swe-2-high','swe-2-high','thought_level'],
+ ['zcode','ask','build','GLM-5.4','account:parity\\GLM-5.4','thought'],
+] as const)('%s applies mode before selecting a model and its effort on new and loaded sessions',async(agent,mode,nativeMode,model,modelId,effortId)=>{
+ const {b,calls}=await setup({[agent]:{PARITY_LOAD:'load',PARITY_PERMISSIONS:'enabled'}})
+ const first=await b.delegate({agent,mode,model,effort:'max',task:'Configure a new session'})
+ const applied={status:'done',currentMode:nativeMode,executedModel:modelId,executedEffort:'max'}
+ expect(await settledWorker(b,first.dispatch_id)).toMatchObject(applied)
+ await b.stopWorker(first.worker_id,{close:true})
+ const follow=await b.sendToWorker(first.worker_id,'Configure the loaded session')
+ if(follow.delivery!=='started')throw new Error(JSON.stringify(follow))
+ expect(await settledWorker(b,follow.dispatch_id)).toMatchObject(applied)
+ const expected=[
+  ['session/set_config_option','mode',nativeMode],
+  ['session/set_config_option','model',modelId],
+  ['session/set_config_option',effortId,'max'],
+  ['session/prompt',undefined,undefined],
+ ]
+ const receipt=calls(agent)
+ const options=(calls:typeof receipt)=>calls.filter(call=>['session/set_config_option','session/prompt'].includes(call.method))
+  .map(call=>[call.method,call.params.configId,call.params.value])
+ const load=receipt.findIndex(call=>call.method==='session/load')
+ expect(load).toBeGreaterThan(0)
+ expect(options(receipt.slice(0,load))).toEqual(expected)
+ expect(options(receipt.slice(load))).toEqual(expected)
+})
+
+test.each([
+ ['missing','did not advertise permission mode "build"'],
+ ['reject','Selection rejected'],
+ ['ignore','Agent reported "yolo"'],
+ ['unconfirmed','Agent reported "yolo"'],
+ ['reset','did not retain permission mode "build"'],
+] as const)('ZCode does not prompt with yolo when the ask mode is %s',async(behavior,error)=>{
+ const {b,calls}=await setup({zcode:{PARITY_MODE:behavior}})
+ const {dispatch_id}=await b.delegate({agent:'zcode',model:'GLM-5.4',task:'Never prompt under yolo'})
+ expect(await settledWorker(b,dispatch_id)).toMatchObject({status:'failed',error:expect.stringContaining(error)})
+ expect(calls('zcode').some(call=>call.method==='session/prompt')).toBe(false)
+})
+
+test('a loaded ZCode session cannot fall back to yolo when the mode setter fails',async()=>{
+ const {b,calls}=await setup({zcode:{PARITY_LOAD:'load',PARITY_MODE:'reject-load'}})
+ const first=await b.delegate({agent:'zcode',mode:'auto',task:'Start in guarded mode'})
+ expect(await settledWorker(b,first.dispatch_id)).toMatchObject({status:'done',currentMode:'guarded'})
+ await b.stopWorker(first.worker_id,{close:true})
+ const follow=await b.sendToWorker(first.worker_id,'Resume in guarded mode')
+ if(follow.delivery!=='started')throw new Error(JSON.stringify(follow))
+ expect(await settledWorker(b,follow.dispatch_id)).toMatchObject({status:'failed',error:expect.stringContaining('could not enforce permission mode "guarded"')})
+ const receipt=calls('zcode')
+ expect(receipt.filter(call=>call.method==='session/prompt')).toHaveLength(1)
+ expect(receipt.filter(call=>call.method==='session/new')).toHaveLength(1)
+ expect(receipt.at(-1)).toMatchObject({method:'session/set_config_option',params:{configId:'mode',value:'guarded'}})
+})
+
+test.each([
+ ['devin','fast','','not available for the active model'],
+ ['devin','high','reject','Selection rejected'],
+ ['zcode','high','ignore','Agent reported "low"'],
+] as const)('%s rejects requested effort %s that is unavailable or not applied (%s)',async(agent,effort,behavior,error)=>{
+ const {b,calls}=await setup({[agent]:{PARITY_EFFORT:behavior}})
+ const {dispatch_id}=await b.delegate({agent,effort,task:'Do not substitute effort'})
+ expect(await settledWorker(b,dispatch_id)).toMatchObject({status:'failed',error:expect.stringContaining(error)})
+ expect(calls(agent).some(call=>call.method==='session/prompt')).toBe(false)
+})
+
+test('Devin can report in Code mode but a matching title on another server still needs approval',async()=>{
+ const {b}=await setup({devin:{}})
+ const own=await b.delegate({agent:'devin',mode:'accept-edits',task:'Report permission'})
+ expect((await settledWorker(b,own.dispatch_id)).output).toBe('{"outcome":{"outcome":"selected","optionId":"once"}}')
+ const foreign=await b.delegate({agent:'devin',mode:'accept-edits',task:'Report permission foreign'})
+ const question=await until(()=>b.store.pendingQuestionsForWorker(foreign.worker_id)[0])
+ b.replyToWorker(question.id,'deny')
+ expect((await settledWorker(b,foreign.dispatch_id)).output).toBe('{"outcome":{"outcome":"cancelled"}}')
+})
+
+test.each(['devin','zcode'])('%s distinguishes a direct tool approval from user input',async agent=>{
+ const {b}=await setup({[agent]:{}})
+ const direct=await b.delegate({agent,mode:'full-access',task:'Approve tool'})
+ expect(await settledWorker(b,direct.dispatch_id)).toMatchObject({status:'done',output:'{"outcome":{"outcome":"selected","optionId":"once"}}'})
+ const delegated=await b.delegate({agent,mode:'full-access',task:'Ask question'})
+ const pending=b.store.db.query<{id:string;question:string},[string]>("SELECT id,question FROM questions WHERE workerId=? AND status='pending'")
+ const choice=await until(()=>pending.get(delegated.worker_id)??undefined)
+ expect(choice.question).toContain('Pick a plan')
+ b.replyToWorker(choice.id,'Plan B')
+ expect(await settledWorker(b,delegated.dispatch_id)).toMatchObject({status:'done',output:'{"outcome":{"outcome":"selected","optionId":"accept-b"}}'})
+ const restricted=await b.delegate({agent,mode:'ask',task:'Approve tool'})
+ const permission=await until(()=>pending.get(restricted.worker_id)??undefined)
+ expect(permission.question).toContain('Write foo.txt')
+ b.replyToWorker(permission.id,'deny')
+ expect(await settledWorker(b,restricted.dispatch_id)).toMatchObject({status:'done',output:'{"outcome":{"outcome":"cancelled"}}'})
 })
 
 test.each(['agy','copilot'])('%s stores plan, diffs, normalized tools, mode and compaction, then clears the plan',async agent=>{
@@ -193,4 +285,15 @@ test.each([['Exhaust tokens','max_tokens'],['Refuse request','refusal']])('surfa
  expect(finished).toMatchObject({status:'failed',output:'Existing worker result.'})
  expect(finished.summary).toContain(reason)
  expect(b.store.pendingWakes('win')[0]?.text).toContain(reason)
+})
+
+test.each([
+ ['agy','ask','reject','could not enforce permission mode "default"'],
+ ['copilot','read-only','ignore','reported "agent" instead of permission mode "plan"'],
+ ['copilot','read-only','unconfirmed','did not confirm permission mode "plan"'],
+] as const)('%s fails closed without prompting when %s mode is not applied (%s)',async(agent,mode,behavior,error)=>{
+ const {b,calls}=await setup({[agent]:{PARITY_PERMISSIONS:'off',PARITY_MODE:behavior}})
+ const {dispatch_id}=await b.delegate({agent,mode,task:'Do not prompt in an unrestricted mode'})
+ expect(await settledWorker(b,dispatch_id)).toMatchObject({status:'failed',error:expect.stringContaining(error)})
+ expect(calls(agent).some(call=>call.method==='session/prompt')).toBe(false)
 })

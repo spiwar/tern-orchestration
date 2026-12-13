@@ -2,6 +2,7 @@ import {afterEach,test,expect,spyOn} from 'bun:test'
 import {mkdtempSync,readFileSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os';import {join} from 'node:path'
 import {Broker} from '../src/broker'
+import {AcpClient} from '../src/acp-client'
 import {AcpWorkerRuntime,mapMode} from '../src/acp-runtime'
 import {callTool} from '../src/mcp-server'
 import type {DispatchRecord,WorkerRecord} from '../src/types'
@@ -49,6 +50,47 @@ test('codex runtime delegates to mock ACP, records tools/usage/report/wake',asyn
  expect(tool.output).toStartWith('match\n');expect(tool.output).toHaveLength(2000)
  expect(b.store.pendingWakes('p')).toHaveLength(1)
 },10000)
+test.each(['injected','promptRequired','failed','rejected','unsupported','startedNewTurn'])('Codex steering: %s delivers exactly once',async outcome=>{
+ const b=await setup(`steer-${outcome}`)
+ const receipt=join(dir!,'steering.jsonl'),previous=process.env.MOCK_WORKER_RECEIPT
+ try{
+  process.env.MOCK_WORKER_RECEIPT=receipt
+  const {worker_id,dispatch_id}=await b.delegate({agent:'codex',task:'Initial task',pane:'p'})
+  await waitFor(()=>b.store.worker(worker_id)?.toolCount===2?true:undefined)
+  const rt=b.runtimes.get(worker_id) as AcpWorkerRuntime
+  const advertised=outcome!=='unsupported'
+  expect(rt.supportsSteer).toBe(advertised)
+  const task='Only change the parser'
+  const result=await b.sendToWorker(worker_id,task,'steer')
+  const fallback=outcome!=='injected'&&outcome!=='startedNewTurn'
+  if(fallback)expect(result).toMatchObject({delivery:'queued',steer_fallback:true,queued_count:1})
+  else if(outcome==='injected')expect(result).toMatchObject({delivery:'steered',dispatch_id})
+  else{
+   expect(result).toMatchObject({delivery:'adapter_started'})
+   expect(result).not.toHaveProperty('dispatch_id')
+  }
+  expect(b.store.queuedWorkerMessages(worker_id).map(m=>m.task)).toEqual(fallback?[task]:[])
+  await rt.client!.request('test/finish')
+  if(fallback){
+   const follow=await waitFor(()=>b.store.dispatchesFor(worker_id).find(d=>d.followUpOf===dispatch_id))
+   expect(follow.task).toBe(task)
+   await settledWorker(b,follow.id)
+  }else await settledWorker(b,dispatch_id)
+  expect(rt.hasBackgroundWork).toBe(false)
+  expect(await rt.steer('Idle')).toBe(false)
+  const calls=readFileSync(receipt,'utf8').trim().split('\n').map(line=>JSON.parse(line))
+  expect(calls.filter(c=>c.method==='_session/steering').map(c=>c.params)).toEqual(advertised?[
+   {sessionId:'sess-1',prompt:[{type:'text',text:task}],_meta:{steering:{idleBehavior:'promptRequired'}}},
+  ]:[])
+  const prompts=calls.filter(c=>c.method==='session/prompt')
+  expect(prompts).toHaveLength(fallback?2:1)
+  if(fallback)expect(prompts[1].params.prompt[0].text).toEndWith(task)
+ }finally{
+  if(previous===undefined)delete process.env.MOCK_WORKER_RECEIPT
+  else process.env.MOCK_WORKER_RECEIPT=previous
+ }
+})
+
 test('Codex workers keep inherited configuration when setting context and reasoning effort',async()=>{
  const b=await setup()
  const previous={CODEX_CONFIG:process.env.CODEX_CONFIG,MOCK_WORKER_RECEIPT:process.env.MOCK_WORKER_RECEIPT}
@@ -72,8 +114,17 @@ test('Codex workers keep inherited configuration when setting context and reason
  }
 })
 
+test.each([['devin','ask','smart','bypass'],['zcode','build','guarded','yolo']] as const)('%s maps normalized permission modes without using its provider default',(agent,ask,auto,full)=>{
+ expect(mapMode(undefined,agent)).toBe(ask)
+ expect(mapMode('ask',agent)).toBe(ask)
+ expect(mapMode('auto',agent)).toBe(auto)
+ expect(mapMode('accept-edits',agent)).toBe(agent==='devin'?'accept-edits':'edit')
+ expect(mapMode('read-only',agent)).toBe('plan')
+ expect(mapMode('full-access',agent)).toBe(full)
+})
+
 test('mode mapping and follow-up reuses live runtime/session',async()=>{
- expect(mapMode('full-access')).toBe('agent-full-access');expect(mapMode('auto')).toBe('agent');expect(mapMode('read-only')).toBe('read-only')
+ expect(mapMode()).toBe('workspace-write');expect(mapMode('full-access')).toBe('agent-full-access');expect(mapMode('auto')).toBe('agent');expect(mapMode('read-only')).toBe('read-only')
  expect(mapMode('agent')).toBe('workspace-write')
  expect(mapMode('agent-full-access','claude')).toBe('bypassPermissions')
  expect(mapMode('read-only','agy')).toBe('plan')
@@ -175,7 +226,7 @@ process.stdin.on('data',chunk=>{
  }
 })
 `
-function protocolRuntime(agent='codex',acpSessionId?:string,exe=process.execPath){
+function protocolRuntime(agent='codex',acpSessionId?:string,exe=process.execPath,script=protocolScript){
  const worker:WorkerRecord={id:'w_test',name:'test',windowKey:'win',pane:'pane',task:'test',agent,mode:'full-access',
   status:'running',dismissed:false,createdAt:0,updatedAt:0,filesModified:[],toolCount:0,cwd:process.cwd(),acpSessionId}
  const dispatch:DispatchRecord={id:'d_test',workerId:worker.id,task:worker.task,status:'running',createdAt:0,reported:false}
@@ -185,7 +236,7 @@ function protocolRuntime(agent='codex',acpSessionId?:string,exe=process.execPath
   sessionReady:(_worker,patch)=>{sessionChanges.push(patch)},
   tool:()=>{},usage:()=>{},promptDone:()=>{},permission:async()=>({outcome:{outcome:'cancelled'}}),
   error:(_worker,_dispatch,message)=>{throw new Error(message)},
- },{brokerJsonPath:'',cliPath:'',bunExe:process.execPath,command:[exe,'-e',protocolScript]})
+ },{brokerJsonPath:'',cliPath:'',bunExe:process.execPath,command:[exe,'-e',script]})
  return {
   runtime,messages,sessionChanges,
   start:(updates:object[]=[])=>runtime.start(dispatch,JSON.stringify(updates)),
@@ -299,4 +350,62 @@ test('the ACP client rejects pending and subsequent requests after transport exi
   releaseStdioHolder?.();releaseStdioHolder=undefined
   await runtime.stop()
  }
+})
+
+const permissionScript=`
+const newline=String.fromCharCode(10)
+const send=value=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',...value})+newline)
+let promptId
+function receive(line){
+ const m=JSON.parse(line)
+ if(m.id==='permission'){
+  const optionId=m.result?.outcome?.optionId??'cancelled'
+  send({method:'session/update',params:{sessionId:'permission-session',update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:optionId}}}})
+  send({id:promptId,result:{stopReason:'end_turn'}})
+  return
+ }
+ if(m.method==='initialize')send({id:m.id,result:{protocolVersion:1,agentCapabilities:{}}})
+ else if(m.method==='session/new')send({id:m.id,result:{sessionId:'permission-session'}})
+ else if(m.method==='session/prompt'){
+  promptId=m.id
+  send({id:'permission',method:'session/request_permission',params:{sessionId:'permission-session',toolCall:{toolCallId:'write',title:'Write file',kind:'edit'},options:[
+   {optionId:'always',kind:'allow_always'},{optionId:'once',kind:'allow_once'},{optionId:'session',kind:'allow_session'},
+  ]}})
+ }else if(m.id!==undefined)send({id:m.id,result:{}})
+}
+let input=''
+process.stdin.setEncoding('utf8')
+process.stdin.on('data',chunk=>{
+ input+=chunk
+ let end
+ while((end=input.indexOf(newline))>=0){
+  const line=input.slice(0,end)
+  input=input.slice(end+1)
+  receive(line)
+ }
+})
+`
+
+test('full-access auto-approval selects allow_once before broader allow options',async()=>{
+ const {runtime,start}=protocolRuntime('codex',undefined,process.execPath,permissionScript)
+ try{
+  await start()
+  expect(runtime.output).toBe('once')
+ }finally{await runtime.stop()}
+})
+
+test('the ACP client dispatches a final stdout frame without a trailing newline',async()=>{
+ const script=`const newline=String.fromCharCode(10)
+let input=''
+process.stdin.setEncoding('utf8')
+process.stdin.on('data',chunk=>{
+ input+=chunk
+ if(!input.includes(newline))return
+ process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:1,result:{ok:true}}),()=>process.exit(0))
+})
+`
+ const client=new AcpClient([process.execPath,'-e',script],process.cwd())
+ try{
+  await expect(client.request('initialize')).resolves.toEqual({ok:true})
+ }finally{await client.stop().catch(()=>{})}
 })
