@@ -1,4 +1,5 @@
 import {coordinatorAddressPrefix,type Store} from './db'
+import {workspaceDirectory} from './workspace'
 import {rid,type CoordinatorBinding,type CoordinatorSummary,type WakeRecord} from './types'
 
 type Attachment={pane:string;windowKey:string;connection:string;provider:string;sessionId?:string;cwd?:string;takeover?:boolean}
@@ -18,7 +19,8 @@ export class Coordinators{
  constructor(private store:Store){}
 
  attach(input:Attachment):CoordinatorBinding{
-  const {pane,windowKey,connection,cwd,takeover}=input
+  const {pane,windowKey,connection,takeover}=input
+  const cwd=input.cwd?.includes('%')?workspaceDirectory(input.cwd)??input.cwd:input.cwd
   const provider=input.provider.trim().toLowerCase(),sessionId=input.sessionId||undefined
   if(!provider||!pane||!connection||pane.startsWith(coordinatorAddressPrefix)||windowKey.startsWith(coordinatorAddressPrefix))throw new Error('invalid coordinator attachment')
   const db=this.store.db
@@ -46,13 +48,17 @@ export class Coordinators{
     this.remove(previous)
    }
    if(!launch){
+    db.run('DELETE FROM coordinator_displaced WHERE pane=?',[pane])
     db.run('UPDATE coordinator_connections SET retired=1 WHERE pane=? AND retired=0',[pane])
     db.run('INSERT INTO coordinator_connections VALUES (?,?,0)',[pane,connection])
    }
    const incumbent=db.query<BindingRow,[string]>(`SELECT ${bindingFields} FROM coordinator_bindings b JOIN coordinators c ON c.id=b.coordinatorId WHERE c.id=? AND b.readOnly=0`).get(id)
    const other=incumbent&&incumbent.pane!==pane?incumbent:undefined
-   const readOnly=takeover?0:same?.readOnly===displacedView?displacedView:other?1:0
+   if(takeover)db.run('DELETE FROM coordinator_displaced WHERE pane=? AND connection=? AND coordinatorId=?',[pane,connection,id])
+   const displaced=launch&&!takeover&&db.query('SELECT 1 FROM coordinator_displaced WHERE pane=? AND connection=? AND coordinatorId=?').get(pane,connection,id)
+   const readOnly=takeover?0:displaced?displacedView:other?1:0
    if(other&&!readOnly){
+    db.run('INSERT OR IGNORE INTO coordinator_displaced VALUES (?,?,?)',[other.pane,other.connection,id])
     db.run('DELETE FROM coordinator_bindings WHERE generation=?',[other.generation])
     this.insertBinding(id,other.pane!,other.windowKey!,other.connection!,displacedView)
    }
@@ -79,7 +85,10 @@ export class Coordinators{
    const row=this.currentRow(pane)
    if(!row||row.connection!==connection||row.generation!==generation)return false
    this.remove(row)
-   if(retire)this.store.db.run('UPDATE coordinator_connections SET retired=1 WHERE pane=? AND connection=?',[pane,connection])
+   if(retire){
+    this.store.db.run('UPDATE coordinator_connections SET retired=1 WHERE pane=? AND connection=?',[pane,connection])
+    this.store.db.run('DELETE FROM coordinator_displaced WHERE pane=? AND connection=?',[pane,connection])
+   }
    return true
   }).immediate()
  }

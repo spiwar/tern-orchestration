@@ -87,6 +87,23 @@ test('provisional-only wrapped omp attach cannot overwrite an extension registra
  expect(b.coordinators.current(input.pane)).toEqual(exact)
 })
 
+test('stamped attach requires a matching live connection even for provisional omp',async()=>{
+ const b=setup(),input={...launch,provider:'omp'}
+ const first=b.sessions.attach(input)
+ const provisional={...input,sessionId:undefined,provisionalOnly:true}
+ const attach=(body:unknown,stamp=first.generation)=>b.fetch(request('/api/coordinators/attach',body,{
+  authorization:`Bearer ${b.token}`,'x-tern-generation':String(stamp),
+ }))
+ expect((await attach(provisional)).status).toBe(200)
+ expect((await attach(provisional,first.generation+1)).status).toBe(409)
+ expect((await attach({...input,connection:'other'})).status).toBe(409)
+ expect(b.sessions.detach(first)).toBe(true)
+ expect((await attach(input)).status).toBe(409)
+ expect((await attach(provisional)).status).toBe(409)
+ expect(b.coordinators.current(first.pane)).toBeUndefined()
+ expect((await api(b,'attach',input)).status).toBe(200)
+})
+
 test('duplicate viewers read without receiving mail, and takeover fences both old generations',async()=>{
  const b=setup(),s=b.sessions,oldWindow=record(b.winSubs,launch.windowKey),newWindow=record(b.winSubs,duplicate.windowKey)
  const owner=s.attach(launch),view=s.attach(duplicate)

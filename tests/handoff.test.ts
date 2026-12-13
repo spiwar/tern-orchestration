@@ -1,7 +1,8 @@
 import {afterEach,expect,test} from 'bun:test'
-import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
+import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
+import {pathToFileURL} from 'node:url'
 import {Broker,type RuntimeFactory} from '../src/broker'
 import {buildHandoffPacket,parseHandoffHeader,quoteSlashCommands,selectHandoffTurns} from '../src/handoff'
 import {callTool} from '../src/mcp-server'
@@ -121,12 +122,118 @@ test('persists a full transcript and returns contiguous UTF-8 pages below 6.5 KB
  expect(reconstructed).toBe(full)
 })
 
+test('OSC 7 repairs a double-encoded project name, without rewriting existing literal percent names',()=>{
+ const root=dataDir(),project=join(root,'Portable Programs','测试 100%')
+ mkdirSync(project,{recursive:true})
+ const literal=join(root,'Portable%20Programs','测试 100%')
+ const proxy=new TspProxy({workers:()=>[],action(){}},()=>{})
+ const location=Buffer.from(`\x1b]7;${pathToFileURL(literal).href}\x07`)
+ const split=location.indexOf('%2520')+3
+ proxy.output(location.subarray(0,split));proxy.output(location.subarray(split))
+ expect(proxy.currentCwd).toBe(project)
+ mkdirSync(literal,{recursive:true})
+ proxy.output(location)
+ expect(proxy.currentCwd).toBe(literal)
+ proxy.output(Buffer.from(`\x1b]7;${pathToFileURL(project).href}\x1b\\`))
+ expect(proxy.currentCwd).toBe(project)
+})
+
+test('an encoded source path reaches the handoff packet, saved record and window as the real project folder',async()=>{
+ const b=await setup(),root=dataDir(),project=join(root,'Portable Programs','renodx-pr')
+ mkdirSync(project,{recursive:true})
+ const encoded=join(root,'Portable%20Programs','renodx-pr')
+ const tray=await subscribe(b,'/tray/stream?pane=source')
+ const window=await subscribe(b,'/window/stream?windowKey=win')
+ const pending=request(b,'/api/handoff',{agent:'handoff-test',pane:'source',window_key:'win',cwd:root})
+ const capture=await tray('capture_transcript')
+ await request(b,'/api/panes/source/transcript',{request_id:capture.requestId,turns:[{role:'user',text:'Review'}],source_agent:'agy',cwd:encoded})
+ const launch=await window('launch_handoff')
+ await answerLaunch(b,launch)
+ const receipt=await (await pending).json() as {handoff_id:string;transcript_path:string}
+ expect(launch.handoff.cwd).toBe(project)
+ expect(readFileSync(receipt.transcript_path,'utf8')).toContain(`Working directory: ${project}`)
+ expect(b.store.handoff(receipt.handoff_id)?.cwd).toBe(project)
+ mkdirSync(encoded,{recursive:true})
+ const literal=await b.handoffSession({agent:'handoff-test',window_key:'detached',cwd:encoded,transcript:[{role:'user',text:'Literal folder'}]})
+ expect(b.store.handoff(literal.handoff_id)?.cwd).toBe(encoded)
+})
+
+test('an invalid tray folder falls back to the checked window path while keeping the tray transcript',async()=>{
+ const b=await setup(),root=dataDir(),project=join(root,'other folder')
+ mkdirSync(project)
+ const tray=await subscribe(b,'/tray/stream?pane=source')
+ const window=await subscribe(b,'/window/stream?windowKey=win')
+ const pending=request(b,'/api/handoff',{agent:'handoff-test',pane:'source',window_key:'win',cwd:root})
+ const capture=await tray('capture_transcript')
+ await request(b,'/api/panes/source/transcript',{request_id:capture.requestId,turns:[{role:'user',text:'From tray'}],source_agent:'agy',cwd:join(root,'gone')})
+ const fallback=await window('capture_transcript')
+ await request(b,'/api/panes/source/transcript',{request_id:fallback.requestId,turns:[],cwd:project})
+ const launch=await window('launch_handoff')
+ expect(launch.handoff.cwd).toBe(project)
+ expect(launch.handoff.prompt).toContain('From tray')
+ await answerLaunch(b,launch)
+ expect((await pending).ok).toBe(true)
+})
+
+test('invalid handoff paths never launch in the broker directory or create a packet',async()=>{
+ const b=await setup(),root=dataDir(),events:unknown[]=[]
+ b.winSubs.set('win',new Set([event=>events.push(event)]))
+ mkdirSync(join(root,'one','two'),{recursive:true})
+ for(const cwd of [undefined,'', '.',join(root,'missing'),join(root,'settings.json'),join(root,'one%2ftwo'),join(root,'one%5ctwo'),join(root,'one','%2e%2e'),join(root,'%ff')]){
+  const res=await request(b,'/api/handoff',{agent:'handoff-test',pane:'source',window_key:'win',cwd,transcript:[{role:'user',text:'Request'}]})
+  expect(res.status).toBe(400)
+  expect(await res.text()).toContain('working directory')
+ }
+ expect(events).toEqual([])
+ expect(b.store.db.query('SELECT id FROM handoffs').all()).toEqual([])
+})
+
+test('a managed launch in a different directory cannot take the source workers',async()=>{
+ const b=await setup(),project=join(dataDir(),'project')
+ mkdirSync(project)
+ const source=b.attachCoordinator({pane:'source',windowKey:'win',provider:'agy',connection:'from',sessionId:'s',cwd:project})
+ const w=await b.delegate({task:'Stay in the project',cwd:project},source)
+ const window=await subscribe(b,'/window/stream?windowKey=win')
+ const pending=b.handoffSession({agent:'handoff-test',cwd:join(project,'gone'),transcript:[{role:'user',text:'Request'}]},source)
+ const rejected=Promise.allSettled([pending])
+ const launch=await window('launch_handoff')
+ expect(launch.handoff.cwd).toBe(project)
+ b.attachCoordinator({pane:'target',windowKey:'destination',connection:'to',provider:'handoff-test',sessionId:'t',cwd:dataDir()})
+ await answerLaunch(b,launch)
+ const [result]=await rejected
+ expect(result.status).toBe('rejected')
+ if(result.status==='rejected')expect(result.reason.message).toContain('Workers were not transferred')
+ expect(b.store.worker(w.worker_id)?.coordinatorId).toBe(source.id)
+})
+
+test.each(['managed','hinted'])('native omp capture wins over stale tray text for a %s source',async kind=>{
+ const b=await setup(),pane='source',window_key='win',captures:string[]=[]
+ const source=kind==='managed'?b.attachCoordinator({pane,windowKey:window_key,provider:'omp',connection:'from',sessionId:'s',cwd:dir}):undefined
+ b.traySubs.set(pane,new Set([event=>{
+  if(event.type!=='capture_transcript')return
+  captures.push('tray')
+  void request(b,'/api/panes/source/transcript',{request_id:event.requestId,source_agent:'omp',cwd:source?dir:undefined,turns:[{role:'user',text:'Stale tray text'}]})
+ }]))
+ const window=await subscribe(b,'/window/stream?windowKey=win')
+ const pending=b.handoffSession({agent:'handoff-test',pane,window_key,source_agent:source?undefined:'omp'},source)
+ const capture=await window('capture_transcript')
+ captures.push('window')
+ await request(b,'/api/panes/source/transcript',{request_id:capture.requestId,source_agent:source?undefined:'omp',cwd:dir,turns:[{role:'user',text:'Native omp history'}]})
+ const launch=await window('launch_handoff')
+ if(source)b.attachCoordinator({pane:'target',windowKey:'destination',provider:'handoff-test',connection:'to',sessionId:'t',cwd:dir})
+ await answerLaunch(b,launch)
+ expect((await pending).launched).toBe(true)
+ expect(captures).toEqual(source?['window','tray']:['window'])
+ expect(launch.handoff.prompt).toContain('Native omp history')
+ expect(launch.handoff.prompt).not.toContain('Stale tray text')
+})
+
 test('captures ACP history from the tray and launches once in the source window',async()=>{
  const b=await setup(),tray=await subscribe(b,'/tray/stream?pane=source'),window=await subscribe(b,'/window/stream?windowKey=source-window')
  const other:any[]=[]
  b.winSubs.set('other',new Set([event=>other.push(event)]))
  await request(b,'/api/panes/source/mode',{mode:'read-only'})
- const pending=callTool('handoff_session',{agent:'handoff-test',source_agent:'omp',model:'latest-model',effort:'high',mode:'full-access',placement:'split',next_step:'Verify the launch'},
+ const pending=callTool('handoff_session',{agent:'handoff-test',source_agent:'codex',model:'latest-model',effort:'high',mode:'full-access',placement:'split',next_step:'Verify the launch'},
   {TERN_ORCH_BROKER:join(dir!,'broker.json'),TERN_PANE:'source',TERN_WINDOW_KEY:'source-window'})
  const capture=await tray('capture_transcript')
  await request(b,'/api/panes/source/transcript',{request_id:capture.requestId,turns:[{role:'user',text:'Captured from tray'}],cwd:dir,source_agent:'codex'})
@@ -285,6 +392,64 @@ test('captures chronological TSP text and tools and substitutes a collapsed hand
   {role:'user',text:packet.prompt,tools:undefined},
   {role:'assistant',text:'Continuing now',tools:[{label:'Read',state:'err',target:'example.ts',output:'Read failed'}]},
  ])
+})
+
+test('ZCode handoff uses the provider-qualified model and does not inherit unrestricted defaults',async()=>{
+ const b=await setup(undefined,'zcode')
+ const model='account:plan\\GLM-5.4'
+ b.catalog({agentId:'zcode',models:[{id:model,name:'GLM-5.4'}],efforts:['low','high','max'],modes:[],capabilities:{},updatedAt:1})
+ const options=await (await request(b,'/api/handoff/options?agent=zcode')).json()
+ expect(options).toMatchObject({recent_models:[{model,name:'GLM-5.4'}],efforts:['low','high','max']})
+ const receipt=await b.handoffSession({agent:'zcode',model:'GLM-5.4',cwd:dataDir(),transcript:[{role:'user',text:'Continue'}]})
+ expect(receipt.model).toBe(model)
+ expect(b.store.handoff(receipt.handoff_id)).toMatchObject({targetMode:'ask',targetModel:model})
+})
+
+test('managed widget picker validates the window and generation and scopes recent models',async()=>{
+ const b=await setup()
+ const source=b.attachCoordinator({pane:'source',windowKey:'win',provider:'agy',connection:'from',sessionId:'s',cwd:dir})
+ const other=b.attachCoordinator({pane:'other',windowKey:'win',provider:'agy',connection:'other',sessionId:'t',cwd:dir})
+ for(const owner of [source,other,undefined]){
+  await b.delegate({task:'inspect',agent:'handoff-test',model:owner?.pane??'legacy',cwd:dir},owner)
+ }
+ const options=(windowKey:string,generation:number)=>fetch(b.url+'/api/handoff/options?agent=handoff-test&window_key='+windowKey,{
+  headers:{authorization:`Bearer ${b.token}`,'x-tern-widget':'1','x-tern-pane':source.pane,'x-tern-generation':String(generation)},
+ })
+ expect((await options('wrong',source.generation)).status).toBe(409)
+ expect((await options('win',other.generation)).status).toBe(409)
+ expect((await (await options('win',source.generation)).json()).recent_models).toEqual([{agent:'handoff-test',model:'source'}])
+})
+
+test('a failed launch can retry the same request and successful omp launch leaves mode unseeded',async()=>{
+ const original=process.env.TERN_OMP_BIN
+ process.env.TERN_OMP_BIN=process.execPath
+ try{
+  const b=await setup(),window=await subscribe(b,'/window/stream?windowKey=win')
+  const input={agent:'omp',pane:'source',window_key:'win',cwd:dir,mode:'full-access',client_request_id:'retry',transcript:[{role:'user',text:'Continue'}]}
+  const attempt=request(b,'/api/handoff',input)
+  const failed=await window('launch_handoff')
+  await request(b,`/api/handoffs/${failed.requestId}/launched`,{request_id:failed.requestId,ok:false,error:'launch failed'})
+  expect((await attempt).ok).toBe(false)
+  const retry=request(b,'/api/handoff',input)
+  const launch=await window('launch_handoff')
+  await answerLaunch(b,launch)
+  const receipt=await (await retry).json()
+  expect(receipt).toMatchObject({launched:true,target_pane:'target'})
+  expect(b.paneModes.has('target')).toBe(false)
+  expect(await (await request(b,'/api/handoff',input)).json()).toEqual(receipt)
+ }finally{
+  if(original===undefined)delete process.env.TERN_OMP_BIN
+  else process.env.TERN_OMP_BIN=original
+ }
+})
+
+test('handoff rejects ambiguous catalog names and accepts exact IDs',async()=>{
+ const b=await setup(),agent='handoff-test'
+ b.catalog({agentId:agent,models:[{id:'one',name:'Shared'},{id:'two',name:'Shared'}],efforts:[],modes:[],capabilities:{},updatedAt:1})
+ const ambiguous=await request(b,'/api/handoff',{agent,cwd:dir,model:'shared'})
+ expect(ambiguous.status).toBe(400)
+ expect(await ambiguous.text()).toContain('Ambiguous model')
+ expect(await (await request(b,'/api/handoff',{agent,cwd:dir,model:'two'})).json()).toMatchObject({model:'two'})
 })
 
 test('handoff options remember recent models and their efforts across handoffs and workers',async()=>{

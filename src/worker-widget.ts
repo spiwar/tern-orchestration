@@ -1,5 +1,6 @@
 import {win32} from 'node:path'
 import {discoverAgents,type AgentSpec} from './agent-registry'
+import {workspaceDirectory} from './workspace'
 import type {Broker} from './broker'
 import {now,type CoordinatorBinding,type WorkerRecord} from './types'
 
@@ -41,7 +42,7 @@ export function widgetSnapshot(b:Broker){
   COALESCE(w.settledAt,?)-COALESCE(w.startedAt,w.createdAt) AS elapsedMs,w.coordinatorId,
   EXISTS(SELECT 1 FROM questions q WHERE q.workerId=w.id AND q.status='pending') AS waiting,
   w.interruptedAt IS NOT NULL AND w.status='stopped' AS interrupted,
-  CASE WHEN w.interruptedAt IS NOT NULL THEN substr(COALESCE(w.summary,w.error),1,200) END AS summary
+  CASE WHEN w.interruptedAt IS NOT NULL THEN substr(COALESCE(w.error,w.summary),1,200) END AS summary
   FROM workers w WHERE NOT COALESCE(w.dismissed,0) AND (w.status IN ('running','queued') OR (w.status='stopped' AND w.interruptedAt IS NOT NULL))
   ORDER BY w.rowid`).all(now())
  for(const {waiting,interrupted,summary,coordinatorId,...row} of rows){
@@ -113,7 +114,8 @@ export async function widgetAction(b:Broker,payload:unknown){
   if(worker){
    const route=source?(source.connection?source:undefined):(!b.coordinators.current(worker.pane)?worker:undefined)
    if(route)b.emitMap(b.traySubs,route.pane,{type:'inspect_worker',workerId:worker.id})
-   return{ok:true,pane:route?.pane,windowKey:route?.windowKey,summary:compact(worker.summary??worker.error??worker.output),task:compact(worker.task)}
+   const summary=isInterrupted(worker)?worker.error??worker.summary:worker.summary??worker.error
+   return{ok:true,pane:route?.pane,windowKey:route?.windowKey,summary:compact(summary??worker.output),task:compact(worker.task)}
   }
   const group=selectedSource()
   const unread=b.store.db.query<{text:string},[string]>(`SELECT substr(text,1,200) AS text FROM wakes WHERE coordinatorId=? AND status='pending'
@@ -200,7 +202,9 @@ export async function widgetAction(b:Broker,payload:unknown){
  case 'resume':{
   const target=resumeTarget(selectedSource(),()=>discoverAgents({settingsPath:b.opts.settingsPath}))
   if(!target)throw new Error('coordinator has no recognized session to resume')
-  return{ok:true,...target}
+  const cwd=workspaceDirectory(target.cwd)
+  if(!cwd)throw new Error('Cannot resume: the conversation’s working directory is unavailable')
+  return{ok:true,...target,cwd}
  }
  default:throw new Error('unknown widget action')
  }

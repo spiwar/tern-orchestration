@@ -128,6 +128,8 @@ export class SessionRouter{
     const provider=field(input.provider,'provider'),windowKey=field(input.windowKey,'windowKey',true)
     const sessionId=input.sessionId===undefined?undefined:field(input.sessionId,'sessionId',true)
     const cwd=input.cwd===undefined?undefined:field(input.cwd,'cwd',true)
+    const stamp=req.headers.get('x-tern-generation')
+    if(stamp!==null)this.actor({pane,connection,generation:generation(/^\d+$/.test(stamp)?Number(stamp):NaN)},false)
     if(input.provisionalOnly!==undefined&&input.provisionalOnly!==false){
      if(input.provisionalOnly!==true||sessionId||provider.trim().toLowerCase()!=='omp')throw new RouteError('invalid provisional attachment',400)
      const existing=this.b.coordinators.current(pane)
@@ -135,12 +137,6 @@ export class SessionRouter{
       if(existing.connection!==connection)throw new RouteError('stale coordinator attachment',409)
       return Response.json(existing)
      }
-    }
-    const stamp=req.headers.get('x-tern-generation')
-    if(stamp!==null){
-     const expected=generation(/^\d+$/.test(stamp)?Number(stamp):NaN)
-     const active=this.b.coordinators.current(pane)
-     if(active?.connection===connection&&active.generation!==expected)throw new RouteError('stale coordinator attachment',409)
     }
     return Response.json(this.attach({pane,connection,provider,windowKey,sessionId,cwd}))
    }

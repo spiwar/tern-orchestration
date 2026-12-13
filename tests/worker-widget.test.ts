@@ -1,5 +1,5 @@
 import {afterEach,expect,test} from 'bun:test'
-import {mkdtempSync,rmSync,writeFileSync} from 'node:fs'
+import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {Broker} from '../src/broker'
@@ -7,7 +7,7 @@ import type {CoordinatorBinding,DispatchRecord,WorkerRecord} from '../src/types'
 import {widgetSnapshot} from '../src/worker-widget'
 
 let dir:string|undefined,broker:Broker|undefined
-const turns:{worker:WorkerRecord;dispatch:DispatchRecord;prompt:string}[]=[]
+const turns:{worker:WorkerRecord;dispatch:DispatchRecord;prompt:string;priorContext?:string}[]=[]
 afterEach(async()=>{
  try{await broker?.stop()}finally{
   if(dir)rmSync(dir,{recursive:true,force:true})
@@ -17,10 +17,10 @@ afterEach(async()=>{
 async function setup(){
  if(broker){await broker.stop();broker=undefined}
  dir??=mkdtempSync(join(tmpdir(),'orch-widget-'))
- broker=new Broker({dataDir:dir,settingsPath:join(dir,'settings.json'),runtimeFactory:worker=>({async start(dispatch,prompt){turns.push({worker,dispatch,prompt})},async stop(){}})})
+ broker=new Broker({dataDir:dir,settingsPath:join(dir,'settings.json'),runtimeFactory:(worker,_,{priorContext})=>({async start(dispatch,prompt){turns.push({worker,dispatch,prompt,priorContext})},async stop(){}})})
  return broker.start()
 }
-const binding=(pane:string,sessionId?:string,provider='codex')=>({pane,windowKey:`win-${pane}`,connection:`launch-${pane}`,provider,sessionId,cwd:'.'})
+const binding=(pane:string,sessionId?:string,provider='codex')=>({pane,windowKey:`win-${pane}`,connection:`launch-${pane}`,provider,sessionId,cwd:dir!})
 function scope(target:Pick<CoordinatorBinding,'pane'|'windowKey'>,source?:CoordinatorBinding,expected?:CoordinatorBinding){
  return{pane:target.pane,windowKey:target.windowKey,coordinatorId:source?.id,generation:source?.generation,targetCoordinatorId:expected?.id,targetGeneration:expected?.generation}
 }
@@ -113,7 +113,7 @@ test('viewer takeover is explicit and inspection follows the live owner or falls
  expect((await post(b,'inspect',{...scope(taken,owner,taken),workerId:worker.id})).ok).toBe(false)
  b.sessions.detach(taken)
  expect(await (await post(b,'inspect',{...scope(view,taken),workerId:worker.id})).json()).toEqual({ok:true,summary:'Available output',task:'Original task'})
- expect(await (await post(b,'resume',scope(view,taken))).json()).toEqual({ok:true,provider:'codex',sessionId:'Shared',cwd:'.'})
+ expect(await (await post(b,'resume',scope(view,taken))).json()).toEqual({ok:true,provider:'codex',sessionId:'Shared',cwd:dir})
  const temporary=b.attachCoordinator(binding('temporary'))
  expect((await post(b,'resume',scope(view,temporary))).ok).toBe(false)
  const unsupported=b.attachCoordinator(binding('unsupported','Stored identity','unsupported'))
@@ -143,9 +143,23 @@ test('resume is offered only for verified sessions of registered providers',asyn
   source('codex',undefined,'provisional'),
  ]
  expect(widgetSnapshot(b).coordinators.filter(c=>c.resumable).map(c=>c.id)).toEqual([omp.id,custom.id])
- expect(await (await post(b,'resume',scope(focus,custom,focus))).json()).toEqual({ok:true,provider:'fixture-custom',sessionId:'Fixture session',cwd:'.'})
- expect(await (await post(b,'resume',scope(focus,omp,focus))).json()).toEqual({ok:true,provider:'omp',sessionId:'/fixture/session.jsonl',cwd:'.'})
+ expect(await (await post(b,'resume',scope(focus,custom,focus))).json()).toEqual({ok:true,provider:'fixture-custom',sessionId:'Fixture session',cwd:dir})
+ expect(await (await post(b,'resume',scope(focus,omp,focus))).json()).toEqual({ok:true,provider:'omp',sessionId:'/fixture/session.jsonl',cwd:dir})
  for(const owner of rejected)expect((await post(b,'resume',scope(focus,owner,focus))).ok).toBe(false)
+})
+
+test('resume repairs an encoded directory and refuses to reopen a deleted directory',async()=>{
+ const b=await setup(),focus=b.attachCoordinator(binding('focus','Focus'))
+ const project=join(dir!,'project folder')
+ const owner=b.attachCoordinator({...binding('source','Stored'),cwd:join(dir!,'project%20folder')})
+ addWorker(b,owner)
+ b.sessions.detach(owner)
+ const resume=()=>post(b,'resume',scope(focus,owner,focus))
+ expect((await resume()).ok).toBe(false)
+ mkdirSync(project)
+ expect(await (await resume()).json()).toMatchObject({cwd:project})
+ const reopened=b.attachCoordinator({...binding('new','Stored'),cwd:join(dir!,'project%20folder')})
+ expect(reopened.cwd).toBe(project)
 })
 
 test('review and answer accept only pending questions and exact permission choices; stop leaves siblings alone',async()=>{
@@ -207,6 +221,42 @@ test('restart recovery transfers only the selected interrupted worker and sends 
  expect(b.store.worker(sibling.id)).toMatchObject({status:'stopped',coordinatorId:source.id})
  expect(b.store.pendingWakesForCoordinator(focus.id).map(w=>w.id)).toEqual([firstWake.id])
  expect(b.store.pendingWakesForCoordinator(source.id).map(w=>w.id)).toEqual([siblingWake.id])
+})
+
+test('recovery keeps the first report separate from the interrupted follow-up output',async()=>{
+ let b=await setup()
+ const source=b.attachCoordinator(binding('source','Source'))
+ const worker=addWorker(b,source)
+ const first=b.store.createDispatch({workerId:worker.id,task:'First turn'})
+ b.reportDone(worker.id,first.id,{outcome:'done',subject:'Complete',summary:'First success',files_modified:['a.ts'],report_path:'a.md'})
+ await b.sendToWorker(worker.id,'Second turn')
+ const second=b.store.activeDispatchFor(worker.id)!
+ b.output(worker.id,second.id,'message','Partial second result')
+ b=await setup()
+ const focus=b.attachCoordinator(binding('source','Source'))
+ const request={...scope(focus,focus,focus),workerId:worker.id}
+ const summary='Broker restarted before this worker finished'
+ expect(widgetSnapshot(b).recoverable).toMatchObject([{id:worker.id,summary}])
+ expect(await (await post(b,'inspect',request)).json()).toMatchObject({summary})
+ expect(b.readWorker(worker.id)).toMatchObject({summary:null,files_modified:[],report_path:null,output_excerpt:'Partial second result'})
+ expect((await post(b,'recover',request)).ok).toBe(true)
+ expect(turns.at(-1)?.priorContext).toBe('- done: First turn\n  Result: First success\n- stopped: Second turn\n  Result: Partial second result')
+})
+
+test('active workers resist dismissal and abandoned hidden workers return on restart',async()=>{
+ let b=await setup()
+ const source=b.attachCoordinator(binding('source','Source'))
+ const workers=[addWorker(b,source),addWorker(b,source,'queued')]
+ for(const worker of workers){
+  expect(b.dismissWorker(worker.id)).toEqual({ok:false,error:'cannot dismiss active worker'})
+  expect(b.store.worker(worker.id)?.dismissed).toBe(false)
+  b.store.updateWorker(worker.id,{dismissed:true})
+ }
+ const settled=addWorker(b,source,'done')
+ expect(b.dismissWorker(settled.id)).toEqual({ok:true})
+ b=await setup()
+ expect(widgetSnapshot(b).recoverable.map(w=>w.id)).toEqual(workers.map(w=>w.id))
+ expect(b.store.worker(settled.id)?.dismissed).toBe(true)
 })
 
 test('restart exposes actionable ordinary questions without recovering or stopping pending workers',async()=>{

@@ -127,7 +127,8 @@ test('interrupt persists first, fences late reports and coalesces with other que
  const interrupt=b.sendToWorker(worker_id,'New direction','interrupt')
  expect(rt.cancels).toMatchObject([{method:'session/cancel',params:{sessionId:rt.sessionId}}])
  expect(await b.sendToWorker(worker_id,'Another direction','interrupt')).toMatchObject({delivery:'queued',queued_count:3})
- await Bun.sleep(130)
+ expect(rt.activePrompts).toBe(1)
+ expect(b.store.activeDispatchFor(worker_id)).toBeNull()
  expect(rt.prompts).toHaveLength(1)
  expect(b.reportDone(worker_id,dispatch_id,report).ok).toBe(false)
  rt.prompts[0].reject()
@@ -172,8 +173,56 @@ test('Antigravity steers the live session and queues a rejected steer',async()=>
  expect(b.store.pendingWakes('win')).toHaveLength(0)
 })
 
-test.each(['codex','claude','copilot','custom-acp'])('%s queues steering without sending a competing ACP prompt',async agent=>{
+test('a late steer rejection cannot restart a stopped worker',async()=>{
+ const {b,worker_id,rt}=await setup('agy')
+ const steering=b.sendToWorker(worker_id,'Discard on stop','steer')
+ await b.stopWorker(worker_id)
+ rt.prompts[0].resolve()
+ rt.prompts[1].reject()
+ expect(await steering).toEqual({error:'follow-up cancelled'})
+ expect(b.store.queuedWorkerMessages(worker_id)).toEqual([])
+ expect(b.store.worker(worker_id)?.status).toBe('stopped')
+})
+
+test('a late steer rejection cannot join the replacement interrupt',async()=>{
+ const {b,worker_id,rt}=await setup('agy')
+ const steering=b.sendToWorker(worker_id,'Discard on interrupt','steer')
+ const replacement=b.sendToWorker(worker_id,'Replacement','interrupt')
+ rt.prompts[1].reject()
+ expect(await steering).toEqual({error:'follow-up cancelled'})
+ rt.prompts[0].resolve()
+ expect(await replacement).toMatchObject({delivery:'interrupted'})
+ expect(b.store.activeDispatchFor(worker_id)?.task).toBe('Replacement')
+ expect(b.store.queuedWorkerMessages(worker_id)).toEqual([])
+})
+
+test('a failing prompt waits for its steer before draining the next dispatch',async()=>{
+ const {b,worker_id,dispatch_id,rt}=await setup('agy')
+ const steering=b.sendToWorker(worker_id,'Recheck inputs','steer')
+ await b.sendToWorker(worker_id,'Check outputs')
+ rt.prompts[0].reject()
+ await until(()=>rt.activePrompts===0?true:undefined)
+ expect(b.store.activeDispatchFor(worker_id)?.id).toBe(dispatch_id)
+ rt.prompts[1].reject()
+ expect(await steering).toMatchObject({delivery:'queued',steer_fallback:true,queued_count:2})
+ const follow=await until(()=>rt.prompts[2])
+ expect(follow.text).toEndWith('1. Check outputs\n\n2. Recheck inputs')
+ expect(b.store.dispatchesFor(worker_id)).toHaveLength(2)
+ expect(b.store.pendingWakes('win')).toEqual([])
+})
+
+test('a reported turn still unwinding receives no more live steers',async()=>{
+ const {b,worker_id,dispatch_id,rt}=await setup('agy')
+ b.reportDone(worker_id,dispatch_id,report)
+ expect(await b.sendToWorker(worker_id,'Next task','steer')).toMatchObject({delivery:'queued',steer_fallback:true})
+ expect(rt.prompts).toHaveLength(1)
+ rt.prompts[0].resolve()
+ expect((await until(()=>rt.prompts[1])).text).toEndWith('Next task')
+})
+
+test.each(['codex','claude','copilot','custom-acp'])('%s without advertised steering queues instead of sending a competing ACP prompt',async agent=>{
  const {b,worker_id,rt}=await setup(agent)
+ b.opts.idleRuntimeMs=0
  expect(rt.supportsSteer).toBe(false)
  expect(await b.sendToWorker(worker_id,'Follow-up','steer')).toMatchObject({delivery:'queued',steer_fallback:true})
  expect(rt.prompts).toHaveLength(1)
@@ -196,6 +245,47 @@ test('stopping cancels queued messages even while an interrupt waits for ACP',as
  expect(b.traySnapshot('p')[0].queuedCount).toBeUndefined()
  expect(rt.prompts).toHaveLength(1)
  expect(b.store.pendingWakes('win')).toHaveLength(0)
+})
+
+test('stop during interruption of a reported turn evicts the idle runtime',async()=>{
+ const {b,worker_id,dispatch_id,rt}=await setup()
+ b.opts.idleRuntimeMs=0
+ b.reportDone(worker_id,dispatch_id,report)
+ expect(b.reported.has(dispatch_id)).toBe(false)
+ expect(b.store.dispatchesFor(worker_id)[0].reported).toBe(true)
+ const interrupt=b.sendToWorker(worker_id,'Discard','interrupt')
+ await b.stopWorker(worker_id)
+ rt.prompts[0].resolve()
+ expect(await interrupt).toEqual({error:'follow-up cancelled'})
+ expect(b.runtimes.has(worker_id)).toBe(false)
+ expect(b.generations.has(worker_id)).toBe(false)
+})
+
+test('a failed follow-up has no success summary or files from the previous turn',async()=>{
+ const {b,worker_id,dispatch_id,rt}=await setup()
+ b.reportDone(worker_id,dispatch_id,{...report,report_path:'report.md',files_modified:['changed.ts']})
+ await b.sendToWorker(worker_id,'Fail this turn')
+ rt.prompts[0].resolve()
+ const next=await until(()=>b.store.activeDispatchFor(worker_id))
+ rt.prompts[1].reject()
+ await until(()=>b.store.dispatch(next.id)?.status==='failed'?true:undefined)
+ expect(b.readWorker(worker_id)).toMatchObject({status:'failed',summary:null,report_path:null,files_modified:[],error:expect.stringContaining('Turn ended')})
+})
+
+test('reads acknowledge completion wakes but leave open questions for their answers',async()=>{
+ const {b,worker_id,dispatch_id}=await setup()
+ const answer=b.askCoordinator(worker_id,dispatch_id,'Proceed?',undefined,'question')
+ const [q]=b.store.pendingQuestionsForWorker(worker_id)
+ const [questionWake]=b.store.pendingWakesForQuestion(worker_id,q.id)
+ for(const view of ['summary','transcript','tools']){
+  b.queueWake('p','wake_coordinator','Completed other work',worker_id)
+  expect(b.store.pendingWakesForWorker(worker_id)).toHaveLength(2)
+  b.readWorker(worker_id,0,view)
+  expect(b.store.pendingWakesForWorker(worker_id)).toEqual([questionWake])
+ }
+ expect(b.replyToWorker(q.id,'yes')).toEqual({ok:true})
+ expect(await answer).toBe('yes')
+ expect(b.store.pendingWakesForWorker(worker_id)).toEqual([])
 })
 
 test('restart stops abandoned dispatches and drops unanswerable questions without losing saved work',async()=>{
@@ -244,11 +334,16 @@ test('an HTTP worker question survives restart and delivers its answer without r
  expect(restarted.runtimes.has(worker_id)).toBe(false)
  expect(restarted.store.activeDispatchFor(worker_id)).toBeNull()
  expect(restarted.store.getQuestion(question.id)).toMatchObject({kind:'question',status:'pending'})
+ expect(await restarted.sendToWorker(worker_id,'Follow-up after restart')).toMatchObject({delivery:'queued',queued_count:2})
+ expect(restarted.store.activeDispatchFor(worker_id)).toBeNull()
+ expect(restarted.store.getQuestion(question.id)?.status).toBe('pending')
+ expect(restarted.store.pendingWakesForQuestion(worker_id,question.id)).toHaveLength(1)
  expect(restarted.replyToWorker(question.id,'the staging config')).toEqual({ok:true})
  const next=restarted.store.activeDispatchFor(worker_id)!
  expect(next.followUpOf).toBe(dispatch_id)
  expect(next.task).toContain('Answer: the staging config')
  expect(next.task).toContain('Keep the previous configuration as a backup')
+ expect(next.task).toContain('Follow-up after restart')
  expect(next.task).not.toContain('Initial task')
  expect(restarted.replyToWorker(question.id,'the production config')).toMatchObject({ok:false})
  expect(restarted.store.dispatchesFor(worker_id)).toHaveLength(2)

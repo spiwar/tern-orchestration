@@ -1,5 +1,5 @@
 import {afterEach,expect,spyOn,test} from 'bun:test'
-import {mkdtempSync,rmSync} from 'node:fs'
+import {mkdtempSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {fileURLToPath} from 'node:url'
@@ -8,6 +8,7 @@ import {mapMode} from '../src/acp-runtime'
 import {callTool,schemas,type McpEnv} from '../src/mcp-server'
 import {compactWake} from '../src/preamble'
 import {settledWorker} from './helpers/settled-worker'
+import {cleanEnv} from './helpers/clean-env'
 
 let broker:Broker|undefined,dataDir:string|undefined
 afterEach(async()=>{
@@ -60,9 +61,7 @@ test('MCP accepts another request in the same input chunk during a catalog refre
  const refresh=Promise.withResolvers<void>()
  spyOn(b,'warmCatalog').mockReturnValue(refresh.promise)
  const cli=fileURLToPath(new URL('../src/cli.ts',import.meta.url))
- const processEnv={...process.env,...env}
- delete processEnv.TERN_ORCH_WORKER_ID
- const child=Bun.spawn({cmd:[process.execPath,cli,'mcp'],env:processEnv,stdin:'pipe',stdout:'pipe',stderr:'inherit'})
+ const child=Bun.spawn({cmd:[process.execPath,cli,'mcp'],env:cleanEnv(env),stdin:'pipe',stdout:'pipe',stderr:'inherit'})
  const timeout=setTimeout(()=>child.kill(),3000)
  try{
   const calls=[['list_agents',{refresh:true}],['stop_worker',{worker_id}]]
@@ -75,6 +74,8 @@ test('MCP accepts another request in the same input chunk during a catalog refre
    while((newline=buffer.indexOf('\n'))>=0){
     const response=JSON.parse(buffer.slice(0,newline))
     buffer=buffer.slice(newline+1)
+    expect(response.error).toBeUndefined()
+    expect(response.result?.content?.[0]?.text).toBeString()
     replies.set(response.id,JSON.parse(response.result.content[0].text))
     if(response.id===1)refresh.resolve()
    }
@@ -108,8 +109,8 @@ test('delegate_task inherits live mode, with internal mode and environment overr
  const mode=(result:{worker_id:string})=>b.store.worker(result.worker_id)?.mode
  try{
   delete process.env.TERN_ORCH_WORKER_MODE
-  expect(mode(await callTool('delegate_task',{task,pane},env))).toBe('full-access')
-  expect(mapMode()).toBe('agent-full-access')
+  expect(mode(await callTool('delegate_task',{task,pane},env))).toBe('ask')
+  expect(mapMode()).toBe('workspace-write')
   expect(schemas.delegate_task.properties).not.toHaveProperty('mode')
   expect((await post('/api/panes/mode%2Fpane/mode',{mode:'auto'})).status).toBe(200)
   expect((await post('/api/panes/mode%2Fpane/mode',{mode:'invalid'})).status).toBe(400)
@@ -120,11 +121,27 @@ test('delegate_task inherits live mode, with internal mode and environment overr
   process.env.TERN_ORCH_WORKER_MODE='agent-full-access'
   expect(mode(await b.delegate({task,pane}))).toBe('auto')
   await post('/window/event',{kind:'pane_closed',ev:{pane}})
-  expect(mode(await b.delegate({task,pane}))).toBe('full-access')
+  expect(mode(await b.delegate({task,pane}))).toBe('ask')
  }finally{
   if(previous===undefined)delete process.env.TERN_ORCH_WORKER_MODE
   else process.env.TERN_ORCH_WORKER_MODE=previous
  }
+})
+
+test.each(['ask','read-only'] as const)('Devin %s delivers a text result without requiring a mutating MCP tool',async mode=>{
+ const {b,prompts}=await setup()
+ const {worker_id,dispatch_id}=await b.delegate({agent:'devin',mode,task:'Inspect current behavior'})
+ expect(prompts[0]).not.toContain('ALWAYS call report_done')
+ const worker=b.store.worker(worker_id)!,dispatch=b.store.dispatch(dispatch_id)!
+ const answer=mode==='ask'?'Checked the project.':'FAILED: additional access required.'
+ b.promptDone(worker,dispatch,answer,'end_turn')
+ const result=await settledWorker(b,dispatch_id)
+ expect(result.status).toBe(mode==='ask'?'done':'failed')
+ expect(result.summary).toBe(answer)
+ const wakes=b.store.pendingWakesForWorker(worker_id)
+ expect(wakes).toHaveLength(1)
+ expect(wakes[0].text).toContain(answer)
+ expect(wakes[0].text).not.toContain('without report_done')
 })
 
 test('interactive ACP permission wakes show the tool and resolve with real option IDs',async()=>{
@@ -185,6 +202,32 @@ test('list_agents bounds UTF-8 pages and scopes both active and settled workers 
  }
  expect(rows).toEqual(models.map(m=>m.id))
  expect(ids.sort()).toEqual(owned.map(w=>w.id).sort())
+})
+
+test('a large provider catalog cannot push a second quota provider off the overview or lose paged choices',async()=>{
+ const {b,env}=await setup()
+ const settingsPath=b.opts.settingsPath=join(dataDir!,'settings.json')
+ writeFileSync(settingsPath,JSON.stringify({agents:{custom:['devin','zcode'].map(id=>({id,command:process.execPath}))}}))
+ const devin=Array.from({length:175},(_,i)=>({id:`fusion-${i}`,name:`Fusion model ${i} with thinking`}))
+ const zcode=[{id:'account:plan\\GLM-5.4',name:'GLM-5.4'},{id:'account:plan\\GLM-5.3-Flash',name:'GLM-5.3-Flash'}]
+ for(const [agentId,models] of [['devin',devin],['zcode',zcode]] as const){
+  b.catalog({agentId,models,efforts:['high','max'],modes:[],capabilities:{},updatedAt:1})
+ }
+ const found:Record<string,string[]>={devin:[],zcode:[]}
+ let offset=0
+ for(;;){
+  const page:ReturnType<Broker['listAgents']>=await callTool('list_agents',{offset},env)
+  expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThan(6500)
+  if(!offset)expect(page.available_agents.find(a=>a.id==='zcode')?.models).toEqual(zcode)
+  for(const a of page.available_agents)if(found[a.id]&&a.models)found[a.id].push(...a.models.map(m=>m.id))
+  if(page.next_offset===undefined)break
+  expect(page.next_offset).toBeGreaterThan(offset)
+  offset=page.next_offset
+ }
+ expect(found.devin).toEqual(devin.map(m=>m.id))
+ expect(found.zcode).toEqual(zcode.map(m=>m.id))
+ const task=await callTool('delegate_task',{agent:'zcode',model:'GLM-5.4',task:'Use this provider'},env)
+ expect(b.store.worker(task.worker_id)).toMatchObject({agent:'zcode',model:zcode[0].id})
 })
 
 test('list_agents omits redundant Codex effort variants only on the overview',async()=>{
@@ -278,7 +321,7 @@ test('read_worker returns a bounded summary and paginates plain transcript text'
 
  const result=await callTool('read_worker',{worker_id},env)
  expect(result).toMatchObject({
-  worker_id,name:'Inspect',status:'done',model:'actual-model',effort:'medium',mode:'full-access',
+  worker_id,name:'Inspect',status:'done',model:'actual-model',effort:'medium',mode:'ask',
   tool_count:1,tokens:4200,context_pct:4,summary:'Confirmed the result.',report_path:'report.md',
   files_modified:['report.md'],error:null,recent_tools:[{label:'Read',state:'ok',target:'src/broker.ts'}],
   total_output_chars:text.length,has_more_output:true

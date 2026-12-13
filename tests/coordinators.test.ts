@@ -146,6 +146,22 @@ test('takeover fences both old generations and implicit retries from the displac
  expect(s.pendingWakesForPane(owner.pane)[0]?.id).toBe(late.id)
 })
 
+test('displacement survives transient detach of both panes until explicit takeover',()=>{
+ const {coordinators}=setup()
+ coordinators.attach(first)
+ coordinators.attach(second)
+ const successor=coordinators.attach({...second,takeover:true})
+ expect(coordinators.detach(coordinators.current(first.pane)!)).toBe(true)
+ expect(coordinators.detach(successor)).toBe(true)
+ const displaced=coordinators.attach(first)
+ expect(displaced.readOnly).toBe(true)
+ expect(()=>coordinators.assertOwner(displaced)).toThrow('read-only')
+ const restored=coordinators.attach({...first,takeover:true})
+ expect(restored.readOnly).toBe(false)
+ expect(coordinators.detach(restored)).toBe(true)
+ expect(coordinators.attach(first).readOnly).toBe(false)
+})
+
 test('explicit transfer merges detached worker history and pending mail into a populated target',()=>{
  const {s,coordinators}=setup()
  const source=coordinators.attach({...first,sessionId:''})

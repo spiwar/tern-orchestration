@@ -31,6 +31,8 @@ CREATE TABLE IF NOT EXISTS coordinator_bindings(generation INTEGER PRIMARY KEY A
 CREATE UNIQUE INDEX IF NOT EXISTS coordinator_bindings_owner ON coordinator_bindings(coordinatorId) WHERE readOnly=0;
 CREATE TABLE IF NOT EXISTS coordinator_connections(pane TEXT NOT NULL,connection TEXT NOT NULL,retired INTEGER NOT NULL,PRIMARY KEY(pane,connection));
 CREATE UNIQUE INDEX IF NOT EXISTS coordinator_connections_current ON coordinator_connections(pane) WHERE retired=0;
+CREATE TABLE IF NOT EXISTS coordinator_displaced(pane TEXT NOT NULL,connection TEXT NOT NULL,coordinatorId TEXT NOT NULL,PRIMARY KEY(pane,connection,coordinatorId));
+INSERT OR IGNORE INTO coordinator_displaced SELECT pane,connection,coordinatorId FROM coordinator_bindings WHERE readOnly=2;
 CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY,sourcePane TEXT,sourceWindowKey TEXT,sourceAgent TEXT,targetPane TEXT,targetWindowKey TEXT,targetAgent TEXT,targetModel TEXT,targetEffort TEXT,targetMode TEXT,placement TEXT,cwd TEXT,brief TEXT,nextStep TEXT,transcriptPath TEXT,turnsIncluded INTEGER,turnsOmitted INTEGER,totalTurns INTEGER,workersTransferred TEXT,parentHandoffId TEXT,createdAt INTEGER)`)
   this.db.transaction(()=>{
    for(const [table,column,definition] of [
@@ -100,7 +102,9 @@ CREATE INDEX IF NOT EXISTS questions_worker_pending ON questions(workerId) WHERE
        AND NOT EXISTS (SELECT 1 FROM questions saved WHERE saved.workerId=q.workerId AND saved.status='pending' AND ${actionableQuestion('saved')}))))`,[t])
    this.db.run(`UPDATE questions AS q SET status='cancelled',answeredAt=? WHERE status='pending' AND NOT ${actionableQuestion('q')}`,[t])
    this.db.run("UPDATE dispatches SET status='stopped',finishedAt=? WHERE status='running'",[t])
-   this.db.run(`UPDATE workers SET status='stopped',settledAt=updatedAt,currentDoing=NULL,interruptedAt=?,
+   this.db.run(`UPDATE workers SET status='stopped',settledAt=updatedAt,currentDoing=NULL,interruptedAt=?,dismissed=0,
+    summary=CASE WHEN NOT EXISTS (SELECT 1 FROM dispatches d WHERE d.workerId=workers.id LIMIT 1 OFFSET 1) THEN summary END,
+    reportPath=NULL,filesModified='[]',
     error='Broker restarted before this worker finished' WHERE status IN ('running','queued')`,[t])
    this.db.exec(`INSERT OR IGNORE INTO coordinators(id,provider,cwd)
  SELECT 'legacy-worker:'||id,'',cwd FROM workers WHERE coordinatorId IS NULL;
