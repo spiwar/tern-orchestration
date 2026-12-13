@@ -122,6 +122,7 @@ export async function widgetAction(b:Broker,payload:unknown){
  }
  const writableSource=()=>{
   if(focused?.readOnly&&focused.id===source?.id)throw new Error('focused coordinator attachment is read-only')
+  controller()
  }
  switch(action){
  case 'inspect':{
@@ -172,8 +173,9 @@ export async function widgetAction(b:Broker,payload:unknown){
     db.run(`UPDATE wakes SET status='delivered',deliveredAt=?
      WHERE coordinatorId=? AND workerId=? AND status='pending' AND kind='wake_coordinator'
       AND NOT EXISTS (SELECT 1 FROM questions q WHERE q.workerId=wakes.workerId AND q.status='pending'
-       AND (substr(wakes.text,-length(' Use reply_to_worker("'||q.id||'", answer).'))=' Use reply_to_worker("'||q.id||'", answer).'
-        OR (wakes.text LIKE 'Worker % asks: %' AND instr(wakes.text,'Use reply_to_worker("')=0)))`,[now(),group.id,worker.id])
+       AND (wakes.questionId=q.id OR (wakes.questionId IS NULL AND wakes.dispatchId IS NULL AND (
+        substr(wakes.text,-length(' Use reply_to_worker("'||q.id||'", answer).'))=' Use reply_to_worker("'||q.id||'", answer).'
+        OR (wakes.text LIKE 'Worker % asks: %' AND instr(wakes.text,'Use reply_to_worker("')=0)))))`,[now(),group.id,worker.id])
     return b.transferOwnership(group.id,target.id,false,[worker.id])
    }).immediate()
    return{ok:true,workerIds}

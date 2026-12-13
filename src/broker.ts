@@ -1,6 +1,7 @@
-import {existsSync,mkdirSync,readFileSync,realpathSync,writeFileSync} from 'node:fs'
+import {existsSync,mkdirSync,readFileSync,realpathSync} from 'node:fs'
 import {join} from 'node:path'
-import {Store} from './db'
+import {questionSuffix,Store,type WakeLink,type WakeRow} from './db'
+import {acquireBrokerLock,releaseBrokerLock,writeJsonAtomic} from './broker-lock'
 import {compactWake,fallbackWake,workerPreamble} from './preamble'
 import {createWorktree,removeWorktree} from './worktree'
 import type {AgentCatalogEntry,CoordinatorBinding,DelegateInput,DispatchRecord,HandoffInput,HandoffTurn,PermissionMode,QuestionRecord,ReportDoneInput,ToolEvent,ToolUpdate,TranscriptEntry,TrayWorkerSnapshot,WakeRecord,WorkerOutcome,WorkerRecord,WorkerView} from './types'
@@ -8,6 +9,7 @@ import {normalizePermissionMode,now,rid} from './types'
 import {fileURLToPath} from 'node:url'
 import {AcpWorkerRuntime,commandInput,isAllowOption,permissionOptions,permissionResult,type RuntimeHooks,type RuntimeStartOptions,type SteerResult} from './acp-runtime'
 import {discoverAgents,effortsForAgent,handoffAgents} from './agent-registry'
+import {isTextOnlyMode} from './provider-profiles'
 import {matchCatalogModel,ModelUnavailableError,probeAgentCatalog,unavailableModel} from './agent-catalog'
 import {buildHandoffPacket,captureGitSnapshot} from './handoff'
 import {Coordinators} from './coordinators'
@@ -18,7 +20,7 @@ import {workspaceDirectory} from './workspace'
 
 export interface RuntimeLike{start(d:DispatchRecord,prompt:string):Promise<void>;stop():Promise<void>;cancel?():Promise<void>;steer?(prompt:string):Promise<SteerResult>;supportsSteer?:boolean;sessionId?:string;readonly hasBackgroundWork?:boolean}
 export type RuntimeFactory=(w:WorkerRecord,h:RuntimeHooks,o:RuntimeStartOptions)=>RuntimeLike
-export interface BrokerOpts{dataDir:string;port?:number;token?:string;quietGraceMs?:number;idleRuntimeMs?:number;runtimeFactory?:RuntimeFactory;cliPath?:string;bunExe?:string;settingsPath?:string}
+export interface BrokerOpts{dataDir:string;port?:number;token?:string;quietGraceMs?:number;idleRuntimeMs?:number;runtimeFactory?:RuntimeFactory;cliPath?:string;bunExe?:string;settingsPath?:string;onShutdown?:()=>void}
 const defaultCliPath=fileURLToPath(new URL('./cli.ts',import.meta.url))
 const defaultFactory:RuntimeFactory=(w,h,o)=>new AcpWorkerRuntime(w,h,o)
 const workerCompletion='Completion will wake this chat automatically — do not poll; continue other work or end your turn.'
@@ -26,14 +28,15 @@ type HandoffLaunch={ok:boolean;targetPane?:string;targetWindowKey?:string;connec
 type DelegateReceipt={worker_id:string;dispatch_id:string;status:'running';idempotent_replay?:true}
 type HandoffReceipt={handoff_id:string;launched:boolean;source_pane?:string;target_pane?:string;agent:string;model?:string;effort?:string;placement:'tab'|'split';transcript_path:string;turns_included:number;turns_omitted:number;total_turns:number;workers_transferred:string[]}
 type CapturedTranscript={turns?:HandoffTurn[];cwd?:string;sourceAgent?:string}
+type Caller={role:'host'}|{role:'coordinator'}|{role:'worker';dispatch:NonNullable<ReturnType<Store['dispatchForToken']>>}
+type Settlement={worker:WorkerRecord;questions:QuestionRecord[];retracted:WakeRow[];wake?:WakeRow;followUp?:DispatchRecord}
 class RequestError extends Error{constructor(message:string,readonly status:number){super(message)}}
 function json(x:any,init:ResponseInit={}){return new Response(JSON.stringify(x),{...init,headers:{'content-type':'application/json',...(init.headers||{})}})}
 async function body(req:Request){try{return await req.json()}catch{return{}}}
 function shortName(task:string,explicit?:string){return(explicit??task).replace(/[\r\n]+/g,' ').replace(/\s+/g,' ').trim().slice(0,24)||'worker'}
 function cliPath(opts:BrokerOpts){return opts.cliPath??defaultCliPath}
 function textOnlyReport(worker:WorkerRecord){
- const mode=normalizePermissionMode(worker.mode)
- return worker.agent.toLowerCase()==='devin'&&(mode==='ask'||mode==='read-only')
+ return isTextOnlyMode(worker.agent,normalizePermissionMode(worker.mode))
 }
 function cleanTail(text:string,limit:number){
  text=text.trim()
@@ -77,13 +80,14 @@ function mergeTranscript(entries:TranscriptEntry[],tools?:ToolEvent[]){
 }
 
 export class Broker implements RuntimeHooks{
- store:Store;server?:ReturnType<typeof Bun.serve>;token:string;url=''
- readonly coordinators:Coordinators
+ server?:ReturnType<typeof Bun.serve>;token:string;url=''
+ readonly epoch=crypto.randomUUID()
+ readonly hostToken=crypto.randomUUID()
  readonly sessions:SessionRouter
  runtimes=new Map<string,RuntimeLike>();questions=new Map<string,{resolve:(x:string)=>void;accept?:(x:string)=>boolean}>()
  traySubs=new Map<string,Set<(x:any)=>void>>();winSubs=new Map<string,Set<(x:any)=>void>>()
  ompSubs=new Map<string,Set<(x:any)=>void>>()
- reported=new Set<string>();generations=new Map<string,number>();timers=new Set<ReturnType<typeof setTimeout>>();closed=false
+ reported=new Set<string>();timers=new Set<ReturnType<typeof setTimeout>>();closed=false
  readonly paneModes=new Map<string,PermissionMode>()
  private dirtyWorkers=new Set<string>()
  private dirtyTrays=new Set<string>()
@@ -100,24 +104,38 @@ export class Broker implements RuntimeHooks{
  private shutdown=new AbortController()
  private catalogProbes=new Map<string,Promise<void>>()
  private failedProbes=new Set<string>()
+ private storeHandle?:Store
+ private coordinatorHandle?:Coordinators
+ private lockHeld=false
+ private stopping?:Promise<void>
+ private dispatchTokens=new Map<string,string>()
  constructor(public opts:BrokerOpts,store?:Store){
   mkdirSync(opts.dataDir,{recursive:true})
-  this.store=store??new Store(join(opts.dataDir,'orch.sqlite'))
-  this.coordinators=new Coordinators(this.store)
+  this.storeHandle=store
   this.sessions=new SessionRouter(this)
   this.token=opts.token??crypto.randomUUID().replaceAll('-','')+crypto.randomUUID().replaceAll('-','')
  }
+ get store(){
+  if(!this.storeHandle)throw new RequestError('broker not started',503)
+  return this.storeHandle
+ }
+ get coordinators(){return this.coordinatorHandle??=new Coordinators(this.store)}
  attachCoordinator(input:Parameters<Coordinators['attach']>[0]):CoordinatorBinding{return this.sessions.attach(input)}
  transferOwnership(sourceId:string,targetId:string,brief:boolean,workerIds?:readonly string[]):string[]{return this.sessions.transfer(sourceId,targetId,brief,workerIds)}
  async start(){
   if(this.server)return this
-  this.server=Bun.serve({hostname:'127.0.0.1',port:this.opts.port??0,fetch:(r,s)=>this.fetch(r,s)})
-  this.url=`http://127.0.0.1:${this.server.port}`
-  writeFileSync(join(this.opts.dataDir,'broker.json'),JSON.stringify({url:this.url,token:this.token},null,2))
+  const server=Bun.serve({hostname:'127.0.0.1',port:this.opts.port??0,fetch:(r,s)=>this.fetch(r,s)})
+  const url=`http://127.0.0.1:${server.port}`
+  try{await acquireBrokerLock(this.opts.dataDir,{pid:process.pid,epoch:this.epoch,url,startedAt:now()})}
+  catch(error){server.stop(true);throw error}
+  this.lockHeld=true;this.server=server;this.url=url
+  this.storeHandle??=new Store(join(this.opts.dataDir,'orch.sqlite'))
+  writeJsonAtomic(join(this.opts.dataDir,'broker.json'),{url,token:this.token,hostToken:this.hostToken,pid:process.pid,epoch:this.epoch})
   for(const {workerId} of this.store.recoverWorkers())this.drainQueuedMessages(workerId)
   return this
  }
- async stop(){
+ stop(){return this.stopping??=this.halt()}
+ private async halt(){
   this.closed=true;this.sessions.close();this.shutdown.abort()
   for(const timer of this.timers)clearTimeout(timer)
   for(const {resolve} of this.questions.values())resolve('error: broker stopped')
@@ -127,15 +145,24 @@ export class Broker implements RuntimeHooks{
   for(const resolve of this.handoffLaunches.values())resolve({ok:false,error:'broker stopped'})
   this.handoffLaunches.clear()
   for(const r of this.runtimes.values())await r.stop().catch(()=>{})
-  this.generations.clear()
   this.server?.stop(true)
-  this.store.close()
+  this.storeHandle?.close()
+  if(this.lockHeld)releaseBrokerLock(this.opts.dataDir,this.epoch)
  }
- auth(req:Request){return req.headers.get('authorization')===`Bearer ${this.token}`||new URL(req.url).searchParams.get('token')===this.token}
+ private caller(req:Request,u:URL):Caller|undefined{
+  const header=req.headers.get('authorization'),query=u.searchParams.get('token')
+  const presented=(token:string)=>header===`Bearer ${token}`||query===token
+  if(presented(this.hostToken))return{role:'host'}
+  if(presented(this.token))return{role:'coordinator'}
+  const bearer=header?.startsWith('Bearer ')?header.slice(7):query
+  const dispatch=bearer?this.storeHandle?.dispatchForToken(bearer):undefined
+  if(dispatch)return{role:'worker',dispatch}
+ }
  async fetch(req:Request,server?:Bun.Server<unknown>){
-  const u=new URL(req.url)
-  if(!this.auth(req))return json({error:'unauthorized'},{status:401})
-  try{return await this.route(req,u,server)}
+  const u=new URL(req.url),caller=this.caller(req,u)
+  if(!caller)return json({error:'unauthorized'},{status:401})
+  if(caller.role==='worker'&&!u.pathname.startsWith('/api/worker/'))return json({error:'worker capability cannot call coordinator or host routes'},{status:403})
+  try{return await this.route(req,u,caller,server)}
   catch(error){
    const message=error instanceof Error?error.message:String(error)
    const status=error&&typeof error==='object'&&'status'in error&&typeof error.status==='number'?error.status:
@@ -143,8 +170,14 @@ export class Broker implements RuntimeHooks{
    return json({error:message},{status})
   }
  }
- private async route(req:Request,u:URL,server?:Bun.Server<unknown>){
+ private async route(req:Request,u:URL,caller:Caller,server?:Bun.Server<unknown>){
   const p=u.pathname
+  if(p==='/health'&&req.method==='GET')return json({ok:!this.closed,pid:process.pid,epoch:this.epoch,...this.store.activity()})
+  if(p==='/api/broker/shutdown'&&req.method==='POST'){
+   if(caller.role!=='host')throw new RequestError('broker shutdown requires the host token',403)
+   setTimeout(()=>void this.stop().then(this.opts.onShutdown),0)
+   return json({ok:true,pid:process.pid,epoch:this.epoch})
+  }
   if(p.startsWith('/api/coordinators/'))return await this.sessions.handle(req,p)
   if(p==='/api/widget/action'&&req.method==='POST'){
    this.requireWindow(req)
@@ -248,12 +281,12 @@ export class Broker implements RuntimeHooks{
    }
    return json({ok:true})
   }
-  if(p==='/api/worker/report'&&req.method==='POST'){const b=await body(req);return json(this.reportDone(b.worker_id,b.dispatch_id,b.report))}
-  if(p==='/api/worker/progress'&&req.method==='POST'){const b=await body(req);return json(this.progress(b.worker_id,b.dispatch_id,b))}
+  if(p==='/api/worker/report'&&req.method==='POST'){const b=await body(req),{workerId,dispatchId}=this.workerScope(caller,b);return json(this.reportDone(workerId,dispatchId,b.report))}
+  if(p==='/api/worker/progress'&&req.method==='POST'){const b=await body(req),{workerId,dispatchId}=this.workerScope(caller,b);return json(this.progress(workerId,dispatchId,b))}
   if(p==='/api/worker/ask'&&req.method==='POST'){
    server?.timeout(req,0)
-   const b=await body(req)
-   return json({answer:await this.askCoordinator(b.worker_id,b.dispatch_id,b.question,b.options,'question',req.signal)})
+   const b=await body(req),{workerId,dispatchId}=this.workerScope(caller,b)
+   return json({answer:await this.askCoordinator(workerId,dispatchId,b.question,b.options,'question',req.signal)})
   }
   const m=p.match(/^\/api\/workers\/([^/]+)\/(\w+)$/)
   if(m){
@@ -313,6 +346,14 @@ export class Broker implements RuntimeHooks{
  }
  private requireWindow(req:Request){
   if(req.headers.has('x-tern-connection')||new URL(req.url).searchParams.has('connection'))throw new RequestError('window client required',403)
+ }
+ private workerScope(caller:Caller,b:any):{workerId:string;dispatchId?:string}{
+  if(caller.role==='host')throw new RequestError('worker routes require a worker capability',403)
+  if(caller.role==='coordinator')return{workerId:b.worker_id,dispatchId:b.dispatch_id}
+  const {dispatch}=caller
+  if(dispatch.tokenRevokedAt!==null||dispatch.status!=='running'||b.worker_id!==dispatch.workerId||(b.dispatch_id&&b.dispatch_id!==dispatch.id))
+   throw new RequestError('worker capability does not match the active dispatch',403)
+  return{workerId:dispatch.workerId,dispatchId:dispatch.id}
  }
  private checkPane(binding:CoordinatorBinding|undefined,pane:unknown){
   if(binding&&pane!==undefined&&pane!==binding.pane)throw new RequestError('pane does not match coordinator binding',403)
@@ -531,14 +572,11 @@ export class Broker implements RuntimeHooks{
   }
   const pending=this.delegations.get(key)
   if(pending)return {...await pending,idempotent_replay:true}
-  const operation=this.delegateInner(input,pane,windowKey,binding).then(response=>{
-   this.store.putIdempotent(key,response)
-   return response
-  })
+  const operation=this.delegateInner(input,pane,windowKey,binding,key)
   this.delegations.set(key,operation)
   try{return await operation}finally{this.delegations.delete(key)}
  }
- private async delegateInner(input:DelegateInput,pane:string,windowKey:string,binding?:CoordinatorBinding){
+ private async delegateInner(input:DelegateInput,pane:string,windowKey:string,binding?:CoordinatorBinding,key?:string){
   if(typeof input.task!=='string'||!input.task.trim())throw new RequestError('task is required',400)
   let agent=input.agent??'codex',model=input.model
   if(model){
@@ -567,15 +605,28 @@ export class Broker implements RuntimeHooks{
   const override=normalizePermissionMode(requestedOverride)
   const paneMode=binding||!this.coordinators.current(pane)?this.paneModes.get(pane):undefined
   const mode=(override===requestedOverride?override:undefined)??normalizePermissionMode(input.mode)??paneMode??'ask'
-  const w=this.store.createWorker({id:workerId,name:shortName(input.task,input.name),windowKey,task:input.task,pane,cwd,agent,model,effort:input.effort,mode,status:'queued',worktreePath,worktreeBranch,coordinatorId:binding?.id})
-  const d=this.store.createDispatch({workerId:w.id,task:input.task,clientRequestId:input.client_request_id})
-  this.startRuntime(w.id,d.id)
-  return{worker_id:w.id,dispatch_id:d.id,status:'running' as const}
+  const receipt=this.store.db.transaction(()=>{
+   const w=this.store.createWorker({id:workerId,name:shortName(input.task,input.name),windowKey,task:input.task,pane,cwd,agent,model,effort:input.effort,mode,status:'queued',worktreePath,worktreeBranch,coordinatorId:binding?.id})
+   const d=this.store.createDispatch({workerId:w.id,task:input.task,clientRequestId:input.client_request_id,token:this.nextDispatchToken(w.id)})
+   const receipt={worker_id:w.id,dispatch_id:d.id,status:'running' as const}
+   if(key)this.store.putIdempotent(key,receipt)
+   return receipt
+  }).immediate()
+  this.startRuntime(receipt.worker_id,receipt.dispatch_id)
+  return receipt
+ }
+ private nextDispatchToken(workerId:string){
+  let token=this.runtimes.has(workerId)?this.dispatchTokens.get(workerId):undefined
+  if(!token)this.dispatchTokens.set(workerId,token=crypto.randomUUID())
+  return token
+ }
+ private dropRuntime(workerId:string){
+  this.runtimes.delete(workerId)
+  this.dispatchTokens.delete(workerId)
  }
  startRuntime(workerId:string,dispatchId:string){
   const w=this.store.worker(workerId)!,d=this.store.dispatch(dispatchId)!
   this.clearRuntimeTimer(workerId)
-  this.generations.set(workerId,(this.generations.get(workerId)??0)+1)
   this.store.updateWorker(workerId,{status:'running',startedAt:w.startedAt??now()})
   const {promise,resolve}=Promise.withResolvers<void>()
   this.inFlight.set(workerId,promise.finally(()=>{
@@ -597,11 +648,7 @@ export class Broker implements RuntimeHooks{
  private reconcileRuntime(workerId:string,dispatchId:string){
   if(this.closed)return
   const runtime=this.runtimes.get(workerId),worker=this.store.worker(workerId)
-  if(!runtime){
-   if(!this.workerBusy(workerId))this.generations.delete(workerId)
-   return
-  }
-  if(!worker||this.store.latestDispatchFor(workerId)?.id!==dispatchId)return
+  if(!runtime||!worker||this.store.latestDispatchFor(workerId)?.id!==dispatchId)return
   this.clearRuntimeTimer(workerId)
   const {settledAt}=worker
   const busy=this.workerBusy(workerId)||this.store.hasPendingWorkerMessages(workerId)
@@ -611,8 +658,7 @@ export class Broker implements RuntimeHooks{
    idleMs:settledAt===undefined?0:now()-settledAt,idleTtlMs:this.opts.idleRuntimeMs,
   })
   if(decision.evict){
-   this.runtimes.delete(workerId)
-   this.generations.delete(workerId)
+   this.dropRuntime(workerId)
    void runtime.stop().catch(error=>console.warn('Closing idle worker failed',workerId,error))
   }else if(decision.recheckInMs!==undefined){
    const timer=setTimeout(()=>{
@@ -630,7 +676,8 @@ export class Broker implements RuntimeHooks{
    let rt=this.runtimes.get(w.id)
    if(!rt){
     const priorContext=d.followUpOf?this.followUpContext(w,d):undefined
-    const ro={brokerJsonPath:join(this.opts.dataDir,'broker.json'),cliPath:cliPath(this.opts),bunExe:this.opts.bunExe??process.execPath,settingsPath:this.opts.settingsPath,catalog:this.store.agentCatalog(w.agent)[0],priorContext}
+    const ro={brokerJsonPath:join(this.opts.dataDir,'broker.json'),cliPath:cliPath(this.opts),bunExe:this.opts.bunExe??process.execPath,settingsPath:this.opts.settingsPath,catalog:this.store.agentCatalog(w.agent)[0],priorContext,
+     dispatchToken:this.dispatchTokens.get(w.id),brokerUrl:this.url}
     rt=this.opts.runtimeFactory?.(w,this,ro)??defaultFactory(w,this,ro)
     this.runtimes.set(w.id,rt)
    }
@@ -646,12 +693,30 @@ export class Broker implements RuntimeHooks{
    return `- ${d.status}: ${fitText(d.task,300)}${result?`\n  Result: ${fitText(result,600,true)}`:''}`
   }).join('\n')
  }
- finish(workerId:string,dispatchId:string,status:WorkerOutcome,patch:Partial<WorkerRecord>={}){
-  this.store.finishDispatch(dispatchId,status,this.reported.has(dispatchId))
-  this.reported.delete(dispatchId)
-  const worker=this.store.updateWorker(workerId,{status,summary:undefined,reportPath:undefined,filesModified:[],...patch,settledAt:now()})
-  if(status!=='done')this.expireQuestions(workerId,dispatchId,status==='failed')
-  this.emitWorkerTray(worker)
+ finish(workerId:string,dispatchId:string,status:WorkerOutcome,patch:Partial<WorkerRecord>={},wake?:string){
+  const reported=this.reported.delete(dispatchId)
+  const settled=this.store.db.transaction(():Settlement=>{
+   this.store.finishDispatch(dispatchId,status,reported)
+   const worker=this.store.updateWorker(workerId,{status,summary:undefined,reportPath:undefined,filesModified:[],...patch,settledAt:now()})
+   const questions=status==='done'?[]:this.store.pendingQuestionsForWorker(workerId).filter(q=>q.dispatchId===dispatchId)
+   const retracted=questions.filter(q=>status!=='failed'||q.kind!=='question').flatMap(q=>{
+    this.store.cancelQuestion(q.id)
+    const wakes=this.store.pendingWakesForQuestion(workerId,q.id)
+    for(const {id} of wakes)this.store.markWake(id,'cancelled')
+    return wakes
+   })
+   if(wake===undefined)return{worker,questions,retracted}
+   if(this.store.hasPendingWorkerMessages(workerId))return{worker,questions,retracted,followUp:this.canDrain(workerId)?this.claimFollowUp(workerId):undefined}
+   return{worker,questions,retracted,wake:this.recordWake(worker.pane,'wake_coordinator',wake,workerId,{dispatchId})}
+  }).immediate()
+  for(const {id} of settled.questions){
+   this.questions.get(id)?.resolve('error: worker turn ended')
+   this.questions.delete(id)
+  }
+  for(const retracted of settled.retracted)this.retractWake(retracted)
+  this.emitWorkerTray(settled.worker)
+  if(settled.wake)this.routeWake(settled.wake)
+  if(settled.followUp)this.launchFollowUp(workerId,settled.followUp)
   this.reconcileRuntime(workerId,dispatchId)
  }
  activeOrResolve(workerId:string,dispatchId?:string){
@@ -663,21 +728,21 @@ export class Broker implements RuntimeHooks{
   return{error:'unknown or mismatched dispatch'}as const
  }
  reportDone(workerId:string,dispatchId:string|undefined,r:Omit<ReportDoneInput,'outcome'>&{outcome:ReportDoneInput['outcome']|'succeeded'}){
-  const rr=this.activeOrResolve(workerId,dispatchId);if('error'in rr)return{ok:false,error:rr.error};const d=rr.dispatch,w=this.store.worker(workerId)!
-  this.reported.add(d.id);this.generations.set(workerId,(this.generations.get(workerId)??0)+1);this.store.transcript({workerId,dispatchId:d.id,kind:'report',text:r.summary,createdAt:now(),report:{files_modified:r.files_modified,report_path:r.report_path}})
+  const rr=this.activeOrResolve(workerId,dispatchId);if('error'in rr)return{ok:false,error:rr.error};const d=rr.dispatch
+  this.reported.add(d.id);this.store.transcript({workerId,dispatchId:d.id,kind:'report',text:r.summary,createdAt:now(),report:{files_modified:r.files_modified,report_path:r.report_path}})
   const outcome=r.outcome==='done'||r.outcome==='succeeded'?'done':r.outcome==='failed'?'failed':'stopped'
-  this.finish(workerId,d.id,outcome,{summary:r.summary,reportPath:r.report_path,filesModified:r.files_modified??[],error:outcome==='failed'?r.subject:undefined})
-  this.afterTurn(workerId,()=>this.queueWake(w.pane,'wake_coordinator',compactWake({workerId,outcome,subject:r.subject,summary:r.summary,dispatchId:d.id}),workerId))
+  this.finish(workerId,d.id,outcome,{summary:r.summary,reportPath:r.report_path,filesModified:r.files_modified??[],error:outcome==='failed'?r.subject:undefined},
+   compactWake({workerId,outcome,subject:r.subject,summary:r.summary,dispatchId:d.id}))
   return{ok:true,dispatch_id:d.id}
  }
  promptDone(worker:WorkerRecord,dispatch:DispatchRecord,output:string,stopReason?:string){
   if(this.closed)return
   if(output&&!this.store.transcriptFor(worker.id).some(e=>e.dispatchId===dispatch.id&&e.kind==='message'))this.output(worker.id,dispatch.id,'message',output)
   if(this.store.activeDispatchFor(worker.id)?.id!==dispatch.id)return
-  const generation=this.generations.get(worker.id)
+  const epoch=this.store.turnEpoch(worker.id)
   const timer=setTimeout(()=>{
    this.timers.delete(timer)
-   if(this.closed||this.generations.get(worker.id)!==generation||this.store.activeDispatchFor(worker.id)?.id!==dispatch.id)return
+   if(this.closed||this.store.turnEpoch(worker.id)!==epoch||this.store.activeDispatchFor(worker.id)?.id!==dispatch.id)return
    const files=this.store.tools(worker.id,100).flatMap(e=>e.dispatchId===dispatch.id?e.files??[]:[])
    const textOnly=textOnlyReport(worker)
    const stopError=stopReason==='max_tokens'?'ACP stopped after reaching the token limit (max_tokens).'
@@ -686,24 +751,16 @@ export class Broker implements RuntimeHooks{
    const summary=[stopError,cleanTail(output,textOnly?900:500)].filter(Boolean).join(' ')
    const error=stopError??(textOnly&&/^FAILED:/i.test(output.trimStart())?summary:undefined)
    const outcome=error?'failed':'done'
-   this.finish(worker.id,dispatch.id,outcome,{output,filesModified:[...new Set(files)],summary,error})
-   const live=this.store.worker(worker.id)??worker
    const receipt={workerId:worker.id,dispatchId:dispatch.id}
-   this.afterTurn(worker.id,()=>this.queueWake(live.pane,'wake_coordinator',textOnly
+   this.finish(worker.id,dispatch.id,outcome,{output,filesModified:[...new Set(files)],summary,error},textOnly
     ?compactWake({...receipt,outcome,summary})
-    :fallbackWake({...receipt,excerpt:[error,cleanTail(output.replace(/\s+/g,' '),280)||'No output captured.'].filter(Boolean).join(' ')}),worker.id))
+    :fallbackWake({...receipt,excerpt:[error,cleanTail(output.replace(/\s+/g,' '),280)||'No output captured.'].filter(Boolean).join(' ')}))
   },this.opts.quietGraceMs??1500)
   this.timers.add(timer)
  }
  error(worker:WorkerRecord,dispatch:DispatchRecord,error:string){
   if(this.closed||this.store.activeDispatchFor(worker.id)?.id!==dispatch.id)return
-  this.finish(worker.id,dispatch.id,'failed',{error})
-  const live=this.store.worker(worker.id)??worker
-  this.afterTurn(worker.id,()=>this.queueWake(live.pane,'wake_coordinator',compactWake({workerId:worker.id,outcome:'failed',subject:error,summary:'',dispatchId:dispatch.id}),worker.id))
- }
- private afterTurn(workerId:string,wake:()=>void){
-  if(this.store.hasPendingWorkerMessages(workerId))this.drainQueuedMessages(workerId)
-  else wake()
+  this.finish(worker.id,dispatch.id,'failed',{error},compactWake({workerId:worker.id,outcome:'failed',subject:error,summary:'',dispatchId:dispatch.id}))
  }
  tool(workerId:string,e:Omit<ToolUpdate,'workerId'>){
   if(this.closed)return
@@ -769,8 +826,12 @@ export class Broker implements RuntimeHooks{
   if(this.closed||signal?.aborted)return Promise.resolve('error: question cancelled')
   const rr=this.activeOrResolve(workerId,dispatchId)
   if('error'in rr)return Promise.resolve(`error: ${rr.error}`)
-  const q=this.store.question({workerId,dispatchId:rr.dispatch.id,question,options,kind}),worker=this.store.worker(workerId)!
+  const worker=this.store.worker(workerId)!
   const choices=options?.length?' Options: '+options.join(', ')+'.':''
+  const {q,wake}=this.store.db.transaction(()=>{
+   const q=this.store.question({workerId,dispatchId:rr.dispatch.id,question,options,kind})
+   return{q,wake:this.recordWake(worker.pane,'wake_coordinator',`Worker ${workerId} asks: ${question.slice(0,500)}${choices}${questionSuffix(q.id)}`,workerId,{questionId:q.id,dispatchId:q.dispatchId})}
+  }).immediate()
   const {promise,resolve}=Promise.withResolvers<string>()
   this.questions.set(q.id,{resolve,accept})
   const abort=()=>{
@@ -778,7 +839,7 @@ export class Broker implements RuntimeHooks{
    resolve('error: requester disconnected')
   }
   signal?.addEventListener('abort',abort,{once:true})
-  this.queueWake(worker.pane,'wake_coordinator',`Worker ${workerId} asks: ${question.slice(0,500)}${choices} Use reply_to_worker("${q.id}", answer).`,workerId)
+  this.routeWake(wake)
   if(!worker.coordinatorId)this.notifyStatus()
   return signal?promise.finally(()=>signal.removeEventListener('abort',abort)):promise
  }
@@ -874,7 +935,6 @@ export class Broker implements RuntimeHooks{
   if(turn)this.stoppedTurns.add(turn)
   this.interrupting.add(workerId)
   try{
-   this.generations.set(workerId,(this.generations.get(workerId)??0)+1)
    if(active)this.finish(workerId,active.id,'stopped')
    else if(this.expireQuestions(workerId))this.emitWorkerTray(this.store.worker(workerId)!)
    try{await this.runtimes.get(workerId)?.cancel?.()}catch{}
@@ -899,30 +959,34 @@ export class Broker implements RuntimeHooks{
   if(!dispatch)return this.queuedReceipt(workerId,messageId)
   return{worker_id:workerId,dispatch_id:dispatch.id,delivery:interrupted?'interrupted' as const:'started' as const,reused_session:true,next:workerCompletion}
  }
- private drainQueuedMessages(workerId:string,task?:string){
-  if(this.closed||this.draining.has(workerId)||this.workerBusy(workerId)||
-   (task===undefined&&(!this.store.hasPendingWorkerMessages(workerId)||this.store.hasPendingQuestion(workerId))))return
+ private canDrain(workerId:string,task?:string){
+  return !this.closed&&!this.draining.has(workerId)&&!this.workerBusy(workerId)&&
+   (task!==undefined||(this.store.hasPendingWorkerMessages(workerId)&&!this.store.hasPendingQuestion(workerId)))
+ }
+ private claimFollowUp(workerId:string,task?:string){
+  const tasks=this.store.queuedWorkerMessages(workerId).map(message=>message.task)
+  if(task!==undefined)tasks.push(task)
+  if(!tasks.length)return
+  const instruction=tasks.length===1?tasks[0]:`Follow-up instructions queued while you were working:\n\n${tasks.map((text,index)=>`${index+1}. ${text}`).join('\n\n')}`
+  const prev=this.store.dispatchesFor(workerId).at(-1)
+  const d=this.store.createDispatch({workerId,task:instruction,followUpOf:prev?.id,token:this.nextDispatchToken(workerId)})
+  this.store.claimQueuedWorkerMessages(workerId,d.id)
+  this.store.updateWorker(workerId,{status:'running',dismissed:false,settledAt:undefined,output:undefined,error:undefined,reportPath:undefined,filesModified:[]})
+  return d
+ }
+ private launchFollowUp(workerId:string,dispatch:DispatchRecord){
   this.draining.add(workerId)
   try{
-   const dispatch=this.store.db.transaction(()=>{
-    const tasks=this.store.queuedWorkerMessages(workerId).map(message=>message.task)
-    if(task!==undefined)tasks.push(task)
-    if(!tasks.length)return
-    const instruction=tasks.length===1?tasks[0]:`Follow-up instructions queued while you were working:\n\n${tasks.map((text,index)=>`${index+1}. ${text}`).join('\n\n')}`
-    const prev=this.store.dispatchesFor(workerId).at(-1)
-    const d=this.store.createDispatch({workerId,task:instruction,followUpOf:prev?.id})
-    this.store.claimQueuedWorkerMessages(workerId,d.id)
-    this.store.updateWorker(workerId,{status:'running',dismissed:false,settledAt:undefined,output:undefined,error:undefined,reportPath:undefined,filesModified:[]})
-    return d
-   }).immediate()
-   if(dispatch){
-    const prev=dispatch.followUpOf
-    if(prev)this.expireQuestions(workerId,prev)
-    this.startRuntime(workerId,dispatch.id)
-    this.workerDirty(workerId)
-   }
-   return dispatch
+   if(dispatch.followUpOf)this.expireQuestions(workerId,dispatch.followUpOf)
+   this.startRuntime(workerId,dispatch.id)
+   this.workerDirty(workerId)
   }finally{this.draining.delete(workerId)}
+ }
+ private drainQueuedMessages(workerId:string,task?:string){
+  if(!this.canDrain(workerId,task))return
+  const dispatch=this.store.db.transaction(()=>this.claimFollowUp(workerId,task)).immediate()
+  if(dispatch)this.launchFollowUp(workerId,dispatch)
+  return dispatch
  }
  async stopWorker(id:string,opts:{close?:boolean;removeWorktree?:boolean}|boolean=false){
   const o=typeof opts==='boolean'?{close:opts}:opts,w=this.store.worker(id)
@@ -932,11 +996,10 @@ export class Broker implements RuntimeHooks{
   if(turn)this.stoppedTurns.add(turn)
   if(o.close){
    this.clearRuntimeTimer(id)
-   this.runtimes.delete(id)
+   this.dropRuntime(id)
   }
   const cancelled=this.store.cancelQueuedWorkerMessages(id)
   if(active){
-   this.generations.set(id,(this.generations.get(id)??0)+1)
    for(const dispatch of this.store.dispatchesFor(id)){
     if(dispatch.status==='running'&&dispatch.id!==active.id)this.finish(id,dispatch.id,'stopped')
    }
@@ -964,9 +1027,12 @@ export class Broker implements RuntimeHooks{
   return{ok:true}
  }
  private resolveWake(wake:WakeRecord,status:'delivered'|'cancelled'){
-  const {id,pane,windowKey,coordinatorId}=wake
+  if(wake.coordinatorId)this.store.markWakeForCoordinator(wake.coordinatorId,wake.id,status)
+  else this.store.acknowledgeWake(wake.id,status,wake.pane)
+  this.retractWake(wake)
+ }
+ private retractWake({id,pane,windowKey,coordinatorId}:WakeRecord){
   if(coordinatorId){
-   this.store.markWakeForCoordinator(coordinatorId,id,status)
    const owner=this.coordinators.byId(coordinatorId)
    if(owner?.connection){
     const event={type:'cancel_wake',wake:{id,pane:owner.pane,coordinatorId,generation:owner.generation}}
@@ -974,7 +1040,6 @@ export class Broker implements RuntimeHooks{
     else this.emitMap(this.winSubs,owner.windowKey,event)
    }
   }else{
-   this.store.acknowledgeWake(id,status,pane)
    const event={type:'cancel_wake',wake:{id,pane}}
    if(this.legacyOmp.has(pane))this.emitMap(this.ompSubs,pane,event)
    else this.queueWindow({windowKey},event)
@@ -1230,11 +1295,16 @@ export class Broker implements RuntimeHooks{
   this.emitMap(this.ompSubs,wake.pane,{type:wake.kind,wake,worker:worker&&ompWorker(worker)})
   return true
  }
- queueWake(pane:string,kind:string,text:string,workerId?:string){
-  const worker=workerId?this.store.worker(workerId):undefined,windowKey=worker?.windowKey??pane
-  const wake=this.store.wake({windowKey,pane:worker?.pane??pane,workerId,kind,text})
+ queueWake(pane:string,kind:string,text:string,workerId?:string,link?:WakeLink){
+  return this.routeWake(this.recordWake(pane,kind,text,workerId,link))
+ }
+ private recordWake(pane:string,kind:string,text:string,workerId?:string,link?:WakeLink){
+  const worker=workerId?this.store.worker(workerId):undefined
+  return this.store.wake({windowKey:worker?.windowKey??pane,pane:worker?.pane??pane,workerId,kind,text,...link})
+ }
+ private routeWake(wake:WakeRow){
   if(wake.coordinatorId){this.sessions.wake(wake);this.notifyStatus()}
-  else if(!this.coordinators.current(wake.pane)&&!this.emitOmpWake(wake,worker))this.queueWindow(wake,{type:kind,wake})
+  else if(!this.coordinators.current(wake.pane)&&!this.emitOmpWake(wake))this.queueWindow(wake,{type:wake.kind,wake})
   return wake
  }
  private scheduleTray(workerId:string){

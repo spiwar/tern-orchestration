@@ -1,5 +1,5 @@
 import {test,expect} from 'bun:test'
-import {mkdtempSync,rmSync,writeFileSync} from 'node:fs'
+import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {roleFor,toolsFor,callTool,type McpEnv} from '../src/mcp-server'
@@ -96,6 +96,23 @@ test('worker reports do not inherit coordinator authority and legacy delegation 
    for(const name of ['x-tern-pane','x-tern-connection','x-tern-generation'])expect(headers.has(name)).toBe(false)
   }
   expect(requests[3].body.pane).toBe('override')
+ })
+})
+test('worker tools prefer the dispatch URL and capability token, which a coordinator never uses',async()=>{
+ await withBroker(async(env,requests)=>{
+  const {url}=JSON.parse(readFileSync(env.TERN_ORCH_BROKER!,'utf8'))
+  const capability={TERN_ORCH_URL:url,TERN_ORCH_DISPATCH_TOKEN:'dispatch-capability'}
+  const worker={TERN_ORCH_BROKER:join(tmpdir(),`missing-${crypto.randomUUID()}.json`),TERN_ORCH_WORKER_ID:'w',...capability}
+  await callTool('report_done',{outcome:'done',subject:'done',summary:'done',dispatch_id:'d'},worker)
+  await callTool('report_progress',{text:'working'},worker)
+  await callTool('ask_coordinator',{question:'continue?'},worker)
+  await callTool('report_progress',{text:'legacy'},{...env,TERN_ORCH_WORKER_ID:'w',TERN_ORCH_URL:url})
+  await callTool('list_agents',{},{...env,...capability})
+  expect(requests.map(({path,headers})=>[path.split('?')[0],headers.get('authorization')])).toEqual([
+   ['/api/worker/report','Bearer dispatch-capability'],['/api/worker/progress','Bearer dispatch-capability'],['/api/worker/ask','Bearer dispatch-capability'],
+   ['/api/worker/progress','Bearer test-token'],['/api/agents','Bearer test-token'],
+  ])
+  expect(requests[0].body).toMatchObject({worker_id:'w',dispatch_id:'d'})
  })
 })
 test('read_worker-style chunk contract remains below 6.5KB budget',()=>{

@@ -2,7 +2,7 @@ import {readFileSync,existsSync} from 'node:fs'
 import {join} from 'node:path'
 import {homedir} from 'node:os'
 import {visualGuidance} from './visual-guidance'
-export interface McpEnv{TERN_ORCH_BROKER?:string;TERN_ORCH_WORKER_ID?:string;TERN_ORCH_DISPATCH_ID?:string;TERN_ORCH_CONNECTION?:string;TERN_ORCH_GENERATION?:string;TERN_PANE?:string;TERN_WINDOW_PANE?:string;TERN_WINDOW_KEY?:string;[k:string]:any}
+export interface McpEnv{TERN_ORCH_BROKER?:string;TERN_ORCH_URL?:string;TERN_ORCH_DISPATCH_TOKEN?:string;TERN_ORCH_WORKER_ID?:string;TERN_ORCH_DISPATCH_ID?:string;TERN_ORCH_CONNECTION?:string;TERN_ORCH_GENERATION?:string;TERN_PANE?:string;TERN_WINDOW_PANE?:string;TERN_WINDOW_KEY?:string;[k:string]:any}
 const workerTools=['report_done','ask_coordinator','report_progress']
 const coordTools=['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','answer_worker','stop_worker','handoff_session','read_handoff']
 export function roleFor(env:McpEnv=process.env){return env.TERN_ORCH_WORKER_ID?'worker':'coordinator'}
@@ -40,7 +40,7 @@ export function toolsFor(role:string){
 export function defaultBrokerPath(){return process.platform==='win32'?join(process.env.LOCALAPPDATA??join(homedir(),'AppData','Local'),'Tern','plugin-data','tern-orchestration','broker.json'):join(homedir(),'.local','share','tern','plugin-data','tern-orchestration','broker.json')}
 export function brokerInfo(env:McpEnv=process.env){const p=env.TERN_ORCH_BROKER??defaultBrokerPath();if(!existsSync(p))throw new Error(`broker info not found at ${p}`);return JSON.parse(readFileSync(p,'utf8'))}
 async function api(env:McpEnv,path:string,body:any={},method='POST',signal?:AbortSignal){
- const b=brokerInfo(env)
+ const b=roleFor(env)==='worker'&&env.TERN_ORCH_URL&&env.TERN_ORCH_DISPATCH_TOKEN?{url:env.TERN_ORCH_URL,token:env.TERN_ORCH_DISPATCH_TOKEN}:brokerInfo(env)
  const headers:Record<string,string>={'content-type':'application/json',authorization:`Bearer ${b.token}`}
  if(roleFor(env)==='coordinator'&&env.TERN_ORCH_CONNECTION){
   const pane=env.TERN_PANE||env.TERN_WINDOW_PANE

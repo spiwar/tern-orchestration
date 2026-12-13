@@ -3,7 +3,7 @@ import {Database} from 'bun:sqlite'
 import {mkdtempSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {Store} from '../src/db'
+import {questionSuffix,Store} from '../src/db'
 import {Coordinators} from '../src/coordinators'
 
 test('store persists workers, dispatches, tools, questions, wakes and idempotency',()=>{
@@ -94,5 +94,88 @@ test('startup keeps only unsent messages for replay and only durable questions f
   expect(s.answerQuestion(ask.id,'first')).toBe(true)
   expect(s.answerQuestion(ask.id,'second')).toBe(false)
   expect(s.getQuestion(ask.id)?.answer).toBe('first')
+ }finally{s.close()}
+})
+
+test('migrations add epoch, capability and typed mail columns idempotently without exposing token hashes',()=>{
+ const dir=mkdtempSync(join(tmpdir(),'orch-db-')),path=join(dir,'orch.sqlite')
+ try{
+  const legacy=new Database(path)
+  try{
+   legacy.exec(`CREATE TABLE workers(id TEXT PRIMARY KEY,name TEXT,windowKey TEXT,pane TEXT,task TEXT,model TEXT,effort TEXT,mode TEXT,status TEXT,dismissed INTEGER,createdAt INTEGER,updatedAt INTEGER,startedAt INTEGER,settledAt INTEGER,summary TEXT,output TEXT,error TEXT,reportPath TEXT,filesModified TEXT,toolCount INTEGER,tokens INTEGER,contextPct REAL,currentDoing TEXT,acpSessionId TEXT,executedModel TEXT,executedEffort TEXT,worktreePath TEXT,worktreeBranch TEXT,cwd TEXT,agent TEXT DEFAULT 'codex');
+CREATE TABLE dispatches(id TEXT PRIMARY KEY,workerId TEXT,task TEXT,status TEXT,createdAt INTEGER,finishedAt INTEGER,followUpOf TEXT,clientRequestId TEXT,reported INTEGER);
+CREATE TABLE wakes(id TEXT PRIMARY KEY,windowKey TEXT,pane TEXT,workerId TEXT,kind TEXT,text TEXT,status TEXT,createdAt INTEGER,deliveredAt INTEGER);
+INSERT INTO workers(id,name,windowKey,pane,task,status,createdAt,updatedAt,cwd) VALUES ('old','old','win','pane','Old task','done',1,2,'.');
+INSERT INTO dispatches VALUES ('saved','old','Old task','done',1,2,NULL,NULL,1);`)
+  }finally{legacy.close()}
+  for(const reopen of [false,true]){
+   const s=new Store(path)
+   try{
+    const columns=(table:string)=>s.db.query<{name:string},[]>(`PRAGMA table_info(${table})`).all().map(column=>column.name)
+    expect(columns('workers')).toContain('turnEpoch')
+    expect(columns('dispatches')).toEqual(expect.arrayContaining(['tokenHash','tokenRevokedAt']))
+    expect(columns('wakes')).toEqual(expect.arrayContaining(['questionId','dispatchId']))
+    expect(s.turnEpoch('old')).toBe(reopen?1:0)
+    if(!reopen)s.createDispatch({id:'next',workerId:'old',task:'Next task',token:'never-stored-in-clear'})
+    expect(s.dispatchesFor('old') as unknown).toEqual([
+     {id:'saved',workerId:'old',task:'Old task',status:'done',createdAt:1,finishedAt:2,followUpOf:null,clientRequestId:null,reported:true},
+     {id:'next',workerId:'old',task:'Next task',status:'running',createdAt:expect.any(Number),finishedAt:null,followUpOf:null,clientRequestId:null,reported:false},
+    ])
+    expect(JSON.stringify(s.db.query('SELECT * FROM dispatches').all())).not.toContain('never-stored-in-clear')
+   }finally{s.close()}
+  }
+ }finally{rmSync(dir,{recursive:true,force:true})}
+})
+
+test('dispatch capabilities bind to the running dispatch, advance the turn epoch and are revoked on settlement and restart',()=>{
+ const s=new Store()
+ try{
+  const worker=s.createWorker({task:'work',pane:'p',cwd:'.',status:'running'})
+  expect(s.turnEpoch(worker.id)).toBe(0)
+  const first=s.createDispatch({workerId:worker.id,task:'first',token:'capability'})
+  expect(s.turnEpoch(worker.id)).toBe(1)
+  expect(s.dispatchForToken('capability')).toEqual({id:first.id,workerId:worker.id,status:'running',tokenRevokedAt:null})
+  expect(s.dispatchForToken('forged')).toBeUndefined()
+  s.finishDispatch(first.id,'done',true)
+  expect(s.turnEpoch(worker.id)).toBe(2)
+  expect(s.dispatchForToken('capability')).toMatchObject({id:first.id,status:'done',tokenRevokedAt:expect.any(Number)})
+  const next=s.createDispatch({workerId:worker.id,task:'next',followUpOf:first.id,token:'capability'})
+  expect(s.dispatchForToken('capability')).toMatchObject({id:next.id,status:'running',tokenRevokedAt:null})
+  s.recoverWorkers()
+  expect(s.turnEpoch(worker.id)).toBe(4)
+  expect(s.dispatchForToken('capability')).toMatchObject({id:next.id,status:'stopped',tokenRevokedAt:expect.any(Number)})
+ }finally{s.close()}
+})
+
+test('typed question mail outranks notice text and only untyped legacy rows fall back to the reply hint',()=>{
+ const s=new Store()
+ try{
+  const worker=s.createWorker({task:'work',pane:'p',cwd:'.',status:'running'})
+  const dispatch=s.createDispatch({workerId:worker.id,task:'work'})
+  const question=s.question({workerId:worker.id,dispatchId:dispatch.id,kind:'question',question:'Proceed?'})
+  const other=s.question({workerId:worker.id,dispatchId:dispatch.id,kind:'question',question:'Other?'})
+  const mail={windowKey:'win',pane:'p',workerId:worker.id,kind:'wake_coordinator'}
+  const typed=s.wake({...mail,text:'A reworded notice without the reply hint',questionId:question.id,dispatchId:dispatch.id})
+  const legacy=s.wake({...mail,text:`Worker ${worker.id} asks: Proceed?${questionSuffix(question.id)}`})
+  s.wake({...mail,text:`A completion quoting${questionSuffix(question.id)}`,dispatchId:dispatch.id})
+  s.wake({...mail,text:`Worker ${worker.id} asks: Other?${questionSuffix(question.id)}`,questionId:other.id,dispatchId:dispatch.id})
+  expect(s.pendingWakesForQuestion(worker.id,question.id).map(wake=>wake.id)).toEqual([typed.id,legacy.id])
+ }finally{s.close()}
+})
+
+test('restart retires typed notices for unanswerable questions regardless of wording and keeps durable ones',()=>{
+ const s=new Store()
+ try{
+  const worker=s.createWorker({task:'work',pane:'p',cwd:'.',status:'running'})
+  const dispatch=s.createDispatch({workerId:worker.id,task:'work'})
+  const durable=s.question({workerId:worker.id,dispatchId:dispatch.id,kind:'question',question:'Which option?'})
+  const approval=s.question({workerId:worker.id,dispatchId:dispatch.id,kind:'permission',question:'Approve tool?'})
+  const mail={windowKey:'win',pane:'p',workerId:worker.id,kind:'wake_coordinator',dispatchId:dispatch.id}
+  const kept=s.wake({...mail,text:'Reworded durable question',questionId:durable.id})
+  const retired=s.wake({...mail,text:'Reworded approval request',questionId:approval.id})
+  s.recoverWorkers()
+  expect(s.getQuestion(durable.id)?.status).toBe('pending')
+  expect(s.getQuestion(approval.id)?.status).toBe('cancelled')
+  expect(s.db.query('SELECT id,status FROM wakes ORDER BY rowid').all()).toEqual([{id:kept.id,status:'pending'},{id:retired.id,status:'cancelled'}])
  }finally{s.close()}
 })

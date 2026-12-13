@@ -251,6 +251,7 @@ test('stop during interruption of a reported turn evicts the idle runtime',async
  const {b,worker_id,dispatch_id,rt}=await setup()
  b.opts.idleRuntimeMs=0
  b.reportDone(worker_id,dispatch_id,report)
+ const epoch=b.store.turnEpoch(worker_id)
  expect(b.reported.has(dispatch_id)).toBe(false)
  expect(b.store.dispatchesFor(worker_id)[0].reported).toBe(true)
  const interrupt=b.sendToWorker(worker_id,'Discard','interrupt')
@@ -258,7 +259,7 @@ test('stop during interruption of a reported turn evicts the idle runtime',async
  rt.prompts[0].resolve()
  expect(await interrupt).toEqual({error:'follow-up cancelled'})
  expect(b.runtimes.has(worker_id)).toBe(false)
- expect(b.generations.has(worker_id)).toBe(false)
+ expect(b.store.turnEpoch(worker_id)).toBe(epoch)
 })
 
 test('a failed follow-up has no success summary or files from the previous turn',async()=>{

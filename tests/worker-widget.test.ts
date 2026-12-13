@@ -243,6 +243,30 @@ test('review and answer accept only pending questions and exact permission choic
  expect(b.store.worker(sibling.id)?.status).toBe('running')
 })
 
+test('host answers, stops and dismissals require a live focused controller so an unattached pane cannot self-approve',async()=>{
+ const b=await setup()
+ const owner=b.attachCoordinator(binding('owner','Owner'))
+ const viewer=b.attachCoordinator(binding('viewer','Owner'))
+ const worker=addWorker(b,owner),d=b.store.createDispatch({workerId:worker.id,task:worker.task})
+ const interrupted=addWorker(b,owner,'stopped',{interruptedAt:1})
+ const pending=b.permission(worker,d,{params:{toolCall:{title:'Delete files'},options:[{optionId:'allow-once',name:'Allow once',kind:'allow_once'}]}})
+ const [question]=b.store.pendingQuestionsForWorker(worker.id)
+ const forged={pane:'fake',windowKey:'',workerId:worker.id,coordinatorId:owner.id,generation:owner.generation,questionId:question.id}
+ const answer='Allow once [allow-once]'
+ expect(await (await post(b,'review',forged)).json()).toMatchObject({ok:true,questionId:question.id})
+ for(const scoped of [forged,{...forged,pane:viewer.pane,windowKey:viewer.windowKey}]){
+  expect((await post(b,'answer',{...scoped,answer})).ok).toBe(false)
+  expect((await post(b,'stop',scoped)).ok).toBe(false)
+  expect((await post(b,'dismiss',{...scoped,workerId:interrupted.id})).ok).toBe(false)
+ }
+ expect(b.store.getQuestion(question.id)?.status).toBe('pending')
+ expect(b.store.worker(worker.id)?.status).toBe('running')
+ expect(b.store.worker(interrupted.id)?.interruptedAt).toBe(1)
+ expect(await Promise.race([pending,Promise.resolve('still waiting')])).toBe('still waiting')
+ expect((await post(b,'answer',{...scope(owner,owner,owner),workerId:worker.id,questionId:question.id,answer})).ok).toBe(true)
+ expect(await pending).toEqual({outcome:{outcome:'selected',optionId:'allow-once'}})
+})
+
 test('restart recovery transfers only the selected interrupted worker and sends a reconciliation follow-up',async()=>{
  let b=await setup()
  let source=b.attachCoordinator(binding('source','Source'))

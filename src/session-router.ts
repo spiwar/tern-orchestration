@@ -1,5 +1,6 @@
 import type {Broker} from './broker'
 import type {Coordinators} from './coordinators'
+import {questionMail,questionSuffix,type WakeRow} from './db'
 import {now,type CoordinatorBinding,type WakeRecord} from './types'
 
 type Attachment=Parameters<Coordinators['attach']>[0]
@@ -266,15 +267,14 @@ export class SessionRouter{
   else this.b.emitMap(this.b.winSubs,binding.windowKey,event)
  }
 
- private redrive(binding:CoordinatorBinding,workers?:Set<string>,moved?:WakeRecord[]){
+ private redrive(binding:CoordinatorBinding,workers?:Set<string>,moved?:WakeRow[]){
   const pending=moved??this.b.store.pendingWakesForCoordinator(binding.id)
   for(const wake of pending)this.deliver(binding,moved?{...wake,pane:binding.pane,windowKey:binding.windowKey,coordinatorId:binding.id}:wake)
   for(const q of this.b.store.pendingQuestionsForCoordinator(binding.id)){
    if(workers&&!workers.has(q.workerId))continue
-   const suffix=` Use reply_to_worker("${q.id}", answer).`
-   if(pending.some(wake=>wake.workerId===q.workerId&&wake.text.endsWith(suffix)))continue
+   if(pending.some(wake=>wake.workerId===q.workerId&&questionMail(wake,q.id)))continue
    const choices=q.options?.length?' Options: '+q.options.join(', ')+'.':''
-   this.b.queueWake(binding.pane,'wake_coordinator',`Worker ${q.workerId} asks: ${q.question.slice(0,500)}${choices}${suffix}`,q.workerId)
+   this.b.queueWake(binding.pane,'wake_coordinator',`Worker ${q.workerId} asks: ${q.question.slice(0,500)}${choices}${questionSuffix(q.id)}`,q.workerId,{questionId:q.id,dispatchId:q.dispatchId})
   }
  }
 

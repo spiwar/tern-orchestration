@@ -1,6 +1,10 @@
 import {afterEach,test,expect} from 'bun:test'
-import {mkdtempSync,rmSync} from 'node:fs';import {tmpdir} from 'node:os';import {join} from 'node:path'
+import {existsSync,mkdtempSync,readFileSync,rmSync,utimesSync,writeFileSync} from 'node:fs';import {tmpdir} from 'node:os';import {join} from 'node:path'
+import {once} from 'node:events';import {createServer,type AddressInfo} from 'node:net'
 import {Broker,type RuntimeLike} from '../src/broker'
+import {BrokerAlreadyRunningError,brokerHealth,ensureBroker,stopBroker} from '../src/broker-lock'
+import type {RuntimeStartOptions} from '../src/acp-runtime'
+import {Store} from '../src/db'
 import type {CoordinatorBinding} from '../src/types'
 
 class FakeRuntime implements RuntimeLike{static instances:FakeRuntime[]=[];sessionId='same-session';starts:string[]=[];constructor(public w:any,public h:any){FakeRuntime.instances.push(this)}async start(d:any,prompt:string){this.starts.push(prompt);setTimeout(()=>this.h.promptDone({...this.w,acpSessionId:this.sessionId},d,'raw saved output'),5)}async stop(){}}
@@ -11,6 +15,16 @@ afterEach(async()=>{
 })
 async function setup(){FakeRuntime.instances=[];dir=mkdtempSync(join(tmpdir(),'orch-br-'));broker=new Broker({dataDir:dir,quietGraceMs:5,runtimeFactory:factory()});return broker.start()}
 const sleep=(ms:number)=>new Promise(r=>setTimeout(r,ms))
+async function until<T>(read:()=>T|undefined){
+ for(const deadline=Date.now()+3000;Date.now()<deadline;await sleep(10)){const value=read();if(value!=null)return value}
+ throw new Error('Timed out waiting for broker state')
+}
+type CapturedOptions=RuntimeStartOptions&{dispatchToken?:string;brokerUrl?:string}
+async function capturingBroker(options:Map<string,CapturedOptions>,opts:{idleRuntimeMs?:number}={}){
+ dir??=mkdtempSync(join(tmpdir(),'orch-br-'))
+ broker=new Broker({dataDir:dir,quietGraceMs:5,...opts,runtimeFactory:(w,_,o)=>{options.set(w.id,o);return{async start(){},async stop(){}}}})
+ return broker.start()
+}
 
 test('delegate fallback unreported turn creates compact wake and read_worker delivers it',async()=>{
  const b=await setup();const r=await b.delegate({task:'fallback',pane:'p',window_key:'p'}) as any
@@ -117,4 +131,178 @@ test('permission replies never select an approval from an unrecognized answer',a
  expect(b.store.getQuestion(question.id)?.status).toBe('pending')
  expect(b.replyToWorker(question.id,'deny')).toEqual({ok:true})
  expect(await answer).toEqual({outcome:{outcome:'cancelled'}})
+})
+
+test('the exclusive lock keeps a rival broker from opening the store or recovering workers while the incumbent lives',async()=>{
+ const b=await setup()
+ const worker=b.store.createWorker({task:'Running',pane:'p',windowKey:'p',cwd:'.',status:'running'})
+ const dispatch=b.store.createDispatch({workerId:worker.id,task:worker.task})
+ expect(JSON.parse(readFileSync(join(dir!,'orch.lock'),'utf8'))).toEqual({pid:process.pid,epoch:b.epoch,url:b.url,startedAt:expect.any(Number)})
+ expect(JSON.parse(readFileSync(join(dir!,'broker.json'),'utf8'))).toEqual({url:b.url,token:b.token,hostToken:b.hostToken,pid:process.pid,epoch:b.epoch})
+ const rival=new Broker({dataDir:dir!,runtimeFactory:factory()})
+ const error=await rival.start().catch((error:unknown)=>error)
+ expect(error).toBeInstanceOf(BrokerAlreadyRunningError)
+ expect((error as BrokerAlreadyRunningError).incumbent).toMatchObject({pid:process.pid,epoch:b.epoch,url:b.url})
+ expect(()=>rival.store).toThrow('broker not started')
+ await rival.stop()
+ expect(JSON.parse(readFileSync(join(dir!,'orch.lock'),'utf8')).epoch).toBe(b.epoch)
+ expect(b.store.worker(worker.id)?.status).toBe('running')
+ expect(b.store.dispatch(dispatch.id)?.status).toBe('running')
+ expect(await brokerHealth(dir!)).toEqual({ok:true,url:b.url,pid:process.pid,epoch:b.epoch,activeWorkers:1,pendingQuestions:0})
+ expect(await ensureBroker({dataDir:dir!,cliPath:join(dir!,'unused-cli.ts')})).toMatchObject({status:'existing',url:b.url,epoch:b.epoch})
+ writeFileSync(join(dir!,'orch.lock'),JSON.stringify({pid:process.pid,epoch:'successor',url:b.url,startedAt:2}))
+ await b.stop()
+ expect(JSON.parse(readFileSync(join(dir!,'orch.lock'),'utf8')).epoch).toBe('successor')
+})
+
+test('a stale lock is reclaimed only when its process is gone and its URL refuses connections',async()=>{
+ dir=mkdtempSync(join(tmpdir(),'orch-br-'))
+ const lockPath=join(dir,'orch.lock')
+ const exited=Bun.spawn([process.execPath,'-e','0']);await exited.exited
+ const closed=Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>new Response('gone')}),refused=closed.url.origin;closed.stop(true)
+ const answering=Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>new Response('alive')})
+ const silent=createServer(()=>{}).listen(0,'127.0.0.1');await once(silent,'listening')
+ const seeded=new Store(join(dir,'orch.sqlite'))
+ const worker=seeded.createWorker({task:'Interrupted',pane:'p',cwd:'.',status:'running'})
+ seeded.createDispatch({workerId:worker.id,task:worker.task});seeded.close()
+ const attempt=async(lock:object)=>{
+  writeFileSync(lockPath,JSON.stringify({startedAt:1,...lock}))
+  const candidate=new Broker({dataDir:dir!,runtimeFactory:factory()})
+  try{return await candidate.start().then(()=>'started',(error:unknown)=>{if(error instanceof BrokerAlreadyRunningError)return 'refused';throw error})}
+  finally{await candidate.stop()}
+ }
+ try{
+  expect(await attempt({pid:process.pid,epoch:'live-process',url:refused})).toBe('refused')
+  expect(await attempt({pid:exited.pid,epoch:'live-url',url:answering.url.origin})).toBe('refused')
+  expect(await attempt({pid:exited.pid,epoch:'timeout',url:`http://127.0.0.1:${(silent.address() as AddressInfo).port}`})).toBe('refused')
+  const reader=new Store(join(dir,'orch.sqlite'))
+  try{expect(reader.worker(worker.id)?.status).toBe('running')}finally{reader.close()}
+  const blank=async(ageMs:number)=>{
+   writeFileSync(lockPath,'')
+   utimesSync(lockPath,new Date(Date.now()-ageMs),new Date(Date.now()-ageMs))
+   const candidate=new Broker({dataDir:dir!,runtimeFactory:factory()})
+   try{return await candidate.start().then(()=>'started',()=>'refused')}finally{await candidate.stop()}
+  }
+  expect(await blank(0)).toBe('refused')
+  expect(await blank(60000)).toBe('started')
+  writeFileSync(lockPath,JSON.stringify({pid:exited.pid,epoch:'dead',url:refused,startedAt:1}))
+  const b=broker=await new Broker({dataDir:dir,runtimeFactory:factory()}).start()
+  expect(JSON.parse(readFileSync(lockPath,'utf8')).epoch).toBe(b.epoch)
+  expect(b.store.worker(worker.id)).toMatchObject({status:'stopped',interruptedAt:expect.any(Number)})
+  await b.stop();broker=undefined
+  expect(existsSync(lockPath)).toBe(false)
+ }finally{answering.stop(true);silent.close()}
+})
+
+test('only the host token can shut the broker down and window routes refuse connection-scoped callers',async()=>{
+ const b=await setup()
+ const get=(path:string,bearer:string,headers:Record<string,string>={})=>fetch(b.url+path,{headers:{authorization:`Bearer ${bearer}`,...headers}})
+ for(const bearer of [b.token,b.hostToken])expect(await (await get('/health',bearer)).json()).toEqual({ok:true,pid:process.pid,epoch:b.epoch,activeWorkers:0,pendingQuestions:0})
+ expect((await get('/health','forged')).status).toBe(401)
+ const stream=await get('/window/stream?windowKey=p',b.hostToken)
+ expect(stream.status).toBe(200)
+ await stream.body?.cancel()
+ for(const bearer of [b.token,b.hostToken])expect((await get('/window/stream?windowKey=p',bearer,{'x-tern-pane':'p','x-tern-connection':'launch'})).status).toBe(403)
+ expect((await fetch(b.url+'/api/broker/shutdown',{method:'POST',headers:{authorization:`Bearer ${b.token}`}})).status).toBe(403)
+ expect(b.closed).toBe(false)
+ expect(await stopBroker(dir!)).toEqual({ok:true,pid:process.pid,epoch:b.epoch,released:true})
+ expect(b.closed).toBe(true)
+ expect(existsSync(join(dir!,'orch.lock'))).toBe(false)
+ expect(await brokerHealth(dir!)).toBeUndefined()
+})
+
+test('dispatch capability tokens act only for their own active worker dispatch',async()=>{
+ const options=new Map<string,CapturedOptions>()
+ const b=await capturingBroker(options)
+ const first=await b.delegate({task:'First',pane:'p',window_key:'p'}),second=await b.delegate({task:'Second',pane:'p',window_key:'p'})
+ const token=options.get(first.worker_id)!.dispatchToken!,other=options.get(second.worker_id)!.dispatchToken!
+ expect(options.get(first.worker_id)?.brokerUrl).toBe(b.url)
+ expect(token).not.toBe(other)
+ const call=(path:string,payload:object,bearer=token,method='POST')=>fetch(b.url+path,{method,headers:{authorization:`Bearer ${bearer}`},body:method==='POST'?JSON.stringify(payload):undefined})
+ const progress={worker_id:first.worker_id,dispatch_id:first.dispatch_id,text:'Working'}
+ expect(await (await call('/api/worker/progress',progress)).json()).toEqual({ok:true,dispatch_id:first.dispatch_id})
+ expect((await call('/api/worker/progress',{...progress,worker_id:second.worker_id})).status).toBe(403)
+ expect((await call('/api/worker/progress',{...progress,dispatch_id:second.dispatch_id})).status).toBe(403)
+ for(const [path,method] of [['/api/delegate','POST'],['/api/widget/action','POST'],['/window/stream?windowKey=p','GET'],['/health','GET'],['/api/broker/shutdown','POST'],[`/api/workers/${first.worker_id}/read`,'GET']]){
+  expect((await call(path,{task:'Escalate',action:'inspect',pane:'p',windowKey:'p'},token,method)).status).toBe(403)
+ }
+ expect(b.store.workers(undefined,true).map(w=>w.id).sort()).toEqual([first.worker_id,second.worker_id].sort())
+ expect(b.closed).toBe(false)
+ const asked=call('/api/worker/ask',{worker_id:first.worker_id,question:'Proceed?'})
+ const question=await until(()=>b.store.pendingQuestionsForWorker(first.worker_id)[0])
+ expect(b.replyToWorker(question.id,'yes')).toEqual({ok:true})
+ expect(await (await asked).json()).toEqual({answer:'yes'})
+ const report={worker_id:first.worker_id,dispatch_id:first.dispatch_id,report:{outcome:'done',subject:'Done',summary:'Finished'}}
+ expect(await (await call('/api/worker/report',report)).json()).toEqual({ok:true,dispatch_id:first.dispatch_id})
+ for(const [path,payload] of [['/api/worker/report',report],['/api/worker/progress',progress],['/api/worker/ask',{worker_id:first.worker_id,question:'Late?'}]] as const){
+  expect((await call(path,payload)).status).toBe(403)
+ }
+ expect(b.store.db.query('SELECT tokenRevokedAt FROM dispatches WHERE id=?').get(first.dispatch_id)).toEqual({tokenRevokedAt:expect.any(Number)})
+ await b.stopWorker(second.worker_id)
+ expect((await call('/api/worker/progress',{worker_id:second.worker_id,text:'Late'},other)).status).toBe(403)
+ const follow=await b.sendToWorker(first.worker_id,'Next') as {delivery:string;dispatch_id:string}
+ expect(follow.delivery).toBe('started')
+ expect((await call('/api/worker/progress',progress)).status).toBe(403)
+ expect(await (await call('/api/worker/progress',{worker_id:first.worker_id,text:'Next turn'})).json()).toEqual({ok:true,dispatch_id:follow.dispatch_id})
+ expect(await (await call('/api/worker/progress',{worker_id:first.worker_id,text:'Legacy'},b.token)).json()).toEqual({ok:true,dispatch_id:follow.dispatch_id})
+ expect((await call('/api/worker/progress',{worker_id:first.worker_id,text:'Host'},b.hostToken)).status).toBe(403)
+})
+
+test('typed question mail links and retires question wakes even when the notice wording changes',async()=>{
+ const b=await setup()
+ const worker=b.store.createWorker({task:'Ask',pane:'p',windowKey:'p',cwd:'.',status:'running'})
+ const dispatch=b.store.createDispatch({workerId:worker.id,task:worker.task})
+ const answered=b.askCoordinator(worker.id,dispatch.id,'Which branch?',['main','topic'],'question')
+ const [question]=b.store.pendingQuestionsForWorker(worker.id)
+ const [notice]=b.store.pendingWakesForQuestion(worker.id,question.id)
+ expect(notice).toMatchObject({questionId:question.id,dispatchId:dispatch.id})
+ b.store.db.run('UPDATE wakes SET text=? WHERE id=?',['A reworded notice without any reply hint',notice.id])
+ expect(b.store.pendingWakesForQuestion(worker.id,question.id).map(wake=>wake.id)).toEqual([notice.id])
+ expect(b.replyToWorker(question.id,'topic')).toEqual({ok:true})
+ expect(await answered).toBe('topic')
+ expect(b.store.db.query('SELECT status FROM wakes WHERE id=?').get(notice.id)).toEqual({status:'delivered'})
+ const cancelled=b.askCoordinator(worker.id,dispatch.id,'Approve the deploy?',undefined,'permission')
+ const [approval]=b.store.pendingQuestionsForWorker(worker.id)
+ const [approvalNotice]=b.store.pendingWakesForQuestion(worker.id,approval.id)
+ b.store.db.run('UPDATE wakes SET text=? WHERE id=?',['Reworded approval notice',approvalNotice.id])
+ b.finish(worker.id,dispatch.id,'stopped')
+ expect(await cancelled).toBe('error: worker turn ended')
+ expect(b.store.getQuestion(approval.id)?.status).toBe('cancelled')
+ expect(b.store.db.query('SELECT status FROM wakes WHERE id=?').get(approvalNotice.id)).toEqual({status:'cancelled'})
+})
+
+test('the persistent turn epoch rises monotonically across settlement, runtime eviction and restart',async()=>{
+ const options=new Map<string,CapturedOptions>()
+ let b=await capturingBroker(options,{idleRuntimeMs:0})
+ const {worker_id,dispatch_id}=await b.delegate({task:'Epochs',pane:'p',window_key:'p'})
+ const epochs=[b.store.turnEpoch(worker_id)!]
+ const firstToken=options.get(worker_id)!.dispatchToken
+ b.reportDone(worker_id,dispatch_id,{outcome:'done',subject:'Done',summary:'First turn'})
+ epochs.push(b.store.turnEpoch(worker_id)!)
+ await until(()=>b.runtimes.has(worker_id)?undefined:true)
+ epochs.push(b.store.turnEpoch(worker_id)!)
+ const follow=await b.sendToWorker(worker_id,'Second turn') as {dispatch_id:string}
+ expect(options.get(worker_id)?.dispatchToken).not.toBe(firstToken)
+ epochs.push(b.store.turnEpoch(worker_id)!)
+ await b.stop()
+ b=broker=await new Broker({dataDir:dir!,runtimeFactory:factory()}).start()
+ expect(b.store.dispatch(follow.dispatch_id)?.status).toBe('stopped')
+ epochs.push(b.store.turnEpoch(worker_id)!)
+ expect(epochs[0]).toBeGreaterThan(0)
+ expect(epochs[1]).toBeGreaterThan(epochs[0])
+ expect(epochs[2]).toBe(epochs[1])
+ expect(epochs[3]).toBeGreaterThan(epochs[2])
+ expect(epochs[4]).toBeGreaterThan(epochs[3])
+ expect(b.store.db.query('SELECT COUNT(*) AS live FROM dispatches WHERE tokenHash IS NOT NULL AND tokenRevokedAt IS NULL').get()).toEqual({live:0})
+})
+
+test('a stale quiet-grace fallback cannot settle a turn whose epoch moved on',async()=>{
+ const b=await setup()
+ const worker=b.store.createWorker({task:'Grace',pane:'p',windowKey:'p',cwd:'.',status:'running'})
+ const dispatch=b.store.createDispatch({workerId:worker.id,task:worker.task})
+ b.promptDone(worker,dispatch,'fallback output')
+ b.store.db.run('UPDATE workers SET turnEpoch=turnEpoch+1 WHERE id=?',[worker.id])
+ await sleep(30)
+ expect(b.store.dispatch(dispatch.id)?.status).toBe('running')
+ expect(b.store.pendingWakesForWorker(worker.id)).toEqual([])
 })

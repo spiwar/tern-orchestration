@@ -1,11 +1,20 @@
 import {Database} from 'bun:sqlite'
+import {createHash} from 'node:crypto'
 import type {AgentCatalogEntry,DispatchRecord,HandoffRecord,QueuedWorkerMessage,QuestionRecord,ToolEvent,ToolUpdate,TranscriptEntry,WakeRecord,WorkerRecord} from './types'
 import {now,rid} from './types'
 
 export const coordinatorAddressPrefix='@coordinator:'
+export type WakeLink={questionId?:string;dispatchId?:string}
+export type WakeRow=WakeRecord&{questionId?:string|null;dispatchId?:string|null}
+export const questionSuffix=(questionId:string)=>` Use reply_to_worker("${questionId}", answer).`
+export function questionMail(wake:WakeRow,questionId:string){
+ return wake.questionId===questionId||(wake.questionId==null&&wake.dispatchId==null&&wake.text.endsWith(questionSuffix(questionId)))
+}
 
 type WorkerRow=Omit<WorkerRecord,'agent'|'dismissed'|'filesModified'|'plan'>&{agent:string|null;dismissed:number|null;filesModified:string|null;plan:string|null}
 type QuestionRow=Omit<QuestionRecord,'options'|'kind'>&{options:string|null;kind:QuestionRecord['kind']|null}
+const dispatchFields='id,workerId,task,status,createdAt,finishedAt,followUpOf,clientRequestId,reported'
+const hashToken=(token:string)=>createHash('sha256').update(token).digest('hex')
 
 export class Store{
  db:Database
@@ -42,6 +51,8 @@ CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY,sourcePane TEXT,sourceWi
     ['workers','coordinatorId','TEXT'],['workers','interruptedAt','INTEGER'],
     ['wakes','coordinatorId','TEXT'],['questions','kind','TEXT'],
     ['handoffs','sourceCoordinatorId','TEXT'],['handoffs','targetCoordinatorId','TEXT'],
+    ['workers','turnEpoch','INTEGER NOT NULL DEFAULT 0'],['dispatches','tokenHash','TEXT'],['dispatches','tokenRevokedAt','INTEGER'],
+    ['wakes','questionId','TEXT'],['wakes','dispatchId','TEXT'],
    ]){
     if(!this.db.query<{name:string},[]>(`PRAGMA table_info(${table})`).all().some(info=>info.name===column)){
      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`)
@@ -49,7 +60,10 @@ CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY,sourcePane TEXT,sourceWi
    }
    this.db.exec(`CREATE INDEX IF NOT EXISTS workers_coordinator ON workers(coordinatorId);
 CREATE INDEX IF NOT EXISTS wakes_coordinator_pending ON wakes(coordinatorId,createdAt) WHERE status='pending';
-CREATE INDEX IF NOT EXISTS questions_worker_pending ON questions(workerId) WHERE status='pending'`)
+CREATE INDEX IF NOT EXISTS questions_worker_pending ON questions(workerId) WHERE status='pending';
+CREATE INDEX IF NOT EXISTS wakes_question ON wakes(questionId) WHERE questionId IS NOT NULL;
+CREATE INDEX IF NOT EXISTS wakes_dispatch ON wakes(dispatchId) WHERE dispatchId IS NOT NULL;
+CREATE INDEX IF NOT EXISTS dispatches_token ON dispatches(tokenHash) WHERE tokenHash IS NOT NULL`)
   }).immediate()
  }
  coordinatorRoute(id:string){
@@ -97,11 +111,14 @@ CREATE INDEX IF NOT EXISTS questions_worker_pending ON questions(workerId) WHERE
     SELECT id FROM dispatches WHERE workerId=${alias}.workerId ORDER BY createdAt DESC,rowid DESC LIMIT 1),0))`
    this.db.run(`UPDATE wakes SET status='cancelled',deliveredAt=? WHERE status='pending' AND EXISTS (
     SELECT 1 FROM questions q WHERE q.workerId=wakes.workerId AND q.status='pending' AND NOT ${actionableQuestion('q')}
-     AND (substr(wakes.text,-length(' Use reply_to_worker("'||q.id||'", answer).'))=' Use reply_to_worker("'||q.id||'", answer).'
+     AND (wakes.questionId=q.id OR (wakes.questionId IS NULL AND wakes.dispatchId IS NULL AND (
+      substr(wakes.text,-length(' Use reply_to_worker("'||q.id||'", answer).'))=' Use reply_to_worker("'||q.id||'", answer).'
       OR (wakes.text LIKE 'Worker % asks: %' AND instr(wakes.text,'Use reply_to_worker("')=0
-       AND NOT EXISTS (SELECT 1 FROM questions saved WHERE saved.workerId=q.workerId AND saved.status='pending' AND ${actionableQuestion('saved')}))))`,[t])
+       AND NOT EXISTS (SELECT 1 FROM questions saved WHERE saved.workerId=q.workerId AND saved.status='pending' AND ${actionableQuestion('saved')}))))))`,[t])
    this.db.run(`UPDATE questions AS q SET status='cancelled',answeredAt=? WHERE status='pending' AND NOT ${actionableQuestion('q')}`,[t])
+   this.db.run("UPDATE workers SET turnEpoch=turnEpoch+1 WHERE id IN (SELECT workerId FROM dispatches WHERE status='running')")
    this.db.run("UPDATE dispatches SET status='stopped',finishedAt=? WHERE status='running'",[t])
+   this.db.run('UPDATE dispatches SET tokenRevokedAt=? WHERE tokenHash IS NOT NULL AND tokenRevokedAt IS NULL',[t])
    this.db.run(`UPDATE workers SET status='stopped',settledAt=updatedAt,currentDoing=NULL,interruptedAt=?,dismissed=0,
     summary=CASE WHEN NOT EXISTS (SELECT 1 FROM dispatches d WHERE d.workerId=workers.id LIMIT 1 OFFSET 1) THEN summary END,
     reportPath=NULL,filesModified='[]',
@@ -135,14 +152,34 @@ DELETE FROM coordinator_bindings;`)
   SELECT * FROM candidates WHERE status IN ('queued','running')
   UNION ALL SELECT * FROM recent_settled ORDER BY recentAt DESC,seq DESC`).all(pane??null,windowKey??null,coordinatorId??null)
  }
- createDispatch(d:Partial<DispatchRecord>&{workerId:string;task:string}):DispatchRecord{
+ createDispatch({token,...d}:Partial<DispatchRecord>&{workerId:string;task:string;token?:string}):DispatchRecord{
   const x:DispatchRecord={id:d.id??rid('d'),status:'running',createdAt:now(),reported:false,...d}as DispatchRecord
-  this.db.run('INSERT INTO dispatches VALUES (?,?,?,?,?,?,?,?,?)',[x.id,x.workerId,x.task,x.status,x.createdAt,x.finishedAt??null,x.followUpOf??null,x.clientRequestId??null,x.reported?1:0]);return x
+  this.db.transaction(()=>{
+   this.db.run('INSERT INTO dispatches (id,workerId,task,status,createdAt,finishedAt,followUpOf,clientRequestId,reported,tokenHash) VALUES (?,?,?,?,?,?,?,?,?,?)',
+    [x.id,x.workerId,x.task,x.status,x.createdAt,x.finishedAt??null,x.followUpOf??null,x.clientRequestId??null,x.reported?1:0,token?hashToken(token):null])
+   this.db.run('UPDATE workers SET turnEpoch=turnEpoch+1 WHERE id=?',[x.workerId])
+  }).immediate()
+  return x
  }
- finishDispatch(id:string,status:DispatchRecord['status'],reported=false){this.db.run('UPDATE dispatches SET status=?,finishedAt=?,reported=? WHERE id=?',[status,now(),reported?1:0,id])}
- dispatch(id:string){return this.db.query('SELECT * FROM dispatches WHERE id=?').get(id)as DispatchRecord|undefined}
- dispatchesFor(workerId:string){return (this.db.query('SELECT * FROM dispatches WHERE workerId=? ORDER BY createdAt,rowid').all(workerId) as DispatchRecord[]).map(d=>({...d,reported:!!d.reported}))}
- latestDispatchFor(workerId:string){return this.db.query<DispatchRecord,[string]>('SELECT * FROM dispatches WHERE workerId=? ORDER BY createdAt DESC,rowid DESC LIMIT 1').get(workerId)}
+ finishDispatch(id:string,status:DispatchRecord['status'],reported=false){
+  const t=now()
+  this.db.transaction(()=>{
+   this.db.run('UPDATE dispatches SET status=?,finishedAt=?,reported=?,tokenRevokedAt=COALESCE(tokenRevokedAt,?) WHERE id=?',[status,t,reported?1:0,t,id])
+   this.db.run('UPDATE workers SET turnEpoch=turnEpoch+1 WHERE id=(SELECT workerId FROM dispatches WHERE id=?)',[id])
+  }).immediate()
+ }
+ dispatchForToken(token:string){
+  return this.db.query<Pick<DispatchRecord,'id'|'workerId'|'status'>&{tokenRevokedAt:number|null},[string]>(`SELECT id,workerId,status,tokenRevokedAt
+   FROM dispatches WHERE tokenHash=? ORDER BY tokenRevokedAt IS NULL DESC,rowid DESC LIMIT 1`).get(hashToken(token))??undefined
+ }
+ turnEpoch(workerId:string){return this.db.query<{turnEpoch:number},[string]>('SELECT turnEpoch FROM workers WHERE id=?').get(workerId)?.turnEpoch}
+ activity(){
+  return this.db.query<{activeWorkers:number;pendingQuestions:number},[]>(`SELECT (SELECT COUNT(*) FROM workers WHERE status IN ('running','queued')) AS activeWorkers,
+   (SELECT COUNT(*) FROM questions WHERE status='pending') AS pendingQuestions`).get()!
+ }
+ dispatch(id:string){return this.db.query(`SELECT ${dispatchFields} FROM dispatches WHERE id=?`).get(id)as DispatchRecord|undefined}
+ dispatchesFor(workerId:string){return (this.db.query(`SELECT ${dispatchFields} FROM dispatches WHERE workerId=? ORDER BY createdAt,rowid`).all(workerId) as DispatchRecord[]).map(d=>({...d,reported:!!d.reported}))}
+ latestDispatchFor(workerId:string){return this.db.query<DispatchRecord,[string]>(`SELECT ${dispatchFields} FROM dispatches WHERE workerId=? ORDER BY createdAt DESC,rowid DESC LIMIT 1`).get(workerId)}
  enqueueWorkerMessage(workerId:string,task:string):QueuedWorkerMessage{
   const message:QueuedWorkerMessage={id:rid('msg'),workerId,task,status:'queued',createdAt:now()}
   this.db.run('INSERT INTO worker_messages (id,workerId,task,status,createdAt) VALUES (?,?,?,?,?)',[message.id,workerId,task,message.status,message.createdAt])
@@ -227,21 +264,21 @@ DELETE FROM coordinator_bindings;`)
   this.db.run("UPDATE questions SET status='cancelled',answeredAt=? WHERE id=? AND status='pending'",[now(),id])
  }
  pendingWakesForQuestion(workerId:string,questionId:string){
-  const suffix=` Use reply_to_worker("${questionId}", answer).`
-  return this.db.query<WakeRecord,[string,string]>(`SELECT * FROM wakes WHERE status='pending' AND workerId=?1 AND substr(text,-length(?2))=?2`).all(workerId,suffix)
+  return this.db.query<WakeRow,[string,string,string]>(`SELECT * FROM wakes WHERE status='pending' AND workerId=?1
+   AND (questionId=?2 OR (questionId IS NULL AND dispatchId IS NULL AND substr(text,-length(?3))=?3)) ORDER BY createdAt,rowid`).all(workerId,questionId,questionSuffix(questionId))
  }
  pendingQuestionsForCoordinator(coordinatorId:string){
   return this.db.query<QuestionRow,[string]>("SELECT q.* FROM workers w JOIN questions q ON q.workerId=w.id WHERE w.coordinatorId=? AND q.status='pending' ORDER BY q.createdAt,q.rowid")
    .all(coordinatorId).map(q=>this.rowQuestion(q))
  }
- wake(w:Partial<WakeRecord>&{windowKey:string;pane:string;kind:string;text:string}):WakeRecord{
-  const x:WakeRecord={id:w.id??rid('wake'),status:'pending',createdAt:now(),...w}as WakeRecord
+ wake(w:Partial<WakeRecord>&WakeLink&{windowKey:string;pane:string;kind:string;text:string}):WakeRow{
+  const x:WakeRow={id:w.id??rid('wake'),status:'pending',createdAt:now(),...w}as WakeRow
   const owner=x.workerId?this.db.query<Pick<WorkerRow,'pane'|'windowKey'|'coordinatorId'>,[string]>('SELECT coordinatorId,pane,windowKey FROM workers WHERE id=?').get(x.workerId):null
   if(owner){
    x.coordinatorId=owner.coordinatorId??undefined
    if(x.coordinatorId){x.pane=owner.pane;x.windowKey=owner.windowKey}
   }else if(x.coordinatorId)Object.assign(x,this.coordinatorRoute(x.coordinatorId))
-  this.db.run('INSERT INTO wakes (id,windowKey,pane,workerId,kind,text,status,createdAt,deliveredAt,coordinatorId) VALUES (?,?,?,?,?,?,?,?,?,?)',[x.id,x.windowKey,x.pane,x.workerId??null,x.kind,x.text,x.status,x.createdAt,x.deliveredAt??null,x.coordinatorId??null]);return x
+  this.db.run('INSERT INTO wakes (id,windowKey,pane,workerId,kind,text,status,createdAt,deliveredAt,coordinatorId,questionId,dispatchId) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',[x.id,x.windowKey,x.pane,x.workerId??null,x.kind,x.text,x.status,x.createdAt,x.deliveredAt??null,x.coordinatorId??null,x.questionId??null,x.dispatchId??null]);return x
  }
  pendingWakes(windowKey:string){return this.db.query('SELECT * FROM wakes WHERE windowKey=? AND status=? ORDER BY createdAt').all(windowKey,'pending')as WakeRecord[]}
  legacyWakesForPane(pane:string){
@@ -253,7 +290,7 @@ DELETE FROM coordinator_bindings;`)
    WHERE w.pane=? AND w.status='pending' AND (b.pane IS NULL OR (b.readOnly=0 AND b.coordinatorId=w.coordinatorId)) ORDER BY w.createdAt,w.rowid`).all(pane)
  }
  pendingWakesForCoordinator(coordinatorId:string){
-  return this.db.query<WakeRecord,[string]>("SELECT * FROM wakes WHERE coordinatorId=? AND status='pending' ORDER BY createdAt,rowid").all(coordinatorId)
+  return this.db.query<WakeRow,[string]>("SELECT * FROM wakes WHERE coordinatorId=? AND status='pending' ORDER BY createdAt,rowid").all(coordinatorId)
  }
  markWake(id:string,status:'delivered'|'cancelled',pane?:string){
   this.db.run("UPDATE wakes SET status=?,deliveredAt=? WHERE id=? AND status='pending' AND (? IS NULL OR pane=?)",[status,now(),id,pane??null,pane??null])
@@ -265,7 +302,7 @@ DELETE FROM coordinator_bindings;`)
   return this.db.run(`UPDATE wakes SET status=?1,deliveredAt=?2 WHERE id=?3 AND status='pending' AND coordinatorId IS ?4
    AND (?5 IS NULL OR pane=?5) AND (?6 IS NULL OR windowKey=?6)`,[status,now(),id,coordinatorId??null,pane??null,windowKey??null]).changes>0
  }
- activeDispatchFor(workerId:string){return this.db.query('SELECT * FROM dispatches WHERE workerId=? AND status=? ORDER BY rowid DESC LIMIT 1').get(workerId,'running')as DispatchRecord|undefined}
+ activeDispatchFor(workerId:string){return this.db.query(`SELECT ${dispatchFields} FROM dispatches WHERE workerId=? AND status=? ORDER BY rowid DESC LIMIT 1`).get(workerId,'running')as DispatchRecord|undefined}
  pendingWakesForWorker(workerId:string){return this.db.query('SELECT * FROM wakes WHERE workerId=? AND status=? ORDER BY createdAt').all(workerId,'pending')as WakeRecord[]}
  private rowHandoff(r:any):HandoffRecord{return{...r,sourceAgent:r.sourceAgent??undefined,targetPane:r.targetPane??undefined,targetWindowKey:r.targetWindowKey??undefined,targetModel:r.targetModel??undefined,targetEffort:r.targetEffort??undefined,targetMode:r.targetMode??undefined,brief:r.brief??undefined,nextStep:r.nextStep??undefined,parentHandoffId:r.parentHandoffId??undefined,workersTransferred:JSON.parse(r.workersTransferred||'[]')}}
  createHandoff(h:HandoffRecord):HandoffRecord{

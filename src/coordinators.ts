@@ -1,6 +1,6 @@
-import {coordinatorAddressPrefix,type Store} from './db'
+import {coordinatorAddressPrefix,type Store,type WakeRow} from './db'
 import {workspaceDirectory} from './workspace'
-import {rid,type CoordinatorBinding,type CoordinatorSummary,type WakeRecord} from './types'
+import {rid,type CoordinatorBinding,type CoordinatorSummary} from './types'
 
 type Attachment={pane:string;windowKey:string;connection:string;provider:string;sessionId?:string;cwd?:string;takeover?:boolean}
 type OwnerRequest={pane:string;connection:string;generation?:number}
@@ -111,7 +111,7 @@ export class Coordinators{
   return binding(row)
  }
 
- transfer(sourceId:string,targetId:string,selected?:readonly string[]):{workerIds:string[];wakes:WakeRecord[]}{
+ transfer(sourceId:string,targetId:string,selected?:readonly string[]):{workerIds:string[];wakes:WakeRow[]}{
   const db=this.store.db
   return db.transaction(()=>{
    const source=this.byId(sourceId),target=this.byId(targetId)
@@ -124,7 +124,7 @@ export class Coordinators{
    if(selection&&workerIds.length!==selection.size)throw new Error('selected worker no longer belongs to the transfer source')
    if(sourceId===targetId)return {workerIds:[],wakes:[]}
    const pending=`${filter('workerId')} AND status='pending'`
-   const wakes=db.query<WakeRecord,typeof args>(`SELECT * FROM wakes WHERE ${pending} ORDER BY createdAt,rowid`).all(...args)
+   const wakes=db.query<WakeRow,typeof args>(`SELECT * FROM wakes WHERE ${pending} ORDER BY createdAt,rowid`).all(...args)
    db.run(`UPDATE workers SET coordinatorId=?3,pane=?4,windowKey=?5 WHERE ${filter('id')}`,[...args,targetId,target.pane,target.windowKey])
    db.run(`UPDATE wakes SET coordinatorId=?3,pane=?4,windowKey=?5 WHERE ${pending}`,[...args,targetId,target.pane,target.windowKey])
    return {workerIds,wakes}

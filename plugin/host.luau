@@ -1,5 +1,5 @@
-local broker_child = nil
-local backoff = 200
+local unloaded = false
+local broker_timer = nil
 local windows = tern.runtime.os == "windows"
 local root = tern.fs.exists(tern.plugin.dir .. "/src/cli.ts") and tern.plugin.dir or (tern.plugin.dir .. "/..")
 local cli = windows and (string.gsub(root, "/", "\\") .. "\\src\\cli.ts") or (root .. "/src/cli.ts")
@@ -29,26 +29,22 @@ local function find_python()
 	end
 	return "python"
 end
-local function start_broker()
-	if broker_child then return end
-	local ok, child = pcall(tern.process.spawn, {find_bun(), "run", cli, "broker", "--data-dir", tern.plugin.data}, {
-		stderr = function(data) tern.log.warn("broker", data) end,
-		exit = function()
-			broker_child = nil
-			tern.timer(backoff, function() start_broker() end)
-			backoff = math.min(backoff * 2, 2000)
-		end,
-	})
-	if ok then
-		broker_child = child
-		backoff = 200
-	else
-		tern.log.warn("broker", tostring(child))
-		tern.timer(backoff, function() start_broker() end)
-		backoff = math.min(backoff * 2, 2000)
+local function ensure_broker()
+	broker_timer = nil
+	if unloaded then return end
+	local function again(delay)
+		if not unloaded then broker_timer = tern.timer(delay, ensure_broker) end
+	end
+	local ok, err = pcall(tern.process.run, {find_bun(), "run", cli, "ensure-broker", "--data-dir", tern.plugin.data}, {timeout_ms = 15000}, function(result)
+		if result.status ~= 0 then tern.log.warn("broker", result.stderr or "ensure-broker failed") end
+		again(result.status == 0 and 60000 or 5000)
+	end)
+	if not ok then
+		tern.log.warn("broker", tostring(err))
+		again(5000)
 	end
 end
-start_broker()
+ensure_broker()
 local function basename(p) return string.lower(string.match(p, "([^/\\]+)$") or p) end
 local function is_tern(program)
 	local b = basename(program)
@@ -533,5 +529,6 @@ tern.block.define("workers", {
 	end,
 })
 tern.on("unload", function()
-	if broker_child then broker_child:kill(); broker_child = nil end
+	unloaded = true
+	if broker_timer then broker_timer:cancel(); broker_timer = nil end
 end)

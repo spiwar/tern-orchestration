@@ -105,7 +105,7 @@ local function read_broker()
 end
 local function broker_request(b, path, payload, callback, headers, timeout)
 	headers = headers or {}
-	headers.authorization = "Bearer " .. b.token
+	headers.authorization = "Bearer " .. (b.hostToken or b.token)
 	headers["content-type"] = "application/json"
 	tern.fetch(b.url .. path, {
 		method = payload and "POST" or "GET",
@@ -1150,7 +1150,7 @@ local function connect()
 	local b = read_broker(); if not b then tern.timer(backoff, connect); return end
 	local pending = ""
 	local received = false
-	tern.fetch(b.url .. "/window/stream?windowKey=" .. url_part(window_key) .. "&token=" .. b.token, {timeout_ms = 300000, stream = function(chunk, head, cx)
+	tern.fetch(b.url .. "/window/stream?windowKey=" .. url_part(window_key) .. "&token=" .. url_part(b.hostToken or b.token), {timeout_ms = 300000, stream = function(chunk, head, cx)
 		if head.status ~= 200 then return false end
 		if chunk ~= "" then received = true end
 		pending = pending .. chunk
