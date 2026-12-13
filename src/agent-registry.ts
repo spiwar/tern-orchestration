@@ -2,6 +2,7 @@ import {readFileSync, statSync} from 'node:fs'
 import {homedir} from 'node:os'
 import {delimiter, join, resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
+import {codexConfig, providerProfile} from './provider-profiles'
 
 export interface AgentSpec {
  id: string
@@ -111,28 +112,10 @@ export function resolveAgent(agentId: string, opts?: DiscoveryOptions): AgentSpe
  throw new Error(`${reason}. Available agent IDs: ${available}`)
 }
 
-export function codexConfig(raw?: string, effort?: string) {
- const config = raw ? JSON.parse(raw) : {}
- if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('CODEX_CONFIG must be a JSON object')
- // Codex clamps the requested window to the active model's max_context_window.
- config.model_context_window ??= 1_000_000
- if (effort) config.model_reasoning_effort = effort
- return JSON.stringify(config)
-}
+export {codexConfig}
 
 export function providerIcon(agentId?: string): string {
- const id = agentId?.trim().toLowerCase() ?? ''
- switch (id) {
-  case 'codex': case 'openai': return 'provider:openai'
-  case 'claude': case 'anthropic': return 'provider:anthropic'
-  case 'copilot': case 'github-copilot': return 'provider:github-copilot'
-  case 'agy': case 'antigravity': return 'provider:google-antigravity'
-  case 'zcode': case 'zcode-acp': return 'provider:zai'
-  case 'devin-acp': return 'provider:devin'
-  case 'omp': return 'app-omp'
- }
- const slug = id.replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
- return slug ? `provider:${slug}` : 'user'
+ return providerProfile(agentId).icon
 }
 
 export function handoffAgents(opts: DiscoveryOptions = {}) {
@@ -143,8 +126,5 @@ export function handoffAgents(opts: DiscoveryOptions = {}) {
 }
 
 export function effortsForAgent(agentId: string): string[] {
- const id = agentId.toLowerCase()
- if (id === 'omp') return ['auto', 'xhigh', 'high', 'medium', 'low', 'minimal', 'max', 'off']
- if (id === 'codex') return ['xhigh', 'high', 'medium', 'low', 'minimal']
- return ['xhigh', 'high', 'medium', 'low']
+ return [...providerProfile(agentId).efforts]
 }

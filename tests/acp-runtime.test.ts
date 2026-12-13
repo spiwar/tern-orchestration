@@ -3,8 +3,9 @@ import {mkdtempSync,readFileSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os';import {join} from 'node:path'
 import {Broker} from '../src/broker'
 import {AcpClient} from '../src/acp-client'
-import {AcpWorkerRuntime,mapMode} from '../src/acp-runtime'
+import {AcpWorkerRuntime,mapMode,type RuntimeStartOptions} from '../src/acp-runtime'
 import {callTool} from '../src/mcp-server'
+import {SupervisedProcess} from '../src/supervised-process'
 import type {DispatchRecord,WorkerRecord} from '../src/types'
 import {settledWorker} from './helpers/settled-worker'
 
@@ -50,12 +51,15 @@ test('codex runtime delegates to mock ACP, records tools/usage/report/wake',asyn
  expect(tool.output).toStartWith('match\n');expect(tool.output).toHaveLength(2000)
  expect(b.store.pendingWakes('p')).toHaveLength(1)
 },10000)
-test.each(['injected','promptRequired','failed','rejected','unsupported','startedNewTurn'])('Codex steering: %s delivers exactly once',async outcome=>{
+test.each([
+ ...['injected','promptRequired','failed','rejected','unsupported','startedNewTurn'].map(outcome=>['codex',outcome]),
+ ['claude','injected'],['claude','unsupported'],
+])('%s steering: %s delivers exactly once',async(agent,outcome)=>{
  const b=await setup(`steer-${outcome}`)
  const receipt=join(dir!,'steering.jsonl'),previous=process.env.MOCK_WORKER_RECEIPT
  try{
   process.env.MOCK_WORKER_RECEIPT=receipt
-  const {worker_id,dispatch_id}=await b.delegate({agent:'codex',task:'Initial task',pane:'p'})
+  const {worker_id,dispatch_id}=await b.delegate({agent,task:'Initial task',pane:'p'})
   await waitFor(()=>b.store.worker(worker_id)?.toolCount===2?true:undefined)
   const rt=b.runtimes.get(worker_id) as AcpWorkerRuntime
   const advertised=outcome!=='unsupported'
@@ -226,7 +230,7 @@ process.stdin.on('data',chunk=>{
  }
 })
 `
-function protocolRuntime(agent='codex',acpSessionId?:string,exe=process.execPath,script=protocolScript){
+function protocolRuntime(agent='codex',acpSessionId?:string,exe=process.execPath,script=protocolScript,extra:Partial<RuntimeStartOptions>={}){
  const worker:WorkerRecord={id:'w_test',name:'test',windowKey:'win',pane:'pane',task:'test',agent,mode:'full-access',
   status:'running',dismissed:false,createdAt:0,updatedAt:0,filesModified:[],toolCount:0,cwd:process.cwd(),acpSessionId}
  const dispatch:DispatchRecord={id:'d_test',workerId:worker.id,task:worker.task,status:'running',createdAt:0,reported:false}
@@ -236,7 +240,7 @@ function protocolRuntime(agent='codex',acpSessionId?:string,exe=process.execPath
   sessionReady:(_worker,patch)=>{sessionChanges.push(patch)},
   tool:()=>{},usage:()=>{},promptDone:()=>{},permission:async()=>({outcome:{outcome:'cancelled'}}),
   error:(_worker,_dispatch,message)=>{throw new Error(message)},
- },{brokerJsonPath:'',cliPath:'',bunExe:process.execPath,command:[exe,'-e',script]})
+ },{brokerJsonPath:'',cliPath:'',bunExe:process.execPath,command:[exe,'-e',script],...extra})
  return {
   runtime,messages,sessionChanges,
   start:(updates:object[]=[])=>runtime.start(dispatch,JSON.stringify(updates)),
@@ -408,4 +412,67 @@ process.stdin.on('data',chunk=>{
  try{
   await expect(client.request('initialize')).resolves.toEqual({ok:true})
  }finally{await client.stop().catch(()=>{})}
+})
+
+test('ACP requests time out or abort individually without closing the client',async()=>{
+ const client=new AcpClient([process.execPath,'-e','process.stdin.resume()'],process.cwd())
+ try{
+  await expect(client.request('slow',{},{timeoutMs:30})).rejects.toThrow('ACP request slow timed out after 30ms')
+  const controller=new AbortController()
+  const aborted=client.request('slow',{},{signal:controller.signal})
+  controller.abort(new Error('caller gave up'))
+  await expect(aborted).rejects.toThrow('caller gave up')
+  expect(client.pending.size).toBe(0)
+  expect(client.closed).toBe(false)
+ }finally{await client.stop()}
+})
+
+test('SupervisedProcess forced stop kills the child and its sleeping grandchild',async()=>{
+ const script=`const {spawn}=require('node:child_process')
+const grandchild=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'})
+process.stdout.write(grandchild.pid+String.fromCharCode(10))
+setInterval(()=>{},1000)
+`
+ const supervised=new SupervisedProcess([process.execPath,'-e',script])
+ const alive=(pid:number)=>{try{process.kill(pid,0);return true}catch{return false}}
+ let grandchild:number|undefined
+ try{
+  const reader=supervised.stdout.getReader(),dec=new TextDecoder()
+  let text=''
+  while(!text.includes('\n')){
+   const chunk=await reader.read()
+   if(chunk.done)break
+   text+=dec.decode(chunk.value,{stream:true})
+  }
+  reader.releaseLock()
+  grandchild=Number(text.trim())
+  expect(alive(grandchild)).toBe(true)
+  expect(await supervised.terminate({graceMs:50})).toBe('exited')
+  expect(supervised.running).toBe(false)
+  expect(await waitFor(()=>alive(grandchild!)?undefined:true)).toBe(true)
+ }finally{
+  await supervised.terminate()
+  if(grandchild&&alive(grandchild))process.kill(grandchild,'SIGKILL')
+ }
+},15000)
+
+test('worker MCP env carries the scoped dispatch token instead of the broker file',async()=>{
+ dir=mkdtempSync(join(tmpdir(),'orch-rt-'))
+ const receipt=join(dir,'calls.jsonl'),previous=process.env.MOCK_WORKER_RECEIPT
+ process.env.MOCK_WORKER_BEHAVIOR='silent'
+ process.env.MOCK_WORKER_RECEIPT=receipt
+ const {runtime,start}=protocolRuntime('codex',undefined,process.execPath,protocolScript,{
+  command:[process.execPath,mock],brokerJsonPath:join(dir,'broker.json'),brokerUrl:'http://127.0.0.1:4100',dispatchToken:'scoped-token',
+ })
+ try{
+  await start()
+  const server=readFileSync(receipt,'utf8').trim().split('\n').map(line=>JSON.parse(line)).find(call=>call.method==='session/new').params.mcpServers[0]
+  expect(Object.fromEntries(server.env.map(({name,value}:{name:string;value:string})=>[name,value]))).toEqual({
+   TERN_ORCH_URL:'http://127.0.0.1:4100',TERN_ORCH_DISPATCH_TOKEN:'scoped-token',TERN_ORCH_WORKER_ID:'w_test',TERN_ORCH_DISPATCH_ID:'d_test',
+  })
+ }finally{
+  await runtime.stop()
+  if(previous===undefined)delete process.env.MOCK_WORKER_RECEIPT
+  else process.env.MOCK_WORKER_RECEIPT=previous
+ }
 })

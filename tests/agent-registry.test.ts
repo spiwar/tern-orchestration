@@ -160,9 +160,13 @@ test('delegates to a custom ACP agent and lists it through status and MCP',async
   expect(calls).toContainEqual(expect.objectContaining({method:'session/set_mode',params:{sessionId:'sess-1',modeId:'plan'}}))
   const server = calls.find(call=>call.method==='session/new').params.mcpServers[0]
   expect(server.name).toBe('tern-orchestration')
-  expect(Object.fromEntries(server.env.map(({name,value}:{name:string;value:string})=>[name,value]))).toMatchObject({
-   TERN_ORCH_BROKER:mcpEnv.TERN_ORCH_BROKER,TERN_ORCH_WORKER_ID:result.worker_id,TERN_ORCH_DISPATCH_ID:result.dispatch_id,
+  const serverEnv = Object.fromEntries(server.env.map(({name,value}:{name:string;value:string})=>[name,value]))
+  expect(serverEnv).toMatchObject({
+   TERN_ORCH_URL:broker.url,TERN_ORCH_WORKER_ID:result.worker_id,TERN_ORCH_DISPATCH_ID:result.dispatch_id,
   })
+  expect(serverEnv.TERN_ORCH_DISPATCH_TOKEN).toBeString()
+  expect(serverEnv.TERN_ORCH_DISPATCH_TOKEN.length).toBeGreaterThan(10)
+  expect(serverEnv.TERN_ORCH_BROKER).toBeUndefined()
   const response = await fetch(broker.url+'/status',{headers:{authorization:`Bearer ${broker.token}`}})
   const status = await response.json() as {available_agents: {id:string;ready:boolean;env?:unknown}[]}
   expect(status.available_agents.map(agent=>agent.id)).toEqual(['codex','claude','copilot','agy','custom-mock'])

@@ -1,6 +1,7 @@
 import {AcpClient} from './acp-client'
 import {acpInitialize,configOptions,matchCatalogModel,mergeSessionConfig,modeName,parseAgentCatalog,selectChoices,unavailableModel,type AcpSessionConfig,type ModelSuggestion} from './agent-catalog'
-import {codexConfig,resolveAgent} from './agent-registry'
+import {resolveAgent} from './agent-registry'
+import {modeCandidates,providerProfile,type ProviderProfile} from './provider-profiles'
 import type {AgentCatalogEntry,DispatchRecord,PermissionMode,PlanStep,QuestionRecord,ToolDiff,ToolUpdate,WorkerRecord} from './types'
 import {normalizePermissionMode,now} from './types'
 
@@ -16,33 +17,8 @@ export interface RuntimeHooks{
  error(worker:WorkerRecord,dispatch:DispatchRecord,error:string):void
  permission(worker:WorkerRecord,dispatch:DispatchRecord,request:any):Promise<any>
 }
-export interface RuntimeStartOptions{brokerJsonPath:string;cliPath:string;bunExe:string;settingsPath?:string;codexAcpPath?:string;command?:string[];catalog?:AgentCatalogEntry;priorContext?:string}
-const candidatesByMode={
- 'full-access':{
-  codex:['agent-full-access','full-access','bypassPermissions','approveAll'],
-  claude:['bypassPermissions','full-access','agent-full-access','approveAll'],
-  agy:['auto','full-access','default'],copilot:['agent'],devin:['bypass'],zcode:['yolo'],
-  fallback:['full-access','bypassPermissions','agent-full-access','approveAll','auto'],
- },
- auto:{
-  codex:['agent','auto'],claude:['auto','acceptEdits','default'],
-  agy:['auto','accept-edits','default'],copilot:['agent'],devin:['smart'],zcode:['guarded'],fallback:['auto','agent','default'],
- },
- ask:{
-  codex:['workspace-write','agent','default'],claude:['default'],agy:['default'],copilot:['agent'],devin:['ask'],zcode:['build'],fallback:['default','agent'],
- },
- 'read-only':{
-  codex:['read-only','plan'],claude:['plan','read-only'],agy:['plan','read-only'],copilot:['plan'],devin:['plan'],zcode:['plan'],fallback:['read-only','plan'],
- },
-}
-function modeCandidates(mode:PermissionMode,agent:string){
- const normalized=normalizePermissionMode(mode)??'ask'
- if(normalized==='accept-edits'&&agent==='devin')return ['accept-edits']
- if(normalized==='accept-edits'&&agent==='zcode')return ['edit']
- const candidates:Record<string,string[]>=candidatesByMode[normalized==='accept-edits'?'ask':normalized]
- return Object.hasOwn(candidates,agent)?candidates[agent]:candidates.fallback
-}
-export function mapMode(mode:PermissionMode='ask',agent='codex'){return modeCandidates(mode,agent.toLowerCase())[0]}
+export interface RuntimeStartOptions{brokerJsonPath:string;cliPath:string;bunExe:string;settingsPath?:string;codexAcpPath?:string;command?:string[];catalog?:AgentCatalogEntry;priorContext?:string;dispatchToken?:string;brokerUrl?:string}
+export function mapMode(mode:PermissionMode='ask',agent='codex'){return modeCandidates(agent,mode)[0]}
 
 export function permissionOptions(request:any){
  const options: {id:string;name?:string;kind?:string}[]=[]
@@ -66,7 +42,7 @@ export function permissionResult(optionId?:string){
 }
 
 type ToolIdentity={serverName?:string;toolName?:string}
-function isOrchestrationTool(title:string,params:ToolIdentity&{toolCall?:ToolIdentity&{name?:string;rawInput?:ToolIdentity&{server?:string;tool?:string}}},agent:string){
+function isOrchestrationTool(title:string,params:ToolIdentity&{toolCall?:ToolIdentity&{name?:string;rawInput?:ToolIdentity&{server?:string;tool?:string}}},profile:ProviderProfile){
  const toolCall=params?.toolCall
  const input=toolCall?.rawInput
  const server=toolCall?.serverName??params?.serverName??input?.serverName??input?.server
@@ -74,7 +50,7 @@ function isOrchestrationTool(title:string,params:ToolIdentity&{toolCall?:ToolIde
  if(typeof server==='string')return /^tern-orchestration$/i.test(server)
  const orchestrationTool=/^(?:(?:tern-orchestration:\s*|mcp__tern[-_]orchestration__)?(?:report_done|ask_coordinator|report_progress)|tern-orchestration)$/i
  if(typeof tool==='string'&&/^mcp__/i.test(tool))return orchestrationTool.test(tool)
- if(agent==='devin'&&/^Calling (?:report_done|report_progress|ask_coordinator) from tern-orchestration$/i.test(title.trim()))return true
+ if(profile.orchestrationToolMatcher?.test(title.trim()))return true
  return orchestrationTool.test(title.trim()) || (typeof tool==='string'&&orchestrationTool.test(tool))
 }
 
@@ -155,13 +131,11 @@ export class AcpWorkerRuntime{
  private readonly agyCommands=new Set<string>()
  private readonly agyBackground=new Set<string>()
  constructor(public worker:WorkerRecord,private hooks:RuntimeHooks,private opts:RuntimeStartOptions){}
- private get strictOptions(){
-  const agent=this.worker.agent.toLowerCase()
-  return agent==='devin'||agent==='zcode'
- }
- private get antigravity(){return this.worker.agent.toLowerCase()==='agy'}
+ private get profile(){return providerProfile(this.worker.agent||'codex')}
+ private get strictOptions(){return this.profile.strictOptions}
  get supportsSteer(){
-  return this.antigravity||this.worker.agent.toLowerCase()==='codex'&&this.init?._meta?.steering?.supported===true
+  const {steering}=this.profile
+  return steering==='session-prompt'||steering==='acp-steering'&&this.init?._meta?.steering?.supported===true
  }
  get hasBackgroundWork(){
   return !!this.client&&!this.client.closed&&(this.activeChildren.size>0||this.asyncTasks.size>0||this.backgroundInventory.size>0
@@ -207,7 +181,7 @@ export class AcpWorkerRuntime{
  private prompt(text:string){return this.client!.request('session/prompt',{sessionId:this.sessionId,prompt:[{type:'text',text}]})}
  async steer(text:string):Promise<SteerResult>{
   if(!this.supportsSteer||!this.prompting||this.cancelled)return false
-  const pending=this.antigravity?this.prompt(text).then(()=>true,()=>false)
+  const pending=this.profile.steering==='session-prompt'?this.prompt(text).then(()=>true,()=>false)
    :this.client!.request('_session/steering',{
     sessionId:this.sessionId,prompt:[{type:'text',text}],_meta:{steering:{idleBehavior:'promptRequired'}},
    }).then((result):SteerResult=>result?.outcome==='startedNewTurn'?'startedNewTurn':result?.outcome==='injected',()=>false)
@@ -225,7 +199,8 @@ export class AcpWorkerRuntime{
   this.resetConnection()
   this.resumed=false;this.modelApplied=false;this.effortApplied=undefined;this.optionError=undefined;this.optionUpdate=Promise.resolve();this.config={}
   const agent=(this.worker.agent||'codex').toLowerCase()
-  const override=this.opts.command??(agent==='codex'&&this.opts.codexAcpPath
+  const profile=this.profile
+  const override=this.opts.command??(profile.id==='codex'&&this.opts.codexAcpPath
    ?[Bun.which('node')??process.execPath,this.opts.codexAcpPath]:undefined)
   const spec=override?undefined:resolveAgent(agent,{settingsPath:this.opts.settingsPath})
   const cmd=spec?[spec.command,...spec.args]:override!
@@ -236,15 +211,17 @@ export class AcpWorkerRuntime{
    TERN_ORCH_DISPATCH_ID:this.currentDispatch,
    TERN_ORCH_TSP_WRAPPED:'1',
   }
-  if(agent==='codex')env.CODEX_CONFIG=codexConfig(env.CODEX_CONFIG??process.env.CODEX_CONFIG,this.worker.effort)
+  profile.prepareEnv?.(env,{effort:this.worker.effort})
   const client=this.client=new AcpClient(cmd,this.worker.cwd,env)
   client.on('notification',m=>{if(this.client===client)this.notification(m)})
   client.on('request',m=>{if(this.client===client)void this.request(client,m).catch(()=>client.respondError(m.id,-32603,'ACP client could not handle the request'))})
-  const initialize=agent==='codex'||agent==='claude'?{...acpInitialize,clientCapabilities:{
+  const initialize=profile.asyncTasks?{...acpInitialize,clientCapabilities:{
    ...acpInitialize.clientCapabilities,_meta:{jetbrains:{air:{version:1,capabilities:['asyncTasks']}}},
   }}:acpInitialize
   this.init=await client.request('initialize',initialize)
-  const mcp={name:'tern-orchestration',command:this.opts.bunExe,args:['run',this.opts.cliPath,'mcp'],env:[{name:'TERN_ORCH_BROKER',value:this.opts.brokerJsonPath},{name:'TERN_ORCH_WORKER_ID',value:this.worker.id},{name:'TERN_ORCH_DISPATCH_ID',value:this.currentDispatch||''}]}
+  const {dispatchToken,brokerUrl}=this.opts
+  const brokerEnv=dispatchToken?[{name:'TERN_ORCH_URL',value:brokerUrl??''},{name:'TERN_ORCH_DISPATCH_TOKEN',value:dispatchToken}]:[{name:'TERN_ORCH_BROKER',value:this.opts.brokerJsonPath}]
+  const mcp={name:'tern-orchestration',command:this.opts.bunExe,args:['run',this.opts.cliPath,'mcp'],env:[...brokerEnv,{name:'TERN_ORCH_WORKER_ID',value:this.worker.id},{name:'TERN_ORCH_DISPATCH_ID',value:this.currentDispatch||''}]}
   const params={cwd:this.worker.cwd,mcpServers:[mcp]}
   let res:any
   const canLoad=this.init?.agentCapabilities?.loadSession??this.opts.catalog?.capabilities.loadSession
@@ -358,7 +335,7 @@ export class AcpWorkerRuntime{
  }
  private async applyMode(agent:string){
   const strict=this.strictOptions
-  const candidates=modeCandidates(this.worker.mode,agent)
+  const candidates=modeCandidates(agent,this.worker.mode)
   if(strict&&currentMode(this.config)===candidates[0])return
   const config=this.config
   const option=configOptions(config,'mode')[0]
@@ -454,7 +431,7 @@ export class AcpWorkerRuntime{
   }else if(typ==='tool_call'||typ==='tool_call_update'){
    if(workId(u.toolCallId)&&workEnded(u.status))this.removeBackground(this.backgroundInventory,session,`tool_call:${u.toolCallId}`)
    const input=u.rawInput
-   const agents=this.worker.agent.toLowerCase()==='codex'&&(u._meta?.codex?.collaboration
+   const agents=this.profile.backgroundDialect==='codex'&&(u._meta?.codex?.collaboration
     ||(workId(input?.senderThreadId)&&Array.isArray(input.receiverThreadIds)))?input?.agentsStates:undefined
    if(agents&&typeof agents==='object'&&!Array.isArray(agents))for(const [id,agent] of Object.entries(agents)){
     const status=(agent as {status?:unknown}|null)?.status
@@ -528,7 +505,7 @@ export class AcpWorkerRuntime{
    const trailer=rawOutput.match(/(?:\r?\n|^)[ \t]*<shellId:[^\r\n]*? completed with exit code (-?\d+)>\s*$/i)
    const rawExit=u.rawOutput?.exitCode??u.rawOutput?.exit_code??trailer?.[1]
    const exitCode=rawExit!=null&&rawExit!==''&&Number.isInteger(Number(rawExit))?Number(rawExit):undefined
-   if(this.antigravity&&workId(u.toolCallId)){
+   if(this.profile.backgroundDialect==='agy'&&workId(u.toolCallId)){
     if(workEnded(u.status)||exitCode!==undefined){
      this.agyCommands.delete(u.toolCallId)
      this.agyBackground.delete(u.toolCallId)
@@ -607,7 +584,7 @@ export class AcpWorkerRuntime{
      ||/^(?:ask[ _]?user(?:[ _]?question)?|question|request[ _]?(?:user[ _]?)?input)$/i.test(toolCall?.toolName??toolCall?.name??correlatedTitle??''))
    const fullAccess=normalizePermissionMode(this.worker.mode)==='full-access'
    let result
-   if(isOrchestrationTool(correlatedTitle??'',m.params,this.worker.agent.toLowerCase())){
+   if(isOrchestrationTool(correlatedTitle??'',m.params,this.profile)){
     const allowed=permissionOptions(m).filter(isAllowOption)
     result=permissionResult(leastPrivilegedAllow(allowed)?.id)
    }else if(interaction)result=await this.interaction(m,title)

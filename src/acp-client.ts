@@ -1,39 +1,27 @@
 import {EventEmitter} from 'node:events'
-import type {FileSink,Subprocess} from 'bun'
+import {SupervisedProcess,type TerminationVerdict} from './supervised-process'
 
 type Json=Record<string,any>
+type Pending={resolve:(v:any)=>void;reject:(e:Error)=>void}
+export interface AcpRequestOptions{timeoutMs?:number;signal?:AbortSignal}
 export class AcpClient extends EventEmitter{
- proc:Subprocess; seq=0; pending=new Map<number,{resolve:(v:any)=>void;reject:(e:Error)=>void}>(); buf=''; stderrTail=''; closed=false
+ proc:SupervisedProcess; seq=0; pending=new Map<number,Pending>(); buf=''; stderrTail=''; closed=false
  private readonly stdout:ReadableStreamDefaultReader<Uint8Array>
- private readonly stderr:ReadableStreamDefaultReader<Uint8Array>
- private readonly writeFailure=Promise.withResolvers<{cause:unknown}>()
  private exiting=false
- private closing?:Promise<void>
+ private closing?:Promise<TerminationVerdict>
  constructor(public cmd:string[],public cwd:string,public env:Record<string,string>={}){
   super()
-  this.proc=Bun.spawn({cmd,cwd,env:{...process.env,...env} as any,stdin:'pipe',stdout:'pipe',stderr:'pipe'})
-  this.stdout=(this.proc.stdout as ReadableStream<Uint8Array>).getReader()
-  this.stderr=(this.proc.stderr as ReadableStream<Uint8Array>).getReader()
-  void this.watchTransport(this.readLoop(),this.stderrLoop().catch(()=>{})).catch(e=>this.close(e))
+  this.proc=new SupervisedProcess(cmd,{cwd,env:{...process.env,...env},stderr:text=>{this.stderrTail=(this.stderrTail+text).slice(-4096)}})
+  this.stdout=this.proc.stdout.getReader()
+  void this.watchTransport(this.readLoop()).catch(e=>this.close(e))
  }
- private async watchTransport(stdout:Promise<void>,stderr:Promise<void>){
-  const failure=await Promise.race([this.proc.exited,stdout,this.writeFailure.promise])
+ private async watchTransport(stdout:Promise<void>){
+  const failure=await Promise.race([this.proc.exited,stdout,this.proc.writeFailure])
   if(this.closed)return
   this.exiting=true
-  // Descendants can keep the pipes open after exit, so only wait briefly for buffered output.
-  const deadline=Promise.withResolvers<void>()
-  const timeout=setTimeout(deadline.resolve,100)
-  try{await Promise.race([Promise.all([stdout,stderr]),deadline.promise])}finally{clearTimeout(timeout)}
-  if(typeof failure==='object'&&this.proc.exitCode===null&&this.proc.signalCode===null)this.close(failure.cause)
+  await this.proc.drain(stdout)
+  if(typeof failure==='object'&&this.proc.running)this.close(failure.cause)
   else this.close(new Error('acp process exited'+(this.stderrTail?`: ${this.stderrTail}`:'')))
- }
- private async stderrLoop(){
-  const dec=new TextDecoder()
-  for(;;){
-   const x=await this.stderr.read()
-   this.stderrTail=(this.stderrTail+dec.decode(x.value,{stream:!x.done})).slice(-4096)
-   if(x.done)return
-  }
  }
  private async readLoop(){
   const dec=new TextDecoder()
@@ -69,22 +57,27 @@ export class AcpClient extends EventEmitter{
  respondError(id:number|string,code:number,message:string){this.send({jsonrpc:'2.0',id,error:{code,message}})}
  send(m:Json){
   if(this.closed||this.exiting)return
-  try{
-   const written=(this.proc.stdin as FileSink).write(JSON.stringify(m)+'\n')
-   if(typeof written!=='number')void written.catch(cause=>this.writeFailure.resolve({cause}))
-  }catch(cause){this.writeFailure.resolve({cause})}
+  this.proc.write(JSON.stringify(m)+'\n')
  }
- request(method:string,params:any={}):Promise<any>{
+ request(method:string,params:any={},opts:AcpRequestOptions={}):Promise<any>{
   if(this.closed||this.exiting)return Promise.reject(new Error('acp process stopped'))
+  const {timeoutMs,signal}=opts
+  const aborted=()=>signal?.reason instanceof Error?signal.reason:new Error(`ACP request ${method} aborted`)
+  if(signal?.aborted)return Promise.reject(aborted())
   const id=++this.seq
   return new Promise((resolve,reject)=>{
-   this.pending.set(id,{resolve,reject})
+   const fail=(error:Error)=>{const p=this.pending.get(id);if(p){this.pending.delete(id);p.reject(error)}}
+   const abort=()=>fail(aborted())
+   const timer=timeoutMs===undefined?undefined:setTimeout(()=>fail(new Error(`ACP request ${method} timed out after ${timeoutMs}ms`)),timeoutMs)
+   const settle=()=>{clearTimeout(timer);signal?.removeEventListener('abort',abort)}
+   signal?.addEventListener('abort',abort,{once:true})
+   this.pending.set(id,{resolve:value=>{settle();resolve(value)},reject:error=>{settle();reject(error)}})
    this.send({jsonrpc:'2.0',id,method,params})
   })
  }
  async stop(){
   this.close(new Error('acp process exited (stopped)'))
-  await this.closing
+  return this.closing!
  }
  private close(cause:unknown){
   if(this.closed)return
@@ -92,20 +85,6 @@ export class AcpClient extends EventEmitter{
   const error=cause instanceof Error?cause:new Error(String(cause))
   for(const p of this.pending.values())p.reject(error)
   this.pending.clear()
-  this.closing=this.shutdown().finally(()=>{
-   void this.stdout.cancel().catch(()=>{})
-   void this.stderr.cancel().catch(()=>{})
-  })
- }
- private async shutdown(){
-  if(this.proc.exitCode!==null)return
-  try{
-   const ended=(this.proc.stdin as FileSink).end()
-   if(ended instanceof Promise)void ended.catch(()=>{})
-  }catch{}
-  // Closing stdio first gives adapters a chance to shut down their own children.
-  const terminate=setTimeout(()=>{try{this.proc.kill()}catch{}},200)
-  const force=setTimeout(()=>{try{this.proc.kill('SIGKILL')}catch{}},1000)
-  try{await this.proc.exited.catch(()=>{})}finally{clearTimeout(terminate);clearTimeout(force)}
+  this.closing=this.proc.terminate().finally(()=>{void this.stdout.cancel().catch(()=>{})})
  }
 }

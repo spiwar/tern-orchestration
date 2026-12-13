@@ -7,6 +7,7 @@ import {matchCatalogModel,parseAgentCatalog} from '../src/agent-catalog'
 import {Broker} from '../src/broker'
 import {Store} from '../src/db'
 import {callTool} from '../src/mcp-server'
+import {defaultProfile,handoffMode,isTextOnlyMode,providerProfile,providerProfiles} from '../src/provider-profiles'
 import {inlineAgentNode,workerChatBlocks} from '../src/tsp-proxy'
 import {settledWorker} from './helpers/settled-worker'
 
@@ -55,6 +56,31 @@ test('catalog combines legacy models, modes, and grouped config options',()=>{
  expect(matchCatalogModel('pro-3',[...entry.models,{id:'other-3-pro'}])).toBeUndefined()
  expect(matchCatalogModel('pro-3',[{id:'gemini-3-pro-low',name:'Gemini 3 Pro (Low)'},...entry.models])?.id).toBe('gemini-3-pro')
  expect(matchCatalogModel('   ',entry.models)).toBeUndefined()
+})
+
+test('provider profiles own every built-in dialect and fall back cleanly for custom agents',()=>{
+ expect(providerProfiles.map(profile=>profile.id)).toEqual(['codex','claude','copilot','agy','devin','zcode','omp'])
+ for(const profile of providerProfiles){
+  expect(providerProfile(profile.id.toUpperCase())).toBe(profile)
+  for(const alias of profile.aliases)expect(providerProfile(` ${alias} `)).toBe(profile)
+  for(const mode of ['full-access','auto','accept-edits','ask','read-only'] as const)expect(profile.modeCandidates[mode].length).toBeGreaterThan(0)
+ }
+ expect(Object.fromEntries(providerProfiles.map(profile=>[profile.id,profile.steering]))).toEqual({
+  codex:'acp-steering',claude:'acp-steering',copilot:'none',agy:'session-prompt',devin:'none',zcode:'none',omp:'none',
+ })
+ expect(providerProfiles.filter(profile=>profile.strictOptions).map(profile=>profile.id)).toEqual(['devin','zcode'])
+ expect(providerProfiles.filter(profile=>profile.asyncTasks).map(profile=>profile.id)).toEqual(['codex','claude'])
+ expect(['ask','read-only','accept-edits',undefined].map(mode=>isTextOnlyMode('devin',mode))).toEqual([true,true,false,false])
+ expect(isTextOnlyMode('codex','read-only')).toBe(false)
+ const env:Record<string,string>={CODEX_CONFIG:'{"service_tier":"priority"}'}
+ providerProfile('codex').prepareEnv?.(env,{effort:'high'})
+ expect(JSON.parse(env.CODEX_CONFIG)).toEqual({service_tier:'priority',model_context_window:1_000_000,model_reasoning_effort:'high'})
+ const custom=providerProfile(' My-Agent ')
+ expect(custom).toMatchObject({id:'my-agent',name:'My-Agent',icon:'provider:my-agent',steering:'none',strictOptions:false,asyncTasks:false,backgroundDialect:'standard',textOnlyModes:[]})
+ expect(custom.modeCandidates).toBe(defaultProfile.modeCandidates)
+ expect(custom.prepareEnv).toBeUndefined()
+ expect([['codex','Agent (full access)'],['codex','Workspace Write'],['claude','Workspace write'],['devin','Full access'],['zcode','Guarded'],['custom','read only'],['custom','constructor']]
+  .map(([agent,label])=>handoffMode(agent,label))).toEqual(['full-access','ask','auto','ask','auto','read-only','ask'])
 })
 
 test('MCP probes only requested agents, caches discoveries, pins recent models, and routes model aliases',async()=>{
