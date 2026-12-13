@@ -1,4 +1,5 @@
 import {boundedOutput,providerUsage,structured,type WorkerUsage} from './worker-output'
+import {BackgroundJobs} from './background-jobs'
 import {AcpClient} from './acp-client'
 import {questionFields,elicitationValue} from './worker-questions'
 import {acpInitialize,configOptions,matchCatalogModel,mergeSessionConfig,modeName,parseAgentCatalog,selectChoices,unavailableModel,type AcpSessionConfig,type ModelSuggestion} from './agent-catalog'
@@ -8,6 +9,7 @@ import type {AgentCatalogEntry,Compaction,DispatchRecord,PermissionMode,PlanStep
 import {normalizePermissionMode,now} from './types'
 
 export interface RuntimeHooks{
+ jobsChanged?(workerId:string):void
  tool(workerId:string,e:Omit<ToolUpdate,'workerId'>):void
  output(workerId:string,dispatchId:string,kind:'message'|'thought'|'system',text:string,compaction?:Compaction):void
  usage(workerId:string,u:WorkerUsage,dispatchId?:string):void
@@ -118,6 +120,8 @@ export class AcpWorkerRuntime{
  private readonly children=new Set<string>()
  private readonly activeChildren=new Set<string>()
  private readonly asyncTasks=new Map<string,Set<string>>()
+ private readonly jobTracker=new BackgroundJobs()
+ get jobs(){return this.jobTracker.snapshot()}
  private readonly backgroundInventory=new Map<string,Set<string>>()
  private readonly codexChildren=new Set<string>()
  private readonly agyCommands=new Set<string>()
@@ -184,6 +188,9 @@ export class AcpWorkerRuntime{
   this.init=undefined
   this.sessionId=undefined
   this.children.clear();this.activeChildren.clear();this.asyncTasks.clear();this.backgroundInventory.clear()
+  const hadJobs=this.jobs.length>0
+  this.jobTracker.clear()
+  if(hadJobs)this.hooks.jobsChanged?.(this.worker.id)
   this.codexChildren.clear();this.agyCommands.clear();this.agyBackground.clear()
  }
  private async open(){
@@ -400,6 +407,7 @@ export class AcpWorkerRuntime{
    return
   }
   if(this.replaying)return
+  if(this.jobTracker.observe(session,u,typ))this.hooks.jobsChanged?.(this.worker.id)
   if(typ==='state_update'){
    if(this.children.has(session))this.childState(session,u.state)
    if(Array.isArray(u.background)&&u.background.length){
@@ -412,12 +420,13 @@ export class AcpWorkerRuntime{
     if(entries.size)this.backgroundInventory.set(session,entries)
     else this.backgroundInventory.delete(session)
    }else this.backgroundInventory.delete(session)
-  }else if((typ==='async_task_spawned'||typ==='async_task_state_update')&&workId(u.asyncTaskId)){
-   if(typ==='async_task_spawned'||u.state==='running'||u.state==='paused'){
+  }else if(typeof typ==='string'&&typ.startsWith('async_task_')&&workId(u.asyncTaskId)){
+   const state=u.state?.state??u.state??u.status??typ.slice(11)
+   if(typ==='async_task_spawned'||state==='running'||state==='paused'){
     let tasks=this.asyncTasks.get(session)
     if(!tasks)this.asyncTasks.set(session,tasks=new Set())
     tasks.add(u.asyncTaskId)
-   }else if(workEnded(u.state))this.removeBackground(this.asyncTasks,session,u.asyncTaskId)
+   }else if(workEnded(state))this.removeBackground(this.asyncTasks,session,u.asyncTaskId)
   }else if(typ==='terminal_update'&&workId(u.terminalId)&&u.exitStatus!=null){
    this.removeBackground(this.backgroundInventory,session,`terminal:${u.terminalId}`)
   }else if(typ==='tool_call'||typ==='tool_call_update'){

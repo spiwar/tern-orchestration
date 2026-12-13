@@ -1,3 +1,4 @@
+import {BackgroundJobs,jobPublisher,type BackgroundJob} from './background-jobs'
 import {spawn,type ChildProcess} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
 import type {Readable,Writable} from 'node:stream'
@@ -77,6 +78,7 @@ export interface AcpCapabilityFacts{
 }
 export interface AcpPlanEntry{content:string;status:'pending'|'in_progress'|'completed';priority?:string}
 export interface AcpSessionFacts{
+ jobs?:BackgroundJob[]
  sessionId:string
  sessionIdSource:'returned'|'requested'
  currentModeId?:string
@@ -95,6 +97,8 @@ const planOf=(entries:unknown):AcpPlanEntry[]=>Array.isArray(entries)
  :[]
 
 export class AcpStateFacts{
+ private readonly background=new Map<string,BackgroundJobs>()
+ onJobs?:(session:string,jobs:BackgroundJob[])=>void
  capabilities:AcpCapabilityFacts={}
  readonly sessions=new Map<string,AcpSessionFacts>()
  private readonly replay=new Map<string,AcpMessage[]>()
@@ -135,7 +139,11 @@ export class AcpStateFacts{
    this.sessions.set(sessionId,session)
   }
   if(!session)return
-  for(const update of replayed??[])this.apply(session,update)
+  if(opening&&this.background.delete(session.sessionId)){
+   delete session.jobs
+   this.onJobs?.(session.sessionId,[])
+  }
+  for(const update of replayed??[])this.apply(session,update,true)
   const mode=result.modes?.currentModeId??result.currentModeId
   if(typeof mode==='string')session.currentModeId=mode
   this.applyConfig(session,result.configOptions)
@@ -147,7 +155,15 @@ export class AcpStateFacts{
   if(replay)replay.push(structuredClone(update))
   else if(session)this.apply(session,update)
  }
- private apply(session:AcpSessionFacts,update:AcpMessage){
+ private apply(session:AcpSessionFacts,update:AcpMessage,replay=false){
+  if(!replay&&/^(state_update|terminal_update|terminal_output_chunk|tool_call|tool_call_update|async_task_.*)$/.test(update.sessionUpdate)){
+   const jobs=this.background.get(session.sessionId)??new BackgroundJobs()
+   this.background.set(session.sessionId,jobs)
+   if(jobs.observe(session.sessionId,update)){
+    session.jobs=jobs.snapshot()
+    this.onJobs?.(session.sessionId,session.jobs)
+   }
+  }
   if(update.sessionUpdate==='current_mode_update'&&typeof update.currentModeId==='string')session.currentModeId=update.currentModeId
   if(update.sessionUpdate==='config_option_update')this.applyConfig(session,update.configOptions)
   if(update.sessionUpdate==='plan')session.plan=planOf(update.entries)
@@ -445,7 +461,8 @@ export async function runAcpGateway(command:string[],opts:AcpGatewayRunOptions={
  if(!command[0])throw new Error('ACP gateway requires an agent command')
  const {input=process.stdin,output=process.stdout,stderr=process.stderr}=opts
  const windows=process.platform==='win32'
- const child=spawn(command[0],command.slice(1),{cwd:opts.cwd,env:opts.env,stdio:'pipe',detached:!windows,windowsHide:true})
+ const {TERN_ORCH_JOB_SINK,...env}=opts.env??process.env
+ const child=spawn(command[0],command.slice(1),{cwd:opts.cwd,env,stdio:'pipe',detached:!windows,windowsHide:true})
  const {stdin:agentIn,stdout:agentOut,stderr:agentErr}=child
  let finished=false
  const gateway=new AcpGateway({
@@ -453,6 +470,7 @@ export async function runAcpGateway(command:string[],opts:AcpGatewayRunOptions={
   sendToAgent:value=>{if(!finished&&!agentIn.destroyed&&!agentIn.writableEnded&&!agentIn.write(encode(value)))input.pause()},
   sendToClient:value=>{if(!finished&&!output.destroyed&&!output.writableEnded&&!output.write(encode(value)))agentOut.pause()},
  })
+ if(TERN_ORCH_JOB_SINK)gateway.facts.onJobs=jobPublisher(TERN_ORCH_JOB_SINK)
  let fromClient=Promise.resolve(),fromAgent=Promise.resolve(),exitCode:number|undefined,killing=false
  let killTimer:ReturnType<typeof setTimeout>|undefined,forceKillTimer:ReturnType<typeof setTimeout>|undefined
  let idleTimer:ReturnType<typeof setTimeout>|undefined,capTimer:ReturnType<typeof setTimeout>|undefined

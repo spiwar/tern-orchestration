@@ -368,7 +368,7 @@ local function handoff_options(b, scope, agent, callback)
 	if scope.binding then path ..= (agent and "&" or "?") .. "window_key=" .. url_part(scope.windowKey) end
 	broker_request(b, path, nil, callback, handoff_headers(scope))
 end
-local function pick_handoff_model(b, input, options, scope, cx)
+local function pick_handoff_model(b, input, options, scope, cx, save_defaults)
 	local function pick_effort(model, model_cx)
 		input.model = text_value(model)
 		local efforts = {{label = "Default"}}
@@ -376,6 +376,7 @@ local function pick_handoff_model(b, input, options, scope, cx)
 		model_cx:pick({items = efforts, placeholder = "Reasoning effort"}):next(function(choice, _, effort_cx)
 			if not choice or not effort_cx then return end
 			input.effort = choice.value
+			if save_defaults then save_defaults(input, effort_cx); return end
 			effort_cx:prompt({placeholder = "Optional next step (Enter to continue where you left off)", action = "handoff"}):next(function(step, _, step_cx)
 				if step == nil or not focus_unchanged(scope, step_cx) then return end
 				input.next_step = text_value(step)
@@ -389,12 +390,17 @@ local function pick_handoff_model(b, input, options, scope, cx)
 		end)
 	end
 	local models = {{label = "Default", detail = "Agent's configured model"}}
-	for _, row in ipairs(options.recent_models or {}) do
+	if save_defaults then
+		for _, model in ipairs(options.models or {}) do
+			table.insert(models, {label = model.name or model.id, detail = model.id, value = model.id})
+		end
+	end
+	for _, row in ipairs(not save_defaults and options.recent_models or {}) do
 		local name = text_value(row.name)
 		local label = name and name ~= row.model and (name .. " · " .. row.model) or row.model
 		table.insert(models, {label = label, detail = row.effort, value = row.model})
 	end
-	table.insert(models, {label = "Custom model ID…", custom = true})
+	if not save_defaults then table.insert(models, {label = "Custom model ID…", custom = true}) end
 	cx:pick({items = models, placeholder = "Target model"}):next(function(choice, _, next_cx)
 		if not choice or not next_cx then return end
 		if choice.custom then
@@ -406,6 +412,40 @@ local function pick_handoff_model(b, input, options, scope, cx)
 		end
 	end)
 end
+tern.command({id = "worker_defaults", title = "Orchestration: Worker Defaults…", icon = "settings", run = function(cx)
+	local scope, b = focus_scope(cx), read_broker()
+	if not b or not scope.binding or scope.binding.readOnly then cx:toast("error", "Focus a session you control"); return end
+	local function save(input, save_cx)
+		if not focus_unchanged(scope, save_cx) then return end
+		broker_request(b, "/api/worker-defaults", input, function(result, next_cx)
+			if not focus_unchanged(scope, next_cx) then return end
+			local data, err = broker_result(result)
+			if data then next_cx:toast("success", "Worker defaults updated for this broker session")
+			else next_cx:toast("error", "Cannot update worker defaults", err) end
+		end, handoff_headers(scope))
+	end
+	handoff_options(b, scope, nil, function(result, fetch_cx)
+		if not focus_unchanged(scope, fetch_cx) then return end
+		local options, err = broker_result(result)
+		if not options then fetch_cx:toast("error", "Cannot load agents", err); return end
+		local items = {{label = "Reset defaults"}}
+		for _, agent in ipairs(options.agents or {}) do
+			if agent.ready and agent.source ~= "native" then table.insert(items, {label = agent.name, value = agent.id, icon = agent.icon}) end
+		end
+		fetch_cx:pick({items = items, placeholder = "Default worker agent"}):next(function(choice, _, next_cx)
+			if not choice or not focus_unchanged(scope, next_cx) then return end
+			local input = {pane = scope.pane, window_key = scope.windowKey, agent = choice.value}
+			if not input.agent then save(input, next_cx); return end
+			local path = "/api/handoff/options?defaults=1&agent=" .. url_part(input.agent) .. "&window_key=" .. url_part(scope.windowKey)
+			broker_request(b, path, nil, function(response, model_cx)
+				if not focus_unchanged(scope, model_cx) then return end
+				local catalog, problem = broker_result(response)
+				if not catalog then model_cx:toast("error", "Cannot load models", problem); return end
+				pick_handoff_model(b, input, catalog, scope, model_cx, save)
+			end, handoff_headers(scope))
+		end)
+	end)
+end})
 tern.command({id = "handoff_session", title = "Orchestration: Handoff Session to Agent…", icon = "forward", run = function(cx)
 	local scope = focus_scope(cx)
 	local cwd, source = pane_agent(cx, scope.pane)

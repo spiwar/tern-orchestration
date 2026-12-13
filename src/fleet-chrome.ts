@@ -1,0 +1,360 @@
+import type {TrayWorkerSnapshot,WorkerStatus} from './types'
+import type {BackgroundJob} from './background-jobs'
+import {providerProfile} from './provider-profiles'
+
+export function txt(id:string,role:string,text:string,extra:any={}){return{id,k:'text',p:{role,text,...extra}}}
+export function row(id:string,role:string,c:any[],p:any={}){return{id,k:'row',p:{role,...p},c}}
+export function col(id:string,role:string,c:any[],p:any={}){return{id,k:'col',p:{role,...p},c}}
+export function btn(id:string,text:string,click:string){return{id,k:'button',p:{text,actions:{click}}}}
+export function modelLine(w:TrayWorkerSnapshot){return[w.model,w.effort].filter(Boolean).join(' · ')}
+export function oneLine(text:string){return text.replace(/\s+/g,' ').trim()}
+export function isLive(status:WorkerStatus){return status==='running'||status==='queued'}
+
+export type ViewNode={id:string;k:string;p?:Record<string,any>;c?:ViewNode[]}
+export function updateView(ops:any[],before:ViewNode,after:ViewNode){
+ const props:Record<string,any>={}
+ const oldProps=before.p??{},newProps=after.p??{}
+ if(after.k==='elapsed'&&oldProps.startedAt===newProps.startedAt&&oldProps.age!=null&&newProps.age!=null)newProps.age=oldProps.age
+ for(const key of new Set([...Object.keys(oldProps),...Object.keys(newProps)])){
+  if(JSON.stringify(oldProps[key])===JSON.stringify(newProps[key]))continue
+  if(key==='text'&&after.k==='md'&&typeof oldProps.text==='string'&&newProps.text?.startsWith(oldProps.text)){
+   ops.push(['text',after.id,'append',newProps.text.slice(oldProps.text.length)])
+  }else props[key]=newProps[key]??null
+ }
+ if(Object.keys(props).length)ops.push(['set',after.id,props])
+ updateChildren(ops,after.id,before.c??[],after.c??[])
+}
+export function updateChildren(ops:any[],parentId:string,before:ViewNode[],children:ViewNode[],anchor:string|null=null,reorder=false){
+ const oldChildren=new Map(before.map(node=>[node.id,node])),ids=new Set(children.map(node=>node.id))
+ for(const id of oldChildren.keys())if(!ids.has(id))ops.push(['del',id])
+ for(let i=children.length-1;i>=0;i--){
+  const node=children[i],old=oldChildren.get(node.id)
+  if(old){
+   if(reorder)ops.push(['move',node.id,parentId,anchor])
+   updateView(ops,old,node)
+  }
+  else ops.push(['add',node.id,parentId,anchor,node])
+  anchor=node.id
+ }
+}
+
+export const doneRef='orch-done'
+export function doneGroup(workers:TrayWorkerSnapshot[],peek:string|null){
+ const settled=workers.filter(w=>!w.waiting&&(w.status==='done'||w.status==='stopped'))
+ if(settled.length<2)return {individual:workers}
+ const individual=workers.filter(w=>!settled.includes(w))
+ const id='orch.tray.done',name=settled.length+' settled'
+ const card=col(id,'omp.tray.card',[
+  row(id+'.head','omp.tray.head',[txt(id+'.name','omp.tray.name',name)]),
+  txt(id+'.summary','omp.tray.doing',settled.slice(0,2).map(w=>w.name).join(', ')+(settled.length>2?' +'+(settled.length-2):''))
+ ],{item:'done',ref:doneRef,count:settled.length,status:'done',look:true,aria:name})
+ const detail=peek===doneRef?col('orch.tray.peek','omp.tray.peek',[
+  row(id+'.heading','omp.tray.peek.head',[txt(id+'.title','omp.tray.name',name),btn(id+'.close','Close','tray.peek=')]),
+  col(id+'.list','omp.tray.done',settled.map(w=>{
+   const key=id+'.'+w.id
+   return row(key,'omp.tray.done.item',[
+    txt(key+'.dot','omp.tray.dot','•'),txt(key+'.name','omp.tray.name',w.name),
+    txt(key+'.line','omp.tray.line',oneLine(w.summary??w.task)),txt(key+'.meta','omp.tray.meta',modelLine(w))
+   ],{ref:w.id,status:w.status,actions:{click:'tray.open='+w.id}})
+  }))
+ ],{ref:doneRef}):undefined
+ return {individual,card,detail}
+}
+
+export function workerActions(id:string,w:TrayWorkerSnapshot,readOnly:boolean):ViewNode[]{
+ const actions:ViewNode[]=[btn(id+'.open','Open','tray.open='+w.id)]
+ if(!readOnly){
+  if(isLive(w.status))actions.push(btn(id+'.stop','Stop','tray.stop='+w.id))
+  else if(w.retryDispatchId)actions.push(btn(id+'.retry','Retry','tray.retry='+w.id))
+  else if(w.retryDispatchId===null)actions.push(txt(id+'.unsupported','','Retry unavailable',{tone:'muted'}))
+ }
+ return actions
+}
+
+function elapsed(id:string,start:number,end?:number){
+ return {id,k:'elapsed',p:{format:'short',startedAt:start,...(end==null?{age:Math.max(0,Date.now()-start)}:{stopped:Math.max(0,end-start)})}}
+}
+export function activity(w:TrayWorkerSnapshot){
+ const times=w.events.map(e=>e.t0).filter(Number.isFinite)
+ if(!times.length)return []
+ const latest=Math.max(...times),series=Array<number>(12).fill(0)
+ for(const time of times){
+  const index=11-Math.floor((latest-time)/10000)
+  if(index>=0)series[index]++
+ }
+ const current=[...w.events].reverse().find(e=>e.state==='run'&&e.t1==null)
+ return [{id:w.id+'.spark',k:'chart',p:{role:'omp.hud.spark',kind:'spark',series:series.map(value=>({value,title:value+' tool starts in 10 s'})),title:'Recent tool starts per 10 seconds',aria:'Recent tool starts per 10 seconds'}},
+  ...(current&&isLive(w.status)?[elapsed(w.id+'.activity.'+current.t0,current.t0)]:[])]
+}
+
+export type FleetJob=BackgroundJob&{ref:string;owner?:string}
+export function fleetJobs(workers:TrayWorkerSnapshot[],foreground:BackgroundJob[]=[]){
+ const jobs:FleetJob[]=[]
+ function add(job:BackgroundJob,owner?:string){
+  const ref='job-'+Buffer.from(JSON.stringify([owner,job.sessionId,job.kind,job.id])).toString('base64url')
+  jobs.push({...job,owner,ref})
+ }
+ foreground.forEach(job=>add(job))
+ for(const worker of workers)worker.jobs?.forEach(job=>add(job,worker.id))
+ return jobs
+}
+
+function span(id:string,label:string,t0:number,t1:number|undefined,state:string,kind:string|undefined,target:object,exitCode?:number,command?:string){
+ const timing={t0,t1:t1??undefined,state:exitCode!=null&&exitCode!==0?'err':state,exitCode}
+ return row(id,'omp.tape.span',command?[row(id+'.cmd','omp.tape.cmd',[],{...timing,label:oneLine(command)})]:[],{...timing,label,kind,target})
+}
+export function tapeNode(workers:TrayWorkerSnapshot[],jobs=fleetJobs(workers),follow=true,readOnly=false,start?:number){
+ const now=Date.now()
+ const actions:{id:string;label:string}[]=[]
+ const lanes=workers.map(w=>{
+  const id='orch.tape.'+w.id
+  const spans=w.events.map(e=>{
+   const file=e.files?.find(Boolean)
+   const target=file?{kind:'file',value:file}:{kind:'agent',value:w.id}
+   const key=e.id??Buffer.from(JSON.stringify([e.dispatchId,e.toolCallId,e.t0])).toString('base64url')
+   const command=e.exitCode!=null||/^(execute|shell|command|bash)$/.test(e.kind??'')?e.target??e.label:undefined
+   return span(id+'.'+key,e.label,e.t0,e.t1,e.state,e.kind,target,e.exitCode,command)
+  })
+  const menu=workerActions(id,w,readOnly).filter(a=>a.k==='button').map(a=>({id:a.p!.actions.click,label:a.p!.text}))
+  actions.push(...menu.map(entry=>({...entry,label:w.name+' · '+entry.label})))
+  return col(id,'omp.tape.lane',spans,{ref:w.id,name:w.name,kind:'agent',status:w.status,meta:modelLine(w),actions:{click:'tray.open='+w.id,menu}})
+ })
+ for(const j of jobs){
+  const id='orch.tape.'+j.ref
+  const status=j.status==='paused'?'running':j.status==='unlisted'?'stopped':j.status
+  lanes.push(col(id,'omp.tape.lane',[
+   span(id+'.run',j.label,j.startedAt,j.endedAt,status==='running'?'run':status==='done'?'ok':'err',j.kind,{kind:'job',value:j.ref},j.exitCode,j.command)
+  ],{kind:'job',ref:j.ref,status,name:j.label,meta:j.cwd,actions:{click:'tray.open='+j.ref}}))
+ }
+ const first=Math.min(start??now,...lanes.flatMap(l=>l.c.map(s=>s.p.t0)))
+ return {id:'orch.overlay.tape',k:'overlay',p:{role:'omp.overlay.tape',size:'full',modal:true},c:[col('orch.tape','omp.tape',lanes,{start:first,now,follow,actions:{menu:actions}})]}
+}
+
+export function jobsStrip(jobs:FleetJob[],enabled:boolean){
+ const active=jobs.filter(j=>j.endedAt==null)
+ if(!enabled||!active.length)return
+ const rows=active.slice(0,3).map(j=>{
+  const id='orch.job.'+j.ref
+  return row(id,'omp.hud.job',[
+   txt(id+'.name','omp.hud.job.name',oneLine(j.label),{wrap:'none'}),
+   txt(id+'.tail','omp.hud.job.tail',oneLine(j.output.slice(-80)),{wrap:'none',grow:1}),
+   elapsed(id+'.time',j.startedAt),btn(id+'.open','Open','tray.open='+j.ref)
+  ],{ref:j.ref,actions:{click:'tray.open='+j.ref}})
+ })
+ return col('orch.hud.jobs','omp.hud.jobs',[...rows,...(active.length>3?[btn('orch.jobs.more','+'+(active.length-3)+' more','tray.open='+active[3].ref)]:[])])
+}
+
+export function jobsOverlay(jobs:FleetJob[],selected:FleetJob,follow:boolean,output:string,canCancel:boolean){
+ const id='orch.jobs'
+ return {id:'orch.overlay.jobs',k:'overlay',p:{role:'omp.overlay.jobs',size:'full',modal:true},c:[
+  row(id+'.split','omp.jobs.split',[
+   col(id+'.master','omp.jobs.master',jobs.map(j=>btn(id+'.'+j.ref,j.label+' · '+j.status,'tray.open='+j.ref)),{scroll:true}),
+   col(id+'.detail','omp.jobs.detail',[
+    txt(id+'.command','omp.jobs.command',selected.command??selected.label),
+    ...(selected.cwd?[txt(id+'.cwd','omp.jobs.cwd',selected.cwd)]:[]),
+    row(id+'.controls','omp.jobs.controls',[
+     txt(id+'.status','omp.jobs.status',selected.status+(selected.exitCode==null?'':' · exit '+selected.exitCode)),
+     elapsed(id+'.time',selected.startedAt,selected.endedAt),
+     btn(id+'.follow',follow?'Pause':'Follow live','orch.jobs.follow'),
+     ...(selected.cancellable&&selected.endedAt==null&&canCancel?[btn(id+'.cancel','Cancel job','orch.jobs.cancel='+selected.ref)]:[]),
+     btn(id+'.close','Close','orch.jobs.close')
+    ]),
+    {id:id+'.output',k:'code',p:{role:'omp.jobs.output',text:output,follow,scroll:true}}
+   ],{grow:1})
+  ])
+ ]}
+}
+
+type Draft={text:string;cursor:number}
+type Address={id:string;draft:Draft;undo:Draft[];pending?:boolean;error?:string}
+type Retry={id:string;dispatch?:string;pending?:boolean;error?:string}
+type FleetEvents={
+ workers():TrayWorkerSnapshot[]
+ readOnly?():boolean
+ jobs?():BackgroundJob[]
+ cancelJob?(job:FleetJob):void
+ retryWorker?(id:string,dispatch:string):Promise<boolean>
+ sendWorker?(id:string,text:string,mode:'steer'|'queue'):unknown
+}
+
+function addressNode(w:TrayWorkerSnapshot,a:Address){
+ const id='orch.to'
+ return col(id,'orch.address',[
+  row(id+'.bar','omp.composer.to',[
+   txt(id+'.name','omp.composer.to.name',w.name),
+   txt(id+'.doing','omp.composer.to.doing',[w.status,w.doing??w.summary??w.task].filter(Boolean).join(' · '),{wrap:'none',grow:1}),
+   btn(id+'.open','Open full chat','tray.open='+w.id),btn(id+'.clear','Clear','composer.to.clear')
+  ],{ref:w.id,status:w.status}),
+  row(id+'.line','omp.composer.line',[
+   {id:id+'.input.'+w.id,k:'editor',p:{...a.draft,placeholder:'Message '+w.name,readonly:!!a.pending,maxLines:5,sendable:false,grow:1}},
+   btn(id+'.send',a.pending?'Sending…':'Send','orch.to.send='+w.id)
+  ]),
+  ...(a.error?[txt(id+'.error','',a.error)]:[])
+ ])
+}
+
+export class FleetChrome{
+ tapeOpen=false
+ follow=true
+ jobsEnabled=false
+ address?:Address
+ private selected?:string
+ private paused?:string
+ private retry?:Retry
+ private mounted=new Map<string,ViewNode>()
+ private receipts:ViewNode[]=[]
+ private sentCount=0
+ private serial=0
+ constructor(private events:FleetEvents,private refresh:()=>void){}
+ private get jobs(){return fleetJobs(this.events.workers(),this.events.jobs?.())}
+ private worker(id?:string){return this.events.workers().find(w=>w.id===id)}
+ private get writable(){return !this.events.readOnly?.()}
+ private get recipient(){return this.writable&&this.worker(this.address?.id)}
+ reset(ops:any[],transcript=true){
+  this.tapeOpen=false
+  this.follow=true
+  this.selected=this.paused=this.address=this.retry=undefined
+  for(const node of this.mounted.values())ops.push(['del',node.id])
+  this.mounted.clear()
+  if(transcript){
+   for(const receipt of this.receipts.slice(0,this.sentCount))ops.push(['del',receipt.id])
+   this.sentCount=0
+   this.receipts=[]
+  }
+ }
+ forgetDock(){
+  this.mounted.delete('orch.hud.jobs')
+  this.mounted.delete('orch.to')
+ }
+ validate(){
+  if(!this.recipient)this.address=undefined
+  if(!this.writable||!this.worker(this.retry?.id))this.retry=undefined
+ }
+ private mount(ops:any[],id:string,parent:string,node?:ViewNode,anchor:string|null=null){
+  const old=this.mounted.get(id)
+  if(node){
+   if(old)updateView(ops,old,node)
+   else ops.push(['add',id,parent,anchor,node])
+   this.mounted.set(id,node)
+  }else if(old){
+   ops.push(['del',id])
+   this.mounted.delete(id)
+  }
+  return !!old
+ }
+ render(ops:any[],dock?:{anchor:string;input?:string;tray:string;hidden:boolean}){
+  this.validate()
+  const jobs=this.jobs
+  if(dock){
+   this.mount(ops,'orch.hud.jobs','dock',jobsStrip(jobs,this.jobsEnabled&&!dock.hidden),dock.tray)
+   const w=this.recipient
+   const address=w&&this.address&&!dock.hidden?addressNode(w,this.address):undefined
+   const previousRecipient=this.mounted.get('orch.to')?.c?.[0].p?.ref
+   const existed=this.mount(ops,'orch.to','dock',address,dock.anchor)
+   if(address&&previousRecipient!==this.address?.id)ops.push(['focus','orch.to.input.'+this.address!.id])
+   if(!address&&existed&&dock.input&&!dock.hidden)ops.push(['focus',dock.input])
+   for(const receipt of this.receipts.slice(this.sentCount))ops.push(['add',receipt.id,'main',null,receipt])
+   this.sentCount=this.receipts.length
+   for(const receipt of this.receipts){
+    if(receipt.p!.hidden!==dock.hidden){
+     receipt.p!.hidden=dock.hidden
+     ops.push(['set',receipt.id,{hidden:dock.hidden}])
+    }
+   }
+  }
+  const previous=this.mounted.get('orch.overlay.tape')?.c?.[0]
+  this.mount(ops,'orch.overlay.tape','layer',this.tapeOpen?tapeNode(this.events.workers(),jobs,this.follow,!this.writable,previous?.p?.start):undefined)
+  if(previous&&this.tapeOpen&&!ops.some(op=>op[1]==='orch.tape'))ops.push(['set','orch.tape',{now:Date.now()}])
+  const job=jobs.find(j=>j.ref===this.selected)
+  if(!job){this.selected=undefined;this.paused=undefined}
+  this.mount(ops,'orch.overlay.jobs','layer',job?jobsOverlay(jobs,job,this.paused===undefined,this.paused??job.output,this.writable&&!!this.events.cancelJob):undefined)
+  const r=this.retry
+  this.mount(ops,'orch.retry','layer',r?{id:'orch.retry',k:'overlay',p:{modal:true},c:[
+   col('orch.retry.body','',[
+    txt('orch.retry.title','',r.error??(r.pending?'Retrying…':'Run the last task again for '+this.worker(r.id)?.name+'?')),
+    ...(!r.error&&!r.pending?[btn('orch.retry.yes','Retry','orch.retry.confirm='+r.id)]:[]),
+    btn('orch.retry.no','Close','orch.retry.close')
+   ])
+  ]}:undefined)
+ }
+ action(name:string,id:string,value:unknown){
+  const w=this.worker(id)
+  if(name==='fleet.tape'){
+   this.tapeOpen=value!=='off'
+   if(!this.tapeOpen)this.follow=true
+   if(value==='off')this.retry=undefined
+  }else if(name==='fleet.follow'||name==='tape.follow'||name==='fleet.tape.follow'){
+   this.follow=![false,'off','false'].includes(value as string)
+  }else if(name==='tray.retry'){
+   if(w&&this.writable&&!this.retry)this.retry={id,dispatch:w.retryDispatchId??undefined,error:w.retryDispatchId&&this.events.retryWorker?undefined:'Retry unavailable'}
+  }else if(name==='orch.retry.close')this.retry=undefined
+  else if(name==='orch.retry.confirm'){
+   const r=this.retry
+   if(!r||r.pending||r.error||!r.dispatch||r.id!==id||!this.writable||!this.events.retryWorker)return true
+   if(r.dispatch!==w?.retryDispatchId)r.error='Retry unavailable'
+   else{
+    r.pending=true
+    void this.events.retryWorker(id,r.dispatch).catch(()=>false).then(ok=>{
+     if(this.retry!==r)return
+     if(ok)this.retry=undefined
+     else r.error='Retry unavailable'
+     this.refresh()
+    })
+   }
+  }else if(name==='tray.open'||name==='tray.thread'){
+   const jobs=this.jobs
+   const matches=jobs.filter(j=>j.id===id)
+   const job=jobs.find(j=>j.ref===id)??(!w&&matches.length===1?matches[0]:undefined)
+   if(!job)return false
+   this.tapeOpen=false
+   this.follow=true
+   this.selected=job.ref
+   this.paused=undefined
+  }else if(name==='orch.jobs.close')this.selected=undefined
+  else if(name==='orch.jobs.follow')this.paused=this.paused===undefined?this.jobs.find(j=>j.ref===this.selected)?.output:undefined
+  else if(name==='orch.jobs.cancel'){
+   const job=this.jobs.find(j=>j.ref===id&&this.selected===id)
+   if(this.writable&&job?.cancellable&&job.endedAt==null)this.events.cancelJob?.(job)
+  }else if(name==='agent.steer'){
+   if(this.writable&&w&&this.events.sendWorker&&id!==this.address?.id)this.address={id,draft:{text:'',cursor:0},undo:[]}
+  }else if(name==='composer.to.clear')this.address=undefined
+  else if(name==='orch.to.send'){
+   if(id===this.address?.id)void this.send()
+  }else return false
+  this.refresh()
+  return true
+ }
+ edit(from:number,to:number,insert:string,cursor=from+insert.length){
+  const a=this.address
+  if(!a||!this.recipient||a.pending||from<0||from>to||to>a.draft.text.length)return
+  const text=a.draft.text.slice(0,from)+insert+a.draft.text.slice(to)
+  if(a.undo.length>=100)a.undo.shift()
+  a.undo.push(a.draft)
+  a.draft={text,cursor:Math.max(0,Math.min(cursor,text.length))}
+  a.error=undefined
+  this.refresh()
+ }
+ undo(){
+  const a=this.address
+  if(a&&!a.pending&&a.undo.length){a.draft=a.undo.pop()!;this.refresh()}
+ }
+ async send(message=this.address?.draft.text){
+  const a=this.address,w=this.recipient,text=message?.trim()
+  if(!w||!a||a.pending||!text||!this.events.sendWorker)return
+  if(message&&message!==a.draft.text)a.draft={text:message,cursor:message.length}
+  a.pending=true
+  this.refresh()
+  let result:any
+  try{result=await this.events.sendWorker(w.id,text,w.status==='running'&&providerProfile(w.agent).steering!=='none'?'steer':'queue')}catch{}
+  if(this.address!==a||!this.recipient)return
+  if(result?.error||!['queued','steered','started','adapter_started'].includes(result?.delivery)||result.worker_id!==w.id){
+   a.pending=false
+   a.error='Delivery unconfirmed'
+  }else{
+   const id='orch.sent.'+(++this.serial)
+   this.receipts.push(row(id,'omp.fleet.sent',[txt(id+'.text','',`You → ${w.name}: ${text} · ${result.delivery}`)],{ref:w.id,hidden:false}))
+   this.address=undefined
+  }
+  this.refresh()
+ }
+}
