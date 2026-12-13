@@ -103,14 +103,14 @@ Use `render_widget` with `kind: "html"` when the user benefits from live sliders
 
 - Use `placement: "auto"` (default) so Tern picks the sharpest surface (automatically opening beside chat in a Tern Browser split on Windows), or `"side"` for a full-height workspace beside chat.
 - Use only injected theme tokens via CSS `var()` (`--bg`, `--surface`, `--surface-2`, `--fg`, `--muted`, `--border`, `--border-strong`, `--accent`, `--accent-soft`, `--success`, `--warning`, `--error`, `--c1`–`--c6`). Range sliders, buttons, selects and tabular numbers are pre-styled automatically.
-- Use the pre-styled layout classes for crisp product-grade hierarchy instead of dumping bare inputs on a blank page: `.shell` (outer grid), `.header` / `.subtitle`, `.kpis` + `.kpi` (`.kpi-label`, `.kpi-value`, `.kpi-sub`), `.card` (framed plot/panel), `.controls` + `.control`, `.pills` + `.pill.active` (quick scenario presets), and `.tooltip.show` (floating hover readout).
-- Design plots with visual craft: draw a smooth path and subtle `<linearGradient>` area fill behind data points, ring the optimal/focal point with a soft halo and callout label, add crisp dashed horizontal gridlines, and wire `pointermove` / `pointerleave` to a live crosshair and floating `.tooltip` (never rely only on native `<title>` tooltips).
+- Let the subject dictate the layout instead of forcing every artifact into the same KPI-and-slider dashboard. Invent bespoke `<canvas>` or `<svg>` scenes, spatial diagrams, playable simulations, split inspectors or editorial layouts whenever they fit better — just give them clear hierarchy, breathing room and direct pointer feedback (live hover readouts, drag handles or subtle state transitions rather than raw `<title>` tooltips or unstyled form dumps).
+- Optional layout utilities are pre-styled when you want a quick structured frame: `.shell`, `.header` / `.subtitle`, `.kpis` + `.kpi` (`.kpi-label`, `.kpi-value`, `.kpi-sub`), `.card`, `.controls` + `.control`, `.pills` + `.pill.active` and `.tooltip.show`.
 - The strict CSP sandbox requires self-contained markup with inline `<style>` and `<script>`. Avoid external resources, CDN URLs and external scripts.
 - Keep exploration local. Only call `window.ternWidget.send(event, data)` to return a compact choice to chat when the user explicitly clicks Confirm or Apply.
 
-#### Explore a retry budget
+#### Example: interactive simulator
 
-Assume 100 requests and an adjustable per-attempt failure rate. Preset pills switch scenarios, sliders recompute expected load live with a smooth curve and hover tooltip, and Apply returns the chosen budget to chat.
+One possible pattern (for a parametric trade-off): preset pills switch scenarios, sliders recompute load live with a hover readout, and Apply returns the chosen budget to chat. For non-dashboard ideas (physics scenes, spatial maps, algorithm visualizers, interactive mockups), design a custom layout instead.
 
 ```json
 {
