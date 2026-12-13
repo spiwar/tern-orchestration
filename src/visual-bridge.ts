@@ -74,5 +74,5 @@ export async function runVisualBridge(agent:string,command:string[],opts:AcpGate
   const {runCopilotAcpBridge}=await import('./copilot-acp-bridge')
   return runCopilotAcpBridge(command,{...opts,visuals:true})
  }
- return runAcpGateway(command,{...opts,middleware:[visualMiddleware(agent),...(opts.middleware??[])]})
+ return runAcpGateway(command,{...opts,provider:agent,middleware:[visualMiddleware(agent),...(opts.middleware??[])]})
 }

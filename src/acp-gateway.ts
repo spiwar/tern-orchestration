@@ -1,4 +1,5 @@
 import {BackgroundJobs,jobPublisher,type BackgroundJob} from './background-jobs'
+import {publishFork,validFork,type ForkEdge} from './session-lineage'
 import {spawn,type ChildProcess} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
 import type {Readable,Writable} from 'node:stream'
@@ -99,6 +100,8 @@ const planOf=(entries:unknown):AcpPlanEntry[]=>Array.isArray(entries)
 export class AcpStateFacts{
  private readonly background=new Map<string,BackgroundJobs>()
  onJobs?:(session:string,jobs:BackgroundJob[])=>void
+ readonly lineage:ForkEdge[]=[]
+ onFork?:(edge:ForkEdge)=>void
  capabilities:AcpCapabilityFacts={}
  readonly sessions=new Map<string,AcpSessionFacts>()
  private readonly replay=new Map<string,AcpMessage[]>()
@@ -131,6 +134,12 @@ export class AcpStateFacts{
   if(replayed)this.replay.delete(request.sessionId!)
   if(!result)return
   const returned=sessionOf(result)
+  const source=sessionOf(request.message.params)
+  if(opening==='fork'&&!request.cancelled&&source&&returned&&validFork(source,returned)&&!this.lineage.some(edge=>edge.childSessionId===returned)){
+   const edge={parentSessionId:source,childSessionId:returned}
+   this.lineage.push(edge)
+   this.onFork?.(edge)
+  }
   const sessionId=opening?returned??(resumed?request.sessionId:undefined):request.sessionId
   let session=sessionId?this.sessions.get(sessionId):undefined
   if(opening&&sessionId){
@@ -176,7 +185,7 @@ export class AcpStateFacts{
   const session=this.sessions.get(sessionId)
   return session&&structuredClone(session)
  }
- snapshot(){return structuredClone({capabilities:this.capabilities,sessions:Object.fromEntries(this.sessions)})}
+ snapshot(){return structuredClone({capabilities:this.capabilities,lineage:this.lineage,sessions:Object.fromEntries(this.sessions)})}
 }
 
 export interface AcpOptionalTransform{optional:true;message:AcpMessage;retryWhen?:(error:any)=>boolean}
@@ -445,6 +454,7 @@ function killProcessTree(child:ChildProcess,force=false){
 }
 
 export interface AcpGatewayRunOptions{
+ provider?:string
  middleware?:AcpMiddleware[]
  facts?:AcpStateFacts
  input?:Readable
@@ -471,6 +481,16 @@ export async function runAcpGateway(command:string[],opts:AcpGatewayRunOptions={
   sendToClient:value=>{if(!finished&&!output.destroyed&&!output.writableEnded&&!output.write(encode(value)))agentOut.pause()},
  })
  if(TERN_ORCH_JOB_SINK)gateway.facts.onJobs=jobPublisher(TERN_ORCH_JOB_SINK)
+ const publications=new Set<Promise<void>>()
+ const previous=gateway.facts.onFork
+ const provider=opts.provider?.toLowerCase()
+ const broker=opts.env?.TERN_ORCH_BROKER??process.env.TERN_ORCH_BROKER
+ if(provider&&broker)gateway.facts.onFork=edge=>{
+  previous?.(edge)
+  const sent=publishFork(provider,edge,broker).catch(()=>{})
+  publications.add(sent)
+  void sent.finally(()=>publications.delete(sent))
+ }
  let fromClient=Promise.resolve(),fromAgent=Promise.resolve(),exitCode:number|undefined,killing=false
  let killTimer:ReturnType<typeof setTimeout>|undefined,forceKillTimer:ReturnType<typeof setTimeout>|undefined
  let idleTimer:ReturnType<typeof setTimeout>|undefined,capTimer:ReturnType<typeof setTimeout>|undefined
@@ -524,11 +544,13 @@ export async function runAcpGateway(command:string[],opts:AcpGatewayRunOptions={
   await agentOutClosed
   agentLines.flush()
   await fromAgent
+  await Promise.all(publications)
   gateway.close('ACP agent exited')
   if(!output.destroyed&&!output.writableEnded)await new Promise(resolve=>output.write(Buffer.alloc(0),resolve))
   return exitCode
  }finally{
   finished=true
+  gateway.facts.onFork=previous
   for(const timer of [killTimer,forceKillTimer,idleTimer,capTimer])clearTimeout(timer)
   gateway.close()
   if(exitCode===undefined)killProcessTree(child,true)

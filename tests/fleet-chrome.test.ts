@@ -185,7 +185,7 @@ test('Only an active, specifically cancellable job with a handler can be cancell
 
 test('Addressed drafts stay on Main until accepted and receipts distinguish queued and steered',async()=>{
  for(const delivery of ['queued','steered']){
-  const pending=Promise.withResolvers<any>(),sent:string[][]=[]
+  const pending=Promise.withResolvers<any>(),sent:unknown[][]=[]
   const {p,act,ops,workers}=setup([worker()],{sendWorker:(...args)=>{sent.push(args);return pending.promise}})
   act('agent.steer=w_123')
   const bar=JSON.stringify(ops())

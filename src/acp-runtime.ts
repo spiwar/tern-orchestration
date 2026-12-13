@@ -1,5 +1,6 @@
 import {boundedOutput,providerUsage,structured,type WorkerUsage} from './worker-output'
 import {BackgroundJobs} from './background-jobs'
+import {planPermission} from './plan-review'
 import {AcpClient} from './acp-client'
 import {questionFields,elicitationValue} from './worker-questions'
 import {acpInitialize,configOptions,matchCatalogModel,mergeSessionConfig,modeName,parseAgentCatalog,selectChoices,unavailableModel,type AcpSessionConfig,type ModelSuggestion} from './agent-catalog'
@@ -13,13 +14,13 @@ export interface RuntimeHooks{
  tool(workerId:string,e:Omit<ToolUpdate,'workerId'>):void
  output(workerId:string,dispatchId:string,kind:'message'|'thought'|'system',text:string,compaction?:Compaction):void
  usage(workerId:string,u:WorkerUsage,dispatchId?:string):void
- sessionReady?(workerId:string,x:Partial<Pick<WorkerRecord,'acpSessionId'|'executedModel'|'executedEffort'|'currentMode'|'sessionTitle'|'plan'>>):void
+ sessionReady?(workerId:string,x:Partial<Pick<WorkerRecord,'acpSessionId'|'executedModel'|'executedEffort'|'currentMode'|'sessionTitle'|'plan'|'supportsImages'>>):void
  catalog?(entry:AgentCatalogEntry):void
  findModelSuggestion?(model:string,agent:string):ModelSuggestion|undefined
  askCoordinator?(workerId:string,dispatchId:string,question:string,options?:string[],kind?:QuestionRecord['kind'],signal?:AbortSignal,accept?:(x:string)=>boolean,fields?:QuestionRecord['fields']):Promise<string>
  promptDone(worker:WorkerRecord,dispatch:DispatchRecord,output:string,stopReason?:string):void
  error(worker:WorkerRecord,dispatch:DispatchRecord,error:string):void
- permission(worker:WorkerRecord,dispatch:DispatchRecord,request:any):Promise<any>
+ permission(worker:WorkerRecord,dispatch:DispatchRecord,request:any,signal?:AbortSignal):Promise<any>
 }
 export interface RuntimeStartOptions{brokerJsonPath:string;cliPath:string;bunExe:string;settingsPath?:string;codexAcpPath?:string;command?:string[];catalog?:AgentCatalogEntry;priorContext?:string;dispatchToken?:string;brokerUrl?:string}
 export function mapMode(mode:PermissionMode='ask',agent='codex'){return modeCandidates(agent,mode)[0]}
@@ -156,8 +157,9 @@ export class AcpWorkerRuntime{
     }
    }
    this.prompting=true
-   const pr=await this.prompt(prompt).finally(async()=>{
+   const pr=await this.prompt(prompt,dispatch.images).finally(async()=>{
     this.prompting=false
+    this.planApproval?.controller.abort()
     await Promise.all(this.steers)
    })
    await this.optionUpdate
@@ -174,7 +176,11 @@ export class AcpWorkerRuntime{
    this.hooks.error({...this.worker,acpSessionId:this.sessionId},dispatch,error instanceof Error?error.message:String(error))
   }finally{this.agyCommands.clear();this.executing=false;this.opening=false}
  }
- private prompt(text:string){return this.client!.request('session/prompt',{sessionId:this.sessionId,prompt:[{type:'text',text}]})}
+ private prompt(text:string,images?:DispatchRecord['images']){
+  if(images?.length&&this.init?.agentCapabilities?.promptCapabilities?.image!==true)throw new Error('This worker does not support image prompts')
+  const prompt=[...(text?[{type:'text',text}]:[]),...(images??[]).map(({mime,data})=>({type:'image',mimeType:mime,data}))]
+  return this.client!.request('session/prompt',{sessionId:this.sessionId,prompt})
+ }
  async steer(text:string):Promise<SteerResult>{
   if(!this.supportsSteer||!this.prompting||this.cancelled)return false
   const pending=this.profile.steering==='session-prompt'?this.prompt(text).then(()=>true,()=>false)
@@ -218,6 +224,7 @@ export class AcpWorkerRuntime{
    ...acpInitialize.clientCapabilities,_meta:{jetbrains:{air:{version:1,capabilities:['asyncTasks']}}},
   }}:acpInitialize
   this.init=await client.request('initialize',initialize)
+  this.hooks.sessionReady?.(this.worker.id,{supportsImages:this.init?.agentCapabilities?.promptCapabilities?.image===true})
   const {dispatchToken,brokerUrl}=this.opts
   const brokerEnv=dispatchToken?[{name:'TERN_ORCH_URL',value:brokerUrl??''},{name:'TERN_ORCH_DISPATCH_TOKEN',value:dispatchToken}]:[{name:'TERN_ORCH_BROKER',value:this.opts.brokerJsonPath}]
   const mcp={name:'tern-orchestration',command:this.opts.bunExe,args:['run',this.opts.cliPath,'mcp'],env:[...brokerEnv,{name:'TERN_ORCH_WORKER_ID',value:this.worker.id},{name:'TERN_ORCH_DISPATCH_ID',value:this.currentDispatch||''}]}
@@ -441,7 +448,12 @@ export class AcpWorkerRuntime{
    }
   }
  }
+ private planApproval?:{id:string|number;controller:AbortController}
  private notification(m:any){
+  if(m.method==='$/cancel_request'||m.method==='$/cancelRequest'){
+   if(this.planApproval&&this.planApproval.id===(m.params?.requestId??m.params?.id))this.planApproval.controller.abort()
+   return
+  }
   if(this.client?.closed)return
   const u=m.params?.update??m.params??{}
   const typ=u.sessionUpdate??u.type??u.update??u.kind
@@ -485,6 +497,7 @@ export class AcpWorkerRuntime{
    return
   }
   if(typ==='plan'||typ==='plan_update'||typ==='plan_removed'){
+   this.planApproval?.controller.abort()
    sessionPatch?.({plan:typ==='plan_removed'?[]:planSteps(u.entries??u.plan?.entries)})
    return
   }
@@ -596,7 +609,15 @@ export class AcpWorkerRuntime{
      ||/^(?:ask[ _]?user(?:[ _]?question)?|question|request[ _]?(?:user[ _]?)?input)$/i.test(toolCall?.toolName??toolCall?.name??correlatedTitle??''))
    const fullAccess=normalizePermissionMode(this.worker.mode)==='full-access'
    let result
-   if(isOrchestrationTool(correlatedTitle??'',m.params,this.profile)){
+   if(planPermission(m)){
+    if(!parent||this.opening||this.cancelled||!this.prompting)return client.respond(m.id,permissionResult())
+    this.planApproval?.controller.abort()
+    const pending=this.planApproval={id:m.id,controller:new AbortController()}
+    try{
+     result=await this.hooks.permission(this.worker,{id:this.currentDispatch}as DispatchRecord,m,pending.controller.signal)
+     if(pending.controller.signal.aborted)result=permissionResult()
+    }finally{if(this.planApproval===pending)this.planApproval=undefined}
+   }else if(isOrchestrationTool(correlatedTitle??'',m.params,this.profile)){
     const allowed=permissionOptions(m).filter(isAllowOption)
     result=permissionResult(leastPrivilegedAllow(allowed)?.id)
    }else if(interaction)result=await this.interaction(m,title)
@@ -613,6 +634,7 @@ export class AcpWorkerRuntime{
  }
  async cancel(){
   this.cancelled=true
+  this.planApproval?.controller.abort()
   if(this.sessionId)this.client?.send({jsonrpc:'2.0',method:'session/cancel',params:{sessionId:this.sessionId}})
  }
  async stop(){

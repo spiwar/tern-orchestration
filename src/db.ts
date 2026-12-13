@@ -1,3 +1,4 @@
+import type {WorkerImage} from './types'
 import {Database} from 'bun:sqlite'
 import {createHash} from 'node:crypto'
 import {boundedOutput,toolDetails} from './worker-output'
@@ -128,9 +129,12 @@ export class Store{
   this.db.exec('PRAGMA busy_timeout=5000')
   this.db.exec('PRAGMA journal_mode=WAL')
   this.db.exec(`CREATE TABLE IF NOT EXISTS workers(id TEXT PRIMARY KEY,name TEXT,windowKey TEXT,pane TEXT,task TEXT,model TEXT,effort TEXT,mode TEXT,status TEXT,dismissed INTEGER,createdAt INTEGER,updatedAt INTEGER,startedAt INTEGER,settledAt INTEGER,summary TEXT,output TEXT,error TEXT,reportPath TEXT,filesModified TEXT,toolCount INTEGER,tokens INTEGER,contextPct REAL,currentDoing TEXT,acpSessionId TEXT,executedModel TEXT,executedEffort TEXT,worktreePath TEXT,worktreeBranch TEXT,cwd TEXT,agent TEXT DEFAULT 'codex');
+CREATE TABLE IF NOT EXISTS session_forks(provider TEXT NOT NULL,parentSessionId TEXT NOT NULL,childSessionId TEXT NOT NULL,PRIMARY KEY(provider,childSessionId));
+CREATE INDEX IF NOT EXISTS fork_parent ON session_forks(provider,parentSessionId);
 CREATE TABLE IF NOT EXISTS dispatches(id TEXT PRIMARY KEY,workerId TEXT,task TEXT,status TEXT,createdAt INTEGER,finishedAt INTEGER,followUpOf TEXT,clientRequestId TEXT,reported INTEGER);
 CREATE TABLE IF NOT EXISTS worker_messages(id TEXT PRIMARY KEY,workerId TEXT,task TEXT,status TEXT,createdAt INTEGER,deliveredAt INTEGER,dispatchId TEXT);
 CREATE TABLE IF NOT EXISTS worker_drafts(coordinatorId TEXT NOT NULL,sessionKey TEXT NOT NULL,workerId TEXT NOT NULL,text TEXT NOT NULL,updatedAt INTEGER NOT NULL,PRIMARY KEY(coordinatorId,sessionKey,workerId));
+CREATE INDEX IF NOT EXISTS worker_messages_dispatch ON worker_messages(dispatchId);
 CREATE INDEX IF NOT EXISTS worker_messages_pending ON worker_messages(workerId,createdAt) WHERE status='queued';
 CREATE TABLE IF NOT EXISTS tool_events(id INTEGER PRIMARY KEY AUTOINCREMENT,toolCallId TEXT,workerId TEXT,dispatchId TEXT,label TEXT,state TEXT,t0 INTEGER,t1 INTEGER,target TEXT,files TEXT,output TEXT);
 CREATE INDEX IF NOT EXISTS tool_events_worker ON tool_events(workerId,id);
@@ -151,7 +155,7 @@ CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY,sourcePane TEXT,sourceWi
     ['tool_events','output','TEXT'],['tool_events','kind','TEXT'],['tool_events','diffs','TEXT'],['tool_events','cwd','TEXT'],['tool_events','exitCode','INTEGER'],
     ['tool_events','details','TEXT'],['dispatches','usage','TEXT'],['transcript_entries','compaction','TEXT'],['transcript_entries','afterToolId','INTEGER'],
     ['transcript_entries','report','TEXT'],['workers','agent',"TEXT DEFAULT 'codex'"],
-    ['workers','plan','TEXT'],['workers','currentMode','TEXT'],['workers','sessionTitle','TEXT'],
+    ['workers','supportsImages','INTEGER'],['worker_messages','images','TEXT'],['workers','plan','TEXT'],['workers','currentMode','TEXT'],['workers','sessionTitle','TEXT'],
     ['workers','coordinatorId','TEXT'],['workers','interruptedAt','INTEGER'],
     ['wakes','coordinatorId','TEXT'],['questions','kind','TEXT'],['questions','fields','TEXT'],
     ['handoffs','sourceCoordinatorId','TEXT'],['handoffs','targetCoordinatorId','TEXT'],
@@ -204,7 +208,7 @@ CREATE INDEX IF NOT EXISTS dispatches_token ON dispatches(tokenHash) WHERE token
  private rowWorker(r:WorkerRow):WorkerRecord{
   const coordinatorId=r.coordinatorId??undefined
   const route=this.resolveRoute(coordinatorId,r.pane,r.windowKey)
-  return{...r,...route,agent:r.agent??'codex',dismissed:!!r.dismissed,filesModified:JSON.parse(r.filesModified||'[]'),model:r.model??undefined,effort:r.effort??undefined,startedAt:r.startedAt??undefined,settledAt:r.settledAt??undefined,summary:r.summary??undefined,output:r.output??undefined,error:r.error??undefined,reportPath:r.reportPath??undefined,tokens:r.tokens??undefined,contextPct:r.contextPct??undefined,currentDoing:r.currentDoing??undefined,acpSessionId:r.acpSessionId??undefined,executedModel:r.executedModel??undefined,executedEffort:r.executedEffort??undefined,worktreePath:r.worktreePath??undefined,worktreeBranch:r.worktreeBranch??undefined,plan:r.plan?JSON.parse(r.plan):undefined,currentMode:r.currentMode??undefined,sessionTitle:r.sessionTitle??undefined,coordinatorId,interruptedAt:r.interruptedAt??undefined}
+  return{...r,...route,supportsImages:r.supportsImages==null?undefined:!!r.supportsImages,agent:r.agent??'codex',dismissed:!!r.dismissed,filesModified:JSON.parse(r.filesModified||'[]'),model:r.model??undefined,effort:r.effort??undefined,startedAt:r.startedAt??undefined,settledAt:r.settledAt??undefined,summary:r.summary??undefined,output:r.output??undefined,error:r.error??undefined,reportPath:r.reportPath??undefined,tokens:r.tokens??undefined,contextPct:r.contextPct??undefined,currentDoing:r.currentDoing??undefined,acpSessionId:r.acpSessionId??undefined,executedModel:r.executedModel??undefined,executedEffort:r.executedEffort??undefined,worktreePath:r.worktreePath??undefined,worktreeBranch:r.worktreeBranch??undefined,plan:r.plan?JSON.parse(r.plan):undefined,currentMode:r.currentMode??undefined,sessionTitle:r.sessionTitle??undefined,coordinatorId,interruptedAt:r.interruptedAt??undefined}
  }
  private rowWake(r:WakeRow):WakeRow{
   if(!r.coordinatorId||r.status!=='pending')return r
@@ -217,7 +221,7 @@ CREATE INDEX IF NOT EXISTS dispatches_token ON dispatches(tokenHash) WHERE token
    Object.assign(x,this.coordinatorRoute(x.coordinatorId))
    dbPane=dbWindowKey=coordinatorAddressPrefix+x.coordinatorId
   }
-  this.db.run('INSERT INTO workers (id,name,windowKey,pane,task,model,effort,mode,status,dismissed,createdAt,updatedAt,startedAt,settledAt,summary,output,error,reportPath,filesModified,toolCount,tokens,contextPct,currentDoing,acpSessionId,executedModel,executedEffort,worktreePath,worktreeBranch,cwd,agent,plan,currentMode,sessionTitle,coordinatorId,interruptedAt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',[x.id,x.name,dbWindowKey,dbPane,x.task,x.model??null,x.effort??null,x.mode,x.status,x.dismissed?1:0,x.createdAt,x.updatedAt,x.startedAt??null,x.settledAt??null,x.summary??null,x.output??null,x.error??null,x.reportPath??null,JSON.stringify(x.filesModified),x.toolCount,x.tokens??null,x.contextPct??null,x.currentDoing??null,x.acpSessionId??null,x.executedModel??null,x.executedEffort??null,x.worktreePath??null,x.worktreeBranch??null,x.cwd,x.agent,x.plan?JSON.stringify(x.plan):null,x.currentMode??null,x.sessionTitle??null,x.coordinatorId??null,x.interruptedAt??null])
+  this.db.run('INSERT INTO workers (id,name,windowKey,pane,task,model,effort,mode,status,dismissed,createdAt,updatedAt,startedAt,settledAt,summary,output,error,reportPath,filesModified,toolCount,tokens,contextPct,currentDoing,acpSessionId,executedModel,executedEffort,worktreePath,worktreeBranch,cwd,agent,plan,currentMode,sessionTitle,coordinatorId,interruptedAt,supportsImages) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',[x.id,x.name,dbWindowKey,dbPane,x.task,x.model??null,x.effort??null,x.mode,x.status,x.dismissed?1:0,x.createdAt,x.updatedAt,x.startedAt??null,x.settledAt??null,x.summary??null,x.output??null,x.error??null,x.reportPath??null,JSON.stringify(x.filesModified),x.toolCount,x.tokens??null,x.contextPct??null,x.currentDoing??null,x.acpSessionId??null,x.executedModel??null,x.executedEffort??null,x.worktreePath??null,x.worktreeBranch??null,x.cwd,x.agent,x.plan?JSON.stringify(x.plan):null,x.currentMode??null,x.sessionTitle??null,x.coordinatorId??null,x.interruptedAt??null,x.supportsImages==null?null:+x.supportsImages])
   return x
  }
  updateWorker(id:string,p:Partial<WorkerRecord>){
@@ -228,7 +232,7 @@ CREATE INDEX IF NOT EXISTS dispatches_token ON dispatches(tokenHash) WHERE token
    x.pane=cur.pane;x.windowKey=cur.windowKey
    dbPane=dbWindowKey=coordinatorAddressPrefix+cur.coordinatorId
   }
-  this.db.run('UPDATE workers SET pane=?,windowKey=?,task=?,model=?,effort=?,mode=?,status=?,dismissed=?,createdAt=?,updatedAt=?,startedAt=?,settledAt=?,summary=?,output=?,error=?,reportPath=?,filesModified=?,toolCount=?,tokens=?,contextPct=?,currentDoing=?,acpSessionId=?,executedModel=?,executedEffort=?,worktreePath=?,worktreeBranch=?,cwd=?,agent=?,plan=?,currentMode=?,sessionTitle=?,interruptedAt=? WHERE id=?',[dbPane,dbWindowKey,x.task,x.model??null,x.effort??null,x.mode,x.status,x.dismissed?1:0,x.createdAt,x.updatedAt,x.startedAt??null,x.settledAt??null,x.summary??null,x.output??null,x.error??null,x.reportPath??null,JSON.stringify(x.filesModified),x.toolCount,x.tokens??null,x.contextPct??null,x.currentDoing??null,x.acpSessionId??null,x.executedModel??null,x.executedEffort??null,x.worktreePath??null,x.worktreeBranch??null,x.cwd,x.agent,x.plan?JSON.stringify(x.plan):null,x.currentMode??null,x.sessionTitle??null,x.interruptedAt??null,x.id])
+  this.db.run('UPDATE workers SET pane=?,windowKey=?,task=?,model=?,effort=?,mode=?,status=?,dismissed=?,createdAt=?,updatedAt=?,startedAt=?,settledAt=?,summary=?,output=?,error=?,reportPath=?,filesModified=?,toolCount=?,tokens=?,contextPct=?,currentDoing=?,acpSessionId=?,executedModel=?,executedEffort=?,worktreePath=?,worktreeBranch=?,cwd=?,agent=?,plan=?,currentMode=?,sessionTitle=?,interruptedAt=?,supportsImages=? WHERE id=?',[dbPane,dbWindowKey,x.task,x.model??null,x.effort??null,x.mode,x.status,x.dismissed?1:0,x.createdAt,x.updatedAt,x.startedAt??null,x.settledAt??null,x.summary??null,x.output??null,x.error??null,x.reportPath??null,JSON.stringify(x.filesModified),x.toolCount,x.tokens??null,x.contextPct??null,x.currentDoing??null,x.acpSessionId??null,x.executedModel??null,x.executedEffort??null,x.worktreePath??null,x.worktreeBranch??null,x.cwd,x.agent,x.plan?JSON.stringify(x.plan):null,x.currentMode??null,x.sessionTitle??null,x.interruptedAt??null,x.supportsImages==null?null:+x.supportsImages,x.id])
   return x
  }
  worker(id:string){const r=this.db.query<WorkerRow,[string]>('SELECT * FROM workers WHERE id=?').get(id);return r?this.rowWorker(r):undefined}
@@ -333,16 +337,18 @@ INSERT OR IGNORE INTO coordinators(id,provider)
    .map(d=>({...d,reported:!!d.reported,usage:d.usage?JSON.parse(d.usage):undefined}))
  }
  latestDispatchFor(workerId:string){return this.db.query<DispatchRecord,[string]>(`SELECT ${dispatchFields} FROM dispatches WHERE workerId=? ORDER BY createdAt DESC,rowid DESC LIMIT 1`).get(workerId)}
- enqueueWorkerMessage(workerId:string,task:string):QueuedWorkerMessage{
+ enqueueWorkerMessage(workerId:string,task:string,images?:WorkerImage[]):QueuedWorkerMessage{
   const message:QueuedWorkerMessage={id:rid('msg'),workerId,task,status:'queued',createdAt:now()}
-  this.db.run('INSERT INTO worker_messages (id,workerId,task,status,createdAt) VALUES (?,?,?,?,?)',[message.id,workerId,task,message.status,message.createdAt])
+  this.db.run('INSERT INTO worker_messages (id,workerId,task,status,createdAt,images) VALUES (?,?,?,?,?,?)',[message.id,workerId,task,message.status,message.createdAt,images?.length?JSON.stringify(images):null])
+  if(images?.length)message.images=images
   return message
  }
  hasPendingWorkerMessages(workerId:string){
   return this.db.query("SELECT 1 FROM worker_messages WHERE workerId=? AND status='queued' LIMIT 1").get(workerId)!==null
  }
- queuedWorkerMessages(workerId:string):QueuedWorkerMessage[]{
-  return this.db.query<QueuedWorkerMessage,[string]>("SELECT id,workerId,task,status,createdAt FROM worker_messages WHERE workerId=? AND status='queued' ORDER BY createdAt,rowid").all(workerId)
+ dispatchImages(dispatchId:string):WorkerImage[]|undefined{
+  const rows=this.db.query<{images:string},[string]>("SELECT images FROM worker_messages WHERE dispatchId=? AND status='delivered' AND images IS NOT NULL ORDER BY createdAt,rowid").all(dispatchId)
+  if(rows.length)return rows.flatMap(row=>JSON.parse(row.images))
  }
  workerDraft(coordinatorId:string,sessionKey:string,workerId:string){
   return this.db.query<{text:string},[string,string,string]>('SELECT text FROM worker_drafts WHERE coordinatorId=? AND sessionKey=? AND workerId=?').get(coordinatorId,sessionKey,workerId)?.text
@@ -363,9 +369,14 @@ INSERT OR IGNORE INTO coordinators(id,provider)
    "UPDATE worker_messages SET status='cancelled' WHERE workerId=? AND id=? AND status='queued' RETURNING id,workerId,task,status,createdAt"
   ).get(workerId,messageId)).immediate()
  }
- claimQueuedWorkerMessages(workerId:string,dispatchId:string):QueuedWorkerMessage[]{
+ queuedWorkerMessages(workerId:string,includeImages=true):QueuedWorkerMessage[]{
+  const fields=includeImages?',images':''
+  return this.db.query<Omit<QueuedWorkerMessage,'images'>&{images?:string|null},[string]>(`SELECT id,workerId,task,status,createdAt${fields} FROM worker_messages WHERE workerId=? AND status='queued' ORDER BY createdAt,rowid`).all(workerId)
+   .map(({images,...row})=>images?{...row,images:JSON.parse(images)}:row)
+ }
+ claimQueuedWorkerMessages(workerId:string,dispatchId:string,includeImages=true):QueuedWorkerMessage[]{
   return this.db.transaction(()=>{
-   const messages=this.queuedWorkerMessages(workerId),deliveredAt=now()
+   const messages=this.queuedWorkerMessages(workerId,includeImages),deliveredAt=now()
    this.db.run("UPDATE worker_messages SET status='delivered',deliveredAt=?,dispatchId=? WHERE workerId=? AND status='queued'",[deliveredAt,dispatchId,workerId])
    return messages.map(message=>({...message,status:'delivered' as const,deliveredAt,dispatchId}))
   }).immediate()

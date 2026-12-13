@@ -699,7 +699,10 @@ local function entry_actions(entry, binding)
 	local actions = {}
 	if entry.detached then
 		table.insert(actions, action("inspect", "Inspect"))
-		if owner.resumable then table.insert(actions, action("resume", "Resume")) end
+		if owner.resumable then
+			table.insert(actions, action("resume", "Resume"))
+			if owner.provider ~= "omp" then table.insert(actions, action("lineage", "Related forks")) end
+		end
 		if viewer then
 			table.insert(actions, action("takeover", "Take over"))
 		elseif binding and not binding.readOnly and binding.id ~= owner.id then
@@ -900,6 +903,25 @@ local function resume_session(data, cx)
 	local ok, pane = pcall(function() return cx.layout:new_tab({command = command, cwd = data.cwd}) end)
 	if not ok or not pane then cx:toast("error", "Could not open the resumed session", not ok and tostring(pane) or nil) end
 end
+local function pick_fork(b, scope, data)
+	local path = "/api/sessions/lineage?provider=" .. url_part(data.provider) .. "&sessionId=" .. url_part(data.sessionId)
+	broker_request(b, path, nil, function(result, cx)
+		if not focus_unchanged(scope, cx) then return end
+		local result_data = broker_result(result)
+		local items = {}
+		for _, edge in ipairs(result_data and result_data.edges or {}) do
+			local child = edge.parentSessionId == data.sessionId
+			local id = child and edge.childSessionId or edge.parentSessionId
+			table.insert(items, {label = (child and "Fork · " or "Parent · ") .. id, sessionId = id})
+		end
+		if #items == 0 then cx:toast("info", "No known provider forks"); return end
+		cx:pick({placeholder = "Resume related session", items = items}):next(function(choice, _, next_cx)
+			if choice and focus_unchanged(scope, next_cx) then
+				resume_session({sessionId = choice.sessionId, provider = data.provider, cwd = data.cwd}, next_cx)
+			end
+		end)
+	end, nil, 3000)
+end
 local function review_question(b, scope, input, data, cx)
 	if not focus_unchanged(scope, cx) then return end
 	if not text_value(data.questionId) or not text_value(data.question) then cx:toast("info", "No pending worker question"); return end
@@ -959,9 +981,11 @@ local function worker_action(ev, cx, scope)
 		end)
 	elseif ev.act == "review" then
 		widget_request(b, scope, input, cx, function(data, next_cx) review_question(b, scope, input, data, next_cx) end)
-	elseif ev.act == "resume" then
+	elseif ev.act == "resume" or ev.act == "lineage" then
+		input.action = "resume"
 		widget_request(b, scope, input, cx, function(data, next_cx)
-			if focus_unchanged(scope, next_cx) and widget.entries[ev.row] then resume_session(data, next_cx) end
+			if not focus_unchanged(scope, next_cx) or not widget.entries[ev.row] then return end
+			if ev.act == "lineage" then pick_fork(b, scope, data) else resume_session(data, next_cx) end
 		end)
 	else
 		local spec = ev.act == "dismiss" and entry.detached and {"Clear unread notifications for this coordinator?", "Clear unread"}

@@ -191,3 +191,132 @@ export function tspBlob(bytes:Uint8Array,mime:string,limit=65_536,chunkId?:strin
  }
  return out
 }
+
+type ReadNode={id:string;parentId:string;k:string;role?:string;chatPart?:string;blob?:string;path?:string;title?:string;status?:string;children:string[]}
+type PreviewNode={id:string;k:string;p?:Record<string,any>;c?:PreviewNode[]}
+type ReadEntry={path:string;loaded?:LoadedReadImage;pending:Promise<LoadedReadImage|undefined>}
+type Gallery={parent:string;before:string|null;node:PreviewNode}
+const pathKey=(path:string)=>process.platform==='win32'?resolve(path).toLowerCase():resolve(path)
+
+function previewItem(id:string,loaded:LoadedReadImage,kinds?:Set<string>):PreviewNode|undefined{
+ if(loaded.kind==='media'){
+  if(kinds&&!kinds.has('media'))return
+  return {id:id+'.media',k:'media',p:{role:'orch.read.media',path:loaded.path,max:{w:'36ch',h:'12lines'}}}
+ }
+ if(kinds&&!kinds.has('image'))return
+ const {name,path,width,height}=loaded
+ const picture={blob:loaded.id,w:width,h:height,alt:name}
+ const hovercard={k:'col',p:{role:'omp.reads.peek'},c:[
+  {k:'image',p:picture},
+  {k:'text',p:{text:`${name} · ${width}×${height}`,truncate:'middle'}},
+ ]}
+ return {id:id+'.pic',k:'image',p:{role:'omp.reads.image',...picture,title:path,path,hovercard},
+  c:[{id:id+'.name',k:'text',p:{text:name,truncate:'middle'}}]}
+}
+
+export class ReadGallery{
+ private entries=new Map<string,ReadEntry>()
+ private mounted=new Map<string,Gallery>()
+ private dirty=true
+ private hidden=false
+ invalidate(){this.dirty=true}
+ observe(id:string,path:string|undefined,load:typeof loadReadImagePreview,ready:(image:LoadedReadImage)=>void){
+  this.invalidate()
+  if(!path){this.entries.delete(id);return}
+  if(this.entries.get(id)?.path===path)return
+  const shared=[...this.entries.values()].find(e=>!e.loaded&&e.path===path)
+  const entry:ReadEntry={path,pending:shared?.pending??load(path)}
+  this.entries.set(id,entry)
+  void entry.pending.then(loaded=>{
+   if(this.entries.get(id)!==entry)return
+   if(!loaded){this.entries.delete(id);return}
+   this.invalidate()
+   entry.loaded=loaded
+   ready(loaded)
+  }).catch(()=>{if(this.entries.get(id)===entry)this.entries.delete(id)})
+ }
+ blob(id:string){
+  for(const {loaded} of this.entries.values())if(loaded?.kind==='blob'&&loaded.id===id)return loaded
+ }
+ forget(removed:Set<string>){
+  this.invalidate()
+  for(const id of removed)this.entries.delete(id)
+  for(const [key,gallery] of this.mounted)if(removed.has(gallery.parent))this.mounted.delete(key)
+ }
+ reset(){
+  this.entries.clear()
+  const ops=[...this.mounted.keys()].map(id=>['del',id])
+  this.mounted.clear()
+  return ops
+ }
+ sync(roots:Set<string>,nodes:Map<string,ReadNode>,cwd:string|undefined,hidden:boolean,
+  kinds:Set<string>|undefined,update:(ops:any[],before:PreviewNode,after:PreviewNode)=>void){
+  if(!this.dirty&&hidden===this.hidden||!this.entries.size&&!this.mounted.size)return []
+  this.hidden=hidden
+  this.dirty=false
+  const groups=new Map<string,{tools:ReadNode[];native:Set<string>}>()
+  let turn=''
+  const visit=(id:string,group:string,owner?:string)=>{
+   const node=nodes.get(id)
+   if(!node)return
+   if(node.role==='omp.turn'||node.chatPart==='turn')group=id
+   let bucket=groups.get(group)
+   if(!bucket)groups.set(group,bucket={tools:[],native:new Set()})
+   if(node.k==='image'||node.k==='media'){
+    if(owner)bucket.native.add(pathKey(owner))
+    if(node.blob)bucket.native.add(node.blob)
+    const source=node.path??node.title
+    const path=typeof source==='string'&&normalizeCandidatePath(source,cwd)
+    if(path)bucket.native.add(pathKey(path))
+   }
+   if(this.entries.has(id)&&!['error','failed','cancelled'].includes(node.status??''))bucket.tools.push(node)
+   const source=this.entries.get(id)?.path??owner
+   for(const child of node.children)visit(child,group,source)
+  }
+  for(const id of roots){
+   const node=nodes.get(id)
+   if(node?.role==='omp.user'||node?.chatPart==='prompt')turn=id
+   visit(id,turn||((node?.k==='col'&&!node.role)?id:''))
+  }
+  const next=new Map<string,Gallery>()
+  for(const [scope,{tools,native}] of groups){
+   const items:PreviewNode[]=[],files:PreviewNode[]=[],seen=new Set<string>()
+   for(const tool of tools){
+    const image=this.entries.get(tool.id)?.loaded
+    if(!image)continue
+    const key=pathKey(image.path)
+    if(native.has(key)||seen.has(key)||image.kind==='blob'&&native.has(image.id))continue
+    const id='orch.read.img.'+tool.id
+    const item=previewItem(id,image,kinds)
+    if(!item)continue
+    seen.add(key)
+    items.push(item)
+    files.push({id:id+'.file',k:'text',p:{text:image.name,title:image.path,path:image.path,truncate:'middle'}})
+   }
+   if(!items.length)continue
+   const anchor=tools[0],parent=anchor.parentId
+   const siblings=parent==='main'?[...roots]:nodes.get(parent)?.children??[]
+   const before=siblings[siblings.indexOf(anchor.id)+1]??null
+   const id='orch.read.img.'+anchor.id
+   const images={id,k:'row',p:{role:'omp.reads.images',wrap:true,hidden},c:items}
+   const root=nodes.get(scope)
+   const standalone=tools.length===1&&!root?.role&&!root?.chatPart
+   const node=standalone?images:{id:id+'.gallery',k:'col',p:{role:'omp.reads',hidden},c:[
+    images,{id:id+'.files',k:'row',p:{role:'omp.reads.files',wrap:true},c:files},
+   ]}
+   next.set(node.id,{node,parent,before})
+  }
+  const ops:any[]=[]
+  for(const key of this.mounted.keys())if(!next.has(key))ops.push(['del',key])
+  for(const [id,{node,parent,before}] of next){
+   const previous=this.mounted.get(id)
+   if(!previous)ops.push(['add',id,parent,before,node])
+   else{
+    if(previous.parent!==parent||previous.before!==before)ops.push(['move',id,parent,before])
+    update(ops,previous.node,node)
+   }
+  }
+  this.mounted=next
+  return ops
+ }
+}

@@ -166,5 +166,5 @@ export async function runCopilotAcpBridge(command:string[],opts:CopilotBridgeOpt
   copilotModeMiddleware(),
   ...(opts.middleware??[]),
  ]
- return runAcpGateway(command,{...opts,env,middleware})
+ return runAcpGateway(command,{...opts,provider:'copilot',env,middleware})
 }
