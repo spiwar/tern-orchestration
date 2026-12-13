@@ -238,3 +238,55 @@ for(const sessionId of [first.sessionId,'']){
   expect(s.pendingWakesForPane(unrelated.pane)).toMatchObject([{id:saved.id}])
  })
 }
+
+test('ephemeral leases compute live worker and wake routes without bulk DB pane rewrites',()=>{
+ dir=mkdtempSync(join(tmpdir(),'orch-ephemeral-route-'))
+ const path=join(dir,'orch.sqlite')
+ const {s,coordinators}=setup(path)
+ const owner=coordinators.attach(first)
+ const worker=s.createWorker({...first,coordinatorId:owner.id,task:'canonical worker'})
+ const wake=s.wake({...first,workerId:worker.id,kind:'wake_coordinator',text:'canonical wake'})
+ const legacyWorker=s.createWorker({pane:'legacy-pane',windowKey:'legacy-win',task:'legacy worker',cwd:'.'})
+ const legacyWake=s.wake({pane:'legacy-pane',windowKey:'legacy-win',workerId:legacyWorker.id,kind:'wake_coordinator',text:'legacy wake'})
+
+ const canonicalAddress=`@coordinator:${owner.id}`
+ expect(s.db.query<{pane:string;windowKey:string},[string]>('SELECT pane,windowKey FROM workers WHERE id=?').get(worker.id)).toEqual({pane:canonicalAddress,windowKey:canonicalAddress})
+ expect(s.db.query<{pane:string;windowKey:string},[string]>('SELECT pane,windowKey FROM wakes WHERE id=?').get(wake.id)).toEqual({pane:canonicalAddress,windowKey:canonicalAddress})
+ expect(s.worker(worker.id)).toMatchObject({pane:first.pane,windowKey:first.windowKey,coordinatorId:owner.id})
+ expect(s.pendingWakes(first.windowKey)).toMatchObject([{id:wake.id,pane:first.pane,windowKey:first.windowKey}])
+ expect(s.pendingWakesForPane(first.pane)).toMatchObject([{id:wake.id,pane:first.pane,windowKey:first.windowKey}])
+
+ const movedWindow=coordinators.attach({...first,windowKey:'window-moved'})
+ expect(movedWindow.generation).toBe(owner.generation)
+ expect(s.worker(worker.id)).toMatchObject({pane:first.pane,windowKey:'window-moved'})
+ expect(s.pendingWakes(first.windowKey)).toEqual([])
+ expect(s.pendingWakes('window-moved')).toMatchObject([{id:wake.id,pane:first.pane,windowKey:'window-moved'}])
+ expect(s.db.query<{pane:string;windowKey:string},[string]>('SELECT pane,windowKey FROM workers WHERE id=?').get(worker.id)).toEqual({pane:canonicalAddress,windowKey:canonicalAddress})
+ expect(s.db.query<{pane:string;windowKey:string},[string]>('SELECT pane,windowKey FROM wakes WHERE id=?').get(wake.id)).toEqual({pane:canonicalAddress,windowKey:canonicalAddress})
+
+ expect(coordinators.detach(movedWindow)).toBe(true)
+ expect(s.worker(worker.id)).toMatchObject({pane:canonicalAddress,windowKey:canonicalAddress})
+ expect(s.workers(first.pane)).toEqual([])
+ expect(s.pendingWakes('window-moved')).toEqual([])
+
+ const reopened=coordinators.attach(second)
+ expect(s.worker(worker.id)).toMatchObject({pane:second.pane,windowKey:second.windowKey})
+ expect(s.workers(second.pane)).toMatchObject([{id:worker.id,pane:second.pane,windowKey:second.windowKey}])
+ expect(s.pendingWakes(second.windowKey)).toMatchObject([{id:wake.id,pane:second.pane,windowKey:second.windowKey}])
+ expect(s.acknowledgeWake(wake.id,'delivered',first.pane,first.windowKey,owner.id)).toBe(false)
+ expect(s.acknowledgeWake(wake.id,'delivered',second.pane,second.windowKey,owner.id)).toBe(true)
+ expect(s.pendingWakesForCoordinator(owner.id)).toEqual([])
+
+ expect(s.workers('legacy-pane')).toMatchObject([{id:legacyWorker.id,pane:'legacy-pane',windowKey:'legacy-win'}])
+ expect(s.pendingWakes('legacy-win')).toMatchObject([{id:legacyWake.id,pane:'legacy-pane',windowKey:'legacy-win'}])
+ expect(s.acknowledgeWake(legacyWake.id,'delivered','legacy-pane','legacy-win')).toBe(true)
+
+ const leaseTables=s.db.query<{name:string},[]>("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('coordinator_bindings','coordinator_connections','coordinator_displaced')").all()
+ expect(leaseTables).toEqual([])
+ s.close();store=undefined
+
+ const restarted=setup(path)
+ expect(restarted.coordinators.bindings()).toEqual([])
+ expect(restarted.coordinators.current(second.pane)).toBeUndefined()
+ expect(restarted.s.worker(worker.id)).toMatchObject({id:worker.id,coordinatorId:owner.id,pane:canonicalAddress,windowKey:canonicalAddress})
+})

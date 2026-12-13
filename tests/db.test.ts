@@ -179,3 +179,37 @@ test('restart retires typed notices for unanswerable questions regardless of wor
   expect(s.db.query('SELECT id,status FROM wakes ORDER BY rowid').all()).toEqual([{id:kept.id,status:'pending'},{id:retired.id,status:'cancelled'}])
  }finally{s.close()}
 })
+
+test('opening a legacy database drops old binding tables, preserves generation floor, and adds handoff state/error columns',()=>{
+ const dir=mkdtempSync(join(tmpdir(),'orch-db-legacy-'))
+ const path=join(dir,'orch.sqlite')
+ const raw=new Database(path)
+ try{
+  raw.exec(`CREATE TABLE coordinators(id TEXT PRIMARY KEY,provider TEXT NOT NULL,sessionId TEXT,launchConnection TEXT,cwd TEXT,generation INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE coordinator_bindings(generation INTEGER PRIMARY KEY AUTOINCREMENT,coordinatorId TEXT NOT NULL,pane TEXT NOT NULL UNIQUE,windowKey TEXT NOT NULL,connection TEXT NOT NULL,readOnly INTEGER NOT NULL);
+CREATE TABLE coordinator_connections(pane TEXT NOT NULL,connection TEXT NOT NULL,retired INTEGER NOT NULL,PRIMARY KEY(pane,connection));
+CREATE TABLE coordinator_displaced(pane TEXT NOT NULL,connection TEXT NOT NULL,coordinatorId TEXT NOT NULL,PRIMARY KEY(pane,connection,coordinatorId));
+CREATE TABLE handoffs(id TEXT PRIMARY KEY,sourcePane TEXT,sourceWindowKey TEXT,sourceAgent TEXT,targetPane TEXT,targetWindowKey TEXT,targetAgent TEXT,targetModel TEXT,targetEffort TEXT,targetMode TEXT,placement TEXT,cwd TEXT,brief TEXT,nextStep TEXT,transcriptPath TEXT,turnsIncluded INTEGER,turnsOmitted INTEGER,totalTurns INTEGER,workersTransferred TEXT,parentHandoffId TEXT,createdAt INTEGER);
+INSERT INTO coordinators(id,provider,sessionId,generation) VALUES ('coord_old','codex','sess-old',11);
+INSERT INTO coordinator_bindings(generation,coordinatorId,pane,windowKey,connection,readOnly) VALUES (17,'coord_old','pane-old','win-old','conn-old',1);
+INSERT INTO coordinator_connections VALUES ('pane-old','conn-old',0);
+INSERT INTO coordinator_displaced VALUES ('pane-old','conn-old','coord_old');
+INSERT INTO handoffs(id,sourcePane,sourceWindowKey,targetAgent,placement,cwd,transcriptPath,turnsIncluded,turnsOmitted,totalTurns,workersTransferred,createdAt) VALUES ('h_old','pane-old','win-old','claude','tab','.','/tmp/t.md',1,0,1,'[]',100);`)
+  raw.close()
+
+  const s=new Store(path)
+  try{
+   const dropped=s.db.query<{name:string},[]>("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('coordinator_bindings','coordinator_connections','coordinator_displaced')").all()
+   expect(dropped).toEqual([])
+   const cols=s.db.query<{name:string},[]>('PRAGMA table_info(handoffs)').all().map(c=>c.name)
+   expect(cols).toEqual(expect.arrayContaining(['state','error']))
+   expect(s.handoff('h_old')).toMatchObject({id:'h_old',state:undefined,error:undefined})
+   const coords=new Coordinators(s)
+   expect(coords.current('pane-old')).toBeUndefined()
+   expect(coords.bindings()).toEqual([])
+   const reattached=coords.attach({pane:'pane-new',windowKey:'win-new',connection:'conn-new',provider:'codex',sessionId:'sess-old'})
+   expect(reattached.id).toBe('coord_old')
+   expect(reattached.generation).toBeGreaterThan(17)
+  }finally{s.close()}
+ }finally{rmSync(dir,{recursive:true,force:true})}
+})

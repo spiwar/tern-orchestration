@@ -1,9 +1,9 @@
 import type {Broker} from './broker'
 import type {Coordinators} from './coordinators'
 import {questionMail,questionSuffix,type WakeRow} from './db'
-import {now,type CoordinatorBinding,type WakeRecord} from './types'
+import {normalizePermissionMode,now,type CoordinatorBinding,type NormalizedPermissionMode,type WakeRecord} from './types'
 
-type Attachment=Parameters<Coordinators['attach']>[0]
+type Attachment=Parameters<Coordinators['attach']>[0]&{mode?:NormalizedPermissionMode}
 type Actor={pane:string;connection:string;generation?:number}
 type StreamKind='tray'|'omp'
 type Streams={connection:string;tray:number;omp:number;timer?:ReturnType<typeof setTimeout>}
@@ -42,10 +42,11 @@ export class SessionRouter{
   }
   const binding=coordinators.attach(input)
   if(incumbent?.connection&&incumbent.pane!==binding.pane)this.changed(incumbent,coordinators.current(incumbent.pane))
-  if(previous?.generation!==binding.generation||previous.windowKey!==binding.windowKey){
-   this.changed(previous,binding)
-   if(!binding.readOnly)this.redrive(binding)
-  }else if(previous?.cwd!==binding.cwd)this.b.emitTray(binding.pane)
+  const routeChanged=previous?.generation!==binding.generation||previous.windowKey!==binding.windowKey
+  if(routeChanged)this.changed(previous,binding)
+  else if(previous?.cwd!==binding.cwd)this.b.emitTray(binding.pane)
+  if(input.mode&&!binding.readOnly)this.b.paneModes.set(binding.pane,input.mode)
+  if(routeChanged&&!binding.readOnly)this.redrive(binding)
   this.targets.get(binding.pane)?.(binding)
   return binding
  }
@@ -59,8 +60,14 @@ export class SessionRouter{
    if(brief)throw new Error('coordinator has no work left to attach')
    return moved.workerIds
   }
+  this.notifyTransfer(source,target,moved,brief)
+  return moved.workerIds
+ }
+
+ notifyTransfer(source:CoordinatorBinding|undefined,target:CoordinatorBinding,moved:{workerIds:string[];wakes:WakeRow[]},brief=false){
+  if(!moved.workerIds.length&&!moved.wakes.length)return
   if(source?.connection)for(const wake of moved.wakes)this.cancel(source,wake.id)
-  for(const binding of [...this.viewers(sourceId),...this.viewers(targetId)])this.b.emitTray(binding.pane)
+  for(const binding of [...(source?this.viewers(source.id):[]),...this.viewers(target.id)])this.b.emitTray(binding.pane)
   this.redrive(target,new Set(moved.workerIds),moved.wakes)
   if(brief&&moved.workerIds.length){
    const count=moved.workerIds.length
@@ -71,7 +78,6 @@ export class SessionRouter{
    const more=count>preview.length?`\n… and ${count-preview.length} more.`:''
    this.b.queueWake(target.pane,'wake_coordinator',`Attached ${count} worker${count===1?'':'s'}:\n${preview.join('\n')}${more}\nUse list_agents to see current work.`,moved.workerIds[0])
   }
-  return moved.workerIds
  }
 
  detach(input:{pane:string;connection:string;generation:number}):boolean{
@@ -110,7 +116,8 @@ export class SessionRouter{
     if(!binding)throw new RouteError('pane and connection are required',400)
     return Response.json(binding)
    }
-   if(req.method==='POST'&&(path==='/api/coordinators/attach'||path==='/api/coordinators/detach'||path==='/api/coordinators/validate')){
+   const registering=path==='/api/coordinators/attach'||path==='/api/coordinators/register'
+   if(req.method==='POST'&&(registering||path==='/api/coordinators/detach'||path==='/api/coordinators/validate')){
     const input=await req.json().catch(()=>null)
     if(!input||typeof input!=='object'||Array.isArray(input))throw new RouteError('expected a JSON object',400)
     const pane=field(input.pane,'pane')
@@ -129,6 +136,11 @@ export class SessionRouter{
     const provider=field(input.provider,'provider'),windowKey=field(input.windowKey,'windowKey',true)
     const sessionId=input.sessionId===undefined?undefined:field(input.sessionId,'sessionId',true)
     const cwd=input.cwd===undefined?undefined:field(input.cwd,'cwd',true)
+    let mode:NormalizedPermissionMode|undefined
+    if(input.mode!==undefined){
+     mode=normalizePermissionMode(input.mode)
+     if(!mode)throw new RouteError('invalid permission mode',400)
+    }
     const stamp=req.headers.get('x-tern-generation')
     if(stamp!==null)this.actor({pane,connection,generation:generation(/^\d+$/.test(stamp)?Number(stamp):NaN)},false)
     if(input.provisionalOnly!==undefined&&input.provisionalOnly!==false){
@@ -136,10 +148,11 @@ export class SessionRouter{
      const existing=this.b.coordinators.current(pane)
      if(existing){
       if(existing.connection!==connection)throw new RouteError('stale coordinator attachment',409)
+      if(mode&&!existing.readOnly)this.b.paneModes.set(existing.pane,mode)
       return Response.json(existing)
      }
     }
-    return Response.json(this.attach({pane,connection,provider,windowKey,sessionId,cwd}))
+    return Response.json(this.attach({pane,connection,provider,windowKey,sessionId,cwd,mode}))
    }
    return Response.json({error:'not found'},{status:404})
   }catch(error){
@@ -175,13 +188,12 @@ export class SessionRouter{
  }
 
  viewers(coordinatorId:string):CoordinatorBinding[]{
-  return this.b.store.db.query<{pane:string},[string]>('SELECT pane FROM coordinator_bindings WHERE coordinatorId=? ORDER BY readOnly,generation').all(coordinatorId)
-   .map(({pane})=>this.b.coordinators.current(pane)!)
+  return this.b.coordinators.bindingsFor(coordinatorId)
  }
 
  wake(wake:WakeRecord):void{
   if(this.closed||!wake.coordinatorId)return
-  const pending=this.b.store.db.query<WakeRecord,[string]>("SELECT * FROM wakes WHERE id=? AND status='pending'").get(wake.id)
+  const pending=this.b.store.pendingWake(wake.id)
   if(!pending?.coordinatorId)return
   const active=this.b.coordinators.byId(pending.coordinatorId)
   if(active?.connection)this.deliver(active,pending)
@@ -297,7 +309,7 @@ export class SessionRouter{
    if(!this.streams.get(binding.pane)?.omp||!this.b.ompSubs.get(binding.pane)?.size)return
   }else if(!this.b.winSubs.get(binding.windowKey)?.size)return
   this.note(binding,wake.id)
-  const stamped={...wake,generation:binding.generation}
+  const stamped={...wake,pane:binding.pane,windowKey:binding.windowKey,generation:binding.generation}
   if(direct){
    const worker=wake.workerId?this.b.store.worker(wake.workerId):undefined
    this.b.emitMap(this.b.ompSubs,binding.pane,{type:'wake_coordinator',wake:stamped,worker:worker&&{

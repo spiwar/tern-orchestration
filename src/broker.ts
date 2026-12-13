@@ -1207,7 +1207,7 @@ export class Broker implements RuntimeHooks{
    placement,cwd,brief:input.brief,nextStep:input.next_step,
    transcriptPath:packet.transcriptPath,turnsIncluded:packet.turnsIncluded,
    turnsOmitted:packet.turnsOmitted,totalTurns:packet.totalTurns,
-   workersTransferred:[],parentHandoffId:packet.parentHandoffId,createdAt:now(),
+   workersTransferred:[],parentHandoffId:packet.parentHandoffId,state:'prepared',createdAt:now(),
   })
   const receipt:HandoffReceipt={
    handoff_id:handoffId,launched:false,agent:target.id,model,effort:input.effort,placement,
@@ -1218,63 +1218,92 @@ export class Broker implements RuntimeHooks{
    if(key)this.store.putIdempotent(key,receipt)
    return receipt
   }
-  const startedAfter=this.store.db.query<{rowid:number},[]>('SELECT COALESCE(MAX(rowid),0) AS rowid FROM coordinator_connections').get()!.rowid
-  const {promise,resolve}=Promise.withResolvers<HandoffLaunch>()
-  const settle=(result:HandoffLaunch)=>{
-   clearTimeout(timer);this.timers.delete(timer);this.handoffLaunches.delete(handoffId);resolve(result)
-  }
-  const cancel=()=>settle({ok:false,error:'handoff request cancelled'})
-  const timer=setTimeout(()=>settle({ok:false,error:'window launch timed out'}),10000)
-  this.timers.add(timer)
-  this.handoffLaunches.set(handoffId,settle)
-  signal?.addEventListener('abort',cancel,{once:true})
-  launch({
-   type:'launch_handoff',requestId:handoffId,
-   handoff:{id:handoffId,sourcePane,cwd,agent:target.id,model,effort:input.effort,mode,placement,prompt:packet.prompt},
-  })
-  const launched=await promise.finally(()=>signal?.removeEventListener('abort',cancel))
-  this.checkHandoffSource(sourcePane,source,signal)
-  const targetPane=launched.targetPane
-  if(!launched.ok||!targetPane)throw new Error(launched.error||'failed to launch handoff target')
-  if(sourcePane===targetPane)throw new RequestError('handoff target must be a new pane',409)
-  let targetWindowKey=launched.targetWindowKey??sourceWindowKey
-  let destination:CoordinatorBinding|undefined
-  if(source){
-   destination=await this.sessions.waitForTarget(targetPane,target.id)
-   this.checkHandoffSource(sourcePane,source,signal)
-   destination=this.requireBinding(destination)
-   const registrations=this.store.db.query<{connection:string},[string,number]>('SELECT connection FROM coordinator_connections WHERE pane=? AND rowid>?').all(targetPane,startedAfter)
-   if(destination.id===source.id||registrations.length!==1||registrations[0].connection!==destination.connection||
-    (launched.connection!==undefined&&launched.connection!==destination.connection)||
-    (launched.targetWindowKey!==undefined&&launched.targetWindowKey!==destination.windowKey))
-    throw new RequestError('handoff target does not match the launched coordinator',409)
-   const opened=workspaceDirectory(destination.cwd)
-   if(!opened||opened!==cwd&&realpathSync.native(opened)!==realpathSync.native(cwd))
-    throw new RequestError(`Handoff opened in ${destination.cwd||'an unknown folder'} instead of ${cwd}. Workers were not transferred.`,409)
-   targetWindowKey=destination.windowKey
-  }else if(this.coordinators.current(targetPane))throw new RequestError('legacy handoff cannot target a managed pane',409)
-  if(target.id!=='omp'&&mode&&!this.paneModes.has(targetPane))this.paneModes.set(targetPane,target.id==='copilot'&&mode==='read-only'?'ask':mode)
-  let workersTransferred:string[]=[]
-  if(transferWorkers&&sourcePane){
-   if(source&&destination)workersTransferred=this.transferOwnership(source.id,destination.id,false,selected)
-   else{
-    const moved=this.store.transferPaneWorkers(sourcePane,targetPane,targetWindowKey,selected)
-    workersTransferred=moved.workerIds
-    for(const wake of moved.wakes){
-     const cancel={type:'cancel_wake',wake:{id:wake.id,pane:sourcePane}}
-     this.emitMap(this.winSubs,wake.windowKey,cancel)
-     this.emitMap(this.ompSubs,sourcePane,cancel)
-     const targetWake={...wake,pane:targetPane,windowKey:targetWindowKey,coordinatorId:undefined}
-     if(!this.emitOmpWake(targetWake))this.emitMap(this.winSubs,targetWindowKey,{type:wake.kind,wake:targetWake})
-    }
-    this.emitTray(sourcePane)
-    this.emitTray(targetPane)
+  let committed=false
+  try{
+   this.store.updateHandoffState(handoffId,'launching')
+   const startedAfter=this.coordinators.connectionSeq()
+   const {promise,resolve}=Promise.withResolvers<HandoffLaunch>()
+   const settle=(result:HandoffLaunch)=>{
+    clearTimeout(timer);this.timers.delete(timer);this.handoffLaunches.delete(handoffId);resolve(result)
    }
+   const cancel=()=>settle({ok:false,error:'handoff request cancelled'})
+   const timer=setTimeout(()=>settle({ok:false,error:'window launch timed out'}),10000)
+   this.timers.add(timer)
+   this.handoffLaunches.set(handoffId,settle)
+   signal?.addEventListener('abort',cancel,{once:true})
+   launch({
+    type:'launch_handoff',requestId:handoffId,
+    handoff:{id:handoffId,sourcePane,cwd,agent:target.id,model,effort:input.effort,mode,placement,prompt:packet.prompt},
+   })
+   const launched=await promise.finally(()=>signal?.removeEventListener('abort',cancel))
+   this.checkHandoffSource(sourcePane,source,signal)
+   const targetPane=launched.targetPane
+   if(!launched.ok||!targetPane)throw new Error(launched.error||'failed to launch handoff target')
+   if(sourcePane===targetPane)throw new RequestError('handoff target must be a new pane',409)
+   let targetWindowKey=launched.targetWindowKey??sourceWindowKey
+   let destination:CoordinatorBinding|undefined
+   if(source){
+    destination=await this.sessions.waitForTarget(targetPane,target.id)
+    this.checkHandoffSource(sourcePane,source,signal)
+    destination=this.requireBinding(destination)
+    const registrations=this.coordinators.connectionsSince(targetPane,startedAfter)
+    if(destination.id===source.id||registrations.length!==1||registrations[0]!==destination.connection||
+     (launched.connection!==undefined&&launched.connection!==destination.connection)||
+     (launched.targetWindowKey!==undefined&&launched.targetWindowKey!==destination.windowKey))
+     throw new RequestError('handoff target does not match the launched coordinator',409)
+    const opened=workspaceDirectory(destination.cwd)
+    if(!opened||opened!==cwd&&realpathSync.native(opened)!==realpathSync.native(cwd))
+     throw new RequestError(`Handoff opened in ${destination.cwd||'an unknown folder'} instead of ${cwd}. Workers were not transferred.`,409)
+    targetWindowKey=destination.windowKey
+   }else if(this.coordinators.current(targetPane))throw new RequestError('legacy handoff cannot target a managed pane',409)
+   this.store.updateHandoffState(handoffId,'verified',{targetPane,targetWindowKey,targetCoordinatorId:destination?.id})
+   if(target.id!=='omp'&&mode&&!this.paneModes.has(targetPane))this.paneModes.set(targetPane,target.id==='copilot'&&mode==='read-only'?'ask':mode)
+   let workersTransferred:string[]=[]
+   if(transferWorkers&&sourcePane){
+    if(source&&destination){
+     const moved=this.store.db.transaction(()=>{
+      const moved=this.coordinators.transferInTx(source.id,destination.id,selected)
+      this.store.updateHandoffState(handoffId,'committed',{targetPane,targetWindowKey,workersTransferred:moved.workerIds,targetCoordinatorId:destination.id})
+      return moved
+     }).immediate()
+     committed=true
+     workersTransferred=moved.workerIds
+     this.sessions.notifyTransfer(source,destination,moved)
+    }else{
+     const moved=this.store.db.transaction(()=>{
+      const moved=this.store.transferPaneWorkersInTx(sourcePane,targetPane,targetWindowKey,selected)
+      this.store.updateHandoffState(handoffId,'committed',{targetPane,targetWindowKey,workersTransferred:moved.workerIds})
+      return moved
+     }).immediate()
+     committed=true
+     workersTransferred=moved.workerIds
+     for(const wake of moved.wakes){
+      const cancel={type:'cancel_wake',wake:{id:wake.id,pane:sourcePane}}
+      this.emitMap(this.winSubs,wake.windowKey,cancel)
+      this.emitMap(this.ompSubs,sourcePane,cancel)
+      const targetWake={...wake,pane:targetPane,windowKey:targetWindowKey,coordinatorId:undefined}
+      if(!this.emitOmpWake(targetWake))this.emitMap(this.winSubs,targetWindowKey,{type:wake.kind,wake:targetWake})
+     }
+     this.emitTray(sourcePane)
+     this.emitTray(targetPane)
+    }
+   }else{
+    this.store.updateHandoffState(handoffId,'committed',{targetPane,targetWindowKey,workersTransferred:[],targetCoordinatorId:destination?.id})
+    committed=true
+   }
+   const complete={...receipt,launched:true,source_pane:sourcePane||undefined,target_pane:targetPane,workers_transferred:workersTransferred}
+   this.store.db.transaction(()=>{
+    this.store.updateHandoffState(handoffId,'delivered',{targetPane,targetWindowKey,workersTransferred,targetCoordinatorId:destination?.id,error:null})
+    if(key)this.store.putIdempotent(key,complete)
+   }).immediate()
+   return complete
+  }catch(error){
+   if(!committed){
+    const message=error instanceof Error?error.message:String(error)
+    this.store.updateHandoffState(handoffId,'failed',{error:message,workersTransferred:[]})
+   }
+   throw error
   }
-  this.store.updateHandoffTarget(handoffId,targetPane,targetWindowKey,workersTransferred,destination?.id)
-  const complete={...receipt,launched:true,source_pane:sourcePane||undefined,target_pane:targetPane,workers_transferred:workersTransferred}
-  if(key)this.store.putIdempotent(key,complete)
-  return complete
  }
  readHandoff(id:string,offset=0){
   const h=this.store.handoff(id)

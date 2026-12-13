@@ -472,3 +472,95 @@ test('handoff options remember recent models and their efforts across handoffs a
   agy:'provider:google-antigravity','handoff-test':'provider:handoff-test'
  })
 })
+
+test('2PC handoff persists prepared -> launching -> verified -> committed -> delivered in strict order',async()=>{
+ const b=await setup()
+ const source=b.sessions.attach({pane:'pane-2pc-src',windowKey:'win-2pc',connection:'conn-2pc-src',provider:'codex',sessionId:'sess-2pc-src',cwd:dir})
+ const {worker_id}=await b.delegate({task:'2pc worker',pane:source.pane,window_key:source.windowKey,cwd:dir},source)
+ const wake=b.store.wake({pane:source.pane,windowKey:source.windowKey,workerId:worker_id,kind:'wake_coordinator',text:'2pc pending mail'})
+ const transitions:Array<{state:string;owner:string|undefined;transferred:string[]}>=[]
+ const originalCreate=b.store.createHandoff.bind(b.store)
+ b.store.createHandoff=(record)=>{
+  const saved=originalCreate(record)
+  transitions.push({state:saved.state??'',owner:b.store.worker(worker_id)?.coordinatorId,transferred:saved.workersTransferred})
+  return saved
+ }
+ const originalUpdate=b.store.updateHandoffState.bind(b.store)
+ b.store.updateHandoffState=(id,state,patch)=>{
+  const saved=originalUpdate(id,state,patch)
+  transitions.push({state,owner:b.store.worker(worker_id)?.coordinatorId,transferred:saved?.workersTransferred??[]})
+  return saved
+ }
+
+ const next=await subscribe(b,'/window/stream?windowKey=win-2pc')
+ const handoffPromise=fetch(b.url+'/api/handoff',{
+  method:'POST',
+  headers:{authorization:`Bearer ${b.token}`,'content-type':'application/json','x-tern-pane':source.pane,'x-tern-connection':source.connection,'x-tern-generation':String(source.generation)},
+  body:JSON.stringify({agent:'handoff-test',pane:source.pane,window_key:source.windowKey,cwd:dir,transcript:[{role:'user',text:'continue'}]}),
+ })
+ const launch=await next('launch_handoff')
+ expect((await request(b,`/api/handoffs/${launch.requestId}/launched`,{
+  request_id:launch.requestId,ok:true,target_pane:'pane-2pc-dst',window_key:'win-2pc',target_connection:'conn-2pc-dst',
+ })).ok).toBe(true)
+ const target=b.sessions.attach({pane:'pane-2pc-dst',windowKey:'win-2pc',connection:'conn-2pc-dst',provider:'handoff-test',sessionId:'sess-2pc-dst',cwd:dir})
+ const res=await handoffPromise
+ expect(res.ok).toBe(true)
+ const body=await res.json() as {handoff_id:string;workers_transferred:string[]}
+ expect(body.workers_transferred).toEqual([worker_id])
+ expect(transitions.map(t=>t.state)).toEqual(['prepared','launching','verified','committed','delivered'])
+ expect(transitions[2]).toEqual({state:'verified',owner:source.id,transferred:[]})
+ expect(transitions[3]).toEqual({state:'committed',owner:target.id,transferred:[worker_id]})
+ expect(b.store.handoff(body.handoff_id)).toMatchObject({
+  id:body.handoff_id,state:'delivered',error:undefined,targetPane:target.pane,targetCoordinatorId:target.id,workersTransferred:[worker_id],
+ })
+ expect(b.store.pendingWakesForCoordinator(target.id)).toMatchObject([{id:wake.id,pane:target.pane}])
+ expect(b.store.pendingWakesForCoordinator(source.id)).toEqual([])
+})
+
+test('2PC handoff isolates launch failure and verification failure with failed state and zero worker or wake transfers',async()=>{
+ const b=await setup()
+ const source=b.sessions.attach({pane:'pane-fail-src',windowKey:'win-fail',connection:'conn-fail-src',provider:'codex',sessionId:'sess-fail-src',cwd:dir})
+ const {worker_id}=await b.delegate({task:'must stay put',pane:source.pane,window_key:source.windowKey,cwd:dir},source)
+ const wake=b.store.wake({pane:source.pane,windowKey:source.windowKey,workerId:worker_id,kind:'wake_coordinator',text:'must remain with source'})
+ const next=await subscribe(b,'/window/stream?windowKey=win-fail')
+ const headers={authorization:`Bearer ${b.token}`,'content-type':'application/json','x-tern-pane':source.pane,'x-tern-connection':source.connection,'x-tern-generation':String(source.generation)}
+
+ const launchFailPromise=fetch(b.url+'/api/handoff',{
+  method:'POST',headers,
+  body:JSON.stringify({agent:'handoff-test',pane:source.pane,window_key:source.windowKey,cwd:dir,transcript:[{role:'user',text:'try 1'}]}),
+ })
+ const firstLaunch=await next('launch_handoff')
+ expect((await request(b,`/api/handoffs/${firstLaunch.requestId}/launched`,{
+  request_id:firstLaunch.requestId,ok:false,error:'spawn denied',
+ })).ok).toBe(true)
+ const firstRes=await launchFailPromise
+ expect(firstRes.status).toBe(400)
+ expect(b.store.handoff(firstLaunch.requestId)).toMatchObject({
+  id:firstLaunch.requestId,state:'failed',error:'spawn denied',workersTransferred:[],
+ })
+ expect(b.store.worker(worker_id)?.coordinatorId).toBe(source.id)
+ expect(b.store.pendingWakesForCoordinator(source.id)).toMatchObject([{id:wake.id}])
+
+ const wrongDir=mkdtempSync(join(tmpdir(),'orch-handoff-wrong-cwd-'))
+ try{
+  const verifyFailPromise=fetch(b.url+'/api/handoff',{
+   method:'POST',headers,
+   body:JSON.stringify({agent:'handoff-test',pane:source.pane,window_key:source.windowKey,cwd:dir,transcript:[{role:'user',text:'try 2'}]}),
+  })
+  const secondLaunch=await next('launch_handoff')
+  expect((await request(b,`/api/handoffs/${secondLaunch.requestId}/launched`,{
+   request_id:secondLaunch.requestId,ok:true,target_pane:'pane-fail-dst',window_key:'win-fail',target_connection:'conn-fail-dst',
+  })).ok).toBe(true)
+  const wrongTarget=b.sessions.attach({pane:'pane-fail-dst',windowKey:'win-fail',connection:'conn-fail-dst',provider:'handoff-test',sessionId:'sess-fail-dst',cwd:wrongDir})
+  const secondRes=await verifyFailPromise
+  expect(secondRes.status).toBe(409)
+  expect(b.store.handoff(secondLaunch.requestId)).toMatchObject({
+   id:secondLaunch.requestId,state:'failed',workersTransferred:[],
+  })
+  expect(b.store.handoff(secondLaunch.requestId)?.error).toContain('Workers were not transferred')
+  expect(b.store.worker(worker_id)?.coordinatorId).toBe(source.id)
+  expect(b.store.workersForCoordinator(wrongTarget.id)).toEqual([])
+  expect(b.store.pendingWakesForCoordinator(source.id)).toMatchObject([{id:wake.id}])
+  expect(b.store.pendingWakesForCoordinator(wrongTarget.id)).toEqual([])
+ }finally{rmSync(wrongDir,{recursive:true,force:true})}
+})

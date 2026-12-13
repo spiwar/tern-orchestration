@@ -1,5 +1,5 @@
 import {setTimeout as sleep} from 'node:timers/promises'
-import type {CoordinatorBinding,TrayWorkerSnapshot} from './types'
+import {normalizePermissionMode,type CoordinatorBinding,type NormalizedPermissionMode,type PermissionMode,type TrayWorkerSnapshot} from './types'
 
 type Route={pane:string;windowKey:string;connection:string;provider?:string}
 type Endpoint={url:string;token:string}
@@ -10,6 +10,7 @@ export class TraySession{
  private scope=new AbortController()
  private endpoint?:Endpoint
  private binding?:CoordinatorBinding
+ private mode?:NormalizedPermissionMode
  private ompRegistered=false
  private listening?:Promise<void>
  private closing?:Promise<void>
@@ -20,6 +21,13 @@ export class TraySession{
 
  private get managed(){return !!(this.route.pane&&this.route.provider)}
  get readOnly(){return this.managed&&(!this.binding||this.scope.signal.aborted||this.binding.readOnly)}
+
+ setMode(mode:PermissionMode|undefined){
+  const normalized=mode===undefined?undefined:normalizePermissionMode(mode)
+  if(mode!==undefined&&!normalized)return
+  this.mode=normalized
+  if(normalized&&this.route.pane)void this.request(`/api/panes/${encodeURIComponent(this.route.pane)}/mode`,{mode:normalized},true)
+ }
 
  switchTo(sessionId:string|undefined){
   if(this.closing||sessionId===this.target.sessionId)return
@@ -77,21 +85,22 @@ export class TraySession{
   return await result.json() as CoordinatorBinding
  }
 
- private async attach(endpoint:Endpoint,sessionId:string|undefined,signal:AbortSignal){
+ private async attach(endpoint:Endpoint,sessionId:string|undefined,signal:AbortSignal):Promise<{binding:CoordinatorBinding;syncedMode?:NormalizedPermissionMode}|undefined>{
   const omp=this.route.provider==='omp'
   const current=await this.current(endpoint)
   if(signal.aborted)return
-  if(omp&&current){this.ompRegistered=true;return current}
-  if(!omp&&current&&current.provider===this.route.provider&&current.sessionId===sessionId)return current
+  if(omp&&current){this.ompRegistered=true;return {binding:current}}
+  if(!omp&&current&&current.provider===this.route.provider&&current.sessionId===sessionId)return {binding:current}
   if(omp&&this.ompRegistered)return
+  const sentMode=this.mode
   const result=await fetch(`${endpoint.url}/api/coordinators/attach`,{
    method:'POST',headers:{...this.headers(endpoint,current),'content-type':'application/json'},
-   body:JSON.stringify({...this.route,sessionId,cwd:this.cwd(),...(omp?{provisionalOnly:true}:{})}),signal:AbortSignal.timeout(2000)
+   body:JSON.stringify({...this.route,sessionId,cwd:this.cwd(),...(sentMode?{mode:sentMode}:{}),...(omp?{provisionalOnly:true}:{})}),signal:AbortSignal.timeout(2000)
   })
   if(!result.ok)throw new Error(`coordinator attach failed (${result.status})`)
   const binding=await result.json() as CoordinatorBinding
   if(omp)this.ompRegistered=true
-  return binding
+  return {binding,syncedMode:sentMode}
  }
 
  start(){this.listening=this.listen()}
@@ -107,10 +116,15 @@ export class TraySession{
     const endpoint=this.endpoint=await this.broker()
     if(signal.aborted)continue
     if(this.managed){
-     const binding=await this.attach(endpoint,sessionId,signal)
+     const attached=await this.attach(endpoint,sessionId,signal)
      if(signal.aborted)continue
-     if(!binding)throw new Error('waiting for omp coordinator')
-     this.accept(binding)
+     if(!attached)throw new Error('waiting for omp coordinator')
+     this.accept(attached.binding)
+     if(this.mode&&attached.syncedMode!==this.mode&&!attached.binding.readOnly)
+      await this.request(`/api/panes/${encodeURIComponent(this.route.pane)}/mode`,{mode:this.mode},true)
+    }else if(this.mode&&this.route.pane){
+     if(this.scope.signal.aborted)this.scope=new AbortController()
+     await this.request(`/api/panes/${encodeURIComponent(this.route.pane)}/mode`,{mode:this.mode},true)
     }
     const query=new URLSearchParams({pane:this.route.pane,windowKey:this.route.windowKey,token:endpoint.token})
     if(this.binding){query.set('connection',this.binding.connection);query.set('generation',String(this.binding.generation))}
@@ -135,7 +149,10 @@ export class TraySession{
         if(message.binding){
          if(this.binding&&message.binding.generation<this.binding.generation)continue
          if(this.route.provider!=='omp'&&message.binding.sessionId!==sessionId)throw new Error('tray identity changed')
+         const wasReadOnly=this.readOnly
          this.accept(message.binding)
+         if(wasReadOnly&&!this.readOnly&&this.mode&&this.route.pane)
+          void this.request(`/api/panes/${encodeURIComponent(this.route.pane)}/mode`,{mode:this.mode},true)
         }else if(message.workers)throw new Error('tray binding missing')
        }
        this.event(message)

@@ -1,14 +1,112 @@
 import {Database} from 'bun:sqlite'
 import {createHash} from 'node:crypto'
-import type {AgentCatalogEntry,DispatchRecord,HandoffRecord,QueuedWorkerMessage,QuestionRecord,ToolEvent,ToolUpdate,TranscriptEntry,WakeRecord,WorkerRecord} from './types'
+import type {AgentCatalogEntry,DispatchRecord,HandoffRecord,HandoffState,QueuedWorkerMessage,QuestionRecord,ToolEvent,ToolUpdate,TranscriptEntry,WakeRecord,WorkerRecord} from './types'
 import {now,rid} from './types'
 
 export const coordinatorAddressPrefix='@coordinator:'
 export type WakeLink={questionId?:string;dispatchId?:string}
 export type WakeRow=WakeRecord&{questionId?:string|null;dispatchId?:string|null}
+export type LiveBinding={coordinatorId:string;pane:string;windowKey:string;connection:string;generation:number;readOnly:0|1|2}
+export type ConnectionRecord={pane:string;connection:string;retired:boolean;seq:number}
 export const questionSuffix=(questionId:string)=>` Use reply_to_worker("${questionId}", answer).`
 export function questionMail(wake:WakeRow,questionId:string){
  return wake.questionId===questionId||(wake.questionId==null&&wake.dispatchId==null&&wake.text.endsWith(questionSuffix(questionId)))
+}
+
+export class CoordinatorLeases{
+ private bindingsByPane=new Map<string,LiveBinding>()
+ private controllersById=new Map<string,LiveBinding>()
+ private connections=new Map<string,ConnectionRecord>()
+ private activeConnectionByPane=new Map<string,ConnectionRecord>()
+ private displaced=new Map<string,Set<string>>()
+ nextGeneration=0
+ connectionSeq=0
+
+ bindingForPane(pane:string){return this.bindingsByPane.get(pane)}
+ controllerFor(coordinatorId:string){return this.controllersById.get(coordinatorId)}
+ allBindings(){return [...this.bindingsByPane.values()].sort((a,b)=>a.generation-b.generation)}
+ bindingsFor(coordinatorId:string){
+  return [...this.bindingsByPane.values()]
+   .filter(b=>b.coordinatorId===coordinatorId)
+   .sort((a,b)=>a.readOnly-b.readOnly||a.generation-b.generation)
+ }
+ viewersFor(coordinatorId:string){
+  return [...this.bindingsByPane.values()]
+   .filter(b=>b.coordinatorId===coordinatorId&&b.readOnly!==0)
+   .sort((a,b)=>a.generation-b.generation)
+   .map(b=>b.pane)
+ }
+ controllerIdsForWindow(windowKey:string){
+  const ids:string[]=[]
+  for(const b of this.controllersById.values())if(b.windowKey===windowKey)ids.push(b.coordinatorId)
+  return ids
+ }
+ setBinding(next:LiveBinding){
+  const existing=this.bindingsByPane.get(next.pane)
+  if(existing&&existing.readOnly===0&&this.controllersById.get(existing.coordinatorId)===existing){
+   this.controllersById.delete(existing.coordinatorId)
+  }
+  this.bindingsByPane.set(next.pane,next)
+  if(next.readOnly===0)this.controllersById.set(next.coordinatorId,next)
+ }
+ removeBinding(pane:string){
+  const existing=this.bindingsByPane.get(pane)
+  if(!existing)return
+  this.bindingsByPane.delete(pane)
+  if(existing.readOnly===0&&this.controllersById.get(existing.coordinatorId)===existing){
+   this.controllersById.delete(existing.coordinatorId)
+  }
+ }
+ connection(connection:string){return this.connections.get(connection)}
+ registerConnection(pane:string,connection:string){
+  this.displaced.delete(pane)
+  const active=this.activeConnectionByPane.get(pane)
+  if(active)active.retired=true
+  const record:ConnectionRecord={pane,connection,retired:false,seq:++this.connectionSeq}
+  this.connections.set(connection,record)
+  this.activeConnectionByPane.set(pane,record)
+  return record
+ }
+ retireConnection(pane:string,connection:string){
+  const record=this.connections.get(connection)
+  if(record&&record.pane===pane){
+   record.retired=true
+   if(this.activeConnectionByPane.get(pane)===record)this.activeConnectionByPane.delete(pane)
+  }
+  this.clearDisplaced(pane,connection)
+ }
+ connectionsSince(pane:string,seq:number){
+  const matches:ConnectionRecord[]=[]
+  for(const record of this.connections.values())if(record.pane===pane&&record.seq>seq)matches.push(record)
+  return matches.sort((a,b)=>a.seq-b.seq).map(record=>record.connection)
+ }
+ private displacedKey(connection:string,coordinatorId:string){return JSON.stringify([connection,coordinatorId])}
+ markDisplaced(pane:string,connection:string,coordinatorId:string){
+  let entries=this.displaced.get(pane)
+  if(!entries)this.displaced.set(pane,entries=new Set())
+  entries.add(this.displacedKey(connection,coordinatorId))
+ }
+ isDisplaced(pane:string,connection:string,coordinatorId:string){
+  return this.displaced.get(pane)?.has(this.displacedKey(connection,coordinatorId))??false
+ }
+ clearDisplaced(pane:string,connection?:string,coordinatorId?:string){
+  if(connection===undefined){this.displaced.delete(pane);return}
+  const entries=this.displaced.get(pane)
+  if(!entries)return
+  if(coordinatorId!==undefined){
+   entries.delete(this.displacedKey(connection,coordinatorId))
+  }else{
+   for(const entry of [...entries])if((JSON.parse(entry) as [string,string])[0]===connection)entries.delete(entry)
+  }
+  if(!entries.size)this.displaced.delete(pane)
+ }
+ clearLive(){
+  this.bindingsByPane.clear()
+  this.controllersById.clear()
+  this.connections.clear()
+  this.activeConnectionByPane.clear()
+  this.displaced.clear()
+ }
 }
 
 type WorkerRow=Omit<WorkerRecord,'agent'|'dismissed'|'filesModified'|'plan'>&{agent:string|null;dismissed:number|null;filesModified:string|null;plan:string|null}
@@ -18,6 +116,7 @@ const hashToken=(token:string)=>createHash('sha256').update(token).digest('hex')
 
 export class Store{
  db:Database
+ readonly leases=new CoordinatorLeases()
  constructor(path=':memory:'){
   this.db=new Database(path)
   this.db.exec('PRAGMA busy_timeout=5000')
@@ -36,12 +135,6 @@ CREATE TABLE IF NOT EXISTS agent_catalog(agentId TEXT PRIMARY KEY,models TEXT,ef
 CREATE TABLE IF NOT EXISTS coordinators(id TEXT PRIMARY KEY,provider TEXT NOT NULL,sessionId TEXT,launchConnection TEXT,cwd TEXT,generation INTEGER NOT NULL DEFAULT 0);
 CREATE UNIQUE INDEX IF NOT EXISTS coordinators_session ON coordinators(provider,sessionId) WHERE sessionId IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS coordinators_launch ON coordinators(provider,launchConnection) WHERE launchConnection IS NOT NULL;
-CREATE TABLE IF NOT EXISTS coordinator_bindings(generation INTEGER PRIMARY KEY AUTOINCREMENT,coordinatorId TEXT NOT NULL,pane TEXT NOT NULL UNIQUE,windowKey TEXT NOT NULL,connection TEXT NOT NULL,readOnly INTEGER NOT NULL);
-CREATE UNIQUE INDEX IF NOT EXISTS coordinator_bindings_owner ON coordinator_bindings(coordinatorId) WHERE readOnly=0;
-CREATE TABLE IF NOT EXISTS coordinator_connections(pane TEXT NOT NULL,connection TEXT NOT NULL,retired INTEGER NOT NULL,PRIMARY KEY(pane,connection));
-CREATE UNIQUE INDEX IF NOT EXISTS coordinator_connections_current ON coordinator_connections(pane) WHERE retired=0;
-CREATE TABLE IF NOT EXISTS coordinator_displaced(pane TEXT NOT NULL,connection TEXT NOT NULL,coordinatorId TEXT NOT NULL,PRIMARY KEY(pane,connection,coordinatorId));
-INSERT OR IGNORE INTO coordinator_displaced SELECT pane,connection,coordinatorId FROM coordinator_bindings WHERE readOnly=2;
 CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY,sourcePane TEXT,sourceWindowKey TEXT,sourceAgent TEXT,targetPane TEXT,targetWindowKey TEXT,targetAgent TEXT,targetModel TEXT,targetEffort TEXT,targetMode TEXT,placement TEXT,cwd TEXT,brief TEXT,nextStep TEXT,transcriptPath TEXT,turnsIncluded INTEGER,turnsOmitted INTEGER,totalTurns INTEGER,workersTransferred TEXT,parentHandoffId TEXT,createdAt INTEGER)`)
   this.db.transaction(()=>{
    for(const [table,column,definition] of [
@@ -51,6 +144,7 @@ CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY,sourcePane TEXT,sourceWi
     ['workers','coordinatorId','TEXT'],['workers','interruptedAt','INTEGER'],
     ['wakes','coordinatorId','TEXT'],['questions','kind','TEXT'],
     ['handoffs','sourceCoordinatorId','TEXT'],['handoffs','targetCoordinatorId','TEXT'],
+    ['handoffs','state','TEXT'],['handoffs','error','TEXT'],
     ['workers','turnEpoch','INTEGER NOT NULL DEFAULT 0'],['dispatches','tokenHash','TEXT'],['dispatches','tokenRevokedAt','INTEGER'],
     ['wakes','questionId','TEXT'],['wakes','dispatchId','TEXT'],
    ]){
@@ -58,6 +152,22 @@ CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY,sourcePane TEXT,sourceWi
      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`)
     }
    }
+   let legacyMaxGeneration=0
+   if(this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='coordinator_bindings'").get()){
+    legacyMaxGeneration=this.db.query<{gen:number},[]>('SELECT COALESCE(MAX(generation),0) AS gen FROM coordinator_bindings').get()?.gen??0
+    if(this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'").get()){
+     const seq=this.db.query<{seq:number},[]>("SELECT seq FROM sqlite_sequence WHERE name='coordinator_bindings'").get()?.seq??0
+     if(seq>legacyMaxGeneration)legacyMaxGeneration=seq
+    }
+   }
+   this.db.exec(`DROP TABLE IF EXISTS coordinator_bindings;
+DROP TABLE IF EXISTS coordinator_connections;
+DROP TABLE IF EXISTS coordinator_displaced;`)
+   const coordMax=this.db.query<{gen:number},[]>('SELECT COALESCE(MAX(generation),0) AS gen FROM coordinators').get()?.gen??0
+   const userVersion=this.db.query<{user_version:number},[]>('PRAGMA user_version').get()?.user_version??0
+   const floor=Math.max(coordMax,legacyMaxGeneration,userVersion)
+   if(floor>userVersion)this.db.exec(`PRAGMA user_version=${floor}`)
+   this.leases.nextGeneration=floor
    this.db.exec(`CREATE INDEX IF NOT EXISTS workers_coordinator ON workers(coordinatorId);
 CREATE INDEX IF NOT EXISTS wakes_coordinator_pending ON wakes(coordinatorId,createdAt) WHERE status='pending';
 CREATE INDEX IF NOT EXISTS questions_worker_pending ON questions(workerId) WHERE status='pending';
@@ -66,25 +176,48 @@ CREATE INDEX IF NOT EXISTS wakes_dispatch ON wakes(dispatchId) WHERE dispatchId 
 CREATE INDEX IF NOT EXISTS dispatches_token ON dispatches(tokenHash) WHERE tokenHash IS NOT NULL`)
   }).immediate()
  }
- coordinatorRoute(id:string){
-  const address=coordinatorAddressPrefix+id
-  const row=this.db.query<{pane:string;windowKey:string},[string,string]>(`SELECT COALESCE(b.pane,?1) AS pane,COALESCE(b.windowKey,?1) AS windowKey
-   FROM coordinators c LEFT JOIN coordinator_bindings b ON b.coordinatorId=c.id AND b.readOnly=0 WHERE c.id=?2`).get(address,id)
-  if(!row)throw new Error('unknown coordinator')
-  return row
+ resolveRoute(coordinatorId:string|null|undefined,fallbackPane:string,fallbackWindowKey:string){
+  if(!coordinatorId)return {pane:fallbackPane,windowKey:fallbackWindowKey}
+  const controller=this.leases.controllerFor(coordinatorId)
+  if(controller)return {pane:controller.pane,windowKey:controller.windowKey}
+  const address=coordinatorAddressPrefix+coordinatorId
+  return {pane:address,windowKey:address}
  }
- private rowWorker(r:WorkerRow):WorkerRecord{return{...r,agent:r.agent??'codex',dismissed:!!r.dismissed,filesModified:JSON.parse(r.filesModified||'[]'),model:r.model??undefined,effort:r.effort??undefined,startedAt:r.startedAt??undefined,settledAt:r.settledAt??undefined,summary:r.summary??undefined,output:r.output??undefined,error:r.error??undefined,reportPath:r.reportPath??undefined,tokens:r.tokens??undefined,contextPct:r.contextPct??undefined,currentDoing:r.currentDoing??undefined,acpSessionId:r.acpSessionId??undefined,executedModel:r.executedModel??undefined,executedEffort:r.executedEffort??undefined,worktreePath:r.worktreePath??undefined,worktreeBranch:r.worktreeBranch??undefined,plan:r.plan?JSON.parse(r.plan):undefined,currentMode:r.currentMode??undefined,sessionTitle:r.sessionTitle??undefined,coordinatorId:r.coordinatorId??undefined,interruptedAt:r.interruptedAt??undefined}}
+ coordinatorRoute(id:string){
+  const controller=this.leases.controllerFor(id)
+  if(controller)return {pane:controller.pane,windowKey:controller.windowKey}
+  if(!this.db.query('SELECT 1 FROM coordinators WHERE id=?').get(id))throw new Error('unknown coordinator')
+  const address=coordinatorAddressPrefix+id
+  return {pane:address,windowKey:address}
+ }
+ private rowWorker(r:WorkerRow):WorkerRecord{
+  const coordinatorId=r.coordinatorId??undefined
+  const route=this.resolveRoute(coordinatorId,r.pane,r.windowKey)
+  return{...r,...route,agent:r.agent??'codex',dismissed:!!r.dismissed,filesModified:JSON.parse(r.filesModified||'[]'),model:r.model??undefined,effort:r.effort??undefined,startedAt:r.startedAt??undefined,settledAt:r.settledAt??undefined,summary:r.summary??undefined,output:r.output??undefined,error:r.error??undefined,reportPath:r.reportPath??undefined,tokens:r.tokens??undefined,contextPct:r.contextPct??undefined,currentDoing:r.currentDoing??undefined,acpSessionId:r.acpSessionId??undefined,executedModel:r.executedModel??undefined,executedEffort:r.executedEffort??undefined,worktreePath:r.worktreePath??undefined,worktreeBranch:r.worktreeBranch??undefined,plan:r.plan?JSON.parse(r.plan):undefined,currentMode:r.currentMode??undefined,sessionTitle:r.sessionTitle??undefined,coordinatorId,interruptedAt:r.interruptedAt??undefined}
+ }
+ private rowWake(r:WakeRow):WakeRow{
+  if(!r.coordinatorId||r.status!=='pending')return r
+  return {...r,...this.resolveRoute(r.coordinatorId,r.pane,r.windowKey)}
+ }
  createWorker(w:Partial<WorkerRecord>&{task:string;pane:string;cwd:string}):WorkerRecord{
   const t=now(),x:WorkerRecord={id:w.id??rid('w'),name:w.name??w.id??'worker',windowKey:w.windowKey??'',mode:'agent',status:'queued',dismissed:false,createdAt:t,updatedAt:t,filesModified:[],toolCount:0,...w,agent:w.agent??'codex'}
-  if(x.coordinatorId)Object.assign(x,this.coordinatorRoute(x.coordinatorId))
-  this.db.run('INSERT INTO workers (id,name,windowKey,pane,task,model,effort,mode,status,dismissed,createdAt,updatedAt,startedAt,settledAt,summary,output,error,reportPath,filesModified,toolCount,tokens,contextPct,currentDoing,acpSessionId,executedModel,executedEffort,worktreePath,worktreeBranch,cwd,agent,plan,currentMode,sessionTitle,coordinatorId,interruptedAt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',[x.id,x.name,x.windowKey,x.pane,x.task,x.model??null,x.effort??null,x.mode,x.status,x.dismissed?1:0,x.createdAt,x.updatedAt,x.startedAt??null,x.settledAt??null,x.summary??null,x.output??null,x.error??null,x.reportPath??null,JSON.stringify(x.filesModified),x.toolCount,x.tokens??null,x.contextPct??null,x.currentDoing??null,x.acpSessionId??null,x.executedModel??null,x.executedEffort??null,x.worktreePath??null,x.worktreeBranch??null,x.cwd,x.agent,x.plan?JSON.stringify(x.plan):null,x.currentMode??null,x.sessionTitle??null,x.coordinatorId??null,x.interruptedAt??null])
+  let dbPane=x.pane,dbWindowKey=x.windowKey
+  if(x.coordinatorId){
+   Object.assign(x,this.coordinatorRoute(x.coordinatorId))
+   dbPane=dbWindowKey=coordinatorAddressPrefix+x.coordinatorId
+  }
+  this.db.run('INSERT INTO workers (id,name,windowKey,pane,task,model,effort,mode,status,dismissed,createdAt,updatedAt,startedAt,settledAt,summary,output,error,reportPath,filesModified,toolCount,tokens,contextPct,currentDoing,acpSessionId,executedModel,executedEffort,worktreePath,worktreeBranch,cwd,agent,plan,currentMode,sessionTitle,coordinatorId,interruptedAt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',[x.id,x.name,dbWindowKey,dbPane,x.task,x.model??null,x.effort??null,x.mode,x.status,x.dismissed?1:0,x.createdAt,x.updatedAt,x.startedAt??null,x.settledAt??null,x.summary??null,x.output??null,x.error??null,x.reportPath??null,JSON.stringify(x.filesModified),x.toolCount,x.tokens??null,x.contextPct??null,x.currentDoing??null,x.acpSessionId??null,x.executedModel??null,x.executedEffort??null,x.worktreePath??null,x.worktreeBranch??null,x.cwd,x.agent,x.plan?JSON.stringify(x.plan):null,x.currentMode??null,x.sessionTitle??null,x.coordinatorId??null,x.interruptedAt??null])
   return x
  }
  updateWorker(id:string,p:Partial<WorkerRecord>){
   const cur=this.worker(id);if(!cur)throw new Error('unknown worker')
   const x={...cur,interruptedAt:p.status==='running'?undefined:cur.interruptedAt,...p,agent:p.agent??cur.agent,coordinatorId:cur.coordinatorId,updatedAt:now()}
-  if(cur.coordinatorId){x.pane=cur.pane;x.windowKey=cur.windowKey}
-  this.db.run('UPDATE workers SET pane=?,windowKey=?,task=?,model=?,effort=?,mode=?,status=?,dismissed=?,createdAt=?,updatedAt=?,startedAt=?,settledAt=?,summary=?,output=?,error=?,reportPath=?,filesModified=?,toolCount=?,tokens=?,contextPct=?,currentDoing=?,acpSessionId=?,executedModel=?,executedEffort=?,worktreePath=?,worktreeBranch=?,cwd=?,agent=?,plan=?,currentMode=?,sessionTitle=?,interruptedAt=? WHERE id=?',[x.pane,x.windowKey,x.task,x.model??null,x.effort??null,x.mode,x.status,x.dismissed?1:0,x.createdAt,x.updatedAt,x.startedAt??null,x.settledAt??null,x.summary??null,x.output??null,x.error??null,x.reportPath??null,JSON.stringify(x.filesModified),x.toolCount,x.tokens??null,x.contextPct??null,x.currentDoing??null,x.acpSessionId??null,x.executedModel??null,x.executedEffort??null,x.worktreePath??null,x.worktreeBranch??null,x.cwd,x.agent,x.plan?JSON.stringify(x.plan):null,x.currentMode??null,x.sessionTitle??null,x.interruptedAt??null,x.id])
+  let dbPane=x.pane,dbWindowKey=x.windowKey
+  if(cur.coordinatorId){
+   x.pane=cur.pane;x.windowKey=cur.windowKey
+   dbPane=dbWindowKey=coordinatorAddressPrefix+cur.coordinatorId
+  }
+  this.db.run('UPDATE workers SET pane=?,windowKey=?,task=?,model=?,effort=?,mode=?,status=?,dismissed=?,createdAt=?,updatedAt=?,startedAt=?,settledAt=?,summary=?,output=?,error=?,reportPath=?,filesModified=?,toolCount=?,tokens=?,contextPct=?,currentDoing=?,acpSessionId=?,executedModel=?,executedEffort=?,worktreePath=?,worktreeBranch=?,cwd=?,agent=?,plan=?,currentMode=?,sessionTitle=?,interruptedAt=? WHERE id=?',[dbPane,dbWindowKey,x.task,x.model??null,x.effort??null,x.mode,x.status,x.dismissed?1:0,x.createdAt,x.updatedAt,x.startedAt??null,x.settledAt??null,x.summary??null,x.output??null,x.error??null,x.reportPath??null,JSON.stringify(x.filesModified),x.toolCount,x.tokens??null,x.contextPct??null,x.currentDoing??null,x.acpSessionId??null,x.executedModel??null,x.executedEffort??null,x.worktreePath??null,x.worktreeBranch??null,x.cwd,x.agent,x.plan?JSON.stringify(x.plan):null,x.currentMode??null,x.sessionTitle??null,x.interruptedAt??null,x.id])
   return x
  }
  worker(id:string){const r=this.db.query<WorkerRow,[string]>('SELECT * FROM workers WHERE id=?').get(id);return r?this.rowWorker(r):undefined}
@@ -93,9 +226,14 @@ CREATE INDEX IF NOT EXISTS dispatches_token ON dispatches(tokenHash) WHERE token
   return r?this.rowWorker(r):undefined
  }
  workers(pane?:string,includeDismissed=false){
-  return (pane?this.db.query<WorkerRow,[string,number]>(`SELECT w.* FROM workers w LEFT JOIN coordinator_bindings b ON b.pane=w.pane
-   WHERE w.pane=? AND (b.pane IS NULL OR (b.readOnly=0 AND b.coordinatorId=w.coordinatorId)) AND (? OR NOT COALESCE(w.dismissed,0))`).all(pane,+includeDismissed):
-   this.db.query<WorkerRow,[number]>('SELECT * FROM workers WHERE ? OR NOT COALESCE(dismissed,0)').all(+includeDismissed)).map(r=>this.rowWorker(r))
+  if(pane===undefined)return this.db.query<WorkerRow,[number]>('SELECT * FROM workers WHERE ? OR NOT COALESCE(dismissed,0)').all(+includeDismissed).map(r=>this.rowWorker(r))
+  const lease=this.leases.bindingForPane(pane)
+  if(lease)return lease.readOnly===0?this.workersForCoordinator(lease.coordinatorId,includeDismissed):[]
+  if(pane.startsWith(coordinatorAddressPrefix)){
+   const coordinatorId=pane.slice(coordinatorAddressPrefix.length)
+   return this.leases.controllerFor(coordinatorId)?[]:this.workersForCoordinator(coordinatorId,includeDismissed)
+  }
+  return this.legacyWorkers(pane,includeDismissed)
  }
  legacyWorkers(pane?:string,includeDismissed=false){
   return this.db.query<WorkerRow,[string|null,number]>(`SELECT * FROM workers WHERE coordinatorId IS NULL
@@ -105,7 +243,7 @@ CREATE INDEX IF NOT EXISTS dispatches_token ON dispatches(tokenHash) WHERE token
   return this.db.query<WorkerRow,[string,number]>('SELECT * FROM workers WHERE coordinatorId=? AND (? OR NOT COALESCE(dismissed,0))').all(coordinatorId,+includeDismissed).map(r=>this.rowWorker(r))
  }
  recoverWorkers():{workerId:string}[]{
-  return this.db.transaction(()=>{
+  const queued=this.db.transaction(()=>{
    const t=now()
    const actionableQuestion=(alias:string)=>`(${alias}.kind IS 'question' AND COALESCE(${alias}.dispatchId=(
     SELECT id FROM dispatches WHERE workerId=${alias}.workerId ORDER BY createdAt DESC,rowid DESC LIMIT 1),0))`
@@ -125,19 +263,16 @@ CREATE INDEX IF NOT EXISTS dispatches_token ON dispatches(tokenHash) WHERE token
     error='Broker restarted before this worker finished' WHERE status IN ('running','queued')`,[t])
    this.db.exec(`INSERT OR IGNORE INTO coordinators(id,provider,cwd)
  SELECT 'legacy-worker:'||id,'',cwd FROM workers WHERE coordinatorId IS NULL;
-UPDATE workers SET coordinatorId='legacy-worker:'||id WHERE coordinatorId IS NULL;
 INSERT OR IGNORE INTO coordinators(id,provider)
- SELECT 'legacy-wake:'||w.id,'' FROM wakes w WHERE w.coordinatorId IS NULL AND NOT EXISTS (SELECT 1 FROM workers WHERE id=w.workerId);
-DELETE FROM coordinator_bindings;`)
+ SELECT 'legacy-wake:'||w.id,'' FROM wakes w WHERE w.coordinatorId IS NULL AND NOT EXISTS (SELECT 1 FROM workers WHERE id=w.workerId);`)
+   this.db.run(`UPDATE workers SET coordinatorId='legacy-worker:'||id,pane=?1||'legacy-worker:'||id,windowKey=?1||'legacy-worker:'||id WHERE coordinatorId IS NULL`,[coordinatorAddressPrefix])
    this.db.run(`UPDATE wakes SET (coordinatorId,pane,windowKey)=(
     SELECT id,?1||id,?1||id FROM coordinators WHERE id=COALESCE((SELECT coordinatorId FROM workers WHERE id=wakes.workerId),'legacy-wake:'||wakes.id)
    ) WHERE coordinatorId IS NULL`,[coordinatorAddressPrefix])
-   this.db.run(`UPDATE workers SET pane=?1||coordinatorId,windowKey=?1||coordinatorId
-    WHERE pane IS NOT ?1||coordinatorId OR windowKey IS NOT ?1||coordinatorId`,[coordinatorAddressPrefix])
-   this.db.run(`UPDATE wakes SET pane=?1||coordinatorId,windowKey=?1||coordinatorId
-    WHERE status='pending' AND (pane IS NOT ?1||coordinatorId OR windowKey IS NOT ?1||coordinatorId)`,[coordinatorAddressPrefix])
    return this.db.query<{workerId:string},[]>("SELECT DISTINCT workerId FROM worker_messages WHERE status='queued'").all()
   }).immediate()
+  this.leases.clearLive()
+  return queued
  }
  agentWorkers(pane?:string,windowKey?:string,coordinatorId?:string){
   return this.db.query<Pick<WorkerRecord,'id'|'name'|'agent'|'status'|'model'|'effort'|'mode'|'toolCount'|'createdAt'|'startedAt'|'settledAt'|'interruptedAt'|'summary'>,[string|null,string|null,string|null]>(`WITH candidates AS (
@@ -266,6 +401,7 @@ DELETE FROM coordinator_bindings;`)
  pendingWakesForQuestion(workerId:string,questionId:string){
   return this.db.query<WakeRow,[string,string,string]>(`SELECT * FROM wakes WHERE status='pending' AND workerId=?1
    AND (questionId=?2 OR (questionId IS NULL AND dispatchId IS NULL AND substr(text,-length(?3))=?3)) ORDER BY createdAt,rowid`).all(workerId,questionId,questionSuffix(questionId))
+   .map(w=>this.rowWake(w))
  }
  pendingQuestionsForCoordinator(coordinatorId:string){
   return this.db.query<QuestionRow,[string]>("SELECT q.* FROM workers w JOIN questions q ON q.workerId=w.id WHERE w.coordinatorId=? AND q.status='pending' ORDER BY q.createdAt,q.rowid")
@@ -274,39 +410,71 @@ DELETE FROM coordinator_bindings;`)
  wake(w:Partial<WakeRecord>&WakeLink&{windowKey:string;pane:string;kind:string;text:string}):WakeRow{
   const x:WakeRow={id:w.id??rid('wake'),status:'pending',createdAt:now(),...w}as WakeRow
   const owner=x.workerId?this.db.query<Pick<WorkerRow,'pane'|'windowKey'|'coordinatorId'>,[string]>('SELECT coordinatorId,pane,windowKey FROM workers WHERE id=?').get(x.workerId):null
-  if(owner){
-   x.coordinatorId=owner.coordinatorId??undefined
-   if(x.coordinatorId){x.pane=owner.pane;x.windowKey=owner.windowKey}
-  }else if(x.coordinatorId)Object.assign(x,this.coordinatorRoute(x.coordinatorId))
-  this.db.run('INSERT INTO wakes (id,windowKey,pane,workerId,kind,text,status,createdAt,deliveredAt,coordinatorId,questionId,dispatchId) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',[x.id,x.windowKey,x.pane,x.workerId??null,x.kind,x.text,x.status,x.createdAt,x.deliveredAt??null,x.coordinatorId??null,x.questionId??null,x.dispatchId??null]);return x
+  if(owner)x.coordinatorId=owner.coordinatorId??undefined
+  let dbPane=x.pane,dbWindowKey=x.windowKey
+  if(x.coordinatorId){
+   Object.assign(x,this.coordinatorRoute(x.coordinatorId))
+   dbPane=dbWindowKey=coordinatorAddressPrefix+x.coordinatorId
+  }
+  this.db.run('INSERT INTO wakes (id,windowKey,pane,workerId,kind,text,status,createdAt,deliveredAt,coordinatorId,questionId,dispatchId) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',[x.id,dbWindowKey,dbPane,x.workerId??null,x.kind,x.text,x.status,x.createdAt,x.deliveredAt??null,x.coordinatorId??null,x.questionId??null,x.dispatchId??null]);return x
  }
- pendingWakes(windowKey:string){return this.db.query('SELECT * FROM wakes WHERE windowKey=? AND status=? ORDER BY createdAt').all(windowKey,'pending')as WakeRecord[]}
+ pendingWake(id:string){
+  const r=this.db.query<WakeRow,[string]>("SELECT * FROM wakes WHERE id=? AND status='pending'").get(id)
+  return r?this.rowWake(r):undefined
+ }
+ pendingWakes(windowKey:string){
+  if(windowKey.startsWith(coordinatorAddressPrefix)){
+   const coordinatorId=windowKey.slice(coordinatorAddressPrefix.length)
+   return this.leases.controllerFor(coordinatorId)?[]:this.pendingWakesForCoordinator(coordinatorId)
+  }
+  const controllers=this.leases.controllerIdsForWindow(windowKey)
+  return this.db.query<WakeRow,[string,string|null]>(`SELECT * FROM wakes WHERE status='pending' AND (
+   (coordinatorId IS NULL AND windowKey=?1)
+   OR (?2 IS NOT NULL AND coordinatorId IN (SELECT value FROM json_each(?2)))
+  ) ORDER BY createdAt,rowid`).all(windowKey,controllers.length?JSON.stringify(controllers):null).map(w=>this.rowWake(w))
+ }
  legacyWakesForPane(pane:string){
   return this.db.query<WakeRecord,[string]>(`SELECT id,windowKey,pane,workerId,kind,text,status,createdAt FROM wakes
    WHERE pane=? AND coordinatorId IS NULL AND status='pending' ORDER BY createdAt,rowid`).all(pane)
  }
  pendingWakesForPane(pane:string){
-  return this.db.query<WakeRecord,[string]>(`SELECT w.* FROM wakes w LEFT JOIN coordinator_bindings b ON b.pane=w.pane
-   WHERE w.pane=? AND w.status='pending' AND (b.pane IS NULL OR (b.readOnly=0 AND b.coordinatorId=w.coordinatorId)) ORDER BY w.createdAt,w.rowid`).all(pane)
+  const lease=this.leases.bindingForPane(pane)
+  if(lease)return lease.readOnly===0?this.pendingWakesForCoordinator(lease.coordinatorId):[]
+  if(pane.startsWith(coordinatorAddressPrefix)){
+   const coordinatorId=pane.slice(coordinatorAddressPrefix.length)
+   return this.leases.controllerFor(coordinatorId)?[]:this.pendingWakesForCoordinator(coordinatorId)
+  }
+  return this.legacyWakesForPane(pane)
  }
  pendingWakesForCoordinator(coordinatorId:string){
-  return this.db.query<WakeRow,[string]>("SELECT * FROM wakes WHERE coordinatorId=? AND status='pending' ORDER BY createdAt,rowid").all(coordinatorId)
+  return this.db.query<WakeRow,[string]>("SELECT * FROM wakes WHERE coordinatorId=? AND status='pending' ORDER BY createdAt,rowid").all(coordinatorId).map(w=>this.rowWake(w))
  }
  markWake(id:string,status:'delivered'|'cancelled',pane?:string){
-  this.db.run("UPDATE wakes SET status=?,deliveredAt=? WHERE id=? AND status='pending' AND (? IS NULL OR pane=?)",[status,now(),id,pane??null,pane??null])
+  if(pane===undefined){
+   this.db.run("UPDATE wakes SET status=?,deliveredAt=? WHERE id=? AND status='pending'",[status,now(),id])
+   return
+  }
+  const row=this.pendingWake(id)
+  if(!row||row.pane!==pane)return
+  this.db.run("UPDATE wakes SET status=?,deliveredAt=? WHERE id=? AND status='pending'",[status,now(),id])
  }
  markWakeForCoordinator(coordinatorId:string,id:string,status:'delivered'|'cancelled'){
   return this.db.run("UPDATE wakes SET status=?,deliveredAt=? WHERE coordinatorId=? AND id=? AND status='pending'",[status,now(),coordinatorId,id]).changes>0
  }
  acknowledgeWake(id:string,status:'delivered'|'cancelled',pane?:string,windowKey?:string,coordinatorId?:string){
-  return this.db.run(`UPDATE wakes SET status=?1,deliveredAt=?2 WHERE id=?3 AND status='pending' AND coordinatorId IS ?4
-   AND (?5 IS NULL OR pane=?5) AND (?6 IS NULL OR windowKey=?6)`,[status,now(),id,coordinatorId??null,pane??null,windowKey??null]).changes>0
+  if(coordinatorId!==undefined){
+   const route=this.resolveRoute(coordinatorId,'','')
+   if((pane!==undefined&&route.pane!==pane)||(windowKey!==undefined&&route.windowKey!==windowKey))return false
+   return this.db.run("UPDATE wakes SET status=?1,deliveredAt=?2 WHERE id=?3 AND status='pending' AND coordinatorId=?4",[status,now(),id,coordinatorId]).changes>0
+  }
+  return this.db.run(`UPDATE wakes SET status=?1,deliveredAt=?2 WHERE id=?3 AND status='pending' AND coordinatorId IS NULL
+   AND (?4 IS NULL OR pane=?4) AND (?5 IS NULL OR windowKey=?5)`,[status,now(),id,pane??null,windowKey??null]).changes>0
  }
  activeDispatchFor(workerId:string){return this.db.query(`SELECT ${dispatchFields} FROM dispatches WHERE workerId=? AND status=? ORDER BY rowid DESC LIMIT 1`).get(workerId,'running')as DispatchRecord|undefined}
- pendingWakesForWorker(workerId:string){return this.db.query('SELECT * FROM wakes WHERE workerId=? AND status=? ORDER BY createdAt').all(workerId,'pending')as WakeRecord[]}
- private rowHandoff(r:any):HandoffRecord{return{...r,sourceAgent:r.sourceAgent??undefined,targetPane:r.targetPane??undefined,targetWindowKey:r.targetWindowKey??undefined,targetModel:r.targetModel??undefined,targetEffort:r.targetEffort??undefined,targetMode:r.targetMode??undefined,brief:r.brief??undefined,nextStep:r.nextStep??undefined,parentHandoffId:r.parentHandoffId??undefined,workersTransferred:JSON.parse(r.workersTransferred||'[]')}}
+ pendingWakesForWorker(workerId:string){return this.db.query<WakeRow,[string,string]>('SELECT * FROM wakes WHERE workerId=? AND status=? ORDER BY createdAt').all(workerId,'pending').map(w=>this.rowWake(w))}
+ private rowHandoff(r:any):HandoffRecord{return{...r,sourceAgent:r.sourceAgent??undefined,sourceCoordinatorId:r.sourceCoordinatorId??undefined,targetPane:r.targetPane??undefined,targetWindowKey:r.targetWindowKey??undefined,targetCoordinatorId:r.targetCoordinatorId??undefined,targetModel:r.targetModel??undefined,targetEffort:r.targetEffort??undefined,targetMode:r.targetMode??undefined,brief:r.brief??undefined,nextStep:r.nextStep??undefined,parentHandoffId:r.parentHandoffId??undefined,state:r.state??undefined,error:r.error??undefined,workersTransferred:JSON.parse(r.workersTransferred||'[]')}}
  createHandoff(h:HandoffRecord):HandoffRecord{
-  this.db.run('INSERT INTO handoffs (id,sourcePane,sourceWindowKey,sourceAgent,targetPane,targetWindowKey,targetAgent,targetModel,targetEffort,targetMode,placement,cwd,brief,nextStep,transcriptPath,turnsIncluded,turnsOmitted,totalTurns,workersTransferred,parentHandoffId,createdAt,sourceCoordinatorId,targetCoordinatorId) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',[h.id,h.sourcePane,h.sourceWindowKey,h.sourceAgent??null,h.targetPane??null,h.targetWindowKey??null,h.targetAgent,h.targetModel??null,h.targetEffort??null,h.targetMode??null,h.placement,h.cwd,h.brief??null,h.nextStep??null,h.transcriptPath,h.turnsIncluded,h.turnsOmitted,h.totalTurns,JSON.stringify(h.workersTransferred),h.parentHandoffId??null,h.createdAt,h.sourceCoordinatorId??null,h.targetCoordinatorId??null])
+  this.db.run('INSERT INTO handoffs (id,sourcePane,sourceWindowKey,sourceAgent,targetPane,targetWindowKey,targetAgent,targetModel,targetEffort,targetMode,placement,cwd,brief,nextStep,transcriptPath,turnsIncluded,turnsOmitted,totalTurns,workersTransferred,parentHandoffId,createdAt,sourceCoordinatorId,targetCoordinatorId,state,error) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',[h.id,h.sourcePane,h.sourceWindowKey,h.sourceAgent??null,h.targetPane??null,h.targetWindowKey??null,h.targetAgent,h.targetModel??null,h.targetEffort??null,h.targetMode??null,h.placement,h.cwd,h.brief??null,h.nextStep??null,h.transcriptPath,h.turnsIncluded,h.turnsOmitted,h.totalTurns,JSON.stringify(h.workersTransferred),h.parentHandoffId??null,h.createdAt,h.sourceCoordinatorId??null,h.targetCoordinatorId??null,h.state??null,h.error??null])
   return h
  }
  handoff(id:string){const r=this.db.query('SELECT * FROM handoffs WHERE id=?').get(id)as any;return r?this.rowHandoff(r):undefined}
@@ -314,17 +482,29 @@ DELETE FROM coordinator_bindings;`)
   this.db.run('UPDATE handoffs SET targetPane=?,targetWindowKey=?,workersTransferred=?,targetCoordinatorId=? WHERE id=?',[targetPane,targetWindowKey,JSON.stringify(workersTransferred),targetCoordinatorId??null,id])
   return this.handoff(id)
  }
+ updateHandoffState(id:string,state:HandoffState,patch?:{targetPane?:string;targetWindowKey?:string;workersTransferred?:string[];targetCoordinatorId?:string;error?:string|null}){
+  const current=this.handoff(id)
+  if(!current)return
+  const targetPane=patch?.targetPane!==undefined?patch.targetPane:current.targetPane??null
+  const targetWindowKey=patch?.targetWindowKey!==undefined?patch.targetWindowKey:current.targetWindowKey??null
+  const workersTransferred=patch?.workersTransferred!==undefined?JSON.stringify(patch.workersTransferred):JSON.stringify(current.workersTransferred)
+  const targetCoordinatorId=patch?.targetCoordinatorId!==undefined?patch.targetCoordinatorId:current.targetCoordinatorId??null
+  const error=patch?.error!==undefined?patch.error:current.error??null
+  this.db.run('UPDATE handoffs SET state=?,targetPane=?,targetWindowKey=?,workersTransferred=?,targetCoordinatorId=?,error=? WHERE id=?',[state,targetPane,targetWindowKey,workersTransferred,targetCoordinatorId,error,id])
+  return this.handoff(id)
+ }
+ transferPaneWorkersInTx(fromPane:string,toPane:string,toWindowKey:string,workerIds?:readonly string[]){
+  const selected=workerIds===undefined?null:JSON.stringify(workerIds)
+  const workerFilter=`pane=?1 AND coordinatorId IS NULL AND NOT COALESCE(dismissed,0) AND (?2 IS NULL OR id IN (SELECT value FROM json_each(?2)))`
+  const wakeFilter=`pane=?1 AND coordinatorId IS NULL AND status='pending' AND (?2 IS NULL OR workerId IN (SELECT id FROM workers WHERE ${workerFilter}))`
+  const rows=this.db.query<{id:string},[string,string|null]>(`SELECT id FROM workers WHERE ${workerFilter}`).all(fromPane,selected)
+  const wakes=this.db.query<WakeRecord,[string,string|null]>(`SELECT * FROM wakes WHERE ${wakeFilter} ORDER BY createdAt`).all(fromPane,selected)
+  this.db.run(`UPDATE wakes SET pane=?3,windowKey=?4 WHERE ${wakeFilter}`,[fromPane,selected,toPane,toWindowKey])
+  this.db.run(`UPDATE workers SET pane=?3,windowKey=?4 WHERE ${workerFilter}`,[fromPane,selected,toPane,toWindowKey])
+  return {workerIds:rows.map(r=>r.id),wakes}
+ }
  transferPaneWorkers(fromPane:string,toPane:string,toWindowKey:string,workerIds?:readonly string[]){
-  return this.db.transaction(()=>{
-   const selected=workerIds===undefined?null:JSON.stringify(workerIds)
-   const workerFilter=`pane=?1 AND coordinatorId IS NULL AND NOT COALESCE(dismissed,0) AND (?2 IS NULL OR id IN (SELECT value FROM json_each(?2)))`
-   const wakeFilter=`pane=?1 AND coordinatorId IS NULL AND status='pending' AND (?2 IS NULL OR workerId IN (SELECT id FROM workers WHERE ${workerFilter}))`
-   const rows=this.db.query<{id:string},[string,string|null]>(`SELECT id FROM workers WHERE ${workerFilter}`).all(fromPane,selected)
-   const wakes=this.db.query<WakeRecord,[string,string|null]>(`SELECT * FROM wakes WHERE ${wakeFilter} ORDER BY createdAt`).all(fromPane,selected)
-   this.db.run(`UPDATE wakes SET pane=?3,windowKey=?4 WHERE ${wakeFilter}`,[fromPane,selected,toPane,toWindowKey])
-   this.db.run(`UPDATE workers SET pane=?3,windowKey=?4 WHERE ${workerFilter}`,[fromPane,selected,toPane,toWindowKey])
-   return {workerIds:rows.map(r=>r.id),wakes}
-  }).immediate()
+  return this.db.transaction(()=>this.transferPaneWorkersInTx(fromPane,toPane,toWindowKey,workerIds)).immediate()
  }
  recentModels(agent?:string,coordinatorId?:string):{agent:string;model:string;effort?:string}[]{
   const rows=this.db.query<{agent:string;model:string;effort:string|null},[string|null,string|null]>(`SELECT agent,model,effort FROM (

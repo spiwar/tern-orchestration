@@ -4,6 +4,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {Broker} from '../src/broker'
 import {Store} from '../src/db'
+import {TraySession} from '../src/tray-session'
 import type {CoordinatorBinding,WakeRecord} from '../src/types'
 
 type Event={type:string;wake?:WakeRecord&{generation?:number};worker?:{id:string}}
@@ -250,4 +251,66 @@ test('grace expiry detaches only after both streams close and ignores a replaced
   expect(detached.current(owner.pane)).toBeUndefined()
   expect(s.current(actor(replacement),true)).toEqual(replacement)
  }finally{vi.useRealTimers()}
+})
+
+test('register endpoint accepts optional mode, rejects invalid modes, and prevents viewers from overwriting pane mode',async()=>{
+ const b=setup()
+ const invalid=await api(b,'register',{...launch,mode:'super-admin'})
+ expect(invalid.status).toBe(400)
+
+ const registered=await api(b,'register',{...launch,mode:'full-access'})
+ expect(registered.status).toBe(200)
+ const owner=await registered.json() as CoordinatorBinding
+ expect(owner).toMatchObject({pane:launch.pane,readOnly:false})
+ expect(b.paneModes.get(launch.pane)).toBe('full-access')
+
+ const updated=await api(b,'register',{...launch,mode:'accept-edits'})
+ expect(updated.status).toBe(200)
+ expect(b.paneModes.get(launch.pane)).toBe('accept-edits')
+
+ const viewerRes=await api(b,'register',{...duplicate,mode:'full-access'})
+ expect(viewerRes.status).toBe(200)
+ expect((await viewerRes.json() as CoordinatorBinding).readOnly).toBe(true)
+ expect(b.paneModes.has(duplicate.pane)).toBe(false)
+})
+
+test('TraySession.setMode re-syncs permission mode across broker restart without downgrading to ask',async()=>{
+ const dataDir=dir=mkdtempSync(join(tmpdir(),'tern-tray-mode-sync-'))
+ const dbPath=join(dataDir,'orch.sqlite')
+ const b1=await new Broker({dataDir,token:'tok-1'},new Store(dbPath)).start()
+ let activeBroker=b1
+ let b2:Broker|undefined
+ const route={pane:'pane-resync',windowKey:'win-resync',connection:'conn-resync',provider:'codex'}
+ const tray=new TraySession(route,async()=>({url:activeBroker.url,token:activeBroker.token}),()=>dataDir,()=>{},()=>{},()=>{})
+ const waitUntil=async(check:()=>boolean)=>{
+  const deadline=Date.now()+4000
+  while(!check()){
+   if(Date.now()>deadline)throw new Error('timed out waiting for tray mode sync')
+   await Bun.sleep(15)
+  }
+ }
+ try{
+  tray.setMode('full-access')
+  tray.switchTo('sess-resync')
+  tray.start()
+  await waitUntil(()=>b1.coordinators.current(route.pane)?.sessionId==='sess-resync'&&b1.paneModes.get(route.pane)==='full-access')
+  expect(b1.paneModes.get(route.pane)).toBe('full-access')
+
+  await b1.stop()
+  b2=await new Broker({dataDir:dir,token:'tok-2'},new Store(dbPath)).start()
+  activeBroker=b2
+  expect(b2.coordinators.current(route.pane)).toBeUndefined()
+  expect(b2.paneModes.get(route.pane)).toBeUndefined()
+
+  await waitUntil(()=>b2!.coordinators.current(route.pane)?.sessionId==='sess-resync'&&b2!.paneModes.get(route.pane)==='full-access')
+  expect(b2.paneModes.get(route.pane)).toBe('full-access')
+
+  tray.setMode('auto')
+  await waitUntil(()=>b2!.paneModes.get(route.pane)==='auto')
+  expect(b2.paneModes.get(route.pane)).toBe('auto')
+ }finally{
+  await tray.close(true)
+  await b1.stop()
+  await b2?.stop()
+ }
 })

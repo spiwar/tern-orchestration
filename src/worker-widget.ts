@@ -19,8 +19,9 @@ function compact(text?:string|null){
  return text?.slice(0,200).replace(/[\uD800-\uDBFF]$/,'').replace(/\s+/g,' ').trim()||undefined
 }
 
-function widgetWorker({coordinatorId,summary,error,doing,...row}:WidgetWorker){
- return{...row,icon:providerIcon(row.agent),coordinatorId:coordinatorId??undefined,
+function widgetWorker(b:Broker,{coordinatorId,summary,error,doing,...row}:WidgetWorker){
+ const route=coordinatorId?b.store.resolveRoute(coordinatorId,row.pane,row.windowKey):{pane:row.pane,windowKey:row.windowKey}
+ return{...row,...route,icon:providerIcon(row.agent),coordinatorId:coordinatorId??undefined,
   summary:compact(summary),error:compact(error),doing:compact(doing)}
 }
 
@@ -53,7 +54,7 @@ export function widgetSnapshot(b:Broker){
   FROM workers w WHERE NOT COALESCE(w.dismissed,0) AND (w.status IN ('running','queued') OR (w.status='stopped' AND w.interruptedAt IS NOT NULL))
   ORDER BY w.rowid`).all(now())
  for(const {waiting,...row} of rows){
-  const item={...widgetWorker(row),waiting:!!waiting}
+  const item={...widgetWorker(b,row),waiting:!!waiting}
   if(row.status==='stopped')recoverable.push({...item,interrupted:true,reviewable:!!waiting&&!!reviewableQuestionId(b,row.id,true),summary:item.error??item.summary})
   else workers.push(item)
  }
@@ -63,9 +64,8 @@ export function widgetSnapshot(b:Broker){
   WHERE w.status IN ('done','failed','stopped') AND w.interruptedAt IS NULL AND NOT COALESCE(w.dismissed,0)
    AND (c.id IS NULL OR c.provider<>'' OR c.id<>'legacy-worker:'||w.id)
   ORDER BY COALESCE(w.settledAt,w.updatedAt) DESC,w.rowid DESC LIMIT 10`).all()
-  .map(({generation,...row})=>({...widgetWorker(row),generation:generation??undefined}))
- const bindings=b.store.db.query<Pick<CoordinatorBinding,'pane'|'windowKey'|'id'|'generation'>&{readOnly:number},[]>(`SELECT pane,windowKey,coordinatorId AS id,generation,readOnly
-  FROM coordinator_bindings ORDER BY generation`).all().map(binding=>({...binding,readOnly:!!binding.readOnly}))
+  .map(({generation,...row})=>({...widgetWorker(b,row),generation:generation??undefined}))
+ const bindings=b.coordinators.bindings()
  let agents:AgentSpec[]|undefined
  const coordinators=b.coordinators.summaries().map(owner=>({
   ...owner,resumable:owner.state==='detached'&&!!resumeTarget(owner,()=>agents??=discoverAgents({settingsPath:b.opts.settingsPath})),
