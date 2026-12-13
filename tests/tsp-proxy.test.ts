@@ -794,14 +794,24 @@ for(const kind of ['append','replace','add','set'])test(`delegate worker id arri
  const text=`worker_id: "${workerId}"`
  const late=kind==='add'?['add',`${tool}.detail`,tool,null,{id:`${tool}.detail`,k:'card',c:[resultNode(result,text)]}]
   :kind==='set'?['set',result,{text}]:['text',result,kind,kind==='append'?'456789abcdef"':text]
- expect(acpOps(p,2,[late])).toEqual([late,['set',tool,{hidden:true}]])
+ expect(acpOps(p,2,[late])).toEqual([late])
  workers.push(w(workerId,'queued'));p.workersUpdated()
- const [mount]=frameOps(injected.at(-1)!)
+ const [hide,mount]=frameOps(injected.at(-1)!)
+ expect(hide).toEqual(['set',tool,{hidden:true}])
  expect(mount.slice(0,4)).toEqual(['add',wrap,turn,tool])
  expect(mount[4].c[1].p).toMatchObject({status:'pending',stats:{age:19700}})
  const other=`${turn}.other`
  const unrelated=['add',other,turn,null,{id:other,k:'card',p:{title:'tern-orchestration: read_worker'},c:[resultNode(`${other}.out`,text)]}]
  expect(acpOps(p,3,[unrelated])).toEqual([unrelated])
+})
+
+test('a Read result mentioning delegate_task and an unknown worker stays visible',()=>{
+ const {p,injected}=setup([])
+ const read={id:'read',k:'tool',p:{title:'Read'},c:[resultNode('read.out','delegate_task w_0123456789abcdef')]}
+ const ops=[['add','read','main',null,read]]
+ expect(acpOps(p,1,ops)).toEqual(ops)
+ p.workersUpdated()
+ expect(injected).toEqual([])
 })
 
 test('ternSettingsPath respects TERN_CONFIG_DIR and falls back to default',()=>{
@@ -868,6 +878,40 @@ test('rewinding a turn removes its inline worker card in ACP and omp without res
  ompProxy.p.workersUpdated()
  const ompAfter=ompProxy.injected.slice(ompInjectedBefore).flatMap(frameOps)
  expect(ompAfter.some((op:any)=>op[0]==='add'&&op[1]===`orch.agent.wrap.${workerId}`)).toBe(false)
+})
+
+test('gone prunes evicted transcript subtrees, receipts and inline agents on the matching surface',()=>{
+ const {p,injected}=setup([w(workerId,'running')])
+ const tool=delegation('task',[resultNode('result','worker_id='+workerId)])
+ acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col'}],composerMount,
+  userPrompt('wake','Worker '+workerId+' done: Complete'),['add','task','main',null,tool],
+  userPrompt('removed','Old'),userPrompt('kept','New')])
+ p.workersUpdated()
+ const ids=['wake','task','removed']
+ const foreign=oscEvent({ev:'gone',sf:'other',ids})
+ expect(Buffer.from(p.input(foreign))).toEqual(foreign)
+ expect(p.captureTranscript()).toHaveLength(4)
+ const gone=oscEvent({ev:'gone',sf:'acp',ids})
+ expect(Buffer.from(p.input(gone))).toEqual(gone)
+ expect(p.captureTranscript().map(t=>t.text)).toEqual(['New'])
+ injected.length=0
+ p.workersUpdated()
+ p.openWorkerChat(workerId)
+ p.exitWorkerChat()
+ const ops=injected.flatMap(frameOps)
+ expect(ops).toContainEqual(['set','kept',{hidden:false}])
+ expect(ops.some(([,id])=>ids.includes(id)||id.startsWith('orch.receipt.')||id.startsWith('orch.agent.'))).toBe(false)
+})
+
+test('session reset forgets an OSC 7 directory and any unfinished directory change',()=>{
+ const {p}=setup([])
+ p.output(Buffer.from('\x1b]7;file:///C:/work/first\x07\x1b]7;file:///C:/work/par'))
+ p.resetSession(false)
+ expect(p.currentCwd).toBe(parseOsc7Path('file:///C:/work/first'))
+ p.resetSession(true)
+ expect(p.currentCwd).toBeUndefined()
+ p.output(Buffer.from('tial\x07'))
+ expect(p.currentCwd).toBeUndefined()
 })
 
 test('TspProxy tracks OSC 7 directory moves across chunks and acpArgvAgent detects resumed providers',()=>{
@@ -1078,7 +1122,7 @@ const screenDetail=(id:string):WorkerView=>({
  tools:[],transcript:[{id:1,workerId:id,dispatchId:'d',kind:'message',text:`Reply from ${id}`,createdAt:2}],
 })
 test('closing a fallback worker releases the keyboard and restores a kept surface before adoption',async()=>{
- for(const keep of [true,false]){
+ for(const keep of [undefined,true,false]){
   const {p,injected}=setup([w('a','running')],async id=>screenDetail(id))
   acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col',c:[
    {id:'saved',k:'md',p:{text:'Coordinator turn',role:'omp.assistant'}},
@@ -1092,7 +1136,7 @@ test('closing a fallback worker releases the keyboard and restores a kept surfac
   const forwarded=Buffer.from(p.output(Buffer.from(close))).toString()
   expect(forwarded).toEndWith(close)
   expect(Buffer.from(p.input(Buffer.from('Main'))).toString()).toBe('Main')
-  if(!keep){expect(forwarded).toBe(close);continue}
+  if(keep===false){expect(forwarded).toBe(close);continue}
   const restored=frameOps(forwarded.slice(0,-close.length))
   for(const [,id] of rows)expect(restored).toContainEqual(['del',id])
   expect(restored).toContainEqual(['del','orch.worker.line'])
@@ -1135,6 +1179,7 @@ test('removing the viewed worker closes its screen and refreshes the coordinator
  p.input(inlineHello)
  acpOps(p,1,[composerMount])
  await p.openWorkerChat('a')
+ expect(mappedAck(p,2)).toBe(1)
  frames.length=0
  workers.length=0
  p.workersUpdated()
@@ -1154,8 +1199,10 @@ test('a late session marker cannot leave replayed coordinator turns above a work
    {id:'replay',k:'md',p:{text:'Wave 2 coordinator reply'}},
    {id:'collapsed',k:'md',p:{hidden:true,text:'Already hidden'}},
   ]}],userPrompt('old','Wave 2 user prompt'),composerMount])
+  expect(mappedAck(proxy,proxy.outS)).toBe(1)
   proxy.output(Buffer.from(`\x1b]1337;SetUserVar=tern_acp_session=${Buffer.from('agy:resumed').toString('base64')}\x07`))
   acpOps(proxy,2,[userPrompt('latest','Wave 5 prompt')])
+  expect(mappedAck(proxy,proxy.outS)).toBe(2)
   expect(proxy.captureTranscript().map(t=>t.text)).toEqual(['Wave 5 prompt'])
   frames.length=0
   await proxy.openWorkerChat('a')
@@ -1172,6 +1219,7 @@ test('a late session marker cannot leave replayed coordinator turns above a work
    expect(frames.at(-1)).toBe(apc('x',{id:open.id}))
   }else{
    for(const id of ['old','replay','latest'])expect(ops).toContainEqual(['set',id,{hidden:true}])
+   expect(mappedAck(proxy,proxy.outS)).toBeUndefined()
    proxy.exitWorkerChat()
    const restore=frameOps(frames.at(-1)!)
    expect(restore).toContainEqual(['set','old',{hidden:false}])
@@ -1219,6 +1267,23 @@ test('worker screen isolates acknowledgments, drafts, late events, coordinator w
  expect(frames.at(-1)).toBe(apc('x',{id:next}))
  expect(sent).toEqual(['a:check now'])
  expect(Buffer.from(p.input(Buffer.from('coordinator'))).toString()).toBe('coordinator')
+})
+
+test('gone releases a native screen and closes an evicted worker screen without reopening it',()=>{
+ const {p,injected}=setup([w('a','running')])
+ p.input(inlineHello)
+ acpOps(p,1,[composerMount])
+ p.output(Buffer.from(apc('o',{id:'native',mode:'screen'})))
+ const native=oscEvent({ev:'gone',sf:'native'})
+ expect(Buffer.from(p.input(native))).toEqual(native)
+ p.openWorkerChat('a')
+ const sf=tspFrameBody(injected.at(-1)!).sf
+ expect(sf).toStartWith('orch.worker.screen.')
+ injected.length=0
+ expect(p.input(oscEvent({ev:'gone',sf}))).toHaveLength(0)
+ p.workersUpdated()
+ expect(injected).toEqual([])
+ expect(Buffer.from(p.input(Buffer.from('main'))).toString()).toBe('main')
 })
 
 test('native omp cards remain reachable from an external worker screen and session changes close it',async()=>{
@@ -1440,10 +1505,10 @@ test('worker switches isolate delayed sends, menu actions and split paste; inter
  expect(p.input(oscEvent({ev:'action',id:'orch.worker.send',act:b.menu[0].id}))).toHaveLength(0)
  open('c')
  expect(p.input(Buffer.from('third\r'))).toHaveLength(0)
- expect(sent).toEqual([['a','first','steer'],['b','second','queue'],['b','urgent','interrupt'],['c','third','queue']])
+ expect(sent).toEqual([['a','first','steer'],['b','second','steer'],['b','urgent','interrupt'],['c','third','queue']])
 })
 
-test('streamed worker Escape waits for a fragmented OSC or Kitty key and a lone Escape still stops',async()=>{
+test('streamed worker Escape waits for fragmented OSC and Kitty keys without stopping on timeout',async()=>{
  const {p,actions,sent}=setup([w('a','running')])
  acpOps(p,1,[composerMount]);p.openWorkerChat('a')
  const input=(data:Uint8Array)=>Buffer.from(p.input(data,true))
@@ -1460,7 +1525,35 @@ test('streamed worker Escape waits for a fragmented OSC or Kitty key and a lone 
  input(Buffer.from('\x1b'))
  expect(actions).toEqual([])
  await Bun.sleep(60)
+ expect(actions).toEqual([])
+ input(Buffer.from('[27u'))
  expect(actions).toEqual([['tray.stop','a']])
+})
+
+test('a 55 ms split after ESC in an OSC 877 ACK on a running worker screen never stops the worker',async()=>{
+ const {p,actions,injected,sent}=setup([w('a','running')],async id=>screenDetail(id))
+ p.input(inlineHello)
+ acpOps(p,1,[composerMount])
+ await p.openWorkerChat('a')
+ const sf=tspFrameBody(injected.at(-1)!).sf
+ expect(sf).toStartWith('orch.worker.screen.')
+ const input=(data:Uint8Array)=>Buffer.from(p.input(data,true))
+ input(Buffer.from('draft'))
+ const before=injected.length
+ const ack=oscAck(2,sf)
+ expect(input(ack.subarray(0,1))).toHaveLength(0)
+ await Bun.sleep(55)
+ expect(input(ack.subarray(1))).toHaveLength(0)
+ expect(actions).toEqual([])
+ expect(injected).toHaveLength(before+1)
+ expect(frameOps(injected.at(-1)!)).toContainEqual(['set','orch.worker.input.a',{text:'draft',cursor:5}])
+ const mainAck=oscAck(2)
+ expect(input(mainAck.subarray(0,1))).toHaveLength(0)
+ await Bun.sleep(55)
+ expect(input(mainAck.subarray(1))).toEqual(oscAck(1))
+ input(Buffer.from('\x1b\\\r'))
+ expect(actions).toEqual([])
+ expect(sent).toEqual([['a','draft','steer']])
 })
 
 test('Escape interrupts active workers, clears a settled draft, then returns to Main without leaking raw bytes',()=>{
@@ -1489,7 +1582,11 @@ test('native steer, editor edit and send events target the opened worker while s
  expect(frameOps(injected.at(-1)!)).toContainEqual(['focus',id])
  expect(p.input(oscEvent({ev:'edit',id,from:0,to:0,text:'a💡b',cursor:3}))).toHaveLength(0)
  expect(frameOps(injected.at(-1)!)).toEqual([['set',id,{text:'a💡b',cursor:3}]])
- expect(p.input(oscEvent({ev:'edit',id,from:1,to:3,text:'x',cursor:2}))).toHaveLength(0)
+ const count=injected.length
+ expect(p.input(oscEvent({ev:'edit',id,from:1,to:3,text:'stale',cursor:6,len:3}))).toHaveLength(0)
+ expect(injected).toHaveLength(count+1)
+ expect(frameOps(injected.at(-1)!)).toEqual([['set',id,{text:'a💡b',cursor:3}]])
+ expect(p.input(oscEvent({ev:'edit',id,from:1,to:3,text:'x',cursor:2,len:4}))).toHaveLength(0)
  expect(frameOps(injected.at(-1)!)).toEqual([['set',id,{text:'axb',cursor:2}]])
  expect(p.input(oscEvent({ev:'send',id,text:' direct message '}))).toHaveLength(0)
  expect(frameOps(injected.at(-1)!)).toEqual([['set',id,{text:'',cursor:0}]])
@@ -1513,6 +1610,17 @@ test('coordinator sends pass through while a worker chat is open',()=>{
  expect(sent).toEqual([])
  expect(p.input(Buffer.from(wake.text+'\r'))).toHaveLength(0)
  expect(sent).toEqual([[workerId,wake.text,'queue']])
+})
+
+test('a fragmented coordinator paste passes literal OSC 877 actions and ACKs through byte-for-byte',()=>{
+ const {p,actions}=setup([w('a','running')])
+ acpOps(p,1,[composerMount])
+ const paste=Buffer.concat([Buffer.from('\x1b[200~💡'),oscEvent({ev:'action',act:'tray.stop=a'}),
+  Buffer.from([0xff]),oscAck(2),Buffer.from('\x1b[201~')])
+ const output=Buffer.concat([...paste].map(byte=>p.input(Uint8Array.of(byte),true)))
+ expect(actions).toEqual([])
+ expect(output).toEqual(paste)
+ expect(mappedAck(p,2)).toBe(1)
 })
 
 test('a partial worker paste remains local if its worker closes before the terminator',()=>{
@@ -1556,6 +1664,92 @@ test('partial resize events reuse only known positive integer dimensions',()=>{
   expect(Buffer.from(p.input(frame))).toEqual(frame)
  }
  expect(sizes).toEqual([[80,24],[120,24],[120,32]])
+})
+
+test('two unacknowledged child frames defer and coalesce main tray and HUD updates until a cumulative ACK',()=>{
+ const {p,injected,workers}=setup([])
+ p.input(Buffer.from(apc('r',{r:'hello',credits:2})))
+ acpOps(p,10,[['add','main','acp',null,{id:'main',k:'col'}]])
+ acpOps(p,12,[composerMount])
+ workers.push(w('obsolete','done'))
+ p.workersUpdated()
+ workers.splice(0,1,w('latest','running'))
+ p.workersUpdated()
+ expect(p.outS).toBe(12)
+ expect(injected).toHaveLength(0)
+ expect(mappedAck(p,12)).toBe(12)
+ expect(injected).toHaveLength(1)
+ expect(tspFrameBody(injected[0])).toMatchObject({sf:'acp',s:13})
+ expect(injected[0]).toContain('orch.tray.latest')
+ expect(injected[0]).toContain('orch.hud.activity')
+ expect(injected[0]).not.toContain('obsolete')
+ expect(mappedAck(p,13)).toBeUndefined()
+ expect(p.outToChildS.size).toBe(0)
+})
+
+test('a blocked child gets the next credit ahead of decorations and injection-only ACKs resume work',()=>{
+ const {p,injected,workers}=setup([])
+ p.input(Buffer.from(apc('r',{r:'hello'})))
+ acpOps(p,1,[composerMount])
+ expect(tspFrameBody(injected[0]).s).toBe(2)
+ workers.push(w('latest','running'))
+ p.workersUpdated()
+ const child=apc('f',{sf:'acp',s:2,ops:[['set','dock.composer',{busy:true}]]})
+ expect(p.output(Buffer.from(child))).toHaveLength(0)
+ expect(p.outS).toBe(2)
+ expect(mappedAck(p,1)).toBe(1)
+ expect(injected).toHaveLength(2)
+ expect(tspFrameBody(injected[1])).toMatchObject({s:3,ops:[['set','dock.composer',{busy:true}]]})
+ expect(mappedAck(p,1)).toBeUndefined()
+ expect(p.outS).toBe(3)
+ expect(mappedAck(p,2)).toBeUndefined()
+ expect(injected).toHaveLength(3)
+ expect(injected[2]).toContain('orch.tray.latest')
+ expect(p.outS).toBe(4)
+ expect(mappedAck(p,4)).toBe(2)
+})
+
+test('one credit drains queued child frames in byte order before the latest decoration',()=>{
+ const resumed:Buffer[]=[],injected:string[]=[]
+ const p=new TspProxy({workers:()=>[],action(){},resumeOutput:bytes=>resumed.push(Buffer.from(bytes))},
+  frame=>{if(frame.startsWith('\x1b_tsp;f;'))injected.push(frame)})
+ p.input(Buffer.from(apc('r',{r:'hello',credits:1})))
+ const frame=(s:number)=>Buffer.from(apc('f',{sf:'acp',s,ops:s===1?[composerMount]:[]}))
+ const raw=Buffer.from([0x80,0xff])
+ const split=childChunks('f','queued',Buffer.from(JSON.stringify({sf:'acp',s:2,ops:[]})),7)
+ expect(Buffer.from(p.output(Buffer.concat([frame(1),...split,raw,frame(3)])))).toEqual(frame(1))
+ expect(injected).toEqual([])
+ expect(mappedAck(p,3)).toBeUndefined()
+ expect(p.input(oscAck(1,'foreign'))).toEqual(oscAck(1,'foreign'))
+ expect(resumed).toEqual([])
+ expect(mappedAck(p,1)).toBe(1)
+ expect(resumed).toEqual([Buffer.concat([frame(2),raw])])
+ expect(mappedAck(p,2)).toBe(2)
+ expect(resumed[1]).toEqual(frame(3))
+ expect(injected).toEqual([])
+ expect(mappedAck(p,3)).toBe(3)
+ expect(injected).toHaveLength(1)
+ expect(tspFrameBody(injected[0]).s).toBe(4)
+ expect(injected[0]).toContain('orch.tray')
+})
+
+for(const reset of [false,true])test('a full credit window restores the coordinator before a kept close'+(reset?' after a reset':''),()=>{
+ const resumed:Buffer[]=[]
+ const p=new TspProxy({workers:()=>[w('a','running')],action(){},resumeOutput:bytes=>resumed.push(Buffer.from(bytes))},()=>{})
+ p.input(Buffer.from(apc('r',{r:'hello',credits:1})))
+ acpOps(p,1,[userPrompt('saved','Coordinator'),composerMount])
+ p.openWorkerChat('a')
+ expect(mappedAck(p,1)).toBe(1)
+ if(reset)p.resetSession()
+ const close=apc('x',{id:'acp'})
+ expect(p.output(Buffer.from(close))).toHaveLength(0)
+ expect(mappedAck(p,2)).toBeUndefined()
+ const wire=resumed[0].toString()
+ expect(wire).toEndWith(close)
+ const restored=frameOps(wire.slice(0,-close.length))
+ expect(restored).toContainEqual(['set','saved',{hidden:false}])
+ expect(restored).toContainEqual(['del','orch.worker.line'])
+ expect(p.input(Buffer.from('Main')).toString()).toBe('Main')
 })
 
 test('monotonic child and injected sequence rewriting maps acknowledgements back to child credits',()=>{

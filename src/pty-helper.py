@@ -17,7 +17,10 @@ def resize(fd, cols, rows):
 def write(fd, data):
     pending = memoryview(data)
     while pending:
-        pending = pending[os.write(fd, pending):]
+        written = os.write(fd, pending)
+        if not written:
+            raise EOFError
+        pending = pending[written:]
 
 
 def main():

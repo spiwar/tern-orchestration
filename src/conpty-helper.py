@@ -42,34 +42,50 @@ if os.path.basename(program).lower()=='tern.com':
 line=ctypes.create_unicode_buffer(cmd);pi=PI()
 if not kernel32.CreateProcessW(None,line,None,None,False,0x80000,None,os.getcwd(),ctypes.byref(si),ctypes.byref(pi)):raise ctypes.WinError(ctypes.get_last_error())
 kernel32.CloseHandle(in_r);kernel32.CloseHandle(out_w)
+kernel32.CloseHandle(pi.hThread)
+shutdown=threading.Event()
+input_lock=threading.Lock()
+def send_input(data):
+ with input_lock:
+  while data:
+   n=wt.DWORD()
+   if not kernel32.WriteFile(in_w,data,len(data),ctypes.byref(n),None) or not n.value:return False
+   data=data[n.value:]
+  return True
 def outthread():
  da_replied=False
  seen_tsp=False
+ b=ctypes.create_string_buffer(65536)
  while True:
-  avail=wt.DWORD()
-  if not kernel32.PeekNamedPipe(out_r,None,0,None,ctypes.byref(avail),None):break
-  if not avail.value:
-   if kernel32.WaitForSingleObject(pi.hProcess,20)!=258:break
-   continue
-  b=ctypes.create_string_buffer(avail.value);got=wt.DWORD()
-  if not kernel32.ReadFile(out_r,b,avail.value,ctypes.byref(got),None):break
+  got=wt.DWORD()
+  if not kernel32.ReadFile(out_r,b,len(b),ctypes.byref(got),None) or not got.value:break
   data=b.raw[:got.value]
   if b"_tsp;" in data:seen_tsp=True
   # OpenConsole waits for DA1 before starting the child. The child's TSP probe goes to the outer terminal.
   if not seen_tsp and not da_replied and b"\x1b[c" in data:
    da_replied=True
    reply=b"\x1b[?1;0c"
-   written=wt.DWORD()
-   kernel32.WriteFile(in_w,reply,len(reply),ctypes.byref(written),None)
+   if not send_input(reply):break
    probe=b"\x1b[1t\x1b[c\x1b[?1004h\x1b[?9001h"
    data=data.replace(probe if probe in data else b"\x1b[c",b"",1)
-  if data:os.write(1,data)
-threading.Thread(target=outthread,daemon=True).start()
+  try:
+   pending=memoryview(data)
+   while pending:
+    written=os.write(1,pending)
+    if not written:raise EOFError
+    pending=pending[written:]
+  except (OSError,EOFError):break
+ kernel32.CloseHandle(out_r)
+ shutdown.set()
+output=threading.Thread(target=outthread,daemon=True)
+output.start()
 def inthread():
- while True:
-  x=os.read(0,65536)
-  if not x:break
-  n=wt.DWORD();kernel32.WriteFile(in_w,x,len(x),ctypes.byref(n),None)
+ try:
+  while not shutdown.is_set():
+   x=os.read(0,65536)
+   if not x or not send_input(x):break
+ except OSError:pass
+ shutdown.set()
 threading.Thread(target=inthread,daemon=True).start()
 if resize_port>=0:
  try:
@@ -79,10 +95,20 @@ if resize_port>=0:
    while True:
     try:
      d,_=sock.recvfrom(128);a=d.decode().strip().split(",");
+     if shutdown.is_set():break
      if len(a)>=2:conpty.ResizePseudoConsole(hpc,COORD(int(a[0]),int(a[1])))
     except ValueError:continue
     except Exception:break
   threading.Thread(target=resize_thread,daemon=True).start()
  except Exception:pass
-rc=kernel32.WaitForSingleObject(pi.hProcess,0xffffffff)
-code=wt.DWORD();kernel32.GetExitCodeProcess(pi.hProcess,ctypes.byref(code));conpty.ClosePseudoConsole(hpc);sys.exit(code.value)
+while not shutdown.is_set() and kernel32.WaitForSingleObject(pi.hProcess,50)==258:pass
+shutdown.set()
+conpty.ClosePseudoConsole(hpc)
+output.join(timeout=1)
+if kernel32.WaitForSingleObject(pi.hProcess,1000)==258:
+ kernel32.TerminateProcess(pi.hProcess,1)
+ kernel32.WaitForSingleObject(pi.hProcess,1000)
+code=wt.DWORD()
+kernel32.GetExitCodeProcess(pi.hProcess,ctypes.byref(code))
+kernel32.CloseHandle(pi.hProcess)
+sys.exit(code.value)
