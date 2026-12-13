@@ -8,6 +8,17 @@ import {cleanEnv} from './helpers/clean-env'
 
 const shims=resolve('shims')
 
+test('visual guidance keeps one compact paragraph for static and interactive visuals',()=>{
+ const before=process.env.TERN_ORCH_VISUALS
+ try{
+  process.env.TERN_ORCH_VISUALS='1'
+  const guidance=visualGuidance()
+  expect(guidance.length).toBeLessThan(1200)
+  expect(guidance).not.toMatch(/\n\s*\n/)
+  for(const term of ['svg','render_widget','tern-visuals'])expect(guidance).toContain(term)
+ }finally{if(before===undefined)delete process.env.TERN_ORCH_VISUALS;else process.env.TERN_ORCH_VISUALS=before}
+})
+
 test('only interactive Tern coordinators on the MCP route receive visual instructions',async()=>{
  for(const [hint,connection,worker,enabled] of [['1','launch','',true],['0','launch','',false],['1','','',false],['1','launch','child',false]] as const){
   const child=Bun.spawn([process.execPath,resolve('src/cli.ts'),'mcp'],{env:cleanEnv({TERN_ORCH_VISUALS:'1',TERN_ORCH_VISUAL_HINT:hint,TERN_ORCH_CONNECTION:connection,TERN_ORCH_WORKER_ID:worker}),stdin:'pipe',stdout:'pipe',stderr:'pipe'})

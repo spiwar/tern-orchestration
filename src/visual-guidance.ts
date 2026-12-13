@@ -5,14 +5,14 @@ import {fileURLToPath} from 'node:url'
 const root=fileURLToPath(new URL('../',import.meta.url))
 const copilotRoot=join(root,'skill','visuals')
 const instructionFile=join(copilotRoot,'.github','instructions','tern.instructions.md')
-let guidance:string|undefined
+let cachedGuidance:string|undefined
 
 export function visualGuidance(){
  if(process.env.TERN_ORCH_VISUALS==='0')return ''
- if(guidance!==undefined)return guidance
- try{guidance=readFileSync(instructionFile,'utf8').replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/,'').trim()}
- catch{guidance=''}
- return guidance
+ if(cachedGuidance!==undefined)return cachedGuidance
+ try{cachedGuidance=readFileSync(instructionFile,'utf8').replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/,'').trim()}
+ catch{cachedGuidance=''}
+ return cachedGuidance
 }
 
 export function configureVisuals(env:NodeJS.ProcessEnv,source:string|undefined,shimsDir:string){
