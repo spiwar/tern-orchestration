@@ -13,6 +13,8 @@ import {TraySession} from './tray-session'
 import {workspaceDirectory} from './workspace'
 import {configureVisuals} from './visual-guidance'
 import {widgetNode,type WidgetSpec} from './widget-nodes'
+import {extractReadImagePath,loadReadImagePreview,tspBlob,type LoadedReadImage} from './read-image-preview'
+import {startFastWinStdin} from './win-stdin'
 
 const ST='\x1b\\'
 const INPUT_OSC='\x1b]877;tsp;',INPUT_APC='\x1b_tsp;'
@@ -458,6 +460,7 @@ export interface TspEvents{
  traceAction?(action:string,id:string):void
  modeChanged?(mode:NormalizedPermissionMode):void
  resumeOutput?(bytes:Uint8Array):void
+ loadReadImage?(path:string):Promise<LoadedReadImage|undefined>
 }
 function actionTarget(act:string,j:any){
  const [name,value]=act.split('=')
@@ -466,6 +469,7 @@ function actionTarget(act:string,j:any){
 }
 type ToolCandidate={id:string;parentId:string;kind:string;text:string;textId?:string;delegate?:boolean;workerId?:string;hidden?:boolean}
 type InlineAgent={toolNodeId:string|null;parentId:string;mounted?:ViewNode;ompTurnId?:string;before?:string|null;tail?:string}
+type ReadPreviewEntry={toolId:string;parentId:string;path:string;loaded?:LoadedReadImage;mounted?:ViewNode;loading:boolean}
 type WakePrompt={texts:Map<string,string>;receipts:ViewNode[];hidden:boolean}
 type TrackedNode={id:string;parentId:string;k:string;role?:string;chatPart?:string;title?:string;target?:string;targetKind?:string;name?:string;status?:string;text:string;children:string[]}
 type DockProps={role?:string|null;hidden?:boolean|null;quiet?:boolean|null;main?:boolean|null;peek?:string|null;focus?:number|null;hub?:boolean|null;text?:string|null;label?:string|null;spans?:unknown}
@@ -521,6 +525,13 @@ export class TspProxy{
  private widgets=new Map<string,WidgetSpec>()
  private mountedWidgets=new Set<string>()
  private widgetsHidden=false
+ private readPreviews=new Map<string,ReadPreviewEntry>()
+ private readPreviewsHidden=false
+ private readPreviewGen=0
+ private sentBlobs=new Set<string>()
+ private pendingControlFrames:string[]=[]
+ private pendingBlobQueries=new Map<string,{bytes:Uint8Array;mime:string}>()
+ private pendingBlobQueryIds:string[][]=[]
  private wakePrompts=new Map<string,WakePrompt>()
  private userToolRows=new Set<string>()
  private composerControls=new Map<string,boolean>()
@@ -619,6 +630,7 @@ export class TspProxy{
  }
  private flushDecorations(){
   if(this.inApc)return
+  for(const frame of this.pendingControlFrames.splice(0))this.writeInjected(frame)
   if(!this.mainFull&&(this.pendingTeardownOps.length||this.pendingInjectedOps.length)){
    this.injectOps([...this.pendingTeardownOps.splice(0),...this.pendingInjectedOps.splice(0)].flat())
   }
@@ -628,6 +640,7 @@ export class TspProxy{
   }
   this.flushWorkerChat()
   this.flushWidgets()
+  this.flushReadPreviews()
   this.flushTray()
  }
  private nextOutS(childS?:number){
@@ -878,6 +891,7 @@ export class TspProxy{
   }
   if(node.p)this.trackToolProps(node.id,node.p)
   this.observeMainTodoNode(node)
+  this.observeReadImageTool(node.id)
   for(const child of node.c??[])this.trackMainTree(child,node.id,changedWakes)
  }
  private forgetMainTree(id:string,ops:any[],changedWakes:Set<string>,evicted=false){
@@ -915,6 +929,11 @@ export class TspProxy{
    this.mainTodoSource=undefined;this.mainTodoPhases=undefined;this.dirty=true
   }
   for(const node of removed){
+   const preview=this.readPreviews.get(node)
+   if(preview){
+    if(preview.mounted&&!removed.has(preview.parentId)&&preview.mounted.id!==id)ops.push(['del',preview.mounted.id])
+    this.readPreviews.delete(node)
+   }
    this.nodeParent.delete(node);this.mainNodes.delete(node);this.toolCandidates.delete(node);this.userToolRows.delete(node);this.toolDisplayHeads.delete(node)
   }
  }
@@ -1230,6 +1249,11 @@ export class TspProxy{
      const tracked=this.mainNodes.get(id)
      if(tracked)tracked.parentId=parent
      this.linkChild(parent,id,value)
+     const preview=this.readPreviews.get(id)
+     if(preview?.mounted){
+      preview.parentId=parent
+      ops.push(['move',preview.mounted.id,parent,this.nextMainSibling(parent,id)])
+     }
     }
     if(candidate){
      candidate.parentId=parent
@@ -1291,6 +1315,7 @@ export class TspProxy{
      if(typeof parent.role==='string')tracked.role=parent.role
      if(typeof parent.chatPart==='string')tracked.chatPart=parent.chatPart
      this.observeMainTodoProps(id,parent)
+     if(tracked.k==='tool'&&('title'in parent||'target'in parent||'name'in parent))this.observeReadImageTool(id)
     }
     const candidate=this.toolCandidates.get(id)
     if(candidate&&this.surfaceKind==='omp'){
@@ -1369,6 +1394,100 @@ export class TspProxy{
  private flushWidgets(){
   if(this.mainSeen&&!this.mainFull&&!this.inApc)this.injectOps(this.widgetOps())
  }
+ private nextMainSibling(parentId:string,nodeId:string):string|null{
+  const list=parentId==='main'?[...this.mainChildIds]:(this.mainNodes.get(parentId)?.children??[])
+  const idx=list.indexOf(nodeId)
+  return idx>=0&&idx+1<list.length?list[idx+1]:null
+ }
+ private readPreviewNode(toolId:string,loaded:LoadedReadImage,hidden:boolean):ViewNode|undefined{
+  const id=`orch.read.img.${toolId}`
+  if(loaded.kind==='blob'){
+   if(this.helloKinds&&!this.helloKinds.has('image'))return undefined
+   const hovercard={
+    k:'col',
+    p:{role:'omp.reads.peek'},
+    c:[
+     {k:'image',p:{blob:loaded.id,w:loaded.width,h:loaded.height,alt:loaded.name}},
+     {k:'text',p:{text:`${loaded.name} · ${loaded.width}×${loaded.height}`,truncate:'middle'}},
+    ],
+   }
+   return row(id,'omp.reads.images',[{
+    id:`${id}.pic`,
+    k:'image',
+    p:{role:'omp.reads.image',blob:loaded.id,w:loaded.width,h:loaded.height,alt:loaded.name,title:loaded.path,path:loaded.path,hovercard},
+    c:[{id:`${id}.name`,k:'text',p:{text:loaded.name,truncate:'middle'}}],
+   }],{wrap:true,...(hidden?{hidden:true}:{})})
+  }
+  if(this.helloKinds&&!this.helloKinds.has('media'))return undefined
+  return row(id,'omp.reads.images',[{
+   id:`${id}.media`,
+   k:'media',
+   p:{role:'orch.read.media',path:loaded.path,max:{w:'36ch',h:'12lines'}},
+  }],{wrap:true,...(hidden?{hidden:true}:{})})
+ }
+ private observeReadImageTool(id:string){
+  if(this.surfaceKind!=='acp')return
+  const tracked=this.mainNodes.get(id)
+  if(tracked?.k!=='tool')return
+  const path=extractReadImagePath(tracked,this.currentCwd)
+  if(!path)return
+  const prev=this.readPreviews.get(id)
+  if(prev?.path===path)return
+  const entry:ReadPreviewEntry={toolId:id,parentId:tracked.parentId,path,loading:true}
+  if(prev?.mounted)entry.mounted=prev.mounted
+  this.readPreviews.set(id,entry)
+  const gen=this.readPreviewGen
+  void (this.events.loadReadImage??loadReadImagePreview)(path).then(loaded=>{
+   if(gen!==this.readPreviewGen||this.readPreviews.get(id)!==entry||!this.mainNodes.has(id))return
+   entry.loading=false
+   if(!loaded)return
+   entry.loaded=loaded
+   if(loaded.kind==='blob'&&!this.sentBlobs.has(loaded.id)){
+    if(loaded.cachedInBlobDir){
+     if(!this.pendingBlobQueries.has(loaded.id)){
+      this.pendingBlobQueries.set(loaded.id,{bytes:loaded.bytes,mime:loaded.mime})
+      this.pendingBlobQueryIds.push([loaded.id])
+      this.pendingControlFrames.push(apc('q',{q:'blobs',ids:[loaded.id]}))
+     }
+    }else{
+     this.sentBlobs.add(loaded.id)
+     this.pendingControlFrames.push(tspBlob(loaded.bytes,loaded.mime,this.apcLimit))
+    }
+   }
+   this.flushDecorations()
+  }).catch(()=>{})
+ }
+ private readPreviewOps(){
+  const ops:any[]=[],hidden=!!this.viewingWorkerId
+  for(const [toolId,entry] of this.readPreviews){
+   const tracked=this.mainNodes.get(toolId)
+   if(!tracked){
+    if(entry.mounted)ops.push(['del',entry.mounted.id])
+    this.readPreviews.delete(toolId)
+    continue
+   }
+   if(!entry.loaded)continue
+   const node=this.readPreviewNode(toolId,entry.loaded,hidden)
+   if(!node)continue
+   if(entry.mounted){
+    if(entry.mounted.c?.[0]?.p?.blob!==node.c?.[0]?.p?.blob||entry.mounted.c?.[0]?.p?.path!==node.c?.[0]?.p?.path){
+     updateView(ops,entry.mounted,node)
+     entry.mounted=node
+    }else if(this.readPreviewsHidden!==hidden){
+     ops.push(['set',entry.mounted.id,{hidden}])
+    }
+    continue
+   }
+   entry.parentId=tracked.parentId
+   ops.push(['add',node.id,tracked.parentId,this.nextMainSibling(tracked.parentId,toolId),node])
+   entry.mounted=node
+  }
+  this.readPreviewsHidden=hidden
+  return ops
+ }
+ private flushReadPreviews(){
+  if(this.mainSeen&&!this.mainFull&&!this.inApc)this.injectOps(this.readPreviewOps())
+ }
  private injectOps(ops:any[],out=this.activeChunk?undefined:this.rawOutput){
   if(!ops.length)return
   if(this.mainFull||(this.inApc||this.activeChunk)&&!out)this.pendingInjectedOps.push(ops)
@@ -1400,8 +1519,16 @@ export class TspProxy{
    if(!transcript)ops.push(...this.receiptVisibilityOps(false))
   }
   this.viewingWorkerId=null;this.workerComposer=undefined
-  if(transcript)this.widgets.clear()
-  ops.push(...this.widgetOps())
+  if(transcript){
+   this.widgets.clear()
+   this.readPreviewGen++
+   for(const preview of this.readPreviews.values())if(preview.mounted)ops.push(['del',preview.mounted.id])
+   this.readPreviews.clear()
+   this.pendingControlFrames.length=0
+   this.pendingBlobQueries.clear()
+   this.pendingBlobQueryIds.length=0
+  }
+  ops.push(...this.widgetOps(),...this.readPreviewOps())
   if(this.tapeOpen)ops.push(['del','orch.overlay.tape'])
   this.tapeOpen=false;this.peekRef=null;this.trayFocus=0
   this.previousWorkers=undefined;this.fetchedAt=undefined
@@ -1675,7 +1802,7 @@ export class TspProxy{
   this.removeWorkerComposer(ops)
   for(const id of this.mainChildIds)ops.push(['set',id,{hidden:this.hiddenMainIds.has(id)}])
   for(const [id,hidden] of this.composerControls)ops.push(['set',id,{hidden}])
-  ops.push(...this.receiptVisibilityOps(false),...this.widgetOps(),...this.inlineAgentOps(),...this.trayOps())
+  ops.push(...this.receiptVisibilityOps(false),...this.widgetOps(),...this.readPreviewOps(),...this.inlineAgentOps(),...this.trayOps())
   if(this.composerInputId)ops.push(['focus',this.composerInputId])
   return ops
  }
@@ -1715,7 +1842,7 @@ export class TspProxy{
    const line=this.composerLineId
    const anchor=line&&this.dockNodes.get(line)?.parent===this.composerId?line:null
    for(const node of this.composerRoots(composer))ops.push(['add',node.id,this.composerId,anchor,node])
-   ops.push(...this.widgetOps(),...this.inlineAgentOps(),...this.trayOps(),['focus',workerInputId(worker.id)])
+   ops.push(...this.widgetOps(),...this.readPreviewOps(),...this.inlineAgentOps(),...this.trayOps(),['focus',workerInputId(worker.id)])
    this.dirty=false
   }else if(this.workerComposer)updateView(ops,this.workerComposer,composer)
   this.workerComposer=composer
@@ -1912,6 +2039,18 @@ export class TspProxy{
     if(Array.isArray(j.kinds))this.helloKinds=new Set(j.kinds)
     if(Number.isSafeInteger(j.apc)&&j.apc>=128)this.apcLimit=Math.min(j.apc,65_536)
     this.credits=Number.isSafeInteger(j.credits)&&j.credits>0?j.credits:2
+   }
+   if(other&&j.r==='blobs'&&this.pendingBlobQueryIds.length){
+    const queried=this.pendingBlobQueryIds.shift()!
+    const have=new Set<string>(Array.isArray(j.have)?j.have:[])
+    for(const id of queried){
+     const pending=this.pendingBlobQueries.get(id)
+     this.pendingBlobQueries.delete(id)
+     this.sentBlobs.add(id)
+     if(pending&&!have.has(id))this.pendingControlFrames.push(tspBlob(pending.bytes,pending.mime,this.apcLimit))
+    }
+    if(this.pendingControlFrames.length)this.flushDecorations()
+    return ''
    }
    if(other&&(j.r==='hello'||j.ev==='features')&&Array.isArray(j.features)){
     // A dock-capable Tern can show the screen as a page even when it doesn't advertise inline placement.
@@ -2254,9 +2393,20 @@ export async function runTspWrap(argv:string[]){
  const debug=(x:any)=>{if(process.env.TERN_ORCH_DEBUG)try{appendFileSync(process.env.TERN_ORCH_DEBUG,JSON.stringify({t:Date.now(),...x})+'\n')}catch{}}
  debug({event:'start',argv,env:{pane:process.env.TERN_PANE,windowPane:process.env.TERN_WINDOW_PANE,broker:process.env.TERN_ORCH_BROKER,py:process.env.TERN_ORCH_PYTHON},stdin:{isTTY:(process.stdin as any).isTTY,hasRaw:typeof (process.stdin as any).setRawMode}})
  const stdinRaw=process.stdin as any
- if(stdinRaw.isTTY&&typeof stdinRaw.setRawMode==='function')stdinRaw.setRawMode(true)
- if(typeof stdinRaw.resume==='function')stdinRaw.resume()
- const restoreRaw=()=>{try{if(stdinRaw.isTTY&&typeof stdinRaw.setRawMode==='function')stdinRaw.setRawMode(false)}catch{}}
+ let onInput:((c:Uint8Array)=>void)|undefined
+ const earlyInput:Uint8Array[]=[]
+ const fastStdin=startFastWinStdin(chunk=>{
+  if(onInput)onInput(chunk)
+  else earlyInput.push(chunk)
+ })
+ if(!fastStdin){
+  if(stdinRaw.isTTY&&typeof stdinRaw.setRawMode==='function')stdinRaw.setRawMode(true)
+  if(typeof stdinRaw.resume==='function')stdinRaw.resume()
+ }
+ const restoreRaw=()=>{
+  if(fastStdin){fastStdin.stop();return}
+  try{if(stdinRaw.isTTY&&typeof stdinRaw.setRawMode==='function')stdinRaw.setRawMode(false)}catch{}
+ }
  process.once('exit',restoreRaw)
  const helper=fileURLToPath(new URL(process.platform==='win32'?'./conpty-helper.py':'./pty-helper.py',import.meta.url))
  const py=process.env.TERN_ORCH_PYTHON??(process.platform==='win32'?'python':'python3')
@@ -2327,13 +2477,17 @@ export async function runTspWrap(argv:string[]){
   if(is.includes('877')||is.includes('_tsp;'))debug({event:'host-input',bytes:inp.length,hello:is.includes('hello')})
   p.stdin.write(inp)
  }
- process.stdin.on('data',forwardInput)
+ onInput=forwardInput
+ if(fastStdin){for(const chunk of earlyInput.splice(0))forwardInput(chunk)}
+ else process.stdin.on('data',forwardInput)
  try{
   const [code]=await Promise.all([p.exited,output])
   process.exitCode=code
  }finally{
-  process.stdin.off('data',forwardInput)
-  process.stdin.pause()
+  if(!fastStdin){
+   process.stdin.off('data',forwardInput)
+   process.stdin.pause()
+  }
   udp.close()
   restoreRaw()
   process.off('exit',restoreRaw)
