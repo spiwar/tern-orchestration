@@ -318,11 +318,24 @@ export class Broker implements RuntimeHooks{
    const b=await body(req),{workerId,dispatchId}=this.workerScope(caller,b)
    return json({answer:await this.askCoordinator(workerId,dispatchId,b.question,b.options,'question',req.signal)})
   }
+  const take=p.match(/^\/api\/workers\/([^/]+)\/queue\/([^/]+)\/take$/)
+  if(take&&req.method==='POST'){
+   if(caller.role!=='coordinator')throw new RequestError('coordinator required',403)
+   const binding=this.sessions.current(req,true),id=decodeURIComponent(take[1])
+   this.sessions.guardWorker(binding,id)
+   const worker=this.store.worker(id)
+   if(!worker)return json({error:'unknown worker'},{status:404})
+   const message=this.store.takeQueuedWorkerMessage(id,decodeURIComponent(take[2]))
+   if(!message)return json({error:'message is no longer queued'},{status:409})
+   this.emitWorkerTray(worker)
+   this.workerDirty(id)
+   return json(message)
+  }
   const m=p.match(/^\/api\/workers\/([^/]+)\/(\w+)$/)
   if(m){
    const id=decodeURIComponent(m[1]),act=m[2],post=req.method==='POST'
-   const binding=this.sessions.current(req,act!=='read'&&act!=='view')
    const b=post?await body(req):{}
+   const binding=this.sessions.current(req,act!=='read'&&act!=='view')
    this.checkPane(binding,b.pane)
    if(act==='reply'&&post){
     const q=this.store.getQuestion(b.question_id)
@@ -334,6 +347,13 @@ export class Broker implements RuntimeHooks{
    }
    this.sessions.guardWorker(binding,id)
    if(!this.store.worker(id))return json({error:'unknown worker'},{status:404})
+   if(act==='draft'&&(post||req.method==='GET')){
+    if(caller.role!=='coordinator'||!binding?.sessionId)throw new RequestError('worker drafts require a bound session',403)
+    if(!post)return json({text:this.store.workerDraft(binding.id,binding.sessionId,id)??''})
+    if(typeof b.text!=='string')throw new RequestError('expected draft text',400)
+    this.store.saveWorkerDraft(binding.id,binding.sessionId,id,b.text)
+    return json({ok:true})
+   }
    if(act==='stop'&&post)return json(await this.stopWorker(id,b))
    if(act==='dismiss'&&post)return json(this.dismissWorker(id))
    if(act==='followup'&&post)return json(await this.sendToWorker(id,b.task??'',b.mode??'queue',binding))
@@ -659,7 +679,7 @@ export class Broker implements RuntimeHooks{
   const worker=this.store.worker(id)
   if(!worker)return
   const tools=this.store.toolsForView(id)
-  return{worker,plan:worker.plan,tools,dispatches:this.store.dispatchesFor(id),transcript:mergeTranscript(this.store.transcriptFor(id),tools),queuedMessages:this.store.queuedWorkerMessages(id)}
+  return{worker,plan:worker.plan,tools,dispatches:this.store.dispatchesFor(id),transcript:mergeTranscript(this.store.transcriptFor(id),tools),queuedMessages:this.store.queuedWorkerMessages(id),questions:this.store.pendingQuestionsForWorker(id)}
  }
  private requestKey(operation:string,key:string,pane:string,windowKey:string,binding?:CoordinatorBinding){
   return JSON.stringify(binding?[operation,binding.id,key]:[operation,null,pane,windowKey,key])
@@ -939,14 +959,14 @@ export class Broker implements RuntimeHooks{
   const option=optionFor(answer)
   return permissionResult(!deny(answer)&&option&&isAllowOption(option)?option.id:undefined)
  }
- askCoordinator(workerId:string,dispatchId:string|undefined,question:string,options?:string[],kind:QuestionRecord['kind']='permission',signal?:AbortSignal,accept?:(x:string)=>boolean){
+ askCoordinator(workerId:string,dispatchId:string|undefined,question:string,options?:string[],kind:QuestionRecord['kind']='permission',signal?:AbortSignal,accept?:(x:string)=>boolean,fields?:QuestionRecord['fields']){
   if(this.closed||signal?.aborted)return Promise.resolve('error: question cancelled')
   const rr=this.activeOrResolve(workerId,dispatchId)
   if('error'in rr)return Promise.resolve(`error: ${rr.error}`)
   const worker=this.store.worker(workerId)!
   const choices=options?.length?' Options: '+options.join(', ')+'.':''
   const {q,wake}=this.store.db.transaction(()=>{
-   const q=this.store.question({workerId,dispatchId:rr.dispatch.id,question,options,kind})
+   const q=this.store.question({workerId,dispatchId:rr.dispatch.id,question,options,kind,fields})
    return{q,wake:this.recordWake(worker.pane,'wake_coordinator',`Worker ${workerId} asks: ${question.slice(0,500)}${choices}${questionSuffix(q.id)}`,workerId,{questionId:q.id,dispatchId:q.dispatchId})}
   }).immediate()
   const {promise,resolve}=Promise.withResolvers<string>()

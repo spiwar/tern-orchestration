@@ -1,5 +1,6 @@
 import {boundedOutput,providerUsage,structured,type WorkerUsage} from './worker-output'
 import {AcpClient} from './acp-client'
+import {questionFields,elicitationValue} from './worker-questions'
 import {acpInitialize,configOptions,matchCatalogModel,mergeSessionConfig,modeName,parseAgentCatalog,selectChoices,unavailableModel,type AcpSessionConfig,type ModelSuggestion} from './agent-catalog'
 import {resolveAgent} from './agent-registry'
 import {modeCandidates,providerProfile,type ProviderProfile} from './provider-profiles'
@@ -13,7 +14,7 @@ export interface RuntimeHooks{
  sessionReady?(workerId:string,x:Partial<Pick<WorkerRecord,'acpSessionId'|'executedModel'|'executedEffort'|'currentMode'|'sessionTitle'|'plan'>>):void
  catalog?(entry:AgentCatalogEntry):void
  findModelSuggestion?(model:string,agent:string):ModelSuggestion|undefined
- askCoordinator?(workerId:string,dispatchId:string,question:string,options?:string[],kind?:QuestionRecord['kind']):Promise<string>
+ askCoordinator?(workerId:string,dispatchId:string,question:string,options?:string[],kind?:QuestionRecord['kind'],signal?:AbortSignal,accept?:(x:string)=>boolean,fields?:QuestionRecord['fields']):Promise<string>
  promptDone(worker:WorkerRecord,dispatch:DispatchRecord,output:string,stopReason?:string):void
  error(worker:WorkerRecord,dispatch:DispatchRecord,error:string):void
  permission(worker:WorkerRecord,dispatch:DispatchRecord,request:any):Promise<any>
@@ -94,17 +95,6 @@ function workId(id:unknown):id is string{return typeof id==='string'&&id.length>
 function cancelled(state:unknown){return typeof state==='string'&&/^(cancelled|canceled|stopped|interrupted|aborted)$/i.test(state)}
 function workEnded(state:unknown){
  return state==='completed'||state==='failed'||cancelled(state)
-}
-
-function elicitationValue(value:unknown,field:any):boolean{
- if(field.enum&&!field.enum.includes(value))return false
- if(field.oneOf&&!field.oneOf.some((choice:any)=>choice.const===value))return false
- if(field.type==='string')return typeof value==='string'&&value.length>=(field.minLength??0)&&value.length<=(field.maxLength??Infinity)
- if(field.type==='boolean')return typeof value==='boolean'
- if(field.type==='array')return Array.isArray(value)&&value.length>=(field.minItems??0)&&value.length<=(field.maxItems??Infinity)&&value.every(item=>elicitationValue(item,field.items??{}))
- if(field.type==='number'||field.type==='integer')return typeof value==='number'&&Number.isFinite(value)
-  &&(field.type!=='integer'||Number.isInteger(value))&&value>=(field.minimum??-Infinity)&&value<=(field.maximum??Infinity)
- return field.type==null&&(Array.isArray(field.enum)||Array.isArray(field.oneOf))
 }
 
 export type SteerResult=boolean|'startedNewTurn'
@@ -541,8 +531,8 @@ export class AcpWorkerRuntime{
   }else if(typ==='usage_update')this.hooks.usage(this.worker.id,providerUsage(u),this.currentDispatch)
  }
  currentDispatch=''
- private ask(question:string,options?:string[]){
-  return this.hooks.askCoordinator?.(this.worker.id,this.currentDispatch,question,options,'permission')??Promise.resolve('cancel')
+ private ask(question:string,options?:string[],fields?:QuestionRecord['fields']){
+  return this.hooks.askCoordinator?.(this.worker.id,this.currentDispatch,question,options,'permission',undefined,undefined,fields)??Promise.resolve('cancel')
  }
  private async elicit(params:any){
   const fields=Object.entries<any>(params.requestedSchema?.properties??{})
@@ -550,7 +540,7 @@ export class AcpWorkerRuntime{
   const [only]=fields
   const choices=fields.length===1?(only?.[1].enum??only?.[1].oneOf?.map((choice:any)=>choice.const)):undefined
   const instructions=fields.length===1?` (${only?.[1].title??only?.[0]})`:fields.length?` Reply with a JSON object containing ${fields.map(([key])=>key).join(', ')}.`:''
-  const answer=(await this.ask(`${this.worker.agent} requests input: ${message}${instructions} Reply with decline or cancel to dismiss.`,choices?.map(String))).trim()
+  const answer=(await this.ask(`${this.worker.agent} requests input: ${message}${instructions} Reply with decline or cancel to dismiss.`,choices?.map(String),questionFields(params.requestedSchema))).trim()
   if(cancelAnswer(answer))return {action:'cancel'}
   if(/^decline$/i.test(answer))return {action:'decline'}
   let input:unknown

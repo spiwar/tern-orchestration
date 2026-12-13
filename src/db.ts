@@ -111,7 +111,7 @@ export class CoordinatorLeases{
 }
 
 type WorkerRow=Omit<WorkerRecord,'agent'|'dismissed'|'filesModified'|'plan'>&{agent:string|null;dismissed:number|null;filesModified:string|null;plan:string|null}
-type QuestionRow=Omit<QuestionRecord,'options'|'kind'>&{options:string|null;kind:QuestionRecord['kind']|null}
+type QuestionRow=Omit<QuestionRecord,'options'|'kind'|'fields'>&{options:string|null;kind:QuestionRecord['kind']|null;fields:string|null}
 type WidgetRow=Omit<WidgetRecord,'spec'>&{specJson:string|null}
 function rowWidget({specJson,...row}:WidgetRow):WidgetRecord{
  return {...row,coordinatorId:row.coordinatorId??undefined,summary:row.summary??undefined,height:row.height??undefined,
@@ -130,6 +130,7 @@ export class Store{
   this.db.exec(`CREATE TABLE IF NOT EXISTS workers(id TEXT PRIMARY KEY,name TEXT,windowKey TEXT,pane TEXT,task TEXT,model TEXT,effort TEXT,mode TEXT,status TEXT,dismissed INTEGER,createdAt INTEGER,updatedAt INTEGER,startedAt INTEGER,settledAt INTEGER,summary TEXT,output TEXT,error TEXT,reportPath TEXT,filesModified TEXT,toolCount INTEGER,tokens INTEGER,contextPct REAL,currentDoing TEXT,acpSessionId TEXT,executedModel TEXT,executedEffort TEXT,worktreePath TEXT,worktreeBranch TEXT,cwd TEXT,agent TEXT DEFAULT 'codex');
 CREATE TABLE IF NOT EXISTS dispatches(id TEXT PRIMARY KEY,workerId TEXT,task TEXT,status TEXT,createdAt INTEGER,finishedAt INTEGER,followUpOf TEXT,clientRequestId TEXT,reported INTEGER);
 CREATE TABLE IF NOT EXISTS worker_messages(id TEXT PRIMARY KEY,workerId TEXT,task TEXT,status TEXT,createdAt INTEGER,deliveredAt INTEGER,dispatchId TEXT);
+CREATE TABLE IF NOT EXISTS worker_drafts(coordinatorId TEXT NOT NULL,sessionKey TEXT NOT NULL,workerId TEXT NOT NULL,text TEXT NOT NULL,updatedAt INTEGER NOT NULL,PRIMARY KEY(coordinatorId,sessionKey,workerId));
 CREATE INDEX IF NOT EXISTS worker_messages_pending ON worker_messages(workerId,createdAt) WHERE status='queued';
 CREATE TABLE IF NOT EXISTS tool_events(id INTEGER PRIMARY KEY AUTOINCREMENT,toolCallId TEXT,workerId TEXT,dispatchId TEXT,label TEXT,state TEXT,t0 INTEGER,t1 INTEGER,target TEXT,files TEXT,output TEXT);
 CREATE INDEX IF NOT EXISTS tool_events_worker ON tool_events(workerId,id);
@@ -152,7 +153,7 @@ CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY,sourcePane TEXT,sourceWi
     ['transcript_entries','report','TEXT'],['workers','agent',"TEXT DEFAULT 'codex'"],
     ['workers','plan','TEXT'],['workers','currentMode','TEXT'],['workers','sessionTitle','TEXT'],
     ['workers','coordinatorId','TEXT'],['workers','interruptedAt','INTEGER'],
-    ['wakes','coordinatorId','TEXT'],['questions','kind','TEXT'],
+    ['wakes','coordinatorId','TEXT'],['questions','kind','TEXT'],['questions','fields','TEXT'],
     ['handoffs','sourceCoordinatorId','TEXT'],['handoffs','targetCoordinatorId','TEXT'],
     ['handoffs','state','TEXT'],['handoffs','error','TEXT'],
     ['workers','turnEpoch','INTEGER NOT NULL DEFAULT 0'],['dispatches','tokenHash','TEXT'],['dispatches','tokenRevokedAt','INTEGER'],
@@ -343,6 +344,25 @@ INSERT OR IGNORE INTO coordinators(id,provider)
  queuedWorkerMessages(workerId:string):QueuedWorkerMessage[]{
   return this.db.query<QueuedWorkerMessage,[string]>("SELECT id,workerId,task,status,createdAt FROM worker_messages WHERE workerId=? AND status='queued' ORDER BY createdAt,rowid").all(workerId)
  }
+ workerDraft(coordinatorId:string,sessionKey:string,workerId:string){
+  return this.db.query<{text:string},[string,string,string]>('SELECT text FROM worker_drafts WHERE coordinatorId=? AND sessionKey=? AND workerId=?').get(coordinatorId,sessionKey,workerId)?.text
+ }
+ saveWorkerDraft(coordinatorId:string,sessionKey:string,workerId:string,text:string){
+  const key=[coordinatorId,sessionKey,workerId]
+  this.db.transaction(()=>{
+   if(!text||text.length>65536){
+    this.db.run('DELETE FROM worker_drafts WHERE coordinatorId=? AND sessionKey=? AND workerId=?',key)
+    return
+   }
+   this.db.run('INSERT OR REPLACE INTO worker_drafts VALUES (?,?,?,?,?)',[...key,text,now()])
+   this.db.run('DELETE FROM worker_drafts WHERE rowid IN (SELECT rowid FROM worker_drafts ORDER BY updatedAt DESC,rowid DESC LIMIT -1 OFFSET 128)')
+  }).immediate()
+ }
+ takeQueuedWorkerMessage(workerId:string,messageId:string){
+  return this.db.transaction(()=>this.db.query<QueuedWorkerMessage,[string,string]>(
+   "UPDATE worker_messages SET status='cancelled' WHERE workerId=? AND id=? AND status='queued' RETURNING id,workerId,task,status,createdAt"
+  ).get(workerId,messageId)).immediate()
+ }
  claimQueuedWorkerMessages(workerId:string,dispatchId:string):QueuedWorkerMessage[]{
   return this.db.transaction(()=>{
    const messages=this.queuedWorkerMessages(workerId),deliveredAt=now()
@@ -402,13 +422,13 @@ INSERT OR IGNORE INTO coordinators(id,provider)
  }
  question(q:Partial<QuestionRecord>&{workerId:string;dispatchId:string;question:string}):QuestionRecord{
   const x:QuestionRecord={id:q.id??rid('q'),status:'pending',createdAt:now(),...q}as QuestionRecord
-  this.db.run('INSERT INTO questions (id,workerId,dispatchId,question,options,status,answer,createdAt,answeredAt,kind) VALUES (?,?,?,?,?,?,?,?,?,?)',[x.id,x.workerId,x.dispatchId,x.question,JSON.stringify(x.options??null),x.status,x.answer??null,x.createdAt,x.answeredAt??null,x.kind??null]);return x
+  this.db.run('INSERT INTO questions (id,workerId,dispatchId,question,options,status,answer,createdAt,answeredAt,kind,fields) VALUES (?,?,?,?,?,?,?,?,?,?,?)',[x.id,x.workerId,x.dispatchId,x.question,JSON.stringify(x.options??null),x.status,x.answer??null,x.createdAt,x.answeredAt??null,x.kind??null,JSON.stringify(x.fields??null)]);return x
  }
  answerQuestion(id:string,answer:string){
   return this.db.run("UPDATE questions SET status='answered',answer=?,answeredAt=? WHERE id=? AND status='pending'",[answer,now(),id]).changes>0
  }
  private rowQuestion(r:QuestionRow):QuestionRecord{
-  return {...r,options:r.options?JSON.parse(r.options)??undefined:undefined,kind:r.kind??undefined}
+  return {...r,options:r.options?JSON.parse(r.options)??undefined:undefined,fields:r.fields?JSON.parse(r.fields)??undefined:undefined,kind:r.kind??undefined}
  }
  getQuestion(id:string){
   const r=this.db.query<QuestionRow,[string]>('SELECT * FROM questions WHERE id=?').get(id)
