@@ -52,7 +52,7 @@ const acpOps=(proxy:TspProxy,s:number,ops:any[])=>frameOps(proxy.output(Buffer.f
 
 test('reports ACP mode changes from dock props, spans and descendant text',()=>{
  const modes:string[]=[]
- const p=new TspProxy({workers:()=>[],action(){},modeChanged:mode=>modes.push(mode)},()=>{})
+ const p=new TspProxy({workers:()=>[],action(){},modeChanged:mode=>modes.push(mode)},()=>{},undefined,'codex')
  const pill='mode',label='mode.label'
  acpOps(p,1,[['add','dock','root',null,{id:'dock',k:'col',c:[
   {id:pill,k:'button',p:{role:'omp.composer.mode'},c:[{id:label,k:'text',p:{text:'Full access'}}]},
@@ -63,11 +63,93 @@ test('reports ACP mode changes from dock props, spans and descendant text',()=>{
  acpOps(p,5,[['set',label,{text:'Default'}]])
  acpOps(p,6,[['text',label,'replace','Auto']])
  acpOps(p,7,[['text',label,'replace','Workspace write']])
- acpOps(p,8,[['set',label,{text:'Bypass permissions'}]])
- acpOps(p,9,[['set',label,{text:'Read-only'}]])
- acpOps(p,10,[['set',label,{text:'Manual'}]])
- expect(modes).toEqual(['full-access','auto','read-only','ask','auto','full-access','read-only','ask'])
+ acpOps(p,8,[['set',label,{text:'Agent'}]])
+ acpOps(p,9,[['set',label,{text:'workspace-write'}]])
+ acpOps(p,10,[['set',label,{text:'agent'}]])
+ acpOps(p,11,[['set',label,{text:'Agent (Full Access)'}]])
+ acpOps(p,12,[['set',label,{text:'Read-only'}]])
+ acpOps(p,13,[['set',label,{text:'Manual'}]])
+ expect(modes).toEqual(['full-access','auto','read-only','ask','auto','ask','auto','ask','auto','full-access','read-only','ask'])
  expect(p.coordinatorMode).toBe('ask')
+})
+
+test('hidden and detached dock subtrees cannot supply permission labels',()=>{
+ const p=new TspProxy({workers:()=>[],action(){}},()=>{},undefined,'codex')
+ const role='omp.composer.mode'
+ acpOps(p,1,[['add','dock','root',null,{id:'dock',k:'col',c:[
+  {id:'group',k:'row',c:[{id:'high',k:'button',p:{role},c:[
+   {id:'inner',k:'row',c:[{id:'high.text',k:'text',p:{text:'Full access'}}]},
+  ]}]},
+  {id:'low',k:'text',p:{role,text:'Read-only'}},
+ ]}]])
+ expect(p.coordinatorMode).toBe('full-access')
+ acpOps(p,2,[['set','group',{hidden:true}]])
+ expect(p.coordinatorMode).toBe('read-only')
+ acpOps(p,3,[['set','group',{hidden:false}],['set','inner',{hidden:true}]])
+ expect(p.coordinatorMode).toBe('ask')
+ acpOps(p,4,[['set','inner',{hidden:false}]])
+ expect(p.coordinatorMode).toBe('full-access')
+ acpOps(p,5,[['move','group','layer',null]])
+ expect(p.coordinatorMode).toBe('read-only')
+ acpOps(p,6,[['add','group','dock',null,{id:'group',k:'row'}]])
+ expect(p.coordinatorMode).toBe('read-only')
+})
+
+for(const [provider,full,auto,conservative,unknown] of [
+ ['devin','Bypass Permissions','Smart',['Code','Ask'],'Bypass permissions off'],
+ ['zcode','yolo','guarded',['edit','build'],'yolo (disabled)'],
+] as const)test(`${provider} permissions follow composer modes without retaining removed or unknown modes`,()=>{
+ const p=new TspProxy({workers:()=>[],action(){}},()=>{},undefined,provider)
+ const mount=(label:string)=>['add','mode','dock.composer',null,{id:'mode',k:'text',p:{role:'omp.composer.mode',label}}]
+ const patch=(text:string)=>['set','mode',{text}]
+ acpOps(p,1,[composerMount,mount(full.toUpperCase())])
+ expect(p.coordinatorMode).toBe('full-access')
+ acpOps(p,2,[patch(unknown)])
+ expect(p.coordinatorMode).toBe('ask')
+ acpOps(p,3,[patch(auto)])
+ expect(p.coordinatorMode).toBe('auto')
+ acpOps(p,4,[patch('Plan')])
+ expect(p.coordinatorMode).toBe('read-only')
+ for(const [i,label] of conservative.entries()){
+  acpOps(p,5+2*i,[patch(full)])
+  expect(p.coordinatorMode).toBe('full-access')
+  acpOps(p,6+2*i,[patch(label)])
+  expect(p.coordinatorMode).toBe(i===0?'accept-edits':'ask')
+ }
+ acpOps(p,9,[patch(full)])
+ acpOps(p,10,[['del','mode']])
+ expect(p.coordinatorMode).toBe('ask')
+})
+
+test('an unrecognized ACP provider cannot elevate via arbitrary labels or other providers’ modes',()=>{
+ const p=new TspProxy({workers:()=>[],action(){}},()=>{},undefined,'custom')
+ acpOps(p,1,[composerMount,['add','mode','dock.composer',null,{id:'mode',k:'text',p:{role:'omp.composer.mode',text:'Full access'}}]])
+ expect(p.coordinatorMode).toBe('full-access')
+ for(const [i,text] of ['Not full access','Bypass Permissions','yolo','smart','guarded'].entries()){
+  acpOps(p,i+2,[['set','mode',{text}]])
+  expect(p.coordinatorMode).toBe('ask')
+ }
+})
+
+test('initial ACP attach retains replayed mode but not replayed turns; later switches invalidate that mode',()=>{
+ const modes:string[]=[]
+ const identity=new SessionIdentityTracker('devin',()=>p.resetSession())
+ const p=new TspProxy({workers:()=>[],action(){},modeChanged:mode=>modes.push(mode)},()=>{},identity,'devin')
+ const session=(id:string)=>p.output(Buffer.from(`\x1b]1337;SetUserVar=tern_acp_session=${Buffer.from(`devin:${id}`).toString('base64')}\x07`))
+ acpOps(p,1,[
+  ['add','main','acp',null,{id:'main',k:'col',c:[{id:'replayed',k:'text',p:{role:'omp.assistant',text:'Replayed turn'}}]}],
+  composerMount,
+  ['add','mode','dock.composer',null,{id:'mode',k:'text',p:{role:'omp.composer.mode',text:'Bypass Permissions'}}],
+ ])
+ expect(p.captureTranscript().map(turn=>turn.text)).toEqual(['Replayed turn'])
+ session('first')
+ expect(p.coordinatorMode).toBe('full-access')
+ expect(p.captureTranscript()).toEqual([])
+ session('next')
+ acpOps(p,2,[['set','mode',{hidden:false}]])
+ expect(p.coordinatorMode).toBe('ask')
+ acpOps(p,3,[['set','mode',{text:'Smart'}]])
+ expect(modes).toEqual(['full-access','ask','auto'])
 })
 
 test('Codex requests extended context on new, typed and restored chats without overriding explicit settings',()=>{
@@ -264,7 +346,7 @@ test('native omp shares tray visibility, card order, peek and focus with externa
 
 test('native omp worker and workplane actions pass through while external worker actions are local',()=>{
  const id='w_123'
- const {p,injected,actions}=setup([w(id,'running')])
+ const {p,injected,actions,workers}=setup([w(id,'running')])
  ompOpen(p)
  ompOps(p,1,ompMount)
  for(const act of ['tray.open=subagent-1','tray.peek=subagent-1','tray.stop=subagent-1','tray.dismiss=subagent-1',
@@ -274,14 +356,20 @@ test('native omp worker and workplane actions pass through while external worker
  }
  expect(actions).toEqual([])
  expect(p.input(ompAction('tray.peek='+id))).toHaveLength(0)
- expect(injected.at(-1)).toContain('orch.tray.peek.dismiss')
+ expect(injected.at(-1)).toContain('orch.tray.peek.stop')
+ expect(injected.at(-1)).not.toContain('orch.tray.peek.dismiss')
  expect(p.input(ompAction('tray.peek='))).toHaveLength(0)
  expect(p.input(ompAction('tray.stop='+id))).toHaveLength(0)
  expect(actions).toEqual([['tray.stop',id]])
+ workers[0].status='stopped';p.workersUpdated()
+ expect(p.input(ompAction('tray.peek='+id))).toHaveLength(0)
+ expect(injected.at(-1)).toContain('orch.tray.peek.dismiss')
+ expect(injected.at(-1)).not.toContain('orch.tray.peek.stop')
+ expect(p.input(ompAction('tray.peek='))).toHaveLength(0)
  expect(p.input(ompAction('fleet.tape','orch.test'))).toHaveLength(0)
  expect(p.input(ompAction('fleet.tape=off'))).toHaveLength(0)
  expect(p.input(ompAction('tray.open='+id))).toHaveLength(0)
- expect(frameOps(injected.at(-1)!)).toContainEqual(['focus','orch.worker.input'])
+ expect(frameOps(injected.at(-1)!)).toContainEqual(['focus',`orch.worker.input.${id}`])
  p.output(Buffer.from(apc('o',{id:'s:10',mode:'screen',role:'omp.app.workplanes'})))
  const workplane=oscEvent({sf:'s:10',ev:'act',act:'tray.open=w_123',id:'main/1'})
  expect(Buffer.from(p.input(workplane))).toEqual(workplane)
@@ -297,24 +385,29 @@ test('native omp worker chat keeps edits, paste, undo, send and Escape local and
  ompOps(p,1,[...ompMount,userPrompt('main/3','A human prompt')])
  expect(p.input(ompAction('tray.open='+id))).toHaveLength(0)
  const opened=frameOps(injected.at(-1)!)
- expect(opened.find(op=>op[0]==='add'&&op[1]==='orch.worker.line')?.slice(2,4)).toEqual([ompComposer,null])
+ const composer=opened.find(op=>op[0]==='add'&&op[1]==='orch.worker.composer')!
+ expect(composer.slice(2,4)).toEqual([ompComposer,null])
+ expect(composer[4].p).toMatchObject({role:'omp.editor',composerPart:'composer',markdown:true})
+ expect(composer[4].c[0].c[0].p.text).toBe('codex worker')
+ const input=composer[4].c[1].c[0].id
  for(const node of [ompEditor,ompLine,ompBar,'main/3'])expect(opened).toContainEqual(['set',node,{hidden:true}])
  expect(ompOps(p,2,[['focus',ompInput],['set',ompLine,{hidden:false}]])).toEqual([
   ['set',ompLine,{hidden:false}],['set',ompLine,{hidden:true}],
  ])
  expect(p.input(ompEvent({ev:'edit',id:ompInput,from:0,to:0,text:'stale',cursor:5}))).toHaveLength(0)
  expect(p.input(ompEvent({ev:'send',id:ompInput,text:'stale'}))).toHaveLength(0)
- expect(p.input(ompEvent({ev:'edit',id:'orch.worker.input',from:0,to:0,text:'hello',cursor:5}))).toHaveLength(0)
+ expect(p.input(ompEvent({ev:'edit',id:input,from:0,to:0,text:'hello',cursor:5}))).toHaveLength(0)
  expect(p.input(Buffer.from('\x1b[200~ world\x1b[201~'))).toHaveLength(0)
- expect(p.input(ompEvent({ev:'undo',id:'orch.worker.input'}))).toHaveLength(0)
- expect(frameOps(injected.at(-1)!)).toEqual([['set','orch.worker.input',{text:'hello',cursor:5}]])
+ expect(p.input(ompEvent({ev:'undo',id:input}))).toHaveLength(0)
+ expect(frameOps(injected.at(-1)!)).toEqual([['set',input,{text:'hello',cursor:5}]])
  expect(p.input(Buffer.from('\r'))).toHaveLength(0)
- expect(sent).toEqual([[id,'hello','interrupt']])
+ expect(sent).toEqual([[id,'hello','steer']])
  expect(p.input(Buffer.from('\x1b'))).toHaveLength(0)
  expect(actions).toEqual([['tray.stop',id]])
  workers[0].status='done';p.workersUpdated()
  expect(p.input(Buffer.from('\x1b'))).toHaveLength(0)
  const exited=frameOps(injected.at(-1)!)
+ expect(exited).toContainEqual(['del','orch.worker.composer'])
  expect(exited).toContainEqual(['set','main/3',{hidden:false}])
  expect(exited).toContainEqual(['set',ompLine,{hidden:false}])
  expect(exited.some(op=>op[1]===ompEditor+'/chips')).toBe(false)
@@ -556,6 +649,55 @@ for(const kind of ['append','replace','add','set'])test('wake text arriving via 
  expect(acpOps(p,4,[['del','wake']])).toEqual([['del','wake'],['del','orch.receipt.wake.0'],['del','orch.receipt.wake.1']])
 })
 
+test('coalesced attachment briefs keep the whole prompt visible, including streamed additions',()=>{
+ const {p}=setup([])
+ const completion='Worker '+workerId+' done: Reviewed.'
+ const transfer='Attached 1 workers: '+workerId+' is still running.'
+ const separator='\n\n---\n\n'
+ const prompt=userPrompt('mixed',completion+separator+transfer)
+ expect(acpOps(p,1,[prompt])).toEqual([prompt])
+ expect(acpOps(p,2,[userPrompt('stream',completion)])).toContainEqual(['set','stream',{hidden:true}])
+ const updated=acpOps(p,3,[['text','stream.text','append',separator+transfer]])
+ expect(updated).toContainEqual(['set','stream',{hidden:false}])
+ expect(updated).toContainEqual(['del','orch.receipt.stream.0'])
+})
+
+test('UTF-16 splices followed by appends update transcripts, receipts, tools and mode pills',()=>{
+ const {p}=setup([w(workerId,'done')])
+ acpOps(p,1,[
+  userPrompt('prompt','💡 check X later'),
+  ['add','tool','main',null,delegation('tool',[resultNode('result','worker_id: ?')])],
+  ['add','pill','dock',null,{id:'pill',k:'button',p:{role:'omp.composer.mode',spans:[{t:'Read-only'}]}}],
+ ])
+ const changes=[
+  ['splice','prompt.text',9,1,'this'],['text','prompt.text','append','!'],
+  ['splice','result',11,1,workerId.slice(0,9)],['text','result','append',workerId.slice(9)],
+  ['splice','pill',0,9,'Full'],['text','pill','append',' access'],
+ ]
+ const ops=acpOps(p,2,changes)
+ expect(ops.slice(0,changes.length)).toEqual(changes)
+ expect(p.coordinatorMode).toBe('full-access')
+ expect(p.captureTranscript().map(turn=>turn.text)).toEqual(['💡 check this later!',''])
+ expect(p.captureTranscript()[1].tools?.[0].output).toBe('worker_id: '+workerId)
+ expect(ops).toContainEqual(['set','tool',{hidden:true}])
+ expect(ops.some(([op,id])=>op==='add'&&id==='orch.agent.wrap.'+workerId)).toBe(true)
+ const wake='Worker '+workerId+' done: Finished.'
+ expect(acpOps(p,3,[['splice','prompt.text',0,21,wake]])).toContainEqual(['set','prompt',{hidden:true}])
+ expect(p.captureTranscript()[0].text).toBe(wake)
+})
+
+test('populated welcome and status blocks stay out of the omp handoff transcript',()=>{
+ const {p}=setup([])
+ ompOpen(p)
+ ompOps(p,1,[...ompMount,
+  ['add','welcome','main',null,{id:'welcome',k:'col',p:{role:'omp.welcome.block'},c:[resultNode('intro','Welcome to omp')]}],
+  ['add','status','main',null,{id:'status',k:'col',p:{role:'omp.status-block',text:'Connected'}}],
+  userPrompt('prompt','Hello'),
+  ['add','reply','main',null,{id:'reply',k:'md',p:{role:'omp.assistant',text:'Hi'}}],
+ ])
+ expect(p.captureTranscript().map(({role,text})=>[role,text])).toEqual([['user','Hello'],['assistant','Hi']])
+})
+
 test('normal human prompts and quoted wake reports keep their original bubbles',()=>{
  const {p}=setup([])
  const normal=userPrompt('human','Check whether Worker '+workerId+' finished.')
@@ -598,6 +740,8 @@ test('tray and peek avatars show the provider icon and status for every worker s
   expect(card.p.status).toBe(status)
   expect(card.c[0].c[0]).toMatchObject({id:'worker.av',k:'avatar',p:{icon,size:'xs',status:tone}})
   expect(peek.c[0].c[0]).toMatchObject({id:'orch.tray.peek.av',k:'avatar',p:{icon,size:'sm',status:tone}})
+  const live=status==='running'||status==='queued'
+  expect(peek.c[0].c.filter((child:any)=>child.k==='button').map((child:any)=>child.p.text)).toEqual(['Open',live?'Stop':'Dismiss','Close'])
  }
 })
 
@@ -758,6 +902,8 @@ test('an ACP identity switch clears worker state and rejects late detail without
  let workers=[worker],request=first.promise
  const tracker=new SessionIdentityTracker('codex',()=>{workers=[];proxy.resetSession()})
  const proxy=new TspProxy({workers:()=>workers,workerView:()=>request,action(){}},s=>{if(s.startsWith('\x1b_tsp;f;'))injected.push(s)},tracker)
+ proxy.output(Buffer.from(`\x1b]1337;SetUserVar=tern_acp_session=${Buffer.from('codex:old').toString('base64')}\x07`))
+ workers=[worker]
  acpOps(proxy,1,[
   ['add','main','acp',null,{id:'main',k:'col',c:[{id:'old',k:'text',p:{text:'Old coordinator transcript'}}]}],
   composerMount,
@@ -783,7 +929,7 @@ test('an ACP identity switch clears worker state and rejects late detail without
  expect(reset).toContainEqual(['del','orch.tray'])
  expect(reset.some(([op,id])=>op==='del'&&id.startsWith('orch.chat.'))).toBe(true)
  expect(proxy.captureTranscript().map(turn=>turn.text)).toEqual(['New coordinator transcript'])
- expect(proxy.coordinatorMode).toBeUndefined()
+ expect(proxy.coordinatorMode).toBe('ask')
  const firstAck=JSON.parse(frames[0]!.slice(8,-2)).s,secondAck=JSON.parse(frames[1]!.slice(8,-2)).s
  expect(mappedAck(proxy,firstAck)).toBe(1)
  expect(proxy.input(Buffer.from('old suffix\x1b[20'))).toHaveLength(0)
@@ -802,7 +948,7 @@ test('an ACP identity switch clears worker state and rejects late detail without
  await reopened
  const updates=injected.slice(start).flatMap(frameOps)
  expect(updates.find(([op,id])=>op==='add'&&id==='orch.worker.line')?.[4].c[0].p.text).toBe('')
- expect(updates).toContainEqual(['set','orch.worker.input',{text:'fresh',cursor:5}])
+ expect(updates).toContainEqual(['set',`orch.worker.input.${workerId}`,{text:'fresh',cursor:5}])
  expect(JSON.stringify(updates)).toContain('current worker transcript')
  expect(JSON.stringify(updates)).not.toMatch(/old draft|old paste|old suffix|late transcript/)
 })
@@ -829,10 +975,12 @@ test('read-only viewers can inspect workers but cannot steer, stop, dismiss or s
  expect(injected.join('')).not.toMatch(/orch\.chat\.[^.]+\.(stop|dismiss)/)
  const opened=injected.flatMap(frameOps)
  expect(opened.find(([op,id])=>op==='add'&&id==='orch.worker.line')?.[4].c[0].p.readonly).toBe(true)
- expect(opened.find(([op,id])=>op==='add'&&id==='orch.worker.bar')?.[4].c.map((node:any)=>node.id)).toEqual(['orch.worker.status','orch.worker.main'])
- for(const act of [`tray.stop=${workerId}`,`tray.kill=${workerId}`,`tray.dismiss=${workerId}`,'orch.worker_send'])
+ const bar=opened.find(([op,id])=>op==='add'&&id==='orch.worker.bar')![4]
+ expect(JSON.stringify(bar)).not.toMatch(/orch\.worker\.(send|stop)/)
+ expect(opened.find(([op,id])=>op==='add'&&id==='orch.composer.focus')![4].c.at(-1).p.composerPart).toBe('exit')
+ for(const act of [`tray.stop=${workerId}`,`tray.kill=${workerId}`,`tray.dismiss=${workerId}`,`orch.worker_send=${workerId}`,`orch.worker_interrupt=${workerId}`])
   expect(proxy.input(oscEvent({ev:'act',id:'orch.tray',act}))).toHaveLength(0)
- expect(proxy.input(oscEvent({ev:'send',id:'orch.worker.input',text:'explicit follow-up'}))).toHaveLength(0)
+ expect(proxy.input(oscEvent({ev:'send',id:`orch.worker.input.${workerId}`,text:'explicit follow-up'}))).toHaveLength(0)
  expect(proxy.input(Buffer.from('typed follow-up\r'))).toHaveLength(0)
  expect(proxy.input(Buffer.from('\x1b'))).toHaveLength(0)
  expect(injected.at(-1)).toContain('orch.worker.line')
@@ -929,6 +1077,73 @@ const screenDetail=(id:string):WorkerView=>({
  dispatches:[{id:'d',workerId:id,task:`Task for ${id}`,status:'running',createdAt:1,reported:false}],
  tools:[],transcript:[{id:1,workerId:id,dispatchId:'d',kind:'message',text:`Reply from ${id}`,createdAt:2}],
 })
+test('closing a fallback worker releases the keyboard and restores a kept surface before adoption',async()=>{
+ for(const keep of [true,false]){
+  const {p,injected}=setup([w('a','running')],async id=>screenDetail(id))
+  acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col',c:[
+   {id:'saved',k:'md',p:{text:'Coordinator turn',role:'omp.assistant'}},
+   {id:'collapsed',k:'md',p:{hidden:true}},
+  ]}],composerMount])
+  await p.openWorkerChat('a')
+  const rows=injected.flatMap(frameOps).filter(([op,id])=>op==='add'&&id.startsWith('orch.chat.'))
+  expect(rows.length).toBeGreaterThan(0)
+  expect(p.input(Buffer.from('\x1b[20'))).toHaveLength(0)
+  const close=apc('x',{id:'acp',keep})
+  const forwarded=Buffer.from(p.output(Buffer.from(close))).toString()
+  expect(forwarded).toEndWith(close)
+  expect(Buffer.from(p.input(Buffer.from('Main'))).toString()).toBe('Main')
+  if(!keep){expect(forwarded).toBe(close);continue}
+  const restored=frameOps(forwarded.slice(0,-close.length))
+  for(const [,id] of rows)expect(restored).toContainEqual(['del',id])
+  expect(restored).toContainEqual(['del','orch.worker.line'])
+  expect(restored).toContainEqual(['set','dock.composer.line',{hidden:false}])
+  expect(restored).toContainEqual(['set','saved',{hidden:false}])
+  expect(restored).toContainEqual(['set','collapsed',{hidden:true}])
+  p.output(Buffer.from(apc('o',{id:'acp',adopt:true})))
+  acpOps(p,2,[composerMount])
+  expect(p.captureTranscript().map(turn=>turn.text)).toEqual(['Coordinator turn'])
+  injected.length=0
+  await p.openWorkerChat('a')
+  expect(injected.join('')).toContain('Reply from a')
+ }
+})
+
+test('two resets during a chunked child frame still remove worker rows and restore controls once',async()=>{
+ const {p,injected}=setup([w('a','running')],async id=>screenDetail(id))
+ acpOps(p,1,[composerMount,userPrompt('main.prompt','Coordinator')])
+ await p.openWorkerChat('a')
+ const rows=injected.flatMap(frameOps).filter(([op,id])=>op==='add'&&id.startsWith('orch.chat.'))
+ expect(rows.length).toBeGreaterThan(0)
+ const [first,last]=childChunks('f','reset',Buffer.from(JSON.stringify({sf:'acp',s:2,ops:[]})),9)
+ injected.length=0
+ expect(p.output(first)).toHaveLength(0)
+ p.resetSession(false)
+ p.resetSession()
+ expect(injected).toHaveLength(0)
+ p.output(last)
+ const ops=injected.flatMap(frameOps)
+ for(const [,id] of rows)expect(ops.filter(([op,row])=>op==='del'&&row===id)).toHaveLength(1)
+ expect(ops).toContainEqual(['del','orch.worker.line'])
+ expect(ops).toContainEqual(['set','main.prompt',{hidden:false}])
+ expect(ops).toContainEqual(['set','dock.composer.line',{hidden:false}])
+ expect(ops).toContainEqual(['focus','dock.composer.line.input'])
+})
+
+test('removing the viewed worker closes its screen and refreshes the coordinator tray',async()=>{
+ const frames:string[]=[],workers=[w('a','done')]
+ const p=new TspProxy({workers:()=>workers,action(){},workerView:async id=>screenDetail(id)},frame=>frames.push(frame))
+ p.input(inlineHello)
+ acpOps(p,1,[composerMount])
+ await p.openWorkerChat('a')
+ frames.length=0
+ workers.length=0
+ p.workersUpdated()
+ expect(frames[0]).toStartWith('\x1b_tsp;x;')
+ const tray=frameOps(frames[1]).find(([op,id])=>op==='add'&&id==='orch.tray')
+ expect(tray[4].p.hidden).toBe(true)
+ expect(tray[4].c).toEqual([])
+})
+
 test('a late session marker cannot leave replayed coordinator turns above a worker, even without inline screens',async()=>{
  for(const features of [['inline','dock'],['dock','tray'],[]]){
   const frames:string[]=[]
@@ -975,15 +1190,22 @@ test('worker screen isolates acknowledgments, drafts, late events, coordinator w
  await p.openWorkerChat('a')
  const sf=JSON.parse(frames[0].slice(8,-2)).id
  const send=(ev:object)=>p.input(oscEvent({sf,...ev}))
- expect(send({ev:'edit',id:'orch.worker.input',text:'check',from:0,to:0,cursor:5})).toHaveLength(0)
+ const dock=frameOps(frames[2]).find(op=>op[1]==='dock')![4]
+ const composer=dock.c.at(-1)
+ expect(composer.p).toMatchObject({role:'omp.editor',composerPart:'composer',markdown:true,foldUnfocused:true})
+ const input=composer.c[1].c[0]
+ expect(input).toMatchObject({k:'editor',p:{sendable:false,readonly:false}})
+ expect(send({ev:'edit',id:input.id,text:'check',from:0,to:0,cursor:5})).toHaveLength(0)
  expect(p.input(Buffer.from(' now'))).toHaveLength(0)
  expect(frames.join('')).not.toContain('check now')
  expect(p.input(oscAck(2,sf))).toHaveLength(0)
- expect(frameOps(frames.at(-1)!)).toContainEqual(['set','orch.worker.input',{text:'check now',cursor:9}])
+ expect(frameOps(frames.at(-1)!)).toContainEqual(['set',input.id,{text:'check now',cursor:9}])
  expect(mappedAck(p,1)).toBe(1)
  const text=`Worker ${workerId} done: Update`
- expect(Buffer.from(send({ev:'send',id:'orch.worker.input',text}))).toEqual(oscEvent({sf:'acp',ev:'send',id:'dock.composer.line.input',text}))
- expect(send({ev:'action',act:'orch.worker_send',id:'orch.worker.send'})).toHaveLength(0)
+ expect(Buffer.from(send({ev:'send',id:input.id,text}))).toEqual(oscEvent({sf:'acp',ev:'send',id:'dock.composer.line.input',text}))
+ expect(p.input(oscEvent({sf:'acp',ev:'send',id:input.id,text:'wrong surface'}))).toHaveLength(0)
+ const button=composer.c[2].c.at(-1)
+ expect(send({ev:'action',act:button.p.actions.click,id:button.id})).toHaveLength(0)
  expect(sent).toEqual(['a:check now'])
  frames.length=0
  await p.openWorkerChat('b')
@@ -992,8 +1214,8 @@ test('worker screen isolates acknowledgments, drafts, late events, coordinator w
  expect(next).not.toBe(sf)
  expect(frames.join('')).toContain('Reply from b')
  expect(frames.join('')).not.toContain('Reply from a')
- expect(send({ev:'send',id:'orch.worker.input',text:'late'})).toHaveLength(0)
- expect(p.input(oscEvent({sf:next,ev:'action',id:'orch.worker.main',act:'orch.exit_worker'}))).toHaveLength(0)
+ expect(send({ev:'send',id:input.id,text:'late'})).toHaveLength(0)
+ expect(p.input(oscEvent({sf:next,ev:'action',id:'orch.composer.exit',act:'orch.exit_worker'}))).toHaveLength(0)
  expect(frames.at(-1)).toBe(apc('x',{id:next}))
  expect(sent).toEqual(['a:check now'])
  expect(Buffer.from(p.input(Buffer.from('coordinator'))).toString()).toBe('coordinator')
@@ -1030,7 +1252,8 @@ test('worker chat mounts in main, streams in place, switches workers and restore
    {id:2,workerId:id,dispatchId:'d',kind:'message',text:'**Verified** the result.',createdAt:6}]
  })
  const a=detail('a'),b=detail('b'),wrap=`orch.agent.wrap.${workerId}`
- const{p,injected}=setup([w('a','done'),w('b','done'),w(workerId,'done')],async id=>id==='a'?a:b)
+ a.worker.cwd='C:\\workspace\\project'
+ const{p,injected}=setup([{...w('a','done'),mode:'full-access',contextPct:3},w('b','done'),w(workerId,'done')],async id=>id==='a'?a:b)
  const event=(act:string,value?:string,id='orch.tray')=>p.input(Buffer.from(apc('e',{ev:'action',id,act,value})))
  const frame=(s:number,ops:any[])=>apc('f',{sf:'acp',s,ops})
  const ops=(s:string)=>JSON.parse(s.slice(8,-2)).ops as any[]
@@ -1075,15 +1298,24 @@ test('worker chat mounts in main, streams in place, switches workers and restore
  const line=opened.find(op=>op[0]==='add'&&op[1]==='orch.worker.line')!
  expect(line.slice(2,4)).toEqual(['dock.composer','dock.composer.line'])
  expect(line[4]).toMatchObject({k:'row',p:{role:'omp.composer.line',composerPart:'fold-row'},c:[{
-  id:'orch.worker.input',k:'editor',p:{text:'',cursor:0,maxLines:8,readonly:false,sendable:false,placeholder:'Message a (same session) · Enter send · Esc Main'}
+  id:'orch.worker.input.a',k:'editor',p:{text:'',cursor:0,maxLines:18,readonly:false,sendable:false,placeholder:'Message a'}
  }]})
  const bar=opened.find(op=>op[0]==='add'&&op[1]==='orch.worker.bar')!
  expect(bar.slice(2,4)).toEqual(['dock.composer','dock.composer.line'])
- expect(bar[4].p).toMatchObject({role:'omp.composer.bar',composerPart:'bar'})
- expect(bar[4].c.map((node:any)=>node.p.text)).toEqual(['a · gpt-5.4 · xhigh · done','Send','Main'])
+ expect(focus[4].c[1].p.text).toContain('3% context')
+ expect(focus[4].c[2].p).toMatchObject({text:'Back to Main',composerPart:'exit',actions:{click:'orch.exit_worker'}})
+ expect(bar[4].p).toMatchObject({role:'omp.composer.bar',composerPart:'bar',responsive:true})
+ const [model,extras,send]=bar[4].c
+ expect(model.p.composerPart).toBe('model')
+ expect(model.p.actions).toBeUndefined()
+ expect(model.c).toMatchObject([{k:'icon',p:{name:'provider:openai'}},{p:{text:'gpt-5.4'}},{p:{text:'xhigh',composerPart:'effort'}}])
+ expect(extras).toMatchObject({k:'status',p:{composerPart:'extras',grow:1},c:[{p:{text:'full-access',icon:'shield'}}]})
+ expect(extras.c[0].p.actions).toBeUndefined()
+ expect(opened.find(op=>op[0]==='add'&&op[1]==='orch.worker.cwd')?.[4].p).toMatchObject({text:'project',icon:'folder',title:a.worker.cwd})
+ expect(send).toMatchObject({k:'kbd',p:{role:'omp.composer.send',keys:['enter'],actions:{click:'orch.worker_send=a'}}})
  expect(opened.indexOf(focus)).toBeLessThan(opened.indexOf(line))
  expect(opened.indexOf(line)).toBeLessThan(opened.indexOf(bar))
- expect(opened).toContainEqual(['focus','orch.worker.input'])
+ expect(opened).toContainEqual(['focus','orch.worker.input.a'])
  expect(opened.find(op=>op[0]==='set'&&op[1]==='orch.tray')?.[2]).toMatchObject({quiet:false,focus:1,peek:null})
 
  const next=p.output(Buffer.from(frame(2,[['add','late','main',null,{id:'late',k:'text',p:{text:'Background'}}],['del','main.reply']]))).toString()
@@ -1108,7 +1340,7 @@ test('worker chat mounts in main, streams in place, switches workers and restore
  )
  expect(switched.some(op=>op[0]==='set'&&op[1]==='intro')).toBe(false)
  expect(switched.find(op=>op[0]==='add'&&op[1]==='orch.composer.focus')?.[4].c[0].p.text).toBe('b')
- expect(switched).toContainEqual(['focus','orch.worker.input'])
+ expect(switched).toContainEqual(['focus','orch.worker.input.b'])
  event('orch.exit_worker',undefined,'orch.composer.exit')
  const exited=ops(injected.at(-1)!)
  const bIds=switched.filter(([op,id])=>op==='add'&&id.startsWith('orch.chat.b.')).map(op=>op[1]).reverse()
@@ -1129,18 +1361,20 @@ test('worker chat mounts in main, streams in place, switches workers and restore
  expect(Buffer.from(p.input(Buffer.from('MAIN prompt\r'))).toString()).toBe('MAIN prompt\r')
 })
 
-test('raw worker keys edit and submit locally in interrupt or queue mode',()=>{
+test('raw worker keys edit and submit locally in steer or queue mode',()=>{
  const{p,injected,workers,sent,actions}=setup([w('a','running'),w('b','done')])
  acpOps(p,1,[composerMount])
  p.openWorkerChat('a')
  const opened=frameOps(injected.at(-1)!)
  const line=opened.find(op=>op[1]==='orch.worker.line')![4]
- expect(line.c[0].p.placeholder).toBe('Message a (interrupts turn) · Enter send · Esc stop')
+ expect(line.c[0].p.placeholder).toBe('Message a')
  const bar=opened.find(op=>op[1]==='orch.worker.bar')![4]
- expect(bar.c.map((node:any)=>node.p.actions?.click)).toEqual([undefined,'orch.worker_send','tray.stop=a','orch.exit_worker'])
+ expect(bar.c.at(-2)).toMatchObject({k:'icon',p:{name:'stop',actions:{click:'tray.stop=a'}}})
+ expect(bar.c.at(-1).p.actions.click).toBe('orch.worker_send=a')
+ let input='orch.worker.input.a'
  const key=(bytes:string|Uint8Array,text?:string,cursor?:number)=>{
   expect(p.input(typeof bytes==='string'?Buffer.from(bytes):bytes)).toHaveLength(0)
-  if(text!==undefined)expect(frameOps(injected.at(-1)!)).toContainEqual(['set','orch.worker.input',{text,cursor}])
+  if(text!==undefined)expect(frameOps(injected.at(-1)!)).toContainEqual(['set',input,{text,cursor}])
  }
  key('ab','ab',2)
  key('\x1b[D','ab',1)
@@ -1160,7 +1394,7 @@ test('raw worker keys edit and submit locally in interrupt or queue mode',()=>{
  key(symbol.subarray(0,2))
  key(symbol.subarray(2),'\npaste\n\n\n\nx🧪',13)
  key('\x1b[13;1u','',0)
- expect(sent).toEqual([['a','paste\n\n\n\nx🧪','interrupt']])
+ expect(sent).toEqual([['a','paste\n\n\n\nx🧪','steer']])
  key('  \r','  ',2)
  expect(sent).toHaveLength(1)
  key('\x15','',0)
@@ -1168,20 +1402,65 @@ test('raw worker keys edit and submit locally in interrupt or queue mode',()=>{
  key('\x1b[99;5u')
  expect(actions).toEqual([['tray.stop','a']])
  p.openWorkerChat('b')
+ input='orch.worker.input.b'
  key(' b draft ',' b draft ',9)
  p.openWorkerChat('a')
+ input='orch.worker.input.a'
  const restored=frameOps(injected.at(-1)!).find(op=>op[0]==='add'&&op[1]==='orch.worker.line')!
  expect(restored[4].c[0].p).toMatchObject({text:'a draft',cursor:7})
  workers[0].status='done';p.workersUpdated()
  const updated=injected.flatMap(frameOps)
  expect(updated).toContainEqual(['del','orch.worker.stop'])
- expect(updated).toContainEqual(['set','orch.worker.input',{placeholder:'Message a (same session) · Enter send · Esc Main'}])
+ expect(updated.find(op=>op[0]==='set'&&op[1]==='orch.worker.send')?.[2].actions.menu).toBeUndefined()
  key('\x03','',0)
  p.openWorkerChat('b')
+ input='orch.worker.input.b'
  key('\x1b[13;28;13;1;0;1_\x1b[13;28;13;0;0;1_','',0)
  expect(sent.at(-1)).toEqual(['b','b draft','queue'])
  expect(sent).toHaveLength(2)
  key('ab\x1b[37;75;0;1;256;1_\x1b[13;28;13;1;16;1_','a\nb',2)
+})
+
+test('worker switches isolate delayed sends, menu actions and split paste; interruption is explicit',()=>{
+ const {p,injected,sent}=setup([{...w('a','running'),agent:'agy'},{...w('b','running'),agent:'claude'},w('c','queued')])
+ acpOps(p,1,[composerMount])
+ const open=(id:string)=>{
+  p.openWorkerChat(id)
+  const ops=frameOps(injected.at(-1)!)
+  return ops.find(op=>op[0]==='add'&&op[1]==='orch.worker.bar')![4].c.at(-1).p.actions
+ }
+ const a=open('a')
+ expect(p.input(Buffer.from('first\r\x1b[200~unfinished'))).toHaveLength(0)
+ const b=open('b')
+ expect(p.input(Buffer.from(' paste\x1b[201~second'))).toHaveLength(0)
+ for(const act of [a.click,a.menu[0].id])expect(p.input(oscEvent({ev:'action',id:'orch.worker.send',act}))).toHaveLength(0)
+ expect(p.input(oscEvent({ev:'send',id:'orch.worker.input.a',text:'stale'}))).toHaveLength(0)
+ expect(p.input(oscEvent({ev:'edit',id:'orch.worker.input.a',from:0,to:0,text:'late',cursor:4}))).toHaveLength(0)
+ expect(p.input(Buffer.from('\rurgent'))).toHaveLength(0)
+ expect(p.input(oscEvent({ev:'action',id:'orch.worker.send',act:b.menu[0].id}))).toHaveLength(0)
+ open('c')
+ expect(p.input(Buffer.from('third\r'))).toHaveLength(0)
+ expect(sent).toEqual([['a','first','steer'],['b','second','queue'],['b','urgent','interrupt'],['c','third','queue']])
+})
+
+test('streamed worker Escape waits for a fragmented OSC or Kitty key and a lone Escape still stops',async()=>{
+ const {p,actions,sent}=setup([w('a','running')])
+ acpOps(p,1,[composerMount]);p.openWorkerChat('a')
+ const input=(data:Uint8Array)=>Buffer.from(p.input(data,true))
+ const resize=oscEvent({ev:'resize',cols:100,rows:30})
+ expect(input(resize.subarray(0,1))).toHaveLength(0)
+ expect(input(resize.subarray(1))).toEqual(resize)
+ for(const code of [122,90]){
+  input(Buffer.from('keep'))
+  input(Buffer.from(' remove\x1b'))
+  input(Buffer.from('['+code+';5u\r'))
+ }
+ expect(sent).toEqual([['a','keep','steer'],['a','keep','steer']])
+ expect(actions).toEqual([])
+ input(Buffer.from('\x1b'))
+ expect(actions).toEqual([])
+ await Bun.sleep(60)
+ expect(actions).toEqual([['tray.stop','a']])
 })
 
 test('Escape interrupts active workers, clears a settled draft, then returns to Main without leaking raw bytes',()=>{
@@ -1194,7 +1473,7 @@ test('Escape interrupts active workers, clears a settled draft, then returns to 
  expect(actions).toEqual([['tray.stop','a'],['tray.stop','a']])
  workers[0].status='done';p.workersUpdated()
  expect(p.input(Buffer.from('draft\x1b[27;1u'))).toHaveLength(0)
- expect(frameOps(injected.at(-1)!)).toEqual([['set','orch.worker.input',{text:'',cursor:0}]])
+ expect(frameOps(injected.at(-1)!)).toEqual([['set','orch.worker.input.a',{text:'',cursor:0}]])
  expect(p.input(Buffer.from('\x1b[27uignored\r'))).toHaveLength(0)
  expect(frameOps(injected.at(-1)!)).toContainEqual(['focus','dock.composer.line.input'])
  expect(Buffer.from(p.input(Buffer.from('\x1b'))).toString()).toBe('\x1b')
@@ -1206,8 +1485,8 @@ test('native steer, editor edit and send events target the opened worker while s
  const steer=oscEvent({ev:'action',id:'dock.agent',act:'agent.steer',item:'agent',value:'a'})
  expect(p.input(steer.subarray(0,5))).toHaveLength(0)
  expect(p.input(steer.subarray(5))).toHaveLength(0)
- expect(frameOps(injected.at(-1)!)).toContainEqual(['focus','orch.worker.input'])
- const id='orch.worker.input'
+ const id='orch.worker.input.a'
+ expect(frameOps(injected.at(-1)!)).toContainEqual(['focus',id])
  expect(p.input(oscEvent({ev:'edit',id,from:0,to:0,text:'a💡b',cursor:3}))).toHaveLength(0)
  expect(frameOps(injected.at(-1)!)).toEqual([['set',id,{text:'a💡b',cursor:3}]])
  expect(p.input(oscEvent({ev:'edit',id,from:1,to:3,text:'x',cursor:2}))).toHaveLength(0)
@@ -1215,8 +1494,8 @@ test('native steer, editor edit and send events target the opened worker while s
  expect(p.input(oscEvent({ev:'send',id,text:' direct message '}))).toHaveLength(0)
  expect(frameOps(injected.at(-1)!)).toEqual([['set',id,{text:'',cursor:0}]])
  expect(p.input(oscEvent({ev:'edit',id,from:0,to:0,text:'clicked send',cursor:12}))).toHaveLength(0)
- expect(p.input(oscEvent({ev:'action',id:'orch.worker.send',act:'orch.worker_send'}))).toHaveLength(0)
- expect(sent).toEqual([['a','direct message','interrupt'],['a','clicked send','interrupt']])
+ expect(p.input(oscEvent({ev:'action',id:'orch.worker.send',act:'orch.worker_send=a'}))).toHaveLength(0)
+ expect(sent).toEqual([['a','direct message','steer'],['a','clicked send','steer']])
  const system=Buffer.concat(['resize','hello','theme','visible','features'].map(ev=>oscEvent({ev,id,cols:80,rows:24})))
  expect(Buffer.from(p.input(system))).toEqual(system)
  const ack=Buffer.from('\x1b]877;tsp;r;{"r":"ack","sf":"acp","s":2}\x1b\\')
@@ -1227,11 +1506,13 @@ test('coordinator sends pass through while a worker chat is open',()=>{
  const{p,sent}=setup([w(workerId,'done')])
  acpOps(p,1,[composerMount]);p.openWorkerChat(workerId)
  const coordinator='dock.composer.line.input'
- const wake={ev:'send',id:'orch.worker.input',text:`Worker ${workerId} done: Review complete; details attached.`}
+ const wake={ev:'send',id:`orch.worker.input.${workerId}`,text:`Worker ${workerId} done: Review complete; details attached.`}
  expect(Buffer.from(p.input(oscEvent(wake)))).toEqual(oscEvent({...wake,id:coordinator}))
  const external=oscEvent({ev:'send',id:coordinator,text:'Continue the review.'})
  expect(Buffer.from(p.input(external))).toEqual(external)
  expect(sent).toEqual([])
+ expect(p.input(Buffer.from(wake.text+'\r'))).toHaveLength(0)
+ expect(sent).toEqual([[workerId,wake.text,'queue']])
 })
 
 test('a partial worker paste remains local if its worker closes before the terminator',()=>{
@@ -1265,6 +1546,16 @@ test('resize events are observed and still forwarded',()=>{
  let resize:any;const p=new TspProxy({workers:()=>[],action:()=>{},resize:(c,r)=>resize=[c,r]},()=>{})
  const osc=`\x1b]877;tsp;e;${JSON.stringify({ev:'resize',cols:120,rows:32})}\x1b\\`
  const out=p.input(Buffer.from(osc)).toString();expect(resize).toEqual([120,32]);expect(out).toBe(osc)
+})
+
+test('partial resize events reuse only known positive integer dimensions',()=>{
+ const sizes:number[][]=[]
+ const p=new TspProxy({workers:()=>[],action(){},resize:(c,r)=>sizes.push([c,r])},()=>{})
+ for(const dimensions of [{cols:80},{cols:0,rows:-1},{rows:2.5},{rows:24},{cols:120},{rows:32},{cols:'99',rows:null}]){
+  const frame=oscEvent({ev:'resize',...dimensions})
+  expect(Buffer.from(p.input(frame))).toEqual(frame)
+ }
+ expect(sizes).toEqual([[80,24],[120,24],[120,32]])
 })
 
 test('monotonic child and injected sequence rewriting maps acknowledgements back to child credits',()=>{

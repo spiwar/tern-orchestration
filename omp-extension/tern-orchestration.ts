@@ -122,7 +122,8 @@ export default function (pi:any){
  const brokerPath=process.env.TERN_ORCH_BROKER||defaultBrokerPath()
  if(!readBroker(brokerPath))return
  const wrapped=process.env.TERN_ORCH_TSP_WRAPPED==='1'
- const connection=(wrapped&&process.env.TERN_ORCH_CONNECTION)||randomUUID()
+ const wrappedConnection=wrapped&&process.env.TERN_ORCH_CONNECTION
+ const connection=wrappedConnection||randomUUID()
  const currentPath='/api/coordinators/current?'+query({pane,connection})
  let registration:Registration|undefined
  let registrationLane=Promise.resolve()
@@ -194,7 +195,8 @@ export default function (pi:any){
    name,label,description,parameters,loadMode:'essential',...renderers,
    async execute(_id:string,args:Record<string,any>,signal:AbortSignal|undefined,_onUpdate:unknown,ctx:Context){
     const session=active
-    if(ctx.sessionManager&&(!session||session.sessionId!==sessionIdentity(ctx)))throw new Error('Tern orchestration session is not active')
+    if((ctx.sessionManager||wrappedConnection)&&!session)throw new Error('Tern orchestration session is not active')
+    if(ctx.sessionManager&&session?.sessionId!==sessionIdentity(ctx))throw new Error('Tern orchestration session changed')
     const cancellation=session?(signal?AbortSignal.any([signal,session.signal]):session.signal):signal
     cancellation?.throwIfAborted()
     const access=await session?.authorize(cancellation!)
@@ -207,7 +209,7 @@ export default function (pi:any){
   })
  }
 
- register('list_agents','List agents','List external Tern ACP agents, models, efforts and this pane’s workers. Continue with next_offset if present. Not needed for native subagents.',object({
+ register('list_agents','List agents','List external Tern ACP agents, models, efforts and this conversation’s workers. Filter by agent for its full catalog. Continue with next_offset. If catalog_status is refreshing, read again without refresh. Not needed for native subagents.',object({
   refresh:optional(Type.Boolean({description:'Probe ready ACP agents for their current catalog.'})),
   agent:optional(text('ACP agent ID to list or probe, including model variants')),offset,
  }), async(args,_ctx,request,signal)=>{
@@ -282,6 +284,7 @@ export default function (pi:any){
  let workers:Worker[]=[]
 
  pi.registerMessageRenderer(receiptType,(message:{content:string;details?:Receipt})=>{
+  if(!message.content.startsWith('Worker w_'))return component(message.content,1200)
   if(wrapped&&/^Worker w_[a-f0-9]+ /.test(message.content))return component('[tern-orch-receipt] '+message.content,1200)
   return component(receiptLine(message))
  })
@@ -296,7 +299,7 @@ export default function (pi:any){
  })
 
  function startSession(_event:unknown,ctx:Context){
-  const managed=!!ctx.sessionManager
+  const managed=!!ctx.sessionManager||!!wrappedConnection
   const sessionId=sessionIdentity(ctx)
   if(managed&&active&&active.ctx.sessionManager===ctx.sessionManager&&active.sessionId===sessionId)return
   active?.stop()
@@ -321,7 +324,10 @@ export default function (pi:any){
     if(response.status===404)await response.body?.cancel()
     if(!matches(binding,sessionId)){
      if(!currentSession())throw new Error('Tern orchestration session changed')
-     binding=await api('/api/coordinators/attach',{pane,windowKey,connection,provider:'omp',sessionId,cwd:ctx.cwd??process.cwd()},deadline,{broker})
+     binding=await api('/api/coordinators/attach',{
+      pane,windowKey,connection,provider:'omp',sessionId,cwd:ctx.cwd??process.cwd(),
+      provisionalOnly:!!wrappedConnection&&!sessionId,
+     },deadline,{broker})
     }
     if(!matches(binding,sessionId))throw new Error('Broker returned a different Tern orchestration session')
     return registration={broker,binding}
@@ -425,6 +431,9 @@ export default function (pi:any){
   async function connect(){
    let backoff=200
    while(currentSession()){
+    const stream=new AbortController()
+    const streamSignal=AbortSignal.any([signal,stream.signal])
+    let timeout:ReturnType<typeof setTimeout>|undefined
     try{
      const broker=readBroker(brokerPath)
      if(!broker)throw new Error('Tern orchestration broker is unavailable')
@@ -435,15 +444,18 @@ export default function (pi:any){
       if(!currentSession())return
      }
      const params={pane,windowKey:access?.binding.windowKey??windowKey,token:broker.token,...(access?{connection,generation:String(access.binding.generation)}:{})}
-     const response=await send(broker,'/omp/stream?'+query(params),undefined,signal,access)
+     timeout=setTimeout(()=>stream.abort(),4000).unref()
+     const response=await untilAborted(send(broker,'/omp/stream?'+query(params),undefined,streamSignal,access),streamSignal)
      if(!response.ok||!response.body)throw new Error('Broker stream HTTP '+response.status)
      const reader=response.body.getReader()
      const decoder=new TextDecoder()
      let buffer=''
      try{
-      while(currentSession()){
-       const {done,value}=await reader.read()
-       if(done||!currentSession())break
+      while(currentSession()&&!streamSignal.aborted){
+       clearTimeout(timeout)
+       timeout=setTimeout(()=>stream.abort(),30_000).unref()
+       const {done,value}=await untilAborted(reader.read(),streamSignal)
+       if(done||streamSignal.aborted||!currentSession())break
        const lines=(buffer+decoder.decode(value,{stream:true})).split('\n')
        buffer=lines.pop()??''
        for(const line of lines){
@@ -453,14 +465,18 @@ export default function (pi:any){
        }
       }
      }finally{
-      await reader.cancel().catch(()=>{})
+      void reader.cancel().catch(()=>{})
       reader.releaseLock()
      }
-    }catch{}
-    attempt=undefined
-    access=undefined
-    pending.clear()
-    unacknowledged.clear()
+    }catch{}finally{
+     clearTimeout(timeout)
+     if(stream.signal.aborted&&registration===access)registration=undefined
+     stream.abort()
+     attempt=undefined
+     access=undefined
+     pending.clear()
+     unacknowledged.clear()
+    }
     if(!currentSession())return
     if(managed&&workers.length)setWorkers([])
     await delay(backoff,undefined,{signal,ref:false}).catch(()=>{})

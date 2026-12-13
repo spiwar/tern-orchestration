@@ -1,15 +1,16 @@
 import {test,expect} from 'bun:test'
-import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
+import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import type {CoordinatorBinding} from '../src/types'
+import {cleanEnv} from './helpers/clean-env'
 
 const py=process.env.TERN_ORCH_PYTHON??(process.env.LOCALAPPDATA?join(process.env.LOCALAPPDATA,'Programs','Python','Python312','python.exe'):'python')
 const tern=process.env.TERN_EXE??(process.env.LOCALAPPDATA?join(process.env.LOCALAPPDATA,'Programs','Tern','tern.com'):'tern')
 const hello=`\x1b]877;tsp;r;${JSON.stringify({r:'hello',v:1,term:'tern',ver:'0.9.53',kinds:['col','row','text','md','editor','icon','button','status','seg','kbd','spinner','elapsed'],features:['blobs','settle','adopt','dock','aside','scroll','styles','flow','font','pace','tray','annotate','window'],apc:65536,credits:30,cols:120,cell:{w:8,h:17},dark:true,hour12:false})}\x1b\\`
 
 test.skipIf(process.platform!=='win32'||(!existsSync(py)&&!Bun.which(py))||(!existsSync(tern)&&!Bun.which(tern)))('real ConPTY attaches the wrapped ACP session on new, picker switch, resume and fork',async()=>{
- const config=mkdtempSync(join(tmpdir(),'tern-conpty-test-'))
+ const config=mkdtempSync(join(tmpdir(),'tern conpty test 100% -'))
  try{
   const fixture=join(config,'fixture.cjs')
   writeFileSync(fixture,`const {appendFileSync}=require('node:fs')
@@ -54,8 +55,10 @@ createInterface({input:process.stdin}).on('line',line=>{
   try{
    const brokerPath=join(config,'broker.json')
    writeFileSync(brokerPath,JSON.stringify({url:broker.url.origin,token:'conpty-test'}))
-   const env:NodeJS.ProcessEnv={...process.env,TERM_PROGRAM:'tern',TERN_CONFIG_DIR:config,TERN_TSP:'1',
-    TERN_ORCH_PYTHON:py,TERN_ORCH_BROKER:brokerPath,TERN_WINDOW_KEY:'conpty-test',TERN_ORCH_CONNECTION:'inherited-stale-launch'}
+   const project=join(config,'Portable Programs','project')
+   mkdirSync(project,{recursive:true})
+   const env:NodeJS.ProcessEnv=cleanEnv({TERM_PROGRAM:'tern',TERN_CONFIG_DIR:config,TERN_TSP:'1',
+    TERN_ORCH_PYTHON:py,TERN_ORCH_BROKER:brokerPath,TERN_WINDOW_KEY:'conpty-test',TERN_ORCH_CONNECTION:'inherited-stale-launch'})
    delete env.TERN_PANE_SOCKET
    const routes=[
     {args:['fixture'],sessionId:'new-123',call:'session/new',switchTo:'old-789'},
@@ -69,7 +72,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     attached.set(`${pane}:${sessionId}`,initial)
     if(switchTo)attached.set(`${pane}:${switchTo}`,switched)
     const p=Bun.spawn({cmd:[process.execPath,'run',join(import.meta.dir,'../src/cli.ts'),'tsp-wrap','--',tern,'acp',...args],
-     stdin:'pipe',stdout:'pipe',stderr:'ignore',env:{...env,TERN_PANE:pane,TERN_CONPTY_FIXTURE_RECEIPT:receipt}})
+     cwd:project,stdin:'pipe',stdout:'pipe',stderr:'ignore',env:{...env,TERN_PANE:pane,TERN_CONPTY_FIXTURE_RECEIPT:receipt}})
     let out='',ackTail='',sentHello=false
     const opened=Promise.withResolvers<void>(),typed=Promise.withResolvers<void>(),picker=Promise.withResolvers<void>()
     const reader=(async()=>{for await(const chunk of p.stdout){
@@ -99,7 +102,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     try{
      const [,binding]=await Promise.race([Promise.all([opened.promise,initial.promise]),exited,deadline.promise])
      const calls=readFileSync(receipt,'utf8').split('\n')
-     expect(binding).toMatchObject({pane,provider:'fixture',sessionId,windowKey:'conpty-test'})
+     expect(binding).toMatchObject({pane,provider:'fixture',sessionId,windowKey:'conpty-test',cwd:project})
      expect(binding.connection).toMatch(/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/)
      expect(connections.has(binding.connection)).toBe(false)
      connections.add(binding.connection)
@@ -119,7 +122,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     }finally{
      try{
       // Killing only the wrapper can leave its console and ACP descendants alive.
-      if(p.exitCode===null)await Bun.spawn(['taskkill.exe','/pid',String(p.pid),'/t','/f'],{stdout:'ignore',stderr:'ignore'}).exited
+      if(p.exitCode===null)await Bun.spawn(['taskkill.exe','/pid',String(p.pid),'/t','/f'],{stdout:'ignore',stderr:'ignore',env:cleanEnv()}).exited
      }finally{
       if(p.exitCode===null)p.kill()
       await p.exited

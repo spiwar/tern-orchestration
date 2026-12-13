@@ -3,6 +3,9 @@ local inflight_until = {}
 local recheck_pending = {}
 local validating = {}
 local sent_wakes = {}
+local sent_order = {}
+local sent_cursor = 1
+local sent_limit = 512
 local bindings = {}
 local stream_ready = false
 local stopped = false
@@ -44,6 +47,7 @@ local function ensure_mcp_registered(cx)
 			TERN_WINDOW_KEY = "${TERN_WINDOW_KEY}",
 			TERN_ORCH_BROKER = "${TERN_ORCH_BROKER}",
 			TERN_ORCH_CONNECTION = "${TERN_ORCH_CONNECTION}",
+			TERN_ORCH_VISUAL_HINT = "${TERN_ORCH_VISUAL_HINT}",
 		},
 	}
 	local index = #list + 1
@@ -54,7 +58,8 @@ local function ensure_mcp_registered(cx)
 				and type(args) == "table" and #args == 3 and args[1] == "run" and args[2] == cli_path and args[3] == "mcp"
 				and type(env) == "table" and env.TERN_PANE == entry.env.TERN_PANE
 				and env.TERN_WINDOW_KEY == entry.env.TERN_WINDOW_KEY and env.TERN_ORCH_BROKER == entry.env.TERN_ORCH_BROKER
-				and env.TERN_ORCH_CONNECTION == entry.env.TERN_ORCH_CONNECTION then
+				and env.TERN_ORCH_CONNECTION == entry.env.TERN_ORCH_CONNECTION
+				and env.TERN_ORCH_VISUAL_HINT == entry.env.TERN_ORCH_VISUAL_HINT then
 				return
 			end
 			index = i
@@ -277,9 +282,30 @@ local handoff_modes = {
 	claude = {["full-access"] = "bypassPermissions", auto = "auto", ["read-only"] = "plan", ask = "default"},
 	agy = {["full-access"] = "auto", auto = "auto", ["read-only"] = "plan", ask = "default"},
 	copilot = {["full-access"] = "copilot:full-access", auto = "copilot:auto", ["read-only"] = "copilot:ask", ask = "copilot:ask"},
+	devin = {["full-access"] = "bypass", ["accept-edits"] = "accept-edits", auto = "smart", ["read-only"] = "plan", ask = "ask"},
+	zcode = {["full-access"] = "yolo", ["accept-edits"] = "edit", auto = "guarded", ["read-only"] = "plan", ask = "build"},
 }
-local function quote(arg, powershell)
-	if powershell then
+local function setting_string(cx, key)
+	local ok, value = pcall(function() return cx.settings:get(key) end)
+	return ok and text_value(value) or nil
+end
+local function command_shell(cx)
+	local shell = string.lower(shell_tokens(setting_string(cx, "shell") or "")[1] or "")
+	shell = string.match(shell, "[^/\\]+$") or shell
+	shell = string.gsub(shell, "%.exe$", "")
+	local unix_shell = shell == "bash" or shell == "sh" or shell == "zsh" or shell == "dash" or shell == "fish"
+	local windows = tern.runtime.os == "windows"
+	if windows and shell == "cmd" then return "cmd" end
+	if shell == "pwsh" or shell == "powershell" or (windows and not unix_shell) then return "powershell" end
+	return "sh"
+end
+local function quote(arg, shell)
+	if shell == "cmd" then
+		if string.find(arg, "[%%!\"\r\n%z]") then return nil end
+		if string.match(arg, "^[%w_./\\:@-]+$") then return arg end
+		return '"' .. string.gsub(arg, "(\\+)$", "%1%1") .. '"'
+	end
+	if shell == "powershell" then
 		arg = string.gsub(arg, "'", "''")
 		arg = string.gsub(arg, "‘", "‘‘")
 		arg = string.gsub(arg, "’", "’’")
@@ -287,8 +313,13 @@ local function quote(arg, powershell)
 	end
 	return "'" .. string.gsub(arg, "'", "'\\''") .. "'"
 end
-local function handoff_command(h)
-	local function arg(value) return quote(value, tern.runtime.os == "windows") end
+local function handoff_command(h, cx)
+	local shell = command_shell(cx)
+	local function arg(value)
+		local quoted = quote(value, shell)
+		if not quoted then error("Handoff argument cannot be quoted safely in the configured shell") end
+		return quoted
+	end
 	local parts
 	if h.agent == "omp" then
 		parts = {"omp"}
@@ -300,7 +331,7 @@ local function handoff_command(h)
 		if text_value(h.mode) then
 			table.insert(parts, "--mode")
 			local modes = handoff_modes[string.lower(h.agent)]
-			table.insert(parts, arg(modes and modes[h.mode] or h.mode))
+			table.insert(parts, arg(modes and (modes[h.mode] or modes.ask) or h.mode))
 		end
 		if text_value(h.effort) then table.insert(parts, "--effort"); table.insert(parts, arg(h.effort)) end
 	end
@@ -311,7 +342,7 @@ local function launch_handoff(x, cx)
 	if not b then return end
 	local h = x.handoff
 	local ok, new_pane = pcall(function()
-		return cx.agents:start({prompt = h.prompt, cwd = h.cwd, command = handoff_command(h), how = h.placement or "tab"})
+		return cx.agents:start({prompt = h.prompt, cwd = h.cwd, command = handoff_command(h, cx), how = h.placement or "tab"})
 	end)
 	broker_request(b, "/api/handoffs/" .. url_part(h.id) .. "/launched", {
 		request_id = x.requestId, ok = ok, target_pane = ok and pane_key(new_pane) or nil,
@@ -324,6 +355,18 @@ local function handoff_response(result, cx)
 	if data then return data end
 	cx:toast("error", "Session handoff failed", err)
 end
+local function handoff_headers(scope)
+	return scope.binding and {
+		["x-tern-widget"] = "1", ["x-tern-pane"] = scope.pane,
+		["x-tern-generation"] = tostring(scope.binding.generation),
+	}
+end
+local function handoff_options(b, scope, agent, callback)
+	local path = "/api/handoff/options"
+	if agent then path ..= "?agent=" .. url_part(agent) end
+	if scope.binding then path ..= (agent and "&" or "?") .. "window_key=" .. url_part(scope.windowKey) end
+	broker_request(b, path, nil, callback, handoff_headers(scope))
+end
 local function pick_handoff_model(b, input, options, scope, cx)
 	local function pick_effort(model, model_cx)
 		input.model = text_value(model)
@@ -335,22 +378,20 @@ local function pick_handoff_model(b, input, options, scope, cx)
 			effort_cx:prompt({placeholder = "Optional next step (Enter to continue where you left off)", action = "handoff"}):next(function(step, _, step_cx)
 				if step == nil or not focus_unchanged(scope, step_cx) then return end
 				input.next_step = text_value(step)
-				local headers = scope.binding and {
-					["x-tern-widget"] = "1", ["x-tern-pane"] = scope.pane,
-					["x-tern-generation"] = tostring(scope.binding.generation),
-				}
 				broker_request(b, "/api/handoff", input, function(result, result_cx)
 					local receipt = handoff_response(result, result_cx)
 					if not receipt then return end
 					if receipt.launched then result_cx:toast("success", "Handed off to " .. input.agent)
 					else result_cx:toast("error", "Handoff saved", "The target agent tab could not be opened") end
-				end, headers)
+				end, handoff_headers(scope))
 			end)
 		end)
 	end
 	local models = {{label = "Default", detail = "Agent's configured model"}}
 	for _, row in ipairs(options.recent_models or {}) do
-		table.insert(models, {label = row.model, detail = row.effort, value = row.model})
+		local name = text_value(row.name)
+		local label = name and name ~= row.model and (name .. " · " .. row.model) or row.model
+		table.insert(models, {label = label, detail = row.effort, value = row.model})
 	end
 	table.insert(models, {label = "Custom model ID…", custom = true})
 	cx:pick({items = models, placeholder = "Target model"}):next(function(choice, _, next_cx)
@@ -371,9 +412,9 @@ tern.command({id = "handoff_session", title = "Orchestration: Handoff Session to
 	local b = read_broker()
 	if not b then cx:toast("error", "Orchestration broker is unavailable"); return end
 	local input = {pane = scope.pane, window_key = scope.windowKey, cwd = cwd, source_agent = source, placement = "tab", transfer_workers = true}
-	broker_request(b, "/api/handoff/options", nil, function(result, fetch_cx)
+	handoff_options(b, scope, nil, function(result, fetch_cx)
 		local options = handoff_response(result, fetch_cx)
-		if not options then return end
+		if not options or not focus_unchanged(scope, fetch_cx) then return end
 		local agents = {}
 		for _, agent in ipairs(options.agents or {}) do
 			if agent.ready then table.insert(agents, {label = agent.name, value = agent.id, icon = agent.icon, current = source ~= nil and string.lower(source) == string.lower(agent.id)}) end
@@ -386,7 +427,7 @@ tern.command({id = "handoff_session", title = "Orchestration: Handoff Session to
 			if not choice or not focus_unchanged(scope, next_cx) then return end
 			if choice.history then pick_worker_history(b, scope, next_cx); return end
 			input.agent = choice.value
-			broker_request(b, "/api/handoff/options?agent=" .. url_part(input.agent), nil, function(agent_result, agent_cx)
+			handoff_options(b, scope, input.agent, function(agent_result, agent_cx)
 				local agent_options = handoff_response(agent_result, agent_cx)
 				if agent_options and focus_unchanged(scope, agent_cx) then pick_handoff_model(b, input, agent_options, scope, agent_cx) end
 			end)
@@ -399,10 +440,6 @@ local function wraps_omp()
 		if string.lower(item) == "omp" then return false end
 	end
 	return true
-end
-local function setting_string(cx, key)
-	local ok, value = pcall(function() return cx.settings:get(key) end)
-	return ok and text_value(value) or nil
 end
 local function default_omp_agent(cx)
 	if not wraps_omp() then return false end
@@ -666,20 +703,7 @@ local function resume_session(data, cx)
 	local id, provider = text_value(data.sessionId), text_value(data.provider)
 	if not id or not provider then cx:toast("error", "No verified session to resume"); return end
 	local target = provider == "omp" and id or (provider .. ":" .. id)
-	local windows = tern.runtime.os == "windows"
-	local shell = string.lower(shell_tokens(setting_string(cx, "shell") or "")[1] or "")
-	shell = string.match(shell, "[^/\\]+$") or shell
-	shell = string.gsub(shell, "%.exe$", "")
-	local arg
-	if windows and shell == "cmd" then
-		if not string.find(target, "[%%!\"\r\n%z]") then
-			arg = '"' .. string.gsub(target, "(\\+)$", "%1%1") .. '"'
-		end
-	else
-		local unix_shell = shell == "bash" or shell == "sh" or shell == "zsh" or shell == "dash" or shell == "fish"
-		local powershell = shell == "pwsh" or shell == "powershell" or (windows and not unix_shell)
-		arg = quote(target, powershell)
-	end
+	local arg = quote(target, command_shell(cx))
 	if not arg then cx:toast("error", "This session cannot be quoted safely in the configured shell"); return end
 	local command = (provider == "omp" and "omp --resume " or "tern acp --resume ") .. arg
 	local ok, pane = pcall(function() return cx.layout:new_tab({command = command, cwd = data.cwd}) end)
@@ -787,7 +811,16 @@ local function wake_matches(item, binding)
 	return item.coordinatorId == nil and item.generation == nil
 end
 local function wake_key(wake)
-	return wake.id .. ":" .. (wake.coordinatorId or "") .. ":" .. tostring(wake.generation or "")
+	return (wake.coordinatorId or "") .. ":" .. wake.id
+end
+local function remember_sent(wake)
+	local key = wake_key(wake)
+	if sent_wakes[key] then return end
+	local oldest = sent_order[sent_cursor]
+	if oldest then sent_wakes[oldest] = nil end
+	sent_order[sent_cursor] = key
+	sent_cursor = sent_cursor % sent_limit + 1
+	sent_wakes[key] = true
 end
 local function prune_wakes(pane, discard)
 	local q = pending_wakes[pane]
@@ -815,6 +848,7 @@ local function try_flush(pane, cx)
 	local batch, ready, waiting = {}, nil, false
 	for _, item in ipairs(q) do
 		if wake_matches(item, binding) then
+			item.sent = item.sent or sent_wakes[wake_key(item)]
 			if not item.sent and ready == nil then
 				ready = tern.now() >= (inflight_until[pane] or 0) and idle_agent(pane, cx) ~= nil
 			end
@@ -842,7 +876,7 @@ local function try_flush(pane, cx)
 		for _, item in ipairs(pending_wakes[pane] or {}) do
 			if batch[item] then
 				table.insert(ids, item.id)
-				if not item.sent then table.insert(texts, item.text) end
+				if not item.sent and not sent_wakes[wake_key(item)] then table.insert(texts, item.text) end
 			end
 		end
 		if #ids == 0 then finish(true); return end
@@ -852,11 +886,9 @@ local function try_flush(pane, cx)
 			local ok, submitted = pcall(function() return next_cx.agents:ask(agent, table.concat(texts, "\n\n---\n\n")) end)
 			inflight_until[pane] = tern.now() + 1000
 			if not ok or submitted == false then finish(false); return end
-			local sent = sent_wakes[pane] or {}
-			sent_wakes[pane] = sent
 			for item in pairs(batch) do
 				item.sent = true
-				sent[wake_key(item)] = true
+				remember_sent(item)
 			end
 		end
 		post_event("wake_delivered", {
@@ -899,7 +931,7 @@ local function queue_wake(wake)
 	for _, item in ipairs(q) do
 		if item.id == wake.id and item.coordinatorId == wake.coordinatorId and item.generation == wake.generation then return end
 	end
-	wake.sent = sent_wakes[pane] and sent_wakes[pane][wake_key(wake)]
+	wake.sent = sent_wakes[wake_key(wake)]
 	table.insert(q, wake)
 	pending_wakes[pane] = q
 	schedule_recheck(pane, 0)
@@ -917,17 +949,7 @@ local function update_snapshot(x)
 	if x.type == "snapshot" then
 		stream_ready = true
 		pending_wakes, validating = {}, {}
-		local already_sent = sent_wakes
-		sent_wakes = {}
-		for _, wake in ipairs(x.wakes or {}) do
-			local pane = pane_key(wake.pane)
-			local key = wake_key(wake)
-			if already_sent[pane] and already_sent[pane][key] then
-				sent_wakes[pane] = sent_wakes[pane] or {}
-				sent_wakes[pane][key] = true
-			end
-			queue_wake(wake)
-		end
+		for _, wake in ipairs(x.wakes or {}) do queue_wake(wake) end
 	end
 	for pane in pairs(pending_wakes) do
 		local current, previous = bindings[pane], old[pane]
@@ -1006,7 +1028,7 @@ end)
 tern.on("agent_finished", function(ev) post_event("agent_finished", ev) end)
 tern.on("pane_closed", function(ev)
 	local pane = pane_key(ev.pane)
-	pending_wakes[pane], validating[pane], inflight_until[pane], sent_wakes[pane] = nil, nil, nil, nil
+	pending_wakes[pane], validating[pane], inflight_until[pane] = nil, nil, nil
 	if recheck_pending[pane] then
 		recheck_pending[pane].timer:cancel()
 		recheck_pending[pane] = nil

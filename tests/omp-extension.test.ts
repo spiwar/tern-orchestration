@@ -1,4 +1,4 @@
-import {afterEach,expect,test} from 'bun:test'
+import {afterEach,expect,spyOn,test} from 'bun:test'
 import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
@@ -7,6 +7,7 @@ import extension from '../omp-extension/tern-orchestration'
 import {Broker} from '../src/broker'
 import {install,uninstall} from '../src/cli'
 import {toolsFor} from '../src/mcp-server'
+import {TraySession} from '../src/tray-session'
 
 const directories:string[]=[]
 const brokers:Broker[]=[]
@@ -20,7 +21,11 @@ function tempDir(){
 }
 
 function env(values:Record<string,string|undefined>){
- for(const [key,value] of Object.entries(values)){
+ const full:Record<string,string|undefined>={
+  TERN_ORCH_TSP_WRAPPED:undefined,TERN_ORCH_CONNECTION:undefined,TERN_ORCH_GENERATION:undefined,
+  TERN_ORCH_WORKER_ID:undefined,TERN_ORCH_DISPATCH_ID:undefined,...values,
+ }
+ for(const [key,value] of Object.entries(full)){
   if(!environment.has(key))environment.set(key,process.env[key])
   if(value===undefined)delete process.env[key]
   else process.env[key]=value
@@ -206,7 +211,7 @@ test('native tools, receipts, wake acknowledgement, and widget work with a live 
  expect(delegated.details.next).toContain('Completion will wake this chat automatically.')
  const {worker_id,dispatch_id}=delegated.details
  expect(broker.store.worker(worker_id)).toMatchObject({
-  pane:'native-pane',windowKey:'native-window',cwd:dir,agent:'codex',model:'test-model',mode:'full-access',
+  pane:'native-pane',windowKey:'native-window',cwd:dir,agent:'codex',model:'test-model',mode:'ask',
  })
  expect(tool.renderCall({name:'Review',agent:'codex',model:'test-model'},{},{}).render(100)).toEqual(['Review · codex · test-model · delegating'])
  expect(tool.renderResult(delegated,{},{}).render(100)).toEqual(['Review · codex · test-model · running'])
@@ -220,8 +225,9 @@ test('native tools, receipts, wake acknowledgement, and widget work with a live 
  mock.context.isIdle=()=>true
  broker.reportDone(worker_id,dispatch_id,{outcome:'done',subject:'Finished',summary:'Reviewed changes'})
  const [{message,options}]=await eventually(()=>mock.messages.length?mock.messages:undefined)
+ expect(message.content).toContain('Reviewed changes')
  expect(message).toMatchObject({
-  customType:'tern-orch-receipt',display:true,content:expect.stringContaining('Reviewed changes'),
+  customType:'tern-orch-receipt',display:true,
   details:{worker:{name:'Review',status:'done',model:'test-model',toolCount:0}},
  })
  expect(options).toEqual({triggerTurn:true,deliverAs:'followUp'})
@@ -260,6 +266,99 @@ test('wrapped omp sends direct wakes and exposes worker controls without a widge
  expect(mock.notices[0]).toContain('Review complete')
  mock.handlers.get('session_shutdown')?.()
  expect(mock.widgets).toEqual([])
+})
+
+for(const trayFirst of [true,false])test(`wrapped omp without a session manager shares the provisional binding when ${trayFirst?'tray':'extension'} starts first`,async()=>{
+ const {broker,dir}=await setup()
+ const pane='provisional',connection='shared-launch',windowKey='window'
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:pane,TERN_WINDOW_KEY:windowKey,TERN_ORCH_TSP_WRAPPED:'1',TERN_ORCH_CONNECTION:connection})
+ let trayWorkers:string[]|undefined
+ const tray=new TraySession({pane,connection,windowKey,provider:'omp'},async()=>({url:broker.url,token:broker.token}),
+  ()=>dir,()=>{trayWorkers=undefined},event=>{
+   if(event.workers)trayWorkers=event.workers.map(worker=>worker.id)
+  },()=>{})
+ cleanups.push(()=>tray.close(false))
+ if(trayFirst){
+  tray.start()
+  await eventually(()=>trayWorkers)
+ }
+ const original=broker.coordinators.current(pane)
+ const mock=mockPi(dir)
+ mock.start()
+ const {worker_id,dispatch_id}=(await mock.call('delegate_task',{task:'Review'})).details
+ const binding=broker.coordinators.current(pane)!
+ expect(binding).toMatchObject({connection,provider:'omp',readOnly:false})
+ expect(binding.sessionId).toBeUndefined()
+ if(trayFirst)expect(original).toEqual(binding)
+ else tray.start()
+ await eventually(()=>trayWorkers?.includes(worker_id))
+ expect(broker.coordinators.current(pane)).toEqual(binding)
+ expect(broker.store.worker(worker_id)?.coordinatorId).toBe(binding.id)
+ await eventually(()=>broker.ompSubs.get(pane)?.size)
+ broker.reportDone(worker_id,dispatch_id,{outcome:'done',subject:'Reviewed',summary:'Review complete'})
+ const {message}=await eventually(()=>mock.messages[0])
+ expect(message.details.wake).toMatchObject({coordinatorId:binding.id,generation:binding.generation,workerId:worker_id})
+ await eventually(()=>broker.store.pendingWakesForCoordinator(binding.id).length===0)
+ expect(mock.messages).toHaveLength(1)
+})
+
+test('attachment briefs keep their text even when accompanied by a running worker',async()=>{
+ const {dir}=await setup()
+ const content='Attached 2 workers:\n- w_123 (running, Review): Check the change\n- w_456 (queued, Tests): Check tests'
+ const worker={name:'Review',agent:'codex',status:'running',elapsedMs:1000,toolCount:0}
+ const details={wake:{text:content,workerId:'w_123'},worker}
+ for(const wrapped of [undefined,'1']){
+  env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'pane',TERN_ORCH_TSP_WRAPPED:wrapped})
+  const render=mockPi(dir).renderers.get('tern-orch-receipt')!
+  expect(render({content,details}).render(120)).toEqual([content.replaceAll('\n',' ')])
+  const question='Worker w_123 asks: Which branch? Use reply_to_worker("q", answer).'
+  const receipt=render({content:question,details:{worker,wake:{text:question,workerId:'w_123'}}})
+  expect(receipt.render(120)[0]).toContain(wrapped?'[tern-orch-receipt] Worker w_123 asks:':'Review asked · codex · 1s · 0 tools — Which branch?')
+ }
+})
+
+test('omp stream reconnects on connect and heartbeat timeouts and resets the idle deadline on ping',async()=>{
+ const {broker,dir}=await setup()
+ const pane='timeout'
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:pane,TERN_WINDOW_KEY:'window',TERN_ORCH_TSP_WRAPPED:undefined})
+ const stalled=Promise.withResolvers<void>()
+ cleanups.push(()=>stalled.resolve())
+ const route=broker.fetch.bind(broker)
+ let connections=0
+ broker.fetch=async(req,server)=>{
+  if(new URL(req.url).pathname==='/omp/stream'&&++connections===1){
+   await stalled.promise
+   return new Response(null,{status:503})
+  }
+  return route(req,server)
+ }
+ const timers=spyOn(globalThis,'setTimeout')
+ cleanups.push(()=>timers.mockRestore())
+ const deadline=(ms:number)=>timers.mock.calls.filter(([,timeout])=>timeout===ms).at(-1)?.[0]
+ const mock=mockPi(dir,{getSessionFile:()=>undefined,getSessionId:()=>'session'})
+ mock.start()
+ await eventually(()=>connections===1)
+ const disconnected=async()=>{
+  await delay(0)
+  await expect(mock.call('list_agents',{})).rejects.toThrow('reconnecting')
+ }
+ deadline(4000)!()
+ await disconnected()
+ stalled.resolve()
+ await eventually(()=>connections===2&&mock.widgets.length>0)
+ const first=deadline(30_000)
+ expect(first).toBeFunction()
+ broker.emitMap(broker.ompSubs,pane,{type:'ping'})
+ await eventually(()=>deadline(30_000)!==first)
+ const {worker_id}=(await mock.call('delegate_task',{task:'Review'})).details
+ const binding=broker.coordinators.current(pane)!
+ deadline(30_000)!()
+ await disconnected()
+ const wake=broker.queueWake(pane,'wake_coordinator','Recovered',worker_id)
+ await eventually(()=>connections===3&&broker.ompSubs.get(pane)?.size===1)
+ const {message}=await eventually(()=>mock.messages[0])
+ expect(message.details.wake).toMatchObject({id:wake.id,coordinatorId:binding.id,generation:binding.generation})
+ await eventually(()=>broker.store.pendingWakesForCoordinator(binding.id).length===0)
 })
 
 test('extension replays snapshot wakes once and disconnects on shutdown',async()=>{

@@ -80,6 +80,7 @@ if resize_port>=0:
     try:
      d,_=sock.recvfrom(128);a=d.decode().strip().split(",");
      if len(a)>=2:conpty.ResizePseudoConsole(hpc,COORD(int(a[0]),int(a[1])))
+    except ValueError:continue
     except Exception:break
   threading.Thread(target=resize_thread,daemon=True).start()
  except Exception:pass

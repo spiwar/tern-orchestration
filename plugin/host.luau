@@ -178,14 +178,26 @@ local function sync_omp_extension()
 end
 local omp_synced, omp_sync_error = pcall(sync_omp_extension)
 if not omp_synced then tern.log.warn("omp extension", tostring(omp_sync_error)) end
-local function sync_skill()
+local function owns_visuals_skill(current)
+	local header = string.match(current .. "\n", "^%-%-%-\r?\n(.-)\r?\n%-%-%-\r?\n")
+	if not header or string.match(header .. "\n", "^%-%-%-\r?\n") then return false end
+	return string.find("\n" .. header .. "\n", "\n  managed%-by: tern%-orchestration\r?\n") ~= nil
+end
+local function sync_skill(name, source)
 	local home = tern.getenv(windows and "USERPROFILE" or "HOME")
 	if not home or home == "" then return end
-	local text = tern.fs.read(root .. "/skill/SKILL.md", 1048576)
+	local disabled = name == "tern-visuals" and tern.getenv("TERN_ORCH_VISUALS") == "0"
+	local text = not disabled and tern.fs.read(root .. source, 1048576)
 	local function sync(base)
-		local dir = base .. "/skills/tern-orchestration"
+		local dir = base .. "/skills/" .. name
 		local path = dir .. "/SKILL.md"
-		if tern.fs.exists(path) and tern.fs.read(path, 1048576) == text then return end
+		if tern.fs.exists(path) then
+			local current = tern.fs.read(path, 1048576)
+			if current == text then return end
+			if name == "tern-visuals" and not owns_visuals_skill(current) then return end
+			if disabled then tern.fs.remove(path) end
+		end
+		if disabled then return end
 		tern.fs.mkdir(dir)
 		tern.fs.write(path, text)
 	end
@@ -193,8 +205,10 @@ local function sync_skill()
 	local gemini = home .. "/.gemini/config"
 	if tern.fs.exists(gemini) then sync(gemini) end
 end
-local skill_synced, skill_sync_error = pcall(sync_skill)
+local skill_synced, skill_sync_error = pcall(sync_skill, "tern-orchestration", "/skill/SKILL.md")
 if not skill_synced then tern.log.warn("skill", tostring(skill_sync_error)) end
+local visuals_synced, visuals_error = pcall(sync_skill, "tern-visuals", "/skill/visuals/SKILL.md")
+if not visuals_synced then tern.log.warn("visuals skill", tostring(visuals_error)) end
 tern.process.run({find_bun(), "run", cli, "sync-shell-hook"}, function() end)
 local function prepend_shims(path)
 	local separator = windows and ";" or ":"
@@ -385,7 +399,7 @@ tern.on("reopen", function(ev)
 	local cmd = shell == "cmd"
 	local function quote(arg)
 		if cmd then return '"' .. string.gsub(arg, '"', '""') .. '"' end
-		return "'" .. string.gsub(arg, "'", windows and "''" or "'\\''") .. "'"
+		return "'" .. string.gsub(arg, "'", shell == "powershell" and "''" or "'\\''") .. "'"
 	end
 	local parts = {find_bun(), "run", cli, "tsp-wrap"}
 	if effort and effort ~= "" then
