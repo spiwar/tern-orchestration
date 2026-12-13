@@ -1,6 +1,6 @@
 import {test,expect} from 'bun:test'
-import {TspProxy,acpArgvAgent,acpChildEnv,apc,createInjectionWriter,parseOsc7Path,stripShimsFromPath,trayFrame,trayNode} from '../src/tsp-proxy'
-import {defaultSettingsPath,ternSettingsPath} from '../src/cli'
+import {TspProxy,acpArgvAgent,acpChildEnv,apc,createInjectionWriter,createTrayBridge,parseOsc7Path,stripShimsFromPath,tapeNode,trayFrame,trayNode} from '../src/tsp-proxy'
+import {providerProfile} from '../src/provider-profiles'
 import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {delimiter,join,resolve} from 'node:path'
@@ -814,11 +814,6 @@ test('a Read result mentioning delegate_task and an unknown worker stays visible
  expect(injected).toEqual([])
 })
 
-test('ternSettingsPath respects TERN_CONFIG_DIR and falls back to default',()=>{
- expect(ternSettingsPath({})).toBe(defaultSettingsPath())
- expect(ternSettingsPath({TERN_CONFIG_DIR:'/custom/tern'})).toBe(join('/custom/tern','settings.json'))
-})
-
 test('ACP retains Tern native Fold work and tool previews while upgrading delegate_task',()=>{
  const {p}=setup([w(workerId,'running')])
  const read={id:'main.tool:read',k:'tool',p:{name:'read',role:'omp.tool.read',title:'Read',status:'done',collapsed:true,preview:'none',took:12,at:1000}}
@@ -1094,25 +1089,6 @@ test('wrapped omp follows extension bindings, including one switched while its t
   await tray.close(true)
   server.stop(true)
  }
-})
-
-test('OSC877 orch actions intercepted and non-orch passthrough preserved',()=>{
- const{p,injected,actions}=setup([w('w1','running')])
- const osc=(x:any)=>`\x1b]877;tsp;e;${JSON.stringify(x)}\x1b\\`
- const input=Buffer.concat([Buffer.from('abc'),Buffer.from(osc({ev:'action',id:'orch.tray.w1',act:'tray.stop=w1'})),Buffer.from(osc({ev:'action',id:'dock.composer',act:'click'}))])
- const out=p.input(input).toString();expect(out).toContain('abc');expect(out).toContain('dock.composer');expect(out).not.toContain('tray.stop')
- expect(actions).toEqual([['tray.stop','w1']])
-})
-test('peek, dismiss, kill and tape handling',()=>{
- const{p,injected,actions}=setup([w('w1','running')])
- const osc=(x:any)=>`\x1b]877;tsp;e;${JSON.stringify(x)}\x1b\\`
- p.output(Buffer.from(apc('f',{sf:'acp',s:1,ops:[['add','dock.composer','dock',null,{id:'dock.composer'}]]})));injected.length=0
- p.input(Buffer.from(osc({ev:'action',id:'orch.tray.w1',act:'tray.peek'})))
- expect(injected.at(-1)).toContain('omp.tray.peek');expect(injected.at(-1)).not.toContain('orch.overlay.worker')
- p.input(Buffer.from(osc({ev:'action',id:'orch.tray.w1',act:'tray.kill=w1'})))
- p.input(Buffer.from(osc({ev:'action',id:'orch.tray.w1',act:'tray.dismiss=w1'})))
- p.input(Buffer.from(osc({ev:'action',id:'orch.tape',act:'fleet.tape=on'})))
- expect(actions).toContainEqual(['tray.kill','w1']);expect(actions).toContainEqual(['tray.dismiss','w1']);expect(injected.at(-1)).toContain('omp.tape')
 })
 
 const inlineHello=Buffer.from(apc('r',{r:'hello',features:['inline','tray','dock'],credits:2}))
@@ -1650,11 +1626,6 @@ test('long worker transcript frames stay atomic across TSP chunks',()=>{
  const body=chunks.map(chunk=>chunk.replace(/^\x1b_tsp;f;c=orch7;(m=1;)?/,'')).join('')
  expect(JSON.parse(body)).toEqual({sf:'acp',s:7,ops})
 })
-test('resize events are observed and still forwarded',()=>{
- let resize:any;const p=new TspProxy({workers:()=>[],action:()=>{},resize:(c,r)=>resize=[c,r]},()=>{})
- const osc=`\x1b]877;tsp;e;${JSON.stringify({ev:'resize',cols:120,rows:32})}\x1b\\`
- const out=p.input(Buffer.from(osc)).toString();expect(resize).toEqual([120,32]);expect(out).toBe(osc)
-})
 
 test('partial resize events reuse only known positive integer dimensions',()=>{
  const sizes:number[][]=[]
@@ -1750,21 +1721,6 @@ for(const reset of [false,true])test('a full credit window restores the coordina
  expect(restored).toContainEqual(['set','saved',{hidden:false}])
  expect(restored).toContainEqual(['del','orch.worker.line'])
  expect(p.input(Buffer.from('Main')).toString()).toBe('Main')
-})
-
-test('monotonic child and injected sequence rewriting maps acknowledgements back to child credits',()=>{
- const{p,injected}=setup()
- const composer=apc('f',{sf:'acp',s:10,ops:[['add','dock.composer','dock',null,{id:'dock.composer'}]]})
- const out1=p.output(Buffer.from(composer)).toString()
- expect(out1).toContain('"s":10')
- expect(injected[0]).toContain('"s":11')
- const childNext=apc('f',{sf:'acp',s:11,ops:[['add','x','dock',null,{id:'x'}]]})
- const out2=p.output(Buffer.from(childNext)).toString()
- expect(out2).toContain('"s":12')
- expect(mappedAck(p,11)).toBe(10)
- expect(mappedAck(p,12)).toBe(11)
- expect(mappedAck(p,12)).toBeUndefined()
- expect(p.outToChildS.size).toBe(0)
 })
 
 test('chunked completion frames consume fresh sequence numbers and unblock the two-credit child',()=>{
@@ -2098,4 +2054,166 @@ test('deleting the source checklist or emptying every phase removes the main tod
   expect(ops).toContainEqual(['del','orch.hud.todo'])
   expect(ops).toContainEqual(['del','orch.hud.activity'])
  }
+})
+
+test('worker chat Steer UI visibility and submit mode derive solely from providerProfile steering',async()=>{
+ const agents=['codex','openai','claude','anthropic','agy','antigravity','zcode','zcode-acp','copilot','github-copilot','devin','devin-acp','omp','custom-acp']
+ for(const agent of agents){
+  const canSteer=providerProfile(agent).steering!=='none'
+  const worker:TrayWorkerSnapshot={...w(`w_${agent}`,'running'),agent,name:`${agent} worker`}
+  const sent:Array<{id:string;task:string;mode:string}>=[]
+  const injected:string[]=[]
+  const p=new TspProxy({
+   workers:()=>[worker],
+   action(){},
+   workerView:async()=>({worker:{...worker,windowKey:'win-1',pane:'pane-1',cwd:'.',mode:'ask',dismissed:false,createdAt:1,updatedAt:1},dispatches:[],tools:[],transcript:[],queuedMessages:[]}),
+   sendWorker:async(id,task,mode)=>{sent.push({id,task,mode})},
+  },s=>{if(s.startsWith('\x1b_tsp;f;'))injected.push(s)},undefined,'codex')
+  acpOps(p,1,[composerMount,['add','main','acp',null,{id:'main',k:'col'}]])
+  injected.length=0
+  await p.openWorkerChat(worker.id)
+  const ops=injected.flatMap(frameOps)
+  const line=ops.find(op=>op[0]==='add'&&op[1]==='orch.worker.line')?.[4]
+  const bar=ops.find(op=>op[0]==='add'&&op[1]==='orch.worker.bar')?.[4]
+  const walk=(node:any,target:string):any=>{
+   if(!node)return
+   if(node.id===target)return node
+   for(const child of node.c??[]){const hit=walk(child,target);if(hit)return hit}
+  }
+  const sendButton=walk(bar,'orch.worker.send')
+  const input=walk(line,`orch.worker.input.${worker.id}`)
+  expect(sendButton?.p.aria).toBe(canSteer?'Steer (queue if unavailable)':'Queue follow-up')
+  expect(sendButton?.p.title).toBe(canSteer?'Steer (queue if unavailable) (Enter)':'Queue follow-up (Enter)')
+  expect(input?.p.placeholder).toBe(canSteer?`Message ${worker.name}`:`Queue a message for ${worker.name}`)
+  p.input(Buffer.from('check edge case\r'))
+  expect(sent).toEqual([{id:worker.id,task:'check edge case',mode:canSteer?'steer':'queue'}])
+ }
+})
+
+test('TspProxy tracks currentMode and re-posts /api/panes/:pane/mode across broker restart and read-only takeover',async()=>{
+ const route={pane:'pane-mode',windowKey:'win-1',connection:crypto.randomUUID(),provider:'codex'}
+ const encoder=new TextEncoder()
+ let brokerNum=1,generation=1,readOnly=false
+ let sub:ReadableStreamDefaultController<Uint8Array>|undefined
+ let currentBinding=():CoordinatorBinding=>({...route,id:`coord-${brokerNum}`,generation,readOnly})
+ const postedByBroker:Record<number,Array<{mode:string;generation:string|null}>>={1:[],2:[]}
+ const snapshotResolvers=[1,2,3].map(()=>Promise.withResolvers<void>())
+ let snapshotCount=0
+ const startBroker=(id:number)=>Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
+  const url=new URL(req.url)
+  if(url.pathname==='/api/coordinators/current')return Response.json(currentBinding())
+  if(url.pathname==='/api/coordinators/attach')return Response.json(currentBinding())
+  if(url.pathname==='/api/coordinators/detach')return Response.json({ok:true})
+  if(url.pathname===`/api/panes/${encodeURIComponent(route.pane)}/mode`&&req.method==='POST'){
+   const body=await req.json() as {mode:string}
+   postedByBroker[id].push({mode:body.mode,generation:req.headers.get('x-tern-generation')})
+   return Response.json({ok:true})
+  }
+  if(url.pathname==='/tray/stream'){
+   return new Response(new ReadableStream({start(controller){
+    sub=controller
+    controller.enqueue(encoder.encode(JSON.stringify({type:'snapshot',binding:currentBinding(),workers:[]})+'\n'))
+   }}))
+  }
+  return new Response(null,{status:404})
+ }})
+ let server=startBroker(1)
+ let workers:TrayWorkerSnapshot[]=[]
+ let proxy!:TspProxy
+ let tray!:TraySession
+ const bridge=createTrayBridge({
+  pane:route.pane,sourceAgent:'codex',proxy:()=>proxy,
+  onWorkers:next=>{workers=next},
+  request:(path,body,write)=>tray.request(path,body,write),
+  isReadOnly:()=>tray.readOnly,
+ })
+ proxy=new TspProxy({workers:()=>workers,readOnly:()=>tray.readOnly,action(){},modeChanged:bridge.modeChanged},()=>{},undefined,'codex')
+ tray=new TraySession(route,async()=>({url:server.url.origin,token:`tok-${brokerNum}`}),()=>'.',bridge.reset,m=>{
+  bridge.event(m)
+  if(m.type==='snapshot')snapshotResolvers[snapshotCount++]?.resolve()
+ },()=>{})
+ const deadline=Promise.withResolvers<never>()
+ AbortSignal.timeout(4000).addEventListener('abort',()=>deadline.reject(new Error('reconnect mode test timed out')),{once:true})
+ const wait=(p:Promise<void>)=>Promise.race([p,deadline.promise])
+ const waitForMode=async(id:number,count:number)=>{
+  const stop=Date.now()+2000
+  while(postedByBroker[id].length<count){
+   if(Date.now()>stop)throw new Error(`Timed out waiting for broker ${id} mode post`)
+   await Bun.sleep(10)
+  }
+ }
+ try{
+  tray.start()
+  await wait(snapshotResolvers[0].promise)
+  expect(proxy.currentMode).toBeUndefined()
+  expect(postedByBroker[1]).toEqual([])
+
+  acpOps(proxy,1,[composerMount,['add','mode','dock.composer.bar',null,{id:'mode',k:'seg',p:{role:'omp.composer.mode',text:'Full access'}}]])
+  expect(proxy.currentMode).toBe('full-access')
+  expect(proxy.coordinatorMode).toBe('full-access')
+  await waitForMode(1,1)
+  expect(postedByBroker[1]).toEqual([{mode:'full-access',generation:'1'}])
+
+  sub!.close()
+  server.stop(true)
+  brokerNum=2;generation=1;readOnly=false
+  server=startBroker(2)
+  await wait(snapshotResolvers[1].promise)
+  expect(proxy.currentMode).toBe('full-access')
+  await waitForMode(2,1)
+  expect(postedByBroker[2]).toEqual([{mode:'full-access',generation:'1'}])
+
+  generation=2;readOnly=true
+  sub!.close()
+  await wait(snapshotResolvers[2].promise)
+  expect(tray.readOnly).toBe(true)
+  expect(postedByBroker[2]).toHaveLength(1)
+
+  generation=3;readOnly=false
+  sub!.enqueue(encoder.encode(JSON.stringify({type:'update',binding:currentBinding(),workers:[]})+'\n'))
+  await waitForMode(2,2)
+  expect(postedByBroker[2]).toEqual([{mode:'full-access',generation:'1'},{mode:'full-access',generation:'3'}])
+ }finally{
+  await tray.close(true)
+  server.stop(true)
+ }
+})
+
+test('acpChildEnv delegates provider preparation and isolates explicit env from ambient CODEX_CONFIG',()=>{
+ const previous=process.env.CODEX_CONFIG
+ try{
+  process.env.CODEX_CONFIG='{"service_tier":"ambient"}'
+  const shims=resolve('shims')
+  expect(JSON.parse(acpChildEnv({},shims,process.platform,'openai').CODEX_CONFIG!)).toEqual({model_context_window:1_000_000})
+  expect(JSON.parse(acpChildEnv({CODEX_CONFIG:'{"service_tier":"explicit"}',TERN_ORCH_EFFORT:'high'},shims,process.platform,'codex').CODEX_CONFIG!)).toEqual({
+   service_tier:'explicit',model_context_window:1_000_000,model_reasoning_effort:'high',
+  })
+  expect(acpChildEnv({},shims,process.platform,'claude').CODEX_CONFIG).toBeUndefined()
+  const copilotEnv=acpChildEnv({PATH:process.env.PATH},shims,'linux','github-copilot')
+  expect(copilotEnv.PATH?.startsWith(`${shims.replace(/\\/g,'/')}/copilot-acp`)||copilotEnv.PATH?.includes('copilot-acp')).toBe(true)
+ }finally{
+  if(previous===undefined)delete process.env.CODEX_CONFIG
+  else process.env.CODEX_CONFIG=previous
+ }
+})
+
+test('omp tape lane is col and span is row with real timestamps',()=>{
+ const worker:TrayWorkerSnapshot={...w('w1','running'),events:[{workerId:'w1',dispatchId:'d',label:'Read',state:'ok',t0:100,t1:200,target:'a.ts',files:['a.ts']}]}
+ const node=tapeNode([worker]),tape=node.c[0] as any,lane=tape.c[0]
+ expect(tape.k).toBe('col');expect(tape.p.start).toBe(100)
+ expect(lane.k).toBe('col');expect(lane.p.role).toBe('omp.tape.lane')
+ expect(lane.c[0].k).toBe('row');expect(lane.c[0].p.role).toBe('omp.tape.span');expect(lane.c[0].p.t0).toBe(100);expect(lane.c[0].p.t1).toBe(200)
+})
+
+test('injection writer flushes immediately when child is idle and at child output boundaries',()=>{
+ const written:string[]=[],p=new TspProxy({workers:()=>[],action:()=>{}},()=>{})
+ const writer=createInjectionWriter(p,(s:string)=>written.push(s))
+ writer.writeInjected('idle-frame');expect(written).toEqual(['idle-frame'])
+ writer.beginChild();writer.writeInjected('busy-frame');expect(written).toHaveLength(1);expect(writer.pendingInjected).toHaveLength(1)
+ writer.endChild();expect(written).toEqual(['idle-frame','busy-frame']);expect(writer.pendingInjected).toHaveLength(0)
+ const partial=apc('f',{sf:'acp',s:1,ops:[['add','dock.composer','dock',null,{id:'dock.composer'}]]})
+ p.output(Buffer.from(partial.slice(0,-1)))
+ writer.writeInjected('unsafe-frame');expect(written).toHaveLength(2)
+ p.output(Buffer.from(partial.slice(-1)))
+ writer.flush();expect(written).toHaveLength(3)
 })

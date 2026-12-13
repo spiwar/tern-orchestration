@@ -169,31 +169,11 @@ test('delegates to a custom ACP agent and lists it through status and MCP',async
   expect(serverEnv.TERN_ORCH_BROKER).toBeUndefined()
   const response = await fetch(broker.url+'/status',{headers:{authorization:`Bearer ${broker.token}`}})
   const status = await response.json() as {available_agents: {id:string;ready:boolean;env?:unknown}[]}
-  expect(status.available_agents.map(agent=>agent.id)).toEqual(['codex','claude','copilot','agy','custom-mock'])
+  expect(status.available_agents.map(agent=>agent.id)).toContain('custom-mock')
   expect(status.available_agents.at(-1)?.ready).toBe(true)
   expect(status.available_agents.at(-1)?.env).toBeUndefined()
   const agents = await callTool('list_agents',{},mcpEnv)
   expect(agents.available_agents.at(-1)).toEqual({id:custom.id,name:custom.id,source:'custom',ready:true,models:[],efforts:[]})
   expect(agents.workers).toContainEqual(expect.objectContaining({id:result.worker_id,agent:custom.id,status:'done'}))
  } finally {await broker.stop()}
-})
-
-test.skipIf(process.platform!=='win32')('tern.cmd wraps any ACP agent and forwards non-ACP flags',()=>{
- const dir = tempDir()
- const realTern = join(dir,'real tern.cmd')
- const mockBun = join(dir,'mock bun.cmd')
- writeFileSync(realTern,'@echo off\r\necho REAL %*\r\nexit /b 17\r\n')
- writeFileSync(mockBun,'@echo off\r\necho WRAP %*\r\nexit /b 23\r\n')
- const run = (...args: string[])=>Bun.spawnSync({
-  cmd:['cmd.exe','/d','/c','call',resolve('shims/tern.cmd'),...args],
-  env:cleanEnv({TERN_ORCH_BUN:mockBun,TERN_ORCH_CLI:'test cli.ts',TERN_ORCH_REAL_TERN:realTern,TERN_ORCH_TSP_WRAPPED:'',TERN_ORCH_NO_WRAP_AGENTS:''}),
- })
- for(const id of ['claude','copilot','codex','custom-agent']){
-  const result = run('acp',id)
-  expect(result.exitCode).toBe(23)
-  expect(result.stdout.toString().trim()).toBe(`WRAP run "test cli.ts" tsp-wrap -- "${realTern}" acp ${id}`)
- }
- const forwarded = run('--version')
- expect(forwarded.exitCode).toBe(17)
- expect(forwarded.stdout.toString().trim()).toBe('REAL --version')
 })

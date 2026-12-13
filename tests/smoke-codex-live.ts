@@ -7,10 +7,11 @@ const dir=mkdtempSync(join(tmpdir(),'orch-live-'))
 const model=process.env.TERN_ORCH_SMOKE_MODEL??'gpt-5.4'
 const effort=process.env.TERN_ORCH_SMOKE_EFFORT??'xhigh'
 const expected=`Verified live codex-acp ${model} ${effort} with MCP report_done.`
-const broker=await new Broker({dataDir:dir,quietGraceMs:2500}).start()
+let broker:Broker|undefined
 const started=Date.now()
 let evidence:any={ok:false,error:'not settled'}
 try{
+ broker=await new Broker({dataDir:dir,quietGraceMs:2500}).start()
  const r=await broker.delegate({
   name:'Smoke Test',
   task:`Do not read or edit any files. Immediately call the tern-orchestration MCP tool report_done with outcome='done', subject='Live Smoke', summary='${expected}' and then finish your turn.`,
@@ -54,7 +55,7 @@ try{
   evidence={ok:false,error:'timeout',worker_id:r.worker_id,dispatch_id:r.dispatch_id,status:w?.status,executedModel:w?.executedModel,executedEffort:w?.executedEffort,summary:w?.summary,workerError:w?.error,toolCount:w?.toolCount,reported:broker.reported.has(r.dispatch_id),elapsedMs:Date.now()-started,brokerDir:dir}
  }
 }finally{
- await broker.stop()
+ await broker?.stop()
  rmSync(dir,{recursive:true,force:true})
 }
 console.log(JSON.stringify(evidence,null,2))

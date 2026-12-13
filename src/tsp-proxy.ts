@@ -4,7 +4,8 @@ import {appendFileSync,existsSync} from 'node:fs'
 import {basename,dirname,join,posix,resolve,win32} from 'node:path'
 import {homedir} from 'node:os'
 import {fileURLToPath} from 'node:url'
-import {codexConfig,providerIcon,resolveAgent} from './agent-registry'
+import {resolveAgent} from './agent-registry'
+import {handoffMode,providerProfile} from './provider-profiles'
 import {handoffNextStep,parseHandoffHeader,type ParsedHandoffHeader} from './handoff'
 import {defaultBrokerPath} from './mcp-server'
 import {SessionIdentityTracker} from './session-identity'
@@ -63,7 +64,7 @@ const avatarCss=`[data-role="orch.agent.wrap"] { align-items: flex-start; gap: 8
 [data-role="orch.avatar"].logo .av-face { background: transparent; border: none; box-shadow: none; padding: 0; }
 [data-role="orch.avatar"].logo .av-face svg, [data-role="orch.avatar"].logo .av-face .ico { width: 100%; height: 100%; }`
 function providerAvatar(id:string,agent:string,name:string,status:WorkerStatus,size:'xs'|'sm'|'md'='xs'):ViewNode{
- return{id,k:'avatar',p:{role:'orch.avatar',icon:providerIcon(agent),text:name,seed:agent,size,status:avatarStatus[status],title:name}}
+ return{id,k:'avatar',p:{role:'orch.avatar',icon:providerProfile(agent).icon,text:name,seed:agent,size,status:avatarStatus[status],title:name}}
 }
 function txt(id:string,role:string,text:string,extra:any={}){return{id,k:'text',p:{role,text,...extra}}}
 function row(id:string,role:string,c:any[],p:any={}){return{id,k:'row',p:{role,...p},c}}
@@ -288,7 +289,7 @@ export function inlineAgentNode(w:TrayWorkerSnapshot,age:number|undefined,hidden
 type WorkerDraft={text:string;cursor:number}
 const workerInputId=(id:string)=>`orch.worker.input.${id}`
 function followupMode(w:TrayWorkerSnapshot){
- return w.status==='running'&&/^(codex|claude|agy)$/i.test(w.agent)?'steer':'queue'
+ return w.status==='running'&&providerProfile(w.agent).steering!=='none'?'steer':'queue'
 }
 function workerName(w:Pick<TrayWorkerSnapshot,'name'|'agent'>){
  const name=oneLine(w.name)
@@ -312,7 +313,7 @@ function workerComposer(w:TrayWorkerSnapshot,draft:WorkerDraft,readOnly:boolean,
   }}],{align:'start',gap:'sm',key:'line',composerPart:'fold-row'}),
   row('orch.worker.bar','omp.composer.bar',[
    row('orch.worker.model','omp.composer.model',[
-    {id:'orch.worker.model.icon',k:'icon',p:{key:'icon',name:providerIcon(w.agent)}},
+    {id:'orch.worker.model.icon',k:'icon',p:{key:'icon',name:providerProfile(w.agent).icon}},
     txt('orch.worker.model.name','',w.model||w.agent,{key:'name',wrap:'none'}),
     ...(w.effort?[txt('orch.worker.effort','omp.composer.effort',w.effort,{tone:'muted',wrap:'none',composerPart:'effort'})]:[])
    ],{align:'center',gap:'xs',key:'model',composerPart:'model',title:model}),
@@ -469,33 +470,6 @@ function nodeContent(props:Record<string,unknown>){
  if(Array.isArray(props.lines))return props.lines.filter(line=>typeof line==='string').join('\n')
  return ''
 }
-function pillMode(provider:string|undefined,label:string):NormalizedPermissionMode{
- const name=oneLine(label).toLowerCase()
- if(provider==='devin'){
-  if(name==='bypass permissions'||name==='bypass')return 'full-access'
-  if(name==='smart')return 'auto'
-  if(name==='code'||name==='accept-edits')return 'accept-edits'
-  return name==='plan'?'read-only':'ask'
- }
- if(provider==='zcode'){
-  if(name==='yolo')return 'full-access'
-  if(name==='guarded')return 'auto'
-  if(name==='edit')return 'accept-edits'
-  return name==='plan'?'read-only':'ask'
- }
- if(/^full[ -]?access$/.test(name))return 'full-access'
- if(/^read[ -]?only$/.test(name))return 'read-only'
- if(provider==='codex'&&name==='agent')return 'auto'
- if(provider==='codex'&&/^workspace[ -]?write$/.test(name))return 'ask'
- if(provider==='codex'&&/^agent(?:[ -]full[ -]?access| \(full access\))$/.test(name)
-  ||provider==='claude'&&/^bypass(?:[ -]?permissions)?$/.test(name)
-  ||provider==='copilot'&&/^(?:allow[ -]?all|autopilot)$/.test(name))return 'full-access'
- if(provider==='codex'||provider==='claude'||provider==='agy'||provider==='copilot'){
-  if(/^(?:plan(?: mode)?|read-only mode)$/.test(name))return 'read-only'
-  if(/^(?:auto(?: review)?|assisted|accept[ -]?edits|workspace[ -]?write)$/.test(name))return 'auto'
- }
- return 'ask'
-}
 function spanText(span:unknown):string{
  if(typeof span==='string')return span
  if(Array.isArray(span))return span.map(spanText).join('')
@@ -507,7 +481,8 @@ export class TspProxy{
  inApc=false;composerSeen=false;outS=0;outToChildS=new Map<number,number>();trayActive=false;dirty=false;peekRef:string|null=null
  surfaceId='acp'
  surfaceKind:'acp'|'omp'='acp'
- coordinatorMode?:NormalizedPermissionMode
+ currentMode?:NormalizedPermissionMode
+ get coordinatorMode(){return this.currentMode}
  private outBuf:Buffer<ArrayBufferLike>=Buffer.alloc(0)
  private activeChunk?:{id:string;verb:string;frames:Buffer[];bodies:Buffer[];sessionEnded?:boolean}
  private apcLimit=65_536
@@ -995,10 +970,13 @@ export class TspProxy{
   }
   return ops
  }
+ syncMode(){
+  if(this.currentMode)this.events.modeChanged?.(this.currentMode)
+ }
  private setCoordinatorMode(mode:NormalizedPermissionMode='ask'){
-  if(this.surfaceKind!=='acp'||this.sourceAgent==='omp'){this.coordinatorMode=undefined;return}
-  if(mode===this.coordinatorMode)return
-  this.coordinatorMode=mode
+  if(this.surfaceKind!=='acp'||providerProfile(this.sourceAgent).id==='omp'){this.currentMode=undefined;return}
+  if(mode===this.currentMode)return
+  this.currentMode=mode
   this.events.modeChanged?.(mode)
  }
  private resetDock(){
@@ -1060,7 +1038,7 @@ export class TspProxy{
     const text=props.text??(spanText(props.spans)||props.label)
     if(text)label+=(label?' ':'')+text
    }
-   this.setCoordinatorMode(pillMode(this.sourceAgent,label))
+   this.setCoordinatorMode(handoffMode(this.sourceAgent,label))
   }
   const control=(role:string,acp:string)=>nodes.find(([id,node])=>(id===acp||node.props.role===role)&&inside(id,composer))?.[0]
   this.composerLineId=control('omp.composer.line','dock.composer.line')
@@ -2101,7 +2079,8 @@ export function stripShimsFromPath(envPath:string|undefined,shimsDir:string,plat
 }
 export function acpChildEnv(env:NodeJS.ProcessEnv,shimsDir:string,platform=process.platform,sourceAgent?:string):NodeJS.ProcessEnv{
  const child:NodeJS.ProcessEnv={...env,TERM_PROGRAM:env.TERM_PROGRAM??'tern',TERN_ORCH_TSP_WRAPPED:'1'}
- if(sourceAgent?.toLowerCase()==='codex')child.CODEX_CONFIG=codexConfig(env.CODEX_CONFIG,env.TERN_ORCH_EFFORT)
+ const profile=sourceAgent?providerProfile(sourceAgent):undefined
+ profile?.prepareEnv?.(child,{effort:env.TERN_ORCH_EFFORT})
  const pane=env.TERN_PANE||env.TERN_WINDOW_PANE
  if(pane)child.TERN_PANE=pane
  for(const key of ['TERN_WINDOW_PANE','TERN_WINDOW_SOCKET','TERN_PROMPT_FILE'])delete child[key]
@@ -2110,7 +2089,7 @@ export function acpChildEnv(env:NodeJS.ProcessEnv,shimsDir:string,platform=proce
  const preparePath=(path:string|undefined)=>stripShimsFromPath(stripShimsFromPath(path,shimsDir,platform),copilotShim,platform)
  child.TERN_PATH_PREPEND=preparePath(env.TERN_PATH_PREPEND)
  const copilotPath=(path:string|undefined)=>{
-  if(sourceAgent?.toLowerCase()!=='copilot')return path
+  if(profile?.id!=='copilot')return path
   const command=resolveAgent('copilot',{path}).command
   child.TERN_ORCH_REAL_COPILOT=command
   child.TERN_ORCH_COPILOT_PATH=path??''
@@ -2163,8 +2142,45 @@ export function acpArgvAgent(argv:string[]){
  }
  return session?.split(':')[0]||undefined
 }
+export function createTrayBridge(o:{
+ pane:string;sourceAgent?:string;proxy:()=>TspProxy;
+ onWorkers:(workers:TrayWorkerSnapshot[])=>void;
+ request:(path:string,body:any,write?:boolean)=>Promise<any>|undefined;
+ setMode?:(mode:NormalizedPermissionMode)=>void;
+ isReadOnly:()=>boolean;
+}){
+ const isOmp=o.sourceAgent?providerProfile(o.sourceAgent).id==='omp':false
+ let syncedWritable=false,switching=false
+ return {
+  switchSession(){switching=true},
+  modeChanged(mode:NormalizedPermissionMode){
+   if(o.setMode)o.setMode(mode)
+   else if(o.pane)void o.request(`/api/panes/${encodeURIComponent(o.pane)}/mode`,{mode},true)
+  },
+  reset(transcript:boolean){
+   syncedWritable=false
+   o.onWorkers([])
+   const resetTranscript=transcript&&(isOmp||switching)
+   switching=false
+   o.proxy().resetSession(resetTranscript)
+  },
+  event(m:any){
+   const proxy=o.proxy()
+   if(m.workers){o.onWorkers(m.workers);proxy.workersUpdated(!!o.pane)}
+   if(!o.isReadOnly()&&(m.type==='snapshot'||!syncedWritable)){
+    syncedWritable=true
+    if(!o.setMode)proxy.syncMode()
+   }
+   if(m.type==='worker_dirty'&&m.workerId)proxy.workerDirty(m.workerId)
+   if(m.type==='inspect_worker'&&m.workerId)void proxy.openWorkerChat(m.workerId)
+   if(m.type==='capture_transcript'&&m.requestId&&!o.isReadOnly())
+    void o.request(`/api/panes/${encodeURIComponent(o.pane)}/transcript`,{request_id:m.requestId,turns:proxy.captureTranscript(),cwd:proxy.currentCwd??process.cwd(),source_agent:o.sourceAgent})
+  },
+ }
+}
 export async function runTspWrap(argv:string[]){
  const sourceAgent=acpArgvAgent(argv)
+ const isOmp=sourceAgent?providerProfile(sourceAgent).id==='omp':false
  const debug=(x:any)=>{if(process.env.TERN_ORCH_DEBUG)try{appendFileSync(process.env.TERN_ORCH_DEBUG,JSON.stringify({t:Date.now(),...x})+'\n')}catch{}}
  debug({event:'start',argv,env:{pane:process.env.TERN_PANE,windowPane:process.env.TERN_WINDOW_PANE,broker:process.env.TERN_ORCH_BROKER,py:process.env.TERN_ORCH_PYTHON},stdin:{isTTY:(process.stdin as any).isTTY,hasRaw:typeof (process.stdin as any).setRawMode}})
  const stdinRaw=process.stdin as any
@@ -2180,7 +2196,7 @@ export async function runTspWrap(argv:string[]){
  const childEnv=acpChildEnv(process.env,shimsDir,process.platform,sourceAgent)
  configureVisuals(childEnv,sourceAgent,shimsDir)
  childEnv.TERN_ORCH_CONNECTION=connection
- if(sourceAgent==='omp'&&!/[/\\]/.test(argv[0])){
+ if(isOmp&&!/[/\\]/.test(argv[0])){
   const exe=process.platform==='win32'?'omp.exe':'omp'
   const bundled=process.platform==='win32'&&childEnv.LOCALAPPDATA&&join(childEnv.LOCALAPPDATA,'Tern','omp','bin',exe)
   const program=Bun.which(exe,{PATH:childEnv.Path??childEnv.PATH??''})
@@ -2189,11 +2205,18 @@ export async function runTspWrap(argv:string[]){
  }
  const cmd=[py,helper,'--resize-port','0',...argv]
  debug({event:'spawn',cmd,transport:basename(helper)})
- const p=Bun.spawn({cmd,stdin:'pipe',stdout:'pipe',stderr:'pipe',env:childEnv})
+ const p=Bun.spawn({cmd,stdin:'pipe',stdout:'pipe',stderr:'pipe',env:childEnv,windowsHide:true})
  let resizePort=0;(async()=>{const r=(p.stderr as ReadableStream<Uint8Array>).getReader();const dec=new TextDecoder();let s='';for(;;){const x=await r.read();if(x.done)break;s+=dec.decode(x.value);const m=s.match(/TERN_ORCH_RESIZE_PORT=(\d+)/);if(m)resizePort=Number(m[1]);if(/error|traceback|winerror/i.test(s))debug({event:'stderr',text:s.slice(-4000)})}})().catch(e=>debug({event:'stderr-error',error:String(e)}))
  const udp=createSocket('udp4')
  const sendResize=(cols:number,rows:number)=>{if(resizePort)udp.send(`${cols},${rows}\n`,resizePort,'127.0.0.1')}
  let workers:TrayWorkerSnapshot[]=[]
+ const bridge=createTrayBridge({
+  pane,sourceAgent,proxy:()=>proxy,
+  onWorkers:next=>{workers=next},
+  request:(path,body,write)=>tray.request(path,body,write),
+  setMode:mode=>tray.setMode(mode),
+  isReadOnly:()=>tray.readOnly,
+ })
  const events:TspEvents={
   workers:()=>workers,readOnly:()=>tray.readOnly,
   resumeOutput:bytes=>process.stdout.write(bytes),
@@ -2211,23 +2234,15 @@ export async function runTspWrap(argv:string[]){
    else if(action==='tray.dismiss')void tray.request(base+'/dismiss',{})
   },
   resize:sendResize,traceAction:(act,id)=>debug({event:'tray-action',act,id}),
-  modeChanged:mode=>{if(pane)void tray.request(`/api/panes/${encodeURIComponent(pane)}/mode`,{mode},true)}
+  modeChanged:bridge.modeChanged,
  }
- const identity=sourceAgent&&sourceAgent!=='omp'?new SessionIdentityTracker(sourceAgent,id=>tray.switchTo(id)):undefined
+ const identity=sourceAgent&&!isOmp?new SessionIdentityTracker(sourceAgent,id=>{bridge.switchSession();tray.switchTo(id)}):undefined
  const proxy=new TspProxy(events,s=>writer.writeInjected(s),identity,sourceAgent?.toLowerCase())
  const writer=createInjectionWriter(proxy,s=>process.stdout.write(Buffer.from(s)))
  const tray=new TraySession({pane,connection,windowKey:process.env.TERN_WINDOW_KEY??'',provider:sourceAgent?.toLowerCase()},
   ()=>Bun.file(process.env.TERN_ORCH_BROKER??defaultBrokerPath()).json(),
   ()=>proxy.currentCwd??process.cwd(),
-  transcript=>{workers=[];proxy.resetSession(transcript)},
-  m=>{
-   if(m.workers){workers=m.workers;proxy.workersUpdated(!!pane)}
-   if(m.type==='snapshot'&&proxy.coordinatorMode)events.modeChanged?.(proxy.coordinatorMode)
-   if(m.type==='worker_dirty'&&m.workerId)proxy.workerDirty(m.workerId)
-   if(m.type==='inspect_worker'&&m.workerId)void proxy.openWorkerChat(m.workerId)
-   if(m.type==='capture_transcript'&&m.requestId&&!tray.readOnly)
-    void tray.request(`/api/panes/${encodeURIComponent(pane)}/transcript`,{request_id:m.requestId,turns:proxy.captureTranscript(),cwd:proxy.currentCwd??process.cwd(),source_agent:sourceAgent})
-  },
+  bridge.reset,bridge.event,
   error=>debug({event:'broker-loop-error',error:String(error)}))
  const interrupt=()=>{restoreRaw();void tray.close(p.exitCode!==null).finally(()=>process.exit(130))}
  process.once('SIGINT',interrupt)

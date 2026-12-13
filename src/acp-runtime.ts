@@ -184,7 +184,7 @@ export class AcpWorkerRuntime{
   const pending=this.profile.steering==='session-prompt'?this.prompt(text).then(()=>true,()=>false)
    :this.client!.request('_session/steering',{
     sessionId:this.sessionId,prompt:[{type:'text',text}],_meta:{steering:{idleBehavior:'promptRequired'}},
-   }).then((result):SteerResult=>result?.outcome==='startedNewTurn'?'startedNewTurn':result?.outcome==='injected',()=>false)
+   }).then((result):SteerResult=>result?.outcome==='startedNewTurn'?'startedNewTurn':result?.outcome==='injected'||result?.outcome==='queued',()=>false)
   this.steers.add(pending)
   try{return await pending}finally{this.steers.delete(pending)}
  }
@@ -211,7 +211,7 @@ export class AcpWorkerRuntime{
    TERN_ORCH_DISPATCH_ID:this.currentDispatch,
    TERN_ORCH_TSP_WRAPPED:'1',
   }
-  profile.prepareEnv?.(env,{effort:this.worker.effort})
+  profile.prepareEnv?.(env,{effort:this.worker.effort,baseEnv:process.env})
   const client=this.client=new AcpClient(cmd,this.worker.cwd,env)
   client.on('notification',m=>{if(this.client===client)this.notification(m)})
   client.on('request',m=>{if(this.client===client)void this.request(client,m).catch(()=>client.respondError(m.id,-32603,'ACP client could not handle the request'))})
@@ -452,7 +452,7 @@ export class AcpWorkerRuntime{
   }
   const parent=session===root
   if(root&&session&&(parent||this.children.has(session)))this.backgroundUpdate(root,session,typ,u)
-  if(!parent||u._meta?.claudeCode?.parentToolUseId)return
+  if(!parent||(this.profile.backgroundDialect==='claude'&&u._meta?.claudeCode?.parentToolUseId))return
   if(typ==='config_option_update'){
    this.config=mergeSessionConfig(this.config,u)
    if(this.sessionId&&!this.opening){

@@ -17,7 +17,7 @@ export interface ProviderProfile{
  readonly backgroundDialect:BackgroundDialect
  readonly orchestrationToolMatcher?:RegExp
  readonly handoffModes:Readonly<Record<string,NormalizedPermissionMode>>
- prepareEnv?(env:Record<string,string>,o:{effort?:string}):void
+ prepareEnv?(env:NodeJS.ProcessEnv,o:{effort?:string;baseEnv?:NodeJS.ProcessEnv}):void
 }
 
 export function codexConfig(raw?:string,effort?:string){
@@ -48,7 +48,7 @@ export const providerProfiles:readonly ProviderProfile[]=[
   modeCandidates:modes(['agent-full-access','full-access','bypassPermissions','approveAll'],['agent','auto'],['workspace-write','agent','default'],['read-only','plan']),
   steering:'acp-steering',asyncTasks:true,backgroundDialect:'codex',
   handoffModes:{...assistedHandoff,agent:'auto',workspacewrite:'ask',agentfullaccess:'full-access','agent(fullaccess)':'full-access'},
-  prepareEnv(env,{effort}){env.CODEX_CONFIG=codexConfig(env.CODEX_CONFIG??process.env.CODEX_CONFIG,effort)},
+  prepareEnv(env,{effort,baseEnv}){env.CODEX_CONFIG=codexConfig(env.CODEX_CONFIG??baseEnv?.CODEX_CONFIG,effort)},
  }),
  define({id:'claude',name:'Claude Code',aliases:['anthropic'],icon:'provider:anthropic',
   modeCandidates:modes(['bypassPermissions','full-access','agent-full-access','approveAll'],['auto','acceptEdits','default'],['default'],['plan','read-only']),
@@ -71,7 +71,7 @@ export const providerProfiles:readonly ProviderProfile[]=[
  }),
  define({id:'zcode',name:'ZCode',aliases:['zcode-acp'],icon:'provider:zai',
   modeCandidates:modes(['yolo'],['guarded'],['build'],['plan'],['edit']),
-  strictOptions:true,handoffModes:{yolo:'full-access',guarded:'auto',edit:'accept-edits',plan:'read-only'},
+  strictOptions:true,steering:'acp-steering',handoffModes:{yolo:'full-access',guarded:'auto',edit:'accept-edits',plan:'read-only'},
  }),
  define({id:'omp',name:'omp',icon:'app-omp',efforts:['auto','xhigh','high','medium','low','minimal','max','off']}),
 ]

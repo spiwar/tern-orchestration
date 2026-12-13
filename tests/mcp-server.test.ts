@@ -26,12 +26,24 @@ test('coordinator exposes exactly nine coordinator tools',()=>{
  const tools=toolsFor('coordinator')
  expect(tools.map(x=>x.name)).toEqual(['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','answer_worker','stop_worker','handoff_session','read_handoff'])
  const delegate=tools.find(tool=>tool.name==='delegate_task')!
+ expect(delegate.inputSchema.required).toEqual(['task'])
+ expect(delegate.inputSchema.properties.effort.type).toBe('string')
+ expect(delegate.inputSchema.properties.isolation.enum).toEqual(['current','worktree'])
  expect(delegate.inputSchema.properties).not.toHaveProperty('wait')
  expect(delegate.inputSchema.properties).not.toHaveProperty('timeout_ms')
+ expect(tools.find(tool=>tool.name==='list_agents')?.inputSchema.properties).toMatchObject({refresh:{type:'boolean'},agent:{type:'string'}})
+ const handoff=tools.find(tool=>tool.name==='handoff_session')!
+ expect(handoff.inputSchema.required).toEqual(['agent'])
+ expect(handoff.inputSchema.properties.placement.default).toBe('tab')
+ expect(tools.find(tool=>tool.name==='read_handoff')?.inputSchema.required).toEqual(['handoff_id'])
 })
 test('worker exposes exactly three worker tools',()=>{
  expect(roleFor({TERN_ORCH_WORKER_ID:'w'})).toBe('worker')
- expect(toolsFor('worker').map(x=>x.name)).toEqual(['report_done','ask_coordinator','report_progress'])
+ const tools=toolsFor('worker')
+ expect(tools.map(x=>x.name)).toEqual(['report_done','ask_coordinator','report_progress'])
+ const report=tools.find(tool=>tool.name==='report_done')!
+ expect(report.inputSchema.required).toEqual(['outcome','subject','summary'])
+ expect(report.inputSchema.properties.dispatch_id.type).toBe('string')
 })
 test('coordinator tool schemas leave ACP permissions to the pane',()=>{
  const tools=toolsFor('coordinator')
@@ -114,8 +126,4 @@ test('worker tools prefer the dispatch URL and capability token, which a coordin
   ])
   expect(requests[0].body).toMatchObject({worker_id:'w',dispatch_id:'d'})
  })
-})
-test('read_worker-style chunk contract remains below 6.5KB budget',()=>{
- const s='x'.repeat(9000),chunk=s.slice(0,6500),res={worker_id:'w',chunk,offset:6500,has_more:true}
- expect(JSON.stringify(res).length).toBeLessThan(6900);expect(chunk.length).toBe(6500)
 })

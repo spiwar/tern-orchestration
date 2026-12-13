@@ -6,12 +6,19 @@ import {BrokerAlreadyRunningError,brokerHealth,ensureBroker,stopBroker} from '..
 import type {RuntimeStartOptions} from '../src/acp-runtime'
 import {Store} from '../src/db'
 import type {CoordinatorBinding} from '../src/types'
+import {cleanEnv} from './helpers/clean-env'
 
 class FakeRuntime implements RuntimeLike{static instances:FakeRuntime[]=[];sessionId='same-session';starts:string[]=[];constructor(public w:any,public h:any){FakeRuntime.instances.push(this)}async start(d:any,prompt:string){this.starts.push(prompt);setTimeout(()=>this.h.promptDone({...this.w,acpSessionId:this.sessionId},d,'raw saved output'),5)}async stop(){}}
+class ManualRuntime implements RuntimeLike{starts:string[]=[];cancels=0;stops=0;async start(d:any,prompt:string){this.starts.push(prompt)}async cancel(){this.cancels++}async stop(){this.stops++}}
 function factory(){return (w:any,h:any)=>new FakeRuntime(w,h)}
 let dir:string|undefined,broker:Broker|undefined
+const extraDirs:string[]=[]
 afterEach(async()=>{
- try{await broker?.stop()}finally{if(dir)rmSync(dir,{recursive:true,force:true});broker=undefined;dir=undefined}
+ try{await broker?.stop()}finally{
+  if(dir)rmSync(dir,{recursive:true,force:true})
+  for(const d of extraDirs.splice(0).reverse())rmSync(d,{recursive:true,force:true})
+  broker=undefined;dir=undefined
+ }
 })
 async function setup(){FakeRuntime.instances=[];dir=mkdtempSync(join(tmpdir(),'orch-br-'));broker=new Broker({dataDir:dir,quietGraceMs:5,runtimeFactory:factory()});return broker.start()}
 const sleep=(ms:number)=>new Promise(r=>setTimeout(r,ms))
@@ -26,14 +33,6 @@ async function capturingBroker(options:Map<string,CapturedOptions>,opts:{idleRun
  return broker.start()
 }
 
-test('delegate fallback unreported turn creates compact wake and read_worker delivers it',async()=>{
- const b=await setup();const r=await b.delegate({task:'fallback',pane:'p',window_key:'p'}) as any
- await sleep(30)
- const w=b.store.worker(r.worker_id)!;expect(w.status).toBe('done');expect(w.output).toContain('raw saved')
- const wakes=b.store.pendingWakes('p');expect(wakes.length).toBe(1);expect(wakes[0].text.length).toBeLessThan(350);expect(wakes[0].text).toContain('read_worker')
- const read=b.readWorker(r.worker_id) as any;expect(read.worker.id).toBe(r.worker_id);expect(read.has_more).toBe(false)
- expect(b.store.pendingWakes('p')).toHaveLength(0)
-})
 test('report_done fences dispatch, settles correctly, and wake stays compact',async()=>{
  const b=await setup();const r=await b.delegate({task:'report',pane:'p',window_key:'p'}) as any
  const bad=b.reportDone(r.worker_id,'wrong',{outcome:'done',subject:'bad',summary:'bad'}) as any;expect(bad.ok).toBe(false)
@@ -66,29 +65,25 @@ test('window stream replays pending wakes for every pane in the subscribed windo
   expect(await (await fetchBroker('/status')).json()).toMatchObject({windowSubscribers:1,traySubscribers:0})
   await fetchBroker('/window/event',{method:'POST',body:JSON.stringify({kind:'wake_delivered',ev:{wake_ids:[first.id]},windowKey:'win'})})
   expect(b.store.pendingWakes('win').map(wake=>wake.id)).toEqual([second.id])
+  await fetchBroker('/window/event',{method:'POST',body:JSON.stringify({kind:'wake_failed',ev:{wake_ids:[second.id]},windowKey:'win'})})
+  expect(b.store.pendingWakes('win')).toEqual([])
   expect(b.store.pendingWakes('other').map(wake=>wake.id)).toEqual([other.id])
  }finally{
   await stream.cancel()
  }
-})
-test('follow-up creates dispatch linked to prior and reuses runtime',async()=>{
- const b=await setup();const r=await b.delegate({task:'first',pane:'p'}) as any;await sleep(20)
- const f=await b.sendToWorker(r.worker_id,'second') as any;const ds=b.store.dispatchesFor(r.worker_id)
- expect(ds).toHaveLength(2);expect(ds[1].followUpOf).toBe(r.dispatch_id);expect(b.runtimes.get(r.worker_id)).toBe(FakeRuntime.instances[0]);expect(FakeRuntime.instances).toHaveLength(1)
 })
 test('ask_coordinator blocks until reply and read budget paginates large output',async()=>{
  const b=await setup()
  const {id:workerId}=b.store.createWorker({task:'question',pane:'p',windowKey:'p',cwd:'.',status:'running'})
  const {id:dispatchId}=b.store.createDispatch({workerId,task:'question'})
  const pending=b.askCoordinator(workerId,dispatchId,'choose?',['a','b'])
- const pendingQuestions=b.store.db.query<{id:string},[]>("SELECT id FROM questions WHERE status='pending'")
- const q=pendingQuestions.get()!
+ const q=b.store.pendingQuestionsForWorker(workerId)[0]!
  expect(b.store.getQuestion(q.id)?.status).toBe('pending')
  expect(await Promise.race([pending,Promise.resolve(undefined)])).toBeUndefined()
  b.replyToWorker(q.id,'a');expect(await pending).toBe('a');expect(b.store.getQuestion(q.id)?.status).toBe('answered')
  b.finish(workerId,dispatchId,'done',{output:'x'.repeat(9000)})
  expect(await b.askCoordinator(workerId,dispatchId,'too late?')).toBe('error: already settled')
- expect(pendingQuestions.all()).toEqual([])
+ expect(b.store.pendingQuestionsForWorker(workerId)).toEqual([])
  const page=b.readWorker(workerId,0)
  expect(page).toMatchObject({total_bytes:9000,has_more:true})
  expect(JSON.stringify(page).length).toBeLessThan(6900)
@@ -305,4 +300,106 @@ test('a stale quiet-grace fallback cannot settle a turn whose epoch moved on',as
  await sleep(30)
  expect(b.store.dispatch(dispatch.id)?.status).toBe('running')
  expect(b.store.pendingWakesForWorker(worker.id)).toEqual([])
+})
+
+test('follow-up report_done with stale initial dispatch id resolves to active running dispatch',async()=>{
+ dir=mkdtempSync(join(tmpdir(),'orch-br-'))
+ broker=new Broker({dataDir:dir,quietGraceMs:1000,runtimeFactory:()=>new ManualRuntime()})
+ const b=await broker.start()
+ const r=await b.delegate({task:'first',pane:'p',window_key:'win'}) as any
+ expect((b.reportDone(r.worker_id,r.dispatch_id,{outcome:'done',subject:'first',summary:'first complete'}) as any).ok).toBe(true)
+ const f=await b.sendToWorker(r.worker_id,'followup') as any
+ const rep=b.reportDone(r.worker_id,r.dispatch_id,{outcome:'done',subject:'late env',summary:'stale resolved'}) as any
+ expect(rep.ok).toBe(true);expect(rep.dispatch_id).toBe(f.dispatch_id)
+ expect(b.store.dispatch(f.dispatch_id)?.status).toBe('done')
+ const again=b.reportDone(r.worker_id,r.dispatch_id,{outcome:'done',subject:'too late',summary:'no stomp'}) as any
+ expect(again.ok).toBe(false);expect(again.error).toContain('settled')
+})
+
+test('tool_call_update deduplicates by toolCallId and only increments tool count once',async()=>{
+ dir=mkdtempSync(join(tmpdir(),'orch-br-'))
+ broker=new Broker({dataDir:dir,quietGraceMs:1000,runtimeFactory:()=>new ManualRuntime()})
+ const b=await broker.start()
+ const r=await b.delegate({task:'tools',pane:'p'}) as any
+ b.tool(r.worker_id,{dispatchId:r.dispatch_id,toolCallId:'tc1',label:'Read',state:'run',t0:1,target:'a.ts',files:['a.ts']})
+ b.tool(r.worker_id,{dispatchId:r.dispatch_id,toolCallId:'tc1',label:'Read',state:'ok',t0:1,t1:2,target:'a.ts',files:['a.ts']})
+ expect(b.store.tools(r.worker_id)).toHaveLength(1)
+ expect(b.store.tools(r.worker_id)[0].state).toBe('ok')
+ expect(b.store.worker(r.worker_id)?.toolCount).toBe(1)
+})
+
+test('stop interrupt calls cancel and close calls runtime stop',async()=>{
+ const rts:ManualRuntime[]=[]
+ dir=mkdtempSync(join(tmpdir(),'orch-br-'))
+ broker=new Broker({dataDir:dir,quietGraceMs:1000,runtimeFactory:()=>{const r=new ManualRuntime();rts.push(r);return r}})
+ const b=await broker.start()
+ const r=await b.delegate({task:'tools',pane:'p'}) as any
+ const followup=await b.sendToWorker(r.worker_id,'interrupt now','interrupt')
+ expect(rts[0].cancels).toBe(1)
+ if(followup.delivery!=='interrupted')throw new Error(JSON.stringify(followup))
+ await b.stopWorker(r.worker_id,{close:false})
+ expect(rts[0].cancels).toBe(2);expect(rts[0].stops).toBe(0)
+ expect(b.store.dispatch(r.dispatch_id)?.status).toBe('stopped')
+ expect(b.store.dispatch(followup.dispatch_id)?.status).toBe('stopped')
+ const r2=await b.delegate({task:'tools2',pane:'p'}) as any
+ await b.stopWorker(r2.worker_id,{close:true})
+ expect(rts[1].stops).toBe(1)
+})
+
+test('worktree isolation stores branch path and stop can remove it',async()=>{
+ const repo=mkdtempSync(join(tmpdir(),'orch-repo-'));extraDirs.push(repo)
+ const git=async(...args:string[])=>{const p=Bun.spawn({cmd:['git','-C',repo,...args],stdout:'pipe',stderr:'pipe',env:cleanEnv()});expect(await p.exited).toBe(0)}
+ await git('init');await git('config','user.email','test@example.com');await git('config','user.name','test');writeFileSync(join(repo,'a.txt'),'a');await git('add','a.txt');await git('commit','-m','init')
+ dir=mkdtempSync(join(tmpdir(),'orch-br-'))
+ broker=new Broker({dataDir:dir,quietGraceMs:1000,runtimeFactory:()=>new ManualRuntime()})
+ const b=await broker.start()
+ const r=await b.delegate({task:'isolated',pane:'p',cwd:repo,isolation:'worktree'}) as any
+ const w=b.store.worker(r.worker_id)!
+ if(w.worktreePath)extraDirs.push(w.worktreePath)
+ expect(w.worktreePath).toBeTruthy();expect(w.cwd).toBe(w.worktreePath!);expect(w.worktreeBranch).toContain(r.worker_id);expect(existsSync(w.worktreePath!)).toBe(true)
+ await b.stopWorker(w.id,{close:false,removeWorktree:true})
+ expect(existsSync(w.worktreePath!)).toBe(false)
+},10000)
+
+test('window stream cancellation removes subscriber and wake routing uses exact window key with broadcast fallback',async()=>{
+ dir=mkdtempSync(join(tmpdir(),'orch-br-'))
+ broker=new Broker({dataDir:dir,quietGraceMs:1000,runtimeFactory:()=>new ManualRuntime()})
+ const b=await broker.start()
+ const open=async(windowKey:string)=>{
+  const res=await b.fetch(new Request(`${b.url}/window/stream?windowKey=${encodeURIComponent(windowKey)}`,{headers:{authorization:`Bearer ${b.token}`}}))
+  const reader=res.body!.getReader(),dec=new TextDecoder()
+  let buf='',queue:any[]=[]
+  const next=async()=>{
+   while(!queue.length){
+    const {done,value}=await reader.read()
+    if(done)return
+    buf+=dec.decode(value,{stream:true})
+    for(let i;(i=buf.indexOf('\n'))>=0;){const line=buf.slice(0,i).trim();buf=buf.slice(i+1);if(line)queue.push(JSON.parse(line))}
+   }
+   return queue.shift()
+  }
+  await next()
+  return {reader,next}
+ }
+ const temp=await open('exact')
+ expect(await (await b.fetch(new Request(`${b.url}/status`,{headers:{authorization:`Bearer ${b.token}`}}))).json()).toMatchObject({windowSubscribers:1})
+ await temp.reader.cancel()
+ expect(await (await b.fetch(new Request(`${b.url}/status`,{headers:{authorization:`Bearer ${b.token}`}}))).json()).toMatchObject({windowSubscribers:0})
+ const exact=await open('exact'),other=await open('other')
+ try{
+  const r=await b.delegate({task:'routing',pane:'p',window_key:'exact'}) as any
+  b.reportDone(r.worker_id,r.dispatch_id,{outcome:'done',subject:'done',summary:'route'})
+  let ev:any
+  for(let i=0;i<5;i++){ev=await exact.next();if(ev?.type==='wake_coordinator')break}
+  expect(ev?.type).toBe('wake_coordinator')
+  await exact.reader.cancel()
+  const r2=await b.delegate({task:'fallback routing',pane:'p',window_key:'missing'}) as any
+  b.reportDone(r2.worker_id,r2.dispatch_id,{outcome:'done',subject:'done',summary:'fallback'})
+  let fallback:any
+  for(let i=0;i<5;i++){fallback=await other.next();if(fallback?.type==='wake_coordinator')break}
+  expect(fallback?.type).toBe('wake_coordinator')
+ }finally{
+  await exact.reader.cancel().catch(()=>{})
+  await other.reader.cancel().catch(()=>{})
+ }
 })

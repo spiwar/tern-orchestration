@@ -1,5 +1,5 @@
 import {afterEach,test,expect,spyOn} from 'bun:test'
-import {mkdtempSync,readFileSync,rmSync} from 'node:fs'
+import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os';import {join} from 'node:path'
 import {Broker} from '../src/broker'
 import {AcpClient} from '../src/acp-client'
@@ -51,24 +51,43 @@ test('codex runtime delegates to mock ACP, records tools/usage/report/wake',asyn
  expect(tool.output).toStartWith('match\n');expect(tool.output).toHaveLength(2000)
  expect(b.store.pendingWakes('p')).toHaveLength(1)
 },10000)
+function strictSteerScript(dirPath:string,receipt:string,outcome:string){
+ const script=join(dirPath,'strict-steer-mock.ts')
+ writeFileSync(script,[
+  "import {appendFileSync} from 'node:fs'",
+  "let buf='',held,prompts=0",
+  "const send=x=>process.stdout.write(JSON.stringify(x)+'\\n')",
+  "const notify=update=>send({jsonrpc:'2.0',method:'session/update',params:{sessionId:'sess-1',update}})",
+  "const outcome="+JSON.stringify(outcome),
+  "process.stdin.on('data',d=>{buf+=d.toString();let i;while((i=buf.indexOf('\\n'))>=0){const line=buf.slice(0,i).trim();buf=buf.slice(i+1);if(!line)continue;const m=JSON.parse(line);if(m.method)appendFileSync("+JSON.stringify(receipt)+",JSON.stringify({method:m.method,params:m.params})+'\\n');if(m.method==='initialize')send({jsonrpc:'2.0',id:m.id,result:{protocolVersion:1,_meta:outcome!=='unsupported'?{steering:{supported:true}}:undefined}});else if(m.method==='session/new')send({jsonrpc:'2.0',id:m.id,result:{sessionId:'sess-1',modes:{availableModes:[{id:'plan'}],currentModeId:'plan'}}});else if(m.method==='session/set_mode'){notify({sessionUpdate:'current_mode_update',currentModeId:m.params.modeId});send({jsonrpc:'2.0',id:m.id,result:{}})}else if(m.method==='_session/steering'){if(outcome==='rejected')send({jsonrpc:'2.0',id:m.id,error:{code:-32600,message:'Turn cannot be steered'}});else send({jsonrpc:'2.0',id:m.id,result:{outcome,reason:outcome==='promptRequired'?'noRunningTurn':undefined}})}else if(m.method==='session/prompt'){prompts++;notify({sessionUpdate:'tool_call',toolCallId:'tc1',title:'Grep'});if(prompts===1){held=m.id;notify({sessionUpdate:'tool_call',toolCallId:'command',name:'run_command',status:'in_progress'})}else{notify({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'mock output '+prompts}});send({jsonrpc:'2.0',id:m.id,result:{stopReason:'end_turn'}})}}else if(m.method==='test/finish'&&held!==undefined){send({jsonrpc:'2.0',id:held,result:{stopReason:'end_turn'}});held=undefined;send({jsonrpc:'2.0',id:m.id,result:{}})}else if(m.id!==undefined)send({jsonrpc:'2.0',id:m.id,result:{}})}})",
+ ].join('\n'))
+ return script
+}
 test.each([
  ...['injected','promptRequired','failed','rejected','unsupported','startedNewTurn'].map(outcome=>['codex',outcome]),
  ['claude','injected'],['claude','unsupported'],
+ ...['injected','queued','promptRequired','rejected','unsupported'].map(outcome=>['zcode',outcome]),
 ])('%s steering: %s delivers exactly once',async(agent,outcome)=>{
- const b=await setup(`steer-${outcome}`)
- const receipt=join(dir!,'steering.jsonl'),previous=process.env.MOCK_WORKER_RECEIPT
+ const strict=agent==='zcode'
+ dir=mkdtempSync(join(tmpdir(),'orch-rt-'))
+ const receipt=join(dir,'steering.jsonl'),previous=process.env.MOCK_WORKER_RECEIPT
+ const script=strict?strictSteerScript(dir,receipt,outcome):mock
  try{
+  process.env.MOCK_WORKER_BEHAVIOR=`steer-${outcome}`
   process.env.MOCK_WORKER_RECEIPT=receipt
-  const {worker_id,dispatch_id}=await b.delegate({agent,task:'Initial task',pane:'p'})
+  broker=new Broker({dataDir:dir,quietGraceMs:20,runtimeFactory:(w:any,h:any,o:any)=>new AcpWorkerRuntime(w,h,{...o,command:[process.execPath,script]}) as any})
+  const b=await broker.start()
+  const {worker_id,dispatch_id}=await b.delegate({agent,mode:'read-only',task:'Initial task',pane:'p'})
   await waitFor(()=>b.store.worker(worker_id)?.toolCount===2?true:undefined)
   const rt=b.runtimes.get(worker_id) as AcpWorkerRuntime
   const advertised=outcome!=='unsupported'
   expect(rt.supportsSteer).toBe(advertised)
   const task='Only change the parser'
   const result=await b.sendToWorker(worker_id,task,'steer')
-  const fallback=outcome!=='injected'&&outcome!=='startedNewTurn'
+  const accepted=outcome==='injected'||outcome==='queued'
+  const fallback=!accepted&&outcome!=='startedNewTurn'
   if(fallback)expect(result).toMatchObject({delivery:'queued',steer_fallback:true,queued_count:1})
-  else if(outcome==='injected')expect(result).toMatchObject({delivery:'steered',dispatch_id})
+  else if(accepted)expect(result).toMatchObject({delivery:'steered',dispatch_id})
   else{
    expect(result).toMatchObject({delivery:'adapter_started'})
    expect(result).not.toHaveProperty('dispatch_id')
@@ -93,6 +112,67 @@ test.each([
   if(previous===undefined)delete process.env.MOCK_WORKER_RECEIPT
   else process.env.MOCK_WORKER_RECEIPT=previous
  }
+})
+
+test.each(['accept','reject'] as const)('agy session-prompt steering (%s) uses overlapping session/prompt and falls back to queue on rejection',async mode=>{
+ dir=mkdtempSync(join(tmpdir(),'orch-agy-steer-'))
+ const receipt=join(dir,'agy.jsonl'),script=join(dir,'agy-mock.ts')
+ writeFileSync(script,[
+  "import {appendFileSync} from 'node:fs'",
+  "let buf='',held,prompts=0",
+  "const send=x=>process.stdout.write(JSON.stringify(x)+'\\n')",
+  "process.stdin.on('data',d=>{buf+=d.toString();let i;while((i=buf.indexOf('\\n'))>=0){const line=buf.slice(0,i).trim();buf=buf.slice(i+1);if(!line)continue;const m=JSON.parse(line);if(m.method)appendFileSync("+JSON.stringify(receipt)+",JSON.stringify({method:m.method,params:m.params})+'\\n');if(m.method==='initialize')send({jsonrpc:'2.0',id:m.id,result:{protocolVersion:1}});else if(m.method==='session/new')send({jsonrpc:'2.0',id:m.id,result:{sessionId:'agy-1'}});else if(m.method==='session/prompt'){prompts++;if(prompts===1){held=m.id;send({jsonrpc:'2.0',method:'session/update',params:{sessionId:'agy-1',update:{sessionUpdate:'tool_call',toolCallId:'tc1',title:'Run',status:'in_progress'}}})}else if(prompts===2&&"+JSON.stringify(mode)+"==='reject'){send({jsonrpc:'2.0',id:m.id,error:{code:-32603,message:'the running prompt is waiting for a permission or question answer'}})}else{send({jsonrpc:'2.0',method:'session/update',params:{sessionId:'agy-1',update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'prompt '+prompts}}}});send({jsonrpc:'2.0',id:m.id,result:{stopReason:'end_turn'}})}}else if(m.method==='test/finish'&&held!==undefined){send({jsonrpc:'2.0',id:held,result:{stopReason:'end_turn'}});held=undefined;send({jsonrpc:'2.0',id:m.id,result:{}})}else if(m.id!==undefined)send({jsonrpc:'2.0',id:m.id,result:{}})}})",
+ ].join('\n'))
+ broker=new Broker({dataDir:dir,quietGraceMs:20,runtimeFactory:(w:any,h:any,o:any)=>new AcpWorkerRuntime(w,h,{...o,command:[process.execPath,script]}) as any})
+ const b=await broker.start()
+ const {worker_id,dispatch_id}=await b.delegate({agent:'agy',task:'Initial task',pane:'p'})
+ await waitFor(()=>b.store.worker(worker_id)?.toolCount===1?true:undefined)
+ const rt=b.runtimes.get(worker_id) as AcpWorkerRuntime
+ expect(rt.supportsSteer).toBe(true)
+ const task='Narrow to parser'
+ const result=await b.sendToWorker(worker_id,task,'steer')
+ if(mode==='accept'){
+  expect(result).toMatchObject({delivery:'steered',dispatch_id})
+  expect(b.store.queuedWorkerMessages(worker_id)).toEqual([])
+ }else{
+  expect(result).toMatchObject({delivery:'queued',steer_fallback:true,queued_count:1})
+  expect(b.store.queuedWorkerMessages(worker_id).map(m=>m.task)).toEqual([task])
+ }
+ await rt.client!.request('test/finish')
+ if(mode==='reject'){
+  const follow=await waitFor(()=>b.store.dispatchesFor(worker_id).find(d=>d.followUpOf===dispatch_id))
+  expect(follow.task).toBe(task)
+  await settledWorker(b,follow.id)
+ }else await settledWorker(b,dispatch_id)
+ const calls=readFileSync(receipt,'utf8').trim().split('\n').map(line=>JSON.parse(line))
+ expect(calls.filter(c=>c.method==='_session/steering')).toEqual([])
+ const prompts=calls.filter(c=>c.method==='session/prompt')
+ expect(prompts).toHaveLength(mode==='accept'?2:3)
+ expect(prompts[1].params).toEqual({sessionId:'agy-1',prompt:[{type:'text',text:task}]})
+ if(mode==='reject')expect(prompts[2].params.prompt[0].text).toEndWith(task)
+})
+
+test.each(['copilot','devin','custom-acp'])('%s with steering none queues instead of sending live steer requests',async agent=>{
+ dir=mkdtempSync(join(tmpdir(),'orch-no-steer-'))
+ const receipt=join(dir,'no-steer.jsonl')
+ const script=strictSteerScript(dir,receipt,'injected')
+ broker=new Broker({dataDir:dir,quietGraceMs:20,runtimeFactory:(w:any,h:any,o:any)=>new AcpWorkerRuntime(w,h,{...o,command:[process.execPath,script]}) as any})
+ const b=await broker.start()
+ const {worker_id,dispatch_id}=await b.delegate({agent,mode:'read-only',task:'Initial task',pane:'p'})
+ await waitFor(()=>b.store.worker(worker_id)?.toolCount===2?true:undefined)
+ const rt=b.runtimes.get(worker_id) as AcpWorkerRuntime
+ expect(rt.supportsSteer).toBe(false)
+ const task='Wait for next turn'
+ expect(await b.sendToWorker(worker_id,task,'steer')).toMatchObject({delivery:'queued',steer_fallback:true,queued_count:1})
+ const beforeFinish=readFileSync(receipt,'utf8').trim().split('\n').map(line=>JSON.parse(line))
+ expect(beforeFinish.filter(c=>c.method==='_session/steering')).toEqual([])
+ expect(beforeFinish.filter(c=>c.method==='session/prompt')).toHaveLength(1)
+ await rt.client!.request('test/finish')
+ const follow=await waitFor(()=>b.store.dispatchesFor(worker_id).find(d=>d.followUpOf===dispatch_id))
+ await settledWorker(b,follow.id)
+ const afterFinish=readFileSync(receipt,'utf8').trim().split('\n').map(line=>JSON.parse(line))
+ expect(afterFinish.filter(c=>c.method==='_session/steering')).toEqual([])
+ expect(afterFinish.filter(c=>c.method==='session/prompt')).toHaveLength(2)
 })
 
 test('Codex workers keep inherited configuration when setting context and reasoning effort',async()=>{
@@ -476,3 +556,9 @@ test('worker MCP env carries the scoped dispatch token instead of the broker fil
   else process.env.MOCK_WORKER_RECEIPT=previous
  }
 })
+
+test('ACP stderr ring tail is included when child exits unexpectedly',async()=>{
+ const client=new AcpClient([process.execPath,'-e','console.error("boom tail");process.exit(1)'],process.cwd())
+ await expect(client.request('initialize',{})).rejects.toThrow(/boom tail/)
+ await client.stop().catch(()=>{})
+},5000)

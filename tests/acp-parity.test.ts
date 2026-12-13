@@ -66,7 +66,7 @@ test('provider profiles own every built-in dialect and fall back cleanly for cus
   for(const mode of ['full-access','auto','accept-edits','ask','read-only'] as const)expect(profile.modeCandidates[mode].length).toBeGreaterThan(0)
  }
  expect(Object.fromEntries(providerProfiles.map(profile=>[profile.id,profile.steering]))).toEqual({
-  codex:'acp-steering',claude:'acp-steering',copilot:'none',agy:'session-prompt',devin:'none',zcode:'none',omp:'none',
+  codex:'acp-steering',claude:'acp-steering',copilot:'none',agy:'session-prompt',devin:'none',zcode:'acp-steering',omp:'none',
  })
  expect(providerProfiles.filter(profile=>profile.strictOptions).map(profile=>profile.id)).toEqual(['devin','zcode'])
  expect(providerProfiles.filter(profile=>profile.asyncTasks).map(profile=>profile.id)).toEqual(['codex','claude'])
@@ -75,12 +75,40 @@ test('provider profiles own every built-in dialect and fall back cleanly for cus
  const env:Record<string,string>={CODEX_CONFIG:'{"service_tier":"priority"}'}
  providerProfile('codex').prepareEnv?.(env,{effort:'high'})
  expect(JSON.parse(env.CODEX_CONFIG)).toEqual({service_tier:'priority',model_context_window:1_000_000,model_reasoning_effort:'high'})
+ const inherited:NodeJS.ProcessEnv={}
+ providerProfile('openai').prepareEnv?.(inherited,{effort:'low',baseEnv:{CODEX_CONFIG:'{"service_tier":"flex"}'}})
+ expect(JSON.parse(inherited.CODEX_CONFIG!)).toEqual({service_tier:'flex',model_context_window:1_000_000,model_reasoning_effort:'low'})
+ const isolated:NodeJS.ProcessEnv={}
+ const previousCodexConfig=process.env.CODEX_CONFIG
+ try{
+  process.env.CODEX_CONFIG='{"service_tier":"ambient"}'
+  providerProfile('codex').prepareEnv?.(isolated,{})
+  expect(JSON.parse(isolated.CODEX_CONFIG!)).toEqual({model_context_window:1_000_000})
+ }finally{
+  if(previousCodexConfig===undefined)delete process.env.CODEX_CONFIG
+  else process.env.CODEX_CONFIG=previousCodexConfig
+ }
  const custom=providerProfile(' My-Agent ')
  expect(custom).toMatchObject({id:'my-agent',name:'My-Agent',icon:'provider:my-agent',steering:'none',strictOptions:false,asyncTasks:false,backgroundDialect:'standard',textOnlyModes:[]})
  expect(custom.modeCandidates).toBe(defaultProfile.modeCandidates)
  expect(custom.prepareEnv).toBeUndefined()
- expect([['codex','Agent (full access)'],['codex','Workspace Write'],['claude','Workspace write'],['devin','Full access'],['zcode','Guarded'],['custom','read only'],['custom','constructor']]
-  .map(([agent,label])=>handoffMode(agent,label))).toEqual(['full-access','ask','auto','ask','auto','read-only','ask'])
+ expect([
+  ['codex','Agent (full access)'],['openai','Agent'],['codex','Workspace Write'],
+  ['claude','Workspace write'],['anthropic','Bypass Permissions'],
+  ['copilot','Autopilot'],['github-copilot','Allow all'],
+  ['agy','Auto review'],['antigravity','Plan mode'],
+  ['devin','Full access'],['devin-acp','Bypass Permissions'],['devin','Code'],
+  ['zcode','Guarded'],['zcode-acp','yolo'],['zcode','edit'],
+  ['custom','read only'],['custom','constructor'],
+ ].map(([agent,label])=>handoffMode(agent,label))).toEqual([
+  'full-access','auto','ask',
+  'auto','full-access',
+  'full-access','full-access',
+  'auto','read-only',
+  'ask','full-access','accept-edits',
+  'auto','full-access','accept-edits',
+  'read-only','ask',
+ ])
 })
 
 test('MCP probes only requested agents, caches discoveries, pins recent models, and routes model aliases',async()=>{
