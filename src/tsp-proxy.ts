@@ -16,6 +16,8 @@ import {widgetNode,type WidgetSpec} from './widget-nodes'
 import {extractReadImagePath,loadReadImagePreview,tspBlob,type ImageBlob,type LoadedReadImage} from './read-image-preview'
 import {CLIPBOARD_OSC,ComposerImageBridge} from './composer-image-bridge'
 import {startFastWinStdin} from './win-stdin'
+import {ToolDisplay,workerToolProps} from './tool-display'
+export {normalizeToolHead} from './tool-display'
 
 const ST='\x1b\\'
 const INPUT_OSC='\x1b]877;tsp;',INPUT_APC='\x1b_tsp;'
@@ -231,41 +233,6 @@ function workerHudNode(plan:PlanStep[]|undefined):ViewNode|undefined{
  const phases=planChecklistPhases(plan,'orch.worker.hud.todo')
  return phasesHaveItems(phases)?checklistHudNode('orch.worker.hud.todo',phases!):undefined
 }
-type ToolHead={title?:string;target?:string;targetKind?:string}
-const commandToolVerbs=new Set(['bash','ran','run','shell','terminal','execute','exec'])
-const patternToolVerbs=new Set(['grep','glob','rg','find'])
-const queryToolVerbs=new Set(['search','query','web search'])
-const pathToolVerbs=new Set(['read','edit','write','open','delete','move','copy','list','ls','notebook'])
-function pathLikeTarget(target:string){
- return /^(?:[A-Za-z]:[\\/]|\\\\|\/|~[\\/]|\.{1,2}[\\/]|(?:[\w. -]+[\\/])+)/.test(target)
-  ||/^[^\s]+\.[A-Za-z0-9]{1,12}(?::\d+(?:-\d+)?)?$/.test(target)
-}
-function inferToolTargetKind(verb:string|undefined,target:string){
- const name=(verb??'').toLowerCase().split(/\s+/,1)[0]
- if(commandToolVerbs.has(name))return 'command'
- if(patternToolVerbs.has(name))return 'pattern'
- if(queryToolVerbs.has(name))return 'query'
- if(pathToolVerbs.has(name)||pathLikeTarget(target))return 'path'
- return 'text'
-}
-const toolVerbPattern=/^(Read|Edit|Write|Open|Delete|Move|Copy|Bash|Ran|Run|Shell|Terminal|Execute|Grep|Glob|Rg|Search|List|LS)\s+(.+)$/
-const toolVerbFillers:Record<string,RegExp>={Read:/^(?:file|at)(?:\s+|$)/,Edit:/^file(?:\s+|$)/,Write:/^(?:file|to)(?:\s+|$)/,Run:/^command(?:\s+|$)/,Execute:/^command(?:\s+|$)/,Search:/^for(?:\s+|$)/,List:/^(?:files|directory|dir)(?:\s+|$)/}
-export function normalizeToolHead(title?:string,target?:string,kind?:string):ToolHead{
- const inferred=(verb:string|undefined,argument:string)=>{
-  const targetKind=inferToolTargetKind(verb,argument)
-  return targetKind==='text'?undefined:targetKind
- }
- if(target?.trim())return{title,target,targetKind:kind??inferred(title,target)}
- if(!title)return{title,target,targetKind:kind}
- const match=title.match(toolVerbPattern)
- if(!match)return{title,target,targetKind:kind}
- const [,verb,rest]=match
- let argument=rest.trim()
- argument=argument.replace(toolVerbFillers[verb]??/^$/,'').trim()
- if(!argument)return{title,target,targetKind:kind}
- if(pathToolVerbs.has(verb.toLowerCase())&&!pathLikeTarget(argument)&&/\s/.test(argument))return{title,target,targetKind:kind}
- return{title:verb,target:argument,targetKind:kind??inferred(verb,argument)}
-}
 const agentStatus:Record<WorkerStatus,string>={queued:'pending',running:'running',done:'done',failed:'failed',stopped:'aborted'}
 const thinking:Record<string,string>={xhigh:'thinkingXhigh',high:'thinkingHigh',medium:'thinkingMedium',low:'thinkingLow',minimal:'thinkingMinimal'}
 export function inlineAgentNode(w:TrayWorkerSnapshot,age:number|undefined,hidden:boolean):ViewNode{
@@ -342,7 +309,7 @@ function toolDiffNode(id:string,diff:ToolDiff):ViewNode{
   ...next.slice(first,next.length-last).map(line=>'+'+line),...old.slice(old.length-last,old.length-last+3).map(line=>' '+line)]
  return {id,k:'diff',p:{path:diff.path,title:diff.path,hunks:first===old.length&&first===next.length?[]:[{oldStart:start+1,newStart:start+1,lines:patch}]}}
 }
-export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.plan,queuedMessages}:WorkerView,readOnly=false):ViewNode[]{
+export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.plan,queuedMessages}:WorkerView,readOnly=false,surface:'acp'|'omp'='acp'):ViewNode[]{
  const id=`orch.chat.${w.id}`,running=w.status==='running'||w.status==='queued'
  const age=Math.max(0,(w.settledAt??Date.now())-(w.startedAt??w.createdAt))
  const badgeTone={queued:'pending',running:'info',done:'success',failed:'error',stopped:'warning'}[w.status]
@@ -377,9 +344,7 @@ export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.pl
    const key=`${root}.tool.${e.id}`
    const children:ViewNode[]=e.output?[textNode(`${key}.output`,'code',e.output)]:[]
    for(const [index,diff] of (e.diffs??[]).entries())children.push(toolDiffNode(`${key}.diff.${index}`,diff))
-   const head=normalizeToolHead(e.label||'Tool',e.target&&!e.label.includes(e.target)?e.target:undefined)
-   timeline.push({time:e.t0,node:{id:key,k:'tool',p:{title:head.title??'Tool',name:e.kind,meta:e.cwd?[e.cwd]:undefined,exit:e.exitCode,
-    target:head.target,targetKind:head.targetKind,
+   timeline.push({time:e.t0,node:{id:key,k:'tool',p:{...workerToolProps(e,children,surface),exit:e.exitCode,
     status:e.state==='run'?'running':e.state==='err'?'error':'done',collapsible:true,collapsed:true,took:Math.max(0,(e.t1??e.t0)-e.t0)},
     c:children}})
   }
@@ -551,7 +516,7 @@ export class TspProxy{
  private mainTodoSource:string|undefined
  private mainTodoPhases:ChecklistPhase[]|undefined
  private workerHudPlan:PlanStep[]|undefined
- private toolDisplayHeads=new Map<string,ToolHead>()
+ private toolDisplayHeads=new ToolDisplay(this.mainNodes)
  private nativeTrayId:string|undefined
  private nativePeekId:string|undefined
  private suppressedNativePeekId:string|undefined
@@ -1180,31 +1145,6 @@ export class TspProxy{
   this.hudTodoNodes=desired
   this.hudTodoParent=desired.length?parent:undefined
  }
- private normalizeAddedToolTree(node:ViewNode){
-  if(node.k==='tool'&&node.p){
-   const originalTitle=typeof node.p.title==='string'?node.p.title:undefined
-   const originalTarget=typeof node.p.target==='string'?node.p.target:undefined
-   const originalKind=typeof node.p.targetKind==='string'?node.p.targetKind:undefined
-   const next=normalizeToolHead(originalTitle,originalTarget,originalKind)
-   this.toolDisplayHeads.set(node.id,next)
-   const patch:Record<string,string>={}
-   if(next.title!==originalTitle&&next.title!==undefined)patch.title=next.title
-   if(next.target!==originalTarget&&next.target!==undefined)patch.target=next.target
-   if(next.targetKind!==originalKind&&next.targetKind!==undefined)patch.targetKind=next.targetKind
-   if(Object.keys(patch).length)node.p={...node.p,...patch}
-  }
-  for(const child of node.c??[])this.normalizeAddedToolTree(child)
- }
- private normalizeToolSetDisplay(id:string,props:Record<string,any>){
-  const tracked=this.mainNodes.get(id)
-  if(tracked?.k!=='tool')return
-  const current=this.toolDisplayHeads.get(id)??normalizeToolHead(tracked.title,tracked.target,tracked.targetKind)
-  const next=normalizeToolHead(tracked.title,tracked.target,tracked.targetKind)
-  if('title'in props||next.title!==current.title)props.title=next.title??null
-  if('target'in props||next.target!==current.target)props.target=next.target??null
-  if('targetKind'in props||next.targetKind!==current.targetKind)props.targetKind=next.targetKind??null
-  this.toolDisplayHeads.set(id,next)
- }
  private effectiveWorkerPlan(view:WorkerView|undefined){
   return view?.plan??view?.worker.plan
  }
@@ -1231,6 +1171,7 @@ export class TspProxy{
   }
   for(const operation of ops.splice(0)){
    const [op,id,parent,value,node]=operation
+   const previousParent=op==='del'||op==='move'?this.nodeParent.get(id):undefined
    if(this.screen&&this.surfaceKind==='omp'&&(id==='dock'||parent==='dock'||this.dockNodes.has(id)||this.dockNodes.has(parent)))this.screen.dirty=true
    if(op==='focus'&&this.viewingWorkerId&&(this.dockNodes.has(id)||this.underMain(id)))continue
    ops.push(operation)
@@ -1365,10 +1306,7 @@ export class TspProxy{
      this.trackWakeText(id,tracked.text,changedWakes)
     }
    }
-   if(this.surfaceKind==='acp'){
-    if(op==='add'&&node)this.normalizeAddedToolTree(node)
-    else if(op==='set'&&parent&&this.mainNodes.get(id)?.k==='tool'&&['title','target','targetKind'].some(key=>key in parent))this.normalizeToolSetDisplay(id,parent)
-   }
+   if(this.surfaceKind==='acp')this.toolDisplayHeads.normalize(operation,ops,previousParent)
    if(this.mainChildIds.has(id)&&this.toolCandidates.get(id)?.hidden)this.hiddenMainIds.add(id)
   }
   this.discoverDock(hide,ops)
@@ -1804,7 +1742,7 @@ export class TspProxy{
   }
   if(this.pendingView){
    this.syncWorkerScreenTodo(ops,screen,this.pendingView)
-   const blocks=workerChatBlocks(this.pendingView,readOnly)
+   const blocks=workerChatBlocks(this.pendingView,readOnly,this.surfaceKind)
    updateChildren(ops,'main',screen.chat,blocks)
    screen.chat=blocks
    this.pendingView=undefined
@@ -1872,7 +1810,7 @@ export class TspProxy{
   this.workerComposer=composer
   if(this.pendingView&&this.mainSeen!==false){
    this.workerHudPlan=this.effectiveWorkerPlan(this.pendingView)
-   const blocks=workerChatBlocks(this.pendingView,this.events.readOnly?.())
+   const blocks=workerChatBlocks(this.pendingView,this.events.readOnly?.(),this.surfaceKind)
    updateChildren(ops,'main',this.workerChat,blocks)
    this.workerChat=blocks
    this.workerViewIds=blocks.map(node=>node.id)

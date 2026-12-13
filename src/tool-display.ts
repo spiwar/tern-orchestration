@@ -1,0 +1,279 @@
+import type {ToolEvent} from './types'
+
+type Props=Record<string,any>
+type Node={id:string;k:string;p?:Props;c?:Node[]}
+type Tracked={k:string;parentId:string;children:string[];text:string}
+
+type ToolHead={title?:string;target?:string;targetKind?:string}
+const commandToolVerbs=new Set(['bash','ran','run','shell','terminal','execute','exec'])
+const patternToolVerbs=new Set(['grep','glob','rg','find'])
+const queryToolVerbs=new Set(['search','query','web search'])
+const pathToolVerbs=new Set(['read','edit','write','open','delete','move','copy','list','ls','notebook'])
+function pathLikeTarget(target:string){
+ return /^(?:[A-Za-z]:[\\/]|\\\\|\/|~[\\/]|\.{1,2}[\\/]|(?:[\w. -]+[\\/])+)/.test(target)
+  ||/^[^\s]+\.[A-Za-z0-9]{1,12}(?::\d+(?:-\d+)?)?$/.test(target)
+}
+function inferToolTargetKind(verb:string|undefined,target:string){
+ const name=(verb??'').toLowerCase().split(/\s+/,1)[0]
+ if(commandToolVerbs.has(name))return 'command'
+ if(patternToolVerbs.has(name))return 'pattern'
+ if(queryToolVerbs.has(name))return 'query'
+ if(pathToolVerbs.has(name)||pathLikeTarget(target))return 'path'
+ return 'text'
+}
+const toolVerbPattern=/^(Read|Edit|Write|Open|Delete|Move|Copy|Bash|Ran|Run|Shell|Terminal|Execute|Grep|Glob|Rg|Search|List|LS)\s+(.+)$/
+const toolVerbFillers:Record<string,RegExp>={Read:/^(?:file|at)(?:\s+|$)/,Edit:/^file(?:\s+|$)/,Write:/^(?:file|to)(?:\s+|$)/,Run:/^command(?:\s+|$)/,Execute:/^command(?:\s+|$)/,Search:/^for(?:\s+|$)/,List:/^(?:files|directory|dir)(?:\s+|$)/}
+function splitToolHead(title?:string,target?:string,kind?:string,acp=true):ToolHead{
+ const inferred=(verb:string|undefined,argument:string)=>{
+  const targetKind=inferToolTargetKind(verb,argument)
+  return targetKind==='text'?undefined:targetKind
+ }
+ if(target?.trim())return{title,target,targetKind:kind??inferred(title,target)}
+ if(!title)return{title,target,targetKind:kind}
+ const match=title.match(toolVerbPattern)??(acp&&title.match(/^(PowerShell|Exec|Eval|Patch|Apply|NotebookEdit|Find|Web Search)\s+(.+)$/i))
+ if(!match)return{title,target,targetKind:kind}
+ const [,verb,rest]=match
+ let argument=rest.trim()
+ argument=argument.replace(toolVerbFillers[verb]??/^$/,'').trim()
+ if(!argument)return{title,target,targetKind:kind}
+ if(pathToolVerbs.has(verb.toLowerCase())&&!pathLikeTarget(argument)&&/\s/.test(argument))return{title,target,targetKind:kind}
+ return{title:verb,target:argument,targetKind:kind??inferred(verb,argument)}
+}
+
+const icons:Record<string,string>={
+ read:'read',open:'read',list:'ls',ls:'ls',grep:'grep',rg:'grep',glob:'glob',find:'find',search:'search',query:'search',
+ web:'web',websearch:'web',webfetch:'fetch',fetch:'fetch',browser:'browser',lsp:'lsp',
+ edit:'edit',write:'write',delete:'edit',move:'edit',copy:'write',patch:'edit',apply:'edit',applypatch:'edit',notebookedit:'edit',
+ bash:'bash',shell:'shell',terminal:'bash',run:'bash',ran:'bash',execute:'bash',exec:'bash',powershell:'bash',eval:'eval',
+ runcommand:'bash',execcommand:'bash',readfile:'read',writefile:'write',editfile:'edit',
+ python:'python',proc:'proc',task:'task',todo:'todo',mcp:'mcp',
+}
+function icon(value:unknown){
+ if(typeof value!=='string')return
+ const key=value.trim().toLowerCase().replace(/[_-]/g,'').replace(/^web (search|fetch)$/,'web$1')
+ if(Object.hasOwn(icons,key))return icons[key]
+}
+function accessFor(name?:string){
+ switch(name){
+  case 'write':case 'edit':return 'write'
+  case 'bash':case 'shell':case 'eval':case 'python':return 'execute'
+  case 'read':case 'ls':case 'grep':case 'glob':case 'find':case 'search':case 'web':case 'fetch':case 'browser':return 'read'
+ }
+}
+const toolTitles:Record<string,string>={
+ read_worker:'Read worker',list_agents:'List agents',delegate_task:'Delegate task',send_to_worker:'Send to worker',
+ stop_worker:'Stop worker',render_widget:'Render widget',report_done:'Report done',ask_coordinator:'Ask coordinator',
+ handoff_session:'Hand off session',read_handoff:'Read handoff',reply_to_worker:'Reply to worker',answer_worker:'Answer worker',
+}
+function mcpCall(title:string){
+ const called=/^Called ([\w.-]+) from ([\w.-]+)$/i.exec(title)
+ if(called)return {server:called[2],tool:called[1]}
+ const prefixed=/^mcp__(.+?)__([\w.-]+)$/.exec(title)
+ if(prefixed)return {server:prefixed[1],tool:prefixed[2]}
+ const pair=/^([a-z0-9][a-z0-9_.-]*):\s+([\w.-]+)$/.exec(title)
+ if(pair&&!icon(pair[1]))return {server:pair[1],tool:pair[2]}
+}
+function mcpTarget(target:string){
+ const values:string[]=[]
+ const field=/\s*([\w.-]+)\s*=\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[\w.-]+)\s*(,|$)/y
+ while(field.lastIndex<target.length){
+  const match=field.exec(target)
+  if(!match)return target
+  const [,key,raw]=match
+  const value=/^["']/.test(raw)?raw.slice(1,-1).replace(/\\(["'\\])/g,'$1'):raw
+  values.push(value&&/^(worker_id|view|dispatch_id|handoff_id)$/.test(key)?value:key+'='+value)
+ }
+ return values.join(' · ')
+}
+type Counts={added:number;removed:number}
+function addCounts(total:Counts,part:Counts){
+ total.added+=part.added
+ total.removed+=part.removed
+}
+function diffCounts({hunks,text}:Props):Counts{
+ let added=0,removed=0
+ const count=(line:unknown)=>{
+  if(typeof line!=='string')return
+  if(line.startsWith('+'))added++
+  if(line.startsWith('-'))removed++
+ }
+ if(Array.isArray(hunks)){
+  for(const hunk of hunks)if(Array.isArray(hunk?.lines))for(const line of hunk.lines)count(line)
+ }else if(typeof text==='string'){
+  const lines=text.split(/\r?\n/)
+  let inHunk=false
+  for(let i=0;i<lines.length;i++){
+   const line=lines[i]
+   if(line.startsWith('diff --git '))inHunk=false
+   if(line.startsWith('@@ '))inHunk=true
+   if((!inHunk||lines[i+2]?.startsWith('@@ '))&&/^---\s/.test(line)&&/^\+\+\+\s/.test(lines[i+1])){i++;continue}
+   count(line)
+  }
+ }
+ return {added,removed}
+}
+function withStats(meta:unknown[]|undefined,{added,removed}:Counts){
+ if(!added&&!removed||meta?.some(item=>typeof item==='string'&&/(?:^|[\s(,])[+−-]\d+\b/.test(item)))return meta
+ const stat=[added?'+'+added:'',removed?'−'+removed:''].filter(Boolean).join(' ')
+ return [...(meta??[]),stat]
+}
+function kindFor(name:string|undefined,target:string){
+ if(accessFor(name)==='execute')return 'command'
+ if(name==='web'||name==='search')return 'query'
+ const kind=inferToolTargetKind(name,target)
+ return kind==='text'?undefined:kind
+}
+export function normalizeToolProps(source:Props,counts:Counts={added:0,removed:0}):Props{
+ const props={...source}
+ const title=typeof props.title==='string'?props.title.trim():''
+ const target=typeof props.target==='string'?props.target:undefined
+ const call=mcpCall(title||String(props.name??''))
+ if(typeof props.description==='string'&&props.description.trim())props.intent??=props.description
+ let meta=Array.isArray(props.meta)?props.meta:undefined
+ if(call){
+  props.title=Object.hasOwn(toolTitles,call.tool)?toolTitles[call.tool]:call.tool
+  if(!props.name)props.name='mcp'
+  if(target&&(!props.targetKind||props.targetKind==='text'))props.target=mcpTarget(target)
+  if(!meta?.includes(call.server)&&call.server!==call.tool)meta=[...(meta??[]),call.server]
+ }else{
+  const verb=title.split(/\s+/,1)[0]
+  const inferred=icon(props.name)??icon(title)??icon(verb)
+  const command=typeof props.command==='string'?props.command:undefined
+  const explicitCommand=props.targetKind==='command'||!!command
+  const name=explicitCommand&&accessFor(inferred)!=='execute'?'bash':inferred
+  const prose=(command||target&&accessFor(name)==='execute')&&title&&title!==command&&title!==target
+   &&!icon(title)&&!title.endsWith(' '+(command??target))&&!/^(?:Bash|Shell|Terminal|PowerShell|Exec)\s/i.test(title)
+  if(prose)props.intent??=title
+  if(!props.name&&name)props.name=name
+  if((props.target==null||target?.trim()==='')&&title&&!prose&&title!==command){
+   const head=splitToolHead(title,undefined,props.targetKind)
+   if(head.target){
+    props.title=head.title
+    props.target=head.target
+   }
+  }
+  if(typeof props.target==='string'&&props.target.trim()){
+   const kind=props.targetKind??kindFor(name??verb,props.target)
+   if(kind)props.targetKind=kind
+   if(kind==='text'&&props.intent&&props.intent!==props.target&&accessFor(name)==='execute')props.command??=props.target
+  }
+  const access=accessFor(name)??(props.targetKind==='command'?'execute':['path','pattern','query'].includes(props.targetKind)?'read':undefined)
+  if(access)props.access??=access
+  if(!props.name&&props.targetKind==='path')props.name='read'
+  if(!props.name&&props.targetKind==='pattern')props.name='grep'
+  if(!props.name&&props.targetKind==='query')props.name='search'
+ }
+ if(typeof props.target==='string'){
+  const kind=props.targetKind
+  if(kind==='command'&&props.target.trim())props.command??=props.target
+  if((kind==='path'||(!kind||kind==='text')&&props.target.startsWith('~/'))&&!/^(?:[a-z]:[\\/]|\\\\)/i.test(props.target)){
+   props.target=props.target.replaceAll('\\','/')
+   props.targetKind='path'
+  }
+ }
+ meta=withStats(meta,counts)
+ if(meta)props.meta=meta
+ return props
+}
+export function normalizeToolHead(title?:string,target?:string,targetKind?:string){
+ return normalizeToolProps({title,target,targetKind})
+}
+export function workerToolProps(event:ToolEvent,children:Node[],surface:'acp'|'omp'){
+ const {label,kind,target,cwd,t0}=event
+ const meta=cwd?[cwd]:undefined
+ const head=splitToolHead(label||'Tool',target&&!label.includes(target)?target:undefined,undefined,surface==='acp')
+ if(surface==='omp')return {...head,name:kind,meta}
+ const counts={added:0,removed:0}
+ for(const child of children)if(child.k==='diff')addCounts(counts,diffCounts(child.p??{}))
+ const name=icon(kind)
+ const props=normalizeToolProps({name,title:head.title,target:target||head.target,meta,at:t0},counts)
+ props.name??=kind
+ return props
+}
+
+const displayKeys=['title','target','targetKind','name','intent','description','command','access','meta']
+type Head={source:Props;display:Props}
+export class ToolDisplay{
+ private heads=new Map<string,Head>()
+ private diffs=new Map<string,Counts&{structured:boolean}>()
+ constructor(private nodes:ReadonlyMap<string,Tracked>){}
+ delete(id:string){
+  this.heads.delete(id)
+  this.diffs.delete(id)
+ }
+ clear(){
+  this.heads.clear()
+  this.diffs.clear()
+ }
+ private counts(id:string){
+  const total={added:0,removed:0}
+  const visit=(parent:string)=>{
+   for(const child of this.nodes.get(parent)?.children??[]){
+    if(this.nodes.get(child)?.k==='tool')continue
+    const diff=this.diffs.get(child)
+    if(diff)addCounts(total,diff)
+    else visit(child)
+   }
+  }
+  visit(id)
+  return total
+ }
+ private normalizeAddedToolTree(node:Node):Counts|undefined{
+  if(node.k==='diff'){
+   const diff=diffCounts(node.p??{})
+   if(this.nodes.has(node.id))this.diffs.set(node.id,{...diff,structured:Array.isArray(node.p?.hunks)})
+   return diff
+  }
+  let counts:Counts|undefined
+  for(const child of node.c??[]){
+   const diff=this.normalizeAddedToolTree(child)
+   if(diff)addCounts(counts??={added:0,removed:0},diff)
+  }
+  if(node.k!=='tool')return counts
+  const source:Props={}
+  for(const key of displayKeys)if(node.p&&key in node.p)source[key]=node.p[key]
+  const display=normalizeToolProps(source,counts)
+  if(this.nodes.has(node.id))this.heads.set(node.id,{source,display})
+  if(Object.keys(display).length)node.p={...node.p,...display}
+ }
+ private normalizeToolSetDisplay(id:string,head:Head,props:Props){
+  if(!displayKeys.some(key=>key in props))return
+  for(const key of displayKeys)if(key in props)head.source[key]=props[key]
+  const next=normalizeToolProps(head.source,this.counts(id))
+  for(const key of displayKeys){
+   if(key in props||JSON.stringify(next[key])!==JSON.stringify(head.display[key]))props[key]=next[key]??null
+  }
+  head.display=next
+ }
+ private refreshStats(parent:string|undefined,ops:any[]){
+  while(parent){
+   const head=this.heads.get(parent)
+   if(head){
+    const {meta}=normalizeToolProps(head.source,this.counts(parent))
+    if(JSON.stringify(meta)!==JSON.stringify(head.display.meta)){
+     head.display.meta=meta
+     ops.push(['set',parent,{meta:meta??null}])
+    }
+    break
+   }
+   parent=this.nodes.get(parent)?.parentId
+  }
+ }
+ normalize([op,id,parent,,node]:any[],ops:any[],previousParent?:string){
+  if(op==='add'&&node){
+   if(this.normalizeAddedToolTree(node))this.refreshStats(parent,ops)
+  }else if(op==='del'||op==='move'){
+   this.refreshStats(previousParent,ops)
+   if(op==='move')this.refreshStats(parent,ops)
+  }else if(op==='set'||op==='text'||op==='splice'){
+   const head=this.heads.get(id)
+   if(op==='set'&&parent&&head)this.normalizeToolSetDisplay(id,head,parent)
+   const diff=this.diffs.get(id),tracked=this.nodes.get(id)
+   if(!diff||!tracked)return
+   const props=op==='set'?parent:{}
+   if(diff.structured&&!('hunks'in props))return
+   this.diffs.set(id,{...diffCounts({hunks:props.hunks,text:tracked.text}),structured:Array.isArray(props.hunks)})
+   this.refreshStats(tracked.parentId,ops)
+  }
+ }
+}

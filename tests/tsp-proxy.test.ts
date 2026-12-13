@@ -809,7 +809,7 @@ test('a Read result mentioning delegate_task and an unknown worker stays visible
  const {p,injected}=setup([])
  const read={id:'read',k:'tool',p:{title:'Read'},c:[resultNode('read.out','delegate_task w_0123456789abcdef')]}
  const ops=[['add','read','main',null,read]]
- expect(acpOps(p,1,ops)).toEqual(ops)
+ expect(acpOps(p,1,ops)).toEqual([['add','read','main',null,{...read,p:{...read.p,name:'read',access:'read'}}]])
  p.workersUpdated()
  expect(injected).toEqual([])
 })
@@ -822,8 +822,8 @@ test('ACP retains Tern native Fold work and tool previews while upgrading delega
  const ops=acpOps(p,1,[
   ['add','main','acp',null,{id:'main',k:'col',c:[read,bash,delegate]}],
  ])
- expect(ops[0][4].c[0]).toEqual(read)
- expect(ops[0][4].c[1]).toEqual(bash)
+ expect(ops[0][4].c[0]).toEqual({...read,p:{...read.p,access:'read'}})
+ expect(ops[0][4].c[1]).toEqual({...bash,p:{...bash.p,access:'execute'}})
  expect(ops).toContainEqual(['set','main.tool:del',{hidden:true}])
  expect(ops.some((op:any)=>op[0]==='add'&&op[1]===`orch.agent.wrap.${workerId}`)).toBe(true)
  const update=['set','main.tool:bash',{status:'done',preview:{lines:10},collapsed:false}]
@@ -2012,7 +2012,7 @@ test('ACP tool heads split known verbs display-only without changing transcript 
   expect(props(id).target).toBeUndefined()
   expect(props(id).targetKind).toBeUndefined()
  }
- expect(acpOps(p,2,[['set','read',{title:'Bash git status'}]])).toEqual([['set','read',{title:'Bash',target:'git status',targetKind:'command'}]])
+ expect(acpOps(p,2,[['set','read',{title:'Bash git status'}]])).toEqual([['set','read',{title:'Bash',target:'git status',targetKind:'command',name:'bash',access:'execute',command:'git status'}]])
  const tools=p.captureTranscript().flatMap(turn=>turn.tools??[])
  expect(tools.find(tool=>tool.label==='Bash git status')).toMatchObject({target:undefined})
  expect(tools.find(tool=>tool.label==='Edit')).toMatchObject({target:'src/split.ts'})
