@@ -1685,3 +1685,223 @@ test('Code Mode workers mount on main, move to a late delegate anchor, and follo
  expect(acpOps(p,4,[['del','main']])).toEqual([['del','main']])
  expect(acpOps(p,5,[main]).filter(op=>op[1]===wrap).map(op=>op.slice(0,4))).toEqual([['add',wrap,'main',null]])
 })
+
+test('ACP plan checklists mirror into the composer todo HUD, update in place and clear locally',()=>{
+ for(const provider of ['agy','codex','claude','copilot','devin','zcode']){
+  const injected:string[]=[]
+  const p=new TspProxy({workers:()=>[],action(){}},s=>{if(s.startsWith('\x1b_tsp;f;'))injected.push(s)},undefined,provider)
+  const phases=[{id:'plan',items:[
+   {id:'one',content:'Inspect',status:'completed'},
+   {id:'two',content:'Implement',status:'in_progress'},
+   {id:'three',content:'Verify',status:'pending'},
+  ]}]
+  acpOps(p,1,[composerMount])
+  injected.length=0
+  acpOps(p,2,[['add','main','acp',null,{id:'main',k:'col',c:[{id:'plan',k:'checklist',p:{phases}}]}]])
+  const mounted=injected.flatMap(frameOps).find(op=>op[0]==='add'&&op[1]==='orch.hud.activity')
+  expect(mounted).toBeTruthy()
+  const pill=mounted[4].c.find((node:any)=>node.id==='orch.hud.todo')
+  expect(pill).toMatchObject({id:'orch.hud.todo',k:'checklist',p:{role:'omp.hud.todo',mode:'hud'}})
+  expect(pill.p.phases[0].items.map((item:any)=>[item.text,item.status])).toEqual([['Inspect','done'],['Implement','active'],['Verify','pending']])
+  expect(p.input(oscEvent({sf:'acp',ev:'activate',id:'orch.hud.todo',item:'hud'}))).toHaveLength(0)
+  const updated=[{id:'plan',items:[{id:'two',content:'Implement',status:'completed'},{id:'three',content:'Verify',status:'in_progress'}]}]
+  injected.length=0
+  acpOps(p,3,[['set','plan',{phases:updated}]])
+  const patch=injected.flatMap(frameOps).find(op=>op[0]==='set'&&op[1]==='orch.hud.todo')
+  expect(patch?.[2].phases[0].items.map((item:any)=>[item.text,item.status])).toEqual([['Implement','done'],['Verify','active']])
+  injected.length=0
+  acpOps(p,4,[['set','plan',{phases:[]}]])
+  const cleared=injected.flatMap(frameOps)
+  expect(cleared).toContainEqual(['del','orch.hud.todo'])
+  expect(cleared).toContainEqual(['del','orch.hud.activity'])
+  acpOps(p,5,[['set','plan',{phases:updated}]])
+  injected.length=0
+  p.resetSession()
+  const reset=injected.flatMap(frameOps)
+  expect(reset).toContainEqual(['del','orch.hud.todo'])
+  expect(reset).toContainEqual(['del','orch.hud.activity'])
+ }
+})
+
+test('ACP todo tool subtrees mirror plan entries, TodoWrite JSON and markdown task lists',()=>{
+ const cases=[
+  ['plan',{name:'plan_update',role:'omp.tool.todo'},JSON.stringify({entries:[{content:'Inspect',status:'completed'},{content:'Implement',status:'in_progress'},{content:'Verify',status:'pending'}]})],
+  ['todo',{name:'TodoWrite',role:'omp.tool.todo'},JSON.stringify({todos:[{content:'Inspect',status:'completed'},{content:'Implement',status:'in_progress'},{content:'Verify',status:'pending'}]})],
+  ['markdown',{name:'todo_write',role:'omp.tool.todo'},'- [x] Inspect\n- [>] Implement\n- [ ] Verify'],
+ ] as const
+ for(const [,props,text] of cases){
+  const {p,injected}=setup([])
+  acpOps(p,1,[composerMount])
+  injected.length=0
+  acpOps(p,2,[['add','main','acp',null,{id:'main',k:'col',c:[
+   {id:'todo.tool',k:'tool',p:props,c:[{id:'todo.text',k:'md',p:{text}}]},
+  ]}]])
+  const mounted=injected.flatMap(frameOps).find(op=>op[0]==='add'&&op[1]==='orch.hud.activity')
+  const pill=mounted?.[4].c.find((node:any)=>node.id==='orch.hud.todo')
+  expect(pill).toBeTruthy()
+  expect(pill.p.phases[0].items.map((item:any)=>[item.text,item.status])).toEqual([['Inspect','done'],['Implement','active'],['Verify','pending']])
+ }
+})
+
+test('native activity rows host the injected todo pill while native todo pills are never duplicated',()=>{
+ const phases=[{id:'plan',items:[{id:'one',content:'Inspect',status:'in_progress'}]}]
+ const checklist=['add','main','acp',null,{id:'main',k:'col',c:[{id:'plan',k:'checklist',p:{phases}}]}]
+ {
+  const {p,injected}=setup([])
+  acpOps(p,1,[composerMount,['add','hud.activity','dock','dock.composer',{id:'hud.activity',k:'row',p:{role:'omp.hud.activity'}}]])
+  injected.length=0
+  acpOps(p,2,[checklist])
+  const ops=injected.flatMap(frameOps)
+  const add=ops.find(op=>op[0]==='add'&&op[1]==='orch.hud.todo')
+  expect(add?.slice(1,4)).toEqual(['orch.hud.todo','hud.activity',null])
+  expect(ops.some(op=>op[1]==='orch.hud.activity')).toBe(false)
+ }
+ {
+  const {p,injected}=setup([])
+  acpOps(p,1,[composerMount,
+   ['add','hud.activity','dock','dock.composer',{id:'hud.activity',k:'row',p:{role:'omp.hud.activity'}}],
+   ['add','child.todo','hud.activity',null,{id:'child.todo',k:'checklist',p:{role:'omp.hud.todo',mode:'hud',phases}}],
+  ])
+  injected.length=0
+  acpOps(p,2,[checklist])
+  expect(injected.flatMap(frameOps).some(op=>op[1]==='orch.hud.todo')).toBe(false)
+ }
+ {
+  const frames:string[]=[]
+  const p=new TspProxy({workers:()=>[],action(){}},s=>{if(s.startsWith('\x1b_tsp;f;'))frames.push(s)})
+  ompOpen(p)
+  ompOps(p,1,[...ompMount,['add','native.todo','dock/0/activity',null,{id:'native.todo',k:'checklist',p:{role:'omp.hud.todo',mode:'hud',phases}}]])
+  frames.length=0
+  ompOps(p,2,[['add','plan','main',null,{id:'plan',k:'checklist',p:{phases}}]])
+  expect(frames.flatMap(frameOps).some(op=>op[1]==='orch.hud.todo')).toBe(false)
+ }
+})
+
+test('inline worker chat mounts WorkerView plans in the activity todo HUD and removes cleared plans',async()=>{
+ const initial=[{content:'Inspect',status:'completed' as const},{content:'Implement',status:'in_progress' as const},{content:'Verify',status:'pending' as const}]
+ let view:WorkerView={...screenDetail('a'),plan:initial}
+ const {p,injected}=setup([w('a','running')],async()=>view)
+ acpOps(p,1,[composerMount])
+ await p.openWorkerChat('a')
+ const mounted=injected.flatMap(frameOps).find(op=>op[0]==='add'&&op[1]==='orch.worker.hud.todo')
+ expect(mounted?.slice(1,4)).toEqual(['orch.worker.hud.todo','orch.hud.activity',null])
+ expect(mounted?.[4]).toMatchObject({k:'checklist',p:{role:'omp.hud.todo',mode:'hud'}})
+ expect(mounted?.[4].p.phases[0].items.map((item:any)=>[item.text,item.status])).toEqual([['Inspect','done'],['Implement','active'],['Verify','pending']])
+ expect(p.input(oscEvent({ev:'activate',id:'orch.worker.hud.todo',item:'hud'}))).toHaveLength(0)
+ injected.length=0
+ view={...view,plan:[]}
+ p.workerDirty('a')
+ await Bun.sleep(0)
+ expect(injected.flatMap(frameOps)).toContainEqual(['del','orch.worker.hud.todo'])
+})
+
+test('worker screens render and update WorkerView plans as native todo HUD pills',async()=>{
+ const frames:string[]=[]
+ const initial=[{content:'Inspect',status:'completed' as const},{content:'Implement',status:'in_progress' as const}]
+ let view:WorkerView={...screenDetail('a'),plan:initial}
+ const p=new TspProxy({workers:()=>[w('a','running')],workerView:async()=>view,action(){}},s=>frames.push(s))
+ p.input(Buffer.from(apc('r',{r:'hello',features:['inline','dock'],credits:10})))
+ acpOps(p,1,[composerMount])
+ frames.length=0
+ await p.openWorkerChat('a')
+ const sf=JSON.parse(frames[0].slice(8,-2)).id
+ const opened=frames.filter(s=>s.startsWith('\x1b_tsp;f;')).flatMap(frameOps)
+ const mounted=opened.find(op=>op[0]==='add'&&op[1]==='orch.worker.hud.todo')
+ expect(mounted?.slice(1,4)).toEqual(['orch.worker.hud.todo','orch.hud.activity',null])
+ expect(mounted?.[4]).toMatchObject({k:'checklist',p:{role:'omp.hud.todo',mode:'hud'}})
+ expect(mounted?.[4].p.phases[0].items.map((item:any)=>[item.text,item.status])).toEqual([['Inspect','done'],['Implement','active']])
+ expect(p.input(oscEvent({sf,ev:'activate',id:'orch.worker.hud.todo',item:'hud'}))).toHaveLength(0)
+ const updated=[{content:'Inspect',status:'completed' as const},{content:'Implement',status:'completed' as const},{content:'Verify',status:'in_progress' as const}]
+ frames.length=0
+ view={...view,plan:updated}
+ p.workerDirty('a')
+ await Bun.sleep(0)
+ const patch=frames.filter(s=>s.startsWith('\x1b_tsp;f;')).flatMap(frameOps).find(op=>op[0]==='set'&&op[1]==='orch.worker.hud.todo')
+ expect(patch?.[2].phases[0].items.map((item:any)=>[item.text,item.status])).toEqual([['Inspect','done'],['Implement','done'],['Verify','active']])
+ frames.length=0
+ view={...view,plan:[]}
+ p.workerDirty('a')
+ await Bun.sleep(0)
+ expect(frames.filter(s=>s.startsWith('\x1b_tsp;f;')).flatMap(frameOps)).toContainEqual(['del','orch.worker.hud.todo'])
+})
+
+test('ACP tool heads split known verbs display-only without changing transcript capture',()=>{
+ const {p}=setup([])
+ const win=String.raw`C:\foo\bar.ts`
+ const entries:[string,string,string,string,string][]=[
+  ['read','Read src/broker.ts','Read','src/broker.ts','path'],
+  ['read-file',`Read file ${win}`,'Read',win,'path'],
+  ['edit','Edit src/a.ts','Edit','src/a.ts','path'],
+  ['write','Write foo.ts','Write','foo.ts','path'],
+  ['bash','Bash git status','Bash','git status','command'],
+  ['ran','Ran rg foo','Ran','rg foo','command'],
+  ['run','Run command git status','Run','git status','command'],
+  ['grep','Grep needle','Grep','needle','pattern'],
+  ['glob','Glob *.ts','Glob','*.ts','pattern'],
+  ['search','Search for needle in haystack','Search','needle in haystack','query'],
+  ['list','List files src','List','src','path'],
+ ]
+ const prose:[string,string][]=[
+  ['calling','Calling report_done from tern-orchestration'],
+  ['guardian','Guardian Review'],
+  ['read-prose','Read the instructions carefully'],
+ ]
+ const add=(id:string,title:string,target?:string)=>['add',id,'main',null,{id,k:'tool',p:{title,target,status:'done'}}]
+ const forwarded=acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col'}],
+  ...entries.map(([id,title])=>add(id,title)),
+  add('split','Edit','src/split.ts'),
+  ['add','delegate','main',null,delegation('delegate')],
+  ...prose.map(([id,title])=>add(id,title)),
+ ])
+ const props=(id:string)=>forwarded.find(op=>op[1]===id)?.[4].p
+ for(const [id,,verb,target,kind] of entries)expect(props(id)).toMatchObject({title:verb,target,targetKind:kind})
+ expect(props('split')).toMatchObject({title:'Edit',target:'src/split.ts',targetKind:'path'})
+ expect(props('delegate')).toEqual(delegation('delegate').p)
+ for(const [id,title] of prose){
+  expect(props(id).title).toBe(title)
+  expect(props(id).target).toBeUndefined()
+  expect(props(id).targetKind).toBeUndefined()
+ }
+ expect(acpOps(p,2,[['set','read',{title:'Bash git status'}]])).toEqual([['set','read',{title:'Bash',target:'git status',targetKind:'command'}]])
+ const tools=p.captureTranscript().flatMap(turn=>turn.tools??[])
+ expect(tools.find(tool=>tool.label==='Bash git status')).toMatchObject({target:undefined})
+ expect(tools.find(tool=>tool.label==='Edit')).toMatchObject({target:'src/split.ts'})
+})
+
+
+test('the injected todo pill migrates between native and orchestration activity rows without duplication',()=>{
+ const phases=[{id:'plan',items:[{id:'one',content:'Inspect',status:'in_progress'}]}]
+ const {p,injected}=setup([])
+ acpOps(p,1,[composerMount,['add','hud.activity','dock','dock.composer',{id:'hud.activity',k:'row',p:{role:'omp.hud.activity'}}]])
+ acpOps(p,2,[['add','main','acp',null,{id:'main',k:'col',c:[{id:'plan',k:'checklist',p:{phases}}]}]])
+ expect(injected.flatMap(frameOps).some(op=>op[0]==='add'&&op[1]==='orch.hud.todo'&&op[2]==='hud.activity')).toBe(true)
+ injected.length=0
+ acpOps(p,3,[['set','hud.activity',{role:null}]])
+ const migrated=injected.flatMap(frameOps)
+ expect(migrated).toContainEqual(['del','orch.hud.todo'])
+ expect(migrated.some(op=>op[0]==='add'&&op[1]==='orch.hud.activity')).toBe(true)
+ expect(migrated.some(op=>op[0]==='add'&&op[1]==='orch.hud.todo'&&op[2]==='orch.hud.activity')).toBe(true)
+ expect(migrated.filter(op=>op[0]==='add'&&op[1]==='orch.hud.todo')).toHaveLength(1)
+ injected.length=0
+ acpOps(p,4,[['set','hud.activity',{role:'omp.hud.activity'}]])
+ const restored=injected.flatMap(frameOps)
+ expect(restored.some(op=>op[0]==='del'&&op[1]==='orch.hud.activity')).toBe(true)
+ expect(restored.some(op=>op[0]==='add'&&op[1]==='orch.hud.todo'&&op[2]==='hud.activity')).toBe(true)
+ expect(restored.filter(op=>op[0]==='add'&&op[1]==='orch.hud.todo')).toHaveLength(1)
+})
+
+test('deleting the source checklist or emptying every phase removes the main todo HUD',()=>{
+ for(const removal of ['delete','empty'] as const){
+  const {p,injected}=setup([])
+  const phases=[{id:'plan',items:[{id:'one',content:'Inspect',status:'in_progress'}]}]
+  acpOps(p,1,[composerMount])
+  acpOps(p,2,[['add','main','acp',null,{id:'main',k:'col',c:[{id:'plan',k:'checklist',p:{phases}}]}]])
+  const row=injected.flatMap(frameOps).find(op=>op[0]==='add'&&op[1]==='orch.hud.activity')
+  expect(row?.[4].c?.some((node:any)=>node.id==='orch.hud.todo')).toBe(true)
+  injected.length=0
+  acpOps(p,3,[removal==='delete'?['del','plan']:['set','plan',{phases:[{id:'plan',items:[]}]}]])
+  const ops=injected.flatMap(frameOps)
+  expect(ops).toContainEqual(['del','orch.hud.todo'])
+  expect(ops).toContainEqual(['del','orch.hud.activity'])
+ }
+})

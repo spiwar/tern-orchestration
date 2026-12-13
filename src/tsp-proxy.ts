@@ -1,4 +1,4 @@
-import type {HandoffToolSummary,HandoffTurn,NormalizedPermissionMode,ToolDiff,TrayWorkerSnapshot,WorkerStatus,WorkerView} from './types'
+import type {HandoffToolSummary,HandoffTurn,NormalizedPermissionMode,PlanStep,ToolDiff,TrayWorkerSnapshot,WorkerStatus,WorkerView} from './types'
 import {createSocket} from 'node:dgram'
 import {appendFileSync,existsSync} from 'node:fs'
 import {basename,dirname,join,posix,resolve,win32} from 'node:path'
@@ -145,6 +145,122 @@ export function trayNode(workers:TrayWorkerSnapshot[],peekRef:string|null=null,v
 }
 function textNode(id:string,k:'md'|'code',text:string){return{id,k,p:{text}}}
 function md(id:string,text:string){return textNode(id,'md',text)}
+type ChecklistStatus='pending'|'active'|'done'|'dropped'|'blocked'
+type ChecklistItem={id:string;text:string;status:ChecklistStatus;note?:string}
+type ChecklistPhase={id:string;title?:string;items:ChecklistItem[]}
+const checklistStatuses:Record<string,ChecklistStatus>={pending:'pending',in_progress:'active',inprogress:'active',active:'active',running:'active',completed:'done',complete:'done',done:'done',dropped:'dropped',cancelled:'dropped',canceled:'dropped',blocked:'blocked',failed:'blocked',error:'blocked'}
+function checklistStatus(status:unknown){
+ return typeof status==='string'?checklistStatuses[status.toLowerCase().replace(/[\s-]+/g,'_')]??'pending':'pending'
+}
+function checklistItem(item:unknown,phaseIndex:number,itemIndex:number):ChecklistItem|undefined{
+ const source=typeof item==='string'?{text:item}:item&&typeof item==='object'?item as Record<string,any>:undefined
+ if(!source)return
+ const text=[source.text,source.content,source.subject,source.task,source.title].find(value=>typeof value==='string'&&value.trim())
+ if(typeof text!=='string')return
+ const note=typeof source.note==='string'&&source.note.trim()?source.note:undefined
+ return{id:typeof source.id==='string'&&source.id?source.id:`p${phaseIndex}.i${itemIndex}`,text:text.trim(),status:checklistStatus(source.status),...(note?{note}:{})}
+}
+function normalizeChecklistPhases(value:unknown):ChecklistPhase[]|undefined{
+ if(!Array.isArray(value))return
+ const phases:ChecklistPhase[]=[]
+ for(const [phaseIndex,entry] of value.entries()){
+  const phase=entry&&typeof entry==='object'?entry as Record<string,any>:{}
+  const items=(Array.isArray(phase.items)?phase.items:[]).flatMap((item,itemIndex)=>{
+   const normalized=checklistItem(item,phaseIndex,itemIndex)
+   return normalized?[normalized]:[]
+  })
+  phases.push({id:typeof phase.id==='string'&&phase.id?phase.id:`phase-${phaseIndex}`,
+   ...(typeof phase.title==='string'&&phase.title?{title:phase.title}:{}),items})
+ }
+ return phases
+}
+function normalizeChecklistItems(items:unknown,phaseId:string){
+ if(!Array.isArray(items))return
+ return normalizeChecklistPhases([{id:phaseId,items}])
+}
+function phasesHaveItems(phases:ChecklistPhase[]|undefined){
+ return !!phases?.some(phase=>phase.items.length>0)
+}
+function phasesFromTodoValue(value:any,depth=0):ChecklistPhase[]|undefined{
+ if(typeof value==='string')return depth?parseTodoText(value):undefined
+ if(!value||typeof value!=='object'||depth>4)return
+ if(Array.isArray(value))return normalizeChecklistItems(value,'todos')
+ if(Array.isArray(value.phases))return normalizeChecklistPhases(value.phases)
+ if(Array.isArray(value.todos))return normalizeChecklistItems(value.todos,'todos')
+ if(Array.isArray(value.entries))return normalizeChecklistItems(value.entries,'plan')
+ for(const key of ['phases','todos','entries','plan','rawInput','input','arguments','update','params']){
+  const nested=phasesFromTodoValue(value[key],depth+1)
+  if(nested)return nested
+ }
+}
+function parseTodoText(text:string){
+ const trimmed=text.trim()
+ if(!trimmed)return
+ const candidates=[trimmed]
+ const first=trimmed.indexOf('{'),last=trimmed.lastIndexOf('}')
+ if(first>=0&&last>first)candidates.push(trimmed.slice(first,last+1))
+ for(const candidate of candidates){
+  try{
+   const phases=phasesFromTodoValue(JSON.parse(candidate))
+   if(phases)return phases
+  }catch{}
+ }
+ const items=[]
+ for(const line of text.split(/\r?\n/)){
+  const match=line.match(/^\s*(?:[-*+]|\d+[.)])\s+\[([ xX>!~-])\]\s+(.+?)\s*$/)
+  if(match)items.push({text:match[2],status:match[1].toLowerCase()==='x'?'done':match[1]==='>'?'active':match[1]==='!'?'blocked':match[1]==='-'||match[1]==='~'?'dropped':'pending'})
+ }
+ if(items.length)return normalizeChecklistItems(items,'todos')
+}
+function planChecklistPhases(plan:PlanStep[]|undefined,prefix:string):ChecklistPhase[]|undefined{
+ if(!plan?.length)return
+ return [{id:'plan',items:plan.map((step,index)=>({
+  id:`${prefix}.plan.${index}`,text:step.content,
+  status:step.status==='in_progress'?'active':step.status==='completed'?'done':'pending',
+ }))}]
+}
+function checklistHudNode(id:string,phases:ChecklistPhase[]):ViewNode{
+ return{id,k:'checklist',p:{role:'omp.hud.todo',mode:'hud',phases}}
+}
+function workerHudNode(plan:PlanStep[]|undefined):ViewNode|undefined{
+ const phases=planChecklistPhases(plan,'orch.worker.hud.todo')
+ return phasesHaveItems(phases)?checklistHudNode('orch.worker.hud.todo',phases!):undefined
+}
+type ToolHead={title?:string;target?:string;targetKind?:string}
+const commandToolVerbs=new Set(['bash','ran','run','shell','terminal','execute','exec'])
+const patternToolVerbs=new Set(['grep','glob','rg','find'])
+const queryToolVerbs=new Set(['search','query','web search'])
+const pathToolVerbs=new Set(['read','edit','write','open','delete','move','copy','list','ls','notebook'])
+function pathLikeTarget(target:string){
+ return /^(?:[A-Za-z]:[\\/]|\\\\|\/|~[\\/]|\.{1,2}[\\/]|(?:[\w. -]+[\\/])+)/.test(target)
+  ||/^[^\s]+\.[A-Za-z0-9]{1,12}(?::\d+(?:-\d+)?)?$/.test(target)
+}
+function inferToolTargetKind(verb:string|undefined,target:string){
+ const name=(verb??'').toLowerCase().split(/\s+/,1)[0]
+ if(commandToolVerbs.has(name))return 'command'
+ if(patternToolVerbs.has(name))return 'pattern'
+ if(queryToolVerbs.has(name))return 'query'
+ if(pathToolVerbs.has(name)||pathLikeTarget(target))return 'path'
+ return 'text'
+}
+const toolVerbPattern=/^(Read|Edit|Write|Open|Delete|Move|Copy|Bash|Ran|Run|Shell|Terminal|Execute|Grep|Glob|Rg|Search|List|LS)\s+(.+)$/
+const toolVerbFillers:Record<string,RegExp>={Read:/^(?:file|at)(?:\s+|$)/,Edit:/^file(?:\s+|$)/,Write:/^(?:file|to)(?:\s+|$)/,Run:/^command(?:\s+|$)/,Execute:/^command(?:\s+|$)/,Search:/^for(?:\s+|$)/,List:/^(?:files|directory|dir)(?:\s+|$)/}
+export function normalizeToolHead(title?:string,target?:string,kind?:string):ToolHead{
+ const inferred=(verb:string|undefined,argument:string)=>{
+  const targetKind=inferToolTargetKind(verb,argument)
+  return targetKind==='text'?undefined:targetKind
+ }
+ if(target?.trim())return{title,target,targetKind:kind??inferred(title,target)}
+ if(!title)return{title,target,targetKind:kind}
+ const match=title.match(toolVerbPattern)
+ if(!match)return{title,target,targetKind:kind}
+ const [,verb,rest]=match
+ let argument=rest.trim()
+ argument=argument.replace(toolVerbFillers[verb]??/^$/,'').trim()
+ if(!argument)return{title,target,targetKind:kind}
+ if(pathToolVerbs.has(verb.toLowerCase())&&!pathLikeTarget(argument)&&/\s/.test(argument))return{title,target,targetKind:kind}
+ return{title:verb,target:argument,targetKind:kind??inferred(verb,argument)}
+}
 const agentStatus:Record<WorkerStatus,string>={queued:'pending',running:'running',done:'done',failed:'failed',stopped:'aborted'}
 const thinking:Record<string,string>={xhigh:'thinkingXhigh',high:'thinkingHigh',medium:'thinkingMedium',low:'thinkingLow',minimal:'thinkingMinimal'}
 export function inlineAgentNode(w:TrayWorkerSnapshot,age:number|undefined,hidden:boolean):ViewNode{
@@ -242,9 +358,8 @@ export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.pl
   ],{gap:'sm'})
  ],{gap:'xs'})]
  if(plan?.length){
-  const statuses={pending:'pending',in_progress:'active',completed:'done'}
-  const items=plan.map((step,index)=>({id:`${id}.plan.${index}`,text:step.content,status:statuses[step.status]}))
-  blocks.push({id:`${id}.plan`,k:'checklist',p:{phases:[{id:'plan',collapsed:false,items}]}})
+  const phases=planChecklistPhases(plan,id)!
+  blocks.push({id:`${id}.plan`,k:'checklist',p:{phases:[{...phases[0],collapsed:false}]}})
  }
  for(const [index,d] of dispatches.entries()){
   const root=`${id}.${d.id}`
@@ -257,8 +372,9 @@ export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.pl
    const key=`${root}.tool.${e.id}`
    const children:ViewNode[]=e.output?[textNode(`${key}.output`,'code',e.output)]:[]
    for(const [index,diff] of (e.diffs??[]).entries())children.push(toolDiffNode(`${key}.diff.${index}`,diff))
-   timeline.push({time:e.t0,node:{id:key,k:'tool',p:{title:e.label||'Tool',name:e.kind,meta:e.cwd?[e.cwd]:undefined,exit:e.exitCode,
-    target:e.target&&!e.label.includes(e.target)?e.target:undefined,
+   const head=normalizeToolHead(e.label||'Tool',e.target&&!e.label.includes(e.target)?e.target:undefined)
+   timeline.push({time:e.t0,node:{id:key,k:'tool',p:{title:head.title??'Tool',name:e.kind,meta:e.cwd?[e.cwd]:undefined,exit:e.exitCode,
+    target:head.target,targetKind:head.targetKind,
     status:e.state==='run'?'running':e.state==='err'?'error':'done',collapsible:true,collapsed:true,took:Math.max(0,(e.t1??e.t0)-e.t0)},
     c:children}})
   }
@@ -337,12 +453,12 @@ function actionTarget(act:string,j:any){
 type ToolCandidate={id:string;parentId:string;kind:string;text:string;textId?:string;delegate?:boolean;workerId?:string;hidden?:boolean}
 type InlineAgent={toolNodeId:string|null;parentId:string;mounted?:ViewNode;ompTurnId?:string;before?:string|null;tail?:string}
 type WakePrompt={texts:Map<string,string>;receipts:ViewNode[];hidden:boolean}
-type TrackedNode={id:string;parentId:string;k:string;role?:string;chatPart?:string;title?:string;target?:string;status?:string;text:string;children:string[]}
+type TrackedNode={id:string;parentId:string;k:string;role?:string;chatPart?:string;title?:string;target?:string;targetKind?:string;name?:string;status?:string;text:string;children:string[]}
 type DockProps={role?:string|null;hidden?:boolean|null;quiet?:boolean|null;main?:boolean|null;peek?:string|null;focus?:number|null;hub?:boolean|null;text?:string|null;label?:string|null;spans?:unknown}
 type DockNode={parent:string;k:string;props:DockProps}
 type WorkerScreen={
  id:string;workerId:string;sequence:number;acked:number
- composer:ViewNode;tray:ViewNode;chat:ViewNode[];peek:string|null;dirty:boolean;draftDirty:boolean
+ composer:ViewNode;tray:ViewNode;chat:ViewNode[];peek:string|null;dirty:boolean;draftDirty:boolean;todo?:ViewNode
  tape:boolean;showTape:boolean
 }
 const workerScreenPrefix='orch.worker.screen.'
@@ -422,6 +538,13 @@ export class TspProxy{
  private composerBarId:string|undefined
  private composerInputId:string|undefined
  private nativeHudActivityId:string|undefined
+ private nativeHudTodoId:string|undefined
+ private hudTodoNodes:ViewNode[]=[]
+ private hudTodoParent:string|undefined
+ private mainTodoSource:string|undefined
+ private mainTodoPhases:ChecklistPhase[]|undefined
+ private workerHudPlan:PlanStep[]|undefined
+ private toolDisplayHeads=new Map<string,ToolHead>()
  private nativeTrayId:string|undefined
  private nativePeekId:string|undefined
  private suppressedNativePeekId:string|undefined
@@ -716,6 +839,8 @@ export class TspProxy{
    chatPart:typeof p.chatPart==='string'?p.chatPart:undefined,
    title:typeof p.title==='string'?p.title:undefined,
    target:typeof p.target==='string'?p.target:undefined,
+   targetKind:typeof p.targetKind==='string'?p.targetKind:undefined,
+   name:typeof p.name==='string'?p.name:undefined,
    status:typeof p.status==='string'?p.status:undefined,
    text:nodeContent(p),
    children:[],
@@ -729,6 +854,7 @@ export class TspProxy{
     delegate:p.name==='delegate_task'||p.role==='omp.tool.delegate_task'||p.title==='delegate_task'})
   }
   if(node.p)this.trackToolProps(node.id,node.p)
+  this.observeMainTodoNode(node)
   for(const child of node.c??[])this.trackMainTree(child,node.id,changedWakes)
  }
  private forgetMainTree(id:string,ops:any[],changedWakes:Set<string>){
@@ -762,8 +888,11 @@ export class TspProxy{
     this.wakePrompts.delete(node)
    }else this.trackWakeText(node,null,changedWakes)
   }
+  if(this.mainTodoSource&&removed.has(this.mainTodoSource)){
+   this.mainTodoSource=undefined;this.mainTodoPhases=undefined;this.dirty=true
+  }
   for(const node of removed){
-   this.nodeParent.delete(node);this.mainNodes.delete(node);this.toolCandidates.delete(node);this.userToolRows.delete(node)
+   this.nodeParent.delete(node);this.mainNodes.delete(node);this.toolCandidates.delete(node);this.userToolRows.delete(node);this.toolDisplayHeads.delete(node)
   }
  }
  private ompTurnBoundary(id:string){
@@ -847,7 +976,8 @@ export class TspProxy{
  private resetDock(){
   this.dockNodes.clear();this.composerControls.clear()
   this.composerId=undefined;this.composerLineId=undefined;this.composerBarId=undefined;this.composerInputId=undefined
-  this.nativeHudActivityId=undefined;this.nativeTrayId=undefined;this.nativePeekId=undefined;this.suppressedNativePeekId=undefined
+  this.nativeHudActivityId=undefined;this.nativeHudTodoId=undefined;this.nativeTrayId=undefined;this.nativePeekId=undefined;this.suppressedNativePeekId=undefined
+  this.hudTodoNodes=[];this.hudTodoParent=undefined
   this.composerSeen=false;this.trayActive=false;this.tray=undefined;this.trayAnchor=null
   this.nativeTrayOrderDirty=false
   this.hudMounted=false;this.workerComposer=undefined
@@ -870,6 +1000,7 @@ export class TspProxy{
   if(id===this.tray?.id){this.tray=undefined;this.dirty=true}
   if(id===this.suppressedNativePeekId)this.suppressedNativePeekId=undefined
   if(id===this.composerId)this.workerComposer=undefined
+  if(id===this.hudTodoParent){this.hudTodoNodes=[];this.hudTodoParent=undefined}
   for(const [child,node] of this.dockNodes)if(node.parent===id)this.forgetDockTree(child)
  }
  private discoverDock(hide:Set<string>){
@@ -881,10 +1012,11 @@ export class TspProxy{
    this.composerId=composer;this.composerSeen=!!composer;this.dirty=true
   }
   const hud=findRole('omp.hud.activity')
+  const hudTodo=findRole('omp.hud.todo')
   const tray=this.surfaceKind==='omp'?nodes.find(([,node])=>node.parent==='dock'&&node.props.role==='omp.tray')?.[0]:undefined
   const peek=tray?nodes.find(([,node])=>node.parent===tray&&node.props.role==='omp.tray.peek')?.[0]:undefined
-  if(hud!==this.nativeHudActivityId||tray!==this.nativeTrayId||peek!==this.nativePeekId||this.nativeTrayOrderDirty){
-   this.nativeHudActivityId=hud;this.nativeTrayId=tray;this.nativePeekId=peek;this.dirty=true
+  if(hud!==this.nativeHudActivityId||hudTodo!==this.nativeHudTodoId||tray!==this.nativeTrayId||peek!==this.nativePeekId||this.nativeTrayOrderDirty){
+   this.nativeHudActivityId=hud;this.nativeHudTodoId=hudTodo;this.nativeTrayId=tray;this.nativePeekId=peek;this.dirty=true
   }
   const inside=(id:string,root:string|undefined,visible=false)=>{
    if(!root)return false
@@ -915,6 +1047,111 @@ export class TspProxy{
    }
   }
   this.composerControls=controls
+ }
+ private setMainTodo(source:string,phases:ChecklistPhase[]){
+  if(this.surfaceKind!=='acp')return
+  if(!phasesHaveItems(phases)){
+   if(this.mainTodoPhases)this.dirty=true
+   this.mainTodoPhases=undefined;this.mainTodoSource=undefined
+   return
+  }
+  if(JSON.stringify(this.mainTodoPhases)!==JSON.stringify(phases)||this.mainTodoSource!==source){
+   this.mainTodoPhases=phases;this.mainTodoSource=source;this.dirty=true
+  }
+ }
+ private todoToolProps(props:Record<string,any>|undefined){
+  if(!props)return false
+  if(typeof props.role==='string'&&/^omp\.tool\.(?:todo|plan)/.test(props.role))return true
+  return [props.name,props.kind,props.title].some(value=>typeof value==='string'&&/^(?:todo|todos|todowrite|todo_write|update_todo|plan|plan_update|update_plan)$/i.test(value))
+ }
+ private insideTodoTool(id:string){
+  for(let parent=this.nodeParent.get(id);parent&&parent!=='main';parent=this.nodeParent.get(parent)){
+   const tracked=this.mainNodes.get(parent)
+   if(tracked?.k==='tool'&&this.todoToolProps(tracked))return true
+  }
+  return false
+ }
+ private observeMainTodoNode(node:ViewNode){
+  if(this.surfaceKind!=='acp')return
+  let phases:ChecklistPhase[]|undefined
+  if(node.k==='checklist'&&node.p&&'phases'in node.p)phases=normalizeChecklistPhases(node.p.phases)
+  if(phases===undefined&&this.todoToolProps(node.p))phases=phasesFromTodoValue(node.p)??parseTodoText(nodeContent(node.p??{}))
+  if(phases===undefined&&this.insideTodoTool(node.id))phases=parseTodoText(nodeContent(node.p??{}))
+  if(phases!==undefined)this.setMainTodo(node.id,phases)
+ }
+ private observeMainTodoProps(id:string,props:Record<string,any>){
+  if(this.surfaceKind!=='acp')return
+  const tracked=this.mainNodes.get(id)
+  if(!tracked)return
+  let phases:ChecklistPhase[]|undefined
+  if(tracked.k==='checklist'&&'phases'in props)phases=normalizeChecklistPhases(props.phases)
+  if(phases===undefined&&(this.todoToolProps({...tracked,...props})||this.insideTodoTool(id)))phases=phasesFromTodoValue(props)??parseTodoText(nodeContent(props))
+  if(phases!==undefined)this.setMainTodo(id,phases)
+ }
+ private observeMainTodoText(id:string){
+  if(this.surfaceKind!=='acp')return
+  const tracked=this.mainNodes.get(id)
+  if(!tracked||!(this.todoToolProps(tracked)||this.insideTodoTool(id)))return
+  const phases=parseTodoText(tracked.text)
+  if(phases!==undefined)this.setMainTodo(id,phases)
+ }
+ private dockTodoNodes(){
+  if(this.viewingWorkerId){
+   const node=workerHudNode(this.workerHudPlan)
+   return node?[node]:[]
+  }
+  if(this.surfaceKind!=='acp'||this.nativeHudTodoId||!phasesHaveItems(this.mainTodoPhases))return[]
+  return[checklistHudNode('orch.hud.todo',this.mainTodoPhases!)]
+ }
+ private syncDockTodoNodes(ops:any[],parent=this.nativeHudActivityId??(this.hudMounted?'orch.hud.activity':undefined)){
+  const desired=this.dockTodoNodes()
+  if(parent&&this.hudTodoParent&&this.hudTodoParent!==parent){
+   const oldExists=this.hudTodoParent==='orch.hud.activity'?this.hudMounted:this.dockNodes.has(this.hudTodoParent)
+   if(oldExists)for(const old of this.hudTodoNodes)ops.push(['del',old.id])
+   this.hudTodoNodes=[];this.hudTodoParent=undefined
+  }
+  if(!parent){
+   if(!desired.length){this.hudTodoNodes=[];this.hudTodoParent=undefined}
+   return
+  }
+  updateChildren(ops,parent,this.hudTodoNodes,desired)
+  this.hudTodoNodes=desired
+  this.hudTodoParent=desired.length?parent:undefined
+ }
+ private normalizeAddedToolTree(node:ViewNode){
+  if(node.k==='tool'&&node.p){
+   const originalTitle=typeof node.p.title==='string'?node.p.title:undefined
+   const originalTarget=typeof node.p.target==='string'?node.p.target:undefined
+   const originalKind=typeof node.p.targetKind==='string'?node.p.targetKind:undefined
+   const next=normalizeToolHead(originalTitle,originalTarget,originalKind)
+   this.toolDisplayHeads.set(node.id,next)
+   const patch:Record<string,string>={}
+   if(next.title!==originalTitle&&next.title!==undefined)patch.title=next.title
+   if(next.target!==originalTarget&&next.target!==undefined)patch.target=next.target
+   if(next.targetKind!==originalKind&&next.targetKind!==undefined)patch.targetKind=next.targetKind
+   if(Object.keys(patch).length)node.p={...node.p,...patch}
+  }
+  for(const child of node.c??[])this.normalizeAddedToolTree(child)
+ }
+ private normalizeToolSetDisplay(id:string,props:Record<string,any>){
+  const tracked=this.mainNodes.get(id)
+  if(tracked?.k!=='tool')return
+  const current=this.toolDisplayHeads.get(id)??normalizeToolHead(tracked.title,tracked.target,tracked.targetKind)
+  const next=normalizeToolHead(tracked.title,tracked.target,tracked.targetKind)
+  if('title'in props||next.title!==current.title)props.title=next.title??null
+  if('target'in props||next.target!==current.target)props.target=next.target??null
+  if('targetKind'in props||next.targetKind!==current.targetKind)props.targetKind=next.targetKind??null
+  this.toolDisplayHeads.set(id,next)
+ }
+ private effectiveWorkerPlan(view:WorkerView|undefined){
+  return view?.plan??view?.worker.plan
+ }
+ private syncWorkerScreenTodo(ops:any[],screen:WorkerScreen,view:WorkerView|undefined){
+  const node=workerHudNode(this.effectiveWorkerPlan(view))
+  if(node&&screen.todo)updateView(ops,screen.todo,node)
+  else if(node)ops.push(['add',node.id,'orch.hud.activity',null,node])
+  else if(screen.todo)ops.push(['del',screen.todo.id])
+  screen.todo=node
  }
  private trackChildOps(ops:any[]){
   const hide=new Set<string>(),changedWakes=new Set<string>()
@@ -1022,11 +1259,14 @@ export class TspProxy{
     const tracked=this.mainNodes.get(id)
     if(tracked){
      if('text'in parent||'lines'in parent)tracked.text=nodeContent(parent)
-     if(typeof parent.title==='string')tracked.title=parent.title
-     if(typeof parent.target==='string')tracked.target=parent.target
+     if('title'in parent)tracked.title=typeof parent.title==='string'?parent.title:undefined
+     if('target'in parent)tracked.target=typeof parent.target==='string'?parent.target:undefined
+     if('targetKind'in parent)tracked.targetKind=typeof parent.targetKind==='string'?parent.targetKind:undefined
+     if('name'in parent)tracked.name=typeof parent.name==='string'?parent.name:undefined
      if(typeof parent.status==='string')tracked.status=parent.status
      if(typeof parent.role==='string')tracked.role=parent.role
      if(typeof parent.chatPart==='string')tracked.chatPart=parent.chatPart
+     this.observeMainTodoProps(id,parent)
     }
     const candidate=this.toolCandidates.get(id)
     if(candidate&&this.surfaceKind==='omp'){
@@ -1039,7 +1279,10 @@ export class TspProxy{
     const dockNode=this.dockNodes.get(id)
     if(dockNode)dockNode.props.text=parent==='append'?(dockNode.props.text??(spanText(dockNode.props.spans)||dockNode.props.label||''))+value:value
     const tracked=this.mainNodes.get(id)
-    if(tracked)tracked.text=parent==='append'?tracked.text+value:value
+    if(tracked){
+     tracked.text=parent==='append'?tracked.text+value:value
+     this.observeMainTodoText(id)
+    }
     this.trackToolText(id,value,parent==='append'?'append':'replace')
     this.trackWakeText(id,value,changedWakes,parent==='append')
    }else if(op==='splice'&&Number.isSafeInteger(parent)&&parent>=0&&Number.isSafeInteger(value)&&value>=0&&typeof node==='string'){
@@ -1049,9 +1292,14 @@ export class TspProxy{
     const tracked=this.mainNodes.get(id)
     if(tracked){
      tracked.text=splice(tracked.text)
+     this.observeMainTodoText(id)
      this.trackToolText(id,tracked.text,'replace')
      this.trackWakeText(id,tracked.text,changedWakes)
     }
+   }
+   if(this.surfaceKind==='acp'){
+    if(op==='add'&&node)this.normalizeAddedToolTree(node)
+    else if(op==='set'&&parent&&this.mainNodes.get(id)?.k==='tool'&&['title','target','targetKind'].some(key=>key in parent))this.normalizeToolSetDisplay(id,parent)
    }
    if(this.mainChildIds.has(id)&&this.toolCandidates.get(id)?.hidden)this.hiddenMainIds.add(id)
   }
@@ -1081,7 +1329,7 @@ export class TspProxy{
  resetSession(transcript=true){
   if(transcript&&this.activeChunk)this.activeChunk.sessionEnded=true
   this.closeWorkerScreen()
-  this.workerRequest=undefined;this.pendingView=undefined;this.pendingExit=false
+  this.workerRequest=undefined;this.pendingView=undefined;this.pendingExit=false;this.workerHudPlan=undefined
   this.workerDrafts.clear();this.workerUndo.clear()
   this.discardLocalInput=this.localInputPending
   this.pendingInjectedOps.length=0
@@ -1107,7 +1355,8 @@ export class TspProxy{
   }
   if(transcript){
    for(const {receipts} of this.wakePrompts.values())for(const receipt of receipts)ops.push(['del',receipt.id])
-   this.wakePrompts.clear();this.inlineAgents.clear();this.toolCandidates.clear();this.userToolRows.clear()
+   this.wakePrompts.clear();this.inlineAgents.clear();this.toolCandidates.clear();this.userToolRows.clear();this.toolDisplayHeads.clear()
+   this.mainTodoSource=undefined;this.mainTodoPhases=undefined
    // Tern can replay main before emitting the session marker. Only document ops retire its mounted roots.
    this.nodeParent.clear();this.mainNodes.clear()
    if(this.attachedSession||!this.identity){
@@ -1178,7 +1427,8 @@ export class TspProxy{
   tray.id=nativeId??tray.id
   const anchor=native?this.nativePeekId??null:this.composerId??null
   const activityId='orch.hud.activity'
-  const showHud=workers.length>0&&!this.nativeHudActivityId
+  const dockTodos=this.dockTodoNodes()
+  const showHud=(workers.length>0||dockTodos.length>0)&&!this.nativeHudActivityId
   const sameTray=previous?.id===tray.id?previous:undefined
   const oldChildren=sameTray?.c??[]
   const cardIds=(node:ViewNode[])=>node.filter(child=>child.id!=='orch.tray.peek').map(child=>child.id).join()
@@ -1212,10 +1462,20 @@ export class TspProxy{
    this.suppressedNativePeekId=suppressed
   }
   if(showHud){
-   if(!this.hudMounted)ops.push(['add',activityId,'dock',tray.id,row(activityId,'omp.hud.activity',[])])
-   else if(!sameTray||(!native&&cardsChanged)||anchor!==this.trayAnchor)ops.push(['move',activityId,'dock',tray.id])
-  }else if(this.hudMounted)ops.push(['del',activityId])
+   if(!this.hudMounted){
+    const carry=dockTodos.length&&!this.hudTodoParent?dockTodos:[]
+    ops.push(['add',activityId,'dock',tray.id,row(activityId,'omp.hud.activity',carry)])
+    if(carry.length){this.hudTodoNodes=carry;this.hudTodoParent=activityId}
+   }else if(!sameTray||(!native&&cardsChanged)||anchor!==this.trayAnchor)ops.push(['move',activityId,'dock',tray.id])
+  }else if(this.hudMounted){
+   if(this.hudTodoParent===activityId){
+    for(const todo of this.hudTodoNodes)ops.push(['del',todo.id])
+    this.hudTodoNodes=[];this.hudTodoParent=undefined
+   }
+   ops.push(['del',activityId])
+  }
   this.tray=tray;this.trayAnchor=anchor;this.hudMounted=showHud
+  this.syncDockTodoNodes(ops,this.nativeHudActivityId??(showHud?activityId:undefined))
   this.nativeTrayOrderDirty=false
   return ops
  }
@@ -1224,7 +1484,7 @@ export class TspProxy{
   if(this.workerRequest?.id!==id){
    if(this.localInputPending)this.discardLocalInput=true
    this.workerRequest={id,fetching:false,dirty:false}
-   this.pendingView=undefined
+   this.pendingView=undefined;this.workerHudPlan=undefined
   }
   this.pendingExit=false
   this.flushWorkerChat()
@@ -1252,6 +1512,7 @@ export class TspProxy{
  exitWorkerChat(){
   this.workerRequest=undefined
   this.pendingView=undefined
+  this.workerHudPlan=undefined
   this.pendingExit=true
   this.flushWorkerChat()
  }
@@ -1300,12 +1561,13 @@ export class TspProxy{
    const id=workerScreenPrefix+(++this.screenSerial)
    const composer=workerComposer(worker,this.draft(worker.id),readOnly,this.workerRequest?.cwd)
    const tray=this.screenTray(null)
-   screen=this.screen={id,workerId:worker.id,sequence:0,acked:0,composer,tray,chat:[],peek:null,tape:false,showTape:false,dirty:false,draftDirty:false}
+   const todo=workerHudNode(this.effectiveWorkerPlan(this.pendingView))
+   screen=this.screen={id,workerId:worker.id,sequence:0,acked:0,composer,tray,chat:[],peek:null,tape:false,showTape:false,dirty:false,draftDirty:false,todo}
    this.writeInjected(apc('o',{id,mode:'screen',inline:true,title:workerName(worker),role:'omp.session',chat:true,font:'sans'}))
    const css=avatarCss+'\n[data-role="omp.composer.bar"] > .sf-place, [data-role="omp.composer.bar"] > .sf-caption { display: none; }'
    this.writeInjected(tspOutput('s',{sf:id,name:'orch-avatars',css},'orchscreen',this.apcLimit))
    ops.push(['add','main',id,null,col('main','',[])],
-    ['add','dock',id,null,col('dock','',[row('orch.hud.activity','omp.hud.activity',[]),tray,composer])],
+    ['add','dock',id,null,col('dock','',[row('orch.hud.activity','omp.hud.activity',todo?[todo]:[]),tray,composer])],
     ['add','layer',id,null,col('layer','',[])],['focus',workerInputId(worker.id)])
   }else if(screen.dirty){
    const composer=workerComposer(worker,this.draft(worker.id),readOnly,this.workerRequest?.cwd)
@@ -1329,6 +1591,7 @@ export class TspProxy{
    ops.push(screen.tape?['add','orch.overlay.tape','layer',null,tapeNode(this.events.workers())]:['del','orch.overlay.tape'])
   }
   if(this.pendingView){
+   this.syncWorkerScreenTodo(ops,screen,this.pendingView)
    const blocks=workerChatBlocks(this.pendingView,readOnly)
    updateChildren(ops,'main',screen.chat,blocks)
    screen.chat=blocks
@@ -1395,12 +1658,14 @@ export class TspProxy{
   }else if(this.workerComposer)updateView(ops,this.workerComposer,composer)
   this.workerComposer=composer
   if(this.pendingView&&this.mainSeen!==false){
+   this.workerHudPlan=this.effectiveWorkerPlan(this.pendingView)
    const blocks=workerChatBlocks(this.pendingView,this.events.readOnly?.())
    updateChildren(ops,'main',this.workerChat,blocks)
    this.workerChat=blocks
    this.workerViewIds=blocks.map(node=>node.id)
    this.pendingView=undefined
   }
+  this.syncDockTodoNodes(ops)
   this.injectOps(ops)
  }
  private draft(id:string):WorkerDraft{return this.workerDrafts.get(id)??{text:'',cursor:0}}
@@ -1622,6 +1887,7 @@ export class TspProxy{
    if(['ack','hello','theme','visible','features'].includes(j.ev))return false
    if(this.discardLocalInput)return true
    const act=String(j.act??j.action??''),id=String(j.id??'')
+   if((id==='orch.hud.todo'||id==='orch.worker.hud.todo')&&['activate','action','act'].includes(j.ev))return true
    const active=this.activeWorkerId
    if(this.screen&&!screen&&(id.startsWith('orch.worker.')||id.startsWith('orch.composer.')||act.startsWith('orch.worker_')))return true
    if(screen&&(j.ev==='action'||j.ev==='act')){
