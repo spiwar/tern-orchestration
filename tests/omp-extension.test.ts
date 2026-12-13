@@ -478,6 +478,20 @@ test('managed wrapped receipts remain compact and acknowledge replay without ano
  expect(mock.messages).toHaveLength(1)
 })
 
+test('render_widget uses strict-mode-safe JSON string spec and accepts native charts',async()=>{
+ const {broker,dir}=await setup()
+ const pane='widget-pane'
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:pane,TERN_WINDOW_KEY:'window',TERN_ORCH_TSP_WRAPPED:undefined})
+ const mock=mockPi(dir)
+ mock.start()
+ const tool=mock.tools.get('render_widget')!
+ expect(tool.parameters.properties.spec.type).toBe('string')
+ const spec=JSON.stringify({kind:'scatter',points:[{label:'A',x:1,y:2}]})
+ const {details}=await mock.call('render_widget',{kind:'chart',title:'Fossil record',placement:'inline',spec})
+ expect(details).toMatchObject({ok:true,kind:'chart',title:'Fossil record',placement:'inline'})
+ expect(broker.store.getWidget(details.widget_id)?.spec).toEqual({kind:'scatter',points:[{label:'A',x:1,y:2}]})
+})
+
 test('install and uninstall manage the companion in the selected omp directory',async()=>{
  const dir=tempDir()
  const settings=join(dir,'settings.json')

@@ -150,8 +150,12 @@ export function validateWidgetInput(input:any):WidgetInput{
   if(Buffer.byteLength(html)>512*1024)throw new Error('html exceeds 512 KB')
   return {...common,height:Math.max(120,Math.min(500,Math.round(height))),html}
  }
- if(!spec||typeof spec!=='object'||![Object.prototype,null].includes(Object.getPrototypeOf(spec)))throw new Error(`invalid ${kind} spec`)
- const normalized=kind==='chart'?normalizeChartSpec(spec):spec
+ let parsedSpec=spec
+ if(typeof parsedSpec==='string'){
+  try{parsedSpec=JSON.parse(parsedSpec)}catch{throw new Error(`invalid ${kind} spec JSON`)}
+ }
+ if(!parsedSpec||typeof parsedSpec!=='object'||![Object.prototype,null].includes(Object.getPrototypeOf(parsedSpec)))throw new Error(`invalid ${kind} spec`)
+ const normalized=kind==='chart'?normalizeChartSpec(parsedSpec):parsedSpec
  if(!validSpec(kind,normalized))throw new Error(`invalid ${kind} spec`)
  if(Buffer.byteLength(JSON.stringify(normalized))>256*1024)throw new Error('spec exceeds 256 KB')
  return {...common,spec:normalized}

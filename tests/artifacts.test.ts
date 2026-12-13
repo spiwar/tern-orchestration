@@ -113,7 +113,9 @@ test('all native kinds validate, preserve specs and produce canvas nodes',()=>{
  expect(validateWidgetInput({kind:'chart',title:'A',spec:{segments:[1,2]}}).spec).toEqual({kind:'donut',series:[1,2]})
  expect(validateWidgetInput({kind:'chart',title:'A',spec:{points:[{x:1,y:2}]}}).spec).toEqual({kind:'scatter',points:[{x:1,y:2}]})
  expect(validateWidgetInput({kind:'chart',title:'A',spec:{cells:[[0.5]]}}).spec).toEqual({kind:'heatmap',cells:[[0.5]]})
- for(const empty of [{kind:'bars'},{kind:'bars',series:[]},{kind:'scatter',points:[]},{kind:'heatmap',cells:[]},{kind:'unknown',series:[1]}]){
+ expect(validateWidgetInput({kind:'chart',title:'A',spec:JSON.stringify({kind:'scatter',points:[{x:1,y:2}]})}).spec).toEqual({kind:'scatter',points:[{x:1,y:2}]})
+ expect(validateWidgetInput({kind:'doc',title:'A',spec:JSON.stringify({text:'# Plan'})}).spec).toEqual({text:'# Plan'})
+ for(const empty of [{kind:'bars'},{kind:'bars',series:[]},{kind:'scatter',points:[]},{kind:'heatmap',cells:[]},{kind:'unknown',series:[1]},'{}','[]','{bad json']){
   expect(()=>validateWidgetInput({kind:'chart',title:'A',spec:empty})).toThrow()
  }
 })

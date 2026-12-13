@@ -282,14 +282,14 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
   offset:String(args.offset??0),
  }),undefined,signal))
 
- register('render_widget','Render widget','Show an interactive widget in Tern. Supply self-contained html for an HTML page or spec for a native widget.',object({
+ register('render_widget','Render widget','Show an interactive widget in Tern. Supply self-contained html for an HTML page or JSON-encoded spec for a native widget.',object({
   kind:choice(['html','chart','table','stats','carousel','doc','media','view'],'Widget kind'),
   title:Type.String({description:'Short widget title',minLength:1,maxLength:200}),
   summary:optional(Type.String({description:'Brief text alternative',maxLength:500})),
   placement:optional(Type.Union(['auto','inline','side'].map(value=>Type.Literal(value)),{default:'auto'})),
   height:optional(Type.Integer({minimum:120,maximum:500,description:'Inline HTML height in pixels (default 360).'})),
   html:optional(text('Self-contained HTML/CSS/JS. Use window.ternWidget.send(event, data) for feedback.')),
-  spec:optional(Type.Object({},{additionalProperties:true,description:'Chart data, table {cols, rows}, stats {items}, carousel {slides}, doc {text}, media {path}, or TSP view {k, p, c}.'})),
+  spec:optional(Type.String({description:'JSON-encoded spec object for native widgets: chart {"kind":"bars"|"spark"|"line"|"area"|"donut" with "series", "scatter" with "points", "heatmap" with "cells"}, table {"cols","rows"}, stats {"items"}, carousel {"slides"}, doc {"text"}, media {"path"}, or TSP view {"k","p","c"}.'})),
  }), (args,_ctx,request,signal)=>request('/api/widgets',{...args,...scope},signal))
 
  const delivered=new Set<string>()
