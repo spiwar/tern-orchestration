@@ -13,7 +13,8 @@ import {TraySession} from './tray-session'
 import {workspaceDirectory} from './workspace'
 import {configureVisuals} from './visual-guidance'
 import {widgetNode,type WidgetSpec} from './widget-nodes'
-import {extractReadImagePath,loadReadImagePreview,tspBlob,type LoadedReadImage} from './read-image-preview'
+import {extractReadImagePath,loadReadImagePreview,tspBlob,type ImageBlob,type LoadedReadImage} from './read-image-preview'
+import {CLIPBOARD_OSC,ComposerImageBridge} from './composer-image-bridge'
 import {startFastWinStdin} from './win-stdin'
 
 const ST='\x1b\\'
@@ -530,8 +531,11 @@ export class TspProxy{
  private readPreviewGen=0
  private sentBlobs=new Set<string>()
  private pendingControlFrames:string[]=[]
- private pendingBlobQueries=new Map<string,{bytes:Uint8Array;mime:string}>()
- private pendingBlobQueryIds:string[][]=[]
+ private pendingBlobQueryIds:string[]=[]
+ private composerImages=new ComposerImageBridge((blob,cached)=>{
+  this.publishBlob(blob,cached)
+  this.flushDecorations()
+ },ops=>this.injectOps(ops))
  private wakePrompts=new Map<string,WakePrompt>()
  private userToolRows=new Set<string>()
  private composerControls=new Map<string,boolean>()
@@ -578,6 +582,7 @@ export class TspProxy{
  private pendingExit=false
  private inputDecoder=new TextDecoder('utf-8',{ignoreBOM:true})
  private inputBuf=''
+ private inputFragments:string[]=[]
  private coordinatorPaste=false
  private localInputPending=false
  private discardLocalInput=false
@@ -610,10 +615,20 @@ export class TspProxy{
   }
   while(!this.blockedChild){
    const at=this.outBuf.indexOf(INPUT_APC)
+   const local=this.surfaceKind==='acp'?this.composerImages.localRead:undefined
+   const read=local&&at!==0?this.outBuf.subarray(0,at<0?undefined:at).indexOf(local):-1
+   if(read>=0){
+    plain(this.outBuf.subarray(0,read))
+    this.outBuf=this.outBuf.subarray(read)
+    const end=this.outBuf.indexOf(ST),bel=this.outBuf.indexOf(7)
+    if(end<0&&bel<0)break
+    this.outBuf=this.outBuf.subarray(bel>=0&&(end<0||bel<end)?bel+1:end+2)
+    continue
+   }
    if(at<0){
     const esc=this.outBuf.lastIndexOf(27)
     const tail=esc<0?'':this.outBuf.toString('latin1',esc)
-    const end=tail&&(INPUT_APC.startsWith(tail)||DA1.startsWith(tail))?esc:this.outBuf.length
+    const end=tail&&(INPUT_APC.startsWith(tail)||DA1.startsWith(tail)||local?.startsWith(tail))?esc:this.outBuf.length
     plain(this.outBuf.subarray(0,end))
     this.outBuf=this.outBuf.subarray(end)
     break
@@ -689,6 +704,7 @@ export class TspProxy{
     if(verb==='o'&&kind&&j.mode!=='screen'){
      if(this.screen){this.screen=undefined;void this.refreshWorkerChat()}
      if(!j.adopt||this.surfaceId!==j.id){
+      this.composerImages.reset()
       this.surfaceId=j.id;this.surfaceKind=kind
       this.avatarStylesInstalled=false;this.mainSeen=false
       this.outToChildS.clear();this.outstandingMain.clear()
@@ -700,6 +716,7 @@ export class TspProxy{
       this.setCoordinatorMode()
      }else if(this.mainChildIds.size||this.mountedWidgets.size)this.mainSeen=true
     }else if(verb==='x'&&j.id===this.surfaceId){
+     this.composerImages.reset()
      if(this.screen)out.push(Buffer.from(apc('x',{id:this.screen.id})))
      this.screen=undefined
      this.workerRequest=undefined;this.pendingView=undefined;this.pendingExit=false
@@ -711,7 +728,7 @@ export class TspProxy{
       this.viewingWorkerId=null;this.workerChat=[];this.workerViewIds=[]
      }
      if(this.localInputPending||this.discardLocalInput||this.discardPasteEnd!==undefined){
-      this.inputBuf='';this.inputDecoder.decode()
+      this.inputBuf='';this.inputFragments=[];this.inputDecoder.decode()
      }
      this.discardLocalInput=false;this.localInputPending=false;this.discardPasteEnd=undefined
      this.pendingInjectedOps.length=0;this.pendingTeardownOps.length=0
@@ -1030,6 +1047,7 @@ export class TspProxy{
   if(node.id!=='dock'){
    if(parent!=='dock'&&!this.dockNodes.has(parent))return
    this.dockNodes.set(node.id,{parent,k:node.k,props:{...node.p}})
+   if(this.surfaceKind==='acp')this.composerImages.addedNode(node)
    if(parent===this.nativeTrayId)this.nativeTrayOrderDirty=true
    if(this.surfaceKind==='omp'&&this.peekRef&&this.dockNodes.get(parent)?.props.role==='omp.tray'&&node.p?.role==='omp.tray.peek'){
     node.p={...node.p,hidden:true}
@@ -1046,7 +1064,7 @@ export class TspProxy{
   if(id===this.hudTodoParent){this.hudTodoNodes=[];this.hudTodoParent=undefined}
   for(const [child,node] of this.dockNodes)if(node.parent===id)this.forgetDockTree(child)
  }
- private discoverDock(hide:Set<string>){
+ private discoverDock(hide:Set<string>,ops:any[]){
   const nodes=[...this.dockNodes]
   const findRole=(role:string)=>nodes.find(([,node])=>node.props.role===role)?.[0]
   const composer=findRole('omp.composer')??(this.dockNodes.has('dock.composer')?'dock.composer':undefined)
@@ -1069,6 +1087,7 @@ export class TspProxy{
    return false
   }
   if(this.surfaceKind==='acp'){
+   this.composerImages.sync(nodes,ops)
    const pill=nodes.find(([id,node])=>node.props.role==='omp.composer.mode'&&inside(id,'dock',true))?.[0]
    let label=''
    if(pill)for(const [id,{props}] of nodes)if(id===pill||inside(id,pill,true)){
@@ -1352,7 +1371,7 @@ export class TspProxy{
    }
    if(this.mainChildIds.has(id)&&this.toolCandidates.get(id)?.hidden)this.hiddenMainIds.add(id)
   }
-  this.discoverDock(hide)
+  this.discoverDock(hide,ops)
   for(const id of hide)if(this.viewingWorkerId||this.wakePrompts.get(id)?.receipts.length)ops.push(['set',id,{hidden:true}])
   this.wakeReceiptOps(ops,changedWakes)
   ops.push(...this.inlineAgentOps())
@@ -1442,20 +1461,24 @@ export class TspProxy{
    entry.loading=false
    if(!loaded)return
    entry.loaded=loaded
-   if(loaded.kind==='blob'&&!this.sentBlobs.has(loaded.id)){
-    if(loaded.cachedInBlobDir){
-     if(!this.pendingBlobQueries.has(loaded.id)){
-      this.pendingBlobQueries.set(loaded.id,{bytes:loaded.bytes,mime:loaded.mime})
-      this.pendingBlobQueryIds.push([loaded.id])
-      this.pendingControlFrames.push(apc('q',{q:'blobs',ids:[loaded.id]}))
-     }
-    }else{
-     this.sentBlobs.add(loaded.id)
-     this.pendingControlFrames.push(tspBlob(loaded.bytes,loaded.mime,this.apcLimit))
-    }
-   }
+   if(loaded.kind==='blob')this.publishBlob(loaded,loaded.cachedInBlobDir)
    this.flushDecorations()
   }).catch(()=>{})
+ }
+ private publishBlob({id,bytes,mime}:ImageBlob,cached:boolean){
+  if(this.sentBlobs.has(id)||this.pendingBlobQueryIds.includes(id))return
+  if(cached){
+   this.pendingBlobQueryIds.push(id)
+   this.pendingControlFrames.push(apc('q',{q:'blobs',ids:[id]}))
+  }else{
+   this.sentBlobs.add(id)
+   this.pendingControlFrames.push(tspBlob(bytes,mime,this.apcLimit))
+  }
+ }
+ private liveBlob(id:string){
+  const image=this.composerImages.blob(id)
+  if(image)return image
+  for(const {loaded} of this.readPreviews.values())if(loaded?.kind==='blob'&&loaded.id===id)return loaded
  }
  private readPreviewOps(){
   const ops:any[]=[],hidden=!!this.viewingWorkerId
@@ -1520,12 +1543,13 @@ export class TspProxy{
   }
   this.viewingWorkerId=null;this.workerComposer=undefined
   if(transcript){
+   this.composerImages.reset(ops)
    this.widgets.clear()
    this.readPreviewGen++
    for(const preview of this.readPreviews.values())if(preview.mounted)ops.push(['del',preview.mounted.id])
    this.readPreviews.clear()
    this.pendingControlFrames.length=0
-   this.pendingBlobQueries.clear()
+   this.sentBlobs.clear()
    this.pendingBlobQueryIds.length=0
   }
   ops.push(...this.widgetOps(),...this.readPreviewOps())
@@ -1932,7 +1956,14 @@ export class TspProxy{
   }
  }
  input(chunk:Uint8Array,streaming=false):Uint8Array{
-  const s=this.inputBuf+Buffer.from(chunk).toString('latin1')
+  const incoming=Buffer.from(chunk).toString('latin1')
+  if(this.surfaceKind==='acp'&&this.inputBuf.length>=1024&&
+   (this.inputBuf.startsWith(INPUT_OSC)||this.inputBuf.startsWith(INPUT_APC)||this.inputBuf.startsWith(CLIPBOARD_OSC))&&
+   !incoming.includes('\x07')&&!incoming.includes('\x1b')&&!incoming.includes('\\')){
+   this.inputFragments.push(incoming)
+   return Buffer.alloc(0)
+  }
+  const s=this.inputBuf+(this.inputFragments.length?this.inputFragments.splice(0).join(''):'')+incoming
   const workerInput=()=>!this.nativeScreens.size&&!!(this.viewingWorkerId||this.workerRequest)
   let out='',i=0,local=this.localInputPending||workerInput()
   while(i<s.length){
@@ -1954,7 +1985,17 @@ export class TspProxy{
     this.coordinatorPaste=true
     out+=PASTE_START;i+=PASTE_START.length
    }else if(!local&&rest.length>1&&PASTE_START.startsWith(rest)&&pasteEnd===undefined)break
-   else if(osc||rest.startsWith(INPUT_APC)){
+   else if(this.surfaceKind==='acp'&&rest.startsWith(CLIPBOARD_OSC)){
+    const body=rest.slice(CLIPBOARD_OSC.length)
+    const end=body.search(/\x07|\x1b\\/)
+    if(end<0)break
+    const length=CLIPBOARD_OSC.length+end+(body[end]==='\x07'?1:2)
+    if(!local&&pasteEnd===undefined){
+     this.composerImages.capture(body.slice(0,end))
+     out+=rest.slice(0,length)
+    }
+    i+=length
+   }else if(osc||rest.startsWith(INPUT_APC)){
     const end=rest.indexOf(ST,2),bel=osc?rest.indexOf('\x07',2):-1
     const finish=end>=0&&(bel<0||end<bel)?end:bel
     if(pasteEnd!==undefined){
@@ -1977,7 +2018,7 @@ export class TspProxy{
      local||=workerInput()
     }
     i+=length
-   }else if((rest.length>1||pasteEnd!==undefined)&&(INPUT_OSC.startsWith(rest)||INPUT_APC.startsWith(rest)))break
+   }else if((rest.length>1||pasteEnd!==undefined)&&(INPUT_OSC.startsWith(rest)||INPUT_APC.startsWith(rest)||this.surfaceKind==='acp'&&CLIPBOARD_OSC.startsWith(rest)))break
    else if(pasteEnd!==undefined){
     if(s[i]===PASTE_END[pasteEnd]){
      i++
@@ -2037,22 +2078,23 @@ export class TspProxy{
    const j=JSON.parse(frame.slice(prefix.length,-suffix.length))
    if(other&&j.r==='hello'){
     if(Array.isArray(j.kinds))this.helloKinds=new Set(j.kinds)
+    this.composerImages.enabled=!this.helloKinds||this.helloKinds.has('image')
+    this.composerImages.annotate=false
     if(Number.isSafeInteger(j.apc)&&j.apc>=128)this.apcLimit=Math.min(j.apc,65_536)
     this.credits=Number.isSafeInteger(j.credits)&&j.credits>0?j.credits:2
    }
    if(other&&j.r==='blobs'&&this.pendingBlobQueryIds.length){
-    const queried=this.pendingBlobQueryIds.shift()!
-    const have=new Set<string>(Array.isArray(j.have)?j.have:[])
-    for(const id of queried){
-     const pending=this.pendingBlobQueries.get(id)
-     this.pendingBlobQueries.delete(id)
+    const id=this.pendingBlobQueryIds.shift()!
+    const pending=this.liveBlob(id)
+    if(pending){
      this.sentBlobs.add(id)
-     if(pending&&!have.has(id))this.pendingControlFrames.push(tspBlob(pending.bytes,pending.mime,this.apcLimit))
+     if(!Array.isArray(j.have)||!j.have.includes(id))this.pendingControlFrames.push(tspBlob(pending.bytes,pending.mime,this.apcLimit))
     }
     if(this.pendingControlFrames.length)this.flushDecorations()
     return ''
    }
    if(other&&(j.r==='hello'||j.ev==='features')&&Array.isArray(j.features)){
+    this.composerImages.annotate=j.features.includes('annotate')
     // A dock-capable Tern can show the screen as a page even when it doesn't advertise inline placement.
     this.supportsWorkerScreen=j.features.includes('dock')||j.features.includes('inline')
     if(!this.supportsWorkerScreen&&this.screen){
@@ -2149,6 +2191,10 @@ export class TspProxy{
    if(['ack','hello','theme','visible','features'].includes(j.ev))return false
    if(this.discardLocalInput)return true
    const act=String(j.act??j.action??''),id=String(j.id??'')
+   if(this.surfaceKind==='acp'){
+    const result=this.composerImages.event(id,j.ev,act,j.value,!!this.activeWorkerId||!!this.workerRequest)
+    if(result!==undefined)return result
+   }
    if(id.startsWith('orch.widget.')){
     const widgetId=id.slice('orch.widget.'.length).split('.')[0]
     if(screen||this.activeWorkerId||!this.mountedWidgets.has(widgetId)||!this.widgets.has(widgetId))return true

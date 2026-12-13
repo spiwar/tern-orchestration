@@ -4,7 +4,7 @@ import {open,readFile,rename,stat,unlink,writeFile} from 'node:fs/promises'
 import {basename,extname,isAbsolute,join,resolve} from 'node:path'
 
 const ST='\x1b\\'
-const MAX_BLOB_BYTES=16*1024*1024
+export const MAX_BLOB_BYTES=16*1024*1024
 const MAX_MEDIA_BYTES=64*1024*1024
 const MAX_RASTER_SIDE=4096
 const IMAGE_MIMES:Record<string,string>={
@@ -20,8 +20,9 @@ const READ_IMAGE_PREFIX=/^(?:read|view|open|inspect)(?:\s+(?:file|image|media))?
 let tmpCounter=0
 
 export type ImageDimensions={width:number;height:number}
+export type ImageBlob=ImageDimensions&{id:string;mime:string;bytes:Uint8Array}
 export type LoadedReadImage=
- |{kind:'blob';id:string;mime:string;bytes:Uint8Array;width:number;height:number;name:string;path:string;cachedInBlobDir:boolean}
+ |(ImageBlob&{kind:'blob';name:string;path:string;cachedInBlobDir:boolean})
  |{kind:'media';path:string;name:string}
 
 export function imageMimeForPath(path:string){
@@ -127,7 +128,13 @@ export function extractReadImagePath(props:{title?:string;target?:string;name?:s
  return undefined
 }
 
-async function stageInBlobDir(blobDir:string,id:string,bytes:Uint8Array){
+export function imageBlob(bytes:Uint8Array,mime:string,dims=parseImageDimensions(bytes,mime)):ImageBlob|undefined{
+ if(!dims||bytes.byteLength>MAX_BLOB_BYTES||dims.width>MAX_RASTER_SIDE||dims.height>MAX_RASTER_SIDE)return
+ return {...dims,id:createHash('sha256').update(bytes).digest('hex'),bytes,mime}
+}
+
+export async function stageImageBlob({id,bytes}:ImageBlob,blobDir=process.env.TERN_BLOB_DIR){
+ if(!blobDir||!existsSync(blobDir))return false
  const dest=join(blobDir,id)
  if(existsSync(dest))return true
  const tmp=join(blobDir,`${id}.tmp.${process.pid}.${++tmpCounter}`)
@@ -161,12 +168,9 @@ export async function loadReadImagePreview(path:string,blobDir=process.env.TERN_
  try{bytes=await readFile(path)}catch{return undefined}
  const dims=parseImageDimensions(bytes,mime)
  if(!dims)return undefined
- if(dims.width>MAX_RASTER_SIDE||dims.height>MAX_RASTER_SIDE){
-  return {kind:'media',path,name}
- }
- const id=createHash('sha256').update(bytes).digest('hex')
- const cachedInBlobDir=!!blobDir&&existsSync(blobDir)&&await stageInBlobDir(blobDir,id,bytes)
- return {kind:'blob',id,mime,bytes,width:dims.width,height:dims.height,name,path,cachedInBlobDir}
+ const blob=imageBlob(bytes,mime,dims)
+ if(!blob)return {kind:'media',path,name}
+ return {kind:'blob',...blob,name,path,cachedInBlobDir:await stageImageBlob(blob,blobDir)}
 }
 
 export function tspBlob(bytes:Uint8Array,mime:string,limit=65_536,chunkId?:string){

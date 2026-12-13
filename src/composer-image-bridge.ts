@@ -1,0 +1,201 @@
+import {imageBlob,MAX_BLOB_BYTES,stageImageBlob,type ImageBlob} from './read-image-preview'
+
+export const CLIPBOARD_OSC='\x1b]5522;'
+const ST='\x1b\\'
+const PREFIX='orch.composer.image.'
+const MAX_ENCODED=4*Math.ceil(MAX_BLOB_BYTES/3)
+type Node={id:string;k:string;p?:Record<string,any>;c?:Node[]}
+type Pill={id:string;parent:string;props:Record<string,any>}
+type DockEntry=[string,{parent:string;k:string;props:Record<string,any>}]
+type Slot={pill:Pill;image?:ImageBlob;thumb:string;editable:boolean}
+type Paste={mime:string;parts:Buffer[];size:number}
+
+function decode(data:string){
+ if(!data.length||data.length>MAX_ENCODED||data.length%4||!/^[A-Za-z0-9+/]+={0,2}$/.test(data))return
+ return Buffer.from(data,'base64')
+}
+
+function remove(id:string){
+ return '\x1b]877;tsp;e;'+JSON.stringify({sf:'acp',ev:'action',id,act:'remove'})+ST
+}
+
+function paste({bytes,mime}:ImageBlob,tag:string){
+ const read=CLIPBOARD_OSC+'type=read:status='
+ const data=read+'DATA:mime='+Buffer.from(mime).toString('base64')
+ const done=read+'DONE'+ST
+ const frames=[read+'OK:pw='+tag+ST,data+ST,done,read+'OK'+ST]
+ const buf=Buffer.from(bytes.buffer,bytes.byteOffset,bytes.length)
+ for(let i=0;i<buf.length;i+=3072)frames.push(data+';'+buf.toString('base64',i,i+3072)+ST)
+ frames.push(done)
+ return frames.join('')
+}
+
+function thumbnail(image:ImageBlob,label:string,editable:boolean){
+ return {blob:image.id,w:image.width,h:image.height,alt:label,max:{w:'12ch',h:'4lines'},fit:'contain',
+  ...(editable?{title:'Annotate',actions:{click:'annotate'}}:{})}
+}
+
+function dimensions(image:ImageBlob){return {text:`${image.width}×${image.height}`,tone:'muted',wrap:'none'}}
+
+function chip({pill:{id,props},thumb,image,editable}:Slot):Node{
+ if(!image)return {id,k:'attachment',p:props}
+ return {id,k:'card',p:{key:props.key,role:'omp.composer.chip',tone:'accent',kind:'image',head:[{s:'strong',t:props.name}]},c:[
+  {id:thumb,k:'image',p:thumbnail(image,props.name,editable)},
+  {id:thumb+'.info',k:'row',p:{gap:'xs',align:'center'},c:[
+   {id:thumb+'.dims',k:'text',p:dimensions(image)},
+   {id:thumb+'.remove',k:'button',p:{text:'×',title:'Remove '+props.name,variant:'quiet',size:'sm',actions:{click:'remove'}}},
+  ]},
+ ]}
+}
+
+export class ComposerImageBridge{
+ private readonly tag='orch'+crypto.randomUUID().replaceAll('-','')
+ readonly localRead=CLIPBOARD_OSC+'type=read:pw='+this.tag
+ private transfer?:Paste
+ private pending:{mime:string;image?:ImageBlob}[]=[]
+ private slots:Slot[]=[]
+ private added=new Map<string,Node>()
+ private serial=0
+ private removed?:number
+ annotate=false
+ enabled=true
+
+ constructor(private publish:(blob:ImageBlob,cached:boolean)=>void,private inject:(ops:any[])=>void){}
+
+ blob(id:string){
+  return this.slots.find(slot=>slot.image?.id===id)?.image
+ }
+
+ capture(body:string){
+  if(!this.enabled)return
+  const end=body.indexOf(';')
+  const header=end<0?body:body.slice(0,end)
+  if(!header.startsWith('type=read:'))return
+  const status=header.match(/:status=([^:]+)/)?.[1]
+  if(status==='DATA'){
+   if(end<0||end===body.length-1)return
+   const encoded=header.match(/:mime=([^:]+)/)?.[1]
+   if(!encoded||encoded.length>128)return
+   const mime=Buffer.from(encoded,'base64').toString()
+   if(!mime.startsWith('image/'))return
+   const transfer=this.transfer??={mime,parts:[],size:0}
+   if(transfer.size>MAX_BLOB_BYTES)return
+   const part=decode(body.slice(end+1))
+   if(!part||mime!==transfer.mime||transfer.size+part.length>MAX_BLOB_BYTES){
+    transfer.parts=[];transfer.size=MAX_BLOB_BYTES+1
+    return
+   }
+   transfer.parts.push(part);transfer.size+=part.length
+   return
+  }
+  const completed=this.transfer
+  this.transfer=undefined
+  if(status==='DONE'&&completed){
+   const blob=completed.parts.length?imageBlob(Buffer.concat(completed.parts),completed.mime):undefined
+   this.pending.push({mime:completed.mime,image:blob})
+  }
+ }
+
+ addedNode(node:Node){
+  if(node.k==='attachment')this.added.set(node.id,node)
+ }
+
+ private stage(image:ImageBlob){
+  void stageImageBlob(image).then(cached=>{
+   if(this.slots.some(slot=>slot.image===image))this.publish(image,cached)
+  })
+ }
+
+ private replace(ops:any[],slot:Slot,before:string|null){
+  const {id,parent}=slot.pill
+  ops.push(['del',id],['add',id,parent,before,chip(slot)])
+ }
+
+ sync(nodes:DockEntry[],ops:any[]){
+  const previous=this.slots
+  const chips=nodes.find(([,node])=>node.props.role==='omp.composer.chips')?.[0]
+  if(!chips){
+   if(previous.length)this.reset()
+   this.added.clear()
+   return
+  }
+  if(!previous.length&&!this.added.size&&!this.pending.length)return
+  const pills=nodes.flatMap(([id,node])=>node.parent===chips&&node.k==='attachment'?[{id,parent:chips,props:node.props}]:[])
+  if(ops.some(([op,id,p])=>op==='set'&&id===chips&&p?.hidden===true)){
+   this.reset(pills.length?ops:undefined)
+   return
+  }
+  const position=(pill:Pill)=>Number(pill.id.match(/\.a(\d+)$/)?.[1])
+  pills.sort((a,b)=>position(a)-position(b))
+  const images=previous.map(s=>s.image)
+  // ACP indexes attachments by position. Removing the first of two identical pills only deletes a1.
+  if(pills.length<previous.length){
+   const removed=this.removed??previous.findIndex(s=>!pills.some(p=>p.id===s.pill.id))
+   if(removed>=0)images.splice(removed,previous.length-pills.length)
+   this.removed=undefined
+  }
+  const slots=pills.map((pill,i)=>{
+   const old=previous[i]
+   const {name,mime,removable}=pill.props
+   let image=images[i]
+   if(i>=images.length&&this.enabled&&removable&&/^Image \d+$/.test(name)&&this.pending[0]?.mime===mime){
+    image=this.pending.shift()?.image
+    if(image)this.stage(image)
+   }
+   const thumb=old&&old.image===image?old.thumb:PREFIX+(++this.serial)
+   return {pill,image,thumb,editable:false}
+  })
+  let editable=this.annotate
+  for(let i=slots.length-1;i>=0;i--){
+   const slot=slots[i],old=previous[i]
+   editable=editable&&!!slot.image
+   slot.editable=editable
+   const node=this.added.get(slot.pill.id)
+   if(node){
+    if(slot.image)Object.assign(node,chip(slot))
+   }else if((slot.image||old?.image)&&(old?.thumb!==slot.thumb||old?.editable!==editable)){
+    this.replace(ops,slot,slots[i+1]?.pill.id??null)
+   }
+  }
+  this.slots=slots
+  this.added.clear()
+  if(!slots.length&&previous.length)this.reset()
+ }
+
+ event(id:string,ev:string,act:string,value:any,local:boolean){
+  const ours=id.startsWith(PREFIX)
+  if(local)return ours||undefined
+  if((ev==='action'||ev==='act')&&act==='remove'){
+   const index=this.slots.findIndex(s=>s.thumb+'.remove'===id||s.pill.id===id)
+   if(index>=0){
+    this.removed=index
+    if(ours)return remove(this.slots[index].pill.id)
+   }
+  }
+  if(!ours)return
+  if(ev!=='change'||this.removed!==undefined||this.pending.length||this.transfer)return true
+  const index=this.slots.findIndex(s=>s.thumb===id)
+  const slot=this.slots[index]
+  if(!slot?.editable||!this.annotate||typeof value?.data!=='string'||!['image/png','image/jpeg'].includes(value.mime))return true
+  const bytes=decode(value.data)
+  const image=bytes&&imageBlob(bytes,value.mime)
+  if(!image||image.width!==value.w||image.height!==value.h)return true
+  slot.image=image
+  this.stage(image)
+  this.inject([['set',id,thumbnail(image,slot.pill.props.name,true)],['set',id+'.dims',dimensions(image)]])
+  // ACP only appends. Paste the edited suffix before retiring its originals so intermediate renders never clear the draft.
+  const suffix=this.slots.slice(index)
+  return suffix.map(s=>paste(s.image!,this.tag)).join('')+suffix.reverse().map(s=>remove(s.pill.id)).join('')
+ }
+
+ reset(ops?:any[]){
+  if(ops)for(const [i,slot] of this.slots.entries()){
+   if(slot.image)this.replace(ops,{...slot,image:undefined},this.slots[i+1]?.pill.id??null)
+  }
+  this.slots=[]
+  this.added.clear()
+  this.pending=[]
+  this.transfer=undefined
+  this.removed=undefined
+ }
+}
