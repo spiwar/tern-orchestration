@@ -31,7 +31,7 @@ export class SupervisedProcess{
  private termination?:Promise<TerminationVerdict>
  constructor(readonly cmd:string[],opts:SupervisedProcessOptions={}){
   const onStderr=typeof opts.stderr==='function'?opts.stderr:undefined
-  this.proc=Bun.spawn({cmd,cwd:opts.cwd,env:opts.env,stdin:'pipe',stdout:'pipe',stderr:onStderr?'pipe':'ignore',detached:!windows})
+  this.proc=Bun.spawn({cmd,cwd:opts.cwd,env:opts.env,stdin:'pipe',stdout:'pipe',stderr:onStderr?'pipe':'ignore',detached:!windows,windowsHide:true})
   this.stdin=this.proc.stdin as FileSink
   this.stdout=this.proc.stdout as ReadableStream<Uint8Array>
   this.exited=this.proc.exited
@@ -76,7 +76,7 @@ export class SupervisedProcess{
  private async killTree(ms:number):Promise<TerminationVerdict>{
   if(!this.running)return 'exited'
   let code:number|undefined
-  try{code=await within(Bun.spawn({cmd:['taskkill.exe','/pid',String(this.pid),'/t','/f'],stdin:'ignore',stdout:'ignore',stderr:'ignore'}).exited,ms)}
+  try{code=await within(Bun.spawn({cmd:['taskkill.exe','/pid',String(this.pid),'/t','/f'],stdin:'ignore',stdout:'ignore',stderr:'ignore',windowsHide:true}).exited,ms)}
   catch{try{this.proc.kill()}catch{}}
   return await within(this.exited.then(()=>true),ms)&&code===0?'exited':'unverifiable'
  }

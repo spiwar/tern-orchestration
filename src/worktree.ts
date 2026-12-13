@@ -21,7 +21,7 @@ type GitResult={code:number;ok:boolean;stdout:string;stderr:string}
 
 async function git(cwd:string,args:string[]):Promise<GitResult>{
  try{
-  const p=Bun.spawn({cmd:['git','-C',cwd,...args],stdout:'pipe',stderr:'pipe'})
+  const p=Bun.spawn({cmd:['git','-C',cwd,...args],stdout:'pipe',stderr:'pipe',windowsHide:true})
   const [code,stdout,stderr]=await Promise.all([p.exited,new Response(p.stdout).text(),new Response(p.stderr).text()])
   return {code,ok:code===0,stdout:stdout.trimEnd(),stderr:stderr.trim()}
  }catch(error){

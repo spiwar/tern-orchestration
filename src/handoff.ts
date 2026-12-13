@@ -195,7 +195,7 @@ export function selectHandoffTurns(turns:HandoffTurn[],budgetBytes=DEFAULT_HANDO
 export async function captureGitSnapshot(cwd:string):Promise<string|undefined>{
  let timer:ReturnType<typeof setTimeout>|undefined
  try{
-  const proc=Bun.spawn({cmd:['git','-C',cwd,'status','--porcelain=v1','-b'],stdout:'pipe',stderr:'ignore'})
+  const proc=Bun.spawn({cmd:['git','-C',cwd,'status','--porcelain=v1','-b'],stdout:'pipe',stderr:'ignore',windowsHide:true})
   timer=setTimeout(()=>{try{proc.kill()}catch{}},800)
   const [rc,stdout]=await Promise.all([proc.exited,new Response(proc.stdout).text()])
   if(rc!==0||!stdout.trim())return
