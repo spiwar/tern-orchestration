@@ -314,3 +314,44 @@ test('TraySession.setMode re-syncs permission mode across broker restart without
   await b2?.stop()
  }
 })
+
+test('persisted coordinator mode survives broker restart even when client re-attaches without mode and never leaks across sessions',async()=>{
+ const dataDir=dir=mkdtempSync(join(tmpdir(),'tern-coord-mode-persist-'))
+ const dbPath=join(dataDir,'orch.sqlite')
+ const runtimeFactory=()=>({start:async()=>{},stop:async()=>{}})
+ const b1=new Broker({dataDir,token:'tok-1',runtimeFactory},new Store(dbPath))
+ let b2:Broker|undefined
+ try{
+  const first=await (await api(b1,'attach',{...launch,sessionId:'sess-auto'})).json() as CoordinatorBinding
+  const post=await b1.fetch(new Request(`http://127.0.0.1/api/panes/${encodeURIComponent(launch.pane)}/mode`,{
+   method:'POST',
+   headers:{authorization:`Bearer ${b1.token}`,'content-type':'application/json','x-tern-pane':first.pane,'x-tern-connection':first.connection,'x-tern-generation':String(first.generation)},
+   body:JSON.stringify({mode:'auto'}),
+  }))
+  expect(post.status).toBe(200)
+  expect(b1.coordinators.modeOf(first.id)).toBe('auto')
+
+  const viewer=await (await api(b1,'attach',{...duplicate,sessionId:'sess-auto',mode:'read-only'})).json() as CoordinatorBinding
+  expect(viewer.readOnly).toBe(true)
+  expect(b1.coordinators.modeOf(first.id)).toBe('auto')
+  await b1.stop()
+
+  b2=new Broker({dataDir,token:'tok-2',runtimeFactory},new Store(dbPath))
+  expect(b2.paneModes.get(launch.pane)).toBeUndefined()
+  const reattached=await (await api(b2,'attach',{...launch,sessionId:'sess-auto'})).json() as CoordinatorBinding
+  expect(reattached.id).toBe(first.id)
+  expect(b2.paneModes.get(launch.pane)).toBe('auto')
+  const {worker_id}=await b2.delegate({agent:'codex',task:'Inherit persisted auto'},reattached)
+  expect(b2.store.worker(worker_id)?.mode).toBe('auto')
+
+  const switched=await (await api(b2,'attach',{...launch,sessionId:'sess-fresh'})).json() as CoordinatorBinding
+  expect(switched.id).not.toBe(first.id)
+  expect(b2.paneModes.get(launch.pane)).toBeUndefined()
+  expect(b2.coordinators.modeOf(switched.id)).toBeUndefined()
+  const {worker_id:freshWorker}=await b2.delegate({agent:'codex',task:'Fresh session stays ask'},switched)
+  expect(b2.store.worker(freshWorker)?.mode).toBe('ask')
+ }finally{
+  await b1.stop()
+  await b2?.stop()
+ }
+})

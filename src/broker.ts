@@ -7,7 +7,7 @@ import {questionSuffix,Store,type WakeLink,type WakeRow} from './db'
 import {acquireBrokerLock,releaseBrokerLock,writeJsonAtomic} from './broker-lock'
 import {compactWake,fallbackWake,workerPreamble} from './preamble'
 import {createWorktree,removeWorktree} from './worktree'
-import type {AgentCatalogEntry,CoordinatorBinding,DelegateInput,DispatchRecord,HandoffInput,HandoffTurn,PermissionMode,QuestionRecord,ReportDoneInput,ToolEvent,ToolUpdate,TranscriptEntry,TrayWorkerSnapshot,WakeRecord,WorkerOutcome,WorkerRecord,WorkerView} from './types'
+import type {AgentCatalogEntry,CoordinatorBinding,DelegateInput,DispatchRecord,HandoffInput,HandoffTurn,NormalizedPermissionMode,PermissionMode,QuestionRecord,ReportDoneInput,ToolEvent,ToolUpdate,TranscriptEntry,TrayWorkerSnapshot,WakeRecord,WorkerOutcome,WorkerRecord,WorkerView} from './types'
 import {normalizePermissionMode,now,rid} from './types'
 import {fileURLToPath} from 'node:url'
 import {AcpWorkerRuntime,commandInput,isAllowOption,permissionOptions,permissionResult,type RuntimeHooks,type RuntimeStartOptions,type SteerResult} from './acp-runtime'
@@ -91,7 +91,7 @@ export class Broker implements RuntimeHooks{
  traySubs=new Map<string,Set<(x:any)=>void>>();winSubs=new Map<string,Set<(x:any)=>void>>()
  ompSubs=new Map<string,Set<(x:any)=>void>>()
  reported=new Set<string>();timers=new Set<ReturnType<typeof setTimeout>>();closed=false
- readonly paneModes=new Map<string,PermissionMode>()
+ readonly paneModes=new Map<string,NormalizedPermissionMode>()
  private dirtyWorkers=new Set<string>()
  private dirtyTrays=new Set<string>()
  private idleTimers=new Map<string,ReturnType<typeof setTimeout>>()
@@ -293,6 +293,7 @@ export class Broker implements RuntimeHooks{
    if(!binding&&this.coordinators.current(pane))throw new RequestError('managed pane requires a coordinator connection',403)
    if(!mode)return json({error:'invalid permission mode'},{status:400})
    this.paneModes.set(pane,mode)
+   if(binding&&!binding.readOnly)this.coordinators.setMode(binding.id,mode)
    return json({ok:true})
   }
   const pm=p.match(/^\/api\/panes\/([^/]+)\/transcript$/)
@@ -710,7 +711,7 @@ export class Broker implements RuntimeHooks{
   }
   const requestedOverride=process.env.TERN_ORCH_WORKER_MODE
   const override=normalizePermissionMode(requestedOverride)
-  const paneMode=binding||!this.coordinators.current(pane)?this.paneModes.get(pane):undefined
+  const paneMode=binding?this.paneModes.get(pane)??this.coordinators.modeOf(binding.id):!this.coordinators.current(pane)?this.paneModes.get(pane):undefined
   const mode=(override===requestedOverride?override:undefined)??normalizePermissionMode(input.mode)??paneMode??'ask'
   const receipt=this.store.db.transaction(()=>{
    const w=this.store.createWorker({id:workerId,name:shortName(input.task,input.name),windowKey,task:input.task,pane,cwd,agent,model,effort:input.effort,mode,status:'queued',worktreePath,worktreeBranch,coordinatorId:binding?.id})
@@ -1295,7 +1296,7 @@ export class Broker implements RuntimeHooks{
   if(workspaceDirectory(cwd)!==cwd)throw new RequestError(`Handoff cancelled: working directory is no longer available: ${cwd}`,409)
   const handoffId=rid('h')
   const launch=[...this.winSubs.get(sourceWindowKey)??[]].at(-1)
-  const mode=normalizePermissionMode(input.mode)??this.paneModes.get(sourcePane)??'ask'
+  const mode=normalizePermissionMode(input.mode)??this.paneModes.get(sourcePane)??(source?this.coordinators.modeOf(source.id):undefined)??'ask'
   let model=input.model
   if(model){
    const models=this.store.agentCatalog(target.id)[0]?.models??[]
@@ -1364,7 +1365,11 @@ export class Broker implements RuntimeHooks{
     targetWindowKey=destination.windowKey
    }else if(this.coordinators.current(targetPane))throw new RequestError('legacy handoff cannot target a managed pane',409)
    this.store.updateHandoffState(handoffId,'verified',{targetPane,targetWindowKey,targetCoordinatorId:destination?.id})
-   if(target.id!=='omp'&&mode&&!this.paneModes.has(targetPane))this.paneModes.set(targetPane,target.id==='copilot'&&mode==='read-only'?'ask':mode)
+   if(target.id!=='omp'&&mode&&!this.paneModes.has(targetPane)){
+    const targetMode=target.id==='copilot'&&mode==='read-only'?'ask':mode
+    this.paneModes.set(targetPane,targetMode)
+    if(destination&&!destination.readOnly)this.coordinators.setMode(destination.id,targetMode)
+   }
    let workersTransferred:string[]=[]
    if(transferWorkers&&sourcePane){
     if(source&&destination){

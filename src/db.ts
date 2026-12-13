@@ -140,7 +140,7 @@ CREATE INDEX IF NOT EXISTS widgets_owner ON widgets(coordinatorId,createdAt);
 CREATE INDEX IF NOT EXISTS widgets_pane ON widgets(pane,createdAt) WHERE coordinatorId IS NULL;
 CREATE TABLE IF NOT EXISTS idempotency_keys(key TEXT PRIMARY KEY,response TEXT,createdAt INTEGER);
 CREATE TABLE IF NOT EXISTS agent_catalog(agentId TEXT PRIMARY KEY,models TEXT,efforts TEXT,modes TEXT,capabilities TEXT,updatedAt INTEGER);
-CREATE TABLE IF NOT EXISTS coordinators(id TEXT PRIMARY KEY,provider TEXT NOT NULL,sessionId TEXT,launchConnection TEXT,cwd TEXT,generation INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS coordinators(id TEXT PRIMARY KEY,provider TEXT NOT NULL,sessionId TEXT,launchConnection TEXT,cwd TEXT,generation INTEGER NOT NULL DEFAULT 0,mode TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS coordinators_session ON coordinators(provider,sessionId) WHERE sessionId IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS coordinators_launch ON coordinators(provider,launchConnection) WHERE launchConnection IS NOT NULL;
 CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY,sourcePane TEXT,sourceWindowKey TEXT,sourceAgent TEXT,targetPane TEXT,targetWindowKey TEXT,targetAgent TEXT,targetModel TEXT,targetEffort TEXT,targetMode TEXT,placement TEXT,cwd TEXT,brief TEXT,nextStep TEXT,transcriptPath TEXT,turnsIncluded INTEGER,turnsOmitted INTEGER,totalTurns INTEGER,workersTransferred TEXT,parentHandoffId TEXT,createdAt INTEGER)`)
@@ -154,7 +154,7 @@ CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY,sourcePane TEXT,sourceWi
     ['handoffs','sourceCoordinatorId','TEXT'],['handoffs','targetCoordinatorId','TEXT'],
     ['handoffs','state','TEXT'],['handoffs','error','TEXT'],
     ['workers','turnEpoch','INTEGER NOT NULL DEFAULT 0'],['dispatches','tokenHash','TEXT'],['dispatches','tokenRevokedAt','INTEGER'],
-    ['wakes','questionId','TEXT'],['wakes','dispatchId','TEXT'],
+    ['wakes','questionId','TEXT'],['wakes','dispatchId','TEXT'],['coordinators','mode','TEXT'],
    ]){
     if(!this.db.query<{name:string},[]>(`PRAGMA table_info(${table})`).all().some(info=>info.name===column)){
      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`)

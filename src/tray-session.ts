@@ -103,6 +103,13 @@ export class TraySession{
   return {binding,syncedMode:sentMode}
  }
 
+ private async syncMode(){
+  const mode=this.mode
+  if(!mode||!this.route.pane)return true
+  const response=await this.request(`/api/panes/${encodeURIComponent(this.route.pane)}/mode`,{mode},true)
+  return !!response?.ok
+ }
+
  start(){this.listening=this.listen()}
 
  private async listen(){
@@ -120,11 +127,11 @@ export class TraySession{
      if(signal.aborted)continue
      if(!attached)throw new Error('waiting for omp coordinator')
      this.accept(attached.binding)
-     if(this.mode&&attached.syncedMode!==this.mode&&!attached.binding.readOnly)
-      await this.request(`/api/panes/${encodeURIComponent(this.route.pane)}/mode`,{mode:this.mode},true)
+     if(this.mode&&attached.syncedMode!==this.mode&&!attached.binding.readOnly&&!(await this.syncMode()))
+      throw new Error('coordinator mode sync failed')
     }else if(this.mode&&this.route.pane){
      if(this.scope.signal.aborted)this.scope=new AbortController()
-     await this.request(`/api/panes/${encodeURIComponent(this.route.pane)}/mode`,{mode:this.mode},true)
+     if(!(await this.syncMode()))throw new Error('pane mode sync failed')
     }
     const query=new URLSearchParams({pane:this.route.pane,windowKey:this.route.windowKey,token:endpoint.token})
     if(this.binding){query.set('connection',this.binding.connection);query.set('generation',String(this.binding.generation))}
@@ -152,7 +159,7 @@ export class TraySession{
          const wasReadOnly=this.readOnly
          this.accept(message.binding)
          if(wasReadOnly&&!this.readOnly&&this.mode&&this.route.pane)
-          void this.request(`/api/panes/${encodeURIComponent(this.route.pane)}/mode`,{mode:this.mode},true)
+          void this.syncMode().then(ok=>{if(!ok)stream.abort()})
         }else if(message.workers)throw new Error('tray binding missing')
        }
        this.event(message)

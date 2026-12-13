@@ -45,7 +45,11 @@ export class SessionRouter{
   const routeChanged=previous?.generation!==binding.generation||previous.windowKey!==binding.windowKey
   if(routeChanged)this.changed(previous,binding)
   else if(previous?.cwd!==binding.cwd)this.b.emitTray(binding.pane)
-  if(input.mode&&!binding.readOnly)this.b.paneModes.set(binding.pane,input.mode)
+  if(!binding.readOnly){
+   const mode=input.mode??this.b.coordinators.modeOf(binding.id)
+   if(input.mode)this.b.coordinators.setMode(binding.id,input.mode)
+   if(mode)this.b.paneModes.set(binding.pane,mode)
+  }
   if(routeChanged&&!binding.readOnly)this.redrive(binding)
   this.targets.get(binding.pane)?.(binding)
   return binding
@@ -148,7 +152,10 @@ export class SessionRouter{
      const existing=this.b.coordinators.current(pane)
      if(existing){
       if(existing.connection!==connection)throw new RouteError('stale coordinator attachment',409)
-      if(mode&&!existing.readOnly)this.b.paneModes.set(existing.pane,mode)
+      if(mode&&!existing.readOnly){
+       this.b.coordinators.setMode(existing.id,mode)
+       this.b.paneModes.set(existing.pane,mode)
+      }
       return Response.json(existing)
      }
     }

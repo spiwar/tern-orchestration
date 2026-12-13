@@ -1,10 +1,10 @@
 import {coordinatorAddressPrefix,type LiveBinding,type Store,type WakeRow} from './db'
 import {workspaceDirectory} from './workspace'
-import {rid,type CoordinatorBinding,type CoordinatorSummary} from './types'
+import {normalizePermissionMode,rid,type CoordinatorBinding,type CoordinatorSummary,type NormalizedPermissionMode} from './types'
 
 type Attachment={pane:string;windowKey:string;connection:string;provider:string;sessionId?:string;cwd?:string;takeover?:boolean}
 type OwnerRequest={pane:string;connection:string;generation?:number}
-type CoordinatorRow={id:string;provider:string;sessionId:string|null;cwd:string|null;generation:number}
+type CoordinatorRow={id:string;provider:string;sessionId:string|null;cwd:string|null;generation:number;mode:string|null}
 type SummaryRow={id:string;provider:string;sessionId:string|null;generation:number;cwd:string|null;activeCount:number;waitingCount:number;interruptedCount:number;unreadCount:number}
 
 const displacedView=2 as const
@@ -200,7 +200,15 @@ export class Coordinators{
   return out.sort((a,b)=>b.generation-a.generation||(a.id<b.id?-1:a.id>b.id?1:0))
  }
 
+ modeOf(id:string):NormalizedPermissionMode|undefined{
+  return normalizePermissionMode(this.coordRow(id)?.mode??undefined)
+ }
+
+ setMode(id:string,mode:NormalizedPermissionMode){
+  this.store.db.run('UPDATE coordinators SET mode=? WHERE id=? AND mode IS NOT ?',[mode,id,mode])
+ }
+
  private coordRow(id:string){
-  return this.store.db.query<CoordinatorRow,[string]>('SELECT id,provider,sessionId,cwd,generation FROM coordinators WHERE id=?').get(id)??undefined
+  return this.store.db.query<CoordinatorRow,[string]>('SELECT id,provider,sessionId,cwd,generation,mode FROM coordinators WHERE id=?').get(id)??undefined
  }
 }
