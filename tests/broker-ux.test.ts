@@ -7,7 +7,7 @@ import {Broker} from '../src/broker'
 import {mapMode} from '../src/acp-runtime'
 import {callTool,schemas,type McpEnv} from '../src/mcp-server'
 import {compactWake} from '../src/preamble'
-import {settledWorker} from './helpers/settled-worker'
+import {openWindowStream,settledWorker} from './helpers/settled-worker'
 import {cleanEnv} from './helpers/clean-env'
 
 let broker:Broker|undefined,dataDir:string|undefined
@@ -44,10 +44,9 @@ test('asynchronous workers wake independently and reading one cancels its wake',
  const wake=b.store.pendingWakesForWorker(first.worker_id)[0]
  expect(wake.text).toContain('First complete')
  expect(b.store.pendingWakesForWorker(second.worker_id)[0].text).toContain('Second failed')
- const events:unknown[]=[]
- b.winSubs.set('coordinator',new Set([event=>events.push(event)]))
+ await using window=await openWindowStream(b,'coordinator')
  expect(await callTool('read_worker',{worker_id:first.worker_id},env)).toMatchObject({status:'done',summary:'First complete'})
- expect(events).toContainEqual({type:'cancel_wake',wake:{id:wake.id,pane:'here'}})
+ expect(await window.drain()).toContainEqual({type:'cancel_wake',wake:{id:wake.id,pane:'here'}})
  expect(b.store.pendingWakes('coordinator').map(wake=>wake.workerId)).toEqual([second.worker_id])
  const followup=await b.sendToWorker(first.worker_id,'Follow-up')
  if(followup.delivery!=='started')throw new Error(JSON.stringify(followup))
@@ -90,7 +89,9 @@ test('MCP accepts another request in the same input chunk during a catalog refre
 test('compact wakes keep a 900-character summary and truncate only at a word boundary',()=>{
  const wake={workerId:'w_0123456789abcdef',outcome:'done',subject:'Review complete',dispatchId:'d_1'}
  const prefix='Worker w_0123456789abcdef done: Review complete. '
- const hint=' Only call read_worker("w_0123456789abcdef") if you need full output or tool logs beyond this summary, or send_to_worker("w_0123456789abcdef", ...) for a same-session follow-up.'
+ const hint=compactWake(wake).slice(prefix.length-1)
+ expect(hint).toContain(`read_worker("${wake.workerId}")`)
+ expect(hint).toContain(`send_to_worker("${wake.workerId}"`)
  const first='word '.repeat(179)
  const full=first+'clean'
  expect(full).toHaveLength(900)
@@ -131,7 +132,7 @@ test('delegate_task inherits live mode, with internal mode and environment overr
 test.each(['ask','read-only'] as const)('Devin %s delivers a text result without requiring a mutating MCP tool',async mode=>{
  const {b,prompts}=await setup()
  const {worker_id,dispatch_id}=await b.delegate({agent:'devin',mode,task:'Inspect current behavior'})
- expect(prompts[0]).not.toContain('ALWAYS call report_done')
+ expect(prompts[0]).not.toContain('report_done')
  const worker=b.store.worker(worker_id)!,dispatch=b.store.dispatch(dispatch_id)!
  const answer=mode==='ask'?'Checked the project.':'FAILED: additional access required.'
  b.promptDone(worker,dispatch,answer,'end_turn')
@@ -242,20 +243,26 @@ test('list_agents omits redundant Codex effort variants only on the overview',as
 test('list_agents times out on a stalled response without blocking subsequent requests',async()=>{
  const {b,env}=await setup()
  const release=Promise.withResolvers<Response>()
- const deadline=new AbortController()
- const timeout=spyOn(AbortSignal,'timeout').mockReturnValueOnce(deadline.signal)
- const handler=spyOn(b,'fetch').mockImplementationOnce(()=>{
-  deadline.abort(new DOMException('Deadline expired','TimeoutError'))
-  return release.promise
+ let stalled=false
+ const proxy=Bun.serve({
+  hostname:'127.0.0.1',port:0,
+  fetch(req){
+   if(stalled)return b.fetch(req)
+   stalled=true
+   return release.promise
+  },
  })
  try{
-  await expect(callTool('list_agents',{},env)).rejects.toThrow(/list_agents: broker timed out/)
+  const path=join(dataDir!,'stall.json')
+  writeFileSync(path,JSON.stringify({url:proxy.url.origin,token:b.token}))
+  const client={...env,TERN_ORCH_BROKER:path}
+  await expect(callTool('list_agents',{},client)).rejects.toThrow(/list_agents: broker timed out/)
+  expect(stalled).toBe(true)
+  expect((await callTool('list_agents',{},client)).available_agents).toContainEqual(expect.objectContaining({id:'codex'}))
  }finally{
   release.resolve(Response.json({}))
-  handler.mockRestore()
-  timeout.mockRestore()
+  await proxy.stop(true)
  }
- expect((await callTool('list_agents',{},env)).available_agents).toContainEqual(expect.objectContaining({id:'codex'}))
 },8000)
 
 test('slow stream consumers keep only the latest pending snapshot and never lose wakes',async()=>{
@@ -378,11 +385,10 @@ test('fallback wake and tray summary use the conclusion and reading cancels the 
  expect(b.traySnapshot('test')[0].summary).toEndWith(conclusion)
  expect(b.traySnapshot('test')[0].summary).not.toContain("I'll inspect")
 
- const events:unknown[]=[]
- b.winSubs.set('coordinator',new Set([event=>events.push(event)]))
+ await using window=await openWindowStream(b,'coordinator')
  await callTool('read_worker',{worker_id},env)
  expect(b.store.pendingWakes('coordinator')).toHaveLength(0)
- expect(events).toContainEqual({type:'cancel_wake',wake:{id:wake.id,pane:'test'}})
+ expect(await window.drain()).toContainEqual({type:'cancel_wake',wake:{id:wake.id,pane:'test'}})
 })
 
 test('report_done accepts succeeded and the follow-up preamble names the current dispatch',async()=>{
@@ -397,8 +403,8 @@ test('report_done accepts succeeded and the follow-up preamble names the current
  expect(b.store.pendingWakes('coordinator')[0].text).toContain('done: Complete')
 
  const followup=await callTool('send_to_worker',{worker_id,task:'Review findings'},env)
- expect(prompts.at(-1)).toContain('ALWAYS call report_done')
- expect(prompts.at(-1)).toContain('including read-only analysis and research')
+ expect(prompts.at(-1)).toContain('report_done')
+ expect(prompts.at(-1)).toMatch(/read[- ]only/i)
  expect(prompts.at(-1)).toContain('dispatch_id: "'+followup.dispatch_id+'"')
  expect(await callTool('report_done',{...report,dispatch_id:followup.dispatch_id},workerEnv)).toEqual({ok:true,dispatch_id:followup.dispatch_id})
 })

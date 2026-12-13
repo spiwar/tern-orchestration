@@ -12,6 +12,7 @@ import type {QueuedWorkerMessage,WorkerRecord} from '../src/types'
 
 class ControlledRuntime extends AcpWorkerRuntime{
  prompts:{text:string;sessionId:string;resolve:()=>void;reject:()=>void}[]=[]
+ promptDispatch?:string
  activePrompts=0
  maxActivePrompts=0
  cancels:{method:string;params:{sessionId:string}}[]=[]
@@ -26,7 +27,8 @@ class ControlledRuntime extends AcpWorkerRuntime{
     const {sessionId}=params,text=params.prompt[0].text
     const result=Promise.withResolvers<{stopReason:string}>()
     this.prompts.push({text,sessionId,resolve:()=>result.resolve({stopReason:'end_turn'}),reject:()=>result.reject(new Error('-32600 Turn ended'))})
-    if(!text.startsWith('You are worker '))return result.promise
+    if(this.activePrompts>0&&this.promptDispatch===this.currentDispatch)return result.promise
+    this.promptDispatch=this.currentDispatch
     this.activePrompts++
     this.maxActivePrompts=Math.max(this.maxActivePrompts,this.activePrompts)
     return result.promise.finally(()=>this.activePrompts--)
@@ -293,7 +295,7 @@ test('restart stops abandoned dispatches and drops unanswerable questions withou
  const {b,dataDir,worker_id,dispatch_id}=await setup()
  b.output(worker_id,dispatch_id,'message','saved before restart')
  void b.askCoordinator(worker_id,dispatch_id,'Proceed?')
- const question=b.store.db.query<{id:string},[]>('SELECT id FROM questions').get()!
+ const question=b.store.pendingQuestionsForWorker(worker_id)[0]
  await b.stop()
  broker=undefined
  const restarted=await start(dataDir)

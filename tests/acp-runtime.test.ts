@@ -228,15 +228,14 @@ test('read-only runtime approves titleless report_done permission and sends only
  const b=await setup('report-permission')
  const r=await b.delegate({task:'Report completion',pane:'p',window_key:'win',mode:'read-only'})
  expect(await settledWorker(b,r.dispatch_id)).toMatchObject({status:'done',summary:'Finished prompt 1.'})
- expect(b.store.db.query('SELECT * FROM questions').all()).toHaveLength(0)
+ expect(b.store.pendingQuestionsForWorker(r.worker_id)).toHaveLength(0)
  expect(b.store.pendingWakes('win')).toMatchObject([{kind:'wake_coordinator',text:expect.stringContaining('Finished prompt 1.')}])
 })
 
 test('read-only runtime recovers the title of a workspace permission for the coordinator',async()=>{
  const b=await setup('write-permission')
  const r=await b.delegate({task:'Check a file write',pane:'p',window_key:'win',mode:'read-only'})
- const questions=b.store.db.query<{id:string;question:string},[]>("SELECT id, question FROM questions WHERE status = 'pending'")
- const question=await waitFor(()=>questions.get()??undefined)
+ const question=await waitFor(()=>b.store.pendingQuestionsForWorker(r.worker_id)[0])
  expect(question.question).toBe('Permission requested: Write foo.txt')
  expect(b.store.pendingWakes('win')[0]?.text).toContain(question.question)
  b.replyToWorker(question.id,'deny')
@@ -476,6 +475,23 @@ test('full-access auto-approval selects allow_once before broader allow options'
   await start()
   expect(runtime.output).toBe('once')
  }finally{await runtime.stop()}
+})
+
+test('the ACP client skips stdout banners and warnings before JSON-RPC replies',async()=>{
+ const script=`
+console.log('Starting ACP adapter')
+for await(const line of console){
+ const {id,method}=JSON.parse(line)
+ console.log('Warning: experimental adapter')
+ console.log(JSON.stringify({jsonrpc:'2.0',id,result:{method}}))
+}
+`
+ const client=new AcpClient([process.execPath,'-e',script],process.cwd())
+ try{
+  for(const method of ['initialize','session/new']){
+   await expect(client.request(method,{},{timeoutMs:2000})).resolves.toEqual({method})
+  }
+ }finally{await client.stop()}
 })
 
 test('the ACP client dispatches a final stdout frame without a trailing newline',async()=>{

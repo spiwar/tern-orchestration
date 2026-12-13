@@ -1,3 +1,4 @@
+import {openWindowStream} from './helpers/settled-worker'
 import {afterEach,expect,test} from 'bun:test'
 import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
@@ -411,8 +412,7 @@ test('legacy history stays out of the idle widget and can be attached without a 
  expect(widgetSnapshot(b)).toEqual({workers:[],coordinators:[],recoverable:[],bindings:[],recent:[]})
  expect(b.store.getQuestion(q.id)?.status).toBe('cancelled')
  const focus=b.attachCoordinator({...binding('focus','Focus'),windowKey:''})
- const wakes:string[]=[]
- b.winSubs.set(focus.windowKey,new Set([event=>{if(event.type==='wake_coordinator')wakes.push(event.wake.id)}]))
+ await using window=await openWindowStream(b,focus.windowKey)
  const list={...scope(focus),legacyHistory:true}
  const first=await (await post(b,'inspect',list)).json()
  const last=await (await post(b,'inspect',{...list,offset:first.nextOffset})).json()
@@ -430,7 +430,7 @@ test('legacy history stays out of the idle widget and can be attached without a 
  expect(b.store.pendingWakesForWorker('old-0').map(w=>w.id)).toEqual([otherReport.id])
  expect(b.store.db.query('SELECT status,text,deliveredAt FROM wakes WHERE id=?').get(report.id))
   .toEqual({status:'delivered',text:report.text,deliveredAt:expect.any(Number)})
- expect(wakes).toEqual([])
+ expect((await window.drain()).filter(event=>event.type==='wake_coordinator').map(event=>event.wake.id)).toEqual([])
  expect(b.store.dispatchesFor(saved.id).map(d=>d.id)).toEqual([completed.id])
  expect(turns).toEqual([])
  expect(await (await post(b,'inspect',{...scope(focus,focus,focus),workerId:saved.id})).json()).toMatchObject({ok:true,summary})
@@ -451,10 +451,9 @@ test('legacy history attach transfers question mail without replaying an old rep
  b=await setup()
  const focus=b.attachCoordinator(binding('focus','Focus'))
  const source=b.coordinators.byId(`legacy-worker:${worker.id}`)!
- const wakes:string[]=[]
- b.winSubs.set(focus.windowKey,new Set([event=>{if(event.type==='wake_coordinator')wakes.push(event.wake.id)}]))
+ await using window=await openWindowStream(b,focus.windowKey)
  expect((await post(b,'attach',{...scope(focus,source,focus),workerId:worker.id})).ok).toBe(true)
- expect(wakes).toEqual([question.id])
+ expect((await window.drain()).filter(event=>event.type==='wake_coordinator').map(event=>event.wake.id)).toEqual([question.id])
  expect(b.store.pendingWakesForCoordinator(focus.id).map(w=>w.id)).toEqual([question.id])
  expect(b.store.getQuestion(q.id)?.status).toBe('pending')
 })

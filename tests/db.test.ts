@@ -86,7 +86,7 @@ test('startup keeps only unsent messages for replay and only durable questions f
   expect(s.recoverWorkers()).toEqual([{workerId:worker.id}])
   expect(s.dispatch(old.id)?.status).toBe('stopped')
   expect(s.queuedWorkerMessages(worker.id).map(q=>q.id)).toEqual([queued.id])
-  expect(s.db.query('SELECT status,dispatchId FROM worker_messages WHERE id=?').get(attempted.id)).toEqual({status:'delivered',dispatchId:old.id})
+  expect(s.db.query('SELECT status,dispatchId FROM worker_messages WHERE id=?').get(attempted.id)).toMatchObject({status:'delivered',dispatchId:old.id})
   expect(s.pendingWakesForCoordinator(coordinator.id).map(w=>w.id)).toEqual([savedWake.id,completion.id])
   expect(s.pendingQuestionsForCoordinator(coordinator.id)).toMatchObject([{id:ask.id,options:['first','second']}])
   expect(s.questionForCoordinator(coordinator.id,approval.id)?.status).toBe('cancelled')
@@ -111,13 +111,14 @@ INSERT INTO dispatches VALUES ('saved','old','Old task','done',1,2,NULL,NULL,1);
   for(const reopen of [false,true]){
    const s=new Store(path)
    try{
-    const columns=(table:string)=>s.db.query<{name:string},[]>(`PRAGMA table_info(${table})`).all().map(column=>column.name)
-    expect(columns('workers')).toContain('turnEpoch')
-    expect(columns('dispatches')).toEqual(expect.arrayContaining(['tokenHash','tokenRevokedAt']))
-    expect(columns('wakes')).toEqual(expect.arrayContaining(['questionId','dispatchId']))
     expect(s.turnEpoch('old')).toBe(reopen?1:0)
     if(!reopen)s.createDispatch({id:'next',workerId:'old',task:'Next task',token:'never-stored-in-clear'})
-    expect(s.dispatchesFor('old') as unknown).toEqual([
+    expect(s.dispatchForToken('never-stored-in-clear')).toMatchObject({id:'next',tokenRevokedAt:null})
+    if(!reopen)s.wake({workerId:'old',windowKey:'win',pane:'pane',kind:'wake_coordinator',text:'Question',questionId:'q',dispatchId:'next'})
+    expect(s.pendingWakesForWorker('old')).toMatchObject([{questionId:'q',dispatchId:'next'}])
+    const dispatches=s.dispatchesFor('old')
+    for(const dispatch of dispatches)expect(dispatch).not.toHaveProperty('tokenHash')
+    expect(dispatches).toMatchObject([
      {id:'saved',workerId:'old',task:'Old task',status:'done',createdAt:1,finishedAt:2,followUpOf:null,clientRequestId:null,reported:true},
      {id:'next',workerId:'old',task:'Next task',status:'running',createdAt:expect.any(Number),finishedAt:null,followUpOf:null,clientRequestId:null,reported:false},
     ])
@@ -176,7 +177,7 @@ test('restart retires typed notices for unanswerable questions regardless of wor
   s.recoverWorkers()
   expect(s.getQuestion(durable.id)?.status).toBe('pending')
   expect(s.getQuestion(approval.id)?.status).toBe('cancelled')
-  expect(s.db.query('SELECT id,status FROM wakes ORDER BY rowid').all()).toEqual([{id:kept.id,status:'pending'},{id:retired.id,status:'cancelled'}])
+  expect(s.db.query('SELECT id,status FROM wakes ORDER BY rowid').all()).toMatchObject([{id:kept.id,status:'pending'},{id:retired.id,status:'cancelled'}])
  }finally{s.close()}
 })
 

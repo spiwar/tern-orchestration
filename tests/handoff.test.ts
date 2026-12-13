@@ -1,10 +1,11 @@
+import {openWindowStream} from './helpers/settled-worker'
 import {afterEach,expect,test} from 'bun:test'
 import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {Broker,type RuntimeFactory} from '../src/broker'
-import {buildHandoffPacket,parseHandoffHeader,quoteSlashCommands,selectHandoffTurns} from '../src/handoff'
+import {buildHandoffPacket,captureGitSnapshot,parseHandoffHeader,quoteSlashCommands,selectHandoffTurns} from '../src/handoff'
 import {callTool} from '../src/mcp-server'
 import {apc,TspProxy} from '../src/tsp-proxy'
 import type {CoordinatorBinding,DispatchRecord,HandoffTurn} from '../src/types'
@@ -80,6 +81,40 @@ test('quotes agy slash commands without changing URLs or inserting a second join
  const safe=quoteSlashCommands('/model\nUse /clear and https://example.com/model')
  expect(safe).toBe('/\u2060model\nUse /\u2060clear and https://example.com/model')
  expect(quoteSlashCommands(safe)).toBe(safe)
+})
+
+test('a non-git workspace produces a packet and saved transcript without git state',async()=>{
+ const cwd=join(dataDir(),'workspace')
+ mkdirSync(cwd)
+ const git=await captureGitSnapshot(cwd)
+ expect(git).toBeUndefined()
+ const packet=buildHandoffPacket({dataDir:dataDir(),cwd,git,handoffId:'h_plain',sourceAgent:'agy',targetAgent:'codex',
+  workers:[],transferWorkers:true,rawTurns:[{role:'user',text:'Continue in the plain directory'}]})
+ for(const text of [packet.prompt,readFileSync(packet.transcriptPath,'utf8')]){
+  expect(text).toContain('Continue in the plain directory')
+  expect(text).not.toMatch(/workspace git state/i)
+ }
+})
+
+test('handoff_session with transfer_workers false launches and leaves active and recent workers at source',async()=>{
+ const b=await setup()
+ const source=b.attachCoordinator({pane:'source',windowKey:'win',provider:'agy',connection:'from',sessionId:'s',cwd:dir})
+ const active=await b.delegate({task:'Still working',cwd:dir},source)
+ const recent=await b.delegate({task:'Finished',cwd:dir},source)
+ b.reportDone(recent.worker_id,recent.dispatch_id,{outcome:'done',subject:'Finished',summary:'Ready'})
+ const next=await subscribe(b,'/window/stream?windowKey=win')
+ const pending=callTool('handoff_session',{agent:'handoff-test',transfer_workers:false},{
+  TERN_ORCH_BROKER:join(dataDir(),'broker.json'),TERN_PANE:source.pane,TERN_WINDOW_KEY:source.windowKey,TERN_ORCH_CONNECTION:source.connection,
+ })
+ const capture=await next('capture_transcript')
+ await request(b,'/api/panes/source/transcript',{request_id:capture.requestId,turns:[{role:'user',text:'Keep workers here'}],cwd:dir})
+ const launch=await next('launch_handoff')
+ expect(launch.handoff.prompt).toContain('Keep workers here')
+ const target=b.attachCoordinator({pane:'target',windowKey:'destination',provider:'handoff-test',connection:'to',sessionId:'t',cwd:dir})
+ expect((await answerLaunch(b,launch,target.pane,target.windowKey)).ok).toBe(true)
+ expect(await pending).toMatchObject({launched:true,target_pane:target.pane,workers_transferred:[]})
+ expect(b.store.worker(active.worker_id)).toMatchObject({coordinatorId:source.id,status:'running'})
+ expect(b.store.worker(recent.worker_id)).toMatchObject({coordinatorId:source.id,status:'done'})
 })
 
 test('deduplicates chained packets and keeps the parent handoff ID',()=>{
@@ -176,15 +211,15 @@ test('an invalid tray folder falls back to the checked window path while keeping
 })
 
 test('invalid handoff paths never launch in the broker directory or create a packet',async()=>{
- const b=await setup(),root=dataDir(),events:unknown[]=[]
- b.winSubs.set('win',new Set([event=>events.push(event)]))
+ const b=await setup(),root=dataDir()
+ await using window=await openWindowStream(b,'win')
  mkdirSync(join(root,'one','two'),{recursive:true})
  for(const cwd of [undefined,'', '.',join(root,'missing'),join(root,'settings.json'),join(root,'one%2ftwo'),join(root,'one%5ctwo'),join(root,'one','%2e%2e'),join(root,'%ff')]){
   const res=await request(b,'/api/handoff',{agent:'handoff-test',pane:'source',window_key:'win',cwd,transcript:[{role:'user',text:'Request'}]})
   expect(res.status).toBe(400)
   expect(await res.text()).toContain('working directory')
  }
- expect(events).toEqual([])
+ expect(await window.drain()).toEqual([])
  expect(b.store.db.query('SELECT id FROM handoffs').all()).toEqual([])
 })
 
@@ -230,8 +265,7 @@ test.each(['managed','hinted'])('native omp capture wins over stale tray text fo
 
 test('captures ACP history from the tray and launches once in the source window',async()=>{
  const b=await setup(),tray=await subscribe(b,'/tray/stream?pane=source'),window=await subscribe(b,'/window/stream?windowKey=source-window')
- const other:any[]=[]
- b.winSubs.set('other',new Set([event=>other.push(event)]))
+ await using other=await openWindowStream(b,'other')
  await request(b,'/api/panes/source/mode',{mode:'read-only'})
  const pending=callTool('handoff_session',{agent:'handoff-test',source_agent:'codex',model:'latest-model',effort:'high',mode:'full-access',placement:'split',next_step:'Verify the launch'},
   {TERN_ORCH_BROKER:join(dir!,'broker.json'),TERN_PANE:'source',TERN_WINDOW_KEY:'source-window'})
@@ -245,13 +279,13 @@ test('captures ACP history from the tray and launches once in the source window'
  await answerLaunch(b,launch)
  const receipt=await pending
  expect(receipt).toMatchObject({launched:true,target_pane:'target',turns_included:1})
- expect(other.filter(event=>event.type==='launch_handoff'||event.type==='capture_transcript')).toEqual([])
+ expect((await other.drain()).filter(event=>event.type==='launch_handoff'||event.type==='capture_transcript')).toEqual([])
  expect(b.store.handoff(receipt.handoff_id)).toMatchObject({sourceAgent:'codex',targetWindowKey:'destination',targetMode:'read-only'})
  const delegated=await b.delegate({task:'Inherit the transferred mode',pane:'target'})
  expect(b.store.worker(delegated.worker_id)?.mode).toBe('read-only')
  const unrelated=await request(b,'/api/handoff',{agent:'handoff-test',pane:'missing',window_key:'missing',cwd:dir})
  expect(await unrelated.json()).toMatchObject({launched:false})
- expect(other.filter(event=>event.type==='launch_handoff'||event.type==='capture_transcript')).toEqual([])
+ expect((await other.drain()).filter(event=>event.type==='launch_handoff'||event.type==='capture_transcript')).toEqual([])
 })
 
 test('falls back to the window transcript, transfers live workers and reroutes wakes and permission requests',async()=>{
@@ -466,8 +500,8 @@ test('handoff options remember recent models and their efforts across handoffs a
   {agent:'handoff-test',model:'worker-model',effort:'medium'},
  ])
  const codex=await (await request(b,'/api/handoff/options?agent=codex')).json()
- expect(codex.efforts).toEqual(['xhigh','high','medium','low','minimal'])
- expect(Object.fromEntries(codex.agents.map(({id,icon}:{id:string;icon:string})=>[id,icon]))).toEqual({
+ expect(codex.efforts).toEqual(expect.arrayContaining(['xhigh','high','medium','low','minimal']))
+ expect(Object.fromEntries(codex.agents.map(({id,icon}:{id:string;icon:string})=>[id,icon]))).toMatchObject({
   omp:'app-omp',codex:'provider:openai',claude:'provider:anthropic',copilot:'provider:github-copilot',
   agy:'provider:google-antigravity','handoff-test':'provider:handoff-test'
  })

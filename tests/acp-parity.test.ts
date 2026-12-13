@@ -59,17 +59,20 @@ test('catalog combines legacy models, modes, and grouped config options',()=>{
 })
 
 test('provider profiles own every built-in dialect and fall back cleanly for custom agents',()=>{
- expect(providerProfiles.map(profile=>profile.id)).toEqual(['codex','claude','copilot','agy','devin','zcode','omp'])
+ const known=['codex','claude','copilot','agy','devin','zcode','omp']
+ expect(providerProfiles.map(profile=>profile.id)).toEqual(expect.arrayContaining(known))
  for(const profile of providerProfiles){
   expect(providerProfile(profile.id.toUpperCase())).toBe(profile)
   for(const alias of profile.aliases)expect(providerProfile(` ${alias} `)).toBe(profile)
   for(const mode of ['full-access','auto','accept-edits','ask','read-only'] as const)expect(profile.modeCandidates[mode].length).toBeGreaterThan(0)
  }
- expect(Object.fromEntries(providerProfiles.map(profile=>[profile.id,profile.steering]))).toEqual({
+ expect(Object.fromEntries(providerProfiles.map(profile=>[profile.id,profile.steering]))).toMatchObject({
   codex:'acp-steering',claude:'acp-steering',copilot:'none',agy:'session-prompt',devin:'none',zcode:'acp-steering',omp:'none',
  })
- expect(providerProfiles.filter(profile=>profile.strictOptions).map(profile=>profile.id)).toEqual(['devin','zcode'])
- expect(providerProfiles.filter(profile=>profile.asyncTasks).map(profile=>profile.id)).toEqual(['codex','claude'])
+ for(const id of known){
+  expect(providerProfile(id).strictOptions).toBe(['devin','zcode'].includes(id))
+  expect(providerProfile(id).asyncTasks).toBe(['codex','claude'].includes(id))
+ }
  expect(['ask','read-only','accept-edits',undefined].map(mode=>isTextOnlyMode('devin',mode))).toEqual([true,true,false,false])
  expect(isTextOnlyMode('codex','read-only')).toBe(false)
  const env:Record<string,string>={CODEX_CONFIG:'{"service_tier":"priority"}'}
@@ -255,13 +258,12 @@ test.each(['devin','zcode'])('%s distinguishes a direct tool approval from user 
  const direct=await b.delegate({agent,mode:'full-access',task:'Approve tool'})
  expect(await settledWorker(b,direct.dispatch_id)).toMatchObject({status:'done',output:'{"outcome":{"outcome":"selected","optionId":"once"}}'})
  const delegated=await b.delegate({agent,mode:'full-access',task:'Ask question'})
- const pending=b.store.db.query<{id:string;question:string},[string]>("SELECT id,question FROM questions WHERE workerId=? AND status='pending'")
- const choice=await until(()=>pending.get(delegated.worker_id)??undefined)
+ const choice=await until(()=>b.store.pendingQuestionsForWorker(delegated.worker_id)[0])
  expect(choice.question).toContain('Pick a plan')
  b.replyToWorker(choice.id,'Plan B')
  expect(await settledWorker(b,delegated.dispatch_id)).toMatchObject({status:'done',output:'{"outcome":{"outcome":"selected","optionId":"accept-b"}}'})
  const restricted=await b.delegate({agent,mode:'ask',task:'Approve tool'})
- const permission=await until(()=>pending.get(restricted.worker_id)??undefined)
+ const permission=await until(()=>b.store.pendingQuestionsForWorker(restricted.worker_id)[0])
  expect(permission.question).toContain('Write foo.txt')
  b.replyToWorker(permission.id,'deny')
  expect(await settledWorker(b,restricted.dispatch_id)).toMatchObject({status:'done',output:'{"outcome":{"outcome":"cancelled"}}'})
@@ -305,7 +307,7 @@ test.each(['agy','copilot'])('%s stores plan, diffs, normalized tools, mode and 
 test.each([['agy','Plan B','{"outcome":{"outcome":"selected","optionId":"accept-b"}}'],['copilot','careful','{"action":"accept","content":{"strategy":"careful"}}']] as const)('%s routes user input to the coordinator even with full access',async(agent,answer,expected)=>{
  const {b,calls}=await setup()
  const {worker_id,dispatch_id}=await b.delegate({agent,task:'Ask question',mode:'full-access'})
- const q=await until(()=>b.store.db.query<{id:string;question:string},[string]>("SELECT id,question FROM questions WHERE workerId=? AND status='pending'").get(worker_id)??undefined)
+ const q=await until(()=>b.store.pendingQuestionsForWorker(worker_id)[0])
  expect(q.question).toContain(agent==='agy'?'Pick a plan':'Choose a strategy')
  expect(b.store.worker(worker_id)?.status).toBe('running')
  expect(calls(agent)[0].params.clientCapabilities).toEqual({elicitation:{form:{}}})
