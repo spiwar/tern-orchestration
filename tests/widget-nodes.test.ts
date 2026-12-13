@@ -12,20 +12,23 @@ const doc=widget('doc',{id:'notes',spec:{text:'Notes 📝'}})
 const capable=new Set(['web','doc'])
 const limited=new Set(['md','text'])
 
-test('HTML card has a compact header, browser action and bounded live web content',()=>{
+test('HTML card has a clean header, full-width inline web when enabled and compact browser card on Windows auto',()=>{
  for(const [height,h] of [[undefined,360],[60,120],[250,250],[600,500]] as const){
-  const card=widgetNode({...html,height},capable)
+  const card=widgetNode({...html,height},capable,true)
   expect(card).toMatchObject({id:base,k:'card',p:{role:'orch.widget'}})
   expect(card.c![0]).toMatchObject({k:'row',c:[
-   {k:'text',p:{text:'Preview'}},{k:'text',p:{text:'Recent data'}},
+   {k:'text',p:{text:'Preview',grow:1}},
    {k:'button',p:{text:'Open beside',actions:{click:'widget.open=demo'}}},
   ]})
-  expect(card.c![1]).toEqual({id:base+'.web',k:'web',p:{url,title:'Preview',h}})
+  expect(card.c![1]).toMatchObject({k:'text',p:{text:'Recent data',tone:'muted'}})
+  expect(card.c![2]).toEqual({id:base+'.web',k:'web',p:{url,title:'Preview',w:'100%',h}})
  }
- expect(widgetBodyNode(html)?.k).toBe('web')
+ expect(widgetBodyNode(html,undefined,true)?.k).toBe('web')
+ expect(widgetBodyNode(html,undefined,false)).toBeUndefined()
+ expect(widgetBodyNode({...html,placement:'inline'},undefined,false)).toEqual({id:base+'.web',k:'web',p:{url,title:'Preview',w:'100%',h:360}})
  expect(widgetInlineSupported('html',limited)).toBe(false)
- for(const card of [widgetNode(html,limited),widgetNode({...html,placement:'side'}),widgetNode(widget('html'))]){
-  expect(card.c).toHaveLength(1)
+ for(const card of [widgetNode(html,limited,true),widgetNode(html,capable,false),widgetNode({...html,placement:'side'},capable,true),widgetNode(widget('html'),capable,true)]){
+  expect(card.c).toHaveLength(2)
   expect(card.c![0].c!.at(-1)).toMatchObject({k:'button',p:{text:'Open in Browser',actions:{click:'widget.open=demo'}}})
   expect(JSON.stringify(card)).not.toContain(url)
  }
@@ -35,7 +38,7 @@ test('documents honor editing settings, preserve comments and fall back to Markd
  const defaults={text:'Notes 📝',comment:true,edit:true,comments:[],label:'Preview'}
  expect(widgetBodyNode(doc)).toEqual({id:'orch.widget.notes.body',k:'doc',p:defaults})
  const spec={...doc.spec,edit:false,comment:false,comments:[{text:'Review'}]}
- expect(widgetNode({...doc,spec},capable).c![1]).toMatchObject({k:'doc',p:spec})
+ expect(widgetNode({...doc,spec},capable).c![2]).toMatchObject({k:'doc',p:spec})
  const fallback=widgetNode({...doc,summary:undefined},limited)
  expect(fallback.c![0].c).toHaveLength(2)
  expect(fallback.c![0].c![1].p.text).toBe('Open beside')
@@ -46,25 +49,25 @@ test('documents honor editing settings, preserve comments and fall back to Markd
 test('native chart, table and media props pass through, stats take only items',()=>{
  for(const kind of ['heatmap','bars','spark','line','area','donut','scatter']){
   const spec=kind==='scatter'?{kind,points:[[1,2]],frontier:true}:{kind,values:[1,2]}
-  expect(widgetNode(widget('chart',{spec})).c![1]).toEqual({id:base+'.body',k:'chart',p:spec})
+  expect(widgetNode(widget('chart',{spec})).c![2]).toEqual({id:base+'.body',k:'chart',p:spec})
  }
  for(const [kind,spec] of [['table',{cols:['Name'],rows:[['A']]}],['media',{path:'demo.mp4'}]] as const){
-  expect(widgetNode(widget(kind,{spec})).c![1]).toEqual({id:base+'.body',k:kind,p:spec})
+  expect(widgetNode(widget(kind,{spec})).c![2]).toEqual({id:base+'.body',k:kind,p:spec})
  }
  const items=[{label:'Total',value:'5'}]
- expect(widgetNode(widget('stats',{spec:{items,ignored:1}})).c![1]).toEqual({id:base+'.body',k:'stats',p:{items}})
+ expect(widgetNode(widget('stats',{spec:{items,ignored:1}})).c![2]).toEqual({id:base+'.body',k:'stats',p:{items}})
  expect(widgetBodyNode(widget('stats'))?.p.items).toEqual([])
 })
 
 test('carousel slides and custom view descendants have deterministic local ids and safe node kinds',()=>{
  const slide={id:'dock',k:'text',p:{text:'A'}}
  const slides=[slide,{k:'text',p:{text:'B'}}]
- const carousel=widgetNode(widget('carousel',{spec:{slides}})).c![1]
+ const carousel=widgetNode(widget('carousel',{spec:{slides}})).c![2]
  expect(carousel).toMatchObject({id:base+'.body',k:'carousel',p:{variant:'peek',index:0}})
  expect(carousel.c!.map(node=>node.id)).toEqual([base+'.slide.0',base+'.slide.1'])
  expect(slide.id).toBe('dock')
  const spec={k:'col',c:[slide,null,{k:'row',c:[{k:'button',p:{actions:{click:'run'}}}]},{k:'web'},{k:'invalid'}]}
- const view=widgetNode(widget('view',{spec})).c![1]
+ const view=widgetNode(widget('view',{spec})).c![2]
  expect(view).toEqual({id:base+'.v',k:'col',p:{},c:[
   {...slide,id:base+'.v.0'},
   {id:base+'.v.2',k:'row',p:{},c:[{id:base+'.v.2.0',k:'button',p:{actions:{click:'run'}}}]},

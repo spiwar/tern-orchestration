@@ -183,9 +183,9 @@ test('events require widget capability or owning coordinator and route compact w
  const b=await setup(),owner=attach(b),other=attach(b,'other','other')
  const win=await subscribe(b,'/window/stream?windowKey=win')
  await win()
- const id=b.createWidget(html,owner).widget_id,token=b.store.getWidget(id)!.actionToken!
+ const id=b.createWidget({...html,placement:'inline'},owner).widget_id,token=b.store.getWidget(id)!.actionToken!
  const path='/api/widgets/'+id+'/event',vote={event:'vote',data:{count:3}}
- const another=b.createWidget(html,other).widget_id
+ const another=b.createWidget({...html,placement:'inline'},other).widget_id
  const rejected:Record<string,string>[]=[{},{'x-tern-widget-token':'wrong'},{'x-tern-widget-token':b.store.getWidget(another)!.actionToken!},auth(b,other),auth(b),{authorization:'Bearer '+b.hostToken}]
  for(const headers of rejected){
   expect((await request(b,path,headers,vote)).ok).toBeFalse()

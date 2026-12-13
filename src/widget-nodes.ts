@@ -51,7 +51,7 @@ function viewBuilder(supportedKinds?:ReadonlySet<string>){
  return build
 }
 
-export function widgetBodyNode(widget:WidgetSpec,supportedKinds?:ReadonlySet<string>):WidgetNode|undefined{
+export function widgetBodyNode(widget:WidgetSpec,supportedKinds?:ReadonlySet<string>,inlineWeb=process.platform!=='win32'):WidgetNode|undefined{
  const base='orch.widget.'+widget.id,id=base+'.body'
  const {kind,spec={},title}=widget
  const supported=widgetInlineSupported(kind,supportedKinds)
@@ -63,8 +63,8 @@ export function widgetBodyNode(widget:WidgetSpec,supportedKinds?:ReadonlySet<str
  if(!supported)return
  switch(kind){
   case 'html':
-   if(widget.url&&widget.placement!=='side')return {id:base+'.web',k:'web',p:{
-    url:widget.url,title,h:Math.max(120,Math.min(500,widget.height??360)),
+   if(widget.url&&(widget.placement==='inline'||(widget.placement==='auto'&&inlineWeb)))return {id:base+'.web',k:'web',p:{
+    url:widget.url,title,w:'100%',h:Math.max(120,Math.min(500,widget.height??360)),
    }}
    return
   case 'chart':case 'table':case 'media':return {id,k:kind,p:{...spec}}
@@ -82,14 +82,16 @@ export function widgetBodyNode(widget:WidgetSpec,supportedKinds?:ReadonlySet<str
  }
 }
 
-export function widgetNode(widget:WidgetSpec,supportedKinds?:ReadonlySet<string>):WidgetNode{
+export function widgetNode(widget:WidgetSpec,supportedKinds?:ReadonlySet<string>,inlineWeb=process.platform!=='win32'):WidgetNode{
  const id='orch.widget.'+widget.id
- const body=widgetBodyNode(widget,supportedKinds)
+ const body=widgetBodyNode(widget,supportedKinds,inlineWeb)
  const label=widget.kind==='html'&&!body?'Open in Browser':'Open beside'
  const header:WidgetNode={id:id+'.head',k:'row',p:{gap:'sm',grow:1},c:[
-  {id:id+'.title',k:'text',p:{text:widget.title,truncate:'end',grow:widget.summary?0:1}},
-  ...(widget.summary?[{id:id+'.summary',k:'text',p:{text:widget.summary,tone:'muted',grow:1,truncate:'end',title:widget.summary}}]:[]),
+  {id:id+'.title',k:'text',p:{text:widget.title,truncate:'end',grow:1}},
   {id:id+'.open',k:'button',p:{text:label,size:'sm',shrink:0,actions:{click:'widget.open='+widget.id}}},
  ]}
- return {id,k:'card',p:{role:'orch.widget',head:header.id},c:body?[header,body]:[header]}
+ const children:WidgetNode[]=[header]
+ if(widget.summary)children.push({id:id+'.summary',k:'text',p:{text:widget.summary,tone:'muted',title:widget.summary}})
+ if(body)children.push(body)
+ return {id,k:'card',p:{role:'orch.widget',head:header.id},c:children}
 }

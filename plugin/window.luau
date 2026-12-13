@@ -1136,19 +1136,43 @@ local function update_snapshot(x, cx)
 	refresh_panels(cx)
 end
 local widget_canvases = {}
+local widget_browsers = {}
 local function open_widget(ev, cx)
 	local widget = ev.widget
 	if type(widget) ~= "table" or not text_value(widget.id) then return end
 	local target_pane = tonumber(widget.pane) or cx.session:focused()
 	if widget.kind == "html" and text_value(widget.url) then
-		local ok, err = pcall(function()
-			cx.browser:call({op = "open", owner = target_pane, url = widget.url, how = "beside"}):next(function(result, failure, next_cx)
-				if stopped or not next_cx or (result and result.ok) then return end
-				local problem = result and result.error
-				next_cx:toast("error", "Could not open widget in Browser", tostring(problem and problem.message or failure or "Browser unavailable"))
+		local owner_key = pane_key(target_pane)
+		local function open_browser(open_cx)
+			local ok, err = pcall(function()
+				open_cx.browser:call({op = "open", owner = target_pane, url = widget.url, how = "beside"}):next(function(result, failure, next_cx)
+					if stopped or not next_cx then return end
+					if result and result.ok then
+						if result.ok.block and owner_key ~= "" then widget_browsers[owner_key] = result.ok.block end
+						return
+					end
+					local problem = result and result.error
+					next_cx:toast("error", "Could not open widget in Browser", tostring(problem and problem.message or failure or "Browser unavailable"))
+				end)
 			end)
-		end)
-		if not ok then cx:toast("error", "Could not open widget in Browser", tostring(err)) end
+			if not ok then open_cx:toast("error", "Could not open widget in Browser", tostring(err)) end
+		end
+		local existing = owner_key ~= "" and widget_browsers[owner_key] or nil
+		if existing then
+			local ok = pcall(function()
+				cx.browser:call({op = "goto", block = existing, url = widget.url}):next(function(result, _, next_cx)
+					if stopped or not next_cx or (result and result.ok) then return end
+					widget_browsers[owner_key] = nil
+					open_browser(next_cx)
+				end)
+			end)
+			if not ok then
+				widget_browsers[owner_key] = nil
+				open_browser(cx)
+			end
+		else
+			open_browser(cx)
+		end
 		return
 	end
 	if type(ev.node) ~= "table" then
@@ -1250,6 +1274,10 @@ tern.on("agent_finished", function(ev) post_event("agent_finished", ev) end)
 tern.on("pane_closed", function(ev)
 	local pane = pane_key(ev.pane)
 	widget_canvases[pane] = nil
+	widget_browsers[pane] = nil
+	for owner, block in pairs(widget_browsers) do
+		if pane_key(block) == pane then widget_browsers[owner] = nil end
+	end
 	pending_wakes[pane], validating[pane], inflight_until[pane] = nil, nil, nil
 	if recheck_pending[pane] then
 		recheck_pending[pane].timer:cancel()

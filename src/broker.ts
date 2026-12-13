@@ -418,7 +418,7 @@ export class Broker implements RuntimeHooks{
   this.store.saveWidget(widget)
   const visible=this.publicWidget(widget)
   this.emitMap(this.traySubs,pane,{type:'render_widget',widget:visible})
-  if(widget.placement==='side')this.openWidget(visible)
+  if(widget.placement==='side'||(widget.kind==='html'&&widget.placement==='auto'&&process.platform==='win32'))this.openWidget(visible)
   return {ok:true,widget_id:id,kind:widget.kind,title:widget.title,placement:widget.placement,...(widget.url?{url:widget.url}:{})}
  }
  private async widgetEvent(req:Request,u:URL,id:string){
