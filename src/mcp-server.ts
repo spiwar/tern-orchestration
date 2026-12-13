@@ -2,14 +2,24 @@ import {readFileSync,existsSync} from 'node:fs'
 import {join} from 'node:path'
 import {homedir} from 'node:os'
 import {visualGuidance} from './visual-guidance'
+import {WIDGET_KINDS} from './artifacts'
 export interface McpEnv{TERN_ORCH_BROKER?:string;TERN_ORCH_URL?:string;TERN_ORCH_DISPATCH_TOKEN?:string;TERN_ORCH_WORKER_ID?:string;TERN_ORCH_DISPATCH_ID?:string;TERN_ORCH_CONNECTION?:string;TERN_ORCH_GENERATION?:string;TERN_PANE?:string;TERN_WINDOW_PANE?:string;TERN_WINDOW_KEY?:string;[k:string]:any}
 const workerTools=['report_done','ask_coordinator','report_progress']
-const coordTools=['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','answer_worker','stop_worker','handoff_session','read_handoff']
+const coordTools=['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','answer_worker','stop_worker','handoff_session','read_handoff','render_widget']
 export function roleFor(env:McpEnv=process.env){return env.TERN_ORCH_WORKER_ID?'worker':'coordinator'}
 function obj(properties:any={},required:string[]=[]){return{type:'object',properties,required,additionalProperties:false}}
 const str=(description:string,extra:any={})=>({type:'string',description,...extra})
 const bool=(description:string)=>({type:'boolean',description})
 export const schemas:Record<string,any>={
+ render_widget:obj({
+  kind:{type:'string',enum:WIDGET_KINDS},
+  title:str('Short widget title',{minLength:1,maxLength:200}),
+  summary:str('Brief text alternative',{maxLength:500}),
+  placement:{type:'string',enum:['auto','inline','side'],default:'auto'},
+  height:{type:'integer',minimum:120,maximum:500,description:'Inline HTML height in pixels (default 360).'},
+  html:str('For html, supply self-contained HTML/CSS/JS using Tern theme variables. Use window.ternWidget.send(event, data) for feedback.'),
+  spec:{type:'object',description:'Native chart data, table {cols, rows}, stats {items}, carousel {slides}, doc {text}, media {path}, or TSP view {k, p, c}.'},
+ },['kind','title']),
  report_done:obj({outcome:{type:'string',enum:['done','succeeded','failed','stopped'],description:'Terminal outcome for the active dispatch. succeeded is an alias for done.'},subject:str('Short outcome subject'),summary:str('Result summary in 3–5 sentences and at most 800 characters'),files_modified:{type:'array',items:{type:'string'},description:'Files modified'},report_path:str('Optional full report path'),dispatch_id:str('Current dispatch ID from the task prompt. Pass it explicitly for follow-ups.')},['outcome','subject','summary']),
  ask_coordinator:obj({question:str('Question that blocks this worker until the coordinator answers'),options:{type:'array',items:{type:'string'},description:'Optional answer choices'},dispatch_id:str('Optional dispatch id')},['question']),
  report_progress:obj({text:str('Brief progress update'),dispatch_id:str('Optional dispatch id')},['text']),
@@ -24,6 +34,7 @@ export const schemas:Record<string,any>={
  read_handoff:obj({handoff_id:str('Handoff ID from a [Tern Handoff ...] header'),offset:{type:'integer',minimum:0,default:0,description:'Use next_offset to read the next page of the saved full transcript'}},['handoff_id'])
 }
 const descriptions:Record<string,string>={
+ render_widget:'Show an interactive HTML widget or native Tern visualization inline or beside this chat.',
  list_agents:'List external Tern ACP agents, their models and efforts, and this conversation’s workers. Filter by agent for its full catalog. Continue with next_offset. If catalog_status is refreshing, read again without refresh.',
  delegate_task:'Delegate asynchronously to an external Tern ACP agent and return immediately so the user can keep chatting. Completions wake this chat automatically. Prefer native subagents when available, unless the user asks for a specific external agent or provider, a model not offered natively, or Tern orchestration.',
  read_worker:'Read a compact worker summary, a page of plain-text transcript, or a page of tool history.',
@@ -85,6 +96,7 @@ export async function callTool(name:string,args:any,env:McpEnv=process.env){
    if(ms>=500)console.warn(`list_agents: MCP waited ${ms}ms (refresh=${args.refresh===true}, timeout=${signal.aborted})`)
   }
  }
+ if(name==='render_widget')return api(env,'/api/widgets',{...args,pane,window_key:env.TERN_WINDOW_KEY??''})
  if(name==='delegate_task'){
   const r=await api(env,'/api/delegate',{...args,mode:undefined,wait:undefined,timeout_ms:undefined,pane:args.pane??pane,window_key:env.TERN_WINDOW_KEY??'',cwd:args.cwd??process.cwd()})
   return {...r,next:'Worker spawned as a live agent card in your Tern tray. End your turn so the user can keep chatting. Completion will wake this chat automatically.'}

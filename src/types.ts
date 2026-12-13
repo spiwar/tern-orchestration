@@ -1,3 +1,21 @@
+export type WidgetKind = 'html' | 'chart' | 'table' | 'stats' | 'carousel' | 'doc' | 'media' | 'view'
+export type WidgetPlacement = 'inline' | 'side' | 'auto'
+export interface WidgetRecord {
+ id: string
+ coordinatorId?: string
+ pane: string
+ windowKey: string
+ kind: WidgetKind
+ title: string
+ summary?: string
+ placement: WidgetPlacement
+ height?: number
+ url?: string
+ htmlPath?: string
+ spec?: Record<string, any>
+ actionToken?: string
+ createdAt: number
+}
 export type WorkerStatus='queued'|'running'|'done'|'failed'|'stopped';
 export type WorkerOutcome='done'|'failed'|'stopped';
 export type NormalizedPermissionMode='full-access'|'auto'|'accept-edits'|'ask'|'read-only';

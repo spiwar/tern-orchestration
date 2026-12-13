@@ -115,7 +115,9 @@ async function untilAborted<T>(pending:Promise<T>,signal:AbortSignal){
  finally{signal.removeEventListener('abort',abort)}
 }
 
-export default function (pi:any){
+type StreamOptions={connectTimeoutMs?:number;heartbeatTimeoutMs?:number}
+
+export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000}:StreamOptions={}){
  const pane=process.env.TERN_PANE||process.env.TERN_WINDOW_PANE||''
  if(!pane||process.env.TERN_ORCH_WORKER_ID)return
  const windowKey=process.env.TERN_WINDOW_KEY||''
@@ -279,6 +281,16 @@ export default function (pi:any){
  }), (args,_ctx,request,signal)=>request('/api/handoffs/'+encodeURIComponent(args.handoff_id)+'/read?'+query({
   offset:String(args.offset??0),
  }),undefined,signal))
+
+ register('render_widget','Render widget','Show an interactive widget in Tern. Supply self-contained html for an HTML page or spec for a native widget.',object({
+  kind:choice(['html','chart','table','stats','carousel','doc','media','view'],'Widget kind'),
+  title:Type.String({description:'Short widget title',minLength:1,maxLength:200}),
+  summary:optional(Type.String({description:'Brief text alternative',maxLength:500})),
+  placement:optional(Type.Union(['auto','inline','side'].map(value=>Type.Literal(value)),{default:'auto'})),
+  height:optional(Type.Integer({minimum:120,maximum:500,description:'Inline HTML height in pixels (default 360).'})),
+  html:optional(text('Self-contained HTML/CSS/JS. Use window.ternWidget.send(event, data) for feedback.')),
+  spec:optional(Type.Object({},{additionalProperties:true,description:'Chart data, table {cols, rows}, stats {items}, carousel {slides}, doc {text}, media {path}, or TSP view {k, p, c}.'})),
+ }), (args,_ctx,request,signal)=>request('/api/widgets',{...args,...scope},signal))
 
  const delivered=new Set<string>()
  let workers:Worker[]=[]
@@ -444,7 +456,7 @@ export default function (pi:any){
       if(!currentSession())return
      }
      const params={pane,windowKey:access?.binding.windowKey??windowKey,token:broker.token,...(access?{connection,generation:String(access.binding.generation)}:{})}
-     timeout=setTimeout(()=>stream.abort(),4000).unref()
+     timeout=setTimeout(()=>stream.abort(),connectTimeoutMs).unref()
      const response=await untilAborted(send(broker,'/omp/stream?'+query(params),undefined,streamSignal,access),streamSignal)
      if(!response.ok||!response.body)throw new Error('Broker stream HTTP '+response.status)
      const reader=response.body.getReader()
@@ -453,7 +465,7 @@ export default function (pi:any){
      try{
       while(currentSession()&&!streamSignal.aborted){
        clearTimeout(timeout)
-       timeout=setTimeout(()=>stream.abort(),30_000).unref()
+       timeout=setTimeout(()=>stream.abort(),heartbeatTimeoutMs).unref()
        const {done,value}=await untilAborted(reader.read(),streamSignal)
        if(done||streamSignal.aborted||!currentSession())break
        const lines=(buffer+decoder.decode(value,{stream:true})).split('\n')

@@ -1,4 +1,4 @@
-import {afterEach,expect,spyOn,test} from 'bun:test'
+import {afterEach,expect,test} from 'bun:test'
 import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
@@ -97,7 +97,7 @@ async function stream(broker:Broker,path:string){
  }
 }
 
-function mockPi(cwd:string,sessionManager?:{getSessionFile():string|undefined;getSessionId():string}){
+function mockPi(cwd:string,sessionManager?:{getSessionFile():string|undefined;getSessionId():string},options?:Parameters<typeof extension>[1]){
  const handlers=new Map<string,Function>()
  const tools=new Map<string,any>()
  const renderers=new Map<string,Function>()
@@ -129,7 +129,7 @@ function mockPi(cwd:string,sessionManager?:{getSessionFile():string|undefined;ge
   registerCommand:(name:string,command:{handler:Function})=>commands.set(name,command.handler),
   sendMessage:(message:any,options:any)=>messages.push({message,options}),
  }
- extension(pi)
+ extension(pi,options)
  cleanups.push(()=>handlers.get('session_shutdown')?.({},context))
  return {
   handlers,tools,renderers,commands,messages,widgets,widgetPlacements,notices,context,
@@ -186,7 +186,7 @@ test('native tools, receipts, wake acknowledgement, and widget work with a live 
  const {broker,dir}=await setup()
  env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'native-pane',TERN_WINDOW_PANE:'unused-pane',TERN_WINDOW_KEY:'native-window',TERN_ORCH_TSP_WRAPPED:undefined})
  const mock=mockPi(dir)
- expect(mock.tools.size).toBe(9)
+ expect(mock.tools.size).toBe(10)
  expect([...mock.tools.keys()]).toEqual(toolsFor('coordinator').map(tool=>tool.name))
  expect([...mock.tools.values()].every(tool=>tool.loadMode==='essential')).toBe(true)
  mock.start()
@@ -245,6 +245,31 @@ test('native tools, receipts, wake acknowledgement, and widget work with a live 
  await eventually(()=>mock.widgets.at(-1)===undefined)
 })
 
+test('render_widget exposes the coordinator schema and creates widgets for the active omp session',async()=>{
+ const {broker,dir}=await setup()
+ const pane='widget-pane'
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:pane,TERN_WINDOW_KEY:'window'})
+ const mock=mockPi(dir,{getSessionFile:()=>undefined,getSessionId:()=>'session'})
+ const {properties,additionalProperties}=mock.tools.get('render_widget').parameters
+ expect(additionalProperties).toBe(false)
+ expect(Object.keys(properties)).toEqual(['kind','title','summary','placement','height','html','spec'])
+ expect(Object.keys(properties).filter(key=>!properties[key].optional)).toEqual(['kind','title'])
+ expect(properties.kind.anyOf.map((item:any)=>item.const)).toEqual(['html','chart','table','stats','carousel','doc','media','view'])
+ expect(properties.height).toMatchObject({type:'integer',minimum:120,maximum:500})
+ mock.start()
+ await eventually(()=>broker.ompSubs.get(pane)?.size)
+ const widget={kind:'doc',title:'Notes',summary:'Edit notes',spec:{text:'Hello'},placement:'inline'}
+ const {details}=await mock.call('render_widget',{...widget,pane:'ignored',window_key:'ignored'})
+ expect(details).toMatchObject({ok:true,kind:'doc',placement:'inline'})
+ expect(details.widget_id).toBeString()
+ expect(broker.store.getWidget(details.widget_id)).toMatchObject({
+  ...widget,pane,windowKey:'window',coordinatorId:broker.coordinators.current(pane)!.id,
+ })
+ const html=await mock.call('render_widget',{kind:'html',title:'Demo',height:240,html:'<p>Demo</p>'})
+ expect(html.details.url).toBe(broker.url+'/artifacts/'+html.details.widget_id)
+ expect(broker.store.getWidget(html.details.widget_id)).toMatchObject({height:240,placement:'auto'})
+})
+
 test('wrapped omp sends direct wakes and exposes worker controls without a widget',async()=>{
  const {broker,dir}=await setup()
  env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'pane',TERN_WINDOW_KEY:'window',TERN_ORCH_TSP_WRAPPED:'1'})
@@ -253,7 +278,7 @@ test('wrapped omp sends direct wakes and exposes worker controls without a widge
  await eventually(()=>broker.ompSubs.get('pane')?.size||undefined)
  const delegated=await mock.call('delegate_task',{task:'Review',model:'test-model'})
  const {worker_id,dispatch_id}=delegated.details
- expect(mock.tools.size).toBe(9)
+ expect(mock.tools.size).toBe(10)
  expect(mock.tools.get('delegate_task').renderResult(delegated).render(100)).toEqual([`delegate_task worker_id=${worker_id}`])
  broker.reportDone(worker_id,dispatch_id,{outcome:'done',subject:'Reviewed',summary:'Review complete'})
  const {message,options}=await eventually(()=>mock.messages[0])
@@ -332,28 +357,24 @@ test('omp stream reconnects on connect and heartbeat timeouts and resets the idl
   }
   return route(req,server)
  }
- const timers=spyOn(globalThis,'setTimeout')
- cleanups.push(()=>timers.mockRestore())
- const deadline=(ms:number)=>timers.mock.calls.filter(([,timeout])=>timeout===ms).at(-1)?.[0]
- const mock=mockPi(dir,{getSessionFile:()=>undefined,getSessionId:()=>'session'})
+ const connectTimeoutMs=50,heartbeatTimeoutMs=250
+ const mock=mockPi(dir,{getSessionFile:()=>undefined,getSessionId:()=>'session'},{connectTimeoutMs,heartbeatTimeoutMs})
  mock.start()
  await eventually(()=>connections===1)
- const disconnected=async()=>{
-  await delay(0)
-  await expect(mock.call('list_agents',{})).rejects.toThrow('reconnecting')
- }
- deadline(4000)!()
- await disconnected()
+ await delay(connectTimeoutMs+25)
+ await expect(mock.call('list_agents',{})).rejects.toThrow('reconnecting')
  stalled.resolve()
  await eventually(()=>connections===2&&mock.widgets.length>0)
- const first=deadline(30_000)
- expect(first).toBeFunction()
- broker.emitMap(broker.ompSubs,pane,{type:'ping'})
- await eventually(()=>deadline(30_000)!==first)
+ for(let i=0;i<4;i++){
+  await delay(heartbeatTimeoutMs/3)
+  broker.emitMap(broker.ompSubs,pane,{type:'ping'})
+ }
+ expect(connections).toBe(2)
+ expect(broker.ompSubs.get(pane)?.size).toBe(1)
  const {worker_id}=(await mock.call('delegate_task',{task:'Review'})).details
  const binding=broker.coordinators.current(pane)!
- deadline(30_000)!()
- await disconnected()
+ await eventually(()=>!broker.ompSubs.get(pane)?.size)
+ await expect(mock.call('list_agents',{})).rejects.toThrow('reconnecting')
  const wake=broker.queueWake(pane,'wake_coordinator','Recovered',worker_id)
  await eventually(()=>connections===3&&broker.ompSubs.get(pane)?.size===1)
  const {message}=await eventually(()=>mock.messages[0])

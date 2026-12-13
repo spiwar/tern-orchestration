@@ -21,10 +21,16 @@ async function withBroker(run:(env:McpEnv,requests:BrokerRequest[])=>Promise<voi
  }
 }
 
-test('coordinator exposes exactly nine coordinator tools',()=>{
+test('coordinator exposes exactly ten coordinator tools',()=>{
  expect(roleFor({})).toBe('coordinator')
  const tools=toolsFor('coordinator')
- expect(tools.map(x=>x.name)).toEqual(['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','answer_worker','stop_worker','handoff_session','read_handoff'])
+ expect(tools.map(x=>x.name)).toEqual(['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','answer_worker','stop_worker','handoff_session','read_handoff','render_widget'])
+ const widget=tools.find(tool=>tool.name==='render_widget')!.inputSchema
+ expect(widget.required).toEqual(['kind','title'])
+ expect(widget.properties).toMatchObject({
+  kind:{enum:['html','chart','table','stats','carousel','doc','media','view']},title:{type:'string'},summary:{type:'string'},
+  placement:{enum:['auto','inline','side'],default:'auto'},height:{type:'integer',minimum:120,maximum:500},html:{type:'string'},spec:{type:'object'},
+ })
  const delegate=tools.find(tool=>tool.name==='delegate_task')!
  expect(delegate.inputSchema.required).toEqual(['task'])
  expect(delegate.inputSchema.properties.effort.type).toBe('string')
@@ -47,10 +53,11 @@ test('worker exposes exactly three worker tools',()=>{
 })
 test('coordinator tool schemas leave ACP permissions to the pane',()=>{
  const tools=toolsFor('coordinator')
- for(const name of ['delegate_task','handoff_session'])expect(tools.find(tool=>tool.name===name)?.inputSchema.properties).not.toHaveProperty('mode')
+ for(const name of ['delegate_task','handoff_session'])for(const field of ['wait','timeout_ms','mode'])expect(tools.find(tool=>tool.name===name)?.inputSchema.properties).not.toHaveProperty(field)
  expect(tools.find(tool=>tool.name==='send_to_worker')?.inputSchema.properties).toHaveProperty('mode')
 })
 test('role scoping rejects cross-role tools before any broker call',async()=>{
+ await expect(callTool('render_widget',{}, {TERN_ORCH_WORKER_ID:'w'})).rejects.toThrow('not available')
  await expect(callTool('delegate_task',{}, {TERN_ORCH_WORKER_ID:'w'} as any)).rejects.toThrow('not available')
  await expect(callTool('report_done',{}, {} as any)).rejects.toThrow('not available')
  await expect(callTool('wait_for_workers',{}, {})).rejects.toThrow('not available')
@@ -68,6 +75,7 @@ test('managed coordinator sends its launch authority on every broker call withou
    ['stop_worker',{worker_id:'w'},'POST','/api/workers/w/stop'],
    ['handoff_session',{agent:'codex'},'POST','/api/handoff'],
    ['read_handoff',{handoff_id:'h'},'GET','/api/handoffs/h/read?offset=0'],
+   ['render_widget',{kind:'doc',title:'Draft',spec:{text:'Hello'}},'POST','/api/widgets'],
   ]
   for(const [name,args] of calls)await callTool(name,args,coord)
   expect(requests.map(({method,path})=>[method,path])).toEqual(calls.map(([, ,method,path])=>[method,path]))
@@ -77,7 +85,8 @@ test('managed coordinator sends its launch authority on every broker call withou
    expect(headers.get('x-tern-connection')).toBe('launch')
    expect(headers.has('x-tern-generation')).toBe(false)
   }
-  for(const request of requests.filter(r=>r.path==='/api/delegate'||r.path==='/api/handoff')){
+  expect(requests.find(r=>r.path==='/api/widgets')?.body).toMatchObject({kind:'doc',title:'Draft',spec:{text:'Hello'}})
+  for(const request of requests.filter(r=>r.path==='/api/delegate'||r.path==='/api/handoff'||r.path==='/api/widgets')){
    expect(request.body).toMatchObject({pane:'active',window_key:'window'})
   }
  })

@@ -1,6 +1,6 @@
 import {Database} from 'bun:sqlite'
 import {createHash} from 'node:crypto'
-import type {AgentCatalogEntry,DispatchRecord,HandoffRecord,HandoffState,QueuedWorkerMessage,QuestionRecord,ToolEvent,ToolUpdate,TranscriptEntry,WakeRecord,WorkerRecord} from './types'
+import type {AgentCatalogEntry,DispatchRecord,HandoffRecord,HandoffState,QueuedWorkerMessage,QuestionRecord,ToolEvent,ToolUpdate,TranscriptEntry,WakeRecord,WidgetRecord,WorkerRecord} from './types'
 import {now,rid} from './types'
 
 export const coordinatorAddressPrefix='@coordinator:'
@@ -111,6 +111,11 @@ export class CoordinatorLeases{
 
 type WorkerRow=Omit<WorkerRecord,'agent'|'dismissed'|'filesModified'|'plan'>&{agent:string|null;dismissed:number|null;filesModified:string|null;plan:string|null}
 type QuestionRow=Omit<QuestionRecord,'options'|'kind'>&{options:string|null;kind:QuestionRecord['kind']|null}
+type WidgetRow=Omit<WidgetRecord,'spec'>&{specJson:string|null}
+function rowWidget({specJson,...row}:WidgetRow):WidgetRecord{
+ return {...row,coordinatorId:row.coordinatorId??undefined,summary:row.summary??undefined,height:row.height??undefined,
+  url:row.url??undefined,htmlPath:row.htmlPath??undefined,actionToken:row.actionToken??undefined,spec:specJson?JSON.parse(specJson):undefined}
+}
 const dispatchFields='id,workerId,task,status,createdAt,finishedAt,followUpOf,clientRequestId,reported'
 const hashToken=(token:string)=>createHash('sha256').update(token).digest('hex')
 
@@ -130,6 +135,9 @@ CREATE INDEX IF NOT EXISTS tool_events_worker ON tool_events(workerId,id);
 CREATE TABLE IF NOT EXISTS questions(id TEXT PRIMARY KEY,workerId TEXT,dispatchId TEXT,question TEXT,options TEXT,status TEXT,answer TEXT,createdAt INTEGER,answeredAt INTEGER);
 CREATE TABLE IF NOT EXISTS transcript_entries(id INTEGER PRIMARY KEY AUTOINCREMENT,workerId TEXT,dispatchId TEXT,kind TEXT,text TEXT,createdAt INTEGER,report TEXT);
 CREATE TABLE IF NOT EXISTS wakes(id TEXT PRIMARY KEY,windowKey TEXT,pane TEXT,workerId TEXT,kind TEXT,text TEXT,status TEXT,createdAt INTEGER,deliveredAt INTEGER);
+CREATE TABLE IF NOT EXISTS widgets(id TEXT PRIMARY KEY,coordinatorId TEXT,pane TEXT NOT NULL,windowKey TEXT NOT NULL,kind TEXT NOT NULL,title TEXT NOT NULL,summary TEXT,placement TEXT NOT NULL,height INTEGER,url TEXT,htmlPath TEXT,specJson TEXT,actionToken TEXT,createdAt INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS widgets_owner ON widgets(coordinatorId,createdAt);
+CREATE INDEX IF NOT EXISTS widgets_pane ON widgets(pane,createdAt) WHERE coordinatorId IS NULL;
 CREATE TABLE IF NOT EXISTS idempotency_keys(key TEXT PRIMARY KEY,response TEXT,createdAt INTEGER);
 CREATE TABLE IF NOT EXISTS agent_catalog(agentId TEXT PRIMARY KEY,models TEXT,efforts TEXT,modes TEXT,capabilities TEXT,updatedAt INTEGER);
 CREATE TABLE IF NOT EXISTS coordinators(id TEXT PRIMARY KEY,provider TEXT NOT NULL,sessionId TEXT,launchConnection TEXT,cwd TEXT,generation INTEGER NOT NULL DEFAULT 0);
@@ -534,6 +542,19 @@ INSERT OR IGNORE INTO coordinators(id,provider)
    WHERE excluded.updatedAt>=agent_catalog.updatedAt`,[
    entry.agentId.toLowerCase(),JSON.stringify(entry.models),JSON.stringify(entry.efforts),JSON.stringify(entry.modes),JSON.stringify(entry.capabilities),entry.updatedAt,
   ])
+ }
+ saveWidget(w:WidgetRecord){
+  this.db.run('INSERT INTO widgets (id,coordinatorId,pane,windowKey,kind,title,summary,placement,height,url,htmlPath,specJson,actionToken,createdAt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+   [w.id,w.coordinatorId??null,w.pane,w.windowKey,w.kind,w.title,w.summary??null,w.placement,w.height??null,w.url??null,w.htmlPath??null,w.spec?JSON.stringify(w.spec):null,w.actionToken??null,w.createdAt])
+ }
+ getWidget(id:string):WidgetRecord|undefined{
+  const row=this.db.query<WidgetRow,[string]>('SELECT * FROM widgets WHERE id=?').get(id)
+  return row?rowWidget(row):undefined
+ }
+ widgetsFor({coordinatorId,pane}:{coordinatorId?:string;pane?:string},limit=20,includeSide=true):WidgetRecord[]{
+  const owner=coordinatorId?'coordinatorId=?':'coordinatorId IS NULL AND pane=?'
+  return this.db.query<WidgetRow,[string,number]>(`SELECT * FROM widgets WHERE ${owner}${includeSide?'':" AND placement!='side'"} ORDER BY createdAt DESC,rowid DESC LIMIT ?`)
+   .all(coordinatorId||pane||'',Math.max(0,limit)).map(rowWidget)
  }
  close(){this.db.close()}
 }

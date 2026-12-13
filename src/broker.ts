@@ -1,5 +1,8 @@
 import {existsSync,mkdirSync,readFileSync,realpathSync} from 'node:fs'
 import {join} from 'node:path'
+import {randomBytes,timingSafeEqual} from 'node:crypto'
+import {ARTIFACT_CSP,buildCanvasNode,isSafeArtifactId,readHtmlArtifact,saveHtmlArtifact,validateWidgetInput,wrapHtmlArtifact} from './artifacts'
+import type {WidgetRecord} from './types'
 import {questionSuffix,Store,type WakeLink,type WakeRow} from './db'
 import {acquireBrokerLock,releaseBrokerLock,writeJsonAtomic} from './broker-lock'
 import {compactWake,fallbackWake,workerPreamble} from './preamble'
@@ -159,10 +162,16 @@ export class Broker implements RuntimeHooks{
   if(dispatch)return{role:'worker',dispatch}
  }
  async fetch(req:Request,server?:Bun.Server<unknown>){
-  const u=new URL(req.url),caller=this.caller(req,u)
-  if(!caller)return json({error:'unauthorized'},{status:401})
-  if(caller.role==='worker'&&!u.pathname.startsWith('/api/worker/'))return json({error:'worker capability cannot call coordinator or host routes'},{status:403})
-  try{return await this.route(req,u,caller,server)}
+  const u=new URL(req.url)
+  try{
+   if(req.method==='GET'&&u.pathname.startsWith('/artifacts/'))return this.artifact(u.pathname.slice('/artifacts/'.length))
+   const event=u.pathname.match(/^\/api\/widgets\/([^/]+)\/event$/)
+   if(req.method==='POST'&&event)return await this.widgetEvent(req,u,event[1])
+   const caller=this.caller(req,u)
+   if(!caller)return json({error:'unauthorized'},{status:401})
+   if(caller.role==='worker'&&!u.pathname.startsWith('/api/worker/'))return json({error:'worker capability cannot call coordinator or host routes'},{status:403})
+   return await this.route(req,u,caller,server)
+  }
   catch(error){
    const message=error instanceof Error?error.message:String(error)
    const status=error&&typeof error==='object'&&'status'in error&&typeof error.status==='number'?error.status:
@@ -179,6 +188,24 @@ export class Broker implements RuntimeHooks{
    return json({ok:true,pid:process.pid,epoch:this.epoch})
   }
   if(p.startsWith('/api/coordinators/'))return await this.sessions.handle(req,p)
+  if(p==='/api/widgets'||p.startsWith('/api/widgets/')){
+   if(caller.role!=='coordinator')throw new RequestError('coordinator required',403)
+   if(p==='/api/widgets'&&req.method==='POST'){
+    const binding=this.sessions.current(req,true),input=await body(req)
+    return json(this.createWidget({...input,pane:this.widgetPane(req,u,input?.pane)},binding))
+   }
+   const match=p.match(/^\/api\/widgets\/([^/]+)(\/open)?$/)
+   if(match&&req.method===(match[2]?'POST':'GET')){
+    const widget=this.store.getWidget(match[1])
+    if(!widget)throw new RequestError('unknown widget',404)
+    const input=match[2]?await body(req):undefined
+    const binding=this.guardWidget(widget,req,u,!!match[2],input?.pane)
+    const visible=this.publicWidget(widget,binding)
+    if(!match[2])return json(visible)
+    this.openWidget(visible)
+    return json({ok:true})
+   }
+  }
   if(p==='/api/widget/action'&&req.method==='POST'){
    this.requireWindow(req)
    return json(await widgetAction(this,await body(req)))
@@ -344,6 +371,82 @@ export class Broker implements RuntimeHooks{
   }
   return json({error:'not found'},{status:404})
  }
+ private artifact(id:string){
+  const html=readHtmlArtifact(this.opts.dataDir,id)
+  if(html===undefined)return new Response('Not found',{status:404})
+  return new Response(html,{headers:{
+   'Content-Type':'text/html; charset=utf-8','Content-Security-Policy':ARTIFACT_CSP,
+   'X-Content-Type-Options':'nosniff','Cache-Control':'no-store',
+  }})
+ }
+ private widgetPane(req:Request,u:URL,pane?:string){
+  const header=req.headers.get('x-tern-pane'),query=u.searchParams.get('pane')
+  const scope=header??query??pane
+  if((pane!==undefined&&pane!==scope)||(query!==null&&query!==scope))throw new RequestError('conflicting widget pane scope',403)
+  return scope
+ }
+ private guardWidget(widget:WidgetRecord,req:Request,u:URL,write:boolean,pane?:string){
+  const binding=this.sessions.current(req,write)
+  const scope=this.widgetPane(req,u,pane)??process.env.TERN_PANE??'pane'
+  if(binding?.id!==widget.coordinatorId||(!binding&&(scope!==widget.pane||this.coordinators.current(scope))))throw new RequestError('widget belongs to another coordinator or pane',403)
+  return binding
+ }
+ private publicWidget(widget:WidgetRecord,binding?:CoordinatorBinding){
+  const {actionToken,htmlPath,...visible}=widget
+  if(visible.kind==='html')visible.url=`${this.url}/artifacts/${visible.id}`
+  if(binding){visible.pane=binding.pane;visible.windowKey=binding.windowKey}
+  return visible
+ }
+ private openWidget(widget:WidgetRecord){
+  this.emitMap(this.winSubs,widget.windowKey,{type:'open_widget',widget,node:widget.kind==='html'?undefined:buildCanvasNode(widget)})
+ }
+ createWidget(input:any,binding?:CoordinatorBinding){
+  if(binding)this.requireBinding(binding)
+  this.checkPane(binding,input?.pane)
+  const pane=binding?.pane??input?.pane??process.env.TERN_PANE??'pane'
+  const windowKey=binding?.windowKey??input?.window_key??input?.windowKey??''
+  if(typeof pane!=='string'||!pane||typeof windowKey!=='string')throw new RequestError('invalid widget pane or window',400)
+  if(!binding&&this.coordinators.current(pane))throw new RequestError('managed pane requires a coordinator connection',403)
+  const {html,...fields}=validateWidgetInput(input)
+  const id='a_'+randomBytes(8).toString('hex'),actionToken=randomBytes(16).toString('hex')
+  const widget:WidgetRecord={...fields,id,actionToken,coordinatorId:binding?.id,pane,windowKey,createdAt:now()}
+  if(html!==undefined){
+   widget.url=`${this.url}/artifacts/${id}`
+   const actionUrl=`${this.url}/api/widgets/${id}/event`
+   widget.htmlPath=saveHtmlArtifact(this.opts.dataDir,id,wrapHtmlArtifact(html,{title:widget.title,widgetId:id,actionUrl,actionToken}))
+  }
+  this.store.saveWidget(widget)
+  const visible=this.publicWidget(widget)
+  this.emitMap(this.traySubs,pane,{type:'render_widget',widget:visible})
+  if(widget.placement==='side')this.openWidget(visible)
+  return {ok:true,widget_id:id,kind:widget.kind,title:widget.title,placement:widget.placement,...(widget.url?{url:widget.url}:{})}
+ }
+ private async widgetEvent(req:Request,u:URL,id:string){
+  const widget=isSafeArtifactId(id)&&this.store.getWidget(id)
+  if(!widget)throw new RequestError('unknown widget',404)
+  const token=widget.actionToken
+  const authorized=token&&[req.headers.get('x-tern-widget-token'),u.searchParams.get('token')].some(value=>
+   value!==null&&Buffer.byteLength(value)===Buffer.byteLength(token)&&timingSafeEqual(Buffer.from(value),Buffer.from(token)))
+  const bearer=req.headers.get('authorization')
+  const canvas=widget.kind!=='html'&&bearer===`Bearer ${this.hostToken}`
+  if(canvas)this.requireWindow(req)
+  if(!authorized&&!canvas&&bearer!==`Bearer ${this.token}`)throw new RequestError('unauthorized',401)
+  const input=await body(req)
+  if(canvas&&input?.event!=='action')throw new RequestError('canvas action required',403)
+  if(!authorized&&!canvas)this.guardWidget(widget,req,u,true,input?.pane)
+  if(typeof input?.event!=='string'||!input.event.trim())throw new RequestError('widget event is required',400)
+  const compact=(s:string)=>{
+   const line=s.replace(/\s+/g,' ').trim()
+   return token?line.replaceAll(token,'[redacted]'):line
+  }
+  const data=typeof input.data==='string'?input.data:JSON.stringify(input.data??{})
+  const prefix=`[Widget "${compact(widget.title)}" (${id})] ${fitText(compact(input.event),120)}: `
+  const summary=compact(data)
+  const text=prefix+(summary.length+prefix.length<900?summary:summary.slice(0,898-prefix.length).replace(/[\uD800-\uDBFF]$/,'')+'…')
+  const {coordinatorId,windowKey,pane}=widget
+  this.routeWake(this.store.wake({coordinatorId,windowKey,pane,kind:'wake_coordinator',text}),'owner')
+  return json({ok:true})
+ }
  private requireWindow(req:Request){
   if(req.headers.has('x-tern-connection')||new URL(req.url).searchParams.has('connection'))throw new RequestError('window client required',403)
  }
@@ -402,7 +505,10 @@ export class Broker implements RuntimeHooks{
   const unwatch=binding?this.sessions.watch(binding,kind):undefined
   return this.stream(map,pane,()=>{
    const snapshot={type:'snapshot'}
-   if(kind==='tray')return snapshot
+   if(kind==='tray'){
+    const widgets=this.store.widgetsFor({coordinatorId:binding?.id,pane},20,false).reverse().map(widget=>this.publicWidget(widget,binding))
+    return {...snapshot,widgets}
+   }
    const wakes=binding
     ?binding.readOnly?[]:this.store.pendingWakesForCoordinator(binding.id).map(wake=>this.sessions.stamped(wake)).filter(wake=>wake.generation===binding.generation)
     :this.store.legacyWakesForPane(pane)
@@ -412,6 +518,7 @@ export class Broker implements RuntimeHooks{
    if(x.type==='cancel_wake'&&binding&&!binding.readOnly&&x.wake?.coordinatorId===binding.id&&x.wake.generation===binding.generation)return x
    const current=binding&&this.matchingBinding(binding)
    if(binding&&!current)return null
+   if(x.type==='render_widget'&&x.widget.coordinatorId!==current?.id)return
    if(x.type==='snapshot'||x.type==='update')return {...x,workers:this.traySnapshot(pane,current?.id),binding:current}
    if(x.type==='worker_dirty'||x.type==='inspect_worker'){
     const worker=this.store.worker(x.workerId)
@@ -1331,9 +1438,13 @@ export class Broker implements RuntimeHooks{
   const worker=workerId?this.store.worker(workerId):undefined
   return this.store.wake({windowKey:worker?.windowKey??pane,pane:worker?.pane??pane,workerId,kind,text,...link})
  }
- private routeWake(wake:WakeRow){
+ private routeWake(wake:WakeRow,delivery:'owner'|'fallback'='fallback'){
   if(wake.coordinatorId){this.sessions.wake(wake);this.notifyStatus()}
-  else if(!this.coordinators.current(wake.pane)&&!this.emitOmpWake(wake))this.queueWindow(wake,{type:wake.kind,wake})
+  else if(!this.coordinators.current(wake.pane)&&!this.emitOmpWake(wake)){
+   const event={type:wake.kind,wake}
+   if(delivery==='owner')this.emitMap(this.winSubs,wake.windowKey,event)
+   else this.queueWindow(wake,event)
+  }
   return wake
  }
  private scheduleTray(workerId:string){

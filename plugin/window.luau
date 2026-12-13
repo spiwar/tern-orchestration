@@ -1135,6 +1135,52 @@ local function update_snapshot(x, cx)
 	set_widget(x)
 	refresh_panels(cx)
 end
+local widget_canvases = {}
+local function open_widget(ev, cx)
+	local widget = ev.widget
+	if type(widget) ~= "table" or not text_value(widget.id) then return end
+	local target_pane = tonumber(widget.pane) or cx.session:focused()
+	if widget.kind == "html" and text_value(widget.url) then
+		local ok, err = pcall(function()
+			cx.browser:call({op = "open", owner = target_pane, url = widget.url, how = "beside"}):next(function(result, failure, next_cx)
+				if stopped or not next_cx or (result and result.ok) then return end
+				local problem = result and result.error
+				next_cx:toast("error", "Could not open widget in Browser", tostring(problem and problem.message or failure or "Browser unavailable"))
+			end)
+		end)
+		if not ok then cx:toast("error", "Could not open widget in Browser", tostring(err)) end
+		return
+	end
+	if type(ev.node) ~= "table" then
+		cx:toast("error", "Widget view is missing")
+		return
+	end
+	local ok, pane, err = pcall(function()
+		local title = widget.title or "Widget"
+		local limit = utf8.offset(title, 81)
+		return cx.canvas:open({
+			title = limit and string.sub(title, 1, limit - 1) or title, about = widget.summary,
+			view = ev.node, how = "beside", target = target_pane, focus = false,
+		})
+	end)
+	if ok and pane then
+		widget_canvases[pane_key(pane)] = widget.id
+	else
+		cx:toast("error", "Could not open widget in Canvas", tostring(err or pane or "Canvas unavailable"))
+	end
+end
+tern.on("canvas_action", function(ev, cx)
+	local id = widget_canvases[pane_key(ev.pane)]
+	if not id then return false end
+	local b = read_broker()
+	if not b then cx:toast("error", "Orchestration broker is unavailable"); return true end
+	broker_request(b, "/api/widgets/" .. url_part(id) .. "/event", {event = "action", data = ev}, function(result, next_cx)
+		if stopped or not next_cx then return end
+		local _, err = broker_result(result)
+		if err then next_cx:toast("error", "Widget action failed", err) end
+	end)
+	return true
+end)
 local function handle(line, cx)
 	if line == "" then return true end
 	local ok, x = pcall(tern.json.decode, line); if not ok then return true end
@@ -1142,6 +1188,7 @@ local function handle(line, cx)
 	elseif x.type == "cancel_wake" and x.wake then cancel_wake(x.wake)
 	elseif x.type == "capture_transcript" and cx then capture_transcript(x, cx)
 	elseif x.type == "launch_handoff" and cx then launch_handoff(x, cx)
+	elseif x.type == "open_widget" and cx then open_widget(x, cx)
 	elseif x.type == "status_snapshot" or x.type == "snapshot" then update_snapshot(x, cx) end
 	return true
 end
@@ -1202,6 +1249,7 @@ end)
 tern.on("agent_finished", function(ev) post_event("agent_finished", ev) end)
 tern.on("pane_closed", function(ev)
 	local pane = pane_key(ev.pane)
+	widget_canvases[pane] = nil
 	pending_wakes[pane], validating[pane], inflight_until[pane] = nil, nil, nil
 	if recheck_pending[pane] then
 		recheck_pending[pane].timer:cancel()
