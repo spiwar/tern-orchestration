@@ -1292,15 +1292,37 @@ tern.css("worker-card", [[
 }
 ]])
 tern.css("orch-widgets", [[
-.sf-card[data-role="orch.widget"] .sf-chart {
-	--ph: 232px;
-	--ring: 148px;
+.sf-card[data-role="orch.widget"] .sf-chart:not([data-kind="spark"]) {
+	--ph: 220px;
+	--ring: 144px;
 	width: 100%;
-	max-width: 680px;
 	margin: 6px auto 2px;
+}
+.sf-card[data-role="orch.widget"] .sf-chart:not([data-kind="spark"]):not([data-kind="heatmap"]) {
+	max-width: 680px;
+}
+.sf-card[data-role="orch.widget"] .sf-chart[data-size="sm"]:not([data-kind="spark"]) {
+	--ph: 140px;
+	--ring: 104px;
+}
+.sf-card[data-role="orch.widget"] .sf-chart[data-size="sm"]:not([data-kind="spark"]):not([data-kind="heatmap"]) {
+	max-width: 520px;
+}
+.sf-card[data-role="orch.widget"] .sf-chart[data-size="lg"]:not([data-kind="spark"]) {
+	--ph: 280px;
+	--ring: 180px;
+}
+.sf-card[data-role="orch.widget"] .sf-chart[data-size="lg"]:not([data-kind="spark"]):not([data-kind="heatmap"]) {
+	max-width: 780px;
 }
 .sf-card[data-role="orch.widget"] .sf-chart[data-kind="bars"] .bars {
 	min-height: 150px;
+}
+.sf-card[data-role="orch.widget"] .sf-chart[data-kind="bars"][data-size="sm"] .bars {
+	min-height: 96px;
+}
+.sf-card[data-role="orch.widget"] .sf-chart[data-kind="bars"][data-size="lg"] .bars {
+	min-height: 210px;
 }
 ]])
 tern.chrome.widget("worker", {name = "Workers", description = "Tern orchestration workers", icon = "sparkle", render = function(pane)
