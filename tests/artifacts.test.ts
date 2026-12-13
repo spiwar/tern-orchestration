@@ -42,7 +42,7 @@ const html={kind:'html',title:'Poll',html:'<button>Vote</button>'}
 const doc={kind:'doc',title:'Draft',spec:{text:'Review'}}
 const widgetId='a_0123456789abcdef'
 const native:Record<Exclude<WidgetKind,'html'>,Record<string,any>>={
- chart:{kind:'bar',values:[1,2]},table:{cols:['A'],rows:[[1]]},stats:{items:[{label:'Total',value:1}]},
+ chart:{kind:'bars',series:[{label:'A',value:1},{label:'B',value:2}]},table:{cols:['A'],rows:[[1]]},stats:{items:[{label:'Total',value:1}]},
  carousel:{slides:[{k:'text',p:{text:'Slide'}}]},doc:doc.spec,media:{path:'image.png'},view:{k:'col',c:[{k:'text',p:{text:'Text'}}]},
 }
 
@@ -108,8 +108,13 @@ test('all native kinds validate, preserve specs and produce canvas nodes',()=>{
   else expect(node.p).toMatchObject(spec)
   for(const invalid of [undefined,[],{},'text',new Date()])expect(()=>validateWidgetInput({kind,title:'Title',spec:invalid})).toThrow()
  }
- for(const key of ['series','values','points','segments','cells']){
-  expect(validateWidgetInput({kind:'chart',title:'A',spec:{[key]:[1]}}).kind).toBe('chart')
+ expect(validateWidgetInput({kind:'chart',title:'A',spec:{kind:'bar',values:[1,2]}}).spec).toEqual({kind:'bars',series:[1,2]})
+ expect(validateWidgetInput({kind:'chart',title:'A',spec:{kind:'bars',bars:[{label:'Earth',value:1}]}}).spec).toEqual({kind:'bars',series:[{label:'Earth',value:1}]})
+ expect(validateWidgetInput({kind:'chart',title:'A',spec:{segments:[1,2]}}).spec).toEqual({kind:'donut',series:[1,2]})
+ expect(validateWidgetInput({kind:'chart',title:'A',spec:{points:[{x:1,y:2}]}}).spec).toEqual({kind:'scatter',points:[{x:1,y:2}]})
+ expect(validateWidgetInput({kind:'chart',title:'A',spec:{cells:[[0.5]]}}).spec).toEqual({kind:'heatmap',cells:[[0.5]]})
+ for(const empty of [{kind:'bars'},{kind:'bars',series:[]},{kind:'scatter',points:[]},{kind:'heatmap',cells:[]},{kind:'unknown',series:[1]}]){
+  expect(()=>validateWidgetInput({kind:'chart',title:'A',spec:empty})).toThrow()
  }
 })
 

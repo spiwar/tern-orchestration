@@ -18,7 +18,7 @@ export const schemas:Record<string,any>={
   placement:{type:'string',enum:['auto','inline','side'],default:'auto'},
   height:{type:'integer',minimum:120,maximum:500,description:'Inline HTML height in pixels (default 360).'},
   html:str('For html, supply self-contained HTML/CSS/JS using Tern theme variables. Use window.ternWidget.send(event, data) for feedback.'),
-  spec:{type:'object',description:'Native chart data, table {cols, rows}, stats {items}, carousel {slides}, doc {text}, media {path}, or TSP view {k, p, c}.'},
+  spec:{type:'object',description:'Native spec: chart {kind: bars|spark|line|area|donut with series, scatter with points, heatmap with cells}, table {cols, rows}, stats {items}, carousel {slides}, doc {text}, media {path}, or TSP view {k, p, c}.'},
  },['kind','title']),
  report_done:obj({outcome:{type:'string',enum:['done','succeeded','failed','stopped'],description:'Terminal outcome for the active dispatch. succeeded is an alias for done.'},subject:str('Short outcome subject'),summary:str('Result summary in 3–5 sentences and at most 800 characters'),files_modified:{type:'array',items:{type:'string'},description:'Files modified'},report_path:str('Optional full report path'),dispatch_id:str('Current dispatch ID from the task prompt. Pass it explicitly for follow-ups.')},['outcome','subject','summary']),
  ask_coordinator:obj({question:str('Question that blocks this worker until the coordinator answers'),options:{type:'array',items:{type:'string'},description:'Optional answer choices'},dispatch_id:str('Optional dispatch id')},['question']),

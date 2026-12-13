@@ -98,9 +98,37 @@ function validTree(root:any){
  }
  return visit(root,0)
 }
+const CHART_KINDS=new Set(['heatmap','bars','spark','line','area','donut','scatter'])
+function normalizeChartSpec(spec:Record<string,any>):Record<string,any>{
+ const out:Record<string,any>={...spec}
+ let kind=typeof out.kind==='string'?out.kind.trim().toLowerCase():''
+ if(kind==='bar')kind='bars'
+ if(!kind){
+  if(Array.isArray(out.points))kind='scatter'
+  else if(Array.isArray(out.cells))kind='heatmap'
+  else if(Array.isArray(out.segments))kind='donut'
+  else if(Array.isArray(out.bars)||Array.isArray(out.values)||Array.isArray(out.series))kind='bars'
+ }
+ if(!CHART_KINDS.has(kind))throw new Error('chart kind must be one of heatmap, bars, spark, line, area, donut, scatter')
+ out.kind=kind
+ if(kind==='scatter'){
+  if(!Array.isArray(out.points)&&Array.isArray(out.data)){out.points=out.data;delete out.data}
+  if(!Array.isArray(out.points)||!out.points.length)throw new Error('chart kind "scatter" requires a non-empty "points" array')
+ }else if(kind==='heatmap'){
+  if(!Array.isArray(out.cells)||!out.cells.length)throw new Error('chart kind "heatmap" requires a non-empty "cells" array')
+ }else{
+  if(!Array.isArray(out.series)){
+   for(const alias of ['bars','values','segments','data']){
+    if(Array.isArray(out[alias])){out.series=out[alias];delete out[alias];break}
+   }
+  }
+  if(!Array.isArray(out.series)||!out.series.length)throw new Error(`chart kind "${kind}" requires a non-empty "series" array`)
+ }
+ return out
+}
 function validSpec(kind:WidgetKind,spec:Record<string,any>){
  switch(kind){
-  case 'chart':return nonempty(spec.kind)||['series','values','points','segments','cells'].some(key=>Array.isArray(spec[key]))
+  case 'chart':return true
   case 'table':return Array.isArray(spec.cols)&&Array.isArray(spec.rows)
   case 'stats':return Array.isArray(spec.items)
   case 'doc':return typeof spec.text==='string'
@@ -122,9 +150,11 @@ export function validateWidgetInput(input:any):WidgetInput{
   if(Buffer.byteLength(html)>512*1024)throw new Error('html exceeds 512 KB')
   return {...common,height:Math.max(120,Math.min(500,Math.round(height))),html}
  }
- if(!spec||typeof spec!=='object'||![Object.prototype,null].includes(Object.getPrototypeOf(spec))||!validSpec(kind,spec))throw new Error(`invalid ${kind} spec`)
- if(Buffer.byteLength(JSON.stringify(spec))>256*1024)throw new Error('spec exceeds 256 KB')
- return {...common,spec}
+ if(!spec||typeof spec!=='object'||![Object.prototype,null].includes(Object.getPrototypeOf(spec)))throw new Error(`invalid ${kind} spec`)
+ const normalized=kind==='chart'?normalizeChartSpec(spec):spec
+ if(!validSpec(kind,normalized))throw new Error(`invalid ${kind} spec`)
+ if(Buffer.byteLength(JSON.stringify(normalized))>256*1024)throw new Error('spec exceeds 256 KB')
+ return {...common,spec:normalized}
 }
 
 export function saveHtmlArtifact(dataDir:string,id:string,wrappedHtml:string):string{

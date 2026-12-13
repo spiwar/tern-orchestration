@@ -1291,6 +1291,18 @@ tern.css("worker-card", [[
 	max-width: calc(100vw - 32px);
 }
 ]])
+tern.css("orch-widgets", [[
+.sf-card[data-role="orch.widget"] .sf-chart {
+	--ph: 232px;
+	--ring: 148px;
+	width: 100%;
+	max-width: 680px;
+	margin: 6px auto 2px;
+}
+.sf-card[data-role="orch.widget"] .sf-chart[data-kind="bars"] .bars {
+	min-height: 150px;
+}
+]])
 tern.chrome.widget("worker", {name = "Workers", description = "Tern orchestration workers", icon = "sparkle", render = function(pane)
 	local active = widget.active
 	if active == 0 and #widget.detached == 0 and widget.interrupted == 0 then return nil end
