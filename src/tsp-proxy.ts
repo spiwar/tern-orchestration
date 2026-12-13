@@ -451,7 +451,6 @@ export class TspProxy{
  private startedAt=Date.now()
  private fallbackWorkers=new Set<string>()
  private rewoundWorkers=new Set<string>()
- private previousWorkers?:Set<string>
  currentCwd?:string
  private osc7Pending=''
  private mainChildIds=new Set<string>()
@@ -704,7 +703,15 @@ export class TspProxy{
    out.push(Buffer.from(tspOutput('f',j,`orch${assigned}`,this.apcLimit)))
   }catch{out.push(...frames)}
  }
+ private insidePrompt(id:string){
+  for(let node:string|undefined=id;node&&node!=='main';node=this.nodeParent.get(node)){
+   const tracked=this.mainNodes.get(node)
+   if(tracked?.role==='omp.user'||tracked?.chatPart==='prompt'||this.wakePrompts.has(node))return true
+  }
+  return false
+ }
  private enclosingTool(id:string){
+  if(!this.toolCandidates.size||this.insidePrompt(id))return
   let card:ToolCandidate|undefined
   for(let node:string|undefined=id;node&&node!=='main';node=this.nodeParent.get(node)){
    const tool=this.toolCandidates.get(node)
@@ -855,11 +862,20 @@ export class TspProxy{
   })
   this.linkChild(parentId,node.id,before)
   if(node.p?.role==='omp.user.tools')this.userToolRows.add(node.id)
+  const delegate=p.name==='delegate_task'||p.role==='omp.tool.delegate_task'||p.title==='delegate_task'
+  const tool=node.k==='tool'||p.role?.startsWith?.('omp.tool.')||p.title==='call_mcp_tool'||delegate
+  if(tool&&this.surfaceKind==='acp'){
+   const root=this.wakeRoot(node.id)
+   if(root){
+    const turn=this.mainNodes.get(root)
+    const toolTurn=root===node.id||turn?.k==='col'&&!turn.role
+    if(toolTurn&&turn?.role!=='omp.user'&&turn?.chatPart!=='prompt'&&!this.wakePrompts.get(root)?.texts.size)this.wakePrompts.delete(root)
+   }
+  }
   const content=nodeContent(p)
   if(content)this.trackWakeText(node.id,content,changedWakes)
-  if(node.k==='tool'||node.k==='card'||node.p?.role?.startsWith?.('omp.tool.')||node.p?.title==='call_mcp_tool'){
-   this.toolCandidates.set(node.id,{id:node.id,parentId,kind:node.k,text:'',
-    delegate:p.name==='delegate_task'||p.role==='omp.tool.delegate_task'||p.title==='delegate_task'})
+  if((node.k==='card'||tool)&&!this.insidePrompt(node.id)){
+   this.toolCandidates.set(node.id,{id:node.id,parentId,kind:node.k,text:'',delegate})
   }
   if(node.p)this.trackToolProps(node.id,node.p)
   this.observeMainTodoNode(node)
@@ -1417,7 +1433,7 @@ export class TspProxy{
   ops.push(...this.widgetOps(),...this.readPreviewOps())
   this.fleet.reset(ops,transcript)
   this.peekRef=null;this.trayFocus=0
-  this.previousWorkers=undefined;this.fetchedAt=undefined
+  this.fetchedAt=undefined
   this.fallbackWorkers.clear();this.rewoundWorkers.clear()
   for(const agent of this.inlineAgents.values()){
    if(agent.mounted)ops.push(['del',agent.mounted.id])
@@ -1446,9 +1462,8 @@ export class TspProxy{
    for(const id of this.fallbackWorkers)if(!present.has(id))this.fallbackWorkers.delete(id)
    for(const id of this.rewoundWorkers)if(!present.has(id))this.rewoundWorkers.delete(id)
    for(const worker of workers){
-    if(!this.rewoundWorkers.has(worker.id)&&(isLive(worker.status)||(worker.activityAt??0)>=this.startedAt||(this.previousWorkers&&!this.previousWorkers.has(worker.id))))this.fallbackWorkers.add(worker.id)
+    if(!this.rewoundWorkers.has(worker.id)&&(isLive(worker.status)||(worker.activityAt??0)>=this.startedAt))this.fallbackWorkers.add(worker.id)
    }
-   this.previousWorkers=present
   }
   this.fetchedAt=Date.now()
   const requested=this.workerRequest?.id

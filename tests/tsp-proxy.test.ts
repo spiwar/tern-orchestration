@@ -574,6 +574,27 @@ const userPrompt=(id:string,text:string,p:Record<string,string>={role:'omp.user'
   {id:id+'.bubble',k:'card',c:[resultNode(id+'.text',text)]}
  ]
 }]
+test('a handoff prompt quoting a transferred delegate mounts only the handoff card',()=>{
+ const {p,injected}=setup([{...w(workerId,'done'),activityAt:1}])
+ const text=`[Tern Handoff h_abc | from=codex | to=claude | turns=1/1 | omitted=0 | workers=1]\ndelegate_task worker_id="${workerId}"`
+ const prompt=userPrompt('handoff',text,{role:'omp.user',chatPart:'prompt'})
+ const ops=acpOps(p,1,[prompt])
+ p.workersUpdated()
+ expect(ops).toContainEqual(['set','handoff',{hidden:true}])
+ const added=[...ops,...injected.flatMap(frameOps)].filter(([op,id])=>op==='add'&&id.startsWith('orch.'))
+ expect(added.map(op=>op[1])).toEqual(['orch.handoff.handoff'])
+ expect(added[0][4].p.head).toStartWith('Handed off from codex')
+})
+
+test('streamed delegate text in an unlabelled wake stays inside the receipt',()=>{
+ const {p}=setup([w(workerId,'done')])
+ const wake=userPrompt('wake',`Worker ${workerId} done: Reviewed.`,{})
+ const ops=acpOps(p,1,[wake])
+ expect(ops.some(op=>op[1]==='orch.receipt.wake.0')).toBe(true)
+ const update=acpOps(p,2,[['text','wake.text','append',` delegate_task worker_id="${workerId}"`]])
+ expect(update.some(op=>op[1]==='orch.agent.wrap.'+workerId)).toBe(false)
+})
+
 test('a coordinator wake becomes a native receipt and Open preserves the hidden ACP prompt',()=>{
  const worker={...w(workerId,'done'),name:'BrokerWorkflow',summary:'Verified the stream.'}
  const {p,injected}=setup([worker])
@@ -753,6 +774,14 @@ test('tray and peek avatars show the provider icon and status for every worker s
   const live=status==='running'||status==='queued'
   expect(peek.c[0].c.filter((child:any)=>child.k==='button').map((child:any)=>child.p.text)).toEqual(['Open',live?'Stop':'Dismiss','Close'])
  }
+})
+
+test('an unlabelled ACP turn can receive a delegate card in a later frame',()=>{
+ const {p}=setup([w(workerId,'done')])
+ acpOps(p,1,[['add','turn','main',null,{id:'turn',k:'col'}]])
+ const tool=delegation('delegate',[resultNode('result',`worker_id="${workerId}"`)],'card')
+ const ops=acpOps(p,2,[['add',tool.id,'turn',null,tool]])
+ expect(ops.find(op=>op[1]==='orch.agent.wrap.'+workerId)?.slice(2,4)).toEqual(['turn',tool.id])
 })
 
 test('delegate subtree becomes a live native agent while ACP retains the original tool',()=>{
@@ -1821,6 +1850,19 @@ test('cumulative credits map across more than 256 mixed output frames and free a
   expect(mappedAck(p,assigned)).toBeUndefined()
  }
  expect(p.outToChildS.size).toBe(0)
+})
+
+test('an empty initial tray followed by transferred history only mounts live fallback workers',()=>{
+ const {p,workers,injected}=setup([])
+ acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col'}],composerMount])
+ p.workersUpdated()
+ workers.push({...w(workerId,'done'),activityAt:1},{...w('w_abcdef','done'),activityAt:2})
+ p.workersUpdated()
+ const mounts=()=>injected.flatMap(frameOps).filter(([op,id])=>op==='add'&&id.startsWith('orch.agent.wrap.'))
+ expect(mounts()).toEqual([])
+ workers.push(w('w_a1','running'))
+ p.workersUpdated()
+ expect(mounts().map(op=>op.slice(0,4))).toEqual([['add','orch.agent.wrap.w_a1','main',null]])
 })
 
 test('Code Mode workers mount on main, move to a late delegate anchor, and follow worker chat visibility',()=>{
