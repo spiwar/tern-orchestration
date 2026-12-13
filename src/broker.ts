@@ -7,7 +7,9 @@ import {questionSuffix,Store,type WakeLink,type WakeRow} from './db'
 import {acquireBrokerLock,releaseBrokerLock,writeJsonAtomic} from './broker-lock'
 import {compactWake,fallbackWake,workerPreamble} from './preamble'
 import {createWorktree,removeWorktree} from './worktree'
-import type {AgentCatalogEntry,CoordinatorBinding,DelegateInput,DispatchRecord,HandoffInput,HandoffTurn,NormalizedPermissionMode,PermissionMode,QuestionRecord,ReportDoneInput,ToolEvent,ToolUpdate,TranscriptEntry,TrayWorkerSnapshot,WakeRecord,WorkerOutcome,WorkerRecord,WorkerView} from './types'
+import {orderedEvents} from './worker-transcript'
+import type {WorkerUsage} from './worker-output'
+import type {AgentCatalogEntry,Compaction,CoordinatorBinding,DelegateInput,DispatchRecord,HandoffInput,HandoffTurn,NormalizedPermissionMode,PermissionMode,QuestionRecord,ReportDoneInput,ToolEvent,ToolUpdate,TranscriptEntry,TrayWorkerSnapshot,WakeRecord,WorkerOutcome,WorkerRecord,WorkerView} from './types'
 import {normalizePermissionMode,now,rid} from './types'
 import {fileURLToPath} from 'node:url'
 import {AcpWorkerRuntime,commandInput,isAllowOption,permissionOptions,permissionResult,type RuntimeHooks,type RuntimeStartOptions,type SteerResult} from './acp-runtime'
@@ -71,7 +73,7 @@ function ompWorker(w:WorkerRecord){
  }
 }
 function mergeTranscript(entries:TranscriptEntry[],tools?:ToolEvent[]){
- const timeline=tools?[...tools,...entries].sort((a,b)=>('t0'in a?a.t0:a.createdAt)-('t0'in b?b.t0:b.createdAt)):entries
+ const timeline=tools?orderedEvents(tools,entries):entries
  const blocks:TranscriptEntry[]=[]
  let previous:TranscriptEntry|undefined
  for(const entry of timeline){
@@ -879,10 +881,11 @@ export class Broker implements RuntimeHooks{
   const currentDoing=[event.label,target].filter(Boolean).join(' ')||w.currentDoing
   this.store.updateWorker(workerId,{toolCount:w.toolCount+(inserted?1:0),currentDoing})
   this.scheduleTray(workerId)
+  this.workerDirty(workerId)
  }
- output(workerId:string,dispatchId:string,kind:'message'|'thought'|'system',text:string){
+ output(workerId:string,dispatchId:string,kind:'message'|'thought'|'system',text:string,compaction?:Compaction){
   if(!dispatchId||!text||this.closed)return
-  this.store.transcript({workerId,dispatchId,kind,text,createdAt:now()})
+  this.store.transcript({workerId,dispatchId,kind,text,compaction,createdAt:now()})
   this.workerDirty(workerId)
  }
  private workerDirty(workerId:string){
@@ -896,7 +899,13 @@ export class Broker implements RuntimeHooks{
   },150)
   this.timers.add(timer)
  }
- usage(workerId:string,u:{tokens?:number;contextPct?:number}){if(!this.closed){this.store.updateWorker(workerId,u);this.workerDirty(workerId)}}
+ usage(workerId:string,{contextPct,used,...usage}:WorkerUsage,dispatchId?:string){
+  if(this.closed)return
+  const tokens=usage.tokens??(contextPct!=null?used:undefined)
+  this.store.updateWorker(workerId,{...(tokens!=null?{tokens}:{}),...(contextPct!=null?{contextPct}:{})})
+  if(dispatchId&&Object.values(usage).some(value=>value!=null))this.store.updateUsage(workerId,dispatchId,usage)
+  this.workerDirty(workerId)
+ }
  sessionReady(workerId:string,x:Parameters<NonNullable<RuntimeHooks['sessionReady']>>[1]){
   if(this.closed||!Object.keys(x).length)return
   this.store.updateWorker(workerId,x)
@@ -942,6 +951,7 @@ export class Broker implements RuntimeHooks{
   }).immediate()
   const {promise,resolve}=Promise.withResolvers<string>()
   this.questions.set(q.id,{resolve,accept})
+  this.output(workerId,q.dispatchId,'system',question)
   const abort=()=>{
    this.questions.delete(q.id)
    resolve('error: requester disconnected')

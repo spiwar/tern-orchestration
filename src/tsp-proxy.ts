@@ -1,4 +1,5 @@
-import type {HandoffToolSummary,HandoffTurn,NormalizedPermissionMode,PlanStep,ToolDiff,TrayWorkerSnapshot,WorkerStatus,WorkerView} from './types'
+import type {HandoffToolSummary,HandoffTurn,NormalizedPermissionMode,PlanStep,TrayWorkerSnapshot,WorkerStatus,WorkerView} from './types'
+import {usageFooter,workerTimeline} from './worker-transcript'
 import {createSocket} from 'node:dgram'
 import {appendFileSync,existsSync} from 'node:fs'
 import {basename,dirname,join,posix,resolve,win32} from 'node:path'
@@ -16,7 +17,7 @@ import {widgetNode,type WidgetSpec} from './widget-nodes'
 import {extractReadImagePath,loadReadImagePreview,tspBlob,type ImageBlob,type LoadedReadImage} from './read-image-preview'
 import {CLIPBOARD_OSC,ComposerImageBridge} from './composer-image-bridge'
 import {startFastWinStdin} from './win-stdin'
-import {ToolDisplay,workerToolProps} from './tool-display'
+import {ToolDisplay} from './tool-display'
 export {normalizeToolHead} from './tool-display'
 
 const ST='\x1b\\'
@@ -298,18 +299,7 @@ function workerComposer(w:TrayWorkerSnapshot,draft:WorkerDraft,readOnly:boolean,
   ],{align:'center',gap:'sm',key:'bar',composerPart:'bar',responsive:true})
  ],{key:'composer',composerPart:'composer',markdown:true,foldUnfocused:true})
 }
-function toolDiffNode(id:string,diff:ToolDiff):ViewNode{
- const lines=(text:string|undefined)=>text?text.replace(/\r\n/g,'\n').replace(/\n$/,'').split('\n'):[]
- const old=lines(diff.oldText),next=lines(diff.newText)
- let first=0,last=0
- while(first<old.length&&first<next.length&&old[first]===next[first])first++
- while(last<old.length-first&&last<next.length-first&&old[old.length-1-last]===next[next.length-1-last])last++
- const start=Math.max(0,first-3)
- const patch=[...old.slice(start,first).map(line=>' '+line),...old.slice(first,old.length-last).map(line=>'-'+line),
-  ...next.slice(first,next.length-last).map(line=>'+'+line),...old.slice(old.length-last,old.length-last+3).map(line=>' '+line)]
- return {id,k:'diff',p:{path:diff.path,title:diff.path,hunks:first===old.length&&first===next.length?[]:[{oldStart:start+1,newStart:start+1,lines:patch}]}}
-}
-export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.plan,queuedMessages}:WorkerView,readOnly=false,surface:'acp'|'omp'='acp'):ViewNode[]{
+export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.plan,queuedMessages}:WorkerView,readOnly=false,surface:'acp'|'omp'='acp',json=true):ViewNode[]{
  const id=`orch.chat.${w.id}`,running=w.status==='running'||w.status==='queued'
  const age=Math.max(0,(w.settledAt??Date.now())-(w.startedAt??w.createdAt))
  const badgeTone={queued:'pending',running:'info',done:'success',failed:'error',stopped:'warning'}[w.status]
@@ -339,39 +329,23 @@ export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.pl
    {id:`${root}.bubble`,k:'card',p:{head:d.followUpOf?'Follow-up':'Dispatched Task',tone:'user'},c:[md(`${root}.task`,d.task)]}
   ],{chatPart:'prompt'}))
   const entries=transcript.filter(e=>e.dispatchId===d.id)
-  const timeline:{time:number;node:ViewNode;thought?:ViewNode}[]=[]
-  for(const e of tools.filter(e=>e.dispatchId===d.id)){
-   const key=`${root}.tool.${e.id}`
-   const children:ViewNode[]=e.output?[textNode(`${key}.output`,'code',e.output)]:[]
-   for(const [index,diff] of (e.diffs??[]).entries())children.push(toolDiffNode(`${key}.diff.${index}`,diff))
-   timeline.push({time:e.t0,node:{id:key,k:'tool',p:{...workerToolProps(e,children,surface),exit:e.exitCode,
-    status:e.state==='run'?'running':e.state==='err'?'error':'done',collapsible:true,collapsed:true,took:Math.max(0,(e.t1??e.t0)-e.t0)},
-    c:children}})
-  }
-  for(const [i,e] of entries.entries()){
-   const key=`${root}.entry.${e.id??i}`
-   if(e.kind==='thought'){
-    const thought={id:`${key}.thought`,k:'section',p:{role:'omp.thinking',chatPart:'thought',head:'Thought',collapsible:true,collapsed:true,took:0},c:[md(`${key}.text`,e.text)]}
-    timeline.push({time:e.createdAt,node:col(key,'omp.assistant',[thought],{chatPart:'reply'}),thought})
-   }else if(e.kind==='message')timeline.push({time:e.createdAt,node:col(key,'omp.assistant',[md(`${key}.text`,e.text)],{chatPart:'reply'})})
-   else if(e.kind!=='report')timeline.push({time:e.createdAt,node:md(key,e.text)})
-  }
-  timeline.sort((a,b)=>a.time-b.time)
-  for(const [i,{time,node,thought}] of timeline.entries()){
-   if(thought?.p)thought.p.took=Math.max(0,(timeline[i+1]?.time??d.finishedAt??time)-time)
-   blocks.push(node)
-  }
   const latest=index===dispatches.length-1
+  const turn=d.finishedAt==null&&latest&&!running?{...d,finishedAt:w.settledAt??w.updatedAt}:d
+  blocks.push(...workerTimeline(root,turn,tools.filter(e=>e.dispatchId===d.id),entries,surface,json))
   if(latest&&w.output&&!entries.some(e=>e.kind==='message'))blocks.push(col(`${root}.reply`,'omp.assistant',[md(`${root}.output`,w.output)],{chatPart:'reply'}))
   const report=entries.filter(e=>e.kind==='report').at(-1)
-  if(d.reported||report||(latest&&!running&&w.summary)){
+  const footer=turn.finishedAt!=null?usageFooter(root,turn):undefined
+  const hasReport=d.reported||report||(latest&&!running&&w.summary)
+  if(hasReport){
    const files=report?.report?.files_modified??(latest?w.filesModified:[])
    const path=report?.report?.report_path??(latest?w.reportPath:undefined)
-   const body=[md(`${root}.summary`,report?.text??(latest?w.summary??'':''))]
+   const body:ViewNode[]=[md(`${root}.summary`,report?.text??(latest?w.summary??'':''))]
    if(files.length)body.push(textNode(`${root}.files`,'code',['Files modified',...files].join('\n')))
    if(path)body.push(textNode(`${root}.reportPath`,'code',`Report file\n${path}`))
+   if(footer&&d.finishedAt==null)body.push(footer)
    blocks.push({id:`${root}.report`,k:'card',p:{head:`Report · ${d.status}`,tone:d.status==='done'?'success':'error'},c:body})
   }
+  if(footer&&(!hasReport||d.finishedAt!=null))blocks.push(footer)
   if(latest&&running&&!entries.some(e=>e.kind==='message'||e.kind==='thought'))blocks.push({id:`${root}.working`,k:'shimmer',p:{text:'Working…'}})
  }
  if(w.error)blocks.push(txt(`${id}.error`,'',w.error,{tone:'error'}))
@@ -1742,7 +1716,7 @@ export class TspProxy{
   }
   if(this.pendingView){
    this.syncWorkerScreenTodo(ops,screen,this.pendingView)
-   const blocks=workerChatBlocks(this.pendingView,readOnly,this.surfaceKind)
+   const blocks=workerChatBlocks(this.pendingView,readOnly,this.surfaceKind,this.helloKinds?.has('json'))
    updateChildren(ops,'main',screen.chat,blocks)
    screen.chat=blocks
    this.pendingView=undefined
@@ -1810,7 +1784,7 @@ export class TspProxy{
   this.workerComposer=composer
   if(this.pendingView&&this.mainSeen!==false){
    this.workerHudPlan=this.effectiveWorkerPlan(this.pendingView)
-   const blocks=workerChatBlocks(this.pendingView,this.events.readOnly?.(),this.surfaceKind)
+   const blocks=workerChatBlocks(this.pendingView,this.events.readOnly?.(),this.surfaceKind,this.helloKinds?.has('json'))
    updateChildren(ops,'main',this.workerChat,blocks)
    this.workerChat=blocks
    this.workerViewIds=blocks.map(node=>node.id)

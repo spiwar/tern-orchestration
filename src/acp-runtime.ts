@@ -1,14 +1,15 @@
+import {boundedOutput,providerUsage,structured,type WorkerUsage} from './worker-output'
 import {AcpClient} from './acp-client'
 import {acpInitialize,configOptions,matchCatalogModel,mergeSessionConfig,modeName,parseAgentCatalog,selectChoices,unavailableModel,type AcpSessionConfig,type ModelSuggestion} from './agent-catalog'
 import {resolveAgent} from './agent-registry'
 import {modeCandidates,providerProfile,type ProviderProfile} from './provider-profiles'
-import type {AgentCatalogEntry,DispatchRecord,PermissionMode,PlanStep,QuestionRecord,ToolDiff,ToolUpdate,WorkerRecord} from './types'
+import type {AgentCatalogEntry,Compaction,DispatchRecord,PermissionMode,PlanStep,QuestionRecord,ToolDiff,ToolUpdate,WorkerRecord} from './types'
 import {normalizePermissionMode,now} from './types'
 
 export interface RuntimeHooks{
  tool(workerId:string,e:Omit<ToolUpdate,'workerId'>):void
- output(workerId:string,dispatchId:string,kind:'message'|'thought'|'system',text:string):void
- usage(workerId:string,u:{tokens?:number;contextPct?:number}):void
+ output(workerId:string,dispatchId:string,kind:'message'|'thought'|'system',text:string,compaction?:Compaction):void
+ usage(workerId:string,u:WorkerUsage,dispatchId?:string):void
  sessionReady?(workerId:string,x:Partial<Pick<WorkerRecord,'acpSessionId'|'executedModel'|'executedEffort'|'currentMode'|'sessionTitle'|'plan'>>):void
  catalog?(entry:AgentCatalogEntry):void
  findModelSuggestion?(model:string,agent:string):ModelSuggestion|undefined
@@ -90,8 +91,9 @@ function toolDiffs(content:unknown):ToolDiff[]{
 function cancelAnswer(answer:string){return /^(?:cancel$|error:)/i.test(answer)}
 
 function workId(id:unknown):id is string{return typeof id==='string'&&id.length>0}
+function cancelled(state:unknown){return typeof state==='string'&&/^(cancelled|canceled|stopped|interrupted|aborted)$/i.test(state)}
 function workEnded(state:unknown){
- return state==='completed'||state==='failed'||state==='cancelled'||state==='stopped'||state==='canceled'
+ return state==='completed'||state==='failed'||cancelled(state)
 }
 
 function elicitationValue(value:unknown,field:any):boolean{
@@ -167,7 +169,7 @@ export class AcpWorkerRuntime{
    await this.optionUpdate
    if(this.optionError)throw this.optionError
    if(pr?.stopReason==='end_turn')for(const id of this.agyCommands)this.agyBackground.add(id)
-   if(pr?.usage)this.hooks.usage(this.worker.id,{tokens:pr.usage.totalTokens??pr.usage.total_tokens,contextPct:pr.usage.contextPct})
+   if(pr?.usage)this.hooks.usage(this.worker.id,providerUsage(pr.usage),dispatch.id)
    this.hooks.promptDone({...this.worker,acpSessionId:this.sessionId},dispatch,this.output,pr?.stopReason)
   }catch(e){
    const error=this.optionError??e
@@ -501,9 +503,12 @@ export class AcpWorkerRuntime{
    const diffs=toolDiffs(u.content)
    const source=commandInput(u.rawInput)??path??u.locations?.[0]?.path??diffs[0]?.path??u.target
    const target=(Array.isArray(source)?source.join(' '):typeof source==='string'?source:'').replace(/\s+/g,' ').trim().slice(0,180)
-   const rawOutput=outputText(u.rawOutput)||outputText(u.content)
+   const delta=u.outputDelta??u.output_delta??u.rawOutput?.delta??u.contentDelta??u.delta
+   const incremental=delta!=null||u.outputMode==='delta'||u.isDelta===true
+   const exitOnly=u.rawOutput&&typeof u.rawOutput==='object'&&!Array.isArray(u.rawOutput)&&Object.keys(u.rawOutput).every(key=>['exit_code','exitCode'].includes(key))
+   const rawOutput=outputText(delta)||(!exitOnly&&outputText(u.rawOutput))||outputText(u.content)
    const trailer=rawOutput.match(/(?:\r?\n|^)[ \t]*<shellId:[^\r\n]*? completed with exit code (-?\d+)>\s*$/i)
-   const rawExit=u.rawOutput?.exitCode??u.rawOutput?.exit_code??trailer?.[1]
+   const rawExit=u.rawOutput?.exitCode??u.rawOutput?.exit_code??u.exitCode??trailer?.[1]
    const exitCode=rawExit!=null&&rawExit!==''&&Number.isInteger(Number(rawExit))?Number(rawExit):undefined
    if(this.profile.backgroundDialect==='agy'&&workId(u.toolCallId)){
     if(workEnded(u.status)||exitCode!==undefined){
@@ -514,18 +519,26 @@ export class AcpWorkerRuntime{
      this.agyCommands.add(u.toolCallId)
     }
    }
-   const output=(trailer?rawOutput.slice(0,trailer.index):rawOutput).slice(0,2000).replace(/[\uD800-\uDBFF]$/,'')
-   const state=u.status==='failed'||(exitCode!==undefined&&exitCode!==0)?'err':u.status==='completed'||exitCode===0?'ok':u.status||typ==='tool_call'?'run':undefined
-   const files=[...(u.locations?.map((location:any)=>location.path)??[]),...(u.files??[]),...(path?[path]:[]),...diffs.map(diff=>diff.path)].filter(value=>typeof value==='string'&&value)
+   const output=boundedOutput(trailer?rawOutput.slice(0,trailer.index):rawOutput)
+   const state=cancelled(u.status)?'cancelled':u.status==='failed'||(exitCode!==undefined&&exitCode!==0)?'err'
+    :u.status==='completed'||exitCode===0?'ok':u.status||typ==='tool_call'?'run':undefined
+   const locations=Array.isArray(u.locations)?u.locations.slice(0,100).filter((l:any)=>typeof l?.path==='string')
+    .map(({path,line,endLine}:any)=>({path:path.slice(0,1024),line:Number.isInteger(line)?line:undefined,endLine:Number.isInteger(endLine)?endLine:undefined})):undefined
+   const start=u.rawInput?.startLine??u.rawInput?.start_line??u.rawInput?.offset
+   const files=[...(locations?.map((l:any)=>l.path)??[]),...(Array.isArray(u.files)?u.files:[]),...(path?[path]:[]),...diffs.map(diff=>diff.path)].filter(value=>typeof value==='string'&&value)
    this.hooks.tool(this.worker.id,{dispatchId:this.currentDispatch,toolCallId:u.toolCallId,
     label:title??(typ==='tool_call_update'?'':'tool'),state,t0:u.t0??now(),
-    t1:u.t1??(state==='ok'||state==='err'?now():undefined),target:target||undefined,
-    files:files.length?[...new Set(files)]:undefined,output:output||undefined,kind:typeof u.kind==='string'?u.kind:undefined,
+    t1:u.t1??(state&&state!=='run'?now():undefined),target:target||undefined,
+    files:files.length?[...new Set(files)]:undefined,...output,outputMode:incremental?'delta':'snapshot',
+    locations,startLine:Number.isInteger(start)?start:undefined,rawOutput:exitOnly||incremental?undefined:structured(u.rawOutput),content:incremental?undefined:structured(u.content),
+    kind:typeof u.kind==='string'?u.kind:undefined,
     diffs:diffs.length?diffs:undefined,cwd:typeof cwd==='string'?cwd:undefined,exitCode})
   }else if(typ==='compaction_update'||typ==='compaction_summary_chunk'){
-   const detail=outputText(u.summary??u.content??u.text??u.status).trim().slice(0,500)
-   this.hooks.output(this.worker.id,this.currentDispatch,'system',`Context compaction${detail?`: ${detail}`:'.'}`)
-  }else if(typ==='usage_update')this.hooks.usage(this.worker.id,{tokens:u.used??u.tokens??u.total_tokens,contextPct:u.size&&u.used?u.used/u.size*100:(u.contextPct??u.context_percent)})
+   const chunk=typ==='compaction_summary_chunk',id=u.compactionId??u.compaction_id??u.id
+   const detail=boundedOutput(outputText(u.summary??u.content??u.text??u.status)).output
+   this.hooks.output(this.worker.id,this.currentDispatch,'system',`Context compaction${detail?`: ${detail}`:'.'}`,
+    {chunk,id:typeof id==='string'?id:undefined,status:typeof u.status==='string'?u.status:undefined})
+  }else if(typ==='usage_update')this.hooks.usage(this.worker.id,providerUsage(u),this.currentDispatch)
  }
  currentDispatch=''
  private ask(question:string,options?:string[]){

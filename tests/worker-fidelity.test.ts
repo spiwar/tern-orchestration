@@ -1,0 +1,267 @@
+import {afterEach,expect,test} from 'bun:test'
+import {mkdtempSync,rmSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {AcpWorkerRuntime} from '../src/acp-runtime'
+import {Broker} from '../src/broker'
+import {Store} from '../src/db'
+import {workerChatBlocks} from '../src/tsp-proxy'
+import type {ToolEvent,TranscriptEntry} from '../src/types'
+import {workerDiff} from '../src/worker-diff'
+import {providerUsage} from '../src/worker-output'
+
+let broker:Broker|undefined
+afterEach(async()=>{await broker?.stop();broker=undefined})
+
+function setup(store=new Store()){
+ const b=broker=new Broker({dataDir:tmpdir()},store)
+ const worker=store.createWorker({status:'running',pane:'p',task:'Review',cwd:process.cwd()})
+ const dispatch=store.createDispatch({task:worker.task,workerId:worker.id})
+ const ids={workerId:worker.id,dispatchId:dispatch.id}
+ const runtime=new AcpWorkerRuntime(worker,b,{brokerJsonPath:'',cliPath:'',bunExe:process.execPath})
+ runtime.currentDispatch=dispatch.id
+ runtime.sessionId='session'
+ const send=(sessionUpdate:string,fields:Record<string,unknown>)=>runtime['notification']({params:{sessionId:'session',update:{sessionUpdate,...fields}}})
+ const view=()=>b.workerView(worker.id)!
+ const blocks=()=>workerChatBlocks(view())
+ const tool=(id:number,label='Read',params:Partial<ToolEvent>={}):ToolEvent=>({
+  ...ids,id,label,t0:id*10,t1:id*10+5,state:'ok',target:id+'.ts',output:'value '+id,...params,
+ })
+ const entry=(kind:TranscriptEntry['kind'],createdAt:number,text='text'):TranscriptEntry=>({...ids,kind,createdAt,text})
+ return {store,b,send,view,blocks,worker,dispatch,tool,entry,ids}
+}
+
+type Block=ReturnType<typeof workerChatBlocks>[number]
+function flatten(nodes:Block[]):Block[]{return nodes.flatMap(n=>[n,...flatten(n.c??[])])}
+
+test.each(['cancelled','canceled','interrupted','stopped','aborted'])('%s without exit freezes a running tool',status=>{
+ const {send,view,blocks}=setup()
+ const toolCallId='shell',t0=Date.now()-100
+ send('tool_call',{toolCallId,title:'Run',kind:'execute',t0,rawOutput:'abc'})
+ const live=blocks().find(n=>n.k==='tool')!
+ expect(live.p?.age).toBeGreaterThanOrEqual(100)
+ expect(live.p?.took).toBeUndefined()
+ expect(live.c?.[0]).toMatchObject({k:'ansi',p:{text:'abc',follow:true,preview:{lines:8}}})
+ send('tool_call_update',{toolCallId,status})
+ const [event]=view().tools
+ expect(event.state).toBe('cancelled')
+ expect(event.t1).toBeGreaterThan(t0)
+ expect(event.exitCode).toBeUndefined()
+ send('tool_call_update',{toolCallId,outputDelta:' end'})
+ const done=blocks().find(n=>n.k==='tool')!
+ expect(done.p).toMatchObject({status:'cancelled',tone:'warning',took:event.t1!-t0})
+ expect(done.p?.age).toBeUndefined()
+ expect(done.c?.[0].p).toMatchObject({text:'abc end',follow:false})
+})
+
+test('ACP snapshots replace, explicit deltas append, and truncation retains the last error across SQLite updates',()=>{
+ const {send,view,blocks,store,worker}=setup()
+ const toolCallId='run'
+ send('tool_call',{toolCallId,title:'Shell',rawOutput:'head'})
+ for(let i=0;i<2;i++)send('tool_call_update',{toolCallId,rawOutput:'head\nline'})
+ for(let i=0;i<2;i++)send('tool_call_update',{toolCallId,outputDelta:'!'})
+ expect(view().tools[0].output).toBe('head\nline!!')
+ const body='head\n'+'😀'.repeat(6000)+'\nlast error'
+ for(let i=0;i<2;i++)send('tool_call_update',{toolCallId,rawOutput:{stdout:body}})
+ send('tool_call_update',{toolCallId,delta:' on line 4'})
+ send('tool_call_update',{toolCallId,status:'completed',rawOutput:{exitCode:1}})
+ expect(view().tools).toHaveLength(1)
+ const [event]=view().tools
+ expect(event).toMatchObject({truncated:true,totalChars:body.length+10,state:'err',exitCode:1})
+ expect(event.output!.length).toBeLessThanOrEqual(8000)
+ expect(event.output).toStartWith('head\n')
+ expect(event.output).toEndWith('last error on line 4')
+ expect(event.output).not.toContain('\uFFFD')
+ expect(event.output?.split('output truncated')).toHaveLength(2)
+ expect(event.rawOutput).toBeUndefined()
+ expect(store.tools(worker.id)[0].output).toEndWith('last error on line 4')
+ expect(blocks().find(n=>n.k==='tool')?.p).toMatchObject({exit:1,status:'error'})
+ send('tool_call',{toolCallId:'ok',title:'Run',rawOutput:{stdout:'ok',exit_code:0}})
+ expect(view().tools[1]).toMatchObject({state:'ok',exitCode:0,t1:expect.any(Number)})
+})
+
+test('separate Myers hunks preserve line offsets after an insertion and have three lines of context',()=>{
+ const before=Array.from({length:25},(_,i)=>String(i+1))
+ const after=[...before]
+ after[19]='new';after.splice(4,0,'extra')
+ const patch=workerDiff({path:'sample',oldText:before.join('\r\n'),newText:after.join('\n')})
+ expect(patch).toMatchObject({added:2,removed:1,truncated:false,hunks:[
+  {oldStart:2,newStart:2,lines:[' 2',' 3',' 4','+extra',' 5',' 6',' 7']},
+  {oldStart:17,newStart:18,lines:[' 17',' 18',' 19','-20','+new',' 21',' 22',' 23']},
+ ]})
+ expect(patch).not.toHaveProperty('mode')
+})
+
+test('empty, unchanged, add, delete and repeated lines',()=>{
+ const diff=(oldText:string,newText:string)=>workerDiff({path:'sample',oldText,newText})
+ expect(diff('','').hunks).toEqual([])
+ expect(diff('a\r\nb\r\n','a\nb\n').hunks).toEqual([])
+ expect(diff('','one\ntwo\n')).toMatchObject({added:2,removed:0,hunks:[{oldStart:1,newStart:1,lines:['+one','+two']}]})
+ expect(diff('one\ntwo\n','')).toMatchObject({added:0,removed:2,hunks:[{lines:['-one','-two']}]})
+ expect(diff('a\nb\na\nb','b\na\nb\na')).toMatchObject({added:1,removed:1})
+})
+
+test('huge replacements, additions and individual lines have bounded previews',()=>{
+ const huge='x\n'.repeat(50000)
+ const patch=workerDiff({path:'big',oldText:huge,newText:'y\n'.repeat(50000)})
+ expect(patch).toMatchObject({added:50000,removed:50000,approximate:true,truncated:true})
+ expect(patch.hunks[0].lines.length).toBeLessThanOrEqual(1200)
+ expect(workerDiff({path:'big',newText:huge})).toMatchObject({added:50000,truncated:true})
+ expect(workerDiff({path:'big',newText:'a'.repeat(200000)}).truncated).toBe(true)
+})
+
+test('multiple files, replay and edit badges survive partial updates',()=>{
+ const {send,blocks}=setup()
+ const toolCallId='edit'
+ send('tool_call',{toolCallId,kind:'edit',title:'Edit',content:[{type:'diff',path:'first',oldText:'x',newText:'y'}]})
+ for(let i=0;i<2;i++)send('tool_call_update',{toolCallId,status:'completed',content:[{type:'diff',path:'second',newText:'z'}]})
+ const tool=blocks().find(n=>n.k==='tool')!
+ expect(tool.c?.map(n=>n.p?.path)).toEqual(['first','second'])
+ expect(tool.c?.every(n=>n.k==='diff'&&!('mode' in n.p!))).toBe(true)
+ expect(tool.p?.badges.map((badge:{text:string})=>badge.text)).toEqual(['+1','-1','+1'])
+})
+
+test('only adjacent successful reads form expandable groups inside a dispatch',()=>{
+ const {view,tool,entry,dispatch}=setup()
+ const tools=[tool(1),tool(2),tool(3),tool(4,'Read',{state:'err'}),tool(5),tool(6,'Grep'),tool(7),tool(8),tool(9,'Read',{dispatchId:'other'})]
+ const transcript=[entry('message',25),entry('system',75,'Permission requested')]
+ const blocks=workerChatBlocks({...view(),dispatches:[dispatch,{...dispatch,id:'other'}],tools,transcript})
+ const frames=blocks.filter(n=>n.k==='tool')
+ expect(frames).toHaveLength(8)
+ expect(frames.filter(n=>n.p?.role==='omp.tool.read')).toHaveLength(1)
+ expect(frames[0].c).toMatchObject([
+  {k:'section',p:{head:'1.ts',collapsible:true,collapsed:true},c:[{k:'code',p:{numbers:true,path:'1.ts',start:1,text:'value 1'}}]},
+  {k:'section',p:{head:'2.ts',collapsible:true,collapsed:true}},
+ ])
+ expect(frames[2].p?.status).toBe('error')
+})
+
+test('real runtime, broker, and SQLite reopen retain typed reads, search, web sources, and structured MCP output',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'worker-fidelity-'))
+ try{
+  const file=join(dir,'store.db')
+  const {b,send,view,worker}=setup(new Store(file))
+  send('tool_call',{toolCallId:'r',title:'Read',locations:[{path:'a.ts',line:9,endLine:11}]})
+  send('tool_call_update',{toolCallId:'r',status:'completed',content:[{type:'content',content:{type:'text',text:'source'}}]})
+  send('tool_call',{toolCallId:'g',title:'Grep',status:'completed',rawOutput:{matches:[
+   {path:'a.ts',line:9,text:'nine'},{path:'b.ts',line:4,text:'four'},{path:'a.ts',line:1,text:'one'},
+  ]}})
+  send('tool_call',{toolCallId:'w',title:'WebSearch',status:'completed',rawOutput:{results:[
+   {title:'Safe',url:'https://example.org/a',snippet:'Source'},
+   {title:'Bad',url:'javascript:alert(1)'},{url:'file:///tmp'},{url:'https://user:pass@example.org'},{title:'Missing'},
+  ]}})
+  send('tool_call',{toolCallId:'m',title:'mcp__demo',status:'completed',rawOutput:{structuredContent:{count:0}}})
+  const saved=view()
+  await b.stop()
+  broker=undefined
+  const reopened=new Store(file)
+  try{
+   const tools=reopened.toolsForView(worker.id)
+   expect(tools[0].locations).toEqual([{path:'a.ts',line:9,endLine:11}])
+   const nodes=flatten(workerChatBlocks({...saved,tools}))
+   expect(nodes.filter(n=>n.k==='code').map(n=>n.p)).toMatchObject([
+    {path:'a.ts',start:9,numbers:true,text:'source'},
+    {path:'a.ts',start:1,nums:[1,9],text:'one\nnine'},
+    {path:'b.ts',start:4,nums:[4],text:'four'},
+   ])
+   expect(nodes.filter(n=>n.p?.role==='omp.tool.search.file')).toHaveLength(2)
+   expect(nodes.filter(n=>n.p?.role==='omp.tool.source').map(n=>n.p?.href)).toEqual(['https://example.org/a'])
+   expect(nodes.find(n=>n.k==='json')?.p?.value).toEqual({count:0})
+   expect(nodes.find(n=>n.c?.some(c=>c.k==='json'))?.p?.collapsible).toBe(true)
+   expect(flatten(workerChatBlocks(saved,false,'acp',false)).some(n=>n.k==='json')).toBe(false)
+  }finally{reopened.close()}
+ }finally{
+  try{await broker?.stop()}finally{rmSync(dir,{recursive:true,force:true})}
+ }
+})
+
+test('fallbacks preserve text for missing links, empty results, binary files and malformed JSON',()=>{
+ const {view,tool}=setup()
+ const tools=[tool(1,'WebSearch',{rawOutput:{sources:[{title:'no link'}]}}),tool(2,'Grep',{rawOutput:{matches:[]}}),
+  tool(3,'Read',{rawOutput:{binary:true},output:'binary file'}),tool(4,'MCP',{output:'{not JSON'})]
+ const bodies=workerChatBlocks({...view(),tools}).filter(n=>n.k==='tool').map(n=>n.c?.[0])
+ expect(bodies.map(n=>n?.p?.text)).toEqual(['value 1','No matches','binary file','{not JSON'])
+ expect(bodies[2]?.p?.numbers).toBeUndefined()
+})
+
+test('a thought or permission between two reads at the same millisecond remains a boundary on replay',()=>{
+ const {store,blocks,tool,entry}=setup()
+ const read=tool(1,'Read',{t0:100})
+ store.addTool(read)
+ store.transcript(entry('thought',100,'first'))
+ store.addTool(read)
+ store.transcript(entry('system',100,'Permission requested'))
+ store.addTool(read)
+ const nodes=blocks()
+ expect(nodes.filter(n=>n.k==='tool')).toHaveLength(3)
+ expect(flatten(nodes).find(n=>n.p?.role==='omp.thinking')?.p?.took).toBe(0)
+ expect(flatten(nodes).some(n=>n.k==='spinner')).toBe(false)
+})
+
+test('structured content, location-only search, and updated snapshots render the latest provider data',()=>{
+ const {send,blocks,view}=setup()
+ send('tool_call',{title:'Read',toolCallId:'r',rawInput:{file_path:'one.ts',offset:3},rawOutput:{content:'line',startLine:5},status:'completed'})
+ send('tool_call',{title:'Grep',toolCallId:'g',locations:[{path:'test.ts',line:8}],content:[{type:'content',content:{type:'text',text:'hit'}}],status:'completed'})
+ send('tool_call',{title:'MCP',toolCallId:'m',content:[{type:'content',content:{type:'text',text:'{"nested":[1,2]}'}}],status:'completed'})
+ send('tool_call',{title:'Execute',toolCallId:'x',rawOutput:'x'.repeat(12000)})
+ send('tool_call_update',{toolCallId:'x',rawOutput:'short',status:'completed'})
+ const nodes=flatten(blocks())
+ expect(nodes.find(n=>n.k==='code'&&n.p?.path==='one.ts')?.p).toMatchObject({start:5,text:'line'})
+ expect(nodes.find(n=>n.k==='code'&&n.p?.path==='test.ts')?.p).toMatchObject({nums:[8],text:'hit'})
+ expect(nodes.find(n=>n.k==='json')?.p?.value).toEqual({nested:[1,2]})
+ expect(view().tools[3].output).toBe('short')
+ expect(view().tools[3].truncated).toBeUndefined()
+})
+
+test('live thoughts freeze at the next tool, message, report or interrupted finish and retain identity',()=>{
+ const {view,tool,entry,dispatch}=setup()
+ const data={...view(),transcript:[entry('thought',10)]}
+ const live=flatten(workerChatBlocks(data))
+ const thought=live.find(n=>n.k==='section'&&n.p?.chatPart==='thought')!
+ expect(live.some(n=>n.p?.role==='omp.thinking.live')).toBe(true)
+ expect(live.some(n=>n.k==='spinner')).toBe(true)
+ expect(live.some(n=>n.k==='elapsed'&&n.p?.format==='short')).toBe(true)
+ expect(thought.p?.took).toBeUndefined()
+ for(const patch of [{tools:[tool(2)]},{transcript:[...data.transcript,entry('message',20)]},
+  {transcript:[...data.transcript,entry('report',20)]},{dispatches:[{...dispatch,status:'stopped' as const,finishedAt:20}]}]){
+  const nodes=flatten(workerChatBlocks({...data,...patch}))
+  expect(nodes.find(n=>n.id===thought.id)?.p).toMatchObject({role:'omp.thinking',took:10})
+  expect(nodes.some(n=>n.k==='spinner')).toBe(false)
+ }
+})
+
+test('compaction snapshots and chunks group by ID without losing whitespace or long summaries',()=>{
+ const {send,blocks}=setup()
+ const long='detail '.repeat(125)
+ send('compaction_update',{compactionId:'one',status:'in_progress'})
+ send('compaction_summary_chunk',{compactionId:'one',content:{text:long}})
+ send('compaction_summary_chunk',{compactionId:'one',text:'end'})
+ send('compaction_update',{compactionId:'one',status:'completed',summary:long+'end'})
+ send('compaction_update',{compactionId:'two',summary:'next'})
+ const groups=blocks().filter(n=>n.p?.role==='omp.compaction')
+ expect(groups.map(n=>n.c?.[0].p?.text)).toEqual([long+'end','next'])
+ expect(groups.every(n=>n.p?.collapsible&&n.p?.collapsed)).toBe(true)
+})
+
+test('zero context is preserved and only provider counts and costs enter their own settled dispatch',()=>{
+ const {send,store,dispatch,view,worker,blocks}=setup()
+ send('usage_update',{used:0,size:100,contextPct:99})
+ expect(view().worker.contextPct).toBe(0)
+ expect(providerUsage({used:400,size:500}).tokens).toBeUndefined()
+ expect(view().dispatches[0].usage).toBeUndefined()
+ store.finishDispatch(dispatch.id,'done')
+ const first=blocks().find(n=>n.p?.role==='omp.turn.usage')!
+ expect(first.c).toHaveLength(1)
+ expect(first.c?.[0].p?.stopped).toBe(view().dispatches[0].finishedAt!-dispatch.createdAt)
+ const next=store.createDispatch({workerId:worker.id,task:'More'})
+ const runtime=new AcpWorkerRuntime(worker,broker!,{brokerJsonPath:'',cliPath:'',bunExe:process.execPath})
+ runtime.currentDispatch=next.id
+ runtime['notification']({params:{update:{sessionUpdate:'usage_update',input_tokens:0,outputTokens:8,totalTokens:8}}})
+ runtime['notification']({params:{update:{sessionUpdate:'usage_update',cost:{amount:0,currency:'USD'}}}})
+ store.finishDispatch(next.id,'done')
+ expect(view().dispatches[1].usage).toEqual({inputTokens:0,outputTokens:8,tokens:8,cost:0,currency:'USD'})
+ const footers=blocks().filter(n=>n.p?.role==='omp.turn.usage')
+ expect(footers).toHaveLength(2)
+ expect(footers[0].c).toHaveLength(1)
+ expect(footers[1].c?.slice(1).map(n=>n.p?.text)).toEqual(['0 in · 8 out · 8 tokens','0 USD'])
+})

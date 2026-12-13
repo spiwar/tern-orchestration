@@ -1,6 +1,7 @@
 import {Database} from 'bun:sqlite'
 import {createHash} from 'node:crypto'
-import type {AgentCatalogEntry,DispatchRecord,HandoffRecord,HandoffState,QueuedWorkerMessage,QuestionRecord,ToolEvent,ToolUpdate,TranscriptEntry,WakeRecord,WidgetRecord,WorkerRecord} from './types'
+import {boundedOutput,toolDetails} from './worker-output'
+import type {AgentCatalogEntry,DispatchUsage,DispatchRecord,HandoffRecord,HandoffState,QueuedWorkerMessage,QuestionRecord,ToolEvent,ToolUpdate,TranscriptEntry,WakeRecord,WidgetRecord,WorkerRecord} from './types'
 import {now,rid} from './types'
 
 export const coordinatorAddressPrefix='@coordinator:'
@@ -147,6 +148,7 @@ CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY,sourcePane TEXT,sourceWi
   this.db.transaction(()=>{
    for(const [table,column,definition] of [
     ['tool_events','output','TEXT'],['tool_events','kind','TEXT'],['tool_events','diffs','TEXT'],['tool_events','cwd','TEXT'],['tool_events','exitCode','INTEGER'],
+    ['tool_events','details','TEXT'],['dispatches','usage','TEXT'],['transcript_entries','compaction','TEXT'],['transcript_entries','afterToolId','INTEGER'],
     ['transcript_entries','report','TEXT'],['workers','agent',"TEXT DEFAULT 'codex'"],
     ['workers','plan','TEXT'],['workers','currentMode','TEXT'],['workers','sessionTitle','TEXT'],
     ['workers','coordinatorId','TEXT'],['workers','interruptedAt','INTEGER'],
@@ -321,7 +323,14 @@ INSERT OR IGNORE INTO coordinators(id,provider)
    (SELECT COUNT(*) FROM questions WHERE status='pending') AS pendingQuestions`).get()!
  }
  dispatch(id:string){return this.db.query(`SELECT ${dispatchFields} FROM dispatches WHERE id=?`).get(id)as DispatchRecord|undefined}
- dispatchesFor(workerId:string){return (this.db.query(`SELECT ${dispatchFields} FROM dispatches WHERE workerId=? ORDER BY createdAt,rowid`).all(workerId) as DispatchRecord[]).map(d=>({...d,reported:!!d.reported}))}
+ updateUsage(workerId:string,id:string,usage:DispatchUsage){
+  this.db.run("UPDATE dispatches SET usage=json_patch(COALESCE(usage,'{}'),?) WHERE workerId=? AND id=?",[JSON.stringify(usage),workerId,id])
+ }
+ dispatchesFor(workerId:string){
+  type Row=Omit<DispatchRecord,'usage'>&{usage:string|null}
+  return this.db.query<Row,[string]>(`SELECT ${dispatchFields},usage FROM dispatches WHERE workerId=? ORDER BY createdAt,rowid`).all(workerId)
+   .map(d=>({...d,reported:!!d.reported,usage:d.usage?JSON.parse(d.usage):undefined}))
+ }
  latestDispatchFor(workerId:string){return this.db.query<DispatchRecord,[string]>(`SELECT ${dispatchFields} FROM dispatches WHERE workerId=? ORDER BY createdAt DESC,rowid DESC LIMIT 1`).get(workerId)}
  enqueueWorkerMessage(workerId:string,task:string):QueuedWorkerMessage{
   const message:QueuedWorkerMessage={id:rid('msg'),workerId,task,status:'queued',createdAt:now()}
@@ -352,32 +361,45 @@ INSERT OR IGNORE INTO coordinators(id,provider)
  getIdempotent(key:string){const r=this.db.query('SELECT response FROM idempotency_keys WHERE key=?').get(key)as any;return r?JSON.parse(r.response):undefined}
  putIdempotent(key:string,response:any){this.db.run('INSERT OR REPLACE INTO idempotency_keys VALUES (?,?,?)',[key,JSON.stringify(response),now()])}
  addTool(e:Omit<ToolEvent,'id'>){this.upsertTool(e)}
- private rowTool(r:any):ToolEvent{return{...r,files:JSON.parse(r.files||'[]'),output:r.output??undefined,kind:r.kind??undefined,diffs:r.diffs?JSON.parse(r.diffs):undefined,cwd:r.cwd??undefined,exitCode:r.exitCode??undefined}}
+ private rowTool({details,...r}:any):ToolEvent{return{...r,...JSON.parse(details||'{}'),files:JSON.parse(r.files||'[]'),output:r.output??undefined,kind:r.kind??undefined,diffs:r.diffs?JSON.parse(r.diffs):undefined,cwd:r.cwd??undefined,exitCode:r.exitCode??undefined}}
  upsertTool(e:ToolUpdate){
   const row=e.toolCallId&&this.db.query('SELECT * FROM tool_events WHERE workerId=? AND dispatchId=? AND toolCallId=?').get(e.workerId,e.dispatchId,e.toolCallId)
-  if(row){
-   const old=this.rowTool(row)
+  const old=row?this.rowTool(row):undefined
+  const {output,details}=toolDetails(e,old)
+  if(old){
    const diffs=e.diffs?new Map([...(old.diffs??[]),...e.diffs].map(diff=>[diff.path,diff])):undefined
    const event:ToolEvent={...old,label:e.label.trim()||old.label,target:e.target?.trim()||old.target,
-    state:e.state??old.state,t1:e.t1??old.t1,files:e.files?[...new Set([...(old.files??[]),...e.files])]:old.files,output:e.output||old.output,
+    state:old.state!=='run'&&e.state==='run'?old.state:e.state??old.state,t1:old.t1??e.t1,files:e.files?[...new Set([...(old.files??[]),...e.files])]:old.files,output,...details,
     kind:e.kind??old.kind,diffs:diffs?[...diffs.values()]:old.diffs,cwd:e.cwd??old.cwd,exitCode:e.exitCode??old.exitCode}
-   this.db.run('UPDATE tool_events SET label=?,state=?,t1=?,target=?,files=?,output=?,kind=?,diffs=?,cwd=?,exitCode=? WHERE id=?',
-    [event.label,event.state,event.t1??null,event.target??null,JSON.stringify(event.files??[]),event.output??null,event.kind??null,event.diffs?JSON.stringify(event.diffs):null,event.cwd??null,event.exitCode??null,event.id!])
+   this.db.run('UPDATE tool_events SET label=?,state=?,t1=?,target=?,files=?,output=?,kind=?,diffs=?,cwd=?,exitCode=?,details=? WHERE id=?',
+    [event.label,event.state,event.t1??null,event.target??null,JSON.stringify(event.files??[]),event.output??null,event.kind??null,event.diffs?JSON.stringify(event.diffs):null,event.cwd??null,event.exitCode??null,JSON.stringify(details),event.id!])
    return{inserted:false,event}
   }
   const state=e.state??'run'
-  const insert=this.db.run('INSERT INTO tool_events(toolCallId,workerId,dispatchId,label,state,t0,t1,target,files,output,kind,diffs,cwd,exitCode) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-   [e.toolCallId??null,e.workerId,e.dispatchId,e.label,state,e.t0,e.t1??null,e.target??null,JSON.stringify(e.files??[]),e.output??null,e.kind??null,e.diffs?JSON.stringify(e.diffs):null,e.cwd??null,e.exitCode??null])
-  return{inserted:true,event:{...e,state,id:Number(insert.lastInsertRowid)}}
+  const insert=this.db.run('INSERT INTO tool_events(toolCallId,workerId,dispatchId,label,state,t0,t1,target,files,output,kind,diffs,cwd,exitCode,details) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+   [e.toolCallId??null,e.workerId,e.dispatchId,e.label,state,e.t0,e.t1??null,e.target??null,JSON.stringify(e.files??[]),output??null,e.kind??null,e.diffs?JSON.stringify(e.diffs):null,e.cwd??null,e.exitCode??null,JSON.stringify(details)])
+  const {outputMode,...event}=e
+  return{inserted:true,event:{...event,output,...details,state,id:Number(insert.lastInsertRowid)}}
  }
  trayEvents(workerId:string){
   return this.db.query(`SELECT id,workerId,dispatchId,toolCallId,label,state,t0,t1,target,files,kind,cwd,exitCode
    FROM tool_events WHERE workerId=? ORDER BY id DESC LIMIT 8`).all(workerId).reverse().map(row=>this.rowTool(row))
  }
- tools(workerId:string,limit=20){return this.db.query('SELECT * FROM tool_events WHERE workerId=? ORDER BY id DESC LIMIT ?').all(workerId,limit).map(r=>this.rowTool(r))}
+ tools(workerId:string,limit=20){return this.db.query('SELECT * FROM tool_events WHERE workerId=? ORDER BY id DESC LIMIT ?').all(workerId,limit).map(r=>{
+  const event=this.rowTool(r)
+  return event.output?{...event,...boundedOutput(event.output,event.totalChars,2000)}:event
+ })}
  toolsForView(workerId:string){return this.db.query('SELECT * FROM tool_events WHERE workerId=? ORDER BY t0 DESC,id DESC LIMIT 200').all(workerId).reverse().map(r=>this.rowTool(r))}
- transcript(e:Omit<TranscriptEntry,'id'>){this.db.run('INSERT INTO transcript_entries(workerId,dispatchId,kind,text,createdAt,report) VALUES (?,?,?,?,?,?)',[e.workerId,e.dispatchId,e.kind,e.text,e.createdAt,e.report?JSON.stringify(e.report):null])}
- transcriptFor(workerId:string){return (this.db.query('SELECT * FROM transcript_entries WHERE workerId=? ORDER BY id').all(workerId) as (Omit<TranscriptEntry,'report'>&{report:string|null})[]).map(e=>({...e,report:e.report?JSON.parse(e.report):undefined} as TranscriptEntry))}
+ transcript(e:Omit<TranscriptEntry,'id'>){
+  this.db.run(`INSERT INTO transcript_entries(workerId,dispatchId,kind,text,createdAt,report,compaction,afterToolId)
+   VALUES (?,?,?,?,?,?,?,(SELECT COALESCE(MAX(id),0) FROM tool_events WHERE workerId=?))`,
+   [e.workerId,e.dispatchId,e.kind,e.text,e.createdAt,e.report?JSON.stringify(e.report):null,e.compaction?JSON.stringify(e.compaction):null,e.workerId])
+ }
+ transcriptFor(workerId:string){
+  type Row=Omit<TranscriptEntry,'report'|'compaction'>&{report:string|null;compaction:string|null}
+  return this.db.query<Row,[string]>('SELECT * FROM transcript_entries WHERE workerId=? ORDER BY id').all(workerId)
+   .map((e):TranscriptEntry=>({...e,compaction:e.compaction?JSON.parse(e.compaction):undefined,report:e.report?JSON.parse(e.report):undefined}))
+ }
  question(q:Partial<QuestionRecord>&{workerId:string;dispatchId:string;question:string}):QuestionRecord{
   const x:QuestionRecord={id:q.id??rid('q'),status:'pending',createdAt:now(),...q}as QuestionRecord
   this.db.run('INSERT INTO questions (id,workerId,dispatchId,question,options,status,answer,createdAt,answeredAt,kind) VALUES (?,?,?,?,?,?,?,?,?,?)',[x.id,x.workerId,x.dispatchId,x.question,JSON.stringify(x.options??null),x.status,x.answer??null,x.createdAt,x.answeredAt??null,x.kind??null]);return x

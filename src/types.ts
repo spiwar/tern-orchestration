@@ -36,11 +36,21 @@ export type ToolDiff={path:string;oldText?:string;newText?:string}
 export interface CoordinatorBinding{id:string;provider:string;sessionId?:string;pane:string;windowKey:string;connection:string;generation:number;readOnly:boolean;cwd?:string}
 export type CoordinatorSummary=Pick<CoordinatorBinding,'id'|'provider'|'sessionId'|'generation'|'cwd'>&{pane?:string;windowKey?:string;state:'attached'|'detached'|'unbound';activeCount:number;waitingCount:number;unreadCount:number;interruptedCount:number;viewers:string[]}
 export interface WorkerRecord{id:string;name:string;windowKey:string;pane:string;task:string;agent:string;model?:string;effort?:string;mode:PermissionMode;status:WorkerStatus;dismissed:boolean;createdAt:number;updatedAt:number;startedAt?:number;settledAt?:number;interruptedAt?:number;summary?:string;output?:string;error?:string;reportPath?:string;filesModified:string[];toolCount:number;tokens?:number;contextPct?:number;currentDoing?:string;acpSessionId?:string;executedModel?:string;executedEffort?:string;worktreePath?:string;worktreeBranch?:string;cwd:string;plan?:PlanStep[];currentMode?:string;sessionTitle?:string;coordinatorId?:string}
-export interface DispatchRecord{id:string;workerId:string;task:string;status:'running'|'done'|'failed'|'stopped';createdAt:number;finishedAt?:number;followUpOf?:string;clientRequestId?:string;reported:boolean}
-export interface ToolEvent{id?:number;toolCallId?:string;workerId:string;dispatchId:string;label:string;state:'run'|'ok'|'err';t0:number;t1?:number;target?:string;files?:string[];output?:string;kind?:string;diffs?:ToolDiff[];cwd?:string;exitCode?:number}
-export type ToolUpdate=Omit<ToolEvent,'id'|'state'>&{state?:ToolEvent['state']}
+export type DispatchUsage={tokens?:number;inputTokens?:number;outputTokens?:number;cost?:number;currency?:string}
+export interface DispatchRecord{id:string;workerId:string;task:string;status:'running'|'done'|'failed'|'stopped';createdAt:number;finishedAt?:number;followUpOf?:string;clientRequestId?:string;reported:boolean;usage?:DispatchUsage}
+export type ToolDetails={
+ truncated?:boolean
+ totalChars?:number
+ rawOutput?:unknown
+ content?:unknown
+ locations?:{path:string;line?:number;endLine?:number}[]
+ startLine?:number
+}
+export interface ToolEvent extends ToolDetails{id?:number;toolCallId?:string;workerId:string;dispatchId:string;label:string;state:'run'|'ok'|'err'|'cancelled';t0:number;t1?:number;target?:string;files?:string[];output?:string;kind?:string;diffs?:ToolDiff[];cwd?:string;exitCode?:number}
+export type ToolUpdate=Omit<ToolEvent,'id'|'state'>&{state?:ToolEvent['state'];outputMode?:'snapshot'|'delta'}
 export interface QuestionRecord{id:string;workerId:string;dispatchId:string;question:string;kind?:'permission'|'question';options?:string[];status:'pending'|'answered'|'cancelled';answer?:string;createdAt:number;answeredAt?:number}
-export interface TranscriptEntry{id?:number;workerId:string;dispatchId:string;kind:'message'|'thought'|'tool'|'report'|'system';text:string;createdAt:number;report?:Pick<ReportDoneInput,'files_modified'|'report_path'>}
+export type Compaction={id?:string;chunk:boolean;status?:string}
+export interface TranscriptEntry{id?:number;afterToolId?:number;workerId:string;dispatchId:string;kind:'message'|'thought'|'tool'|'report'|'system';text:string;createdAt:number;report?:Pick<ReportDoneInput,'files_modified'|'report_path'>;compaction?:Compaction}
 export type QueuedWorkerMessage={id:string;workerId:string;task:string;status:'queued'|'delivered'|'cancelled';createdAt:number;deliveredAt?:number;dispatchId?:string}
 export interface WorkerView{worker:WorkerRecord;dispatches:DispatchRecord[];tools:ToolEvent[];transcript:TranscriptEntry[];plan?:PlanStep[];queuedMessages?:QueuedWorkerMessage[]}
 export interface WakeRecord{id:string;windowKey:string;pane:string;workerId?:string;coordinatorId?:string;kind:string;text:string;status:'pending'|'delivered'|'cancelled';createdAt:number;deliveredAt?:number}
