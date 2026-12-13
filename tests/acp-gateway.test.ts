@@ -1,0 +1,349 @@
+import {expect,test} from 'bun:test'
+import {PassThrough,Writable} from 'node:stream'
+import {AcpGateway,AcpStateFacts,idKey,lineSplitter,optionalTransform,runAcpGateway,zcodeSteeringShield,type AcpFrame,type AcpMessage,type AcpMiddleware} from '../src/acp-gateway'
+
+const decode=(value:AcpMessage|AcpFrame)=>{
+ try{return typeof value==='string'||Buffer.isBuffer(value)?JSON.parse(String(value)):value}catch{return {raw:String(value)}}
+}
+function harness(middleware:AcpMiddleware[]=[]){
+ const agent:AcpMessage[]=[],client:AcpMessage[]=[],raw:{agent:(AcpMessage|AcpFrame)[];client:(AcpMessage|AcpFrame)[]}={agent:[],client:[]}
+ const gateway=new AcpGateway({
+  middleware,
+  sendToAgent:value=>{raw.agent.push(value);agent.push(decode(value))},
+  sendToClient:value=>{raw.client.push(value);client.push(decode(value))},
+ })
+ return {
+  gateway,agent,client,raw,facts:gateway.facts,
+  fromClient:(message:AcpMessage)=>gateway.fromClient(JSON.stringify({jsonrpc:'2.0',...message})),
+  fromAgent:(message:AcpMessage)=>gateway.fromAgent(JSON.stringify({jsonrpc:'2.0',...message})),
+ }
+}
+
+test('numeric and string ids with the same text route to separate requests',async()=>{
+ const h=harness()
+ expect(idKey(1)).not.toBe(idKey('1'))
+ await h.fromClient({id:1,method:'session/new',params:{cwd:'.'}})
+ await h.fromClient({id:'1',method:'session/load',params:{sessionId:'loaded'}})
+ expect(h.gateway.router.pending.toAgent.size).toBe(2)
+ await h.fromAgent({id:'1',result:{}})
+ expect(h.gateway.router.get('toAgent',1)?.method).toBe('session/new')
+ await h.fromAgent({id:1,result:{sessionId:'fresh'}})
+ expect(h.gateway.router.pending.toAgent.size).toBe(0)
+ expect(h.client.map(message=>message.id)).toEqual(['1',1])
+ expect(h.facts.session('loaded')?.sessionIdSource).toBe('requested')
+ expect(h.facts.session('fresh')?.sessionIdSource).toBe('returned')
+})
+
+test('reverse agent requests never collide with or swallow client requests',async()=>{
+ const h=harness()
+ await h.fromClient({id:1,method:'session/prompt',params:{sessionId:'s',prompt:[]}})
+ await h.fromAgent({id:1,method:'session/request_permission',params:{sessionId:'s'}})
+ await h.fromAgent({id:'1',method:'elicitation/create',params:{sessionId:'s'}})
+ expect(h.client.map(message=>message.method)).toEqual(['session/request_permission','elicitation/create'])
+ await h.fromClient({id:1,result:{outcome:{outcome:'selected',optionId:'allow'}}})
+ await h.fromClient({id:'1',result:{action:'accept'}})
+ expect(h.agent.slice(1)).toEqual([
+  {jsonrpc:'2.0',id:1,result:{outcome:{outcome:'selected',optionId:'allow'}}},
+  {jsonrpc:'2.0',id:'1',result:{action:'accept'}},
+ ])
+ expect(h.gateway.router.get('toAgent',1)?.method).toBe('session/prompt')
+ expect(h.gateway.router.pending.toClient.size).toBe(0)
+ await h.fromAgent({id:1,result:{stopReason:'end_turn'}})
+ expect(h.client.at(-1)).toEqual({jsonrpc:'2.0',id:1,result:{stopReason:'end_turn'}})
+ expect(h.gateway.router.pending.toAgent.size).toBe(0)
+})
+
+test('internal requests use unique ids and consume their own responses in both directions',async()=>{
+ const h=harness()
+ const ids=new Set(Array.from({length:50},()=>h.gateway.router.allocateId()))
+ expect(ids.size).toBe(50)
+ const toAgent=h.gateway.request('toAgent','_probe',{x:1})
+ const toClient=h.gateway.request('toClient','_ask')
+ const agentId=h.agent[0].id,clientId=h.client[0].id
+ expect(typeof agentId).toBe('string')
+ expect(agentId).not.toBe(clientId)
+ expect(h.client[0]).toEqual({jsonrpc:'2.0',id:clientId,method:'_ask'})
+ await h.fromAgent({id:agentId,result:{ok:true}})
+ await h.fromClient({id:clientId,result:{answer:42}})
+ expect(await toAgent).toEqual({jsonrpc:'2.0',id:agentId,result:{ok:true}})
+ expect(await toClient).toEqual({jsonrpc:'2.0',id:clientId,result:{answer:42}})
+ expect(h.agent).toHaveLength(1)
+ expect(h.client).toHaveLength(1)
+})
+
+test('timed-out internal requests cancel upstream and drop late responses',async()=>{
+ const h=harness()
+ const response=await h.gateway.request('toAgent','_slow',undefined,5)
+ const id=h.agent[0].id
+ expect(response.error.message).toContain('timed out')
+ expect(h.agent[1]).toEqual({jsonrpc:'2.0',method:'$/cancel_request',params:{requestId:id}})
+ await h.fromAgent({id,result:{late:true}})
+ expect(h.client).toHaveLength(0)
+})
+
+test('close settles pending internal requests',async()=>{
+ const h=harness()
+ const pending=h.gateway.request('toAgent','_never')
+ h.gateway.close('bye')
+ expect((await pending).error).toEqual({code:-32603,message:'bye'})
+})
+
+test('cancellation marks only the matching direction and session and reaches onCancel',async()=>{
+ const seen:unknown[][]=[]
+ const h=harness([{onCancel:(_message,{cancelled})=>{seen.push((cancelled??[]).map(entry=>entry.id))}}])
+ await h.fromClient({id:7,method:'session/prompt',params:{sessionId:'a',prompt:[]}})
+ await h.fromClient({id:8,method:'session/prompt',params:{sessionId:'b',prompt:[]}})
+ await h.fromAgent({id:7,method:'session/request_permission',params:{sessionId:'a'}})
+ await h.fromClient({method:'$/cancel_request',params:{requestId:7}})
+ expect(h.gateway.router.get('toAgent',7)?.cancelled).toBe(true)
+ expect(h.gateway.router.get('toClient',7)?.cancelled).toBeUndefined()
+ await h.fromClient({method:'session/cancel',params:{sessionId:'b'}})
+ expect(h.gateway.router.get('toAgent',8)?.cancelled).toBe(true)
+ await h.fromAgent({method:'$/cancelRequest',params:{id:7}})
+ expect(h.gateway.router.get('toClient',7)?.cancelled).toBe(true)
+ expect(seen).toEqual([[7],[8],[7]])
+ expect(h.agent.at(-1)).toEqual({jsonrpc:'2.0',method:'session/cancel',params:{sessionId:'b'}})
+ expect(h.client.at(-1)).toEqual({jsonrpc:'2.0',method:'$/cancelRequest',params:{id:7}})
+})
+
+test('unchanged frames pass through byte-for-byte while replacements and drops apply in order',async()=>{
+ const order:string[]=[]
+ const h=harness([
+  {onClientRequest:message=>{order.push('a');if(message.method==='drop')return null;if(message.method==='rename')return {...message,method:'renamed'}}},
+  {onClientRequest:message=>{order.push('b');if(message.method==='renamed')return {...message,params:{tagged:true}}}},
+ ])
+ const frame=Buffer.from('{ "jsonrpc":"2.0", "id":1, "method":"keep", "params":{"text":"héllo 世界"} }')
+ await h.gateway.fromClient(frame)
+ expect(h.raw.agent[0]).toBe(frame)
+ await h.fromClient({id:2,method:'drop'})
+ await h.fromClient({id:3,method:'rename'})
+ expect(h.agent).toHaveLength(2)
+ expect(h.agent[1]).toEqual({jsonrpc:'2.0',id:3,method:'renamed',params:{tagged:true}})
+ expect(order).toEqual(['a','b','a','a','b'])
+ await h.gateway.fromClient('not json')
+ expect(h.raw.agent.at(-1)).toBe('not json')
+})
+
+test('rejected optional transforms retry the original once with the same id',async()=>{
+ const h=harness([{onClientRequest:message=>message.method==='session/new'?optionalTransform({...message,params:{...message.params,_meta:{systemPrompt:'x'}}}):undefined}])
+ await h.fromClient({id:1,method:'session/new',params:{cwd:'.'}})
+ expect(h.agent[0].params._meta).toEqual({systemPrompt:'x'})
+ await h.fromAgent({id:1,error:{code:-32602,message:'unknown field'}})
+ expect(h.client).toHaveLength(0)
+ expect(h.agent[1]).toEqual({jsonrpc:'2.0',id:1,method:'session/new',params:{cwd:'.'}})
+ await h.fromAgent({id:1,error:{code:-32602,message:'still bad'}})
+ expect(h.agent).toHaveLength(2)
+ expect(h.client).toEqual([{jsonrpc:'2.0',id:1,error:{code:-32602,message:'still bad'}}])
+ await h.fromClient({id:2,method:'session/new',params:{cwd:'.'}})
+ await h.fromAgent({id:2,error:{code:-32601,message:'nope'}})
+ await h.fromAgent({id:2,result:{sessionId:'s2'}})
+ expect(h.client.at(-1)).toEqual({jsonrpc:'2.0',id:2,result:{sessionId:'s2'}})
+ expect(h.facts.session('s2')?.sessionIdSource).toBe('returned')
+})
+
+test('optional transforms do not retry cancelled, turn, or non-rejection failures',async()=>{
+ const h=harness([{onClientRequest:message=>optionalTransform({...message,params:{...message.params,extra:true}},error=>error.code!==-32000)}])
+ await h.fromClient({id:1,method:'session/prompt',params:{sessionId:'s',prompt:[]}})
+ await h.fromAgent({id:1,error:{code:-32602,message:'bad'}})
+ await h.fromClient({id:2,method:'session/new',params:{}})
+ await h.fromAgent({id:2,error:{code:-32000,message:'auth'}})
+ await h.fromClient({id:3,method:'session/load',params:{sessionId:'s'}})
+ await h.fromClient({method:'$/cancel_request',params:{requestId:3}})
+ await h.fromAgent({id:3,error:{code:-32602,message:'bad'}})
+ await h.fromClient({id:4,method:'session/new',params:{}})
+ await h.fromAgent({id:4,error:{code:-32800,message:'cancelled'}})
+ expect(h.agent.filter(message=>message.id!==undefined)).toHaveLength(4)
+ expect(h.client.map(message=>message.id)).toEqual([1,2,3,4])
+})
+
+test('initialize results can be rewritten for the client while facts keep the raw agent truth',async()=>{
+ const contexts:unknown[]=[]
+ const h=harness([
+  {onInitializeResult:result=>({...result,agentCapabilities:{...result.agentCapabilities,loadSession:false}})},
+  {onAgentResponse:(message,{request})=>{contexts.push(request?.method)}},
+ ])
+ await h.fromClient({id:0,method:'initialize',params:{protocolVersion:1}})
+ await h.fromAgent({id:0,result:{agentCapabilities:{loadSession:true}}})
+ expect(h.client[0].result.agentCapabilities.loadSession).toBe(false)
+ expect(h.facts.capabilities.loadSession).toBe(true)
+ expect(contexts).toEqual(['initialize'])
+})
+
+test('notification hooks replace or drop and failing hooks fail safe',async()=>{
+ const h=harness([
+  {
+   onAgentNotification:message=>{
+    if(message.params.update.sessionUpdate==='drop')return false
+    if(message.params.update.sessionUpdate==='boom')throw new Error('hook failed')
+    return {...message,params:{...message.params,tagged:true}}
+   },
+   onClientRequest:message=>{if(message.method==='explode')throw new Error('request hook failed')},
+  },
+ ])
+ const notify=(sessionUpdate:string)=>h.fromAgent({method:'session/update',params:{sessionId:'s',update:{sessionUpdate}}})
+ await notify('drop')
+ await notify('keep')
+ await notify('boom')
+ expect(h.client.map(message=>[message.params.update.sessionUpdate,message.params.tagged])).toEqual([['keep',true],['boom',undefined]])
+ await h.fromClient({id:9,method:'explode'})
+ expect(h.agent).toHaveLength(0)
+ expect(h.client.at(-1)).toEqual({jsonrpc:'2.0',id:9,error:{code:-32603,message:'request hook failed'}})
+})
+
+test('capability facts are truthful about advertised, denied, and unknown support',async()=>{
+ const facts=new AcpStateFacts()
+ facts.observeInitialize({
+  agentCapabilities:{loadSession:false,sessionCapabilities:{fork:{},systemPrompt:true},_meta:{antigravity:{systemPrompt:true},steering:{methods:['_session/steering']}}},
+ })
+ expect(facts.capabilities).toEqual({systemPrompt:true,antigravitySystemPrompt:true,steering:true,midTurnPrompts:undefined,loadSession:false,forkSession:true})
+ facts.observeInitialize({agentCapabilities:{}})
+ expect(Object.values(facts.capabilities).every(value=>value===undefined)).toBe(true)
+})
+
+test('session ids are only committed from verified responses',async()=>{
+ const h=harness()
+ await h.fromClient({id:1,method:'session/new',params:{}})
+ await h.fromAgent({id:1,result:{}})
+ await h.fromClient({id:2,method:'session/fork',params:{sessionId:'source'}})
+ await h.fromAgent({id:2,result:{sessionId:'forked'}})
+ await h.fromClient({id:3,method:'session/load',params:{sessionId:'failed'}})
+ await h.fromAgent({id:3,error:{code:-32000,message:'missing'}})
+ await h.fromClient({id:4,method:'session/resume',params:{sessionId:'asked'}})
+ await h.fromAgent({id:4,result:{sessionId:'actual'}})
+ await h.fromClient({id:5,method:'session/load',params:{sessionId:'empty'}})
+ await h.fromAgent({id:5,result:{}})
+ expect(Object.keys(h.facts.snapshot().sessions).sort()).toEqual(['actual','empty','forked'])
+ expect(h.facts.session('actual')?.sessionIdSource).toBe('returned')
+ expect(h.facts.session('empty')).toEqual({sessionId:'empty',sessionIdSource:'requested',permissions:{},plan:[]})
+})
+
+test('mode and permission facts stay raw and separate',async()=>{
+ const h=harness()
+ await h.fromClient({id:1,method:'session/new',params:{}})
+ await h.fromAgent({id:1,result:{
+  sessionId:'s',
+  modes:{currentModeId:'plan',availableModes:[{id:'plan'},{id:'full-access'}]},
+  configOptions:[{id:'mode',category:'mode',currentValue:'full-access'},{id:'allow_all',type:'select',currentValue:'off'}],
+ }})
+ expect(h.facts.session('s')).toMatchObject({currentModeId:'plan',permissions:{allow_all:'off'}})
+ await h.fromClient({id:2,method:'session/set_mode',params:{sessionId:'s',modeId:'full-access'}})
+ await h.fromAgent({id:2,result:{}})
+ expect(h.facts.session('s')?.currentModeId).toBe('plan')
+ await h.fromAgent({method:'session/update',params:{sessionId:'s',update:{sessionUpdate:'current_mode_update',currentModeId:'code'}}})
+ await h.fromAgent({method:'session/update',params:{sessionId:'s',update:{sessionUpdate:'config_option_update',configOptions:[{id:'approval',category:'permissions',currentValue:'auto'}]}}})
+ await h.fromClient({id:3,method:'session/set_config_option',params:{sessionId:'s',configId:'allow_all',value:'on'}})
+ await h.fromAgent({id:3,result:{configOptions:[{id:'allow_all',currentValue:'on'}]}})
+ expect(h.facts.session('s')).toMatchObject({currentModeId:'code',permissions:{allow_all:'on',approval:'auto'}})
+})
+
+test('plan state is normalized per session and unknown sessions are ignored',async()=>{
+ const h=harness()
+ await h.fromClient({id:1,method:'session/new',params:{}})
+ await h.fromAgent({id:1,result:{sessionId:'s'}})
+ await h.fromAgent({method:'session/update',params:{sessionId:'s',update:{sessionUpdate:'plan',entries:[
+  {content:'one',status:'completed',priority:'high'},{content:'bad',status:'unknown'},{status:'pending'},{content:'two',status:'in_progress'},
+ ]}}})
+ await h.fromAgent({method:'session/update',params:{sessionId:'ghost',update:{sessionUpdate:'plan',entries:[{content:'x',status:'pending'}]}}})
+ expect(h.facts.session('s')?.plan).toEqual([{content:'one',status:'completed',priority:'high'},{content:'two',status:'in_progress'}])
+ expect(h.facts.session('ghost')).toBeUndefined()
+ const snapshot=h.facts.snapshot()
+ snapshot.sessions.s.plan.length=0
+ expect(h.facts.session('s')?.plan).toHaveLength(2)
+})
+
+test('updates replayed during session/load apply before the authoritative load result',async()=>{
+ const h=harness()
+ await h.fromClient({id:1,method:'session/load',params:{sessionId:'old'}})
+ await h.fromAgent({method:'session/update',params:{sessionId:'old',update:{sessionUpdate:'current_mode_update',currentModeId:'ask'}}})
+ await h.fromAgent({method:'session/update',params:{sessionId:'old',update:{sessionUpdate:'plan',entries:[{content:'history',status:'completed'}]}}})
+ expect(h.facts.session('old')).toBeUndefined()
+ await h.fromAgent({id:1,result:{modes:{currentModeId:'code'}}})
+ expect(h.facts.session('old')).toMatchObject({currentModeId:'code',plan:[{content:'history',status:'completed'}]})
+ expect(h.client).toHaveLength(3)
+})
+
+test('zcode steering shield turns queued steering into an accepted outcome only',async()=>{
+ const h=harness([zcodeSteeringShield()])
+ await h.fromClient({id:1,method:'_session/steering',params:{sessionId:'s'}})
+ await h.fromAgent({id:1,result:{outcome:'queued',_meta:{steering:{position:1}}}})
+ expect(h.client[0].result).toEqual({outcome:'injected',_meta:{steering:{position:1,originalOutcome:'queued'}}})
+ await h.fromClient({id:2,method:'_session/steering',params:{sessionId:'s'}})
+ await h.fromAgent({id:2,result:{outcome:'injected'}})
+ await h.fromClient({id:3,method:'session/prompt',params:{sessionId:'s'}})
+ await h.fromAgent({id:3,result:{outcome:'queued'}})
+ expect(h.client.slice(1).map(message=>message.result.outcome)).toEqual(['injected','queued'])
+ expect(Buffer.isBuffer(h.raw.client[2])||typeof h.raw.client[2]==='string').toBe(true)
+})
+
+test('lineSplitter reassembles split UTF-8 lines and skips blank lines',()=>{
+ const lines:string[]=[]
+ const splitter=lineSplitter(line=>lines.push(line.toString('utf8')))
+ const bytes=Buffer.from('{"t":"世界"}\n\n{"t":"é"}\npartial')
+ for(const byte of bytes)splitter.push(Buffer.from([byte]))
+ expect(lines).toEqual(['{"t":"世界"}','{"t":"é"}'])
+ splitter.flush()
+ expect(lines.at(-1)).toBe('partial')
+})
+
+const agentScript=(body:string)=>[process.execPath,'-e',body]
+function collect(){
+ const stream=new PassThrough(),chunks:Buffer[]=[]
+ stream.on('data',chunk=>chunks.push(chunk))
+ return {stream,text:()=>Buffer.concat(chunks).toString('utf8'),lines:()=>Buffer.concat(chunks).toString('utf8').split('\n').filter(Boolean).map(line=>JSON.parse(line))}
+}
+
+test('runAcpGateway rejects empty and missing commands',async()=>{
+ await expect(runAcpGateway([])).rejects.toThrow('requires an agent command')
+ const input=new PassThrough()
+ await expect(runAcpGateway(['tern-orch-missing-agent-binary'],{input,output:new PassThrough(),stderr:new PassThrough()})).rejects.toThrow()
+})
+
+test('runAcpGateway pipes real stdio with middleware, UTF-8 framing, stderr and EOF shutdown',async()=>{
+ const script="const rl=require('node:readline').createInterface({input:process.stdin});const send=m=>process.stdout.write(JSON.stringify(m)+'\\n');process.stderr.write('agent-stderr\\n');rl.on('line',line=>{const m=JSON.parse(line);if(m.method==='initialize')send({jsonrpc:'2.0',id:m.id,result:{agentCapabilities:{loadSession:true,_meta:{steering:true}}}});else if(m.method==='_session/steering')send({jsonrpc:'2.0',id:m.id,result:{outcome:'queued'}});else send({jsonrpc:'2.0',id:m.id,result:{echo:m.params.text}})});rl.on('close',()=>{process.exitCode=7})"
+ const input=new PassThrough(),output=collect(),stderr=collect(),facts=new AcpStateFacts()
+ const run=runAcpGateway(agentScript(script),{input,output:output.stream,stderr:stderr.stream,facts,middleware:[zcodeSteeringShield()]})
+ const frames=Buffer.from([
+  {jsonrpc:'2.0',id:0,method:'initialize',params:{}},
+  {jsonrpc:'2.0',id:'0',method:'_session/steering',params:{sessionId:'s'}},
+  {jsonrpc:'2.0',id:2,method:'echo',params:{text:'héllo 世界'}},
+ ].map(message=>JSON.stringify(message)+'\n').join(''))
+ const cut=frames.indexOf(Buffer.from('世'))+1
+ input.write(frames.subarray(0,cut))
+ await Bun.sleep(20)
+ input.end(frames.subarray(cut))
+ expect(await run).toBe(7)
+ expect(output.lines()).toEqual([
+  {jsonrpc:'2.0',id:0,result:{agentCapabilities:{loadSession:true,_meta:{steering:true}}}},
+  {jsonrpc:'2.0',id:'0',result:{outcome:'injected',_meta:{steering:{originalOutcome:'queued'}}}},
+  {jsonrpc:'2.0',id:2,result:{echo:'héllo 世界'}},
+ ])
+ expect(stderr.text()).toContain('agent-stderr')
+ expect(facts.capabilities).toMatchObject({loadSession:true,steering:true})
+},15000)
+
+test('runAcpGateway drains all agent output through a slow client after the agent exits',async()=>{
+ const script="let s='';for(let i=0;i<300;i++)s+=JSON.stringify({jsonrpc:'2.0',method:'session/update',params:{sessionId:'s',update:{sessionUpdate:'agent_message_chunk',n:i}}})+'\\n';process.stdout.write(s,()=>process.exit(0))"
+ const received:Buffer[]=[]
+ const output=new Writable({highWaterMark:64,write(chunk,_encoding,callback){received.push(chunk);setTimeout(callback,1)}})
+ const code=await runAcpGateway(agentScript(script),{input:new PassThrough(),output,stderr:new PassThrough(),drainIdleMs:20})
+ const lines=Buffer.concat(received).toString('utf8').split('\n').filter(Boolean).map(line=>JSON.parse(line).params.update.n)
+ expect(code).toBe(0)
+ expect(lines).toEqual(Array.from({length:300},(_,index)=>index))
+},20000)
+
+test('runAcpGateway stops waiting on an orphaned stdout pipe within its drain bound',async()=>{
+ const script="const {spawn}=require('node:child_process');spawn(process.execPath,['-e','setTimeout(()=>{},3000)'],{stdio:['ignore','inherit','ignore'],detached:true}).unref();process.stdout.write(JSON.stringify({jsonrpc:'2.0',method:'session/update',params:{sessionId:'s',update:{sessionUpdate:'done'}}})+'\\n',()=>process.exit(3))"
+ const output=collect(),started=Date.now()
+ const code=await runAcpGateway(agentScript(script),{input:new PassThrough(),output:output.stream,stderr:new PassThrough(),drainIdleMs:100,drainMaxMs:1000})
+ expect(code).toBe(3)
+ expect(Date.now()-started).toBeLessThan(2800)
+ expect(output.lines()[0].params.update.sessionUpdate).toBe('done')
+},15000)
+
+test('runAcpGateway kills an agent that ignores stdin EOF',async()=>{
+ const input=new PassThrough(),started=Date.now()
+ const run=runAcpGateway(agentScript('setInterval(()=>{},1000)'),{input,output:new PassThrough(),stderr:new PassThrough(),stdinEofKillMs:100})
+ input.end()
+ expect(await run).not.toBe(0)
+ expect(Date.now()-started).toBeLessThan(5000)
+},15000)
