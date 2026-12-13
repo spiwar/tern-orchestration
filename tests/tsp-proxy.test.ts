@@ -131,7 +131,7 @@ test('an unrecognized ACP provider cannot elevate via arbitrary labels or other 
  }
 })
 
-test('initial ACP attach retains replayed mode but not replayed turns; later switches invalidate that mode',()=>{
+test('ACP session switches retain an unchanged live mode pill until Tern updates or removes it',()=>{
  const modes:string[]=[]
  const identity=new SessionIdentityTracker('devin',()=>p.resetSession())
  const p=new TspProxy({workers:()=>[],action(){},modeChanged:mode=>modes.push(mode)},()=>{},identity,'devin')
@@ -139,17 +139,27 @@ test('initial ACP attach retains replayed mode but not replayed turns; later swi
  acpOps(p,1,[
   ['add','main','acp',null,{id:'main',k:'col',c:[{id:'replayed',k:'text',p:{role:'omp.assistant',text:'Replayed turn'}}]}],
   composerMount,
-  ['add','mode','dock.composer',null,{id:'mode',k:'text',p:{role:'omp.composer.mode',text:'Bypass Permissions'}}],
+  ['add','mode','dock.composer',null,{id:'mode',k:'text',p:{role:'omp.composer.mode',text:'Smart'}}],
  ])
  expect(p.captureTranscript().map(turn=>turn.text)).toEqual(['Replayed turn'])
  session('first')
- expect(p.coordinatorMode).toBe('full-access')
+ expect(p.coordinatorMode).toBe('auto')
  expect(p.captureTranscript()).toEqual([])
- session('next')
+ session('resumed-same-mode')
  acpOps(p,2,[['set','mode',{hidden:false}]])
+ expect(p.coordinatorMode).toBe('auto')
+ acpOps(p,3,[['set','mode',{text:'Bypass Permissions'}]])
+ expect(p.coordinatorMode).toBe('full-access')
+ acpOps(p,4,[['del','mode']])
  expect(p.coordinatorMode).toBe('ask')
- acpOps(p,3,[['set','mode',{text:'Smart'}]])
- expect(modes).toEqual(['full-access','ask','auto'])
+ expect(modes).toEqual(['auto','full-access','ask'])
+})
+
+test('tray cards omit activity sparkline charts so worker names stay readable',()=>{
+ const running={...w('w_spark','running'),events:[{workerId:'w_spark',dispatchId:'d_1',t0:1000,kind:'tool',label:'Bash',state:'run' as const}]}
+ const tray=trayNode([running])
+ expect(JSON.stringify(tray)).not.toContain('omp.hud.spark')
+ expect(JSON.stringify(tray)).not.toContain('"kind":"spark"')
 })
 
 test('Codex requests extended context on new, typed and restored chats without overriding explicit settings',()=>{
@@ -968,7 +978,7 @@ test('an ACP identity switch clears worker state and rejects late detail without
  expect(reset).toContainEqual(['del','orch.tray'])
  expect(reset.some(([op,id])=>op==='del'&&id.startsWith('orch.chat.'))).toBe(true)
  expect(proxy.captureTranscript().map(turn=>turn.text)).toEqual(['New coordinator transcript'])
- expect(proxy.coordinatorMode).toBe('ask')
+ expect(proxy.coordinatorMode).toBe('full-access')
  const firstAck=JSON.parse(frames[0]!.slice(8,-2)).s,secondAck=JSON.parse(frames[1]!.slice(8,-2)).s
  expect(mappedAck(proxy,firstAck)).toBe(1)
  expect(proxy.input(Buffer.from('old suffix\x1b[20'))).toHaveLength(0)

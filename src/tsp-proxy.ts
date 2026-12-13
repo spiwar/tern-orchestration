@@ -1,4 +1,4 @@
-import {FleetChrome,activity,btn,col,doneGroup,doneRef,isLive,modelLine,oneLine,row,txt,updateChildren,updateView,workerActions,type FleetJob,type ViewNode} from './fleet-chrome'
+import {FleetChrome,btn,col,doneGroup,doneRef,isLive,modelLine,oneLine,row,txt,updateChildren,updateView,workerActions,type FleetJob,type ViewNode} from './fleet-chrome'
 import {foregroundJobs,type BackgroundJob} from './background-jobs'
 export {tapeNode} from './fleet-chrome'
 import {WorkerReview,type PlanDecision} from './plan-review'
@@ -148,7 +148,6 @@ function peekNode(w:TrayWorkerSnapshot,readOnly:boolean){
 function card(w:TrayWorkerSnapshot,readOnly:boolean){
  const head:ViewNode[]=[providerAvatar(`${w.id}.av`,w.agent,w.name,w.status),trayName(`${w.id}.name`,w.name),trayTime(`${w.id}.time`,w)]
  if(w.waiting)head.push(txt(w.id+'.waiting','omp.tray.name','Question'))
- head.push(...activity(w))
  if(w.toolCount)head.push(row(`${w.id}.tools`,'omp.tray.tools',[txt(`${w.id}.tc`,'',`/${w.toolCount}`),{id:`${w.id}.gear`,k:'icon',p:{name:'gear'}}]))
  const {verb,rest}=splitToolVerb(w.doing??'')
  const spans=verb?[{t:rest?`${verb} `:verb,s:'strong'},...(rest?[{t:rest}]:[])]:undefined
@@ -541,7 +540,6 @@ export class TspProxy{
  private discardLocalInput=false
  private discardPasteEnd:number|undefined
  private fetchedAt:number|undefined
- private attachedSession=false
  constructor(private events:TspEvents,private writeInjected:(s:string)=>void,private identity?:SessionIdentityTracker,private sourceAgent?:string){this.fleet=new FleetChrome(events,()=>this.refreshTray())}
  output(chunk:Uint8Array):Uint8Array{
   this.outBuf=this.outBuf.length?Buffer.concat([this.outBuf,chunk]):Buffer.from(chunk)
@@ -1432,17 +1430,6 @@ export class TspProxy{
    this.mainTodoSource=undefined;this.mainTodoPhases=undefined
    // Tern can replay main before emitting the session marker. Only document ops retire its mounted roots.
    this.nodeParent.clear();this.mainNodes.clear()
-   if(this.attachedSession||!this.identity){
-    for(const [id,node] of this.dockNodes){
-     for(let parent:string|undefined=id;parent;parent=this.dockNodes.get(parent)?.parent){
-      if(this.dockNodes.get(parent)?.props.role!=='omp.composer.mode')continue
-      delete node.props.label;delete node.props.text;delete node.props.spans
-      break
-     }
-    }
-    this.setCoordinatorMode()
-   }
-   this.attachedSession=true
   }
   if(this.composerSeen||this.nativeTrayId)ops.push(...this.trayOps([]))
   if(!ops.length)return
