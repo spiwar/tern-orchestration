@@ -1,6 +1,7 @@
-import {createInterface} from 'node:readline'
-import {Readable} from 'node:stream'
+import {runAcpGateway,type AcpGatewayRunOptions,type AcpMiddleware,type AcpMiddlewareContext} from './acp-gateway'
 import {configOptions,modeName,selectChoices,type AcpSessionConfig} from './agent-catalog'
+import {visualMiddleware} from './visual-bridge'
+import {visualGuidance} from './visual-guidance'
 
 const modes=[
  {id:'copilot:ask',name:'Ask for approval',permission:'off'},
@@ -78,29 +79,22 @@ export function translateCopilotModeRequest(message:Json,state:CopilotModeState=
  ]
 }
 
-export async function runCopilotAcpBridge(command:string[]){
- const child=Bun.spawn({cmd:command,stdin:'pipe',stdout:'pipe',stderr:'inherit',env:{...process.env,TERN_ORCH_COPILOT_BRIDGED:'1'}})
- const stdin=createInterface({input:process.stdin,crlfDelay:Infinity})
- const stdout=createInterface({input:Readable.from(child.stdout),crlfDelay:Infinity})
+const sessionIdOf=(message:Json)=>typeof message.params?.sessionId==='string'?message.params.sessionId:undefined
+const sessionOpenMethods=new Set(['session/new','session/load','session/resume','session/fork'])
+
+export function copilotModeMiddleware():AcpMiddleware{
  const sessions=new Map<string,CopilotModeState>()
- const pending=new Map<unknown,Json>()
- const internal=new Map<unknown,(response:Json)=>void>()
  const changing=new Map<string,Promise<void>>()
- const write=(message:Json)=>{process.stdout.write(JSON.stringify(message)+'\n')}
- const sendLine=(line:string)=>{child.stdin.write(line+'\n')}
- const send=(message:Json)=>sendLine(JSON.stringify(message))
- const call=(request:Json)=>new Promise<Json>(resolve=>{
-  const id=`tern-orch-${crypto.randomUUID()}`
-  internal.set(id,resolve)
-  send({jsonrpc:'2.0',id,...request})
- })
- const sessionIdOf=(message:Json)=>typeof message.params?.sessionId==='string'?message.params.sessionId:undefined
- const updateMode=async(message:Json,sessionId:string)=>{
+ const updateMode=async(message:Json,sessionId:string,context:AcpMiddlewareContext)=>{
   const requests=translateCopilotModeRequest(message,sessions.get(sessionId))
-  if(!requests){pending.set(message.id,message);send(message);return}
+  if(!requests){
+   const response=await context.requestAgent(message.method,message.params)
+   context.sendToClient({jsonrpc:'2.0',id:message.id,...(response.error?{error:response.error}:{result:response.result??{}})})
+   return
+  }
   let final:Json={}
   for(const request of requests){
-   final=await call(request)
+   final=await context.requestAgent(request.method,request.params)
    if(final.error)break
    const state=sessions.get(sessionId)??{}
    const result=final.result??{}
@@ -111,76 +105,66 @@ export async function runCopilotAcpBridge(command:string[]){
    }
    sessions.set(sessionId,next)
   }
+  if(final.error){
+   context.sendToClient({jsonrpc:'2.0',id:message.id,error:final.error})
+   return
+  }
   const state=sessions.get(sessionId)??{}
   const active=sessionModes(state)
   const result=active?transformCopilotResponse({...final.result,configOptions:state.configOptions},state).result:final.result
   if(active){
-   write({jsonrpc:'2.0',method:'session/update',params:{sessionId,update:{sessionUpdate:'config_option_update',configOptions:result.configOptions}}})
-   write({jsonrpc:'2.0',method:'session/update',params:{sessionId,update:{sessionUpdate:'current_mode_update',currentModeId:active.current}}})
+   context.sendToClient({jsonrpc:'2.0',method:'session/update',params:{sessionId,update:{sessionUpdate:'config_option_update',configOptions:result.configOptions}}})
+   context.sendToClient({jsonrpc:'2.0',method:'session/update',params:{sessionId,update:{sessionUpdate:'current_mode_update',currentModeId:active.current}}})
   }
-  write(final.error?{jsonrpc:'2.0',id:message.id,error:final.error}:{jsonrpc:'2.0',id:message.id,result:result??{}})
+  context.sendToClient({jsonrpc:'2.0',id:message.id,result:result??{}})
  }
- stdin.on('line',line=>{
-  let message:Json
-  try{message=JSON.parse(line)}catch{sendLine(line);return}
-  if(!message||typeof message!=='object'||Array.isArray(message)){sendLine(line);return}
-  const sessionId=sessionIdOf(message)
-  if(message.id!==undefined&&message.method){
-   if(sessionId&&translateCopilotModeRequest(message,sessions.get(sessionId))){
-    const operation=(changing.get(sessionId)??Promise.resolve()).then(()=>updateMode(message,sessionId))
-     .catch(error=>write({jsonrpc:'2.0',id:message.id,error:{code:-32603,message:String(error)}}))
-    changing.set(sessionId,operation)
-    void operation.then(()=>{if(changing.get(sessionId)===operation)changing.delete(sessionId)})
+ return {
+  onClientRequest(message,context){
+   const sessionId=sessionIdOf(message)
+   if(!sessionId||!translateCopilotModeRequest(message,sessions.get(sessionId)))return
+   const operation=(changing.get(sessionId)??Promise.resolve())
+    .then(()=>updateMode(message,sessionId,context))
+    .catch(error=>context.sendToClient({jsonrpc:'2.0',id:message.id,error:{code:-32603,message:error instanceof Error?error.message:String(error)}}))
+   changing.set(sessionId,operation)
+   void operation.finally(()=>{if(changing.get(sessionId)===operation)changing.delete(sessionId)})
+   return null
+  },
+  onAgentResponse(message,{request}){
+   const sessionId=(typeof message.result?.sessionId==='string'&&message.result.sessionId)||request?.sessionId
+   if(!sessionId||!message.result)return
+   if(request?.method==='session/close'||request?.method==='session/delete'){
+    sessions.delete(sessionId)
     return
    }
-   pending.set(message.id,message)
-  }
-  sendLine(line)
- })
- stdout.on('line',line=>{
-  let message:Json
-  try{message=JSON.parse(line)}catch{process.stdout.write(line+'\n');return}
-  if(!message||typeof message!=='object'||Array.isArray(message)){process.stdout.write(line+'\n');return}
-  if(message.id!==undefined&&!message.method){
-   const resolve=internal.get(message.id)
-   if(resolve){internal.delete(message.id);resolve(message);return}
-   const request=pending.get(message.id)
-   pending.delete(message.id)
-   const sessionId=message.result?.sessionId??(request&&sessionIdOf(request))
-   if(sessionId&&message.result){
-    if(request?.method==='session/close'||request?.method==='session/delete')sessions.delete(sessionId)
-    else if(message.result.modes||message.result.configOptions){
-     const previous=request?.method==='session/new'||request?.method==='session/load'?undefined:sessions.get(sessionId)
-     const transformed=transformCopilotResponse(message.result,previous)
-     sessions.set(sessionId,transformed.state)
-     if(transformed.result!==message.result){write({...message,result:transformed.result});return}
-    }
-   }
-  }else if(message.id===undefined&&message.method==='session/update'){
+   if(!message.result.modes&&!message.result.configOptions)return
+   const previous=request&&sessionOpenMethods.has(request.method)?undefined:sessions.get(sessionId)
+   const transformed=transformCopilotResponse(message.result,previous)
+   sessions.set(sessionId,transformed.state)
+   if(transformed.result!==message.result)return {...message,result:transformed.result}
+  },
+  onAgentNotification(message){
+   if(message.method!=='session/update')return
    const sessionId=sessionIdOf(message)
-   if(sessionId){
-    const previous=sessions.get(sessionId)
-    const transformed=transformCopilotNotification(message,previous)
-    if(transformed.state.configOptions||transformed.state.modes)sessions.set(sessionId,transformed.state)
-    if(transformed.message!==message){
-     if(!changing.has(sessionId))write(transformed.message)
-     return
-    }
-   }
-  }
-  process.stdout.write(line+'\n')
- })
- const stop=()=>child.kill()
- process.once('SIGINT',stop)
- process.once('SIGTERM',stop)
- stdin.on('close',()=>{void Promise.allSettled(changing.values()).then(()=>child.stdin.end())})
- const drained=new Promise<void>(resolve=>stdout.once('close',resolve))
- const [code]=await Promise.all([child.exited,drained])
- for(const resolve of internal.values())resolve({error:{code:-32603,message:'Copilot ACP exited'}})
- await Promise.allSettled(changing.values())
- stdin.close()
- process.stdin.pause()
- process.off('SIGINT',stop)
- process.off('SIGTERM',stop)
- return code
+   if(!sessionId)return
+   const transformed=transformCopilotNotification(message,sessions.get(sessionId))
+   if(transformed.state.configOptions||transformed.state.modes)sessions.set(sessionId,transformed.state)
+   if(transformed.message!==message)return changing.has(sessionId)?null:transformed.message
+  },
+ }
+}
+
+export interface CopilotBridgeOptions extends AcpGatewayRunOptions{
+ visuals?:boolean
+ visualGuidance?:string
+}
+
+export async function runCopilotAcpBridge(command:string[],opts:CopilotBridgeOptions={}){
+ const env:NodeJS.ProcessEnv={...process.env,...opts.env,TERN_ORCH_COPILOT_BRIDGED:'1'}
+ const guidance=opts.visuals===false||env.TERN_ORCH_VISUALS==='0'?'':(opts.visualGuidance??visualGuidance())
+ const middleware:AcpMiddleware[]=[
+  ...(guidance?[visualMiddleware('copilot',guidance)]:[]),
+  copilotModeMiddleware(),
+  ...(opts.middleware??[]),
+ ]
+ return runAcpGateway(command,{...opts,env,middleware})
 }

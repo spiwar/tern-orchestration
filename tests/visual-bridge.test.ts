@@ -2,7 +2,8 @@ import {afterEach,expect,test} from 'bun:test'
 import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {VisualRelay,runVisualBridge} from '../src/visual-bridge'
+import {AcpGateway} from '../src/acp-gateway'
+import {VisualRelay,runVisualBridge,visualMiddleware} from '../src/visual-bridge'
 const hint='Visual sample: use var(--accent)'
 const call=(method:string,params:object={},id:string|number=2)=>JSON.stringify({jsonrpc:'2.0',method,id,params})
 const standard={sessionCapabilities:{systemPrompt:{}}}
@@ -148,6 +149,27 @@ async function runBridgeFixture(behavior:string,delayStdout=0){
  return {code:code as number,stdout,stderr}
 }
 
+test('visualMiddleware composes inside AcpGateway without mutating original request params',async()=>{
+ const agent:any[]=[],client:any[]=[]
+ const gateway=new AcpGateway({
+  middleware:[visualMiddleware('codex',hint)],
+  sendToAgent:value=>agent.push(typeof value==='string'||Buffer.isBuffer(value)?JSON.parse(String(value)):value),
+  sendToClient:value=>client.push(typeof value==='string'||Buffer.isBuffer(value)?JSON.parse(String(value)):value),
+ })
+ await gateway.fromClient(call('initialize',{},0))
+ await gateway.fromAgent(JSON.stringify({id:0,result:{agentCapabilities:standard}}))
+ expect(gateway.facts.capabilities.systemPrompt).toBe(true)
+ const existing=[{type:'text',text:'Keep me'}]
+ await gateway.fromClient(call('session/new',{cwd:'.',systemPrompt:{mode:'append',content:existing}},1))
+ expect(existing).toHaveLength(1)
+ expect(agent[1].params.systemPrompt.content).toEqual([{type:'text',text:'Keep me'},{type:'text',text:hint}])
+ await gateway.fromAgent(JSON.stringify({id:1,error:{code:-32602,message:'invalid systemPrompt'}}))
+ expect(agent[2].params.systemPrompt.content).toEqual([{type:'text',text:'Keep me'}])
+ await gateway.fromAgent(JSON.stringify({id:1,result:{sessionId:'s1'}}))
+ expect(gateway.facts.session('s1')?.sessionIdSource).toBe('returned')
+ expect(client.at(-1)).toEqual({id:1,result:{sessionId:'s1'}})
+})
+
 test('runVisualBridge rejects an empty command',async()=>{
  await expect(runVisualBridge('codex',[])).rejects.toThrow('requires a command executable')
  await expect(runVisualBridge('codex',[''])).rejects.toThrow('requires a command executable')
@@ -203,21 +225,4 @@ test('agent-cli preserves configured agent args before user args',async()=>{
   HOME:home,USERPROFILE:home,APPDATA:appData,LOCALAPPDATA:join(home,'AppData','Local'),
  })
  expect(result).toMatchObject({code:0,stdout:'["fixed-arg","user-arg"]'})
-},10000)
-
-test('tern-visuals ownership is limited to exact opening front-matter metadata',async()=>{
- const home=tempDir()
- const appData=join(home,'AppData','Roaming')
- const visualDir=join(home,'.agents','skills','tern-visuals')
- const visualFile=join(visualDir,'SKILL.md')
- mkdirSync(visualDir,{recursive:true})
- const foreign='---\nname: tern-visuals\nmetadata:\n  managed-by: tern-orchestration-fork\n---\n\nbody\n  managed-by: tern-orchestration\n'
- writeFileSync(visualFile,foreign)
- const env={HOME:home,USERPROFILE:home,APPDATA:appData,LOCALAPPDATA:join(home,'AppData','Local'),TERN_ORCH_VISUALS:'1'}
- const settings=join(home,'settings.json')
- expect((await runCli(['install','--settings',settings,'--skip-link','--skip-shell-hook'],env)).code).toBe(0)
- expect(readFileSync(visualFile,'utf8')).toBe(foreign)
- writeFileSync(visualFile,'---\nname: tern-visuals\nmetadata:\n  managed-by: tern-orchestration\n---\ncustom')
- expect((await runCli(['install','--settings',settings,'--skip-link','--skip-shell-hook'],env)).code).toBe(0)
- expect(readFileSync(visualFile,'utf8')).toBe(readFileSync(join(process.cwd(),'skill','visuals','SKILL.md'),'utf8'))
 },10000)

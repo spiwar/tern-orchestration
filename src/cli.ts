@@ -29,7 +29,7 @@ function upsertMcp(settings:any,entry:any){
 }
 export function mcpEntry(bunExe:string,cliPath:string){return{name:'tern-orchestration',enabled:true,transport:'stdio',command:bunExe,args:['run',cliPath,'mcp'],env:{TERN_PANE:'${TERN_PANE}',TERN_WINDOW_KEY:'${TERN_WINDOW_KEY}',TERN_ORCH_BROKER:'${TERN_ORCH_BROKER}',TERN_ORCH_CONNECTION:'${TERN_ORCH_CONNECTION}',TERN_ORCH_VISUAL_HINT:'${TERN_ORCH_VISUAL_HINT}'}}}
 export function ternExe(){if(process.platform==='win32'){const p=join(process.env.LOCALAPPDATA??join(homedir(),'AppData','Local'),'Programs','Tern','tern.com');if(existsSync(p))return p}return 'tern'}
-async function runTern(args:string[]){const p=Bun.spawn({cmd:[ternExe(),...args],stdout:'pipe',stderr:'pipe'});const rc=await p.exited;const stderr=await new Response(p.stderr).text();if(rc!==0)throw new Error(`tern ${args.join(' ')} failed (${rc}): ${stderr}`);return{rc,stderr}}
+async function runTern(args:string[]){const p=Bun.spawn({cmd:[ternExe(),...args],stdout:'pipe',stderr:'pipe',windowsHide:true});const rc=await p.exited;const stderr=await new Response(p.stderr).text();if(rc!==0)throw new Error(`tern ${args.join(' ')} failed (${rc}): ${stderr}`);return{rc,stderr}}
 function skillRoots(){const home=homedir();return [join(home,'.agents'),join(home,'.gemini','config')]}
 const skills=[['tern-orchestration','skill'],['tern-visuals','skill/visuals']] as const
 function ownedSkill(name:string,file:string){
@@ -131,12 +131,15 @@ async function main(){
   delete process.env.TERN_ORCH_VISUAL_PATH
   delete process.env.TERN_ORCH_VISUAL_EXE
   if(!process.env.TERN_ORCH_CONNECTION||process.env.TERN_ORCH_VISUALS==='0'||automatic&&!isVisualAdapter(agent,command.slice(1))){
-   process.exitCode=await Bun.spawn(command,{stdin:'inherit',stdout:'inherit',stderr:'inherit'}).exited
+   if(agent.toLowerCase()==='copilot'&&process.env.TERN_ORCH_COPILOT_BRIDGED!=='1'&&command.slice(1).includes('--acp')){
+    process.exitCode=await runCopilotAcpBridge(command,{visuals:false})
+   }else process.exitCode=await Bun.spawn(command,{stdin:'inherit',stdout:'inherit',stderr:'inherit'}).exited
   }else process.exitCode=await runVisualBridge(agent,command)
  }
  else if(cmd==='copilot-acp-bridge'){
   if(args[1]!=='--'||!args[2])throw new Error('Usage: copilot-acp-bridge -- <real-copilot> [args]')
-  process.exitCode=await runCopilotAcpBridge(args.slice(2))
+  const visuals=process.env.TERN_ORCH_VISUALS!=='0'&&(!!process.env.TERN_ORCH_CONNECTION||process.env.TERN_ORCH_VISUALS==='1')
+  process.exitCode=await runCopilotAcpBridge(args.slice(2),{visuals})
  }
  else if(cmd==='mcp')await serveMcp()
  else if(cmd==='agent-cli'){

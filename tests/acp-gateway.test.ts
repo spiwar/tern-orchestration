@@ -81,11 +81,16 @@ test('timed-out internal requests cancel upstream and drop late responses',async
  expect(h.client).toHaveLength(0)
 })
 
-test('close settles pending internal requests',async()=>{
+test('close settles pending internal requests and immediately rejects subsequent requests',async()=>{
  const h=harness()
  const pending=h.gateway.request('toAgent','_never')
  h.gateway.close('bye')
+ h.gateway.close('ignored')
  expect((await pending).error).toEqual({code:-32603,message:'bye'})
+ expect(h.gateway.router.pending.toAgent.size).toBe(0)
+ const after=await h.gateway.request('toAgent','_after')
+ expect(after.error).toEqual({code:-32603,message:'bye'})
+ expect(h.agent).toHaveLength(1)
 })
 
 test('cancellation marks only the matching direction and session and reaches onCancel',async()=>{
@@ -275,10 +280,10 @@ test('zcode steering shield turns queued steering into an accepted outcome only'
  expect(Buffer.isBuffer(h.raw.client[2])||typeof h.raw.client[2]==='string').toBe(true)
 })
 
-test('lineSplitter reassembles split UTF-8 lines and skips blank lines',()=>{
+test('lineSplitter reassembles split UTF-8 lines, strips CRLF and skips blank lines',()=>{
  const lines:string[]=[]
  const splitter=lineSplitter(line=>lines.push(line.toString('utf8')))
- const bytes=Buffer.from('{"t":"世界"}\n\n{"t":"é"}\npartial')
+ const bytes=Buffer.from('{"t":"世界"}\r\n\r\n\n{"t":"é"}\npartial\r')
  for(const byte of bytes)splitter.push(Buffer.from([byte]))
  expect(lines).toEqual(['{"t":"世界"}','{"t":"é"}'])
  splitter.flush()
@@ -340,10 +345,26 @@ test('runAcpGateway stops waiting on an orphaned stdout pipe within its drain bo
  expect(output.lines()[0].params.update.sessionUpdate).toBe('done')
 },15000)
 
-test('runAcpGateway kills an agent that ignores stdin EOF',async()=>{
- const input=new PassThrough(),started=Date.now()
- const run=runAcpGateway(agentScript('setInterval(()=>{},1000)'),{input,output:new PassThrough(),stderr:new PassThrough(),stdinEofKillMs:100})
- input.end()
- expect(await run).not.toBe(0)
- expect(Date.now()-started).toBeLessThan(5000)
+test('runAcpGateway kills an agent and its descendant process tree when stdin EOF is ignored',async()=>{
+ const script="const {spawn}=require('node:child_process');const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore',windowsHide:true});process.stdout.write(JSON.stringify({jsonrpc:'2.0',method:'test/pid',params:{pid:child.pid}})+'\\n');setInterval(()=>{},1000)"
+ const input=new PassThrough(),output=collect(),started=Date.now()
+ let childPid:number|undefined
+ const gotPid=new Promise<number>(resolve=>{
+  output.stream.on('data',()=>{
+   const line=output.lines().find(message=>message.method==='test/pid')
+   if(line){childPid=line.params.pid;resolve(childPid!)}
+  })
+ })
+ const run=runAcpGateway(agentScript(script),{input,output:output.stream,stderr:new PassThrough(),stdinEofKillMs:100})
+ try{
+  const pid=await gotPid
+  input.end()
+  expect(await run).not.toBe(0)
+  expect(Date.now()-started).toBeLessThan(process.platform==='win32'?10000:5000)
+  const alive=()=>{try{process.kill(pid,0);return true}catch{return false}}
+  for(let i=0;i<20&&alive();i++)await Bun.sleep(25)
+  expect(alive()).toBe(false)
+ }finally{
+  if(childPid)try{process.kill(childPid,'SIGKILL')}catch{}
+ }
 },15000)

@@ -1,4 +1,4 @@
-import {spawn} from 'node:child_process'
+import {spawn,type ChildProcess} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
 import type {Readable,Writable} from 'node:stream'
 
@@ -11,6 +11,7 @@ type Maybe<T>=T|Promise<T>
 
 export const idKey=(id:unknown)=>`${typeof id}:${id}`
 const isObject=(value:unknown):value is AcpMessage=>typeof value==='object'&&value!==null&&!Array.isArray(value)
+const isThenable=(value:unknown):value is PromiseLike<any>=>typeof value==='object'&&value!==null&&typeof (value as any).then==='function'
 const hasId=(message:AcpMessage)=>typeof message.id==='string'||typeof message.id==='number'
 const isRequest=(message:AcpMessage)=>hasId(message)&&typeof message.method==='string'
 const isResponse=(message:AcpMessage)=>hasId(message)&&message.method===undefined&&('result' in message||'error' in message)
@@ -31,7 +32,7 @@ export interface PendingAcpRequest{
  sessionId?:string
  cancelled?:boolean
  settle?:(response:AcpMessage)=>void
- optional?:{original:AcpMessage;retryWhen:(error:any)=>boolean;retried?:boolean}
+ optional?:{original:AcpMessage;originalFrame?:AcpFrame;retryWhen:(error:any)=>boolean;retried?:boolean}
 }
 
 export class AcpRequestRouter{
@@ -191,6 +192,7 @@ export class AcpGateway{
  readonly facts:AcpStateFacts
  private readonly middleware:AcpMiddleware[]
  private readonly out:Record<AcpDirection,Send>
+ private closedReason?:string
  constructor(opts:{sendToAgent:Send;sendToClient:Send;middleware?:AcpMiddleware[];facts?:AcpStateFacts}){
   this.out={toAgent:opts.sendToAgent,toClient:opts.sendToClient}
   this.middleware=opts.middleware??[]
@@ -207,7 +209,9 @@ export class AcpGateway{
   }
  }
  request(direction:AcpDirection,method:string,params?:unknown,timeoutMs?:number){
-  const message={jsonrpc:'2.0',id:this.router.allocateId(),method,...(params===undefined?{}:{params})}
+  const id=this.router.allocateId()
+  if(this.closedReason!==undefined)return Promise.resolve({jsonrpc:'2.0',id,error:{code:-32603,message:this.closedReason}})
+  const message={jsonrpc:'2.0',id,method,...(params===undefined?{}:{params})}
   return new Promise<AcpMessage>(resolve=>{
    const entry=this.router.track(direction,message)
    const timer=timeoutMs===undefined?undefined:setTimeout(()=>{
@@ -223,73 +227,140 @@ export class AcpGateway{
   })
  }
  close(reason='ACP gateway closed'){
-  for(const pending of Object.values(this.router.pending))for(const entry of pending.values())entry.settle?.({jsonrpc:'2.0',id:entry.id,error:{code:-32603,message:reason}})
+  if(this.closedReason!==undefined)return
+  this.closedReason=reason
+  for(const pending of Object.values(this.router.pending)){
+   const entries=[...pending.values()]
+   pending.clear()
+   for(const entry of entries)entry.settle?.({jsonrpc:'2.0',id:entry.id,error:{code:-32603,message:reason}})
+  }
  }
- private async forward(direction:AcpDirection,hook:MessageHook,message:AcpMessage,frame:AcpFrame,context:AcpMiddlewareContext,prepare?:(message:AcpMessage)=>Promise<AcpMessage>){
-  let out=message
+ private async forwardAsync(direction:AcpDirection,hook:MessageHook,message:AcpMessage,frame:AcpFrame,context:AcpMiddlewareContext,startIndex:number,current:AcpMessage,pending:PromiseLike<any>,preparing=false){
+  let out=current
   try{
-   if(prepare)out=await prepare(message)
-   for(const middleware of this.middleware){
-    const next:AcpHookResult=await middleware[hook]?.(out,context)
+   const resolved=await pending
+   if(preparing)out=resolved
+   else if(resolved===null||resolved===false)return
+   else if(isObject(resolved))out=resolved
+   for(let i=startIndex;i<this.middleware.length;i++){
+    const next:AcpHookResult=await this.middleware[i][hook]?.(out,context)
     if(next===null||next===false)return
     if(isObject(next))out=next
    }
   }catch{out=message}
   this.out[direction](out===message?frame:out)
  }
- private async initializeResult(message:AcpMessage,context:AcpMiddlewareContext){
+ private forward(direction:AcpDirection,hook:MessageHook,message:AcpMessage,frame:AcpFrame,context:AcpMiddlewareContext,prepare?:(message:AcpMessage)=>Maybe<AcpMessage>):Promise<void>{
+  let out=message
+  try{
+   if(prepare){
+    const prepared=prepare(message)
+    if(isThenable(prepared))return this.forwardAsync(direction,hook,message,frame,context,0,out,prepared,true)
+    out=prepared
+   }
+   for(let i=0;i<this.middleware.length;i++){
+    const next=this.middleware[i][hook]?.(out,context)
+    if(isThenable(next))return this.forwardAsync(direction,hook,message,frame,context,i+1,out,next)
+    if(next===null||next===false)return Promise.resolve()
+    if(isObject(next))out=next
+   }
+  }catch{out=message}
+  this.out[direction](out===message?frame:out)
+  return Promise.resolve()
+ }
+ private initializeResult(message:AcpMessage,context:AcpMiddlewareContext):Maybe<AcpMessage>{
   let result=message.result
-  for(const middleware of this.middleware)result=await middleware.onInitializeResult?.(result,context)??result
+  for(let i=0;i<this.middleware.length;i++){
+   const next=this.middleware[i].onInitializeResult?.(result,context)
+   if(isThenable(next)){
+    return (async()=>{
+     let current=await next??result
+     for(let j=i+1;j<this.middleware.length;j++)current=await this.middleware[j].onInitializeResult?.(current,context)??current
+     return current===message.result?message:{...message,result:current}
+    })()
+   }
+   if(next!==undefined)result=next
+  }
   return result===message.result?message:{...message,result}
  }
  private cancel(direction:AcpDirection,message:AcpMessage,frame:AcpFrame){
   return this.forward(direction,'onCancel',message,frame,this.context({cancelled:this.router.cancel(direction,message)}))
  }
- async fromClient(frame:AcpFrame){
-  const message=parse(frame)
-  if(!message)return this.out.toAgent(frame)
-  if(isResponse(message)){
-   const entry=this.router.complete('toClient',message.id)
-   if(entry?.settle)entry.settle(message)
-   else if(!this.router.isInternal(message.id))this.out.toAgent(frame)
-   return
-  }
-  if(isCancel(message))return this.cancel('toAgent',message,frame)
-  if(!isRequest(message))return this.out.toAgent(frame)
-  let current=message,optional:PendingAcpRequest['optional']
-  try{
-   for(const middleware of this.middleware){
-    const next=await middleware.onClientRequest?.(current,this.context())
-    if(next===null||next===false)return
-    if(isObject(next)&&next.optional===true&&isObject(next.message)){
-     optional??={original:current,retryWhen:next.retryWhen??rejectedTransform}
-     current=next.message
-    }else if(isObject(next))current=next
-   }
-  }catch(error){
-   return this.out.toClient({jsonrpc:'2.0',id:message.id,error:{code:-32603,message:error instanceof Error?error.message:String(error)}})
-  }
+ private applyClientHook(next:AcpHookResult|AcpOptionalTransform,current:AcpMessage,message:AcpMessage,frame:AcpFrame,optional:PendingAcpRequest['optional']){
+  if(next===null||next===false)return {drop:true as const,current,optional}
+  if(isObject(next)&&next.optional===true&&isObject(next.message)){
+   optional??={original:current,originalFrame:current===message?frame:undefined,retryWhen:next.retryWhen??rejectedTransform}
+   current=next.message
+  }else if(isObject(next))current=next
+  return {drop:false as const,current,optional}
+ }
+ private finishClientRequest(message:AcpMessage,frame:AcpFrame,current:AcpMessage,optional:PendingAcpRequest['optional']){
   this.router.track('toAgent',current).optional=optional
   this.facts.observeRequest(current)
   this.out.toAgent(current===message?frame:current)
  }
- async fromAgent(frame:AcpFrame){
+ private async finishClientAsync(message:AcpMessage,frame:AcpFrame,startIndex:number,current:AcpMessage,optional:PendingAcpRequest['optional'],pending:PromiseLike<AcpHookResult|AcpOptionalTransform>){
+  try{
+   let step=this.applyClientHook(await pending,current,message,frame,optional)
+   if(step.drop)return
+   current=step.current;optional=step.optional
+   for(let i=startIndex;i<this.middleware.length;i++){
+    const next=await this.middleware[i].onClientRequest?.(current,this.context())
+    step=this.applyClientHook(next,current,message,frame,optional)
+    if(step.drop)return
+    current=step.current;optional=step.optional
+   }
+  }catch(error){
+   this.out.toClient({jsonrpc:'2.0',id:message.id,error:{code:-32603,message:error instanceof Error?error.message:String(error)}})
+   return
+  }
+  this.finishClientRequest(message,frame,current,optional)
+ }
+ fromClient(frame:AcpFrame):Promise<void>{
   const message=parse(frame)
-  if(!message)return this.out.toClient(frame)
+  if(!message){this.out.toAgent(frame);return Promise.resolve()}
+  if(isResponse(message)){
+   const entry=this.router.complete('toClient',message.id)
+   if(entry?.settle)entry.settle(message)
+   else if(!this.router.isInternal(message.id))this.out.toAgent(frame)
+   return Promise.resolve()
+  }
+  if(isCancel(message))return this.cancel('toAgent',message,frame)
+  if(!isRequest(message)){this.out.toAgent(frame);return Promise.resolve()}
+  let current=message,optional:PendingAcpRequest['optional']
+  try{
+   for(let i=0;i<this.middleware.length;i++){
+    const next=this.middleware[i].onClientRequest?.(current,this.context())
+    if(isThenable(next))return this.finishClientAsync(message,frame,i+1,current,optional,next)
+    const step=this.applyClientHook(next,current,message,frame,optional)
+    if(step.drop)return Promise.resolve()
+    current=step.current;optional=step.optional
+   }
+  }catch(error){
+   this.out.toClient({jsonrpc:'2.0',id:message.id,error:{code:-32603,message:error instanceof Error?error.message:String(error)}})
+   return Promise.resolve()
+  }
+  this.finishClientRequest(message,frame,current,optional)
+  return Promise.resolve()
+ }
+ fromAgent(frame:AcpFrame):Promise<void>{
+  const message=parse(frame)
+  if(!message){this.out.toClient(frame);return Promise.resolve()}
   if(isRequest(message)){
    this.router.track('toClient',message)
-   return this.out.toClient(frame)
+   this.out.toClient(frame)
+   return Promise.resolve()
   }
   if(isCancel(message))return this.cancel('toClient',message,frame)
   if(!isResponse(message)){
-   if(typeof message.method!=='string')return this.out.toClient(frame)
+   if(typeof message.method!=='string'){this.out.toClient(frame);return Promise.resolve()}
    this.facts.observeNotification(message)
    return this.forward('toClient','onAgentNotification',message,frame,this.context())
   }
   const entry=this.router.get('toAgent',message.id)
   if(!entry){
    if(!this.router.isInternal(message.id))this.out.toClient(frame)
-   return
+   return Promise.resolve()
   }
   const optional=entry.optional
   if(message.error&&optional&&!optional.retried&&!entry.cancelled&&message.error.code!==-32800
@@ -297,10 +368,11 @@ export class AcpGateway{
    optional.retried=true
    Object.assign(entry,{method:optional.original.method,message:optional.original,sessionId:sessionOf(optional.original.params)})
    this.facts.observeRequest(optional.original)
-   return this.out.toAgent(optional.original)
+   this.out.toAgent(optional.originalFrame??optional.original)
+   return Promise.resolve()
   }
   this.router.complete('toAgent',message.id)
-  if(entry.settle)return entry.settle(message)
+  if(entry.settle){entry.settle(message);return Promise.resolve()}
   this.facts.observeResponse(entry,message)
   const context=this.context({request:entry})
   return this.forward('toClient','onAgentResponse',message,frame,context,entry.method==='initialize'&&isObject(message.result)?start=>this.initializeResult(start,context):undefined)
@@ -321,17 +393,40 @@ export function lineSplitter(onLine:(line:Buffer)=>void){
   push(chunk:Buffer|string){
    const buffer=Buffer.concat([rest,typeof chunk==='string'?Buffer.from(chunk):chunk])
    let start=0
-   for(let end=buffer.indexOf(10);end>=0;start=end+1,end=buffer.indexOf(10,start))if(end>start)onLine(buffer.subarray(start,end))
+   for(let end=buffer.indexOf(10);end>=0;start=end+1,end=buffer.indexOf(10,start)){
+    const trim=end>start&&buffer[end-1]===13?end-1:end
+    if(trim>start)onLine(buffer.subarray(start,trim))
+   }
    rest=buffer.subarray(start)
   },
   flush(){
-   if(rest.length)onLine(rest)
+   const end=rest.length&&rest[rest.length-1]===13?rest.length-1:rest.length
+   if(end>0)onLine(rest.subarray(0,end))
    rest=Buffer.alloc(0)
   },
  }
 }
 const newline=Buffer.from('\n')
 const encode=(value:AcpMessage|AcpFrame)=>Buffer.isBuffer(value)?Buffer.concat([value,newline]):`${typeof value==='string'?value:JSON.stringify(value)}\n`
+
+function killProcessTree(child:ChildProcess,force=false){
+ const pid=child.pid
+ if(!pid){
+  try{child.kill(force?'SIGKILL':undefined)}catch{}
+  return
+ }
+ if(process.platform==='win32'){
+  try{
+   const killer=spawn('taskkill.exe',['/pid',String(pid),'/t','/f'],{stdio:'ignore',windowsHide:true})
+   killer.on('error',()=>{try{child.kill()}catch{}})
+   killer.unref()
+  }catch{try{child.kill()}catch{}}
+  return
+ }
+ const signal=force?'SIGKILL':'SIGTERM'
+ try{process.kill(-pid,signal)}
+ catch{try{child.kill(signal)}catch{}}
+}
 
 export interface AcpGatewayRunOptions{
  middleware?:AcpMiddleware[]
@@ -349,33 +444,48 @@ export interface AcpGatewayRunOptions{
 export async function runAcpGateway(command:string[],opts:AcpGatewayRunOptions={}):Promise<number>{
  if(!command[0])throw new Error('ACP gateway requires an agent command')
  const {input=process.stdin,output=process.stdout,stderr=process.stderr}=opts
- const child=spawn(command[0],command.slice(1),{cwd:opts.cwd,env:opts.env,stdio:'pipe',windowsHide:true})
+ const windows=process.platform==='win32'
+ const child=spawn(command[0],command.slice(1),{cwd:opts.cwd,env:opts.env,stdio:'pipe',detached:!windows,windowsHide:true})
  const {stdin:agentIn,stdout:agentOut,stderr:agentErr}=child
+ let finished=false
  const gateway=new AcpGateway({
   middleware:opts.middleware,facts:opts.facts,
-  sendToAgent:value=>{if(!agentIn.write(encode(value)))input.pause()},
-  sendToClient:value=>{if(!output.write(encode(value)))agentOut.pause()},
+  sendToAgent:value=>{if(!finished&&!agentIn.destroyed&&!agentIn.writableEnded&&!agentIn.write(encode(value)))input.pause()},
+  sendToClient:value=>{if(!finished&&!output.destroyed&&!output.writableEnded&&!output.write(encode(value)))agentOut.pause()},
  })
- let fromClient=Promise.resolve(),fromAgent=Promise.resolve(),exitCode:number|undefined
- let killTimer:ReturnType<typeof setTimeout>|undefined,idleTimer:ReturnType<typeof setTimeout>|undefined,capTimer:ReturnType<typeof setTimeout>|undefined
+ let fromClient=Promise.resolve(),fromAgent=Promise.resolve(),exitCode:number|undefined,killing=false
+ let killTimer:ReturnType<typeof setTimeout>|undefined,forceKillTimer:ReturnType<typeof setTimeout>|undefined
+ let idleTimer:ReturnType<typeof setTimeout>|undefined,capTimer:ReturnType<typeof setTimeout>|undefined
  const report=(error:unknown)=>{stderr.write(`acp-gateway: ${error instanceof Error?error.message:String(error)}\n`)}
  const clientLines=lineSplitter(line=>{fromClient=fromClient.then(()=>gateway.fromClient(line)).catch(report)})
  const agentLines=lineSplitter(line=>{fromAgent=fromAgent.then(()=>gateway.fromAgent(line)).catch(report)})
+ const endAgentIn=()=>{if(!agentIn.destroyed&&!agentIn.writableEnded)try{agentIn.end()}catch{}}
+ const killAgent=()=>{
+  if(exitCode!==undefined||killing)return
+  killing=true
+  killProcessTree(child,false)
+  if(!windows&&!forceKillTimer){
+   forceKillTimer=setTimeout(()=>{if(exitCode===undefined)killProcessTree(child,true)},500)
+   forceKillTimer.unref?.()
+  }
+ }
+ const onSignal=()=>{endAgentIn();killAgent()}
+ const onProcessExit=()=>{if(exitCode===undefined)killProcessTree(child,true)}
  const onInput=(chunk:Buffer|string)=>clientLines.push(chunk)
  const onInputEnd=()=>{
   input.off('end',onInputEnd).off('close',onInputEnd)
   clientLines.flush()
-  void fromClient.then(()=>{
-   agentIn.end()
-   if(exitCode===undefined)killTimer=setTimeout(()=>child.kill(),opts.stdinEofKillMs??2000)
-  })
+  if(exitCode===undefined&&!killTimer)killTimer=setTimeout(()=>{endAgentIn();killAgent()},opts.stdinEofKillMs??2000)
+  void fromClient.then(endAgentIn)
  }
  const resumeInput=()=>input.resume()
- const resumeAgent=()=>agentOut.resume()
- const killAgent=()=>child.kill()
  const armIdle=()=>{
   clearTimeout(idleTimer)
   idleTimer=setTimeout(()=>agentOut.isPaused()?armIdle():agentOut.destroy(),opts.drainIdleMs??500)
+ }
+ const resumeAgent=()=>{
+  agentOut.resume()
+  if(exitCode!==undefined)armIdle()
  }
  input.on('data',onInput).once('end',onInputEnd).once('close',onInputEnd)
  output.on('drain',resumeAgent).once('error',killAgent)
@@ -385,22 +495,29 @@ export async function runAcpGateway(command:string[],opts:AcpGatewayRunOptions={
   agentLines.push(chunk)
   if(exitCode!==undefined)armIdle()
  })
+ process.once('SIGINT',onSignal).once('SIGTERM',onSignal).once('exit',onProcessExit)
  const agentOutClosed=new Promise(resolve=>agentOut.once('close',resolve))
  try{
   exitCode=await new Promise<number>((resolve,reject)=>child.once('exit',code=>resolve(code??1)).once('error',reject))
   clearTimeout(killTimer)
+  clearTimeout(forceKillTimer)
   armIdle()
   capTimer=setTimeout(()=>agentOut.destroy(),opts.drainMaxMs??5000)
   await agentOutClosed
   agentLines.flush()
   await fromAgent
-  await new Promise(resolve=>output.write(Buffer.alloc(0),resolve))
+  gateway.close('ACP agent exited')
+  if(!output.destroyed&&!output.writableEnded)await new Promise(resolve=>output.write(Buffer.alloc(0),resolve))
   return exitCode
  }finally{
-  for(const timer of [killTimer,idleTimer,capTimer])clearTimeout(timer)
+  finished=true
+  for(const timer of [killTimer,forceKillTimer,idleTimer,capTimer])clearTimeout(timer)
   gateway.close()
+  if(exitCode===undefined)killProcessTree(child,true)
+  process.off('SIGINT',onSignal).off('SIGTERM',onSignal).off('exit',onProcessExit)
   input.off('data',onInput).off('end',onInputEnd).off('close',onInputEnd)
   output.off('drain',resumeAgent).off('error',killAgent)
+  agentErr.unpipe(stderr)
   input.pause()
  }
 }
