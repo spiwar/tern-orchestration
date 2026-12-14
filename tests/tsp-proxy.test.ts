@@ -1,5 +1,5 @@
 import {test,expect} from 'bun:test'
-import {TspProxy,acpArgvAgent,acpChildEnv,apc,createInjectionWriter,createTrayBridge,parseOsc7Path,stripShimsFromPath,tapeNode,trayFrame,trayNode} from '../src/tsp-proxy'
+import {TspProxy,acpArgvAgent,acpChildEnv,apc,createInjectionWriter,createTrayBridge,inlineAgentNode,parseOsc7Path,stripShimsFromPath,tapeNode,trayFrame,trayNode} from '../src/tsp-proxy'
 import {providerProfile} from '../src/provider-profiles'
 import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
@@ -160,6 +160,58 @@ test('tray cards omit activity sparkline charts so worker names stay readable',(
  const tray=trayNode([running])
  expect(JSON.stringify(tray)).not.toContain('omp.hud.spark')
  expect(JSON.stringify(tray)).not.toContain('"kind":"spark"')
+})
+
+test('tray peek splits omp.tray.ev.tool and omp.tray.ev.text and inline agents expose tool.age and hovercard',()=>{
+ const longTask='Investigate '.repeat(15).trim()
+ const running={...w('w_live','running'),task:longTask,doing:'Bash bun test',events:[{workerId:'w_live',dispatchId:'d_1',t0:Date.now()-2500,kind:'execute',label:'Bash',target:'bun test',state:'run' as const}]}
+ const peek=trayNode([running],'w_live').c.find((n:any)=>n.p.role==='omp.tray.peek')!
+ const ev=peek.c.find((n:any)=>n.p.role==='omp.tray.tail')!.c[0]
+ expect(ev.c.map((n:any)=>({role:n.p.role,text:n.p.text}))).toEqual([
+  {role:'omp.tray.ev.tool',text:'Bash'},
+  {role:'omp.tray.ev.text',text:'bun test'},
+ ])
+ const agent=inlineAgentNode(running,5000,false).c![1]
+ expect(agent.p?.tool).toMatchObject({name:'Bash',intent:'bun test'})
+ expect(typeof agent.p?.tool?.age).toBe('number')
+ expect(agent.p?.hovercard).toMatchObject({k:'md',p:{text:longTask}})
+})
+
+test('ACP live omp.working label follows active tools and running workers without touching native omp',()=>{
+ const workers:TrayWorkerSnapshot[]=[]
+ const injected:any[]=[]
+ const p=new TspProxy({workers:()=>workers,action(){}},frame=>{if(frame.startsWith('\x1b_tsp;f;'))injected.push(...JSON.parse(frame.slice(8,-2)).ops)})
+ const out=(ops:any[],s:number,sf='acp')=>JSON.parse(Buffer.from(p.output(Buffer.from(apc('f',{sf,s,ops})))).toString().slice(8,-2)).ops
+ out([
+  ['add','dock.activity','dock',null,{id:'dock.activity',k:'row',p:{role:'omp.hud.activity'},c:[
+   {id:'dock.working',k:'row',p:{role:'omp.working'},c:[{id:'dock.working.label',k:'shimmer',p:{role:'omp.working.label',text:'Working'}}]},
+  ]}],
+  ['add','dock.composer','dock',null,{id:'dock.composer',k:'col',c:[{id:'dock.composer.line'}]}],
+ ],1)
+ injected.splice(0)
+ const withTool=out([['add','t1','main',null,{id:'t1',k:'tool',p:{title:'Bash',intent:'Waiting for UE Extended link',status:'running'}}]],2)
+ expect(withTool).toContainEqual(['set','dock.working.label',{text:'Waiting for UE Extended link'}])
+ workers.push({...w('w_build','running'),name:'ue-build',doing:'Linking x64 Release'})
+ const afterTool=out([['set','t1',{status:'done'}]],3)
+ expect(afterTool).toContainEqual(['set','dock.working.label',{text:'Waiting for ue-build · Linking x64 Release'}])
+ workers.length=0
+ p.workersUpdated()
+ expect(injected).toContainEqual(['set','dock.working.label',{text:'Working'}])
+ const noLabel=new TspProxy({workers:()=>[],action(){}},()=>{})
+ const out2=(ops:any[],s:number)=>JSON.parse(Buffer.from(noLabel.output(Buffer.from(apc('f',{sf:'acp',s,ops})))).toString().slice(8,-2)).ops
+ out2([['add','dock.working','dock',null,{id:'dock.working',k:'row',p:{role:'omp.working'}}]],1)
+ const added=out2([['add','t2','main',null,{id:'t2',k:'tool',p:{title:'Read',target:'src/app.ts',status:'running'}}]],2)
+ expect(added).toContainEqual(['add','orch.working.sep','dock.working',null,expect.objectContaining({p:{role:'omp.working.sep',text:'·'}})])
+ expect(added).toContainEqual(['add','orch.working.label','dock.working',null,expect.objectContaining({k:'shimmer',p:{role:'omp.working.label',text:'Read · src/app.ts'}})])
+ const cleared=out2([['set','t2',{status:'done'}]],3)
+ expect(cleared).toContainEqual(['del','orch.working.label'])
+ expect(cleared).toContainEqual(['del','orch.working.sep'])
+ const omp=new TspProxy({workers:()=>[],action(){}},()=>{})
+ const ompOps=JSON.parse(Buffer.from(omp.output(Buffer.from(apc('f',{sf:'omp.session',s:1,ops:[
+  ['add','dock.working','dock',null,{id:'dock.working',k:'row',p:{role:'omp.working'},c:[{id:'dock.working.label',k:'shimmer',p:{role:'omp.working.label',text:'Native'}}]}],
+  ['add','t3','main',null,{id:'t3',k:'tool',p:{title:'Bash',intent:'Override',status:'running'}}],
+ ]})))).toString().slice(8,-2)).ops
+ expect(ompOps.some((op:any)=>op[0]==='set'&&op[1]==='dock.working.label')).toBe(false)
 })
 
 test('Codex requests extended context on new, typed and restored chats without overriding explicit settings',()=>{

@@ -39,6 +39,7 @@ export function updateChildren(ops:any[],parentId:string,before:ViewNode[],child
 }
 
 export const doneRef='orch-done'
+const doneLimit=8
 export function doneGroup(workers:TrayWorkerSnapshot[],peek:string|null){
  const settled=workers.filter(w=>!w.waiting&&(w.status==='done'||w.status==='stopped'))
  if(settled.length<2)return {individual:workers}
@@ -50,13 +51,16 @@ export function doneGroup(workers:TrayWorkerSnapshot[],peek:string|null){
  ],{item:'done',ref:doneRef,count:settled.length,status:'done',look:true,aria:name})
  const detail=peek===doneRef?col('orch.tray.peek','omp.tray.peek',[
   row(id+'.heading','omp.tray.peek.head',[txt(id+'.title','omp.tray.name',name),btn(id+'.close','Close','tray.peek=')]),
-  col(id+'.list','omp.tray.done',settled.map(w=>{
-   const key=id+'.'+w.id
-   return row(key,'omp.tray.done.item',[
-    txt(key+'.dot','omp.tray.dot','•'),txt(key+'.name','omp.tray.name',w.name),
-    txt(key+'.line','omp.tray.line',oneLine(w.summary??w.task)),txt(key+'.meta','omp.tray.meta',modelLine(w))
-   ],{ref:w.id,status:w.status,actions:{click:'tray.open='+w.id}})
-  }))
+  col(id+'.list','omp.tray.done',[
+   ...settled.slice(0,doneLimit).map(w=>{
+    const key=id+'.'+w.id
+    return row(key,'omp.tray.done.item',[
+     txt(key+'.dot','omp.tray.dot',''),txt(key+'.name','omp.tray.name',w.name),
+     txt(key+'.line','omp.tray.line',oneLine(w.summary??w.task)),txt(key+'.meta','omp.tray.meta',modelLine(w))
+    ],{ref:w.id,status:w.status,actions:{click:'tray.open='+w.id}})
+   }),
+   ...(settled.length>doneLimit?[txt(id+'.more','omp.tray.done.more','+'+(settled.length-doneLimit)+' more')]:[])
+  ])
  ],{ref:doneRef}):undefined
  return {individual,card,detail}
 }
@@ -71,8 +75,8 @@ export function workerActions(id:string,w:TrayWorkerSnapshot,readOnly:boolean):V
  return actions
 }
 
-function elapsed(id:string,start:number,end?:number){
- return {id,k:'elapsed',p:{format:'short',startedAt:start,...(end==null?{age:Math.max(0,Date.now()-start)}:{stopped:Math.max(0,end-start)})}}
+function elapsed(id:string,start:number,end?:number,role?:string){
+ return {id,k:'elapsed',p:{...(role?{role}:{}),format:'short',startedAt:start,...(end==null?{age:Math.max(0,Date.now()-start)}:{stopped:Math.max(0,end-start)})}}
 }
 export function activity(w:TrayWorkerSnapshot){
  const times=w.events.map(e=>e.t0).filter(Number.isFinite)
@@ -134,14 +138,20 @@ export function jobsStrip(jobs:FleetJob[],enabled:boolean){
  const active=jobs.filter(j=>j.endedAt==null)
  if(!enabled||!active.length)return
  const rows=active.slice(0,3).map(j=>{
-  const id='orch.job.'+j.ref
+  const id='orch.job.'+j.ref,tail=oneLine(j.output.slice(-80))
   return row(id,'omp.hud.job',[
+   txt(id+'.hook','omp.hud.job.hook',''),
+   txt(id+'.dot',j.status==='paused'?'omp.hud.job.dot.queued':'omp.hud.job.dot',''),
    txt(id+'.name','omp.hud.job.name',oneLine(j.label),{wrap:'none'}),
-   txt(id+'.tail','omp.hud.job.tail',oneLine(j.output.slice(-80)),{wrap:'none',grow:1}),
-   elapsed(id+'.time',j.startedAt),btn(id+'.open','Open','tray.open='+j.ref)
+   ...(tail?[txt(id+'.tail','omp.hud.job.tail',tail,{wrap:'none',grow:1})]:[]),
+   elapsed(id+'.time',j.startedAt,undefined,'omp.hud.job.time')
   ],{ref:j.ref,actions:{click:'tray.open='+j.ref}})
  })
- return col('orch.hud.jobs','omp.hud.jobs',[...rows,...(active.length>3?[btn('orch.jobs.more','+'+(active.length-3)+' more','tray.open='+active[3].ref)]:[])])
+ const more=active.length>3?[row('orch.jobs.more','omp.hud.job.more',[
+  txt('orch.jobs.more.hook','omp.hud.job.hook',''),
+  txt('orch.jobs.more.text','','+'+(active.length-3)+' more')
+ ],{actions:{click:'tray.open='+active[3].ref}})]:[]
+ return col('orch.hud.jobs','omp.hud.jobs',[...rows,...more])
 }
 
 export function jobsOverlay(jobs:FleetJob[],selected:FleetJob,follow:boolean,output:string,canCancel:boolean){
@@ -202,6 +212,7 @@ export class FleetChrome{
  private paused?:string
  private retry?:Retry
  private mounted=new Map<string,ViewNode>()
+ private jobsAnchor?:string|null
  private receipts:ViewNode[]=[]
  private sentCount=0
  private serial=0
@@ -214,6 +225,7 @@ export class FleetChrome{
   this.tapeOpen=false
   this.follow=true
   this.selected=this.paused=this.address=this.retry=undefined
+  this.jobsAnchor=undefined
   for(const node of this.mounted.values())ops.push(['del',node.id])
   this.mounted.clear()
   if(transcript){
@@ -225,6 +237,7 @@ export class FleetChrome{
  forgetDock(){
   this.mounted.delete('orch.hud.jobs')
   this.mounted.delete('orch.to')
+  this.jobsAnchor=undefined
  }
  validate(){
   if(!this.recipient)this.address=undefined
@@ -242,11 +255,15 @@ export class FleetChrome{
   }
   return !!old
  }
- render(ops:any[],dock?:{anchor:string;input?:string;tray:string;hidden:boolean}){
+ render(ops:any[],dock?:{anchor:string;input?:string;tray:string;jobsAnchor?:string|null;hidden:boolean}){
   this.validate()
   const jobs=this.jobs
   if(dock){
-   this.mount(ops,'orch.hud.jobs','dock',jobsStrip(jobs,this.jobsEnabled&&!dock.hidden),dock.tray)
+   const strip=jobsStrip(jobs,this.jobsEnabled&&!dock.hidden)
+   const jobsAnchor=dock.jobsAnchor!==undefined?dock.jobsAnchor:dock.tray
+   const hadJobs=this.mount(ops,'orch.hud.jobs','dock',strip,jobsAnchor)
+   if(strip&&hadJobs&&jobsAnchor!==this.jobsAnchor)ops.push(['move','orch.hud.jobs','dock',jobsAnchor])
+   this.jobsAnchor=strip?jobsAnchor:undefined
    const w=this.recipient
    const address=w&&this.address&&!dock.hidden?addressNode(w,this.address):undefined
    const previousRecipient=this.mounted.get('orch.to')?.c?.[0].p?.ref

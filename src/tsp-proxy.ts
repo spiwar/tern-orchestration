@@ -127,7 +127,12 @@ function trayTime(id:string,w:TrayWorkerSnapshot){
  return{id,k:'elapsed',p:{role:'omp.tray.time',format:'short',...(isLive(w.status)?{age:w.elapsedMs}:{stopped:w.elapsedMs})}}
 }
 const trayName=(id:string,name:string)=>txt(id,'omp.tray.name',oneLine(name),{wrap:'none'})
-function eventRows(w:TrayWorkerSnapshot){return w.events.slice(-8).map((e,i)=>row(`orch.tray.peek.ev.${w.id}.${i}`,'omp.tray.ev',[txt(`orch.tray.peek.ev.${w.id}.${i}.label`,'',`${e.label}${e.target?' '+e.target:''}`)],{state:e.state}))}
+function eventRows(w:TrayWorkerSnapshot){
+ return w.events.slice(-8).map((e,i)=>row(`orch.tray.peek.ev.${w.id}.${i}`,'omp.tray.ev',[
+  txt(`orch.tray.peek.ev.${w.id}.${i}.tool`,'omp.tray.ev.tool',e.label,{wrap:'none'}),
+  ...(e.target?[txt(`orch.tray.peek.ev.${w.id}.${i}.text`,'omp.tray.ev.text',oneLine(e.target),{wrap:'none'})]:[]),
+ ],{state:e.state}))
+}
 function peekNode(w:TrayWorkerSnapshot,readOnly:boolean){
  return col('orch.tray.peek','omp.tray.peek',[
   row('orch.tray.peek.head','omp.tray.peek.head',[
@@ -253,9 +258,12 @@ const thinking:Record<string,string>={xhigh:'thinkingXhigh',high:'thinkingHigh',
 export function inlineAgentNode(w:TrayWorkerSnapshot,age:number|undefined,hidden:boolean):ViewNode{
  const id=`orch.agent.${w.id}`,task=oneLine(w.task)
  const {verb,rest}=splitToolVerb(w.doing??'')
+ const runningTool=w.status==='running'?[...w.events].reverse().find(e=>e.state==='run'&&e.t1==null):undefined
+ const toolAge=runningTool&&Number.isFinite(runningTool.t0)?Math.max(0,Date.now()-runningTool.t0):undefined
  const nativeAgent:ViewNode={id,k:'agent',p:{
   name:w.name,agent:w.agent||'codex',badges:[...(w.mode?[{text:w.mode}]:[]),{text:'background'},...(w.queuedCount?[{text:`${w.queuedCount} queued`,tone:'info'}]:[])],
   task:task.length<=120?task:`${task.slice(0,119).replace(/[\uD800-\uDBFF]$/,'')}…`,
+  ...(task.length>120?{hovercard:md(`${id}.hover`,w.task)}:{}),
   status:agentStatus[w.status],model:w.model,thinking:w.effort?thinking[w.effort]:undefined,
   stats:{
    done:w.status==='running'?w.planDone:undefined,
@@ -264,7 +272,7 @@ export function inlineAgentNode(w:TrayWorkerSnapshot,age:number|undefined,hidden
    tokens:w.contextPct==null?w.tokens:undefined,
    ...(isLive(w.status)?{age:age??w.elapsedMs}:{took:w.elapsedMs})
   },
-  tool:w.status==='running'&&verb?{name:verb,intent:rest}:undefined,
+  tool:w.status==='running'&&verb?{name:verb,intent:rest,...(toolAge!=null?{age:toolAge}:{})}:undefined,
   collapsible:true,collapsed:true,hidden:false
  },c:[md(`${id}.body`,w.summary&&w.status!=='running'?w.summary:w.task),
   row(`${id}.acts`,'omp.agent.acts',[btn(`${id}.open`,'Open chat',`tray.open=${w.id}`)])]}
@@ -358,10 +366,12 @@ export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.pl
   const entries=transcript.filter(e=>e.dispatchId===d.id)
   const latest=index===dispatches.length-1
   const turn=d.finishedAt==null&&latest&&!running?{...d,finishedAt:w.settledAt??w.updatedAt}:d
+  const turnStart=blocks.length
   blocks.push(...workerTimeline(root,turn,tools.filter(e=>e.dispatchId===d.id),entries,surface,json))
   if(latest&&w.output&&!entries.some(e=>e.kind==='message'))blocks.push(col(`${root}.reply`,'omp.assistant',[md(`${root}.output`,w.output)],{chatPart:'reply'}))
   const report=entries.filter(e=>e.kind==='report').at(-1)
   const footer=turn.finishedAt!=null?usageFooter(root,turn):undefined
+  const abort=d.status==='stopped'?txt(`${root}.abort`,'omp.assistant.abort','Interrupted',{tone:'muted'}):undefined
   const hasReport=d.reported||report||(latest&&!running&&w.summary)
   if(hasReport){
    const files=report?.report?.files_modified??(latest?w.filesModified:[])
@@ -369,10 +379,14 @@ export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.pl
    const body:ViewNode[]=[md(`${root}.summary`,report?.text??(latest?w.summary??'':''))]
    if(files.length)body.push(textNode(`${root}.files`,'code',['Files modified',...files].join('\n')))
    if(path)body.push(textNode(`${root}.reportPath`,'code',`Report file\n${path}`))
-   if(footer&&d.finishedAt==null)body.push(footer)
    blocks.push({id:`${root}.report`,k:'card',p:{head:`Report · ${d.status}`,tone:d.status==='done'?'success':'error'},c:body})
   }
-  if(footer&&(!hasReport||d.finishedAt!=null))blocks.push(footer)
+  const trailing=[...(abort?[abort]:[]),...(footer?[footer]:[])]
+  if(trailing.length){
+   const lastAssistant=[...blocks.slice(turnStart)].reverse().find(node=>node.p?.role==='omp.assistant')
+   if(lastAssistant)(lastAssistant.c??=[]).push(...trailing)
+   else blocks.push(col(`${root}.turn`,'omp.assistant',trailing,{chatPart:'reply'}))
+  }
   if(latest&&running&&!entries.some(e=>e.kind==='message'||e.kind==='thought'))blocks.push({id:`${root}.working`,k:'shimmer',p:{text:'Working…'}})
  }
  if(w.error)blocks.push(txt(`${id}.error`,'',w.error,{tone:'error'}))
@@ -414,7 +428,7 @@ type ToolCandidate={id:string;parentId:string;kind:string;text:string;textId?:st
 type InlineAgent={toolNodeId:string|null;parentId:string;mounted?:ViewNode;ompTurnId?:string;before?:string|null;tail?:string}
 
 type WakePrompt={texts:Map<string,string>;receipts:ViewNode[];hidden:boolean}
-type TrackedNode={blob?:string;path?:string;id:string;parentId:string;k:string;role?:string;chatPart?:string;title?:string;target?:string;targetKind?:string;name?:string;status?:string;text:string;children:string[]}
+type TrackedNode={blob?:string;path?:string;id:string;parentId:string;k:string;role?:string;chatPart?:string;title?:string;intent?:string;target?:string;targetKind?:string;name?:string;status?:string;text:string;children:string[]}
 type DockProps={role?:string|null;hidden?:boolean|null;quiet?:boolean|null;main?:boolean|null;peek?:string|null;focus?:number|null;hub?:boolean|null;text?:string|null;label?:string|null;spans?:unknown}
 type DockNode={parent:string;k:string;props:DockProps}
 type WorkerScreen={
@@ -479,12 +493,18 @@ export class TspProxy{
  private userToolRows=new Set<string>()
  private composerControls=new Map<string,boolean>()
  private dockNodes=new Map<string,DockNode>()
+ private dockChildOrder:string[]=[]
  private composerId:string|undefined
  private composerLineId:string|undefined
  private composerBarId:string|undefined
  private composerInputId:string|undefined
  private nativeHudActivityId:string|undefined
  private nativeHudTodoId:string|undefined
+ private nativeWorkingId:string|undefined
+ private nativeWorkingLabelId:string|undefined
+ private workingBaseText:string|undefined
+ private workingApplied:string|undefined
+ private workingInjected=false
  private hudTodoNodes:ViewNode[]=[]
  private hudTodoParent:string|undefined
  private mainTodoSource:string|undefined
@@ -857,6 +877,7 @@ export class TspProxy{
    role:typeof p.role==='string'?p.role:undefined,
    chatPart:typeof p.chatPart==='string'?p.chatPart:undefined,
    title:typeof p.title==='string'?p.title:undefined,
+   intent:typeof p.intent==='string'?p.intent:undefined,
    target:typeof p.target==='string'?p.target:undefined,
    targetKind:typeof p.targetKind==='string'?p.targetKind:undefined,
    name:typeof p.name==='string'?p.name:undefined,
@@ -1004,20 +1025,33 @@ export class TspProxy{
   this.currentMode=mode
   this.events.modeChanged?.(mode)
  }
+ private orderDockChild(id:string,before?:string){
+  const existing=this.dockChildOrder.indexOf(id)
+  if(existing>=0)this.dockChildOrder.splice(existing,1)
+  const index=before?this.dockChildOrder.indexOf(before):-1
+  if(index<0)this.dockChildOrder.push(id)
+  else this.dockChildOrder.splice(index,0,id)
+ }
+ private nextDockSibling(id:string){
+  const index=this.dockChildOrder.indexOf(id)
+  return index>=0?this.dockChildOrder[index+1]:undefined
+ }
  private resetDock(){
   this.fleet.forgetDock()
-  this.dockNodes.clear();this.composerControls.clear()
+  this.dockNodes.clear();this.dockChildOrder=[];this.composerControls.clear()
   this.composerId=undefined;this.composerLineId=undefined;this.composerBarId=undefined;this.composerInputId=undefined
   this.nativeHudActivityId=undefined;this.nativeHudTodoId=undefined;this.nativeTrayId=undefined;this.nativePeekId=undefined;this.suppressedNativePeekId=undefined
+  this.nativeWorkingId=undefined;this.nativeWorkingLabelId=undefined;this.workingBaseText=undefined;this.workingApplied=undefined;this.workingInjected=false
   this.hudTodoNodes=[];this.hudTodoParent=undefined
   this.composerSeen=false;this.trayActive=false;this.tray=undefined;this.trayAnchor=null
   this.nativeTrayOrderDirty=false
   this.hudMounted=false;this.workerComposer=undefined
  }
- private trackDockTree(node:ViewNode,parent:string){
+ private trackDockTree(node:ViewNode,parent:string,before?:string){
   if(node.id.startsWith('orch.'))return
   if(node.id!=='dock'){
    if(parent!=='dock'&&!this.dockNodes.has(parent))return
+   if(parent==='dock')this.orderDockChild(node.id,before)
    this.dockNodes.set(node.id,{parent,k:node.k,props:{...node.p}})
    if(this.surfaceKind==='acp')this.composerImages.addedNode(node)
    if(parent===this.nativeTrayId)this.nativeTrayOrderDirty=true
@@ -1029,11 +1063,15 @@ export class TspProxy{
  }
  private forgetDockTree(id:string){
   if(this.nativeTrayId&&this.dockNodes.get(id)?.parent===this.nativeTrayId)this.nativeTrayOrderDirty=true
+  const dockIndex=this.dockChildOrder.indexOf(id)
+  if(dockIndex>=0)this.dockChildOrder.splice(dockIndex,1)
   if(!this.dockNodes.delete(id))return
   if(id===this.tray?.id){this.tray=undefined;this.dirty=true}
   if(id===this.suppressedNativePeekId)this.suppressedNativePeekId=undefined
   if(id===this.composerId)this.workerComposer=undefined
   if(id===this.hudTodoParent){this.hudTodoNodes=[];this.hudTodoParent=undefined}
+  if(id===this.nativeWorkingId){this.nativeWorkingId=undefined;this.workingInjected=false;this.workingApplied=undefined}
+  if(id===this.nativeWorkingLabelId){this.nativeWorkingLabelId=undefined;this.workingBaseText=undefined;this.workingApplied=undefined}
   for(const [child,node] of this.dockNodes)if(node.parent===id)this.forgetDockTree(child)
  }
  private discoverDock(hide:Set<string>,ops:any[]){
@@ -1059,6 +1097,19 @@ export class TspProxy{
    return false
   }
   if(this.surfaceKind==='acp'){
+   const working=findRole('omp.working')
+   const workingLabel=working?nodes.find(([id,node])=>node.props.role==='omp.working.label'&&inside(id,working))?.[0]:undefined
+   if(working!==this.nativeWorkingId){
+    this.nativeWorkingId=working
+    this.workingInjected=false
+    this.workingApplied=undefined
+   }
+   if(workingLabel!==this.nativeWorkingLabelId){
+    this.nativeWorkingLabelId=workingLabel
+    this.workingApplied=undefined
+    const props=workingLabel?this.dockNodes.get(workingLabel)?.props:undefined
+    this.workingBaseText=props?.text??(spanText(props?.spans)||props?.label||undefined)
+   }
    this.composerImages.sync(nodes,ops)
    const pill=nodes.find(([id,node])=>node.props.role==='omp.composer.mode'&&inside(id,'dock',true))?.[0]
    let label=''
@@ -1193,7 +1244,7 @@ export class TspProxy{
     }else if(parent==='main')add(id,node,value)
     if(node)this.trackMainTree(node,parent,changedWakes,value)
     if(id==='dock')this.resetDock()
-    if(node)this.trackDockTree(node,parent)
+    if(node)this.trackDockTree(node,parent,value)
    }else if(op==='del'){
     if(id==='main'){this.wakePrompts.clear();changedWakes.clear()}
     if(id==='main'||this.nodeParent.has(id))this.forgetMainTree(id,ops,changedWakes)
@@ -1205,7 +1256,12 @@ export class TspProxy{
     const dockNode=this.dockNodes.get(id)
     if(dockNode){
      if(dockNode.parent===this.nativeTrayId||parent===this.nativeTrayId)this.nativeTrayOrderDirty=true
-     if(parent==='dock'||this.dockNodes.has(parent))dockNode.parent=parent
+     if(dockNode.parent==='dock'&&parent!=='dock'){
+      const i=this.dockChildOrder.indexOf(id)
+      if(i>=0)this.dockChildOrder.splice(i,1)
+     }
+     if(parent==='dock'){dockNode.parent=parent;this.orderDockChild(id,value);this.dirty=true}
+     else if(this.dockNodes.has(parent))dockNode.parent=parent
      else this.forgetDockTree(id)
     }
     const candidate=this.toolCandidates.get(id)
@@ -1256,6 +1312,10 @@ export class TspProxy{
       if(!('text'in parent))delete dockNode.props.text
       if(!('spans'in parent))delete dockNode.props.spans
       if(!('label'in parent))delete dockNode.props.label
+      if(id===this.nativeWorkingLabelId){
+       this.workingBaseText=dockNode.props.text??(spanText(dockNode.props.spans)||dockNode.props.label||undefined)
+       this.workingApplied=undefined
+      }
      }
      Object.assign(dockNode.props,parent)
      if('hidden'in parent&&this.composerControls.has(id))hide.add(id)
@@ -1275,6 +1335,7 @@ export class TspProxy{
      if('blob'in parent)tracked.blob=parent.blob
      if('path'in parent)tracked.path=parent.path
      if('title'in parent)tracked.title=typeof parent.title==='string'?parent.title:undefined
+     if('intent'in parent)tracked.intent=typeof parent.intent==='string'?parent.intent:undefined
      if('target'in parent)tracked.target=typeof parent.target==='string'?parent.target:undefined
      if('targetKind'in parent)tracked.targetKind=typeof parent.targetKind==='string'?parent.targetKind:undefined
      if('name'in parent)tracked.name=typeof parent.name==='string'?parent.name:undefined
@@ -1320,6 +1381,78 @@ export class TspProxy{
   for(const id of hide)if(this.viewingWorkerId||this.wakePrompts.get(id)?.receipts.length)ops.push(['set',id,{hidden:true}])
   this.wakeReceiptOps(ops,changedWakes)
   ops.push(...this.inlineAgentOps(),...this.readPreviewOps())
+  this.syncWorkingLabel(ops)
+ }
+ private dockVisible(id:string|undefined){
+  for(let cur=id;cur&&cur!=='dock';){
+   const node=this.dockNodes.get(cur)
+   if(!node||node.props.hidden)return false
+   cur=node.parent
+  }
+  return !!id
+ }
+ private activeWorkingLabel(){
+  if(this.surfaceKind!=='acp'||this.viewingWorkerId)return
+  const runningWorkers=this.events.workers().filter(w=>w.status==='running')
+  let activeTool:TrackedNode|undefined
+  for(const node of this.mainNodes.values()){
+   if(node.k!=='tool'||(node.status!=='running'&&node.status!=='pending'))continue
+   if(runningWorkers.length&&this.toolCandidates.get(node.id)?.delegate)continue
+   activeTool=node
+  }
+  const clip=(text:string)=>text.length<=80?text:`${text.slice(0,79).replace(/[\uD800-\uDBFF]$/,'')}…`
+  if(activeTool){
+   const label=oneLine(activeTool.intent||[activeTool.title,activeTool.target].filter(Boolean).join(' · ')||activeTool.name||'')
+   if(label)return clip(label)
+  }
+  if(runningWorkers.length===1){
+   const w=runningWorkers[0],doing=w.doing?oneLine(w.doing):''
+   return clip(`Waiting for ${w.name}${doing?' · '+doing:''}`)
+  }
+  if(runningWorkers.length>1)return `Waiting for ${runningWorkers.length} workers`
+ }
+ private syncWorkingLabel(ops:any[]){
+  if(this.surfaceKind!=='acp')return
+  const visible=this.dockVisible(this.nativeWorkingId)
+  const label=visible?this.activeWorkingLabel():undefined
+  if(this.nativeWorkingLabelId&&this.dockNodes.has(this.nativeWorkingLabelId)){
+   if(this.workingInjected){
+    ops.push(['del','orch.working.label'],['del','orch.working.sep'])
+    this.workingInjected=false
+   }
+   if(label){
+    if(label!==this.workingApplied){
+     ops.push(['set',this.nativeWorkingLabelId,{text:label}])
+     this.workingApplied=label
+    }
+   }else if(this.workingApplied!==undefined){
+    ops.push(['set',this.nativeWorkingLabelId,{text:this.workingBaseText??'Working'}])
+    this.workingApplied=undefined
+   }
+   return
+  }
+  if(!this.nativeWorkingId||!this.dockNodes.has(this.nativeWorkingId)){
+   this.workingInjected=false
+   this.workingApplied=undefined
+   return
+  }
+  if(label){
+   if(!this.workingInjected){
+    ops.push(
+     ['add','orch.working.sep',this.nativeWorkingId,null,txt('orch.working.sep','omp.working.sep','·')],
+     ['add','orch.working.label',this.nativeWorkingId,null,{id:'orch.working.label',k:'shimmer',p:{role:'omp.working.label',text:label}}],
+    )
+    this.workingInjected=true
+    this.workingApplied=label
+   }else if(label!==this.workingApplied){
+    ops.push(['set','orch.working.label',{text:label}])
+    this.workingApplied=label
+   }
+  }else if(this.workingInjected){
+   ops.push(['del','orch.working.label'],['del','orch.working.sep'])
+   this.workingInjected=false
+   this.workingApplied=undefined
+  }
  }
  private receiptVisibilityOps(hidden:boolean){
   const ops:any[]=[]
@@ -1511,7 +1644,8 @@ export class TspProxy{
   const anchor=native?this.nativePeekId??null:this.composerId??null
   const activityId='orch.hud.activity'
   const dockTodos=this.dockTodoNodes()
-  const showHud=(workers.length>0||dockTodos.length>0)&&!this.nativeHudActivityId
+  const hasActiveJobs=this.fleet.jobsEnabled&&!this.viewingWorkerId&&(!!this.events.jobs?.().some(j=>j.endedAt==null)||workers.some(w=>w.jobs?.some(j=>j.endedAt==null)))
+  const showHud=(workers.length>0||dockTodos.length>0||hasActiveJobs)&&!this.nativeHudActivityId
   const sameTray=previous?.id===tray.id?previous:undefined
   const oldChildren=sameTray?.c??[]
   const cardIds=(node:ViewNode[])=>node.filter(child=>child.id!=='orch.tray.peek').map(child=>child.id).join()
@@ -1560,7 +1694,10 @@ export class TspProxy{
   this.tray=tray;this.trayAnchor=anchor;this.hudMounted=showHud
   this.syncDockTodoNodes(ops,this.nativeHudActivityId??(showHud?activityId:undefined))
   this.nativeTrayOrderDirty=false
-  this.fleet.render(ops,{anchor:this.composerId??tray.id,input:this.composerInputId,tray:tray.id,hidden:!!this.viewingWorkerId})
+  const nextAfterHud=this.nativeHudActivityId?this.nextDockSibling(this.nativeHudActivityId):undefined
+  const jobsAnchor=this.nativeHudActivityId?(nextAfterHud===anchor||nextAfterHud===undefined?tray.id:nextAfterHud):tray.id
+  this.fleet.render(ops,{anchor:this.composerId??tray.id,input:this.composerInputId,tray:tray.id,jobsAnchor,hidden:!!this.viewingWorkerId})
+  this.syncWorkingLabel(ops)
   return ops
  }
  openWorkerChat(id:string){

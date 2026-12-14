@@ -349,3 +349,35 @@ test('Switching recipients isolates drafts and native tray actions with item and
  expect(opened).toContainEqual(['del','orch.to'])
  expect(JSON.stringify(opened)).toContain('orch.worker.input.w_456')
 })
+
+test('Jobs strip uses Tern native tree roles, anchors directly after omp.hud.activity and caps done peek rows',()=>{
+ const jobs=[
+  job({id:'j1',label:'Building UE Extended x64 Release',output:''}),
+  job({id:'j2',label:'Queued lint',status:'paused',output:'waiting'}),
+  job({id:'j3',label:'Index',output:'ok'}),
+  job({id:'j4',label:'Extra',output:''}),
+ ]
+ const {p,ops,child}=setup([],{jobs:()=>jobs})
+ child([
+  ['add','dock.activity','dock','dock.composer',{id:'dock.activity',k:'row',p:{role:'omp.hud.activity'}}],
+  ['add','dock.queue','dock','dock.composer',{id:'dock.queue',k:'col',p:{role:'omp.queue'}}],
+ ],2)
+ ops()
+ p.input(event({ev:'features',features:['dock','jobs']}))
+ const add=ops().find(op=>op[0]==='add'&&op[1]==='orch.hud.jobs')!
+ expect(add[3]).toBe('dock.queue')
+ const strip=add[4]
+ expect(strip.c).toHaveLength(4)
+ expect(strip.c[0].c.map((n:any)=>n.p.role)).toEqual(['omp.hud.job.hook','omp.hud.job.dot','omp.hud.job.name','omp.hud.job.time'])
+ expect(strip.c[1].c.map((n:any)=>n.p.role)).toEqual(['omp.hud.job.hook','omp.hud.job.dot.queued','omp.hud.job.name','omp.hud.job.tail','omp.hud.job.time'])
+ expect(strip.c[3].p.role).toBe('omp.hud.job.more')
+ expect(strip.c[3].c[0].p.role).toBe('omp.hud.job.hook')
+ expect(strip.c[3].c[1].p.text).toBe('+1 more')
+ expect(JSON.stringify(strip)).not.toContain('"Open"')
+ const settled=Array.from({length:10},(_,i)=>worker('w_done_'+i,'done'))
+ const peek=trayNode(settled,doneRef).c.find((n:any)=>n.p.role==='omp.tray.peek')!
+ const list=peek.c.find((n:any)=>n.p.role==='omp.tray.done')!
+ expect(list.c.filter((n:any)=>n.p.role==='omp.tray.done.item')).toHaveLength(8)
+ expect(list.c[0].c[0].p).toEqual({role:'omp.tray.dot',text:''})
+ expect(list.c.at(-1).p).toEqual({role:'omp.tray.done.more',text:'+2 more'})
+})

@@ -250,7 +250,9 @@ test('zero context is preserved and only provider counts and costs enter their o
  expect(providerUsage({used:400,size:500}).tokens).toBeUndefined()
  expect(view().dispatches[0].usage).toBeUndefined()
  store.finishDispatch(dispatch.id,'done')
- const first=blocks().find(n=>n.p?.role==='omp.turn.usage')!
+ const assistantFooters=()=>blocks().filter(n=>n.p?.role==='omp.assistant').flatMap(n=>(n.c??[]).filter(c=>c.p?.role==='omp.turn.usage'))
+ expect(blocks().some(n=>n.p?.role==='omp.turn.usage')).toBe(false)
+ const first=assistantFooters()[0]!
  expect(first.c).toHaveLength(1)
  expect(first.c?.[0].p?.stopped).toBe(view().dispatches[0].finishedAt!-dispatch.createdAt)
  const next=store.createDispatch({workerId:worker.id,task:'More'})
@@ -258,10 +260,11 @@ test('zero context is preserved and only provider counts and costs enter their o
  runtime.currentDispatch=next.id
  runtime['notification']({params:{update:{sessionUpdate:'usage_update',input_tokens:0,outputTokens:8,totalTokens:8}}})
  runtime['notification']({params:{update:{sessionUpdate:'usage_update',cost:{amount:0,currency:'USD'}}}})
- store.finishDispatch(next.id,'done')
+ store.finishDispatch(next.id,'stopped')
  expect(view().dispatches[1].usage).toEqual({inputTokens:0,outputTokens:8,tokens:8,cost:0,currency:'USD'})
- const footers=blocks().filter(n=>n.p?.role==='omp.turn.usage')
+ const footers=assistantFooters()
  expect(footers).toHaveLength(2)
  expect(footers[0].c).toHaveLength(1)
  expect(footers[1].c?.slice(1).map(n=>n.p?.text)).toEqual(['0 in · 8 out · 8 tokens','0 USD'])
+ expect(flatten(blocks()).some(n=>n.p?.role==='omp.assistant.abort'&&n.p?.text==='Interrupted')).toBe(true)
 })
