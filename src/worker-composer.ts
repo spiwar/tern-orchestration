@@ -27,6 +27,7 @@ const receipts={
 }
 export function deliveryNotice(receipt:any):Notice{
  const delivery=receipt?.steer_fallback?'steer_fallback':receipt?.delivery
+ if(!receipt?.error&&delivery==='waiting_for_tool')return {text:`Waiting for ${receipt.waiting_tool||'current tool'} to finish before steering`}
  if(!receipt?.error&&Object.hasOwn(receipts,delivery))return {text:receipts[delivery as keyof typeof receipts]}
  return {text:receipt?.error?'Send failed · '+String(receipt.error).slice(0,160):'Delivery unconfirmed · check before resending',error:true}
 }

@@ -12,7 +12,7 @@ import type {WorkerUsage} from './worker-output'
 import {lineageRoute} from './session-lineage'
 import {planPermission,type PlanDecision} from './plan-review'
 import {validateImages} from './worker-images'
-import type {AgentCatalogEntry,Compaction,CoordinatorBinding,DelegateInput,DispatchRecord,HandoffInput,HandoffTurn,NormalizedPermissionMode,PermissionMode,QuestionRecord,ReportDoneInput,ToolEvent,ToolUpdate,TranscriptEntry,TrayWorkerSnapshot,WakeRecord,WorkerImage,WorkerOutcome,WorkerRecord,WorkerView} from './types'
+import type {AgentCatalogEntry,Compaction,CoordinatorBinding,DelegateInput,DispatchRecord,FollowUpMode,HandoffInput,HandoffTurn,NormalizedPermissionMode,PendingSteer,PermissionMode,QuestionRecord,ReportDoneInput,ToolEvent,ToolUpdate,TranscriptEntry,TrayWorkerSnapshot,WakeRecord,WorkerImage,WorkerOutcome,WorkerRecord,WorkerView} from './types'
 import {normalizePermissionMode,now,rid} from './types'
 import {fileURLToPath} from 'node:url'
 import {AcpWorkerRuntime,commandInput,isAllowOption,permissionOptions,permissionResult,type RuntimeHooks,type RuntimeStartOptions,type SteerResult} from './acp-runtime'
@@ -26,7 +26,12 @@ import {widgetAction,widgetSnapshot} from './worker-widget'
 import {runtimeRetention} from './runtime-retention'
 import {workspaceDirectory} from './workspace'
 
-export interface RuntimeLike{readonly jobs?:TrayWorkerSnapshot['jobs'];start(d:DispatchRecord,prompt:string):Promise<void>;stop():Promise<void>;cancel?():Promise<void>;steer?(prompt:string):Promise<SteerResult>;supportsSteer?:boolean;sessionId?:string;readonly hasBackgroundWork?:boolean}
+type BoundarySteer=PendingSteer&{abort:AbortController;turn:Promise<void>;messages:Set<string>}
+export interface RuntimeLike{
+ readonly promptEnded?:boolean
+ activeTools?():{id:string;label:string}[]
+ waitForToolBoundary?(toolIds:Iterable<string>,signal?:AbortSignal):Promise<'settled'|'aborted'>
+ readonly jobs?:TrayWorkerSnapshot['jobs'];start(d:DispatchRecord,prompt:string):Promise<void>;stop():Promise<void>;cancel?():Promise<void>;steer?(prompt:string):Promise<SteerResult>;supportsSteer?:boolean;sessionId?:string;readonly hasBackgroundWork?:boolean}
 export type RuntimeFactory=(w:WorkerRecord,h:RuntimeHooks,o:RuntimeStartOptions)=>RuntimeLike
 export interface BrokerOpts{dataDir:string;port?:number;token?:string;quietGraceMs?:number;idleRuntimeMs?:number;runtimeFactory?:RuntimeFactory;cliPath?:string;bunExe?:string;settingsPath?:string;onShutdown?:()=>void}
 const defaultCliPath=fileURLToPath(new URL('./cli.ts',import.meta.url))
@@ -107,6 +112,7 @@ export class Broker implements RuntimeHooks{
  private stoppedTurns=new WeakSet<Promise<void>>()
  private draining=new Set<string>()
  private interrupting=new Set<string>()
+ private pendingSteers=new Map<string,BoundarySteer>()
  private workerDefaults=new Map<string,Pick<DelegateInput,'agent'|'model'|'effort'>>()
  private transcriptCaptures=new Map<string,{pane:string;binding?:CoordinatorBinding;resolve:(x:CapturedTranscript)=>void}>()
  private handoffLaunches=new Map<string,(x:HandoffLaunch)=>void>()
@@ -146,6 +152,7 @@ export class Broker implements RuntimeHooks{
  stop(){return this.stopping??=this.halt()}
  private async halt(){
   this.closed=true;this.sessions.close();this.shutdown.abort()
+  for(const id of this.pendingSteers.keys())this.discardSteer(id)
   for(const timer of this.timers)clearTimeout(timer)
   for(const {resolve} of this.questions.values())resolve('error: broker stopped')
   this.questions.clear()
@@ -351,6 +358,8 @@ export class Broker implements RuntimeHooks{
    if(!worker)return json({error:'unknown worker'},{status:404})
    const message=this.store.takeQueuedWorkerMessage(id,decodeURIComponent(take[2]))
    if(!message)return json({error:'message is no longer queued'},{status:409})
+   this.pendingSteers.get(id)?.messages.delete(message.id)
+   if(!this.store.hasPendingWorkerMessages(id))this.clearSteer(id)
    this.emitWorkerTray(worker)
    this.workerDirty(id)
    return json(message)
@@ -711,7 +720,7 @@ export class Broker implements RuntimeHooks{
   return matches.find(match=>ready.has(match.agentId))??matches[0]
  }
  traySnapshot(pane:string,coordinatorId?:string):TrayWorkerSnapshot[]{return (coordinatorId?this.store.workersForCoordinator(coordinatorId):this.store.legacyWorkers(pane)).map(w=>{const events=this.store.trayEvents(w.id)
-   return{supportsImages:w.supportsImages,jobs:this.runtimes.get(w.id)?.jobs,waiting:this.store.hasPendingQuestion(w.id),retryDispatchId:coordinatorId?this.retrySource(w)?.id??null:null,id:w.id,name:w.name,agent:w.agent,status:w.status,elapsedMs:(w.settledAt??now())-(w.startedAt??w.createdAt),activityAt:w.settledAt??w.startedAt??w.createdAt,toolCount:w.toolCount,doing:w.currentDoing,model:w.executedModel??w.model,effort:w.executedEffort??w.effort,mode:w.currentMode??w.mode,tokens:w.tokens,contextPct:w.contextPct,stats:w.contextPct!=null?`${Math.round(w.contextPct)}%`:w.tokens!=null?`${Math.round(w.tokens/1000)}k tok`:undefined,error:w.error,task:w.task,summary:w.summary,output:w.output,filesModified:w.filesModified,events,planDone:w.plan?.length?w.plan.filter(step=>step.status==='completed').length/w.plan.length:undefined,queuedCount:this.store.queuedWorkerMessages(w.id,false).length||undefined}})}
+   return{pendingSteer:this.steerSnapshot(w.id),supportsImages:w.supportsImages,jobs:this.runtimes.get(w.id)?.jobs,waiting:this.store.hasPendingQuestion(w.id),retryDispatchId:coordinatorId?this.retrySource(w)?.id??null:null,id:w.id,name:w.name,agent:w.agent,status:w.status,elapsedMs:(w.settledAt??now())-(w.startedAt??w.createdAt),activityAt:w.settledAt??w.startedAt??w.createdAt,toolCount:w.toolCount,doing:w.currentDoing,model:w.executedModel??w.model,effort:w.executedEffort??w.effort,mode:w.currentMode??w.mode,tokens:w.tokens,contextPct:w.contextPct,stats:w.contextPct!=null?`${Math.round(w.contextPct)}%`:w.tokens!=null?`${Math.round(w.tokens/1000)}k tok`:undefined,error:w.error,task:w.task,summary:w.summary,output:w.output,filesModified:w.filesModified,events,planDone:w.plan?.length?w.plan.filter(step=>step.status==='completed').length/w.plan.length:undefined,queuedCount:this.store.queuedWorkerMessages(w.id,false).length||undefined}})}
  workerView(id:string):WorkerView|undefined{
   const worker=this.store.worker(id)
   if(!worker)return
@@ -719,7 +728,7 @@ export class Broker implements RuntimeHooks{
   const questions=this.store.pendingQuestionsForWorker(id)
   const pending=questions.find(q=>this.questions.get(q.id)?.plan)
   const planRequest=pending?{questionId:pending.id,dispatchId:pending.dispatchId,document:this.questions.get(pending.id)!.plan!.document}:undefined
-  return{worker,planRequest,plan:worker.plan,tools,dispatches:this.store.dispatchesFor(id).map(d=>({...d,images:this.store.dispatchImages(d.id)})),transcript:mergeTranscript(this.store.transcriptFor(id),tools),queuedMessages:this.store.queuedWorkerMessages(id),questions}
+  return{worker:{...worker,pendingSteer:this.steerSnapshot(id)},planRequest,plan:worker.plan,tools,dispatches:this.store.dispatchesFor(id).map(d=>({...d,images:this.store.dispatchImages(d.id)})),transcript:mergeTranscript(this.store.transcriptFor(id),tools),queuedMessages:this.store.queuedWorkerMessages(id),questions}
  }
  private requestKey(operation:string,key:string,pane:string,windowKey:string,binding?:CoordinatorBinding){
   return JSON.stringify(binding?[operation,binding.id,key]:[operation,null,pane,windowKey,key])
@@ -804,6 +813,7 @@ export class Broker implements RuntimeHooks{
   const {promise,resolve}=Promise.withResolvers<void>()
   this.inFlight.set(workerId,promise.finally(()=>{
    this.inFlight.delete(workerId)
+   this.clearSteer(workerId)
    if(this.closed)return
    const settled=this.store.worker(workerId)
    if(settled&&settled.status!=='running'&&settled.status!=='queued')this.scheduleTray(workerId)
@@ -1103,7 +1113,7 @@ export class Broker implements RuntimeHooks{
   this.launchFollowUp(id,dispatch)
   return {worker_id:id,dispatch_id:dispatch.id}
  }
- async sendToWorker(workerId:string,task:string,mode:'queue'|'steer'|'interrupt'='queue',binding?:CoordinatorBinding,attachments?:WorkerImage[]){
+ async sendToWorker(workerId:string,task:string,mode:FollowUpMode='queue',binding?:CoordinatorBinding,attachments?:WorkerImage[]){
   const worker=this.store.worker(workerId)
   if(!worker)return{error:'unknown worker'}
   if(typeof task!=='string')throw new Error('Invalid worker task')
@@ -1113,7 +1123,7 @@ export class Broker implements RuntimeHooks{
   const rt=this.runtimes.get(workerId)
   const busy=this.workerBusy(workerId)
   let steerFallback=false
-  if(mode==='steer'&&busy){
+  if((mode==='steer'||mode==='steer_after_tool')&&busy){
    const turn=this.inFlight.get(workerId),active=this.store.activeDispatchFor(workerId)
    if(!images.length&&turn&&active&&!this.interrupting.has(workerId)&&rt?.supportsSteer&&rt.steer){
     let result:SteerResult=false
@@ -1133,7 +1143,7 @@ export class Broker implements RuntimeHooks{
     this.requireBinding(binding)
     this.sessions.guardWorker(binding,workerId)
    }
-   steerFallback=true
+   steerFallback=mode==='steer'
   }
   if(mode==='interrupt'){
    const message=this.store.enqueueWorkerMessage(workerId,task,images)
@@ -1148,6 +1158,12 @@ export class Broker implements RuntimeHooks{
    const message=this.store.enqueueWorkerMessage(workerId,task,images)
    this.emitWorkerTray(worker)
    this.workerDirty(workerId)
+   if(mode==='steer_after_tool'&&!this.interrupting.has(workerId)){
+    const turn=this.inFlight.get(workerId)
+    if(turn&&!rt?.promptEnded&&!this.stoppedTurns.has(turn)&&this.store.activeDispatchFor(workerId)){
+     return this.steerAfterTool(workerId,message.id,turn)
+    }
+   }
    return this.queuedReceipt(workerId,message.id,steerFallback)
   }
   if(images.length)this.store.enqueueWorkerMessage(workerId,task,images)
@@ -1161,7 +1177,58 @@ export class Broker implements RuntimeHooks{
   return{worker_id:workerId,message_id:messageId,delivery:'queued' as const,queued_count:this.store.queuedWorkerMessages(workerId,false).length,reused_session:true,
    ...(steerFallback?{steer_fallback:true}:{}),next:'Queued for this worker. All queued messages will coalesce into its next turn automatically — do not poll; continue other work or end your turn.'}
  }
+ private steerSnapshot(workerId:string):PendingSteer|undefined{
+  const pending=this.pendingSteers.get(workerId)
+  if(pending)return{state:pending.state,tool:pending.tool}
+ }
+ private discardSteer(workerId:string){
+  const pending=this.pendingSteers.get(workerId)
+  if(!pending)return
+  this.clearSteer(workerId)
+  for(const id of pending.messages)this.store.takeQueuedWorkerMessage(workerId,id)
+ }
+ private clearSteer(workerId:string){
+  const pending=this.pendingSteers.get(workerId)
+  if(!pending)return
+  this.pendingSteers.delete(workerId)
+  pending.abort.abort()
+  if(!this.closed){
+   this.scheduleTray(workerId)
+   this.workerDirty(workerId)
+  }
+ }
+ private steerAfterTool(workerId:string,messageId:string,turn:Promise<void>){
+  let pending=this.pendingSteers.get(workerId)
+  if(pending)pending.messages.add(messageId)
+  else{
+   const rt=this.runtimes.get(workerId),active=rt?.activeTools?.()??[]
+   if(!active.length)return this.interruptWorker(workerId,messageId)
+   if(!rt?.waitForToolBoundary)return this.queuedReceipt(workerId,messageId)
+   pending={state:'waiting_for_tool',tool:active[0].label,abort:new AbortController(),turn,messages:new Set([messageId])}
+   this.pendingSteers.set(workerId,pending)
+   this.emitWorkerTray(this.store.worker(workerId)!)
+   this.workerDirty(workerId)
+   const boundary=rt.waitForToolBoundary(active.map(t=>t.id),pending.abort.signal)
+   void this.waitToSteer(workerId,messageId,pending,boundary)
+  }
+  return{...this.queuedReceipt(workerId,messageId),delivery:'waiting_for_tool' as const,waiting_tool:pending.tool,
+   next:'Waiting for current tools to finish before steering. Queued messages will coalesce into one follow-up.'}
+ }
+ private async waitToSteer(workerId:string,messageId:string,pending:BoundarySteer,boundary:Promise<'settled'|'aborted'>){
+  try{
+   const result=await Promise.race([boundary,pending.turn])
+   if(result!=='settled'||pending.abort.signal.aborted||this.inFlight.get(workerId)!==pending.turn||
+    this.runtimes.get(workerId)?.promptEnded||!this.store.activeDispatchFor(workerId)||!this.store.hasPendingWorkerMessages(workerId))return
+   pending.state='interrupting'
+   this.emitWorkerTray(this.store.worker(workerId)!)
+   this.workerDirty(workerId)
+   await this.interruptWorker(workerId,messageId)
+  }finally{
+   if(this.pendingSteers.get(workerId)===pending)this.clearSteer(workerId)
+  }
+ }
  private async interruptWorker(workerId:string,messageId:string){
+  if(this.pendingSteers.get(workerId)?.state==='waiting_for_tool')this.clearSteer(workerId)
   const turn=this.inFlight.get(workerId),active=this.store.activeDispatchFor(workerId)
   if(turn)this.stoppedTurns.add(turn)
   this.interrupting.add(workerId)
@@ -1222,6 +1289,7 @@ export class Broker implements RuntimeHooks{
  async stopWorker(id:string,opts:{close?:boolean;removeWorktree?:boolean}|boolean=false){
   const o=typeof opts==='boolean'?{close:opts}:opts,w=this.store.worker(id)
   if(!w)return{ok:false}
+  this.clearSteer(id)
   const active=this.store.activeDispatchFor(id),rt=this.runtimes.get(id)
   const turn=this.inFlight.get(id)
   if(turn)this.stoppedTurns.add(turn)
@@ -1254,6 +1322,7 @@ export class Broker implements RuntimeHooks{
   const worker=this.store.worker(id)
   if(!worker)return{ok:false,error:'unknown worker'}
   if(worker.status==='running'||worker.status==='queued')return{ok:false,error:'cannot dismiss active worker'}
+  this.discardSteer(id)
   this.emitWorkerTray(this.store.updateWorker(id,{dismissed:true}))
   return{ok:true}
  }

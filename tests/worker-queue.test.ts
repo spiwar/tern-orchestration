@@ -75,7 +75,7 @@ const report={outcome:'done',subject:'Complete',summary:'Saved result'} as const
 test('queued messages persist and coalesce after the reporting ACP prompt unwinds',async()=>{
  const {b,dataDir,worker_id,dispatch_id,rt}=await setup()
  const env={TERN_ORCH_BROKER:join(dataDir,'broker.json')}
- expect(schemas.send_to_worker.properties.mode).toMatchObject({enum:['queue','steer','interrupt'],default:'queue'})
+ expect(schemas.send_to_worker.properties.mode).toMatchObject({enum:['queue','steer','steer_after_tool','interrupt'],default:'queue'})
  const first=await callTool('send_to_worker',{worker_id,task:'**First** note'},env)
  expect(first).toMatchObject({delivery:'queued',queued_count:1,reused_session:true})
  expect(first.next).toContain('do not poll')

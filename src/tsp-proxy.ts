@@ -3,7 +3,7 @@ import {foregroundJobs,type BackgroundJob} from './background-jobs'
 export {tapeNode} from './fleet-chrome'
 import {WorkerReview,type PlanDecision} from './plan-review'
 import {asBlob,thumbnails,WorkerImages} from './worker-images'
-import type {HandoffToolSummary,HandoffTurn,NormalizedPermissionMode,PlanStep,TrayWorkerSnapshot,WorkerImage,WorkerStatus,WorkerView} from './types'
+import type {FollowUpMode,HandoffToolSummary,HandoffTurn,NormalizedPermissionMode,PlanStep,TrayWorkerSnapshot,WorkerImage,WorkerStatus,WorkerView} from './types'
 import {usageFooter,workerTimeline} from './worker-transcript'
 import {createSocket} from 'node:dgram'
 import {appendFileSync,existsSync} from 'node:fs'
@@ -284,13 +284,17 @@ function workerComposer(w:TrayWorkerSnapshot,state:WorkerComposer,readOnly:boole
  const name=workerName(w),live=isLive(w.status),steer=!images?.length&&followupMode(w)==='steer'
  const hint=readOnly?'':w.supportsImages===true?media.notice||'Paste image':w.supportsImages===false?'Images unsupported':''
  const send=steer?'Steer (queue if unavailable)':live?'Queue follow-up':'Send'
- const menu=live?[{id:`orch.worker_interrupt=${w.id}`,label:'Interrupt and send',icon:'stop',danger:true}]:undefined
+ const menu=live?[
+  ...(providerProfile(w.agent).steering==='none'?[{id:`orch.worker_steer_tool=${w.id}`,label:'Steer after tool'}]:[]),
+  {id:`orch.worker_interrupt=${w.id}`,label:'Interrupt and send',icon:'stop',danger:true}
+ ]:undefined
+ const status=live&&w.pendingSteer?.state==='waiting_for_tool'?`Waiting for ${w.pendingSteer.tool||'tool'}…`:w.status
  const usage=w.contextPct!=null?`${Math.round(w.contextPct)}% context`:w.tokens!=null?`${w.tokens.toLocaleString()} tokens`:w.stats
  const model=[w.agent,modelLine(w)].filter(Boolean).join(' · ')
  return col('orch.worker.composer','omp.editor',[
   row('orch.composer.focus','omp.composer.focus',[
    txt('orch.composer.agent','omp.composer.agent',name,{wrap:'none'}),
-   txt('orch.worker.status','',[w.status,usage,hint].filter(Boolean).join(' · '),{tone:'muted',wrap:'none',grow:1}),
+   txt('orch.worker.status','',[status,usage,hint].filter(Boolean).join(' · '),{tone:'muted',wrap:'none',grow:1}),
    {id:'orch.composer.exit',k:'button',p:{text:'Back to Main',icon:'back',size:'sm',variant:'quiet',role:'omp.composer.exit',composerPart:'exit',actions:{click:'orch.exit_worker'}}},
    ...(!readOnly&&w.supportsImages===true?[
     {id:'orch.worker.attach.'+w.id,k:'button',p:{text:'Attach image path',title:'Enter an image path in the composer, then click to attach',size:'sm',variant:'quiet',actions:{click:'orch.attach_image='+w.id}}},
@@ -382,12 +386,11 @@ export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.pl
  }
  return blocks
 }
-type SendMode='interrupt'|'queue'|'steer'
 export interface TspEvents extends ComposerEvents{
  workers():TrayWorkerSnapshot[]
  readOnly?():boolean
  workerView?(id:string):Promise<WorkerView|undefined>
- sendWorker?(id:string,text:string,mode:SendMode,images?:WorkerImage[]):unknown
+ sendWorker?(id:string,text:string,mode:FollowUpMode,images?:WorkerImage[]):unknown
  submitPlan?(id:string,input:PlanDecision):Promise<boolean>
  jobs?():BackgroundJob[]
  cancelJob?(job:FleetJob):void
@@ -1810,19 +1813,19 @@ export class TspProxy{
   this.injectOps(ops)
   if(this.pendingView)this.flushWorkerChat()
  }
- private submitWorkerMessage(message:string,interrupt=false){
+ private submitWorkerMessage(message:string,requested?:'interrupt'|'steer_after_tool'){
   const id=this.activeWorkerId
   const images=id&&this.workerImages.drafts.get(id)||undefined
   if(this.review.open||!id||id!==this.workerRequest?.id||this.events.readOnly?.()||!this.events.sendWorker)return
   const worker=this.events.workers().find(w=>w.id===id)
   if(!worker||images?.length&&worker.supportsImages!==true)return
   const state=this.state(id)
+  const mode=requested&&isLive(worker.status)?requested:images?.length?'queue':followupMode(worker)
   if(!images?.length){
-   void state.send(message,task=>this.events.sendWorker!(id,task,interrupt&&isLive(worker.status)?'interrupt':followupMode(worker)))
+   void state.send(message,task=>this.events.sendWorker!(id,task,mode))
    return
   }
   const task=(message===state.editor.text?state.text:message).trim()
-  const mode=interrupt&&isLive(worker.status)?'interrupt':'queue'
   const media=this.workerImages
   media.drafts.delete(id)
   media.notice=''
@@ -2281,7 +2284,7 @@ export class TspProxy{
  }
  dispatch(act:string,j:any){
   const{name,value:val,ref:id}=actionTarget(act,j)
-  if(this.events.readOnly?.()&&/^(tray\.(stop|kill|dismiss|retry)|agent\.steer|orch\.worker_(send|interrupt))$/.test(name))return
+  if(this.events.readOnly?.()&&/^(tray\.(stop|kill|dismiss|retry)|agent\.steer|orch\.worker_(send|interrupt|steer_tool))$/.test(name))return
   if(name==='orch.attach_image'){
    const request=this.workerRequest
    if(!request||request.id!==id||j.id!=='orch.worker.attach.'+id)return
@@ -2303,7 +2306,8 @@ export class TspProxy{
    }
    return
   }
-  if(name.startsWith('orch.worker_')&&name!=='orch.worker_send'&&name!=='orch.worker_interrupt'){
+  const sendMode=name==='orch.worker_interrupt'?'interrupt':name==='orch.worker_steer_tool'?'steer_after_tool':undefined
+  if(name.startsWith('orch.worker_')&&name!=='orch.worker_send'&&!sendMode){
    const active=this.activeWorkerId
    if(active&&active===this.workerRequest?.id&&val&&!this.events.readOnly?.())this.state(active).action(name,val)
    return
@@ -2323,8 +2327,8 @@ export class TspProxy{
   }else if(name==='tray.peek'){this.peekRef=id||null;this.refreshTray()}
   else if(name==='tray.open'||name==='tray.thread'||name==='agent.steer')void this.openWorkerChat(id)
   else if(name==='orch.exit_worker')this.exitWorkerChat()
-  else if(name==='orch.worker_send'||name==='orch.worker_interrupt'){
-   if(val&&val===this.activeWorkerId)this.submitWorkerMessage(this.state(val).editor.text,name==='orch.worker_interrupt')
+  else if(name==='orch.worker_send'||sendMode){
+   if(val&&val===this.activeWorkerId)this.submitWorkerMessage(this.state(val).editor.text,sendMode)
   }
   else this.events.action(name,id)
  }

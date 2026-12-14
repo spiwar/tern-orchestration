@@ -250,7 +250,7 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
  })
 
  register('send_to_worker','Send to worker','Send a follow-up task to an existing worker.',object({
-  worker_id:workerId,task,mode:optional(choice(['queue','steer','interrupt'],'Queue a follow-up, steer mid-turn, or interrupt first.')),
+  worker_id:workerId,task,mode:optional(choice(['queue','steer','steer_after_tool','interrupt'],'Queue a follow-up, steer mid-turn, steer after running tools finish, or interrupt immediately.')),
  }), (args,_ctx,request,signal)=>request(target(args,'followup'),args,signal))
 
  const reply:Execute=(args,_ctx,request,signal)=>request(target(args,'reply'),args,signal)

@@ -104,6 +104,9 @@ export type SteerResult=boolean|'startedNewTurn'
 export class AcpWorkerRuntime{
  client?:AcpClient; sessionId?:string; output=''; executing=false
  private toolTitles=new Map<string,string>()
+ private runningTools=new Map<string,string>()
+ private anonymousTools:string[]=[]
+ private toolWaiters=new Set<(id?:string)=>void>()
  private lastToolTitle=''
  private init:any
  private config:AcpSessionConfig={}
@@ -130,6 +133,7 @@ export class AcpWorkerRuntime{
  constructor(public worker:WorkerRecord,private hooks:RuntimeHooks,private opts:RuntimeStartOptions){}
  private get profile(){return providerProfile(this.worker.agent||'codex')}
  private get strictOptions(){return this.profile.strictOptions}
+ get promptEnded(){return !this.prompting&&!this.opening}
  get supportsSteer(){
   const {steering}=this.profile
   return steering==='session-prompt'||steering==='acp-steering'&&this.init?._meta?.steering?.supported===true
@@ -138,7 +142,50 @@ export class AcpWorkerRuntime{
   return !!this.client&&!this.client.closed&&(this.activeChildren.size>0||this.asyncTasks.size>0||this.backgroundInventory.size>0
    ||this.codexChildren.size>0||this.agyBackground.size>0)
  }
+ activeTools(){return Array.from(this.runningTools,([id,label])=>({id,label}))}
+ waitForToolBoundary(toolIds:Iterable<string>,signal?:AbortSignal):Promise<'settled'|'aborted'>{
+  if(signal?.aborted)return Promise.resolve('aborted')
+  const pending=new Set(Array.from(toolIds).filter(id=>this.runningTools.has(id)))
+  if(!pending.size)return Promise.resolve('settled')
+  return new Promise(resolve=>{
+   const finish=(result:'settled'|'aborted')=>{
+    this.toolWaiters.delete(ended)
+    signal?.removeEventListener('abort',abort)
+    resolve(result)
+   }
+   const abort=()=>finish('aborted')
+   const ended=(id?:string)=>{
+    if(id===undefined||pending.delete(id)&&!pending.size)finish('settled')
+   }
+   this.toolWaiters.add(ended)
+   signal?.addEventListener('abort',abort,{once:true})
+  })
+ }
+ private clearTools(){
+  this.runningTools.clear()
+  this.anonymousTools=[]
+  for(const ended of this.toolWaiters)ended()
+ }
+ private trackTool(toolCallId:unknown,title:string|undefined,state:ToolUpdate['state'],start:boolean){
+  if(!this.prompting||this.cancelled)return
+  let id=workId(toolCallId)?toolCallId:undefined
+  if(!id){
+   if(!start)id=this.anonymousTools.find(key=>this.runningTools.get(key)===title)??this.anonymousTools[0]
+   if(!id){
+    if(state!=='run')return
+    id=crypto.randomUUID()
+    this.anonymousTools.push(id)
+   }
+   if(state&&state!=='run')this.anonymousTools.splice(this.anonymousTools.indexOf(id),1)
+  }
+  if(state==='run'||!state&&this.runningTools.has(id)){
+   this.runningTools.set(id,title??this.runningTools.get(id)??'tool')
+  }else if(state&&this.runningTools.delete(id)){
+   for(const ended of this.toolWaiters)ended(id)
+  }
+ }
  async start(dispatch:DispatchRecord,prompt:string){
+  this.clearTools()
   this.currentDispatch=dispatch.id
   this.toolTitles.clear()
   this.lastToolTitle=''
@@ -174,7 +221,7 @@ export class AcpWorkerRuntime{
     this.client=undefined;this.resetConnection()
    }
    this.hooks.error({...this.worker,acpSessionId:this.sessionId},dispatch,error instanceof Error?error.message:String(error))
-  }finally{this.agyCommands.clear();this.executing=false;this.opening=false}
+  }finally{this.clearTools();this.agyCommands.clear();this.executing=false;this.opening=false}
  }
  private prompt(text:string,images?:DispatchRecord['images']){
   if(images?.length&&this.init?.agentCapabilities?.promptCapabilities?.image!==true)throw new Error('This worker does not support image prompts')
@@ -191,6 +238,7 @@ export class AcpWorkerRuntime{
   try{return await pending}finally{this.steers.delete(pending)}
  }
  private resetConnection(){
+  this.clearTools()
   this.init=undefined
   this.sessionId=undefined
   this.children.clear();this.activeChildren.clear();this.asyncTasks.clear();this.backgroundInventory.clear()
@@ -538,6 +586,7 @@ export class AcpWorkerRuntime{
     .map(({path,line,endLine}:any)=>({path:path.slice(0,1024),line:Number.isInteger(line)?line:undefined,endLine:Number.isInteger(endLine)?endLine:undefined})):undefined
    const start=u.rawInput?.startLine??u.rawInput?.start_line??u.rawInput?.offset
    const files=[...(locations?.map((l:any)=>l.path)??[]),...(Array.isArray(u.files)?u.files:[]),...(path?[path]:[]),...diffs.map(diff=>diff.path)].filter(value=>typeof value==='string'&&value)
+   this.trackTool(u.toolCallId,title,state,typ==='tool_call')
    this.hooks.tool(this.worker.id,{dispatchId:this.currentDispatch,toolCallId:u.toolCallId,
     label:title??(typ==='tool_call_update'?'':'tool'),state,t0:u.t0??now(),
     t1:u.t1??(state&&state!=='run'?now():undefined),target:target||undefined,
@@ -634,6 +683,7 @@ export class AcpWorkerRuntime{
  }
  async cancel(){
   this.cancelled=true
+  this.clearTools()
   this.planApproval?.controller.abort()
   if(this.sessionId)this.client?.send({jsonrpc:'2.0',method:'session/cancel',params:{sessionId:this.sessionId}})
  }

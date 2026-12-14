@@ -91,6 +91,27 @@ test('delivery notices distinguish each broker outcome including steering fallba
  }
 })
 
+test('non-steering worker menu sends an explicit boundary steer and shows the running tool',async()=>{
+ const w={...worker('a'),agent:'copilot',pendingSteer:{state:'waiting_for_tool' as const,tool:'Build'}}
+ const sent:string[][]=[]
+ const {p,frames}=proxy({workers:()=>[w],sendWorker:(id,text,mode)=>{
+  sent.push([id,text,mode])
+  return {delivery:'waiting_for_tool',waiting_tool:'Build'}
+ }})
+ await p.openWorkerChat(w.id)
+ const menu=frames.join('')
+ expect(menu).toContain('Waiting for Build…')
+ expect(menu).toContain('Steer after tool')
+ expect(menu).toContain('orch.worker_steer_tool=a')
+ expect(menu).toContain('orch.worker_interrupt=a')
+ key(p,'new task')
+ p.dispatch('orch.worker_steer_tool=a',{})
+ await Promise.resolve()
+ expect(sent).toEqual([['a','new task','steer_after_tool']])
+ expect(frames.at(-1)).toContain('Waiting for Build to finish before steering')
+ expect(deliveryNotice({delivery:'waiting_for_tool'})).toEqual({text:'Waiting for current tool to finish before steering'})
+})
+
 test('history retains authored messages, scratch, multiline boundaries and incremental search',async()=>{
  const c=new WorkerComposer('a')
  for(const text of ['first note','second note','third'])await c.send(text,()=>({delivery:'queued'}))
