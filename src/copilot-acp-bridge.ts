@@ -1,6 +1,7 @@
 import {runAcpGateway,type AcpGatewayRunOptions,type AcpMiddleware,type AcpMiddlewareContext} from './acp-gateway'
 import {configOptions,modeName,selectChoices,type AcpSessionConfig} from './agent-catalog'
 import {visualMiddleware} from './visual-bridge'
+import {steeringBridgeMiddleware} from './steering-bridge'
 import {visualGuidance} from './visual-guidance'
 
 const modes=[
@@ -164,6 +165,7 @@ export async function runCopilotAcpBridge(command:string[],opts:CopilotBridgeOpt
  const middleware:AcpMiddleware[]=[
   ...(guidance?[visualMiddleware('copilot',guidance)]:[]),
   copilotModeMiddleware(),
+  steeringBridgeMiddleware('copilot'),
   ...(opts.middleware??[]),
  ]
  return runAcpGateway(command,{...opts,provider:'copilot',env,middleware})

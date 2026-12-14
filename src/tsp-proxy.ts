@@ -18,6 +18,7 @@ import {SessionIdentityTracker} from './session-identity'
 import {TraySession} from './tray-session'
 import {workspaceDirectory} from './workspace'
 import {configureVisuals} from './visual-guidance'
+import {configureCustomSteeringBridge} from './steering-bridge'
 import {widgetNode,type WidgetSpec} from './widget-nodes'
 import {ReadGallery,extractReadImagePath,loadReadImagePreview,tspBlob,type ImageBlob,type LoadedReadImage} from './read-image-preview'
 import {CLIPBOARD_OSC,ComposerImageBridge} from './composer-image-bridge'
@@ -2477,6 +2478,8 @@ export async function runTspWrap(argv:string[]){
  const shimsDir=resolve(dirname(fileURLToPath(import.meta.url)),'..','shims')
  const childEnv=acpChildEnv(process.env,shimsDir,process.platform,sourceAgent)
  configureVisuals(childEnv,sourceAgent,shimsDir)
+ const cleanupCustomBridge=configureCustomSteeringBridge(childEnv,sourceAgent)
+ if(cleanupCustomBridge)process.once('exit',cleanupCustomBridge)
  childEnv.TERN_ORCH_CONNECTION=connection
  const foreground=sourceAgent&&!isOmp?foregroundJobs(childEnv,()=>proxy.refreshTray()):undefined
  if(isOmp&&!/[/\\]/.test(argv[0])){
@@ -2570,6 +2573,8 @@ export async function runTspWrap(argv:string[]){
   clearInterval(ticker)
   void foreground?.close()
   udp.close()
+  cleanupCustomBridge?.()
+  if(cleanupCustomBridge)process.off('exit',cleanupCustomBridge)
   restoreRaw()
   process.off('exit',restoreRaw)
   process.off('SIGINT',interrupt)

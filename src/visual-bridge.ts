@@ -1,5 +1,6 @@
 import {AcpGateway,optionalTransform,runAcpGateway,type AcpFrame,type AcpGatewayRunOptions,type AcpMessage,type AcpMiddleware} from './acp-gateway'
 import {visualGuidance} from './visual-guidance'
+import {steeringBridgeMiddleware} from './steering-bridge'
 
 type Fields=Record<string,unknown>
 function fields(value:unknown):value is Fields{return typeof value==='object'&&value!==null&&!Array.isArray(value)}
@@ -74,5 +75,5 @@ export async function runVisualBridge(agent:string,command:string[],opts:AcpGate
   const {runCopilotAcpBridge}=await import('./copilot-acp-bridge')
   return runCopilotAcpBridge(command,{...opts,visuals:true})
  }
- return runAcpGateway(command,{...opts,provider:agent,middleware:[visualMiddleware(agent),...(opts.middleware??[])]})
+ return runAcpGateway(command,{...opts,provider:agent,middleware:[visualMiddleware(agent),steeringBridgeMiddleware(agent),...(opts.middleware??[])]})
 }

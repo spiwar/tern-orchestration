@@ -6,6 +6,8 @@ import {runTspWrap} from './tsp-proxy'
 import {runCopilotAcpBridge} from './copilot-acp-bridge'
 import {runVisualBridge} from './visual-bridge'
 import {isVisualAdapter} from './visual-guidance'
+import {restoreTernConfigDir} from './steering-bridge'
+import {providerProfile} from './provider-profiles'
 import {defaultSettingsPath,resolveAgent} from './agent-registry'
 import {syncShellHook,removeShellHook,type ShellHookOptions} from './shell-hook'
 import {existsSync,mkdirSync,copyFileSync,readFileSync,writeFileSync,renameSync,rmSync} from 'node:fs'
@@ -130,7 +132,9 @@ async function main(){
   delete process.env.TERN_ORCH_VISUAL_AGENT
   delete process.env.TERN_ORCH_VISUAL_PATH
   delete process.env.TERN_ORCH_VISUAL_EXE
-  if(!process.env.TERN_ORCH_CONNECTION||process.env.TERN_ORCH_VISUALS==='0'||automatic&&!isVisualAdapter(agent,command.slice(1))){
+  restoreTernConfigDir()
+  const steeringBridge=providerProfile(agent).steering==='none'&&process.env.TERN_ORCH_STEERING_BRIDGE!=='0'
+  if(!process.env.TERN_ORCH_CONNECTION||(process.env.TERN_ORCH_VISUALS==='0'&&!steeringBridge)||automatic&&!isVisualAdapter(agent,command.slice(1))){
    if(agent.toLowerCase()==='copilot'&&process.env.TERN_ORCH_COPILOT_BRIDGED!=='1'&&command.slice(1).includes('--acp')){
     process.exitCode=await runCopilotAcpBridge(command,{visuals:false})
    }else process.exitCode=await Bun.spawn(command,{stdin:'inherit',stdout:'inherit',stderr:'inherit'}).exited

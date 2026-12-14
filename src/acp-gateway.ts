@@ -194,6 +194,7 @@ export interface AcpMiddlewareContext{
  facts:AcpStateFacts
  request?:PendingAcpRequest
  cancelled?:PendingAcpRequest[]
+ cancelDirection?:AcpDirection
  sendToAgent(message:AcpMessage):void
  sendToClient(message:AcpMessage):void
  requestAgent(method:string,params?:unknown,timeoutMs?:number):Promise<AcpMessage>
@@ -204,8 +205,10 @@ export interface AcpMiddleware{
  onInitializeResult?(result:AcpMessage,context:AcpMiddlewareContext):Maybe<AcpMessage|undefined|void>
  onClientRequest?(message:AcpMessage,context:AcpMiddlewareContext):Maybe<AcpHookResult|AcpOptionalTransform>
  onAgentResponse?(message:AcpMessage,context:AcpMiddlewareContext):Maybe<AcpHookResult>
+ onAgentResponseForwarded?(request:PendingAcpRequest,context:AcpMiddlewareContext):void
  onAgentNotification?(message:AcpMessage,context:AcpMiddlewareContext):Maybe<AcpHookResult>
  onCancel?(message:AcpMessage,context:AcpMiddlewareContext):Maybe<AcpHookResult>
+ onClose?():void
 }
 type MessageHook='onAgentResponse'|'onAgentNotification'|'onCancel'
 
@@ -254,11 +257,16 @@ export class AcpGateway{
  close(reason='ACP gateway closed'){
   if(this.closedReason!==undefined)return
   this.closedReason=reason
+  for(const middleware of this.middleware)middleware.onClose?.()
   for(const pending of Object.values(this.router.pending)){
    const entries=[...pending.values()]
    pending.clear()
    for(const entry of entries)entry.settle?.({jsonrpc:'2.0',id:entry.id,error:{code:-32603,message:reason}})
   }
+ }
+ private writeForwarded(direction:AcpDirection,value:AcpMessage|AcpFrame,context:AcpMiddlewareContext){
+  this.out[direction](value)
+  if(context.request)for(const middleware of this.middleware)middleware.onAgentResponseForwarded?.(context.request,context)
  }
  private async forwardAsync(direction:AcpDirection,hook:MessageHook,message:AcpMessage,frame:AcpFrame,context:AcpMiddlewareContext,startIndex:number,current:AcpMessage,pending:PromiseLike<any>,preparing=false){
   let out=current
@@ -273,7 +281,7 @@ export class AcpGateway{
     if(isObject(next))out=next
    }
   }catch{out=message}
-  this.out[direction](out===message?frame:out)
+  this.writeForwarded(direction,out===message?frame:out,context)
  }
  private forward(direction:AcpDirection,hook:MessageHook,message:AcpMessage,frame:AcpFrame,context:AcpMiddlewareContext,prepare?:(message:AcpMessage)=>Maybe<AcpMessage>):Promise<void>{
   let out=message
@@ -290,7 +298,7 @@ export class AcpGateway{
     if(isObject(next))out=next
    }
   }catch{out=message}
-  this.out[direction](out===message?frame:out)
+  this.writeForwarded(direction,out===message?frame:out,context)
   return Promise.resolve()
  }
  private initializeResult(message:AcpMessage,context:AcpMiddlewareContext):Maybe<AcpMessage>{
@@ -309,7 +317,7 @@ export class AcpGateway{
   return result===message.result?message:{...message,result}
  }
  private cancel(direction:AcpDirection,message:AcpMessage,frame:AcpFrame){
-  return this.forward(direction,'onCancel',message,frame,this.context({cancelled:this.router.cancel(direction,message)}))
+  return this.forward(direction,'onCancel',message,frame,this.context({cancelDirection:direction,cancelled:this.router.cancel(direction,message)}))
  }
  private applyClientHook(next:AcpHookResult|AcpOptionalTransform,current:AcpMessage,message:AcpMessage,frame:AcpFrame,optional:PendingAcpRequest['optional']){
   if(next===null||next===false)return {drop:true as const,current,optional}

@@ -10,7 +10,9 @@ function finish(stopReason:string){
  held=undefined
 }
 
-for await(const line of createInterface({input:process.stdin})){
+const rl=createInterface({input:process.stdin})
+rl.on('close',()=>process.exit(0))
+for await(const line of rl){
  const {method,id,params}=JSON.parse(line)
  const reply=(result:object={})=>send({id,result})
  switch(method){
