@@ -1,5 +1,6 @@
 import type {TrayWorkerSnapshot,WorkerStatus} from './types'
 import type {BackgroundJob} from './background-jobs'
+import {jobHovercardNode,jobWidgetNode,parseJobProgress} from './job-progress'
 import {providerProfile} from './provider-profiles'
 
 export function txt(id:string,role:string,text:string,extra:any={}){return{id,k:'text',p:{role,text,...extra}}}
@@ -138,14 +139,15 @@ export function jobsStrip(jobs:FleetJob[],enabled:boolean){
  const active=jobs.filter(j=>j.endedAt==null)
  if(!enabled||!active.length)return
  const rows=active.slice(0,3).map(j=>{
-  const id='orch.job.'+j.ref,tail=oneLine(j.output.slice(-80))
+  const id='orch.job.'+j.ref,progress=parseJobProgress(j.output)
+  const tail=progress?[progress.label,progress.stage].filter(Boolean).join(' · '):oneLine(j.output.slice(-80))
   return row(id,'omp.hud.job',[
    txt(id+'.hook','omp.hud.job.hook',''),
    txt(id+'.dot',j.status==='paused'?'omp.hud.job.dot.queued':'omp.hud.job.dot',''),
    txt(id+'.name','omp.hud.job.name',oneLine(j.label),{wrap:'none'}),
    ...(tail?[txt(id+'.tail','omp.hud.job.tail',tail,{wrap:'none',grow:1})]:[]),
    elapsed(id+'.time',j.startedAt,undefined,'omp.hud.job.time')
-  ],{ref:j.ref,actions:{click:'tray.open='+j.ref}})
+  ],{ref:j.ref,...(progress?{hovercard:jobHovercardNode(id+'.hc',j.label,progress)}:{}),actions:{click:'tray.open='+j.ref}})
  })
  const more=active.length>3?[row('orch.jobs.more','omp.hud.job.more',[
   txt('orch.jobs.more.hook','omp.hud.job.hook',''),
@@ -155,7 +157,7 @@ export function jobsStrip(jobs:FleetJob[],enabled:boolean){
 }
 
 export function jobsOverlay(jobs:FleetJob[],selected:FleetJob,follow:boolean,output:string,canCancel:boolean){
- const id='orch.jobs'
+ const id='orch.jobs',progress=parseJobProgress(output)
  return {id:'orch.overlay.jobs',k:'overlay',p:{role:'omp.overlay.jobs',size:'full',modal:true},c:[
   row(id+'.split','omp.jobs.split',[
    col(id+'.master','omp.jobs.master',jobs.map(j=>btn(id+'.'+j.ref,j.label+' · '+j.status,'tray.open='+j.ref)),{scroll:true}),
@@ -169,6 +171,7 @@ export function jobsOverlay(jobs:FleetJob[],selected:FleetJob,follow:boolean,out
      ...(selected.cancellable&&selected.endedAt==null&&canCancel?[btn(id+'.cancel','Cancel job','orch.jobs.cancel='+selected.ref)]:[]),
      btn(id+'.close','Close','orch.jobs.close')
     ]),
+    ...(progress?[col(id+'.widget','omp.jobs.widget',[jobWidgetNode(id+'.widget.body',selected.label,progress)])]:[]),
     {id:id+'.output',k:'code',p:{role:'omp.jobs.output',text:output,follow,scroll:true}}
    ],{grow:1})
   ])
@@ -239,6 +242,7 @@ export class FleetChrome{
   this.mounted.delete('orch.to')
   this.jobsAnchor=undefined
  }
+ hasJob(ref:string){return !!ref&&this.jobs.some(j=>j.ref===ref||j.id===ref)}
  validate(){
   if(!this.recipient)this.address=undefined
   if(!this.writable||!this.worker(this.retry?.id))this.retry=undefined

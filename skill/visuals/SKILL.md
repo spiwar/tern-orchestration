@@ -28,7 +28,8 @@ Use a direct answer for quick questions, simple code edits and short explanation
 - Draw mockups, layouts and spatial diagrams directly in a fenced `svg` block.
 - Use fenced `mermaid` for flows, sequences and state machines. Keep labels short and put each statement on its own line.
 - Use fenced `tikz` for precise geometry and mathematical diagrams, and fenced `math` for LaTeX equations.
-- Compare a few values in a Markdown table with units in the headings. Use `> [!NOTE]` or `> [!WARNING]` above quoted text for callouts. Fold optional detail with `<details><summary>More</summary>…</details>`.
+- Compare a few values in a Markdown table with units in the headings (exact `high`, `medium` or `low` cells draw severity pills).
+- Structure rich replies with Tern's native Markdown directives: callouts (`> [!NOTE]`/`[!TIP]`/`[!WARNING]`/`[!CAUTION]`/`[!INSIGHT]` or `:::insight Title … :::`), folds (`:::details Summary … :::` or `<details><summary>More</summary>…</details>`), tabs (`:::tabs` with `:::tab Title … :::`), equal-width columns (`:::columns` with `:::column Title … :::`), `[INFERENCE]` pills for inferred claims, and fenced `diff` blocks (which render side-by-side where wide).
 - Embed existing pictures with `![alt](path)` and link to source with `[name](path:line)`.
 
 #### Design the SVG for the chat column

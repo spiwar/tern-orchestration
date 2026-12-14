@@ -1,5 +1,6 @@
 import {FleetChrome,btn,col,doneGroup,doneRef,isLive,modelLine,oneLine,row,txt,updateChildren,updateView,workerActions,type FleetJob,type ViewNode} from './fleet-chrome'
 import {foregroundJobs,type BackgroundJob} from './background-jobs'
+import {jobWidgetNode,parseJobProgress} from './job-progress'
 export {tapeNode} from './fleet-chrome'
 import {WorkerReview,type PlanDecision} from './plan-review'
 import {asBlob,thumbnails,WorkerImages} from './worker-images'
@@ -134,6 +135,8 @@ function eventRows(w:TrayWorkerSnapshot){
  ],{state:e.state}))
 }
 function peekNode(w:TrayWorkerSnapshot,readOnly:boolean){
+ const activeJob=w.jobs?.find(j=>j.endedAt==null)??w.jobs?.at(-1)
+ const progress=parseJobProgress(activeJob?.output??'')??parseJobProgress(w.output??'')
  return col('orch.tray.peek','omp.tray.peek',[
   row('orch.tray.peek.head','omp.tray.peek.head',[
    providerAvatar('orch.tray.peek.av',w.agent,w.name,w.status,'sm'),trayName('orch.tray.peek.name',w.name),
@@ -146,6 +149,7 @@ function peekNode(w:TrayWorkerSnapshot,readOnly:boolean){
    btn('orch.tray.peek.address','Address','agent.steer='+w.id),
    ...(w.retryDispatchId?[btn('orch.tray.peek.retry','Retry','tray.retry='+w.id)]:[])
   ])]:[]),
+  ...(progress?[jobWidgetNode('orch.tray.peek.widget',activeJob?.label??w.name,progress)]:[]),
   txt('orch.tray.peek.task','omp.tray.peek.task',w.task),
   col('orch.tray.peek.tail','omp.tray.tail',eventRows(w)),
   txt('orch.tray.peek.out','omp.tray.out',w.summary??w.output??'')
@@ -505,6 +509,7 @@ export class TspProxy{
  private workingBaseText:string|undefined
  private workingApplied:string|undefined
  private workingInjected=false
+ private workingProgressApplied:string|undefined
  private hudTodoNodes:ViewNode[]=[]
  private hudTodoParent:string|undefined
  private mainTodoSource:string|undefined
@@ -1041,7 +1046,7 @@ export class TspProxy{
   this.dockNodes.clear();this.dockChildOrder=[];this.composerControls.clear()
   this.composerId=undefined;this.composerLineId=undefined;this.composerBarId=undefined;this.composerInputId=undefined
   this.nativeHudActivityId=undefined;this.nativeHudTodoId=undefined;this.nativeTrayId=undefined;this.nativePeekId=undefined;this.suppressedNativePeekId=undefined
-  this.nativeWorkingId=undefined;this.nativeWorkingLabelId=undefined;this.workingBaseText=undefined;this.workingApplied=undefined;this.workingInjected=false
+  this.nativeWorkingId=undefined;this.nativeWorkingLabelId=undefined;this.workingBaseText=undefined;this.workingApplied=undefined;this.workingInjected=false;this.workingProgressApplied=undefined
   this.hudTodoNodes=[];this.hudTodoParent=undefined
   this.composerSeen=false;this.trayActive=false;this.tray=undefined;this.trayAnchor=null
   this.nativeTrayOrderDirty=false
@@ -1055,7 +1060,7 @@ export class TspProxy{
    this.dockNodes.set(node.id,{parent,k:node.k,props:{...node.p}})
    if(this.surfaceKind==='acp')this.composerImages.addedNode(node)
    if(parent===this.nativeTrayId)this.nativeTrayOrderDirty=true
-   if(this.surfaceKind==='omp'&&this.peekRef&&this.dockNodes.get(parent)?.props.role==='omp.tray'&&node.p?.role==='omp.tray.peek'){
+   if(this.peekRef&&this.dockNodes.get(parent)?.props.role==='omp.tray'&&node.p?.role==='omp.tray.peek'){
     node.p={...node.p,hidden:true}
    }
   }
@@ -1084,7 +1089,7 @@ export class TspProxy{
   }
   const hud=findRole('omp.hud.activity')
   const hudTodo=findRole('omp.hud.todo')
-  const tray=this.surfaceKind==='omp'?nodes.find(([,node])=>node.parent==='dock'&&node.props.role==='omp.tray')?.[0]:undefined
+  const tray=nodes.find(([,node])=>node.parent==='dock'&&node.props.role==='omp.tray')?.[0]
   const peek=tray?nodes.find(([,node])=>node.parent===tray&&node.props.role==='omp.tray.peek')?.[0]:undefined
   if(hud!==this.nativeHudActivityId||hudTodo!==this.nativeHudTodoId||tray!==this.nativeTrayId||peek!==this.nativePeekId||this.nativeTrayOrderDirty){
    this.nativeHudActivityId=hud;this.nativeHudTodoId=hudTodo;this.nativeTrayId=tray;this.nativePeekId=peek;this.dirty=true
@@ -1230,7 +1235,7 @@ export class TspProxy{
   for(const operation of ops.splice(0)){
    const [op,id,parent,value,node]=operation
    const previousParent=op==='del'||op==='move'?this.nodeParent.get(id):undefined
-   if(this.screen&&this.surfaceKind==='omp'&&(id==='dock'||parent==='dock'||this.dockNodes.has(id)||this.dockNodes.has(parent)))this.screen.dirty=true
+   if(this.screen&&(this.nativeTrayId||node?.p?.role==='omp.tray')&&(id==='dock'||parent==='dock'||this.dockNodes.has(id)||this.dockNodes.has(parent)))this.screen.dirty=true
    if(op==='focus'&&this.viewingWorkerId&&(this.dockNodes.has(id)||this.underMain(id)))continue
    ops.push(operation)
    if(op==='add'){
@@ -1319,7 +1324,7 @@ export class TspProxy{
      }
      Object.assign(dockNode.props,parent)
      if('hidden'in parent&&this.composerControls.has(id))hide.add(id)
-     if(this.surfaceKind==='omp'&&dockNode.parent==='dock'&&dockNode.props.role==='omp.tray'){
+     if(dockNode.parent==='dock'&&dockNode.props.role==='omp.tray'){
       const merged=this.mergedTrayProps(dockNode.props,this.events.workers())
       for(const key of Object.keys(merged))if(key in parent)parent[key]=merged[key as keyof typeof merged]
       this.dirty=true
@@ -1411,6 +1416,61 @@ export class TspProxy{
   }
   if(runningWorkers.length>1)return `Waiting for ${runningWorkers.length} workers`
  }
+ private subtreeText(id:string){
+  const parts:string[]=[],stack=[id],seen=new Set<string>()
+  while(stack.length){
+   const cur=stack.pop()!
+   if(seen.has(cur))continue
+   seen.add(cur)
+   const node=this.mainNodes.get(cur)
+   if(!node)continue
+   if(node.text)parts.push(node.text)
+   for(let i=node.children.length-1;i>=0;i--)stack.push(node.children[i])
+  }
+  return parts.join('\n')
+ }
+ private activeWorkingProgress(){
+  if(this.surfaceKind!=='acp'||this.viewingWorkerId)return
+  if(this.helloKinds&&!this.helloKinds.has('progress'))return
+  const runningWorkers=this.events.workers().filter(w=>w.status==='running')
+  let activeTool:TrackedNode|undefined
+  for(const node of this.mainNodes.values()){
+   if(node.k!=='tool'||(node.status!=='running'&&node.status!=='pending'))continue
+   if(runningWorkers.length&&this.toolCandidates.get(node.id)?.delegate)continue
+   activeTool=node
+  }
+  if(activeTool){
+   const progress=parseJobProgress(this.subtreeText(activeTool.id))
+   if(progress)return progress
+  }
+  for(const job of this.events.jobs?.()??[]){
+   if(job.endedAt!=null)continue
+   const progress=parseJobProgress(job.output)
+   if(progress)return progress
+  }
+  if(runningWorkers.length===1){
+   const w=runningWorkers[0]
+   const job=w.jobs?.find(j=>j.endedAt==null)
+   return parseJobProgress(job?.output??'')??parseJobProgress(w.output??'')
+  }
+ }
+ private syncWorkingProgress(ops:any[],visible:boolean){
+  const progress=visible&&this.nativeWorkingId&&this.dockNodes.has(this.nativeWorkingId)?this.activeWorkingProgress():undefined
+  if(progress&&this.nativeWorkingId){
+   const props={value:progress.fraction,label:progress.label,tone:progress.tone}
+   const key=`${progress.percent}:${progress.label}:${progress.tone}`
+   if(!this.workingProgressApplied){
+    ops.push(['add','orch.working.progress',this.nativeWorkingId,null,{id:'orch.working.progress',k:'progress',p:props}])
+    this.workingProgressApplied=key
+   }else if(key!==this.workingProgressApplied){
+    ops.push(['set','orch.working.progress',props])
+    this.workingProgressApplied=key
+   }
+  }else if(this.workingProgressApplied){
+   ops.push(['del','orch.working.progress'])
+   this.workingProgressApplied=undefined
+  }
+ }
  private syncWorkingLabel(ops:any[]){
   if(this.surfaceKind!=='acp')return
   const visible=this.dockVisible(this.nativeWorkingId)
@@ -1429,11 +1489,13 @@ export class TspProxy{
     ops.push(['set',this.nativeWorkingLabelId,{text:this.workingBaseText??'Working'}])
     this.workingApplied=undefined
    }
+   this.syncWorkingProgress(ops,visible)
    return
   }
   if(!this.nativeWorkingId||!this.dockNodes.has(this.nativeWorkingId)){
    this.workingInjected=false
    this.workingApplied=undefined
+   this.workingProgressApplied=undefined
    return
   }
   if(label){
@@ -1453,6 +1515,7 @@ export class TspProxy{
    this.workingInjected=false
    this.workingApplied=undefined
   }
+  this.syncWorkingProgress(ops,visible)
  }
  private receiptVisibilityOps(hidden:boolean){
   const ops:any[]=[]
@@ -2373,21 +2436,22 @@ export class TspProxy{
     }
     return true
    }
-   if(this.surfaceKind==='omp'){
+   if(this.surfaceKind==='omp'||this.nativeTrayId){
     const {name,value,ref}=actionTarget(act,j)
     const ours=id.startsWith('orch.')||name.startsWith('orch.')
     const worker=ref===doneRef||ref===this.viewingWorkerId||ref===this.peekRef||this.events.workers().some(w=>w.id===ref)
-    if(ref&&!worker&&(name==='tray.peek'||name==='tray.open')&&!ours){
+    const job=this.fleet.hasJob(ref)
+    if(ref&&!worker&&!job&&(name==='tray.peek'||name==='tray.open')&&!ours){
      if(this.peekRef!==null){this.peekRef=null;this.refreshTray()}
      return false
     }
     if(name==='tray.peek'){
      if(ref?!worker:this.peekRef===null)return false
     }else if(name==='fleet.tape'){
-     if(!ours&&!(this.fleet.tapeOpen&&(value??j.value)==='off'))return false
+     if(this.surfaceKind==='omp'&&!ours&&!(this.fleet.tapeOpen&&(value??j.value)==='off'))return false
     }else if(/^(tray\.(open|thread|stop|kill|dismiss|retry)|agent\.steer)$/.test(name)){
-     if(!ours&&!worker&&!ref.startsWith('w_'))return false
-    }else if(!ours){
+     if(!ours&&!worker&&!job&&!ref.startsWith('w_'))return false
+    }else if(!ours&&this.surfaceKind==='omp'){
      return !!this.viewingWorkerId&&name==='submit'&&this.dockNodes.has(id)
     }
    }

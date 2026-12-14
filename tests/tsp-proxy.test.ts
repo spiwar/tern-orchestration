@@ -2321,3 +2321,35 @@ test('injection writer flushes immediately when child is idle and at child outpu
  p.output(Buffer.from(partial.slice(-1)))
  writer.flush();expect(written).toHaveLength(3)
 })
+
+test('ACP merges orchestration workers into Tern 0.9.55 native subagent omp.tray and passes through native subagent clicks',()=>{
+ const {p,injected,actions}=setup([w(workerId,'running')])
+ const nativeTray={id:'acp.tray',k:'row',p:{role:'omp.tray',hidden:false,quiet:false},c:[
+  {id:'acp.sub1',k:'col',p:{role:'omp.tray.card',ref:'subagent-1',status:'running'}},
+  {id:'acp.peek',k:'col',p:{role:'omp.tray.peek',ref:'subagent-1',hidden:false}},
+ ]}
+ acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col'}],['add','acp.tray','dock',null,nativeTray],composerMount])
+ const mountOps=injected.flatMap(frameOps)
+ expect(mountOps.some(([op,id])=>op==='add'&&id==='orch.tray')).toBe(false)
+ expect(mountOps.some(([op,id,parent])=>op==='add'&&id==='orch.tray.'+workerId&&parent==='acp.tray')).toBe(true)
+
+ const hideOut=p.output(Buffer.from(apc('f',{sf:'acp',s:2,ops:[['set','acp.tray',{hidden:true,quiet:true}]]})))
+ const setTray=frameOps(hideOut).find(([op,id])=>op==='set'&&id==='acp.tray')
+ expect(setTray?.[2]).toMatchObject({hidden:false,quiet:false})
+
+ const nativeOpen=Buffer.from(`\x1b_tsp;e;${JSON.stringify({sf:'acp',ev:'action',id:'acp.sub1',act:'tray.open=subagent-1'})}\x1b\\`)
+ expect(p.input(nativeOpen)).toEqual(nativeOpen)
+ expect(actions).toEqual([])
+
+ const orchPeek=Buffer.from(`\x1b_tsp;e;${JSON.stringify({sf:'acp',ev:'action',id:'orch.tray.'+workerId,act:'tray.peek='+workerId})}\x1b\\`)
+ expect(p.input(orchPeek)).toHaveLength(0)
+ expect(injected.at(-1)).toContain('"acp.peek"')
+ expect(frameOps(injected.at(-1)!).some(([op,id,props])=>op==='set'&&id==='acp.peek'&&props.hidden===true)).toBe(true)
+
+ const nativePeek=Buffer.from(`\x1b_tsp;e;${JSON.stringify({sf:'acp',ev:'action',id:'acp.sub1',act:'tray.peek=subagent-1'})}\x1b\\`)
+ expect(p.input(nativePeek)).toEqual(nativePeek)
+ expect(frameOps(injected.at(-1)!).some(([op,id,props])=>op==='set'&&id==='acp.peek'&&props.hidden===false)).toBe(true)
+
+ const nativeClose=Buffer.from(`\x1b_tsp;e;${JSON.stringify({sf:'acp',ev:'action',id:'acp.peek.close',act:'tray.peek='})}\x1b\\`)
+ expect(p.input(nativeClose)).toEqual(nativeClose)
+})
