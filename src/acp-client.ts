@@ -9,9 +9,14 @@ export class AcpClient extends EventEmitter{
  private readonly stdout:ReadableStreamDefaultReader<Uint8Array>
  private exiting=false
  private closing?:Promise<TerminationVerdict>
- constructor(public cmd:string[],public cwd:string,public env:Record<string,string>={}){
+ constructor(public cmd:string[],public cwd:string,public env:Record<string,string|undefined>={}){
   super()
-  this.proc=new SupervisedProcess(cmd,{cwd,env:{...process.env,...env},stderr:text=>{this.stderrTail=(this.stderrTail+text).slice(-4096)}})
+  const merged:NodeJS.ProcessEnv={...process.env}
+  for(const [key,value] of Object.entries(env)){
+   if(value===undefined)delete merged[key]
+   else merged[key]=value
+  }
+  this.proc=new SupervisedProcess(cmd,{cwd,env:merged,stderr:text=>{this.stderrTail=(this.stderrTail+text).slice(-4096)}})
   this.stdout=this.proc.stdout.getReader()
   void this.watchTransport(this.readLoop()).catch(e=>this.close(e))
  }

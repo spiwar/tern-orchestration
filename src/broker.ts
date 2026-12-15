@@ -342,11 +342,11 @@ export class Broker implements RuntimeHooks{
    }
    return json({ok:true})
   }
-  if(p==='/api/worker/report'&&req.method==='POST'){const b=await body(req),{workerId,dispatchId}=this.workerScope(caller,b);return json(this.reportDone(workerId,dispatchId,b.report))}
-  if(p==='/api/worker/progress'&&req.method==='POST'){const b=await body(req),{workerId,dispatchId}=this.workerScope(caller,b);return json(this.progress(workerId,dispatchId,b))}
+  if(p==='/api/worker/report'&&req.method==='POST'){const b=await body(req),{workerId,dispatchId}=this.workerScope(req,caller,b);return json(this.reportDone(workerId,dispatchId,b.report))}
+  if(p==='/api/worker/progress'&&req.method==='POST'){const b=await body(req),{workerId,dispatchId}=this.workerScope(req,caller,b);return json(this.progress(workerId,dispatchId,b))}
   if(p==='/api/worker/ask'&&req.method==='POST'){
    server?.timeout(req,0)
-   const b=await body(req),{workerId,dispatchId}=this.workerScope(caller,b)
+   const b=await body(req),{workerId,dispatchId}=this.workerScope(req,caller,b)
    return json({answer:await this.askCoordinator(workerId,dispatchId,b.question,b.options,'question',req.signal)})
   }
   const take=p.match(/^\/api\/workers\/([^/]+)\/queue\/([^/]+)\/take$/)
@@ -518,9 +518,13 @@ export class Broker implements RuntimeHooks{
  private requireWindow(req:Request){
   if(req.headers.has('x-tern-connection')||new URL(req.url).searchParams.has('connection'))throw new RequestError('window client required',403)
  }
- private workerScope(caller:Caller,b:any):{workerId:string;dispatchId?:string}{
+ private workerScope(req:Request,caller:Caller,b:any):{workerId:string;dispatchId?:string}{
   if(caller.role==='host')throw new RequestError('worker routes require a worker capability',403)
-  if(caller.role==='coordinator')return{workerId:b.worker_id,dispatchId:b.dispatch_id}
+  if(caller.role==='coordinator'){
+   const binding=this.sessions.current(req,true)
+   if(binding)this.sessions.guardWorker(binding,String(b.worker_id??''))
+   return{workerId:b.worker_id,dispatchId:b.dispatch_id}
+  }
   const {dispatch}=caller
   if(dispatch.tokenRevokedAt!==null||dispatch.status!=='running'||b.worker_id!==dispatch.workerId||(b.dispatch_id&&b.dispatch_id!==dispatch.id))
    throw new RequestError('worker capability does not match the active dispatch',403)
@@ -1043,10 +1047,13 @@ export class Broker implements RuntimeHooks{
   this.scheduleTray(workerId)
   const abort=()=>{
    if(!this.questions.delete(q.id))return
-   if(plan&&!this.closed){
+   if(kind!=='question'&&!this.closed){
     this.store.cancelQuestion(q.id)
     for(const wake of this.store.pendingWakesForQuestion(workerId,q.id))this.resolveWake(wake,'cancelled')
+    this.scheduleTray(workerId)
     this.workerDirty(workerId)
+    this.drainQueuedMessages(workerId)
+    this.reconcileRuntime(workerId,q.dispatchId)
    }
    resolve('error: requester disconnected')
   }

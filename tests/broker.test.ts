@@ -403,3 +403,36 @@ test('window stream cancellation removes subscriber and wake routing uses exact 
   await other.reader.cancel().catch(()=>{})
  }
 })
+
+test('worker callback routes enforce coordinator ownership for bound coordinators',async()=>{
+ const b=await setup()
+ const attach=(pane:string,connection:string)=>b.attachCoordinator({pane,connection,provider:'codex',windowKey:'w'})
+ const a=attach('pane-a','conn-a'),c=attach('pane-b','conn-b')
+ const w=await b.delegate({task:'owned by b',pane:'pane-b',window_key:'w'},c) as any
+ const post=(path:string,payload:object,binding:typeof a)=>b.fetch(new Request(`${b.url}${path}`,{
+  method:'POST',
+  headers:{authorization:`Bearer ${b.token}`,'content-type':'application/json','x-tern-pane':binding.pane,'x-tern-connection':binding.connection,'x-tern-generation':String(binding.generation)},
+  body:JSON.stringify(payload),
+ }))
+ expect((await post('/api/worker/report',{worker_id:w.worker_id,dispatch_id:w.dispatch_id,report:{outcome:'done',subject:'forged',summary:'forged'}},a)).status).toBe(403)
+ expect((await post('/api/worker/progress',{worker_id:w.worker_id,dispatch_id:w.dispatch_id,text:'forged'},a)).status).toBe(403)
+ expect((await post('/api/worker/ask',{worker_id:w.worker_id,dispatch_id:w.dispatch_id,question:'forged?'},a)).status).toBe(403)
+ expect(b.store.worker(w.worker_id)?.status).toBe('running')
+ expect((await post('/api/worker/report',{worker_id:w.worker_id,dispatch_id:w.dispatch_id,report:{outcome:'done',subject:'ok',summary:'owned'}},c)).status).toBe(200)
+ expect(b.store.worker(w.worker_id)?.status).toBe('done')
+})
+
+test('aborted permission request retracts the pending question and unblocks follow-ups',async()=>{
+ const b=await setup()
+ const w=await b.delegate({task:'first',pane:'p'}) as any
+ const controller=new AbortController()
+ const pending=b.askCoordinator(w.worker_id,w.dispatch_id,'Allow tool?',['Allow','Deny'],'permission',controller.signal)
+ expect(b.store.pendingQuestionsForWorker(w.worker_id)).toHaveLength(1)
+ controller.abort()
+ expect(await pending).toBe('error: requester disconnected')
+ expect(b.store.pendingQuestionsForWorker(w.worker_id)).toHaveLength(0)
+
+ b.finish(w.worker_id,w.dispatch_id,'done',{summary:'finished'},'done')
+ const follow=await b.sendToWorker(w.worker_id,'next step','queue') as any
+ expect(follow.delivery).toBe('started')
+})

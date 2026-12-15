@@ -578,3 +578,55 @@ test('ACP stderr ring tail is included when child exits unexpectedly',async()=>{
  await expect(client.request('initialize',{})).rejects.toThrow(/boom tail/)
  await client.stop().catch(()=>{})
 },5000)
+
+test('worker process strips TERN_ORCH_BROKER and cancels permission requests on $/cancel_request',async()=>{
+ dir=mkdtempSync(join(tmpdir(),'orch-rt-'))
+ const envOut=join(dir,'env.json')
+ const agentScript=join(dir,'cancel-agent.ts')
+ writeFileSync(agentScript,`
+import {writeFileSync} from 'node:fs'
+import {createInterface} from 'node:readline'
+writeFileSync(${JSON.stringify(envOut)},JSON.stringify({broker:process.env.TERN_ORCH_BROKER??null,conn:process.env.TERN_ORCH_CONNECTION??null}))
+const send=(m:object)=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',...m})+'\\n')
+for await(const line of createInterface({input:process.stdin})){
+ const m=JSON.parse(line)
+ if(m.method==='initialize')send({id:m.id,result:{protocolVersion:1,agentCapabilities:{}}})
+ else if(m.method==='session/new')send({id:m.id,result:{sessionId:'s1'}})
+ else if(m.method==='session/prompt'){
+  send({id:99,method:'session/request_permission',params:{sessionId:'s1',toolCall:{toolCallId:'t1',title:'Bash'},options:[{optionId:'allow_once',kind:'allow_once',name:'Allow'},{optionId:'reject_once',kind:'reject_once',name:'Reject'}]}})
+  setTimeout(()=>{
+   send({method:'$/cancel_request',params:{requestId:99}})
+   send({id:m.id,result:{stopReason:'end_turn'}})
+  },40)
+ }else if(m.id!==undefined)send({id:m.id,result:{}})
+}
+`)
+ const prevBroker=process.env.TERN_ORCH_BROKER,prevConn=process.env.TERN_ORCH_CONNECTION
+ process.env.TERN_ORCH_BROKER=join(dir,'broker.json')
+ process.env.TERN_ORCH_CONNECTION='parent-conn'
+ let aborted=false
+ let finished=false
+ const runtime=new AcpWorkerRuntime(
+  {id:'w_cancel',name:'cancel',agent:'codex',task:'test',pane:'p',windowKey:'p',cwd:dir,mode:'ask',status:'running',dismissed:false,filesModified:[],toolCount:0,createdAt:1,updatedAt:1},
+  {
+   tool(){},output(){},usage(){},
+   promptDone(){finished=true},
+   error(_w,_d,err){throw new Error(err)},
+   permission(_w,_d,_m,signal){
+    return new Promise(resolve=>{
+     signal?.addEventListener('abort',()=>{aborted=true;resolve({outcome:{outcome:'cancelled'}})},{once:true})
+    })
+   },
+  },
+  {brokerJsonPath:join(dir,'broker.json'),brokerUrl:'http://127.0.0.1:4100',dispatchToken:'tok',cliPath:join(import.meta.dir,'..','src','cli.ts'),bunExe:process.execPath,command:[process.execPath,agentScript]},
+ )
+ try{
+  await runtime.start({id:'d_1',workerId:'w_cancel',task:'go',status:'running',createdAt:1,reported:false},'go')
+  expect(await waitFor(()=>finished&&aborted?true:undefined)).toBe(true)
+  expect(JSON.parse(readFileSync(envOut,'utf8'))).toEqual({broker:null,conn:null})
+ }finally{
+  await runtime.stop()
+  if(prevBroker===undefined)delete process.env.TERN_ORCH_BROKER;else process.env.TERN_ORCH_BROKER=prevBroker
+  if(prevConn===undefined)delete process.env.TERN_ORCH_CONNECTION;else process.env.TERN_ORCH_CONNECTION=prevConn
+ }
+},10000)

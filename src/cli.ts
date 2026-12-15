@@ -158,7 +158,7 @@ async function main(){
  }
  else if(cmd==='sync-shell-hook')syncShellHook()
  else if(cmd==='remove-shell-hook')removeShellHook()
- else if(cmd==='status'||cmd==='doctor'){const broker=process.env.TERN_ORCH_BROKER;console.log(JSON.stringify({ok:true,broker:broker&&existsSync(broker)?{...JSON.parse(readFileSync(broker,'utf8')),hostToken:undefined}:null,bun:Bun.version,platform:process.platform}))}
+ else if(cmd==='status'||cmd==='doctor'){const broker=process.env.TERN_ORCH_BROKER;console.log(JSON.stringify({ok:true,broker:broker&&existsSync(broker)?{...JSON.parse(readFileSync(broker,'utf8')),hostToken:undefined,token:undefined}:null,bun:Bun.version,platform:process.platform}))}
  else if(['list','delegate','send','read','reply','stop','handoff','read-handoff'].includes(cmd)){
   const {callTool}=await import('./mcp-server');const map:any={list:'list_agents',delegate:'delegate_task',send:'send_to_worker',read:'read_worker',reply:'reply_to_worker',stop:'stop_worker',handoff:'handoff_session','read-handoff':'read_handoff'};const payload=args[1]?JSON.parse(args[1]):{};console.log(JSON.stringify(await callTool(map[cmd],payload),null,2))
  }else console.error('usage: cli.ts broker|ensure-broker|broker-stop|tsp-wrap -- <cmd>|copilot-acp-bridge -- <real-copilot>|mcp|install|uninstall|sync-shell-hook|remove-shell-hook|status|doctor|list|delegate|send|read|reply|stop|handoff|read-handoff')

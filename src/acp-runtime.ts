@@ -239,6 +239,8 @@ export class AcpWorkerRuntime{
  }
  private resetConnection(){
   this.clearTools()
+  this.abortRequests()
+  this.planApproval=undefined
   this.init=undefined
   this.sessionId=undefined
   this.children.clear();this.activeChildren.clear();this.asyncTasks.clear();this.backgroundInventory.clear()
@@ -259,13 +261,17 @@ export class AcpWorkerRuntime{
   const cmd=spec?[spec.command,...spec.args]:override!
   const env:Record<string,string>={
    ...spec?.env,
-   TERN_ORCH_BROKER:this.opts.brokerJsonPath,
    TERN_ORCH_WORKER_ID:this.worker.id,
    TERN_ORCH_DISPATCH_ID:this.currentDispatch,
    TERN_ORCH_TSP_WRAPPED:'1',
   }
   profile.prepareEnv?.(env,{effort:this.worker.effort,baseEnv:process.env})
-  const client=this.client=new AcpClient(cmd,this.worker.cwd,env)
+  const client=this.client=new AcpClient(cmd,this.worker.cwd,{
+   ...env,
+   TERN_ORCH_BROKER:undefined,
+   TERN_ORCH_CONNECTION:undefined,
+   TERN_ORCH_GENERATION:undefined,
+  })
   client.on('notification',m=>{if(this.client===client)this.notification(m)})
   client.on('request',m=>{if(this.client===client)void this.request(client,m).catch(()=>client.respondError(m.id,-32603,'ACP client could not handle the request'))})
   const initialize=profile.asyncTasks?{...acpInitialize,clientCapabilities:{
@@ -497,9 +503,23 @@ export class AcpWorkerRuntime{
   }
  }
  private planApproval?:{id:string|number;controller:AbortController}
+ private pendingRequests=new Map<string|number,AbortController>()
+ private abortRequests(){
+  this.planApproval?.controller.abort()
+  for(const controller of this.pendingRequests.values())controller.abort()
+  this.pendingRequests.clear()
+ }
+ private trackRequest<T>(id:string|number,run:(signal:AbortSignal)=>Promise<T>):Promise<T>{
+  this.pendingRequests.get(id)?.abort()
+  const controller=new AbortController()
+  this.pendingRequests.set(id,controller)
+  return run(controller.signal).finally(()=>{if(this.pendingRequests.get(id)===controller)this.pendingRequests.delete(id)})
+ }
  private notification(m:any){
   if(m.method==='$/cancel_request'||m.method==='$/cancelRequest'){
-   if(this.planApproval&&this.planApproval.id===(m.params?.requestId??m.params?.id))this.planApproval.controller.abort()
+   const id=m.params?.requestId??m.params?.id
+   if(this.planApproval&&this.planApproval.id===id)this.planApproval.controller.abort()
+   if(id!==undefined)this.pendingRequests.get(id)?.abort()
    return
   }
   if(this.client?.closed)return
@@ -602,17 +622,17 @@ export class AcpWorkerRuntime{
   }else if(typ==='usage_update')this.hooks.usage(this.worker.id,providerUsage(u),this.currentDispatch)
  }
  currentDispatch=''
- private ask(question:string,options?:string[],fields?:QuestionRecord['fields']){
-  return this.hooks.askCoordinator?.(this.worker.id,this.currentDispatch,question,options,'permission',undefined,undefined,fields)??Promise.resolve('cancel')
+ private ask(question:string,options?:string[],fields?:QuestionRecord['fields'],signal?:AbortSignal){
+  return this.hooks.askCoordinator?.(this.worker.id,this.currentDispatch,question,options,'permission',signal,undefined,fields)??Promise.resolve('cancel')
  }
- private async elicit(params:any){
+ private async elicit(params:any,signal?:AbortSignal){
   const fields=Object.entries<any>(params.requestedSchema?.properties??{})
   const message=String(params.message??'Provide input for this worker.')
   const [only]=fields
   const choices=fields.length===1?(only?.[1].enum??only?.[1].oneOf?.map((choice:any)=>choice.const)):undefined
   const instructions=fields.length===1?` (${only?.[1].title??only?.[0]})`:fields.length?` Reply with a JSON object containing ${fields.map(([key])=>key).join(', ')}.`:''
-  const answer=(await this.ask(`${this.worker.agent} requests input: ${message}${instructions} Reply with decline or cancel to dismiss.`,choices?.map(String),questionFields(params.requestedSchema))).trim()
-  if(cancelAnswer(answer))return {action:'cancel'}
+  const answer=(await this.ask(`${this.worker.agent} requests input: ${message}${instructions} Reply with decline or cancel to dismiss.`,choices?.map(String),questionFields(params.requestedSchema),signal)).trim()
+  if(signal?.aborted||cancelAnswer(answer))return {action:'cancel'}
   if(/^decline$/i.test(answer))return {action:'decline'}
   let input:unknown
   try{input=JSON.parse(answer)}catch{input=answer}
@@ -628,13 +648,13 @@ export class AcpWorkerRuntime{
   }
   return {action:'accept',content}
  }
- private async interaction(m:any,title?:string){
+ private async interaction(m:any,title?:string,signal?:AbortSignal){
   const tool=m.params?.toolCall
   const input=tool?.rawInput??{}
   const question=input.question??input.Question??input.questions??input.message??m.params?.question??m.params?.message??title??'Input requested by the worker.'
   const options=permissionOptions(m)
-  const answer=(await this.ask(`${this.worker.agent} requests input: ${outputText(question)}`,options.map(option=>option.name??option.id))).trim()
-  if(cancelAnswer(answer)||/^decline$/i.test(answer))return permissionResult()
+  const answer=(await this.ask(`${this.worker.agent} requests input: ${outputText(question)}`,options.map(option=>option.name??option.id),undefined,signal)).trim()
+  if(signal?.aborted||cancelAnswer(answer)||/^decline$/i.test(answer))return permissionResult()
   const option=options.find(option=>option.id===answer||option.name===answer)
   if(option&&!/^reject/i.test(option.kind??option.id))return permissionResult(option.id)
   return permissionResult()
@@ -642,7 +662,7 @@ export class AcpWorkerRuntime{
  private async request(client:AcpClient,m:any){
   if(m.method==='elicitation/create'){
    if(m.params?.mode&&m.params.mode!=='form')client.respondError(m.id,-32602,'Only form elicitation is supported')
-   else await client.respond(m.id,await this.elicit(m.params??{}))
+   else await client.respond(m.id,await this.trackRequest(m.id,signal=>this.elicit(m.params??{},signal)))
   }else if(m.method==='session/request_permission'){
    const toolCall=m.params?.toolCall
    const toolCallId=toolCall?.toolCallId??m.params?.toolCallId
@@ -669,14 +689,17 @@ export class AcpWorkerRuntime{
    }else if(isOrchestrationTool(correlatedTitle??'',m.params,this.profile)){
     const allowed=permissionOptions(m).filter(isAllowOption)
     result=permissionResult(leastPrivilegedAllow(allowed)?.id)
-   }else if(interaction)result=await this.interaction(m,title)
+   }else if(interaction)result=await this.trackRequest(m.id,signal=>this.interaction(m,title,signal))
    else if(fullAccess&&!strict)result=permissionResult(leastPrivilegedAllow(permissionOptions(m).filter(isAllowOption))?.id)
    else{
     const options=strict&&fullAccess&&/^(?:read|edit|delete|move|search|execute|fetch)$/.test(toolCall?.kind??'')?permissionOptions(m):undefined
     const allowOnce=options?.some(option=>/^reject_(?:once|always)$/.test(option.kind??option.id))
      ?options.find(option=>(option.kind??option.id)==='allow_once'):undefined
-    result=allowOnce?permissionResult(allowOnce.id):await this.hooks.permission(this.worker,{id:this.currentDispatch}as DispatchRecord,
-     !toolCall?.title&&title?{...m,params:{...m.params,toolCall:{...toolCall,title}}}:m)
+    result=allowOnce?permissionResult(allowOnce.id):await this.trackRequest(m.id,async signal=>{
+     const reply=await this.hooks.permission(this.worker,{id:this.currentDispatch}as DispatchRecord,
+      !toolCall?.title&&title?{...m,params:{...m.params,toolCall:{...toolCall,title}}}:m,signal)
+     return signal.aborted?permissionResult():reply
+    })
    }
    await client.respond(m.id,result)
   }else client.respondError(m.id,-32601,'Method not found')
@@ -684,7 +707,7 @@ export class AcpWorkerRuntime{
  async cancel(){
   this.cancelled=true
   this.clearTools()
-  this.planApproval?.controller.abort()
+  this.abortRequests()
   if(this.sessionId)this.client?.send({jsonrpc:'2.0',method:'session/cancel',params:{sessionId:this.sessionId}})
  }
  async stop(){

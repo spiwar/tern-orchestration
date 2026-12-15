@@ -5,6 +5,7 @@ const behavior=process.env.MOCK_WORKER_BEHAVIOR??'report'
 const steering=behavior.startsWith('steer-')?behavior.slice(6):undefined
 let heldPrompt:number|undefined
 let resolvePermission:((result:any)=>void)|undefined
+let mcpEnv:Record<string,string>={}
 function send(x:any){process.stdout.write(JSON.stringify(x)+'\n')}
 function notify(update:any){send({jsonrpc:'2.0',method:'session/update',params:{sessionId:session,update}})}
 function requestPermission(toolCallId:string,name?:string){
@@ -15,7 +16,13 @@ function requestPermission(toolCallId:string,name?:string){
   ]}})
  })
 }
-async function broker(path:string,body:any){const b=JSON.parse(await Bun.file(process.env.TERN_ORCH_BROKER!).text());const r=await fetch(b.url+path,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${b.token}`},body:JSON.stringify(body)});return r.json()}
+async function broker(path:string,body:any){
+ const b=mcpEnv.TERN_ORCH_URL&&mcpEnv.TERN_ORCH_DISPATCH_TOKEN
+  ?{url:mcpEnv.TERN_ORCH_URL,token:mcpEnv.TERN_ORCH_DISPATCH_TOKEN}
+  :JSON.parse(await Bun.file(mcpEnv.TERN_ORCH_BROKER??process.env.TERN_ORCH_BROKER!).text())
+ const r=await fetch(b.url+path,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${b.token}`},body:JSON.stringify(body)})
+ return r.json()
+}
 async function prompt(id:number,params:any){
  prompts++;const text=typeof params.prompt==='string'?params.prompt:(params.prompt?.[0]?.text??'');const dispatch=(text.match(/dispatch (w?d?[_a-z0-9]+)/i)?.[1]??'').includes('d_')?text.match(/dispatch ([a-z]_[a-z0-9]+)/i)?.[1]:(text.match(/dispatch ([^\s.]+)/)?.[1]??'')
  notify({sessionUpdate:'tool_call',toolCallId:'tc1',title:'Grep',rawInput:{command:'rg  normal\n src/a.ts'},locations:[{path:'src/a.ts'}]})
@@ -62,7 +69,11 @@ process.stdin.on('data',d=>{
    heldPrompt=undefined
    send({jsonrpc:'2.0',id:m.id,result:{}})
   }
-  else if(m.method==='session/new')send({jsonrpc:'2.0',id:m.id,result:{sessionId:session,models:{currentModelId:'mock-model'},configOptions:[{id:'reasoning_effort',value:'high'}],modes:process.env.MOCK_WORKER_RECEIPT?{availableModes:[{id:'plan'}]}:undefined}})
+  else if(m.method==='session/new'){
+  const env=m.params?.mcpServers?.[0]?.env
+  if(Array.isArray(env))mcpEnv=Object.fromEntries(env.map(({name,value}:{name:string;value:string})=>[name,value]))
+  send({jsonrpc:'2.0',id:m.id,result:{sessionId:session,models:{currentModelId:'mock-model'},configOptions:[{id:'reasoning_effort',value:'high'}],modes:process.env.MOCK_WORKER_RECEIPT?{availableModes:[{id:'plan'}]}:undefined}})
+ }
   else if(m.method==='session/prompt')void prompt(m.id,m.params)
   else if(m.id!==undefined)send({jsonrpc:'2.0',id:m.id,result:{}})
  }

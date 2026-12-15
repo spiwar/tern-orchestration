@@ -16,7 +16,7 @@ const abandonedLockMs=5000
 function readJson(path:string){try{return JSON.parse(readFileSync(path,'utf8'))}catch{}}
 export function writeJsonAtomic(path:string,value:unknown){
  const temp=`${path}.${process.pid}-${crypto.randomUUID()}.tmp`
- writeFileSync(temp,JSON.stringify(value,null,2))
+ writeFileSync(temp,JSON.stringify(value,null,2),{mode:0o600})
  renameSync(temp,path)
 }
 function processGone(pid:unknown){
@@ -67,7 +67,7 @@ export async function brokerHealth(dataDir:string):Promise<BrokerHealth|undefine
 export async function ensureBroker({dataDir,cliPath,bunExe=process.execPath,settingsPath}:{dataDir:string;cliPath:string;bunExe?:string;settingsPath?:string}){
  const existing=await brokerHealth(dataDir)
  if(existing)return{status:'existing' as const,...existing}
- mkdirSync(dataDir,{recursive:true})
+ mkdirSync(dataDir,{recursive:true,mode:0o700})
  const log=openSync(join(dataDir,'broker.log'),'a')
  let failure:Error|undefined
  try{
