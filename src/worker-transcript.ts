@@ -7,7 +7,7 @@ type Node={id:string;k:string;p?:Record<string,any>;c?:Node[]}
 type Item={time:number;key:string;tool?:ToolEvent;entry?:TranscriptEntry}
 const fold={collapsible:true,collapsed:true}
 const text=(id:string,value:string,role?:string):Node=>({id,k:'text',p:{text:value,role}})
-const md=(id:string,value:string):Node=>({id,k:'md',p:{text:value}})
+const md=(id:string,value:string,cwd?:string):Node=>({id,k:'md',p:{text:value,...(cwd?{cwd}:{})}})
 const read=(tool:ToolEvent)=>tool.kind==='read'||/^read(?:_file|\s+file)?(?:\s|$)/i.test(tool.label)
 const pathOf=(tool:ToolEvent)=>tool.locations?.[0]?.path??tool.files?.[0]??tool.target
 const lineNumber=(n:unknown)=>typeof n==='number'&&Number.isSafeInteger(n)&&n>0?n:undefined
@@ -137,8 +137,8 @@ function readGroup(items:Item[],json:boolean):Node{
   frame:'inline',status:'done',took:Math.max(0,end-items[0].time),...fold},c:rows}
 }
 
-function assistant(key:string,entry:TranscriptEntry,end?:number,live=false):Node{
- const c:Node[]=[md(key+'.text',entry.text)]
+function assistant(key:string,entry:TranscriptEntry,end?:number,live=false,cwd?:string):Node{
+ const c:Node[]=[md(key+'.text',entry.text,cwd)]
  if(entry.kind==='message')return {id:key,k:'col',p:{role:'omp.assistant',chatPart:'reply'},c}
  const indicator:Node[] = live?[{id:key+'.live',k:'row',p:{role:'omp.thinking.live',chatPart:'thought'},c:[
   {id:key+'.spin',k:'spinner',p:{role:'omp.thinking.spin',style:'starburst'}},
@@ -160,7 +160,7 @@ export function orderedEvents(tools:ToolEvent[],entries:TranscriptEntry[]){
  })
 }
 
-export function workerTimeline(root:string,d:DispatchRecord,tools:ToolEvent[],entries:TranscriptEntry[],surface:'acp'|'omp'='acp',json=true):Node[]{
+export function workerTimeline(root:string,d:DispatchRecord,tools:ToolEvent[],entries:TranscriptEntry[],surface:'acp'|'omp'='acp',json=true,cwd?:string):Node[]{
  const items:Item[]=orderedEvents(tools,entries).map((e,i)=>'t0'in e
   ?{time:e.t0,tool:e,key:root+'.tool.'+(e.id??i)}
   :{time:e.createdAt,entry:e,key:root+'.entry.'+(e.id??i)})
@@ -174,7 +174,7 @@ export function workerTimeline(root:string,d:DispatchRecord,tools:ToolEvent[],en
    const {id,chunk,status}=entry.compaction??{}
    let node=id?compactions.get(id):adjacent
    if(!node){
-    node={id:key,k:'section',p:{role:'omp.compaction',head:'Context compaction',...fold},c:[md(key+'.summary','')]}
+    node={id:key,k:'section',p:{role:'omp.compaction',head:'Context compaction',...fold},c:[md(key+'.summary','',cwd)]}
     if(id)compactions.set(id,node)
     nodes.push(node)
    }
@@ -197,8 +197,8 @@ export function workerTimeline(root:string,d:DispatchRecord,tools:ToolEvent[],en
    }else nodes.push(toolNode(key,tool,surface,json))
   }else if(entry?.kind==='message'||entry?.kind==='thought'){
    const end=items[i+1]?.time??d.finishedAt
-   nodes.push(assistant(key,entry,end,d.status==='running'&&!d.reported&&end==null))
-  }else if(entry&&entry.kind!=='report')nodes.push(md(key,entry.text))
+   nodes.push(assistant(key,entry,end,d.status==='running'&&!d.reported&&end==null,cwd))
+  }else if(entry&&entry.kind!=='report')nodes.push(md(key,entry.text,cwd))
  }
  return nodes
 }

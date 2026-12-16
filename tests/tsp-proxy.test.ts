@@ -1,5 +1,5 @@
 import {test,expect} from 'bun:test'
-import {TspProxy,acpArgvAgent,acpChildEnv,apc,createInjectionWriter,createTrayBridge,inlineAgentNode,parseOsc7Path,stripShimsFromPath,tapeNode,trayFrame,trayNode} from '../src/tsp-proxy'
+import {TspProxy,acpArgvAgent,acpChildEnv,apc,createInjectionWriter,createTrayBridge,inlineAgentNode,parseOsc7Path,stripShimsFromPath,tapeNode,trayFrame,trayNode,workerChatBlocks} from '../src/tsp-proxy'
 import {providerProfile} from '../src/provider-profiles'
 import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
@@ -2352,4 +2352,51 @@ test('ACP merges orchestration workers into Tern 0.9.55 native subagent omp.tray
 
  const nativeClose=Buffer.from(`\x1b_tsp;e;${JSON.stringify({sf:'acp',ev:'action',id:'acp.peek.close',act:'tray.peek='})}\x1b\\`)
  expect(p.input(nativeClose)).toEqual(nativeClose)
+})
+
+test('tray.dismiss_all dismisses all settled orchestration workers and forwards to native omp.tray on ACP and omp',()=>{
+ const doneW=w('w_done','done'),failedW=w('w_fail','failed'),stoppedW=w('w_stop','stopped')
+ const runningW=w('w_run','running'),waitingW={...w('w_wait','done'),waiting:true}
+ const {p,actions}=setup([doneW,failedW,stoppedW,runningW,waitingW])
+ const nativeTray={id:'acp.tray',k:'row',p:{role:'omp.tray',hidden:false,quiet:false},c:[]}
+ acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col'}],['add','acp.tray','dock',null,nativeTray],composerMount])
+
+ const dismissAll=Buffer.from(`\x1b_tsp;e;${JSON.stringify({sf:'acp',ev:'action',id:'acp.tray',act:'tray.dismiss_all'})}\x1b\\`)
+ expect(p.input(dismissAll)).toEqual(dismissAll)
+ expect(actions).toEqual([
+  ['tray.dismiss','w_done'],
+  ['tray.dismiss','w_fail'],
+  ['tray.dismiss','w_stop'],
+ ])
+
+ const ompActions:string[][]=[]
+ const omp=new TspProxy({workers:()=>[doneW,runningW],action:(a,v)=>ompActions.push([a,v??''])},()=>{})
+ omp.output(Buffer.from(apc('o',{id:'omp1',role:'omp.session'})))
+ omp.output(Buffer.from(apc('f',{sf:'omp1',s:1,ops:[['add','main','omp1',null,{id:'main',k:'col'}],['add','tray','dock',null,{id:'tray',k:'col',p:{role:'omp.tray'}}],composerMount]})))
+ const ompDismiss=Buffer.from(`\x1b_tsp;e;${JSON.stringify({sf:'omp1',ev:'action',id:'tray',act:'tray.dismiss_all'})}\x1b\\`)
+ expect(omp.input(ompDismiss)).toEqual(ompDismiss)
+ expect(ompActions).toEqual([['tray.dismiss','w_done']])
+
+ const standaloneActions:string[][]=[]
+ const standalone=new TspProxy({workers:()=>[doneW,runningW],action:(a,v)=>standaloneActions.push([a,v??''])},()=>{})
+ acpOps(standalone,1,[['add','main','acp',null,{id:'main',k:'col'}],composerMount])
+ const standaloneDismiss=Buffer.from(`\x1b_tsp;e;${JSON.stringify({sf:'acp',ev:'action',id:'orch.tray',act:'tray.dismiss_all'})}\x1b\\`)
+ expect(standalone.input(standaloneDismiss)).toHaveLength(0)
+ expect(standaloneActions).toEqual([['tray.dismiss','w_done']])
+})
+
+test('workerChatBlocks passes worker worktreePath or cwd onto md nodes for Tern 0.9.58 path resolution',()=>{
+ const base=w('w_cwd','done')
+ const blocks=workerChatBlocks({
+  worker:{...base,windowKey:'w',pane:'1',cwd:'/repo',worktreePath:'/repo/.worktrees/wt1',mode:'auto',dismissed:false,createdAt:1,updatedAt:2,summary:'Done'},
+  dispatches:[{id:'d1',workerId:'w_cwd',task:'Check src/a.ts',status:'done',createdAt:1,finishedAt:2,reported:true}],
+  tools:[],
+  transcript:[{id:1,workerId:'w_cwd',dispatchId:'d1',kind:'message',text:'See `src/a.ts:12`',createdAt:2}],
+  queuedMessages:[{id:'q1',workerId:'w_cwd',task:'Follow up',status:'queued',createdAt:3}],
+ })
+ const mdNodes:any[]=[]
+ const walk=(nodes:any[])=>{for(const n of nodes){if(n.k==='md')mdNodes.push(n);if(n.c)walk(n.c)}}
+ walk(blocks)
+ expect(mdNodes.length).toBeGreaterThanOrEqual(4)
+ for(const n of mdNodes)expect(n.p.cwd).toBe('/repo/.worktrees/wt1')
 })

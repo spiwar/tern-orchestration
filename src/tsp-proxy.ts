@@ -174,8 +174,8 @@ export function trayNode(workers:TrayWorkerSnapshot[],peekRef:string|null=null,v
  if(peek)node.c.push(peekNode(peek,readOnly))
  return node
 }
-function textNode(id:string,k:'md'|'code',text:string){return{id,k,p:{text}}}
-function md(id:string,text:string){return textNode(id,'md',text)}
+function textNode(id:string,k:'md'|'code',text:string,cwd?:string){return{id,k,p:{text,...(k==='md'&&cwd?{cwd}:{})}}}
+function md(id:string,text:string,cwd?:string){return textNode(id,'md',text,cwd)}
 type ChecklistStatus='pending'|'active'|'done'|'dropped'|'blocked'
 type ChecklistItem={id:string;text:string;status:ChecklistStatus;note?:string}
 type ChecklistPhase={id:string;title?:string;items:ChecklistItem[]}
@@ -336,7 +336,7 @@ function workerComposer(w:TrayWorkerSnapshot,state:WorkerComposer,readOnly:boole
  ],{key:'composer',composerPart:'composer',markdown:true,foldUnfocused:true})
 }
 export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.plan,planRequest,queuedMessages,questions}:WorkerView,readOnly=false,surface:'acp'|'omp'='acp',json=true,forms?:Map<string,WorkerQuestion>):ViewNode[]{
- const id=`orch.chat.${w.id}`,running=w.status==='running'||w.status==='queued'
+ const id=`orch.chat.${w.id}`,running=w.status==='running'||w.status==='queued',cwd=w.worktreePath||w.cwd||undefined
  const age=Math.max(0,(w.settledAt??Date.now())-(w.startedAt??w.createdAt))
  const badgeTone={queued:'pending',running:'info',done:'success',failed:'error',stopped:'warning'}[w.status]
  const blocks:ViewNode[]=[col(`${id}.status`,'omp.status-block',[
@@ -364,15 +364,15 @@ export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.pl
   const root=`${id}.${d.id}`
   blocks.push(col(`${root}.prompt`,'omp.user',[
    ...thumbnails(root+'.images',d.images),
-   {id:`${root}.bubble`,k:'card',p:{head:d.followUpOf?'Follow-up':'Dispatched Task',tone:'user'},c:[md(`${root}.task`,d.task)]}
+   {id:`${root}.bubble`,k:'card',p:{head:d.followUpOf?'Follow-up':'Dispatched Task',tone:'user'},c:[md(`${root}.task`,d.task,cwd)]}
   ],{chatPart:'prompt'}))
   if(tools.some(t=>t.dispatchId===d.id&&t.diffs?.length))blocks.push(btn(root+'.review','Review & Annotate','orch.review_diff='+d.id))
   const entries=transcript.filter(e=>e.dispatchId===d.id)
   const latest=index===dispatches.length-1
   const turn=d.finishedAt==null&&latest&&!running?{...d,finishedAt:w.settledAt??w.updatedAt}:d
   const turnStart=blocks.length
-  blocks.push(...workerTimeline(root,turn,tools.filter(e=>e.dispatchId===d.id),entries,surface,json))
-  if(latest&&w.output&&!entries.some(e=>e.kind==='message'))blocks.push(col(`${root}.reply`,'omp.assistant',[md(`${root}.output`,w.output)],{chatPart:'reply'}))
+  blocks.push(...workerTimeline(root,turn,tools.filter(e=>e.dispatchId===d.id),entries,surface,json,cwd))
+  if(latest&&w.output&&!entries.some(e=>e.kind==='message'))blocks.push(col(`${root}.reply`,'omp.assistant',[md(`${root}.output`,w.output,cwd)],{chatPart:'reply'}))
   const report=entries.filter(e=>e.kind==='report').at(-1)
   const footer=turn.finishedAt!=null?usageFooter(root,turn):undefined
   const abort=d.status==='stopped'?txt(`${root}.abort`,'omp.assistant.abort','Interrupted',{tone:'muted'}):undefined
@@ -380,7 +380,7 @@ export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.pl
   if(hasReport){
    const files=report?.report?.files_modified??(latest?w.filesModified:[])
    const path=report?.report?.report_path??(latest?w.reportPath:undefined)
-   const body:ViewNode[]=[md(`${root}.summary`,report?.text??(latest?w.summary??'':''))]
+   const body:ViewNode[]=[md(`${root}.summary`,report?.text??(latest?w.summary??'':''),cwd)]
    if(files.length)body.push(textNode(`${root}.files`,'code',['Files modified',...files].join('\n')))
    if(path)body.push(textNode(`${root}.reportPath`,'code',`Report file\n${path}`))
    blocks.push({id:`${root}.report`,k:'card',p:{head:`Report · ${d.status}`,tone:d.status==='done'?'success':'error'},c:body})
@@ -401,7 +401,7 @@ export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.pl
  }
  for(const message of queuedMessages??[]){
   const key=`${id}.queued.${message.id}`
-  blocks.push({id:key,k:'card',p:{head:'Queued follow-up',tone:'info'},c:[...thumbnails(key+'.images',message.images),md(`${key}.text`,message.task)]})
+  blocks.push({id:key,k:'card',p:{head:'Queued follow-up',tone:'info'},c:[...thumbnails(key+'.images',message.images),md(`${key}.text`,message.task,cwd)]})
  }
  return blocks
 }
@@ -2362,10 +2362,17 @@ export class TspProxy{
    const worker=this.activeWorkerId
    if(worker&&worker===this.workerRequest?.id&&(!this.screen||screen)&&!this.discardLocalInput&&
     this.review.event(worker,j,!!this.events.readOnly?.()))return true
-   if(screen&&!['edit','undo','redo','send','action','act'].includes(j.ev))return true
+   if(screen&&!['edit','undo','redo','send','action','act','select'].includes(j.ev))return true
    if(['ack','hello','theme','visible','features'].includes(j.ev))return false
    if(this.discardLocalInput)return true
    const act=String(j.act??j.action??''),id=String(j.id??'')
+   if(id==='orch.jobs.tabs'){
+    const fleet=screen?.fleet??this.fleet
+    if(j.ev==='select'&&typeof j.item==='string')fleet.action('tray.open',j.item,j.item)
+    else if((j.ev==='action'||j.ev==='act')&&act==='close-tab'&&typeof j.value==='string')fleet.action('orch.jobs.cancel',j.value,'tab')
+    return true
+   }
+   if(screen&&j.ev==='select')return true
    if(this.surfaceKind==='acp'){
     const result=this.composerImages.event(id,j.ev,act,j.value,!!this.activeWorkerId||!!this.workerRequest)
     if(result!==undefined)return result
@@ -2397,6 +2404,15 @@ export class TspProxy{
    if(this.screen&&!screen&&(id.startsWith('orch.worker.')||id.startsWith('orch.composer.')||act.startsWith('orch.worker_')))return true
    if(screen&&(j.ev==='action'||j.ev==='act')){
     const {name,ref}=actionTarget(act,j)
+    if(name==='tray.dismiss_all'){
+     this.dismissAllSettled(screen)
+     if(this.nativeTrayId){
+      if(id==='orch.tray')j.id=this.nativeTrayId
+      j.sf=this.surfaceId
+      return prefix+JSON.stringify(j)+suffix
+     }
+     return true
+    }
     if(this.nativeTrayId&&(this.dockNodes.has(id)||id==='orch.tray'&&name.startsWith('tray.')&&
      (ref?!this.events.workers().some(w=>w.id===ref):!screen.peek))){
      if(id==='orch.tray')j.id=this.nativeTrayId
@@ -2439,6 +2455,10 @@ export class TspProxy{
    if(this.surfaceKind==='omp'||this.nativeTrayId){
     const {name,value,ref}=actionTarget(act,j)
     const ours=id.startsWith('orch.')||name.startsWith('orch.')
+    if(name==='tray.dismiss_all'){
+     this.dismissAllSettled()
+     return !this.nativeTrayId&&this.surfaceKind!=='omp'
+    }
     const worker=ref===doneRef||ref===this.viewingWorkerId||ref===this.peekRef||this.events.workers().some(w=>w.id===ref)
     const job=this.fleet.hasJob(ref)
     if(ref&&!worker&&!job&&(name==='tray.peek'||name==='tray.open')&&!ours){
@@ -2484,9 +2504,21 @@ export class TspProxy{
    pos=end+(end===st?2:1)
   }
  }
+ private dismissAllSettled(screen?:WorkerScreen){
+  if(this.events.readOnly?.())return
+  const settled=this.events.workers().filter(w=>!w.waiting&&(w.status==='done'||w.status==='stopped'||w.status==='failed'))
+  const dismissed=new Set(settled.map(w=>w.id))
+  for(const w of settled)this.events.action('tray.dismiss',w.id)
+  if(screen){
+   if(screen.peek&&(screen.peek===doneRef||dismissed.has(screen.peek))){screen.peek=null;screen.dirty=true;this.flushWorkerChat()}
+  }else if(this.peekRef&&(this.peekRef===doneRef||dismissed.has(this.peekRef))){
+   this.peekRef=null;this.refreshTray()
+  }
+ }
  dispatch(act:string,j:any){
   const{name,value:val,ref:id}=actionTarget(act,j)
-  if(this.events.readOnly?.()&&/^(tray\.(stop|kill|dismiss|retry)|agent\.steer|orch\.worker_(send|interrupt|steer_tool))$/.test(name))return
+  if(this.events.readOnly?.()&&/^(tray\.(stop|kill|dismiss|dismiss_all|retry)|agent\.steer|orch\.worker_(send|interrupt|steer_tool))$/.test(name))return
+  if(name==='tray.dismiss_all'){this.dismissAllSettled(this.screen);return}
   if(name==='orch.attach_image'){
    const request=this.workerRequest
    if(!request||request.id!==id||j.id!=='orch.worker.attach.'+id)return

@@ -147,7 +147,7 @@ test('Jobs strip requires jobs and dock, withdraws when empty and the viewer fre
  expect(strip.p.role).toBe('omp.hud.jobs')
  act(strip.c[0].p.actions.click)
  const viewer=JSON.stringify(ops())
- for(const part of ['omp.overlay.jobs','omp.jobs.master','omp.jobs.detail','bun test','first','omp.jobs.cwd'])expect(viewer).toContain(part)
+ for(const part of ['omp.overlay.jobs','omp.jobs.bar','omp.jobs.tabs','omp.jobs.detail','bun test','first','omp.jobs.cwd'])expect(viewer).toContain(part)
  expect(viewer).not.toContain('Cancel job')
  act('orch.jobs.cancel='+strip.c[0].p.ref)
  expect(actions).toEqual([])
@@ -171,16 +171,24 @@ test('Jobs strip requires jobs and dock, withdraws when empty and the viewer fre
 test('Only an active, specifically cancellable job with a handler can be cancelled',()=>{
  const cancelled:string[]=[]
  let readOnly=false
- const {ops,act,p}=setup([],{jobs:()=>[job({cancellable:true})],cancelJob:j=>cancelled.push(j.id),readOnly:()=>readOnly})
+ const second=job({id:'second',label:'cargo test',command:'cargo test',output:'second output',cancellable:true})
+ const {ops,act,p}=setup([],{jobs:()=>[job({cancellable:true}),second],cancelJob:j=>cancelled.push(j.id),readOnly:()=>readOnly})
  act('tray.open=terminal')
  const view=JSON.stringify(ops())
  expect(view).toContain('Cancel job')
+ const overlay=ops()
+ expect(overlay).toEqual([])
+ const secondRef=fleetJobs([],[job({cancellable:true}),second])[1].ref
+ p.input(event({ev:'select',id:'orch.jobs.tabs',item:secondRef}))
+ expect(JSON.stringify(ops())).toContain('second output')
+ p.input(event({ev:'action',id:'orch.jobs.tabs',act:'close-tab',value:secondRef}))
  const cancel=view.match(/orch.jobs.cancel=job-[\w-]+/)![0]
  act(cancel)
  readOnly=true
  p.workersUpdated()
  act(cancel)
- expect(cancelled).toEqual(['terminal'])
+ p.input(event({ev:'action',id:'orch.jobs.tabs',act:'close-tab',value:secondRef}))
+ expect(cancelled).toEqual(['second'])
 })
 
 test('Addressed drafts stay on Main until accepted and receipts distinguish queued and steered',async()=>{

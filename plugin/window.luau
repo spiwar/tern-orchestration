@@ -1175,6 +1175,65 @@ local function cancel_wake(wake)
 			and (wake.coordinatorId == nil or item.coordinatorId == wake.coordinatorId)
 	end)
 end
+local seen_workers = nil
+local function notify_workers(x, cx)
+	local current, owners = {}, {}
+	for _, owner in ipairs(x.coordinators or {}) do owners[owner.id] = owner end
+	local list = {}
+	for _, w in ipairs(x.workers or {}) do table.insert(list, w) end
+	for _, w in ipairs(x.recent or {}) do table.insert(list, w) end
+	for _, w in ipairs(list) do
+		current[w.id] = {status = w.status, waiting = w.waiting == true}
+	end
+	if not seen_workers then
+		seen_workers = current
+		return
+	end
+	if cx and type(cx.notify) == "function" then
+		if type(cx.remove_notification) == "function" then
+			for id, prev in pairs(seen_workers) do
+				if prev.waiting and not current[id] then
+					pcall(function() cx:remove_notification("orch:" .. id) end)
+				end
+			end
+		end
+		for _, w in ipairs(list) do
+			local owner = owners[w.coordinatorId]
+			local key = (owner and owner.windowKey) or w.windowKey or window_key
+			if key == window_key then
+				local prev = seen_workers[w.id]
+				local name = text_value(w.name) or w.agent
+				if name == w.id then name = w.agent end
+				local target_pane = tonumber((owner and owner.pane) or w.pane)
+				local nid = "orch:" .. w.id
+				if w.waiting and not (prev and prev.waiting) then
+					pcall(function()
+						cx:notify({
+							id = nid,
+							title = concise(name, 36) .. " needs input",
+							body = concise(w.summary or w.task or "Waiting for your response", 120),
+							pane = target_pane,
+						})
+					end)
+				elseif (w.status == "done" or w.status == "failed") and prev and (prev.status == "running" or prev.status == "queued") then
+					pcall(function()
+						cx:notify({
+							id = nid,
+							title = concise(name, 36) .. (w.status == "failed" and " failed" or " finished"),
+							body = concise(w.error or w.summary or w.task or w.status, 120),
+							pane = target_pane,
+						})
+					end)
+				elseif prev and prev.waiting and not w.waiting then
+					if type(cx.remove_notification) == "function" then
+						pcall(function() cx:remove_notification(nid) end)
+					end
+				end
+			end
+		end
+	end
+	seen_workers = current
+end
 local function update_snapshot(x, cx)
 	local old = bindings
 	bindings = {}
@@ -1197,6 +1256,7 @@ local function update_snapshot(x, cx)
 		if pending_wakes[pane] then schedule_recheck(pane, 0) end
 	end
 	set_widget(x)
+	notify_workers(x, cx)
 	refresh_panels(cx)
 end
 local widget_canvases = {}
@@ -1335,6 +1395,12 @@ tern.on("agent_state", function(ev)
 	post_event("agent_state", ev)
 end)
 tern.on("agent_finished", function(ev) post_event("agent_finished", ev) end)
+pcall(tern.on, "notification_action", function(ev, cx)
+	if not ev or type(ev.id) ~= "string" or string.sub(ev.id, 1, 5) ~= "orch:" then return end
+	if ev.pane and cx and cx.session and type(cx.session.clear_alert) == "function" then
+		pcall(function() cx.session:clear_alert(ev.pane) end)
+	end
+end)
 tern.on("pane_closed", function(ev)
 	local pane = pane_key(ev.pane)
 	widget_canvases[pane] = nil
