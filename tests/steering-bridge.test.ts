@@ -1,14 +1,15 @@
-import {afterEach,expect,test} from 'bun:test'
+import {afterEach,expect,test,vi} from 'bun:test'
 import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {AcpGateway,type AcpFrame,type AcpId,type AcpMessage,type AcpMiddleware} from '../src/acp-gateway'
-import {configureCustomSteeringBridge,restoreTernConfigDir,steeringBridgeMiddleware} from '../src/steering-bridge'
+import {configureCustomSteeringBridge,restoreTernConfigDir,steeringBridgeMiddleware,type SteeringBridgeOptions} from '../src/steering-bridge'
 
 const gateways:AcpGateway[]=[]
 const tempDirs:string[]=[]
 afterEach(()=>{
  for(const gateway of gateways.splice(0))gateway.close()
+ vi.useRealTimers()
  for(const dir of tempDirs.splice(0))rmSync(dir,{recursive:true,force:true})
 })
 
@@ -19,11 +20,13 @@ const steer=(id:AcpId,sessionId='s')=>wire({id,method:'_session/steering',params
 const cancel=(sessionId='s')=>({jsonrpc:'2.0',method:'session/cancel',params:{sessionId}})
 const result=(id:AcpId,outcome='promptRequired')=>({jsonrpc:'2.0',id,result:{outcome}})
 const end=(id:AcpId=1,stopReason='cancelled')=>wire({id,result:{stopReason}})
+const endTurn=(id:AcpId=1)=>({jsonrpc:'2.0',id,result:{stopReason:'end_turn'}})
+const cancelError=wire({id:1,error:{code:-32800,message:'Cancelled'}})
 
-async function setup(agent='devin',initialize:AcpMessage={},cancelGraceMs?:number,extra:AcpMiddleware[]=[]){
+async function setup(agent='devin',initialize:AcpMessage={},options:SteeringBridgeOptions={},extra:AcpMiddleware[]=[]){
  const toAgent:(AcpFrame|AcpMessage)[]=[],toClient:(AcpFrame|AcpMessage)[]=[]
  const gateway=new AcpGateway({
-  middleware:[steeringBridgeMiddleware(agent,{cancelGraceMs}),...extra],
+  middleware:[steeringBridgeMiddleware(agent,options),...extra],
   sendToAgent:value=>toAgent.push(value),sendToClient:value=>toClient.push(value),
  })
  gateways.push(gateway)
@@ -73,7 +76,7 @@ test('non-native agents advertise top-level steering and let idle Tern submit th
 
 test('no tools cancels immediately once and waits for the forwarded prompt even across async middleware',async()=>{
  const gate=Promise.withResolvers<void>()
- const h=await setup('copilot',{},5000,[{onAgentResponse(_,{request}){
+ const h=await setup('copilot',{},{},[{onAgentResponse(_,{request}){
   if(request?.method==='session/prompt')return gate.promise
  }}])
  await h.prompt()
@@ -85,7 +88,7 @@ test('no tools cancels immediately once and waits for the forwarded prompt even 
  expect(h.toClient).toEqual([])
  gate.resolve()
  await forwarding
- expect(h.toClient).toEqual([end(),result(2),result('2')])
+ expect(h.toClient).toEqual([endTurn(),result(2),result('2')])
  expect(h.gateway.router.pending.toAgent.size).toBe(0)
 })
 
@@ -93,7 +96,7 @@ test('terminal status or integer exit code releases exactly at the tool boundary
  for(const [status,output] of [
   ['completed'],['failed'],['cancelled'],['canceled'],['error'],['running',{exitCode:0}],[undefined,{exit_code:-1}],
  ] as const){
-  const h=await setup()
+  const h=await setup('devin',{},{batchSettleMs:0})
   await h.prompt()
   h.tool('a',undefined,'tool_call')
   await h.gateway.fromClient(steer(2))
@@ -108,12 +111,12 @@ test('terminal status or integer exit code releases exactly at the tool boundary
   expect(h.toAgent.slice(1)).toEqual([cancel()])
   expect(h.toClient).toHaveLength(6)
   await h.gateway.fromAgent(end())
-  expect(h.toClient.slice(6)).toEqual([end(),result(2)])
+  expect(h.toClient.slice(6)).toEqual([endTurn(),result(2)])
  }
 })
 
-test('steers share the first snapshot, wait for every parallel tool and resolve in order',async()=>{
- const h=await setup()
+test('steers wait for every parallel tool and resolve in order after a rewritten cancellation error',async()=>{
+ const h=await setup('devin',{},{batchSettleMs:0})
  await h.prompt()
  h.tool('old','pending')
  h.tool('old','completed')
@@ -126,10 +129,55 @@ test('steers share the first snapshot, wait for every parallel tool and resolve 
  h.tool('other','completed')
  expect(h.toAgent).toHaveLength(1)
  h.tool('b','failed')
+ expect(h.toAgent).toHaveLength(1)
+ h.tool('new','completed')
  expect(h.toAgent.slice(1)).toEqual([cancel()])
- const error=wire({id:1,error:{code:-32800,message:'Cancelled'}})
- await h.gateway.fromAgent(error)
- expect(h.toClient.slice(-3)).toEqual([error,result('first'),result('second')])
+ await h.gateway.fromAgent(cancelError)
+ expect(h.toClient.slice(-3)).toEqual([endTurn(),result('first'),result('second')])
+})
+
+test('queued siblings restart the default settle window after the last tool drains',async()=>{
+ vi.useFakeTimers()
+ const h=await setup()
+ await h.prompt()
+ h.tool('list','running')
+ await h.gateway.fromClient(steer(2))
+ h.tool('list','completed')
+ vi.advanceTimersByTime(30)
+ await h.gateway.fromClient(steer(3))
+ expect(h.toAgent).toHaveLength(1)
+ vi.advanceTimersByTime(20)
+ h.tool('read1',undefined,'tool_call')
+ vi.advanceTimersByTime(100)
+ expect(h.toAgent).toHaveLength(1)
+ h.tool('read1','completed')
+ vi.advanceTimersByTime(50)
+ h.tool('read2','in_progress')
+ h.tool('read2','completed')
+ vi.advanceTimersByTime(74)
+ expect(h.toAgent).toHaveLength(1)
+ vi.advanceTimersByTime(1)
+ expect(h.toAgent.slice(1)).toEqual([cancel()])
+ await h.gateway.fromAgent(wire({id:1,result:{stopReason:'canceled',_meta:{keep:true}}}))
+ expect(h.toClient.slice(-3)).toEqual([{...endTurn(),result:{stopReason:'end_turn',_meta:{keep:true}}},result(2),result(3)])
+})
+
+test('agent messages and thoughts end the settle window immediately',async()=>{
+ vi.useFakeTimers()
+ for(const sessionUpdate of ['agent_message_chunk','agent_thought_chunk']){
+  const h=await setup()
+  await h.prompt()
+  h.tool('a','running')
+  await h.gateway.fromClient(steer(2))
+  h.tool('a','completed')
+  expect(h.toAgent).toHaveLength(1)
+  const frame=wire({method:'session/update',params:{sessionId:'s',update:{sessionUpdate}}})
+  await h.gateway.fromAgent(frame)
+  expect(h.toClient.at(-1)).toBe(frame)
+  expect(h.toAgent.slice(1)).toEqual([cancel()])
+  vi.advanceTimersByTime(100)
+  expect(h.toAgent.slice(1)).toEqual([cancel()])
+ }
 })
 
 test('natural completion clears tools and stale updates cannot cancel a subsequent turn',async()=>{
@@ -148,7 +196,7 @@ test('natural completion clears tools and stale updates cannot cancel a subseque
 })
 
 test('Stop consumes all pending steers without Tern replaying them and isolates other sessions',async()=>{
- const h=await setup()
+ const h=await setup('devin',{},{batchSettleMs:0})
  await h.prompt()
  await h.prompt('1','other')
  h.tool('shared','in_progress')
@@ -169,30 +217,62 @@ test('Stop consumes all pending steers without Tern replaying them and isolates 
  h.tool('shared','completed','tool_call_update',undefined,'other')
  expect(h.toAgent.slice(2)).toEqual([stop,cancel('other')])
  await h.gateway.fromAgent(end('1'))
- expect(h.toClient.slice(-2)).toEqual([end('1'),result(4)])
+ expect(h.toClient.slice(-2)).toEqual([endTurn('1'),result(4)])
 })
 
-test('Stop during cancel grace suppresses replay without sending a second cancel',async()=>{
- const h=await setup('devin',{},5)
- await h.prompt()
- await h.gateway.fromClient(steer(2))
- await h.gateway.fromClient(wire(cancel()))
- expect(h.toAgent.slice(1)).toEqual([cancel()])
- expect(h.toClient).toEqual([result(2,'injected')])
- await Bun.sleep(25)
- await h.gateway.fromAgent(end())
- expect(h.toClient).toEqual([result(2,'injected'),end()])
+test('Stop, prompt completion and replacement disarm the settle timer',async()=>{
+ vi.useFakeTimers()
+ for(const action of ['stop','complete','replace']){
+  const h=await setup()
+  await h.prompt()
+  h.tool('a','running')
+  await h.gateway.fromClient(steer(2))
+  h.tool('a','completed')
+  expect(h.toAgent).toHaveLength(1)
+  if(action==='stop')await h.gateway.fromClient(wire(cancel()))
+  else if(action==='complete')await h.gateway.fromAgent(end())
+  else await h.prompt(3)
+  vi.advanceTimersByTime(100)
+  expect(h.toAgent).toHaveLength(action==='complete'?1:2)
+  if(action==='stop'){
+   expect(h.toAgent.at(-1)).toBe(wire(cancel()))
+   await h.gateway.fromAgent(end())
+   expect(h.toClient.slice(2)).toEqual([result(2,'injected'),end()])
+  }else if(action==='complete')expect(h.toClient.slice(2)).toEqual([end(),result(2)])
+  else expect(h.toClient.slice(2)).toEqual([result(2,'failed')])
+ }
+})
+
+test('Stop during cancel grace preserves interrupts without replay or a second cancel',async()=>{
+ vi.useFakeTimers()
+ for(const response of [end(),cancelError]){
+  const h=await setup('devin',{},{cancelGraceMs:5})
+  await h.prompt()
+  await h.gateway.fromClient(steer(2))
+  await h.gateway.fromClient(wire(cancel()))
+  expect(h.toAgent.slice(1)).toEqual([cancel()])
+  expect(h.toClient).toEqual([result(2,'injected')])
+  vi.advanceTimersByTime(25)
+  await h.gateway.fromAgent(response)
+  expect(h.toClient).toEqual([result(2,'injected'),response])
+ }
 })
 
 test('cancel grace begins only at the boundary and late responses never settle twice',async()=>{
- const h=await setup('devin',{},5)
+ vi.useFakeTimers()
+ const h=await setup('devin',{},{cancelGraceMs:5,batchSettleMs:20})
  await h.prompt()
  h.tool('a','running')
  await h.gateway.fromClient(steer(2))
- await Bun.sleep(25)
+ vi.advanceTimersByTime(25)
  expect(h.toClient).toHaveLength(1)
  h.tool('a','completed')
- await Bun.sleep(25)
+ vi.advanceTimersByTime(19)
+ expect(h.toAgent).toHaveLength(1)
+ vi.advanceTimersByTime(5)
+ expect(h.toAgent.slice(1)).toEqual([cancel()])
+ expect(h.toClient).toHaveLength(2)
+ vi.advanceTimersByTime(1)
  expect(h.toClient.slice(2)).toEqual([result(2,'failed')])
  await h.gateway.fromClient(steer(3))
  expect(h.toAgent.slice(1)).toEqual([cancel()])
@@ -201,21 +281,23 @@ test('cancel grace begins only at the boundary and late responses never settle t
  await h.gateway.fromClient(steer(4))
  expect(h.toAgent.at(-1)).toEqual(cancel())
  await h.gateway.fromAgent(end('1'))
- expect(h.toClient.slice(2)).toEqual([result(2,'failed'),result(3,'failed'),end(),end('1'),result(4)])
+ expect(h.toClient.slice(2)).toEqual([result(2,'failed'),result(3,'failed'),end(),endTurn('1'),result(4)])
 })
 
-test('gateway close discards tool waits and cancel timers without late writes',async()=>{
- const h=await setup('devin',{},5)
+test('gateway close discards settle and cancel timers without late writes',async()=>{
+ vi.useFakeTimers()
+ const h=await setup('devin',{},{cancelGraceMs:5})
  await h.prompt()
  await h.prompt(2,'other')
  h.tool('a','pending')
  await h.gateway.fromClient(steer(3))
  await h.gateway.fromClient(steer(4,'other'))
+ h.tool('a','completed')
  h.gateway.close()
  h.gateway.close()
- await Bun.sleep(25)
+ vi.advanceTimersByTime(100)
  expect(h.toAgent.slice(2)).toEqual([cancel('other')])
- expect(h.toClient).toHaveLength(1)
+ expect(h.toClient).toHaveLength(2)
  expect(h.gateway.router.pending.toAgent.size).toBe(0)
 })
 

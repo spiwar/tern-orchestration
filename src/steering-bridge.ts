@@ -10,6 +10,7 @@ const defaultCliPath=fileURLToPath(new URL('./cli.ts',import.meta.url))
 
 export interface SteeringBridgeOptions{
  cancelGraceMs?:number
+ batchSettleMs?:number
 }
 
 export function restoreTernConfigDir(env:NodeJS.ProcessEnv=process.env){
@@ -72,11 +73,12 @@ export function configureCustomSteeringBridge(
 
 interface Turn{
  id:AcpId
- activeTools:Map<string,string>
- waitToolIds?:Set<string>
+ activeTools:Set<string>
+ bridgeCancelled:boolean
  steers:AcpId[]
  phase:'running'|'cancelling'|'settling'|'stopped'|'timedOut'
- timer?:ReturnType<typeof setTimeout>
+ graceTimer?:ReturnType<typeof setTimeout>
+ settleTimer?:ReturnType<typeof setTimeout>
 }
 
 const terminal=new Set(['completed','failed','cancelled','canceled','error'])
@@ -87,20 +89,28 @@ function reply(context:AcpMiddlewareContext,id:AcpId,outcome:Outcome){
  context.sendToClient({jsonrpc:'2.0',id,result:{outcome}})
 }
 
+function clearTimers(turn:Turn){
+ clearTimeout(turn.graceTimer)
+ clearTimeout(turn.settleTimer)
+ turn.settleTimer=undefined
+}
+
 function settle(context:AcpMiddlewareContext,turn:Turn,outcome:Outcome){
- clearTimeout(turn.timer)
+ clearTimers(turn)
  for(const id of turn.steers.splice(0))reply(context,id,outcome)
 }
 
-export function steeringBridgeMiddleware(agent:string,{cancelGraceMs=5000}:SteeringBridgeOptions={}):AcpMiddleware{
+export function steeringBridgeMiddleware(agent:string,{cancelGraceMs=5000,batchSettleMs=75}:SteeringBridgeOptions={}):AcpMiddleware{
  if(process.env.TERN_ORCH_STEERING_BRIDGE==='0'||providerProfile(agent).steering!=='none')return {}
  const turns=new Map<string,Turn>()
  let enabled=false
 
  function cancelAtBoundary(context:AcpMiddlewareContext,sessionId:string,turn:Turn){
-  if(turn.phase!=='running'||turn.waitToolIds?.size!==0)return
+  if(turn.phase!=='running'||turn.activeTools.size||!turn.steers.length)return
+  clearTimers(turn)
+  turn.bridgeCancelled=true
   turn.phase='cancelling'
-  turn.timer=setTimeout(()=>{
+  turn.graceTimer=setTimeout(()=>{
    if(turn.phase!=='cancelling'||turns.get(sessionId)!==turn)return
    turn.phase='timedOut'
    settle(context,turn,'failed')
@@ -120,7 +130,7 @@ export function steeringBridgeMiddleware(agent:string,{cancelGraceMs=5000}:Steer
    const turn=turns.get(sessionId)
    if(method==='session/prompt'){
     if(turn)settle(context,turn,'failed')
-    turns.set(sessionId,{id,activeTools:new Map(),steers:[],phase:'running'})
+    turns.set(sessionId,{id,activeTools:new Set(),bridgeCancelled:false,steers:[],phase:'running'})
     return
    }
    if(method!=='_session/steering')return
@@ -129,8 +139,7 @@ export function steeringBridgeMiddleware(agent:string,{cancelGraceMs=5000}:Steer
    else if(turn.phase==='timedOut')reply(context,id,'failed')
    else{
     turn.steers.push(id)
-    turn.waitToolIds??=new Set(turn.activeTools.keys())
-    cancelAtBoundary(context,sessionId,turn)
+    if(!turn.settleTimer)cancelAtBoundary(context,sessionId,turn)
    }
    return null
   },
@@ -139,13 +148,18 @@ export function steeringBridgeMiddleware(agent:string,{cancelGraceMs=5000}:Steer
    const turn=turns.get(params?.sessionId),update=params?.update
    if(turn?.phase!=='running'||!update)return
    const {sessionUpdate,toolCallId,status,rawOutput}=update
+   if(turn.settleTimer&&(sessionUpdate==='agent_message_chunk'||sessionUpdate==='agent_thought_chunk')){
+    return cancelAtBoundary(context,params.sessionId,turn)
+   }
    if(sessionUpdate!=='tool_call'&&sessionUpdate!=='tool_call_update')return
    if(typeof toolCallId!=='string'||!toolCallId)return
    if(terminal.has(status)||Number.isInteger(rawOutput?.exitCode)||Number.isInteger(rawOutput?.exit_code)){
-    turn.activeTools.delete(toolCallId)
-    if(turn.waitToolIds?.delete(toolCallId))cancelAtBoundary(context,params.sessionId,turn)
+    if(!turn.activeTools.delete(toolCallId)||turn.activeTools.size||!turn.steers.length)return
+    if(batchSettleMs>0)turn.settleTimer=setTimeout(()=>cancelAtBoundary(context,params.sessionId,turn),batchSettleMs)
+    else cancelAtBoundary(context,params.sessionId,turn)
    }else if(active.has(status)||sessionUpdate==='tool_call'&&status==null){
-    turn.activeTools.set(toolCallId,status??'pending')
+    if(turn.settleTimer)clearTimers(turn)
+    turn.activeTools.add(toolCallId)
    }
   },
   onCancel({method,params},context){
@@ -153,17 +167,24 @@ export function steeringBridgeMiddleware(agent:string,{cancelGraceMs=5000}:Steer
    const turn=turns.get(params?.sessionId)
    if(!turn)return
    const alreadyCancelled=turn.phase==='cancelling'||turn.phase==='stopped'
+   turn.bridgeCancelled=false
    turn.phase='stopped'
    // Tern 0.9.53 replays failed steering and JSON-RPC errors as fresh prompts even after Esc.
    settle(context,turn,'injected')
    if(alreadyCancelled)return null
   },
-  onAgentResponse(_message,{request}){
+  onAgentResponse(message,{request}){
    if(!enabled||request?.method!=='session/prompt'||!request.sessionId)return
    const turn=turns.get(request.sessionId)
    if(!turn||turn.id!==request.id)return
-   clearTimeout(turn.timer)
-   if(turn.phase!=='stopped')turn.phase='settling'
+   clearTimers(turn)
+   if(turn.phase==='stopped')return
+   turn.phase='settling'
+   if(!turn.bridgeCancelled)return
+   if(message.result?.stopReason==='cancelled'||message.result?.stopReason==='canceled'){
+    return {...message,result:{...message.result,stopReason:'end_turn'}}
+   }
+   if(message.error?.code===-32800)return {jsonrpc:'2.0',id:message.id,result:{stopReason:'end_turn'}}
   },
   onAgentResponseForwarded({id,method,sessionId},context){
    if(!enabled||method!=='session/prompt'||!sessionId)return
@@ -174,7 +195,7 @@ export function steeringBridgeMiddleware(agent:string,{cancelGraceMs=5000}:Steer
   },
   onClose(){
    enabled=false
-   for(const turn of turns.values())clearTimeout(turn.timer)
+   for(const turn of turns.values())clearTimers(turn)
    turns.clear()
   },
  }
