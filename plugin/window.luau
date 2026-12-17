@@ -761,6 +761,14 @@ local function widget_card(focused)
 		section(attached, 1, #attached)
 	end
 	section(widget.detached, 1, #widget.detached)
+	if #widget.attached == 0 and #widget.detached == 0 then
+		if #widget.recent > 0 then
+			table.insert(rows, {id = "recent", label = "Recent", text = tostring(#widget.recent), tone = "muted"})
+			for i = 1, math.min(#widget.recent, page_size - 1) do append(widget.recent[i]) end
+		else
+			table.insert(rows, {id = "empty", label = "No workers yet", text = "", tone = "muted"})
+		end
+	end
 	local pages = widget_pages()
 	if pages > 1 then
 		local actions = {}
@@ -1457,17 +1465,20 @@ tern.css("orch-widgets", [[
 ]])
 tern.chrome.widget("worker", {name = "Workers", description = "Tern orchestration workers", icon = "sparkle", render = function(pane)
 	local active = widget.active
-	if active == 0 and #widget.detached == 0 and widget.interrupted == 0 then return nil end
-	local text = active > 0 and (tostring(active) .. " live") or ""
-	if widget.interrupted > 0 then
-		text ..= (active > 0 and " · " or "") .. tostring(widget.interrupted) .. " interrupted"
-	elseif active == 0 then
-		text = "Workers · Detached"
+	local text, tone = "Workers", "muted"
+	if active > 0 or widget.interrupted > 0 or #widget.detached > 0 then
+		text = active > 0 and (tostring(active) .. " live") or ""
+		if widget.interrupted > 0 then
+			text ..= (active > 0 and " · " or "") .. tostring(widget.interrupted) .. " interrupted"
+		elseif active == 0 then
+			text = "Workers · Detached"
+		end
+		tone = widget.warn and "warn" or "accent"
 	end
 	return {
 		text = text,
 		command = "plugin.tern-orchestration.open_panel",
-		tone = widget.warn and "warn" or "accent",
+		tone = tone,
 		card = widget_card(pane_key(pane and pane.pane)),
 	}
 end})

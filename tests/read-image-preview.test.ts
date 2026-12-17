@@ -1,9 +1,10 @@
 import {afterEach,describe,expect,test} from 'bun:test'
 import {createHash} from 'node:crypto'
-import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
+import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,truncateSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
-import {join} from 'node:path'
-import {extractReadImagePath,loadReadImagePreview,parseImageDimensions,tspBlob} from '../src/read-image-preview'
+import {basename,join} from 'node:path'
+import {pathToFileURL} from 'node:url'
+import {extractReadImagePath,extractReadMediaPaths,imageBlob,loadReadImagePreview,parseImageDimensions,tspBlob} from '../src/read-image-preview'
 import {TspProxy,apc} from '../src/tsp-proxy'
 
 const dirs:string[]=[]
@@ -72,6 +73,35 @@ describe('read-image-preview helpers',()=>{
   expect(extractReadImagePath({name:'view_image',target:'preview.jpg'},dir)).toBe(join(dir,'preview.jpg'))
   expect(extractReadImagePath({title:'Edit',target:'banner.png'},dir)).toBeUndefined()
   expect(extractReadImagePath({title:'Read',target:'README.md'},dir)).toBeUndefined()
+ })
+
+ test('streams nonempty audio and video without image validation or the raster size limit',async()=>{
+  const dir=tmpDir()
+  for(const ext of ['MP4','webm','mov','mkv','avi','m4v','mp3','wav','ogg','m4a','flac','aac']){
+   const name='clip.'+ext,path=join(dir,name)
+   writeFileSync(path,'x')
+   if(ext==='MP4')truncateSync(path,64*1024*1024+1)
+   expect(await loadReadImagePreview(path,dir)).toEqual({kind:'media',path,name})
+  }
+  const large=join(dir,'large.png')
+  writeFileSync(large,pngBytes(640,480))
+  truncateSync(large,64*1024*1024+1)
+  writeFileSync(join(dir,'empty.wav'),'')
+  mkdirSync(join(dir,'folder.mp4'))
+  for(const name of ['large.png','empty.wav','folder.mp4','missing.mov']){
+   expect(await loadReadImagePreview(join(dir,name),dir)).toBeUndefined()
+  }
+ })
+
+ test('resolves local Read media lists, titles and file links while keeping image attachment extraction image-only',()=>{
+  const dir=tmpDir(),clip=join(dir,'shots','my clip.mov'),href=pathToFileURL(clip).href
+  expect(extractReadMediaPaths({title:'Read',target:'"a.png", my clip.mov, sound.wav',href},dir))
+   .toEqual([clip,join(dir,'a.png'),join(dir,'sound.wav')])
+  expect(extractReadMediaPaths({title:'Open '+href},dir)).toEqual([clip])
+  expect(extractReadMediaPaths({title:'Inspect',target:'a.mp4,b.webm'},dir)).toEqual([join(dir,'a.mp4'),join(dir,'b.webm')])
+  expect(extractReadMediaPaths({title:'View',href:'https://example.org/a.mp4'},dir)).toEqual([])
+  expect(extractReadMediaPaths({title:'Edit',href},dir)).toEqual([])
+  expect(extractReadImagePath({title:'Read',target:clip},dir)).toBeUndefined()
  })
 
  test('stages valid images in TERN_BLOB_DIR and falls back to media when over 4096 px',async()=>{
@@ -174,6 +204,84 @@ describe('TspProxy Read image previews',()=>{
   expect(out).toContain('["del","orch.read.img.t1"]')
  })
 
+ function groupedRead(kinds=['image','media']){
+  const dir=tmpDir(),injected:string[]=[],loaded:string[]=[]
+  const blob=imageBlob(pngBytes(12,8),'image/png')!
+  const proxy=new TspProxy({workers:()=>[],action:()=>{},loadReadImage:async path=>{
+   loaded.push(path)
+   const name=basename(path)
+   return name.endsWith('.png')?{kind:'blob',...blob,cachedInBlobDir:false,path,name}:{kind:'media',path,name}
+  }},s=>injected.push(s))
+  proxy.currentCwd=dir
+  proxy.output(Buffer.from(apc('o',{id:'acp',role:'acp'})))
+  proxy.input(Buffer.from(apc('r',{r:'hello',kinds,credits:32})))
+  let sequence=0
+  const output=(...ops:any[])=>Buffer.from(proxy.output(Buffer.from(apc('f',{sf:'acp',s:++sequence,ops})))).toString()
+  const main=(p:object,c:object[])=>output(['add','main','acp',null,{id:'main',k:'col',c:[
+   {id:'read',k:'tool',p:{title:'Read',...p},c:[{id:'body',k:'col',c}]},
+  ]}])
+  const added=()=>parseFrames(injected.splice(0)).filter(f=>f.verb==='f')
+   .flatMap(f=>JSON.parse(f.rest).ops).filter(op=>op[0]==='add').map(op=>op[4])
+  return {dir,loaded,output,main,added,blob}
+ }
+
+ test('groups nested ACP file rows and shortened targets into one Fold Work reply with distinct image and media nodes',async()=>{
+  const {dir,main,added,loaded}=groupedRead()
+  const paths=['stage.png','profile.mp4','hands.wav'].map(name=>join(dir,'shots',name))
+  main({target:'stage.png, profile.mp4, hands.wav'},[
+   {id:'stage',k:'text',p:{text:join('shots','stage.png')}},
+   {id:'profile',k:'row',p:{role:'omp.tool.file',path:paths[1]}},
+   {id:'hands',k:'text',p:{text:'hands.wav',href:pathToFileURL(paths[2]).href}},
+  ])
+  await Bun.sleep(0)
+  expect(loaded).toEqual(paths)
+  const nodes=added(),gallery=nodes.find(n=>n.p?.role==='omp.reads')
+  expect(gallery.p.chatPart).toBe('reply')
+  const items=[...gallery.c[0].c,...nodes.filter(n=>n.k==='media')]
+  expect(items.map(n=>[n.k,n.p.path])).toEqual([['image',paths[0]],['media',paths[1]],['media',paths[2]]])
+  expect(new Set(items.map(n=>n.id)).size).toBe(3)
+ })
+
+ test('reconciles late add, set and del rows, drops stale loads and restores native-suppressed grouped paths',async()=>{
+  const {dir,main,output,added,loaded,blob}=groupedRead()
+  const clip=join(dir,'my clip.mp4'),audio=join(dir,'audio.mp3')
+  main({},[{id:'native',k:'image',p:{blob:blob.id}},{id:'first',k:'text',p:{text:'stage.png'}}])
+  output(['add','row','body',null,{id:'row',k:'text',p:{text:'old.mov'}}])
+  output(['set','row',{text:'',href:pathToFileURL(clip).href}])
+  await Bun.sleep(0)
+  const gallery=added().find(n=>n.p?.role==='omp.reads')
+  expect(gallery.c[0].c.map((n:any)=>n.p.path)).toEqual([clip])
+  expect(output(['add','player','body',null,{id:'player',k:'media',p:{path:clip}}])).toContain(JSON.stringify(['del',gallery.id]))
+  expect(output(['del','player'])).toContain(JSON.stringify(clip))
+  expect(output(['del','native'])).toContain(blob.id)
+  expect(output(['del','row'])).toContain(JSON.stringify(['del',gallery.id]))
+  output(['del','first'],['set','read',{href:pathToFileURL(audio).href}])
+  await Bun.sleep(0)
+  expect(added().find(n=>n.p?.role==='omp.reads.images').c[0].p.path).toBe(audio)
+  expect(loaded).toEqual([join(dir,'stage.png'),join(dir,'old.mov'),clip,audio])
+  expect(output(['set','read',{href:null}])).toContain('["del","orch.read.img.read"]')
+ })
+
+ test('skips streaming media when the host only supports images',async()=>{
+  const {main,added}=groupedRead(['image'])
+  main({target:'video.webm, audio.ogg'},[])
+  await Bun.sleep(0)
+  expect(added()).toEqual([])
+ })
+
+ test('a remaining native player only suppresses its own path after a grouped row is removed',async()=>{
+  const {dir,main,output,added}=groupedRead()
+  main({},[
+   {id:'one',k:'text',p:{text:'one.mp4'}},
+   {id:'two',k:'text',p:{text:'two.mp4'}},
+   {id:'player',k:'media',p:{path:'one.mp4'}},
+  ])
+  await Bun.sleep(0)
+  const remaining=join(dir,'two.mp4')
+  expect(added().find(n=>n.p?.role==='omp.reads').c[0].c.map((n:any)=>n.p.path)).toEqual([remaining])
+  expect(output(['del','one'])).toContain(JSON.stringify(remaining))
+ })
+
  test('does not duplicate Read image previews on native omp surfaces',async()=>{
   let calls=0
   const proxy=new TspProxy(
@@ -183,7 +291,7 @@ describe('TspProxy Read image previews',()=>{
   proxy.output(Buffer.from(apc('o',{id:'omp1',role:'omp.session'})))
   proxy.output(Buffer.from(apc('f',{sf:'omp1',s:1,ops:[
    ['add','main','omp1',null,{id:'main',k:'col',c:[
-    {id:'t1',k:'tool',p:{title:'Read',target:'/tmp/a.png',status:'done'}},
+    {id:'t1',k:'tool',p:{title:'Read',target:'a.png',status:'done'},c:[{id:'video',k:'text',p:{text:'clip.mp4'}}]},
    ]}],
   ]})))
   await Bun.sleep(15)

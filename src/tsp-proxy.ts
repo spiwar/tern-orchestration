@@ -21,7 +21,7 @@ import {workspaceDirectory} from './workspace'
 import {configureVisuals} from './visual-guidance'
 import {configureCustomSteeringBridge} from './steering-bridge'
 import {widgetNode,type WidgetSpec} from './widget-nodes'
-import {ReadGallery,extractReadImagePath,loadReadImagePreview,tspBlob,type ImageBlob,type LoadedReadImage} from './read-image-preview'
+import {ReadGallery,extractReadMediaPaths,loadReadImagePreview,tspBlob,type ImageBlob,type LoadedReadImage} from './read-image-preview'
 import {CLIPBOARD_OSC,ComposerImageBridge} from './composer-image-bridge'
 import {WorkerComposer,type ComposerEvents} from './worker-composer'
 import {WorkerQuestion} from './worker-questions'
@@ -140,7 +140,7 @@ function peekNode(w:TrayWorkerSnapshot,readOnly:boolean){
  return col('orch.tray.peek','omp.tray.peek',[
   row('orch.tray.peek.head','omp.tray.peek.head',[
    providerAvatar('orch.tray.peek.av',w.agent,w.name,w.status,'sm'),trayName('orch.tray.peek.name',w.name),
-   txt('orch.tray.peek.meta','omp.tray.peek.meta',modelLine(w)),trayTime('orch.tray.peek.time',w),
+   txt('orch.tray.peek.meta','omp.tray.peek.meta',modelLine(w),{wrap:'none'}),trayTime('orch.tray.peek.time',w),
    btn('orch.tray.peek.open','Open',`tray.open=${w.id}`),
    ...(readOnly?[]:[isLive(w.status)?btn('orch.tray.peek.stop','Stop',`tray.stop=${w.id}`):btn('orch.tray.peek.dismiss','Dismiss',`tray.dismiss=${w.id}`)]),
    btn('orch.tray.peek.close','Close','tray.peek=')
@@ -157,11 +157,11 @@ function peekNode(w:TrayWorkerSnapshot,readOnly:boolean){
 }
 function card(w:TrayWorkerSnapshot,readOnly:boolean){
  const head:ViewNode[]=[providerAvatar(`${w.id}.av`,w.agent,w.name,w.status),trayName(`${w.id}.name`,w.name),trayTime(`${w.id}.time`,w)]
- if(w.waiting)head.push(txt(w.id+'.waiting','omp.tray.name','Question'))
+ if(w.waiting)head.push(txt(w.id+'.waiting','omp.tray.name','Question',{wrap:'none'}))
  if(w.toolCount)head.push(row(`${w.id}.tools`,'omp.tray.tools',[txt(`${w.id}.tc`,'',`/${w.toolCount}`),{id:`${w.id}.gear`,k:'icon',p:{name:'gear'}}]))
  const {verb,rest}=splitToolVerb(w.doing??'')
  const spans=verb?[{t:rest?`${verb} `:verb,s:'strong'},...(rest?[{t:rest}]:[])]:undefined
- const c=[row(`${w.id}.head`,'omp.tray.head',head),txt(`${w.id}.doing`,'omp.tray.doing',oneLine(w.summary??w.task),{spans,wrap:'none'}),row(`${w.id}.meta`,'omp.tray.meta',[txt(`${w.id}.model`,'omp.tray.model',modelLine(w)),txt(`${w.id}.stats`,'omp.tray.stats',w.stats??'')])]
+ const c=[row(`${w.id}.head`,'omp.tray.head',head),txt(`${w.id}.doing`,'omp.tray.doing',oneLine(w.summary??w.task),{spans,wrap:'none'}),row(`${w.id}.meta`,'omp.tray.meta',[txt(`${w.id}.model`,'omp.tray.model',modelLine(w),{wrap:'none'}),txt(`${w.id}.stats`,'omp.tray.stats',w.stats??'',{wrap:'none'})])]
  if(w.status==='failed')c.push(txt(`${w.id}.why`,'omp.tray.why',w.error??'failed'),row(`${w.id}.acts`,'omp.tray.acts',[btn(`${w.id}.result`,'Result',`tray.thread=${w.id}`),...(!readOnly&&w.retryDispatchId?[btn(w.id+'.retry','Retry','tray.retry='+w.id)]:[])]))
  return{id:`orch.tray.${w.id}`,k:'col',p:{role:'omp.tray.card',item:'agent',ref:w.id,status:w.status,look:true},c}
 }
@@ -432,7 +432,7 @@ type ToolCandidate={id:string;parentId:string;kind:string;text:string;textId?:st
 type InlineAgent={toolNodeId:string|null;parentId:string;mounted?:ViewNode;ompTurnId?:string;before?:string|null;tail?:string}
 
 type WakePrompt={texts:Map<string,string>;receipts:ViewNode[];hidden:boolean}
-type TrackedNode={blob?:string;path?:string;id:string;parentId:string;k:string;role?:string;chatPart?:string;title?:string;intent?:string;target?:string;targetKind?:string;name?:string;status?:string;text:string;children:string[]}
+type TrackedNode={blob?:string;path?:string;href?:string;id:string;parentId:string;k:string;role?:string;chatPart?:string;title?:string;intent?:string;target?:string;targetKind?:string;name?:string;status?:string;text:string;children:string[]}
 type DockProps={role?:string|null;hidden?:boolean|null;quiet?:boolean|null;main?:boolean|null;peek?:string|null;focus?:number|null;hub?:boolean|null;text?:string|null;label?:string|null;spans?:unknown}
 type DockNode={parent:string;k:string;props:DockProps}
 type WorkerScreen={
@@ -872,13 +872,14 @@ export class TspProxy{
   }
   return turns
  }
- private trackMainTree(node:ViewNode,parentId:string,changedWakes:Set<string>,before?:string){
+ private trackMainTree(node:ViewNode,parentId:string,changedWakes:Set<string>,changedReads:Set<string>,before?:string){
   if(node.id.startsWith('orch.')||(parentId!=='main'&&!this.nodeParent.has(parentId)))return
   this.readPreviews.invalidate()
   this.nodeParent.set(node.id,parentId)
   const p=node.p??{}
   this.mainNodes.set(node.id,{
    id:node.id,parentId,k:node.k,blob:p.blob,path:p.path,
+   href:typeof p.href==='string'?p.href:undefined,
    role:typeof p.role==='string'?p.role:undefined,
    chatPart:typeof p.chatPart==='string'?p.chatPart:undefined,
    title:typeof p.title==='string'?p.title:undefined,
@@ -909,8 +910,8 @@ export class TspProxy{
   }
   if(node.p)this.trackToolProps(node.id,node.p)
   this.observeMainTodoNode(node)
-  this.observeReadImageTool(node.id)
-  for(const child of node.c??[])this.trackMainTree(child,node.id,changedWakes)
+  if(node.k==='tool'&&this.surfaceKind==='acp')changedReads.add(node.id)
+  for(const child of node.c??[])this.trackMainTree(child,node.id,changedWakes,changedReads)
  }
  private forgetMainTree(id:string,ops:any[],changedWakes:Set<string>,evicted=false){
   if(id==='main'){this.workerChat=[];this.workerViewIds=[];this.mountedWidgets.clear()}
@@ -1219,7 +1220,13 @@ export class TspProxy{
   screen.todo=node
  }
  private trackChildOps(ops:any[]){
-  const hide=new Set<string>(),changedWakes=new Set<string>()
+  const hide=new Set<string>(),changedWakes=new Set<string>(),changedReads=new Set<string>()
+  const markRead=(id?:string)=>{
+   if(this.surfaceKind!=='acp')return
+   for(let node=id&&this.mainNodes.get(id);node;node=this.mainNodes.get(node.parentId)){
+    if(node.k==='tool'){changedReads.add(node.id);break}
+   }
+  }
   const add=(id:string,node:ViewNode|undefined,before?:string)=>{
    if(id.startsWith('orch.'))return
    this.orderMainChild(id,before)
@@ -1244,13 +1251,15 @@ export class TspProxy{
      this.forgetMainTree('main',ops,changedWakes)
      this.mainChildIds.clear();this.hiddenMainIds.clear()
      this.mainSeen=true
-     for(const child of node?.c??[]){add(child.id,child);this.trackMainTree(child,'main',changedWakes)}
+     for(const child of node?.c??[]){add(child.id,child);this.trackMainTree(child,'main',changedWakes,changedReads)}
      if(this.viewingWorkerId)this.workerDirty(this.viewingWorkerId)
     }else if(parent==='main')add(id,node,value)
-    if(node)this.trackMainTree(node,parent,changedWakes,value)
+    if(node)this.trackMainTree(node,parent,changedWakes,changedReads,value)
+    markRead(parent)
     if(id==='dock')this.resetDock()
     if(node)this.trackDockTree(node,parent,value)
    }else if(op==='del'){
+    markRead(previousParent)
     if(id==='main'){this.wakePrompts.clear();changedWakes.clear()}
     if(id==='main'||this.nodeParent.has(id))this.forgetMainTree(id,ops,changedWakes)
     this.mainChildIds.delete(id);this.hiddenMainIds.delete(id);hide.delete(id)
@@ -1258,6 +1267,8 @@ export class TspProxy{
     if(id==='dock')this.resetDock()
     else this.forgetDockTree(id)
    }else if(op==='move'){
+    markRead(previousParent)
+    markRead(parent)
     const dockNode=this.dockNodes.get(id)
     if(dockNode){
      if(dockNode.parent===this.nativeTrayId||parent===this.nativeTrayId)this.nativeTrayOrderDirty=true
@@ -1339,6 +1350,7 @@ export class TspProxy{
      if(tracked.k==='image'||tracked.k==='media'||'status'in parent||'role'in parent||'chatPart'in parent)this.readPreviews.invalidate()
      if('blob'in parent)tracked.blob=parent.blob
      if('path'in parent)tracked.path=parent.path
+     if('href'in parent)tracked.href=typeof parent.href==='string'?parent.href:undefined
      if('title'in parent)tracked.title=typeof parent.title==='string'?parent.title:undefined
      if('intent'in parent)tracked.intent=typeof parent.intent==='string'?parent.intent:undefined
      if('target'in parent)tracked.target=typeof parent.target==='string'?parent.target:undefined
@@ -1348,7 +1360,7 @@ export class TspProxy{
      if(typeof parent.role==='string')tracked.role=parent.role
      if(typeof parent.chatPart==='string')tracked.chatPart=parent.chatPart
      this.observeMainTodoProps(id,parent)
-     if(tracked.k==='tool'&&('title'in parent||'target'in parent||'name'in parent))this.observeReadImageTool(id)
+     if('title'in parent||'target'in parent||'name'in parent||'href'in parent||'path'in parent||'text'in parent||'lines'in parent||'role'in parent)markRead(id)
     }
     const candidate=this.toolCandidates.get(id)
     if(candidate&&this.surfaceKind==='omp'){
@@ -1363,6 +1375,7 @@ export class TspProxy{
     const tracked=this.mainNodes.get(id)
     if(tracked){
      tracked.text=parent==='append'?tracked.text+value:value
+     markRead(id)
      this.observeMainTodoText(id)
     }
     this.trackToolText(id,value,parent==='append'?'append':'replace')
@@ -1374,6 +1387,7 @@ export class TspProxy{
     const tracked=this.mainNodes.get(id)
     if(tracked){
      tracked.text=splice(tracked.text)
+     markRead(id)
      this.observeMainTodoText(id)
      this.trackToolText(id,tracked.text,'replace')
      this.trackWakeText(id,tracked.text,changedWakes)
@@ -1382,6 +1396,7 @@ export class TspProxy{
    if(this.surfaceKind==='acp')this.toolDisplayHeads.normalize(operation,ops,previousParent)
    if(this.mainChildIds.has(id)&&this.toolCandidates.get(id)?.hidden)this.hiddenMainIds.add(id)
   }
+  for(const id of changedReads)this.observeReadImageTool(id)
   this.discoverDock(hide,ops)
   for(const id of hide)if(this.viewingWorkerId||this.wakePrompts.get(id)?.receipts.length)ops.push(['set',id,{hidden:true}])
   this.wakeReceiptOps(ops,changedWakes)
@@ -1559,9 +1574,9 @@ export class TspProxy{
   if(this.surfaceKind!=='acp')return
   const tracked=this.mainNodes.get(id)
   if(tracked?.k!=='tool')return
-  const path=extractReadImagePath(tracked,this.currentCwd)
-  this.readPreviews.observe(id,path,this.events.loadReadImage??loadReadImagePreview,loaded=>{
-   if(loaded.kind==='blob')this.publishBlob(loaded,loaded.cachedInBlobDir)
+  const paths=extractReadMediaPaths(tracked,this.currentCwd,this.mainNodes)
+  this.readPreviews.observe(id,paths,this.events.loadReadImage??loadReadImagePreview,loaded=>{
+   if(loaded?.kind==='blob')this.publishBlob(loaded,loaded.cachedInBlobDir)
    this.flushDecorations()
   })
  }

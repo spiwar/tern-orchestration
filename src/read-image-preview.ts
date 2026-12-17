@@ -2,6 +2,7 @@ import {createHash} from 'node:crypto'
 import {existsSync} from 'node:fs'
 import {open,readFile,rename,stat,unlink,writeFile} from 'node:fs/promises'
 import {basename,extname,isAbsolute,join,resolve} from 'node:path'
+import {fileURLToPath} from 'node:url'
 
 const ST='\x1b\\'
 export const MAX_BLOB_BYTES=16*1024*1024
@@ -14,8 +15,9 @@ const IMAGE_MIMES:Record<string,string>={
  '.gif':'image/gif',
  '.webp':'image/webp',
 }
-const READ_IMAGE_VERB=/^(?:read|view|open|inspect)(?:[\s_-]+(?:file|image|media))?$/i
-const READ_IMAGE_PREFIX=/^(?:read|view|open|inspect)(?:\s+(?:file|image|media))?\s+(.+)$/i
+const STREAM_MEDIA=/\.(?:mp4|webm|mov|mkv|avi|m4v|mp3|wav|ogg|m4a|flac|aac)$/i
+const READ_VERB=/^(?:read|view|open|inspect)(?:[\s_-]+(?:file|image|media|video|audio))?$/i
+const READ_PREFIX=/^(?:read|view|open|inspect)(?:\s+(?:file|image|media|video|audio))?\s+(.+)$/i
 
 let tmpCounter=0
 
@@ -101,31 +103,56 @@ function unquotePath(raw:string){
 
 function normalizeCandidatePath(raw:string,cwd?:string){
  let candidate=unquotePath(raw)
- if(!candidate)return undefined
+ if(!candidate||/[\r\n]/.test(candidate))return undefined
  if(/^file:\/\//i.test(candidate)){
   try{
    const url=new URL(candidate)
-   let pathname=decodeURIComponent(url.pathname)
-   if(process.platform==='win32'&&/^\/[A-Za-z]:(?:\/|$)/.test(pathname))pathname=pathname.slice(1)
-   candidate=pathname
+   if(url.hostname)return undefined
+   candidate=fileURLToPath(url)
   }catch{return undefined}
- }
- if(!imageMimeForPath(candidate))return undefined
+ }else if(/^\w+:\/\//.test(candidate))return undefined
+ if(!imageMimeForPath(candidate)&&!STREAM_MEDIA.test(candidate))return undefined
  return isAbsolute(candidate)||/^[A-Za-z]:[\\/]/.test(candidate)?candidate:resolve(cwd??process.cwd(),candidate)
 }
 
-export function extractReadImagePath(props:{title?:string;target?:string;name?:string},cwd?:string){
+type ReadProps={title?:string;target?:string;name?:string;href?:string;children?:string[]}
+
+export function extractReadMediaPaths(props:ReadProps,cwd?:string,nodes?:Map<string,ReadNode>){
  const title=props.title?.trim()??''
- const name=props.name?.trim()??''
- const target=props.target?.trim()??''
- if(target&&(READ_IMAGE_VERB.test(title)||READ_IMAGE_VERB.test(name))){
-  return normalizeCandidatePath(target,cwd)
+ const match=title.match(READ_PREFIX)
+ if(!match&&!READ_VERB.test(title)&&!READ_VERB.test(props.name?.trim()??''))return []
+ const paths=new Map<string,string>(),short=new Set<string>(),names=new Set<string>()
+ const add=(raw?:string)=>{
+  if(typeof raw!=='string')return
+  const path=normalizeCandidatePath(raw,cwd)
+  if(!path)return
+  const key=pathKey(path)
+  if(unquotePath(raw)!==basename(path)){
+   short.delete(key)
+   names.add(basename(key))
+  }else if(!paths.has(key))short.add(key)
+  paths.set(key,path)
  }
- if(title){
-  const match=title.match(READ_IMAGE_PREFIX)
-  if(match?.[1])return normalizeCandidatePath(match[1],cwd)
+ add(props.href)
+ for(const source of [props.target,match?.[1]??title]){
+  for(const part of source?.split(/(?<=\.\w{1,8}["']?)\s*,\s*/)??[])add(part)
  }
- return undefined
+ const visit=(id:string)=>{
+  const child=nodes?.get(id)
+  if(!child||child.k==='tool'||child.k==='image'||child.k==='media')return
+  if(child.role==='omp.tool.file'||child.k==='text'){
+   add(child.href)
+   add(child.path)
+   add(child.text)
+  }
+  child.children.forEach(visit)
+ }
+ props.children?.forEach(visit)
+ return [...paths].filter(([key])=>!short.has(key)||!names.has(basename(key))).map(([,path])=>path)
+}
+
+export function extractReadImagePath(props:ReadProps,cwd?:string){
+ return extractReadMediaPaths(props,cwd).find(path=>imageMimeForPath(path))
 }
 
 export function imageBlob(bytes:Uint8Array,mime:string,dims=parseImageDimensions(bytes,mime)):ImageBlob|undefined{
@@ -150,11 +177,13 @@ export async function stageImageBlob({id,bytes}:ImageBlob,blobDir=process.env.TE
 
 export async function loadReadImagePreview(path:string,blobDir=process.env.TERN_BLOB_DIR):Promise<LoadedReadImage|undefined>{
  const mime=imageMimeForPath(path)
- if(!mime)return undefined
+ if(!mime&&!STREAM_MEDIA.test(path))return undefined
  let info
  try{info=await stat(path)}catch{return undefined}
- if(!info.isFile()||info.size<=0||info.size>MAX_MEDIA_BYTES)return undefined
+ if(!info.isFile()||info.size<=0)return undefined
  const name=basename(path)
+ if(!mime)return {kind:'media',path,name}
+ if(info.size>MAX_MEDIA_BYTES)return undefined
  if(info.size>MAX_BLOB_BYTES){
   const fh=await open(path,'r')
   try{
@@ -192,9 +221,9 @@ export function tspBlob(bytes:Uint8Array,mime:string,limit=65_536,chunkId?:strin
  return out
 }
 
-type ReadNode={id:string;parentId:string;k:string;role?:string;chatPart?:string;blob?:string;path?:string;title?:string;status?:string;children:string[]}
+type ReadNode=ReadProps&{id:string;parentId:string;k:string;role?:string;chatPart?:string;blob?:string;path?:string;text?:string;status?:string;children:string[]}
 type PreviewNode={id:string;k:string;p?:Record<string,any>;c?:PreviewNode[]}
-type ReadEntry={path:string;loaded?:LoadedReadImage;pending:Promise<LoadedReadImage|undefined>}
+type ReadEntry={loaded?:LoadedReadImage}
 type Gallery={parent:string;before:string|null;node:PreviewNode}
 const pathKey=(path:string)=>process.platform==='win32'?resolve(path).toLowerCase():resolve(path)
 
@@ -215,28 +244,42 @@ function previewItem(id:string,loaded:LoadedReadImage,kinds?:Set<string>):Previe
 }
 
 export class ReadGallery{
- private entries=new Map<string,ReadEntry>()
+ private entries=new Map<string,Map<string,ReadEntry>>()
+ private pending=new Map<string,Promise<LoadedReadImage|undefined>>()
  private mounted=new Map<string,Gallery>()
  private dirty=true
  private hidden=false
  invalidate(){this.dirty=true}
- observe(id:string,path:string|undefined,load:typeof loadReadImagePreview,ready:(image:LoadedReadImage)=>void){
+ observe(id:string,paths:string[],load:typeof loadReadImagePreview,ready:(image?:LoadedReadImage)=>void){
+  const previous=this.entries.get(id)
+  if(!previous&&!paths.length)return
   this.invalidate()
-  if(!path){this.entries.delete(id);return}
-  if(this.entries.get(id)?.path===path)return
-  const shared=[...this.entries.values()].find(e=>!e.loaded&&e.path===path)
-  const entry:ReadEntry={path,pending:shared?.pending??load(path)}
-  this.entries.set(id,entry)
-  void entry.pending.then(loaded=>{
-   if(this.entries.get(id)!==entry)return
-   if(!loaded){this.entries.delete(id);return}
-   this.invalidate()
-   entry.loaded=loaded
-   ready(loaded)
-  }).catch(()=>{if(this.entries.get(id)===entry)this.entries.delete(id)})
+  if(!paths.length){this.entries.delete(id);return}
+  const next=new Map<string,ReadEntry>()
+  for(const path of paths){
+   const key=pathKey(path),existing=previous?.get(key)
+   if(existing){next.set(key,existing);continue}
+   const pending=this.pending.get(key)??load(path).catch(()=>undefined)
+   this.pending.set(key,pending)
+   const entry:ReadEntry={}
+   next.set(key,entry)
+   void pending.then(loaded=>{
+    if(this.pending.get(key)===pending)this.pending.delete(key)
+    const group=this.entries.get(id)
+    if(group?.get(key)!==entry)return
+    if(!loaded){
+     group.delete(key)
+     if(!group.size)this.entries.delete(id)
+    }
+    this.invalidate()
+    entry.loaded=loaded
+    ready(loaded)
+   })
+  }
+  this.entries.set(id,next)
  }
  blob(id:string){
-  for(const {loaded} of this.entries.values())if(loaded?.kind==='blob'&&loaded.id===id)return loaded
+  for(const group of this.entries.values())for(const {loaded} of group.values())if(loaded?.kind==='blob'&&loaded.id===id)return loaded
  }
  forget(removed:Set<string>){
   this.invalidate()
@@ -245,6 +288,7 @@ export class ReadGallery{
  }
  reset(){
   this.entries.clear()
+  this.pending.clear()
   const ops=[...this.mounted.keys()].map(id=>['del',id])
   this.mounted.clear()
   return ops
@@ -263,14 +307,17 @@ export class ReadGallery{
    let bucket=groups.get(group)
    if(!bucket)groups.set(group,bucket={tools:[],native:new Set()})
    if(node.k==='image'||node.k==='media'){
-    if(owner)bucket.native.add(pathKey(owner))
     if(node.blob)bucket.native.add(node.blob)
-    const source=node.path??node.title
-    const path=typeof source==='string'&&normalizeCandidatePath(source,cwd)
-    if(path)bucket.native.add(pathKey(path))
+    let key=owner
+    for(const source of [node.path,node.href,node.title]){
+     const path=typeof source==='string'&&normalizeCandidatePath(source,cwd)
+     if(path){key=pathKey(path);break}
+    }
+    if(key)bucket.native.add(key)
    }
-   if(this.entries.has(id)&&!['error','failed','cancelled'].includes(node.status??''))bucket.tools.push(node)
-   const source=this.entries.get(id)?.path??owner
+   const entries=this.entries.get(id)
+   if(entries&&!['error','failed','cancelled'].includes(node.status??''))bucket.tools.push(node)
+   const source=entries?.size===1?entries.keys().next().value:node.k==='tool'?undefined:owner
    for(const child of node.children)visit(child,group,source)
   }
   for(const id of roots){
@@ -282,16 +329,17 @@ export class ReadGallery{
   for(const [scope,{tools,native}] of groups){
    const items:PreviewNode[]=[],files:PreviewNode[]=[],seen=new Set<string>()
    for(const tool of tools){
-    const image=this.entries.get(tool.id)?.loaded
-    if(!image)continue
-    const key=pathKey(image.path)
-    if(native.has(key)||seen.has(key)||image.kind==='blob'&&native.has(image.id))continue
-    const id='orch.read.img.'+tool.id
-    const item=previewItem(id,image,kinds)
-    if(!item)continue
-    seen.add(key)
-    items.push(item)
-    files.push({id:id+'.file',k:'text',p:{text:image.name,title:image.path,path:image.path,truncate:'middle'}})
+    let index=0
+    for(const [key,{loaded:image}] of this.entries.get(tool.id)!){
+     const id=index?'orch.read.item.'+index+'.'+tool.id:'orch.read.img.'+tool.id
+     index++
+     if(!image||native.has(key)||seen.has(key)||image.kind==='blob'&&native.has(image.id))continue
+     const item=previewItem(id,image,kinds)
+     if(!item)continue
+     seen.add(key)
+     items.push(item)
+     files.push({id:id+'.file',k:'text',p:{text:image.name,title:image.path,path:image.path,truncate:'middle'}})
+    }
    }
    if(!items.length)continue
    const anchor=tools[0],parent=anchor.parentId
@@ -300,8 +348,8 @@ export class ReadGallery{
    const id='orch.read.img.'+anchor.id
    const images={id,k:'row',p:{role:'omp.reads.images',wrap:true,hidden},c:items}
    const root=nodes.get(scope)
-   const standalone=tools.length===1&&!root?.role&&!root?.chatPart
-   const node=standalone?images:{id:id+'.gallery',k:'col',p:{role:'omp.reads',hidden},c:[
+   const standalone=tools.length===1&&this.entries.get(anchor.id)?.size===1&&!root?.role&&!root?.chatPart
+   const node=standalone?images:{id:id+'.gallery',k:'col',p:{role:'omp.reads',chatPart:'reply',hidden},c:[
     images,{id:id+'.files',k:'row',p:{role:'omp.reads.files',wrap:true},c:files},
    ]}
    next.set(node.id,{node,parent,before})

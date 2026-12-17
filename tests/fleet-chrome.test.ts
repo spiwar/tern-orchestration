@@ -387,5 +387,10 @@ test('Jobs strip uses Tern native tree roles, anchors directly after omp.hud.act
  const list=peek.c.find((n:any)=>n.p.role==='omp.tray.done')!
  expect(list.c.filter((n:any)=>n.p.role==='omp.tray.done.item')).toHaveLength(8)
  expect(list.c[0].c[0].p).toEqual({role:'omp.tray.dot',text:''})
+ expect(list.c[0].c.slice(1).map((n:any)=>n.p.wrap)).toEqual(['none','none','none'])
  expect(list.c.at(-1).p).toEqual({role:'omp.tray.done.more',text:'+2 more'})
+ const sub={...worker('w_sub','running'),jobs:[job({id:'sub-j1',label:'Worker shell'})]}
+ const subOnly=setup([sub])
+ subOnly.p.input(event({ev:'features',features:['dock','jobs']}))
+ expect(subOnly.ops().some(op=>op[1]==='orch.hud.jobs')).toBe(false)
 })

@@ -47,17 +47,17 @@ export function doneGroup(workers:TrayWorkerSnapshot[],peek:string|null){
  const individual=workers.filter(w=>!settled.includes(w))
  const id='orch.tray.done',name=settled.length+' settled'
  const card=col(id,'omp.tray.card',[
-  row(id+'.head','omp.tray.head',[txt(id+'.name','omp.tray.name',name)]),
-  txt(id+'.summary','omp.tray.doing',settled.slice(0,2).map(w=>w.name).join(', ')+(settled.length>2?' +'+(settled.length-2):''))
+  row(id+'.head','omp.tray.head',[txt(id+'.name','omp.tray.name',name,{wrap:'none'})]),
+  txt(id+'.summary','omp.tray.doing',settled.slice(0,2).map(w=>w.name).join(', ')+(settled.length>2?' +'+(settled.length-2):''),{wrap:'none'})
  ],{item:'done',ref:doneRef,count:settled.length,status:'done',look:true,aria:name})
  const detail=peek===doneRef?col('orch.tray.peek','omp.tray.peek',[
-  row(id+'.heading','omp.tray.peek.head',[txt(id+'.title','omp.tray.name',name),btn(id+'.close','Close','tray.peek=')]),
+  row(id+'.heading','omp.tray.peek.head',[txt(id+'.title','omp.tray.name',name,{wrap:'none'}),btn(id+'.close','Close','tray.peek=')]),
   col(id+'.list','omp.tray.done',[
    ...settled.slice(0,doneLimit).map(w=>{
     const key=id+'.'+w.id
     return row(key,'omp.tray.done.item',[
-     txt(key+'.dot','omp.tray.dot',''),txt(key+'.name','omp.tray.name',w.name),
-     txt(key+'.line','omp.tray.line',oneLine(w.summary??w.task)),txt(key+'.meta','omp.tray.meta',modelLine(w))
+     txt(key+'.dot','omp.tray.dot',''),txt(key+'.name','omp.tray.name',oneLine(w.name),{wrap:'none'}),
+     txt(key+'.line','omp.tray.line',oneLine(w.summary??w.task),{wrap:'none'}),txt(key+'.meta','omp.tray.meta',modelLine(w),{wrap:'none'})
     ],{ref:w.id,status:w.status,actions:{click:'tray.open='+w.id}})
    }),
    ...(settled.length>doneLimit?[txt(id+'.more','omp.tray.done.more','+'+(settled.length-doneLimit)+' more')]:[])
@@ -136,7 +136,7 @@ export function tapeNode(workers:TrayWorkerSnapshot[],jobs=fleetJobs(workers),fo
 }
 
 export function jobsStrip(jobs:FleetJob[],enabled:boolean){
- const active=jobs.filter(j=>j.endedAt==null)
+ const active=jobs.filter(j=>j.endedAt==null&&!j.owner)
  if(!enabled||!active.length)return
  const rows=active.slice(0,3).map(j=>{
   const id='orch.job.'+j.ref,progress=parseJobProgress(j.output)
