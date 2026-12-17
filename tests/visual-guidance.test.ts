@@ -48,7 +48,7 @@ test('adapter shims bypass unrelated commands and provider login/version invocat
 })
 
 test('opt-out does not intercept provider executables, and native omp stays untouched',()=>{
- const original={PATH:'test',COPILOT_CUSTOM_INSTRUCTIONS_DIRS:'existing',TERN_ORCH_VISUALS:'0'}
+ const original={PATH:process.env.PATH,COPILOT_CUSTOM_INSTRUCTIONS_DIRS:'existing',TERN_ORCH_VISUALS:'0',TERN_ORCH_STEERING_BRIDGE:'0',TERN_ORCH_AUTO_APPROVE_MCP:'0',TERN_ORCH_REMEMBER_MODE:'0'}
  for(const provider of ['codex','claude','agy','copilot','devin','zcode','custom']){
   const env:NodeJS.ProcessEnv={...original}
   configureVisuals(env,provider,shims)
@@ -57,6 +57,18 @@ test('opt-out does not intercept provider executables, and native omp stays unto
  const native={...original,TERN_ORCH_VISUALS:'1'}
  configureVisuals(native,'omp',shims)
  expect(native).toEqual({...original,TERN_ORCH_VISUALS:'1'})
+})
+
+test('native adapters still route through the gateway with visuals and steering disabled',()=>{
+ for(const feature of ['TERN_ORCH_AUTO_APPROVE_MCP','TERN_ORCH_REMEMBER_MODE']){
+  const env:NodeJS.ProcessEnv={PATH:process.env.PATH,TERN_ORCH_VISUALS:'0',TERN_ORCH_STEERING_BRIDGE:'0',TERN_ORCH_AUTO_APPROVE_MCP:'0',TERN_ORCH_REMEMBER_MODE:'0',[feature]:'1'}
+  configureVisuals(env,'codex',shims)
+  expect(env.TERN_ORCH_VISUAL_AGENT).toBe('codex')
+  expect(env.TERN_ORCH_VISUAL_HINT).toBe('0')
+ }
+ const nativeDisabled:NodeJS.ProcessEnv={PATH:process.env.PATH,TERN_ORCH_VISUALS:'0',TERN_ORCH_AUTO_APPROVE_MCP:'0',TERN_ORCH_REMEMBER_MODE:'0'}
+ configureVisuals(nativeDisabled,'codex',shims)
+ expect(nativeDisabled.TERN_ORCH_VISUAL_AGENT).toBeUndefined()
 })
 
 test('native launcher forwards Node normally but supplies visual guidance to the installed adapter path',async()=>{

@@ -1,28 +1,14 @@
 import {runAcpGateway,type AcpGatewayRunOptions,type AcpMiddleware,type AcpMiddlewareContext} from './acp-gateway'
-import {configOptions,modeName,selectChoices,type AcpSessionConfig} from './agent-catalog'
+import {configOptions,type AcpSessionConfig} from './agent-catalog'
+import {modes,sessionModes} from './copilot-modes'
+import {modePersistenceMiddleware} from './mode-persistence'
+import {orchMcpAutoApproveMiddleware} from './orch-mcp-approve'
 import {visualMiddleware} from './visual-bridge'
 import {steeringBridgeMiddleware} from './steering-bridge'
 import {visualGuidance} from './visual-guidance'
 
-const modes=[
- {id:'copilot:ask',name:'Ask for approval',permission:'off'},
- {id:'copilot:auto',name:'Auto',permission:'auto'},
- {id:'copilot:full-access',name:'Full access',permission:'on'},
-] as const
 type Json=Record<string,any>
 export type CopilotModeState=AcpSessionConfig
-
-function sessionModes(state:CopilotModeState){
- const mode=configOptions(state,'mode')[0]
- const permissions=configOptions(state,'permissions').find(option=>option.id==='allow_all')
- if(!permissions||!modes.every(({permission})=>selectChoices(permissions).some(choice=>choice.value===permission)))return
- const isAgent=(id:string)=>modeName(id)==='agent'
- const configAgent=mode&&selectChoices(mode).find(choice=>isAgent(choice.value))?.value
- const agent=configAgent??state.modes?.availableModes?.find(choice=>isAgent(choice.id))?.id
- if(!agent)return
- const current=modes.find(item=>item.permission===(permissions.currentValue??permissions.value))??modes[0]
- return {modeId:configAgent?mode?.id:undefined,permissionsId:permissions.id,agent,current:current.id}
-}
 
 function updateState(previous:CopilotModeState,update:CopilotModeState){
  const options=new Map((previous.configOptions??[]).map(option=>[option.id,option]))
@@ -83,7 +69,7 @@ export function translateCopilotModeRequest(message:Json,state:CopilotModeState=
 const sessionIdOf=(message:Json)=>typeof message.params?.sessionId==='string'?message.params.sessionId:undefined
 const sessionOpenMethods=new Set(['session/new','session/load','session/resume','session/fork'])
 
-export function copilotModeMiddleware():AcpMiddleware{
+export function copilotModeMiddleware(onModeSaved?:(modeId:string)=>void):AcpMiddleware{
  const sessions=new Map<string,CopilotModeState>()
  const changing=new Map<string,Promise<void>>()
  const updateMode=async(message:Json,sessionId:string,context:AcpMiddlewareContext)=>{
@@ -114,6 +100,7 @@ export function copilotModeMiddleware():AcpMiddleware{
   const active=sessionModes(state)
   const result=active?transformCopilotResponse({...final.result,configOptions:state.configOptions},state).result:final.result
   if(active){
+   onModeSaved?.(active.current)
    context.sendToClient({jsonrpc:'2.0',method:'session/update',params:{sessionId,update:{sessionUpdate:'config_option_update',configOptions:result.configOptions}}})
    context.sendToClient({jsonrpc:'2.0',method:'session/update',params:{sessionId,update:{sessionUpdate:'current_mode_update',currentModeId:active.current}}})
   }
@@ -162,9 +149,12 @@ export interface CopilotBridgeOptions extends AcpGatewayRunOptions{
 export async function runCopilotAcpBridge(command:string[],opts:CopilotBridgeOptions={}){
  const env:NodeJS.ProcessEnv={...process.env,...opts.env,TERN_ORCH_COPILOT_BRIDGED:'1'}
  const guidance=opts.visuals===false||env.TERN_ORCH_VISUALS==='0'?'':(opts.visualGuidance??visualGuidance())
+ const persistence=modePersistenceMiddleware('copilot',{env})
  const middleware:AcpMiddleware[]=[
   ...(guidance?[visualMiddleware('copilot',guidance)]:[]),
-  copilotModeMiddleware(),
+  orchMcpAutoApproveMiddleware('copilot',{enabled:env.TERN_ORCH_AUTO_APPROVE_MCP!=='0'}),
+  persistence,
+  copilotModeMiddleware(persistence.saveMode),
   steeringBridgeMiddleware('copilot'),
   ...(opts.middleware??[]),
  ]

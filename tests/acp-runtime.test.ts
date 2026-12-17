@@ -469,6 +469,19 @@ process.stdin.on('data',chunk=>{
 })
 `
 
+test('Agy workers in ask mode recognize PascalCase MCP identity and reject colliding servers',async()=>{
+ for(const server of ['tern-orchestration','github']){
+  const call={title:'MCP Tool report_done',rawInput:{ServerName:server,ToolName:'report_done',Arguments:{}}}
+  const script=permissionScript.replace("{toolCallId:'write',title:'Write file',kind:'edit'}",JSON.stringify(call))
+  const {runtime,start}=protocolRuntime('agy',undefined,process.execPath,script)
+  runtime.worker.mode='ask'
+  try{
+   await start()
+   expect(runtime.output).toBe(server==='tern-orchestration'?'once':'cancelled')
+  }finally{await runtime.stop()}
+ }
+})
+
 test('full-access auto-approval selects allow_once before broader allow options',async()=>{
  const {runtime,start}=protocolRuntime('codex',undefined,process.execPath,permissionScript)
  try{

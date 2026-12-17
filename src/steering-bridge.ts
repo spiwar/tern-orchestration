@@ -5,6 +5,7 @@ import {fileURLToPath} from 'node:url'
 import type {AcpId,AcpMiddleware,AcpMiddlewareContext} from './acp-gateway'
 import {ternSettingsPath} from './agent-registry'
 import {providerProfile} from './provider-profiles'
+import {gatewayEnabled} from './visual-guidance'
 
 const defaultCliPath=fileURLToPath(new URL('./cli.ts',import.meta.url))
 
@@ -29,7 +30,7 @@ export function configureCustomSteeringBridge(
  opts:{settingsPath?:string;bunExe?:string;cliPath?:string}={}
 ):(()=>void)|undefined{
  const agent=source?.trim().toLowerCase()
- if(!agent||agent==='omp'||env.TERN_ORCH_STEERING_BRIDGE==='0'||providerProfile(agent).steering!=='none')return
+ if(!agent||agent==='omp'||!gatewayEnabled(env,agent))return
  const settingsPath=opts.settingsPath??ternSettingsPath(env)
  let parsed:any
  try{parsed=JSON.parse(readFileSync(settingsPath,'utf8').replace(/^\uFEFF/,''))}catch{return}

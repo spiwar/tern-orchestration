@@ -204,13 +204,14 @@ export interface AcpMiddlewareContext{
 export interface AcpMiddleware{
  onInitializeResult?(result:AcpMessage,context:AcpMiddlewareContext):Maybe<AcpMessage|undefined|void>
  onClientRequest?(message:AcpMessage,context:AcpMiddlewareContext):Maybe<AcpHookResult|AcpOptionalTransform>
+ onAgentRequest?(message:AcpMessage,context:AcpMiddlewareContext):Maybe<AcpHookResult>
  onAgentResponse?(message:AcpMessage,context:AcpMiddlewareContext):Maybe<AcpHookResult>
  onAgentResponseForwarded?(request:PendingAcpRequest,context:AcpMiddlewareContext):void
  onAgentNotification?(message:AcpMessage,context:AcpMiddlewareContext):Maybe<AcpHookResult>
  onCancel?(message:AcpMessage,context:AcpMiddlewareContext):Maybe<AcpHookResult>
  onClose?():void
 }
-type MessageHook='onAgentResponse'|'onAgentNotification'|'onCancel'
+type MessageHook='onAgentRequest'|'onAgentResponse'|'onAgentNotification'|'onCancel'
 
 export const optionalTransform=(message:AcpMessage,retryWhen?:(error:any)=>boolean):AcpOptionalTransform=>({optional:true,message,retryWhen})
 const rejectedTransform=(error:any)=>error?.code===-32601||error?.code===-32602
@@ -264,8 +265,12 @@ export class AcpGateway{
    for(const entry of entries)entry.settle?.({jsonrpc:'2.0',id:entry.id,error:{code:-32603,message:reason}})
   }
  }
- private writeForwarded(direction:AcpDirection,value:AcpMessage|AcpFrame,context:AcpMiddlewareContext){
-  this.out[direction](value)
+ private writeForwarded(direction:AcpDirection,hook:MessageHook,out:AcpMessage,message:AcpMessage,frame:AcpFrame,context:AcpMiddlewareContext){
+  if(hook==='onAgentRequest'){
+   if(this.closedReason!==undefined)return
+   this.router.track('toClient',out)
+  }
+  this.out[direction](out===message?frame:out)
   if(context.request)for(const middleware of this.middleware)middleware.onAgentResponseForwarded?.(context.request,context)
  }
  private async forwardAsync(direction:AcpDirection,hook:MessageHook,message:AcpMessage,frame:AcpFrame,context:AcpMiddlewareContext,startIndex:number,current:AcpMessage,pending:PromiseLike<any>,preparing=false){
@@ -281,7 +286,7 @@ export class AcpGateway{
     if(isObject(next))out=next
    }
   }catch{out=message}
-  this.writeForwarded(direction,out===message?frame:out,context)
+  this.writeForwarded(direction,hook,out,message,frame,context)
  }
  private forward(direction:AcpDirection,hook:MessageHook,message:AcpMessage,frame:AcpFrame,context:AcpMiddlewareContext,prepare?:(message:AcpMessage)=>Maybe<AcpMessage>):Promise<void>{
   let out=message
@@ -298,7 +303,7 @@ export class AcpGateway{
     if(isObject(next))out=next
    }
   }catch{out=message}
-  this.writeForwarded(direction,out===message?frame:out,context)
+  this.writeForwarded(direction,hook,out,message,frame,context)
   return Promise.resolve()
  }
  private initializeResult(message:AcpMessage,context:AcpMiddlewareContext):Maybe<AcpMessage>{
@@ -376,14 +381,17 @@ export class AcpGateway{
   this.finishClientRequest(message,frame,current,optional)
   return Promise.resolve()
  }
- fromAgent(frame:AcpFrame):Promise<void>{
+ fromAgent(frame:AcpFrame,previous?:Promise<void>):Promise<void>{
   const message=parse(frame)
-  if(!message){this.out.toClient(frame);return Promise.resolve()}
-  if(isRequest(message)){
-   this.router.track('toClient',message)
-   this.out.toClient(frame)
-   return Promise.resolve()
+  if(message&&isResponse(message)&&this.router.isInternal(message.id)){
+   this.router.complete('toAgent',message.id)?.settle?.(message)
+   return previous??Promise.resolve()
   }
+  return previous?previous.then(()=>this.routeAgent(frame,message)):this.routeAgent(frame,message)
+ }
+ private routeAgent(frame:AcpFrame,message:AcpMessage|undefined):Promise<void>{
+  if(!message){this.out.toClient(frame);return Promise.resolve()}
+  if(isRequest(message))return this.forward('toClient','onAgentRequest',message,frame,this.context())
   if(isCancel(message))return this.cancel('toClient',message,frame)
   if(!isResponse(message)){
    if(typeof message.method!=='string'){this.out.toClient(frame);return Promise.resolve()}
@@ -392,7 +400,7 @@ export class AcpGateway{
   }
   const entry=this.router.get('toAgent',message.id)
   if(!entry){
-   if(!this.router.isInternal(message.id))this.out.toClient(frame)
+   this.out.toClient(frame)
    return Promise.resolve()
   }
   const optional=entry.optional
@@ -405,7 +413,6 @@ export class AcpGateway{
    return Promise.resolve()
   }
   this.router.complete('toAgent',message.id)
-  if(entry.settle){entry.settle(message);return Promise.resolve()}
   this.facts.observeResponse(entry,message)
   const context=this.context({request:entry})
   return this.forward('toClient','onAgentResponse',message,frame,context,entry.method==='initialize'&&isObject(message.result)?start=>this.initializeResult(start,context):undefined)
@@ -504,7 +511,7 @@ export async function runAcpGateway(command:string[],opts:AcpGatewayRunOptions={
  let idleTimer:ReturnType<typeof setTimeout>|undefined,capTimer:ReturnType<typeof setTimeout>|undefined
  const report=(error:unknown)=>{stderr.write(`acp-gateway: ${error instanceof Error?error.message:String(error)}\n`)}
  const clientLines=lineSplitter(line=>{fromClient=fromClient.then(()=>gateway.fromClient(line)).catch(report)})
- const agentLines=lineSplitter(line=>{fromAgent=fromAgent.then(()=>gateway.fromAgent(line)).catch(report)})
+ const agentLines=lineSplitter(line=>{fromAgent=gateway.fromAgent(line,fromAgent).catch(report)})
  const endAgentIn=()=>{if(!agentIn.destroyed&&!agentIn.writableEnded)try{agentIn.end()}catch{}}
  const killAgent=()=>{
   if(exitCode!==undefined||killing)return

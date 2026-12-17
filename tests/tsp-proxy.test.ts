@@ -2283,6 +2283,14 @@ test('TspProxy tracks currentMode and re-posts /api/panes/:pane/mode across brok
  }
 })
 
+test('acpChildEnv marks explicit ACP mode flags only before the argument separator and clears inherited flags',()=>{
+ const flag=(...args:string[])=>acpChildEnv({TERN_ORCH_EXPLICIT_MODE:'1'},resolve('shims'),process.platform,'devin',['tern','acp','devin',...args]).TERN_ORCH_EXPLICIT_MODE
+ expect(flag('--mode','smart')).toBe('1')
+ expect(flag('--mode=ask','--','--foo')).toBe('1')
+ expect(flag('--model','other','--','--mode','smart')).toBeUndefined()
+ expect(flag()).toBeUndefined()
+})
+
 test('acpChildEnv delegates provider preparation and isolates explicit env from ambient CODEX_CONFIG',()=>{
  const previous=process.env.CODEX_CONFIG
  try{

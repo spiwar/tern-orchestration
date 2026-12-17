@@ -5,7 +5,8 @@ import {AcpClient} from './acp-client'
 import {questionFields,elicitationValue} from './worker-questions'
 import {acpInitialize,configOptions,matchCatalogModel,mergeSessionConfig,modeName,parseAgentCatalog,selectChoices,unavailableModel,type AcpSessionConfig,type ModelSuggestion} from './agent-catalog'
 import {resolveAgent} from './agent-registry'
-import {modeCandidates,providerProfile,type ProviderProfile} from './provider-profiles'
+import {modeCandidates,providerProfile} from './provider-profiles'
+import {isOrchestrationMcpCall,RecentToolCalls,selectLeastPrivilegedAllow} from './orch-mcp-approve'
 import type {AgentCatalogEntry,Compaction,DispatchRecord,PermissionMode,PlanStep,QuestionRecord,ToolDiff,ToolUpdate,WorkerRecord} from './types'
 import {normalizePermissionMode,now} from './types'
 
@@ -36,27 +37,8 @@ export function permissionOptions(request:any){
 export function isAllowOption(option:ReturnType<typeof permissionOptions>[number]){
  return ['allow_once','allow_session','allow_always'].includes(option.kind??option.id)
 }
-function leastPrivilegedAllow(options:ReturnType<typeof permissionOptions>){
- for(const kind of ['allow_once','allow_session','allow_always']){
-  const option=options.find(option=>(option.kind??option.id)===kind)
-  if(option)return option
- }
-}
 export function permissionResult(optionId?:string){
  return optionId?{outcome:{outcome:'selected',optionId}}:{outcome:{outcome:'cancelled'}}
-}
-
-type ToolIdentity={serverName?:string;toolName?:string}
-function isOrchestrationTool(title:string,params:ToolIdentity&{toolCall?:ToolIdentity&{name?:string;rawInput?:ToolIdentity&{server?:string;tool?:string}}},profile:ProviderProfile){
- const toolCall=params?.toolCall
- const input=toolCall?.rawInput
- const server=toolCall?.serverName??params?.serverName??input?.serverName??input?.server
- const tool=toolCall?.toolName??toolCall?.name??params?.toolName??input?.toolName??input?.tool
- if(typeof server==='string')return /^tern-orchestration$/i.test(server)
- const orchestrationTool=/^(?:(?:tern-orchestration:\s*|mcp__tern[-_]orchestration__)?(?:report_done|ask_coordinator|report_progress)|tern-orchestration)$/i
- if(typeof tool==='string'&&/^mcp__/i.test(tool))return orchestrationTool.test(tool)
- if(profile.orchestrationToolMatcher?.test(title.trim()))return true
- return orchestrationTool.test(title.trim()) || (typeof tool==='string'&&orchestrationTool.test(tool))
 }
 
 function outputText(value:any):string{
@@ -103,7 +85,7 @@ function workEnded(state:unknown){
 export type SteerResult=boolean|'startedNewTurn'
 export class AcpWorkerRuntime{
  client?:AcpClient; sessionId?:string; output=''; executing=false
- private toolTitles=new Map<string,string>()
+ private readonly recentTools=new RecentToolCalls()
  private runningTools=new Map<string,string>()
  private anonymousTools:string[]=[]
  private toolWaiters=new Set<(id?:string)=>void>()
@@ -187,7 +169,7 @@ export class AcpWorkerRuntime{
  async start(dispatch:DispatchRecord,prompt:string){
   this.clearTools()
   this.currentDispatch=dispatch.id
-  this.toolTitles.clear()
+  this.recentTools.clear()
   this.lastToolTitle=''
   this.executing=true;this.cancelled=false;this.output=''
   try{
@@ -574,10 +556,8 @@ export class AcpWorkerRuntime{
    const text=typeof u.content==='string'?u.content:(u.content?.text??u.text??''); if(typ==='agent_message_chunk')this.output+=text; if(text)this.hooks.output(this.worker.id,u.dispatchId??this.currentDispatch,typ==='agent_message_chunk'?'message':'thought',text)
   }else if(typ==='tool_call'||typ==='tool_call_update'){
    const title=[u.title,u.name,u.tool].find((value):value is string=>typeof value==='string'&&value.trim()!=='')
-   if(title){
-    if(u.toolCallId)this.toolTitles.set(u.toolCallId,title)
-    this.lastToolTitle=title
-   }
+   this.recentTools.observe(session??'',{...u,sessionUpdate:typ,title})
+   if(title)this.lastToolTitle=title
    const path=u.rawInput?.file_path??u.rawInput?.path??u.path
    const cwd=u.rawInput?.cwd??u.rawInput?.Cwd??u.rawInput?.WorkingDirectory??u.rawInput?.working_dir
    const diffs=toolDiffs(u.content)
@@ -668,7 +648,8 @@ export class AcpWorkerRuntime{
    const toolCallId=toolCall?.toolCallId??m.params?.toolCallId
    const session=m.params?.sessionId
    const parent=!workId(session)||session===(this.replaying?this.worker.acpSessionId:this.sessionId)
-   const correlatedTitle=toolCall?.title||(parent&&toolCallId?this.toolTitles.get(toolCallId):undefined)
+   const cached=parent&&toolCallId?this.recentTools.get(session||this.sessionId||'',toolCallId):undefined
+   const correlatedTitle=toolCall?.title||cached?.title
    const title=correlatedTitle??(parent?this.lastToolTitle:undefined)
    const strict=this.strictOptions
    if(strict&&this.opening){await client.respond(m.id,permissionResult());return}
@@ -686,11 +667,10 @@ export class AcpWorkerRuntime{
      result=await this.hooks.permission(this.worker,{id:this.currentDispatch}as DispatchRecord,m,pending.controller.signal)
      if(pending.controller.signal.aborted)result=permissionResult()
     }finally{if(this.planApproval===pending)this.planApproval=undefined}
-   }else if(isOrchestrationTool(correlatedTitle??'',m.params,this.profile)){
-    const allowed=permissionOptions(m).filter(isAllowOption)
-    result=permissionResult(leastPrivilegedAllow(allowed)?.id)
+   }else if(process.env.TERN_ORCH_AUTO_APPROVE_MCP!=='0'&&isOrchestrationMcpCall(correlatedTitle??'',m.params,this.profile,cached)){
+    result=permissionResult(selectLeastPrivilegedAllow(m.params))
    }else if(interaction)result=await this.trackRequest(m.id,signal=>this.interaction(m,title,signal))
-   else if(fullAccess&&!strict)result=permissionResult(leastPrivilegedAllow(permissionOptions(m).filter(isAllowOption))?.id)
+   else if(fullAccess&&!strict)result=permissionResult(selectLeastPrivilegedAllow(m.params))
    else{
     const options=strict&&fullAccess&&/^(?:read|edit|delete|move|search|execute|fetch)$/.test(toolCall?.kind??'')?permissionOptions(m):undefined
     const allowOnce=options?.some(option=>/^reject_(?:once|always)$/.test(option.kind??option.id))

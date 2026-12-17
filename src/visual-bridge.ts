@@ -1,6 +1,8 @@
 import {AcpGateway,optionalTransform,runAcpGateway,type AcpFrame,type AcpGatewayRunOptions,type AcpMessage,type AcpMiddleware} from './acp-gateway'
 import {visualGuidance} from './visual-guidance'
 import {steeringBridgeMiddleware} from './steering-bridge'
+import {modePersistenceMiddleware} from './mode-persistence'
+import {orchMcpAutoApproveMiddleware} from './orch-mcp-approve'
 
 type Fields=Record<string,unknown>
 function fields(value:unknown):value is Fields{return typeof value==='object'&&value!==null&&!Array.isArray(value)}
@@ -75,5 +77,12 @@ export async function runVisualBridge(agent:string,command:string[],opts:AcpGate
   const {runCopilotAcpBridge}=await import('./copilot-acp-bridge')
   return runCopilotAcpBridge(command,{...opts,visuals:true})
  }
- return runAcpGateway(command,{...opts,provider:agent,middleware:[visualMiddleware(agent),steeringBridgeMiddleware(agent),...(opts.middleware??[])]})
+ const env={...process.env,...opts.env}
+ return runAcpGateway(command,{...opts,provider:agent,middleware:[
+  ...(env.TERN_ORCH_VISUALS==='0'?[]:[visualMiddleware(agent)]),
+  orchMcpAutoApproveMiddleware(agent,{enabled:env.TERN_ORCH_AUTO_APPROVE_MCP!=='0'}),
+  modePersistenceMiddleware(agent,{env}),
+  steeringBridgeMiddleware(agent),
+  ...(opts.middleware??[]),
+ ]})
 }

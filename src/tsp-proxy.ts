@@ -2595,8 +2595,11 @@ export function stripShimsFromPath(envPath:string|undefined,shimsDir:string,plat
  const shims=normalize(shimsDir)
  return envPath?.split(separator).filter(entry=>normalize(entry)!==shims).join(separator)
 }
-export function acpChildEnv(env:NodeJS.ProcessEnv,shimsDir:string,platform=process.platform,sourceAgent?:string):NodeJS.ProcessEnv{
+export function acpChildEnv(env:NodeJS.ProcessEnv,shimsDir:string,platform=process.platform,sourceAgent?:string,argv:string[]=[]):NodeJS.ProcessEnv{
  const child:NodeJS.ProcessEnv={...env,TERM_PROGRAM:env.TERM_PROGRAM??'tern',TERN_ORCH_TSP_WRAPPED:'1'}
+ const args=argv.slice(0,argv.includes('--')?argv.indexOf('--'):argv.length)
+ if(args.includes('acp')&&args.some(arg=>arg==='--mode'||arg.startsWith('--mode=')))child.TERN_ORCH_EXPLICIT_MODE='1'
+ else delete child.TERN_ORCH_EXPLICIT_MODE
  const profile=sourceAgent?providerProfile(sourceAgent):undefined
  profile?.prepareEnv?.(child,{effort:env.TERN_ORCH_EFFORT})
  const pane=env.TERN_PANE||env.TERN_WINDOW_PANE
@@ -2724,7 +2727,7 @@ export async function runTspWrap(argv:string[]){
  const pane=process.env.TERN_PANE||process.env.TERN_WINDOW_PANE||''
  const connection=crypto.randomUUID()
  const shimsDir=resolve(dirname(fileURLToPath(import.meta.url)),'..','shims')
- const childEnv=acpChildEnv(process.env,shimsDir,process.platform,sourceAgent)
+ const childEnv=acpChildEnv(process.env,shimsDir,process.platform,sourceAgent,argv)
  configureVisuals(childEnv,sourceAgent,shimsDir)
  const cleanupCustomBridge=configureCustomSteeringBridge(childEnv,sourceAgent)
  if(cleanupCustomBridge)process.once('exit',cleanupCustomBridge)

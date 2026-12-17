@@ -75,7 +75,7 @@ test.each([['copilot:ask','off'],['copilot:auto','auto'],['copilot:full-access',
 
 test('stdio bridge preserves request IDs and serializes ACP mode selections',async()=>{
  const fixture=fileURLToPath(new URL('./helpers/copilot-bridge-acp.ts',import.meta.url))
- const client=new AcpClient([process.execPath,'run','src/cli.ts','copilot-acp-bridge','--',process.execPath,fixture],process.cwd())
+ const client=new AcpClient([process.execPath,'run','src/cli.ts','copilot-acp-bridge','--',process.execPath,fixture],process.cwd(),{TERN_ORCH_BROKER:join(makeTempDir(),'broker.json'),TERN_ORCH_DEFAULT_MODE:undefined})
  const updates:any[]=[]
  client.on('notification',message=>updates.push(message.params.update))
  try{
@@ -212,7 +212,7 @@ else rl.on('close',()=>process.exit(0))
   })
   const run=runCopilotAcpBridge([process.execPath,hangFixture],{
    input,output,stderr:new PassThrough(),visuals:false,stdinEofKillMs:120,
-   env:{IGNORE_EOF:ignoreEof},
+   env:{IGNORE_EOF:ignoreEof,TERN_ORCH_REMEMBER_MODE:'0'},
   })
   const opened=waitFor(m=>m.id===1)
   input.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'session/new',params:{cwd:'.'}})+'\n')
@@ -286,7 +286,7 @@ createInterface({input:process.stdin}).on('line',line=>{
 `)
 
  const runCheck=async(cliArgs:string[],env:Record<string,string>)=>{
-  const client=new AcpClient([process.execPath,'run','src/cli.ts',...cliArgs,'--',process.execPath,fixture,'--acp'],process.cwd(),env)
+  const client=new AcpClient([process.execPath,'run','src/cli.ts',...cliArgs,'--',process.execPath,fixture,'--acp'],process.cwd(),{...env,TERN_ORCH_BROKER:join(makeTempDir(),'broker.json')})
   try{
    await client.request('initialize',{protocolVersion:1})
    const opened=await client.request('session/new',{cwd:'.'})

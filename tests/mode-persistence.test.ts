@@ -1,0 +1,201 @@
+import {afterEach,beforeEach,expect,test} from 'bun:test'
+import {existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,rmSync,writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {dirname,join,resolve} from 'node:path'
+import {AcpClient} from '../src/acp-client'
+import {AcpGateway,type AcpMessage} from '../src/acp-gateway'
+import {isTransientMode,modePersistenceMiddleware,resolveDesiredMode} from '../src/mode-persistence'
+
+let dir:string,storePath:string
+const envKeys=['TERN_ORCH_DEFAULT_MODE','TERN_ORCH_EXPLICIT_MODE','TERN_ORCH_REMEMBER_MODE']
+const previous=new Map<string,string|undefined>()
+beforeEach(()=>{
+ dir=mkdtempSync(join(tmpdir(),'orch-modes-'))
+ storePath=join(dir,'last-modes.json')
+ for(const key of envKeys){
+  previous.set(key,process.env[key])
+  delete process.env[key]
+ }
+})
+afterEach(()=>{
+ for(const [key,value] of previous){
+  if(value===undefined)delete process.env[key]
+  else process.env[key]=value
+ }
+ rmSync(dir,{force:true,recursive:true,maxRetries:5})
+})
+const read=()=>JSON.parse(readFileSync(storePath,'utf8'))
+const seed=(data:object)=>writeFileSync(storePath,JSON.stringify(data))
+const uri='https://agentclientprotocol.com/protocol/v1/session-modes#'
+const config=(...ids:string[])=>({
+ sessionId:'s',modes:{currentModeId:ids[0],availableModes:ids.map(id=>({id}))},
+ configOptions:[{id:'mode',currentValue:ids[0],options:ids.map(value=>({value}))},{id:'model',currentValue:'keep'}],
+})
+
+function harness(agent:string,opts:Parameters<typeof modePersistenceMiddleware>[1]={},fail=false){
+ const client:any[]=[],internal:AcpMessage[]=[]
+ const gateway=new AcpGateway({
+  middleware:[modePersistenceMiddleware(agent,{storePath,...opts})],
+  sendToClient:value=>client.push(typeof value==='string'?JSON.parse(value):value),
+  sendToAgent:value=>{
+   if(typeof value==='string'||Buffer.isBuffer(value))return
+   internal.push(value)
+   expect(client).toHaveLength(0)
+   void gateway.fromAgent(JSON.stringify({id:value.id,...(fail?{error:{code:-32602}}:{result:{}})}))
+  },
+ })
+ const exchange=async(method:string,params:object={},result:object={},error?:object)=>{
+  await gateway.fromClient(JSON.stringify({id:1,method,params:{sessionId:'s',...params}}))
+  await gateway.fromAgent(JSON.stringify({id:1,...(error?{error}:{result})}))
+  return client.at(-1)
+ }
+ return {client,internal,exchange}
+}
+
+test('only successful client mode selections persist by canonical provider and Plan is transient',async()=>{
+ writeFileSync(storePath,'broken')
+ const h=harness('devin-acp')
+ await h.exchange('session/set_mode',{modeId:'smart'})
+ expect(read()).toEqual({devin:'smart'})
+ for(const modeId of ['plan',uri+'plan']){
+  expect(isTransientMode(modeId)).toBe(true)
+  await h.exchange('session/set_mode',{modeId})
+ }
+ await h.exchange('session/set_config_option',{configId:'model',value:'other'})
+ await h.exchange('session/set_mode',{modeId:'bypass'},{},{code:-32602})
+ await harness('agy').exchange('session/set_config_option',{configId:'mode',value:'auto'})
+ expect(read()).toEqual({devin:'smart',agy:'auto'})
+ expect(readdirSync(dir)).toEqual(['last-modes.json'])
+ const bad=harness('agy',{storePath:join(storePath,'invalid')})
+ expect(await bad.exchange('session/set_mode',{modeId:'auto'})).toEqual({id:1,result:{}})
+})
+
+test('saved modes prefer exact then normalized advertised IDs and never return missing modes',()=>{
+ expect(resolveDesiredMode('codex',[uri+'agent','agent'],{savedMode:'agent'})).toBe('agent')
+ expect(resolveDesiredMode('codex',[uri+'agent'],{savedMode:'AGENT'})).toBe(uri+'agent')
+ expect(resolveDesiredMode('codex',['agent'],{savedMode:uri+'agent'})).toBe('agent')
+ expect(resolveDesiredMode('devin',['smart','ask'],{defaultMode:'smart'})).toBe('smart')
+ expect(resolveDesiredMode('devin',['ask'],{savedMode:'missing',defaultMode:'auto'})).toBeUndefined()
+ expect(resolveDesiredMode('copilot',['copilot:ask','copilot:auto','copilot:full-access'],{defaultMode:'auto'})).toBe('copilot:auto')
+})
+
+test.each([['devin','smart'],['agy','auto'],['claude','auto'],['codex','agent'],['zcode','guarded']])('%s restores saved %s or falls back to the mapped default on a fresh session',async(agent,desired)=>{
+ const result=config('initial',desired)
+ for(const saved of [desired,'unavailable']){
+  seed({[agent]:saved})
+  process.env.TERN_ORCH_DEFAULT_MODE=saved===desired?'initial':'auto'
+  const h=harness(agent)
+  const opened=await h.exchange('session/new',{},result)
+  expect(h.internal).toMatchObject([{method:'session/set_mode',params:{sessionId:'s',modeId:desired}}])
+  expect(h.client).toHaveLength(1)
+  expect(opened.result.modes.currentModeId).toBe(desired)
+  expect(opened.result.configOptions.map((o:any)=>o.currentValue)).toEqual([desired,'keep'])
+  expect(read()[agent]).toBe(saved)
+ }
+})
+
+test('config-only sessions restore from grouped choices and rejected RPCs preserve the exact result',async()=>{
+ seed({devin:'smart'})
+ const result={sessionId:'s',configOptions:[{id:'mode',currentValue:'ask',options:[{options:[{value:'smart'}]}]}]}
+ const opened=await harness('devin').exchange('session/new',{},result)
+ expect(opened.result.configOptions[0].currentValue).toBe('smart')
+ const failed=harness('devin',{},true)
+ expect(await failed.exchange('session/new',{},result)).toEqual({id:1,result})
+ expect(failed.internal).toHaveLength(1)
+})
+
+test('resume, load, fork, explicit mode, stale or current mode do not trigger an RPC',async()=>{
+ seed({devin:'smart'})
+ const result=config('ask','smart')
+ const h=harness('devin')
+ for(const method of ['session/resume','session/load','session/fork'])expect(await h.exchange(method,{},result)).toEqual({id:1,result})
+ await h.exchange('session/new',{},config('ask'))
+ await h.exchange('session/new',{},config('smart'))
+ expect(h.internal).toEqual([])
+ process.env.TERN_ORCH_EXPLICIT_MODE='1'
+ const explicit=harness('devin')
+ expect(await explicit.exchange('session/new',{},result)).toEqual({id:1,result})
+ expect(explicit.internal).toEqual([])
+ await explicit.exchange('session/set_mode',{modeId:'ask'})
+ expect(read()).toEqual({devin:'ask'})
+})
+
+test('remember-mode opt-out disables reads, default application and writes',async()=>{
+ process.env.TERN_ORCH_REMEMBER_MODE='0'
+ process.env.TERN_ORCH_DEFAULT_MODE='auto'
+ const h=harness('devin')
+ await h.exchange('session/new',{},config('ask','smart'))
+ await h.exchange('session/set_mode',{modeId:'smart'})
+ expect(h.internal).toEqual([])
+ expect(existsSync(storePath)).toBe(false)
+})
+
+test('Copilot uses allow_all for advertised permission IDs and records direct permission changes',async()=>{
+ seed({copilot:'copilot:auto'})
+ const result=config('copilot:ask','copilot:auto','copilot:full-access')
+ const h=harness('copilot')
+ const opened=await h.exchange('session/new',{},{...result,configOptions:[...result.configOptions,{id:'allow_all',currentValue:'off'}]})
+ expect(h.internal).toMatchObject([{method:'session/set_config_option',params:{sessionId:'s',configId:'allow_all',value:'auto'}}])
+ expect(opened.result.modes.currentModeId).toBe('copilot:auto')
+ expect(opened.result.configOptions[0].currentValue).toBe('copilot:auto')
+ await h.exchange('session/set_config_option',{configId:'allow_all',value:'on'})
+ expect(read()).toEqual({copilot:'copilot:full-access'})
+})
+
+test('visual-launch restores Codex and approves MCP calls with visuals and steering disabled',async()=>{
+ const adapter=join(dir,'node_modules','@agentclientprotocol','codex-acp','dist','index.js')
+ mkdirSync(dirname(adapter),{recursive:true})
+ writeFileSync(adapter,`
+ const send=message=>console.log(JSON.stringify({jsonrpc:'2.0',...message}))
+ let pending
+ require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+  const {id,method,params,result}=JSON.parse(line)
+  if(method==='session/new')send({id,result:${JSON.stringify(config('read-only','agent'))}})
+  else if(method==='session/set_mode'&&params.modeId==='agent')send({id,result:{}})
+  else if(method==='session/prompt'){
+   pending=id
+   send({id:'perm',method:'session/request_permission',params:{
+    sessionId:'s',toolCall:{title:'tern-orchestration: list_agents'},options:[{optionId:'allow_once'}],
+   }})
+  }else if(id==='perm')send({id:pending,result})
+ })
+ `)
+ const client=new AcpClient([process.execPath,'run','src/cli.ts','visual-launch','--',process.execPath,adapter],process.cwd(),{
+  TERN_ORCH_VISUAL_AGENT:'codex',TERN_ORCH_CONNECTION:'test',TERN_ORCH_BROKER:join(dir,'broker.json'),
+  TERN_ORCH_VISUALS:'0',TERN_ORCH_STEERING_BRIDGE:'0',TERN_ORCH_AUTO_APPROVE_MCP:'1',TERN_ORCH_DEFAULT_MODE:'auto',
+ })
+ try{
+  const opened=await client.request('session/new',{},{timeoutMs:3000})
+  expect(opened.modes.currentModeId).toBe('agent')
+  const prompt=await client.request('session/prompt',{sessionId:'s'},{timeoutMs:3000})
+  expect(prompt.outcome).toEqual({outcome:'selected',optionId:'allow_once'})
+ }finally{
+  const sink=client.proc.stdin
+  if(sink&&typeof sink!=='number')await sink.end()
+  await client.proc.exited
+ }
+},10000)
+
+test('Copilot stdio restores allow_all before displaying the pill and saves confirmed synthetic choices',async()=>{
+ const fixture=resolve('tests/helpers/copilot-bridge-acp.ts')
+ for(const [desired,value] of [['copilot:auto','auto'],['copilot:full-access','on'],['copilot:ask','off']]){
+  const client=new AcpClient([process.execPath,'run','src/cli.ts','copilot-acp-bridge','--',process.execPath,fixture],process.cwd(),{
+   TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_ORCH_DEFAULT_MODE:'auto',TERN_ORCH_VISUALS:'0',
+  })
+  try{
+   const opened=await client.request('session/new',{},{timeoutMs:3000})
+   expect(opened.modes.availableModes.map((mode:any)=>mode.id)).toEqual(['copilot:ask','copilot:auto','copilot:full-access'])
+   expect(opened.modes.currentModeId).toBe(desired)
+   expect(opened.configOptions[0].currentValue).toBe(desired)
+   expect((await client.request('test/calls')).values).toEqual(value==='off'?[]:[value])
+   const sessionId=opened.sessionId
+   if(value==='auto')await client.request('session/set_mode',{sessionId,modeId:'copilot:full-access'})
+   else await client.request('session/set_config_option',{sessionId,configId:'mode',value:'copilot:ask'})
+   expect(read()).toEqual({copilot:value==='auto'?'copilot:full-access':'copilot:ask'})
+  }finally{
+   const sink=client.proc.stdin
+   if(sink&&typeof sink!=='number')await sink.end()
+   await client.proc.exited
+  }
+ }
+},15000)

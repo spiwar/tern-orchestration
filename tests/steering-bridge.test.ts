@@ -301,7 +301,7 @@ test('gateway close discards settle and cancel timers without late writes',async
  expect(h.gateway.router.pending.toAgent.size).toBe(0)
 })
 
-test('configureCustomSteeringBridge wraps custom non-steering agents in a temporary TERN_CONFIG_DIR and restores it',()=>{
+test('configureCustomSteeringBridge wraps custom agents while any gateway feature is enabled and restores TERN_CONFIG_DIR',()=>{
  const base=mkdtempSync(join(tmpdir(),'orch-custom-cfg-'))
  tempDirs.push(base)
  const settingsPath=join(base,'settings.json')
@@ -316,7 +316,17 @@ test('configureCustomSteeringBridge wraps custom non-steering agents in a tempor
   },
  }))
  const env:NodeJS.ProcessEnv={TERN_CONFIG_DIR:base}
- expect(configureCustomSteeringBridge(env,'zcode',{settingsPath})).toBeUndefined()
+ const disabled={...env,TERN_ORCH_VISUALS:'0',TERN_ORCH_STEERING_BRIDGE:'0',TERN_ORCH_AUTO_APPROVE_MCP:'0',TERN_ORCH_REMEMBER_MODE:'0'}
+ for(const agent of ['zcode','devin'])expect(configureCustomSteeringBridge(disabled,agent,{settingsPath})).toBeUndefined()
+ const configs:NodeJS.ProcessEnv[]=[{...env},{...disabled,TERN_ORCH_AUTO_APPROVE_MCP:'1'},{...disabled,TERN_ORCH_REMEMBER_MODE:'1'}]
+ for(const config of configs){
+  const cleanup=configureCustomSteeringBridge(config,'zcode',{settingsPath})
+  try{
+   expect(cleanup).toBeDefined()
+   const wrapped=JSON.parse(readFileSync(join(config.TERN_CONFIG_DIR!,'settings.json'),'utf8'))
+   expect(wrapped.agents.custom[1].args).toContain('visual-bridge')
+  }finally{cleanup?.()}
+ }
  expect(env.TERN_CONFIG_DIR).toBe(base)
 
  const cleanup=configureCustomSteeringBridge(env,'devin',{settingsPath,bunExe:'/bin/bun',cliPath:'/src/cli.ts'})
