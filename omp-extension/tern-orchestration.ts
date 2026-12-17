@@ -249,7 +249,7 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
   },
  })
 
- register('send_to_worker','Send to worker','Send a follow-up task to an existing worker.',object({
+ register('send_to_worker','Send to worker','Continue or iterate on an existing worker in any state (running, done, or closed), reusing its session and context instead of spawning a new worker. Prefer this for follow-ups, review fixes, or debug iterations on the same files or topic.',object({
   worker_id:workerId,task,mode:optional(choice(['queue','steer','steer_after_tool','interrupt'],'Queue a follow-up, steer mid-turn, steer after running tools finish, or interrupt immediately.')),
  }), (args,_ctx,request,signal)=>request(target(args,'followup'),args,signal))
 

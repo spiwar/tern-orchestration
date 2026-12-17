@@ -37,6 +37,7 @@ const descriptions:Record<string,string>={
  render_widget:'Show an interactive HTML widget or native Tern visualization inline or beside this chat.',
  list_agents:'List external Tern ACP agents, their models and efforts, and this conversation’s workers. Filter by agent for its full catalog. Continue with next_offset. If catalog_status is refreshing, read again without refresh.',
  delegate_task:'Delegate asynchronously to an external Tern ACP agent and return immediately so the user can keep chatting. Completions wake this chat automatically. Prefer native subagents when available, unless the user asks for a specific external agent or provider, a model not offered natively, or Tern orchestration.',
+ send_to_worker:'Continue or iterate on an existing worker in any state (running, done, or closed), reusing its session and context instead of spawning a new worker. Prefer this for follow-ups, review fixes, or debug iterations on the same files or topic.',
  read_worker:'Read a compact worker summary, a page of plain-text transcript, or a page of tool history.',
  handoff_session:'Hand off this session to another Tern agent/model in a new tab (or split) with a budgeted transcript, full saved transcript file, live git state, and optional transfer of active workers.',
  read_handoff:'Read pages of a saved full handoff transcript by handoff_id.'
