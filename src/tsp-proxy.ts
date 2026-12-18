@@ -27,6 +27,7 @@ import {WorkerComposer,type ComposerEvents} from './worker-composer'
 import {WorkerQuestion} from './worker-questions'
 import {startFastWinStdin} from './win-stdin'
 import {ToolDisplay} from './tool-display'
+import {createModelDecorationState,decorateModelPickerOps,modelProviderIcon,resetModelDecorationState} from './model-icons'
 export {normalizeToolHead} from './tool-display'
 
 const ST='\x1b\\'
@@ -84,7 +85,11 @@ const avatarCss=`[data-role="orch.agent.wrap"] { align-items: flex-start; gap: 8
 [data-role="orch.agent.wrap"] > .sf-agent { flex: 1; min-width: 0; }
 [data-role="orch.agent.wrap"] .sf-agent-g { display: none; }
 [data-role="orch.avatar"].logo .av-face { background: transparent; border: none; box-shadow: none; padding: 0; }
-[data-role="orch.avatar"].logo .av-face svg, [data-role="orch.avatar"].logo .av-face .ico { width: 100%; height: 100%; }`
+[data-role="orch.avatar"].logo .av-face svg, [data-role="orch.avatar"].logo .av-face .ico { width: 100%; height: 100%; }
+[data-role="omp.composer.model"] > .sf-icon[data-role="orch.composer.model.icon"] { color: var(--t1); flex-shrink: 0; }
+[data-role="omp.composer.model"] > .sf-icon[data-role="orch.composer.model.icon"]:first-child { color: var(--t1); }
+[data-role="omp.composer.model"]:has(> .sf-icon[data-role="orch.composer.model.icon"]:not([hidden]):not(.sf-hidden)) > .sf-icon:not([data-role="orch.composer.model.icon"]):not(:last-child) { display: none; }
+[data-role="omp.composer.model"] > :is(.sf-effort, .sf-deco.sf-effort):not(.sf-cut) + .sf-icon[data-role="orch.composer.model.icon"]:not([hidden]):not(.sf-hidden) { display: inline-grid !important; }`
 function providerAvatar(id:string,agent:string,name:string,status:WorkerStatus,size:'xs'|'sm'|'md'='xs'):ViewNode{
  return{id,k:'avatar',p:{role:'orch.avatar',icon:providerProfile(agent).icon,text:name,seed:agent,size,status:avatarStatus[status],title:name}}
 }
@@ -320,7 +325,7 @@ function workerComposer(w:TrayWorkerSnapshot,state:WorkerComposer,readOnly:boole
   }}],{align:'start',gap:'sm',key:'line',composerPart:'fold-row'}),
   row('orch.worker.bar','omp.composer.bar',[
    row('orch.worker.model','omp.composer.model',[
-    {id:'orch.worker.model.icon',k:'icon',p:{key:'icon',name:providerProfile(w.agent).icon}},
+    {id:'orch.worker.model.icon',k:'icon',p:{key:'icon',role:'orch.composer.model.icon',name:modelProviderIcon(w.model??'')??providerProfile(w.agent).icon}},
     txt('orch.worker.model.name','',w.model||w.agent,{key:'name',wrap:'none'}),
     ...(w.effort?[txt('orch.worker.effort','omp.composer.effort',w.effort,{tone:'muted',wrap:'none',composerPart:'effort'})]:[])
    ],{align:'center',gap:'xs',key:'model',composerPart:'model',title:model}),
@@ -479,6 +484,7 @@ export class TspProxy{
  private hiddenMainIds=new Set<string>()
  private nodeParent=new Map<string,string>()
  private mainNodes=new Map<string,TrackedNode>()
+ private modelUi=createModelDecorationState()
  private toolCandidates=new Map<string,ToolCandidate>()
  private inlineAgents=new Map<string,InlineAgent>()
  private helloKinds?:Set<string>
@@ -728,7 +734,10 @@ export class TspProxy{
    const assigned=this.nextOutS(childS)
    j.s=assigned
    this.outToChildS.set(assigned,childS)
-   if(!sessionEnded)this.trackChildOps(j.ops)
+   if(!sessionEnded){
+    this.trackChildOps(j.ops)
+    if(this.surfaceKind==='acp')decorateModelPickerOps(j.ops,this.modelUi)
+   }
    out.push(Buffer.from(tspOutput('f',j,`orch${assigned}`,this.apcLimit)))
   }catch{out.push(...frames)}
  }
@@ -1043,6 +1052,7 @@ export class TspProxy{
   return index>=0?this.dockChildOrder[index+1]:undefined
  }
  private resetDock(){
+  resetModelDecorationState(this.modelUi)
   this.fleet.forgetDock()
   this.dockNodes.clear();this.dockChildOrder=[];this.composerControls.clear()
   this.composerId=undefined;this.composerLineId=undefined;this.composerBarId=undefined;this.composerInputId=undefined

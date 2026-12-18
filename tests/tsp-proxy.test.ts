@@ -577,7 +577,11 @@ test('avatar stylesheet follows the first composer frame and is scoped to each A
   '[data-role="orch.agent.wrap"] > .sf-agent { flex: 1; min-width: 0; }\n'+
   '[data-role="orch.agent.wrap"] .sf-agent-g { display: none; }\n'+
   '[data-role="orch.avatar"].logo .av-face { background: transparent; border: none; box-shadow: none; padding: 0; }\n'+
-  '[data-role="orch.avatar"].logo .av-face svg, [data-role="orch.avatar"].logo .av-face .ico { width: 100%; height: 100%; }'
+  '[data-role="orch.avatar"].logo .av-face svg, [data-role="orch.avatar"].logo .av-face .ico { width: 100%; height: 100%; }\n'+
+  '[data-role="omp.composer.model"] > .sf-icon[data-role="orch.composer.model.icon"] { color: var(--t1); flex-shrink: 0; }\n'+
+  '[data-role="omp.composer.model"] > .sf-icon[data-role="orch.composer.model.icon"]:first-child { color: var(--t1); }\n'+
+  '[data-role="omp.composer.model"]:has(> .sf-icon[data-role="orch.composer.model.icon"]:not([hidden]):not(.sf-hidden)) > .sf-icon:not([data-role="orch.composer.model.icon"]):not(:last-child) { display: none; }\n'+
+  '[data-role="omp.composer.model"] > :is(.sf-effort, .sf-deco.sf-effort):not(.sf-cut) + .sf-icon[data-role="orch.composer.model.icon"]:not([hidden]):not(.sf-hidden) { display: inline-grid !important; }'
  })
  expect(JSON.parse(written[4].slice(8,-2)).s).toBe(3)
  const styles=()=>written.filter(frame=>frame.startsWith('\x1b_tsp;s;'))
@@ -2407,4 +2411,41 @@ test('workerChatBlocks passes worker worktreePath or cwd onto md nodes for Tern 
  walk(blocks)
  expect(mdNodes.length).toBeGreaterThanOrEqual(4)
  for(const n of mdNodes)expect(n.p.cwd).toBe('/repo/.worktrees/wt1')
+})
+
+test('ACP composer model pill icon survives resetSession(true) between initial mount and model load',()=>{
+ const {p}=setup([])
+ const mountOps=acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col'}],['add','dock.composer','dock',null,{
+  id:'dock.composer',k:'col',p:{role:'omp.composer'},c:[
+   {id:'dock.composer.editor.bar',k:'row',p:{role:'omp.composer.bar'},c:[
+    {id:'dock.composer.editor.bar.model',k:'row',p:{role:'omp.composer.model'},c:[
+     {id:'dock.composer.editor.bar.model.icon',k:'icon',p:{name:'model',key:'icon'}},
+     {id:'dock.composer.editor.bar.model.name',k:'text',p:{text:'Antigravity',key:'name'}},
+     {id:'dock.composer.editor.bar.model.chev',k:'icon',p:{name:'chev',key:'chev'}},
+    ]},
+   ]},
+  ],
+ }]])
+ const mountedPill=mountOps[1]?.[4]?.c?.[0]?.c?.[0]
+ expect(mountedPill.c.map((child:any)=>child.id)).toEqual([
+  'dock.composer.editor.bar.model.icon',
+  'dock.composer.editor.bar.model.orch-icon',
+  'dock.composer.editor.bar.model.name',
+  'dock.composer.editor.bar.model.chev',
+ ])
+ expect(mountedPill.c[1].p).toEqual({role:'orch.composer.model.icon',name:'sparkle',hidden:true})
+
+ p.resetSession(true)
+
+ const ops=acpOps(p,2,[
+  ['del','dock.composer.editor.bar.model.icon'],
+  ['text','dock.composer.editor.bar.model.name','replace','Gemini 4 Hydrogen'],
+  ['add','dock.composer.editor.bar.model.effort','dock.composer.editor.bar.model','dock.composer.editor.bar.model.name',{
+   id:'dock.composer.editor.bar.model.effort',k:'effort',p:{role:'omp.composer.model.effort',level:'high'},
+  }],
+ ])
+ const effortAdd=ops.find(([op,id])=>op==='add'&&id==='dock.composer.editor.bar.model.effort')
+ expect(effortAdd?.[3]).toBe('dock.composer.editor.bar.model.orch-icon')
+ const iconSet=ops.find(([op,id])=>op==='set'&&id==='dock.composer.editor.bar.model.orch-icon')
+ expect(iconSet?.[2]).toEqual({role:'orch.composer.model.icon',name:'provider:gemini',hidden:false})
 })
