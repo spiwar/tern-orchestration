@@ -1101,6 +1101,7 @@ local function widget_card_layout(focused)
 			push(row, {
 				kind = "worker",
 				harness_icon = entry.harness_icon,
+				model_label = row.text,
 				model_icon = entry.model_icon,
 				status = entry.status,
 			})
@@ -1179,18 +1180,26 @@ local function icon_paint_css(spec)
 end
 sync_widget_card_css = function(focused)
 	local scope = ':root:has(#widgetbar .wg.open[data-widget="tern-orchestration/worker"]) .kit-popover.wgc'
+	local _, meta = widget_card_layout(focused)
+	local max_model_chars = 0
+	for _, info in ipairs(meta) do
+		if info.model_label and #info.model_label > max_model_chars then
+			max_model_chars = #info.model_label
+		end
+	end
+	local model_col_px = math.max(82, math.min(138, math.ceil(max_model_chars * 6.0) + 19))
 	local rules = {
 		scope .. [[ {
-	width: 532px;
+	width: 472px;
 	max-width: calc(100vw - 32px);
 }]],
 		scope .. [[ .wgc-plugin-row {
-	gap: 8px;
+	gap: 6px;
 	min-height: 26px;
 }]],
 		scope .. [[ .wgc-acts {
 	flex: none;
-	min-width: 44px;
+	min-width: 0;
 	display: inline-flex;
 	justify-content: flex-end;
 }]],
@@ -1204,7 +1213,6 @@ sync_widget_card_css = function(focused)
 			left, size, size, icon_paint_css(spec)
 		)
 	end
-	local _, meta = widget_card_layout(focused)
 	for i, info in ipairs(meta) do
 		local row_sel = string.format("%s .wgc-plugin-rows > .wgc-plugin-row:nth-child(%d)", scope, i)
 		if info.kind == "group" then
@@ -1225,7 +1233,7 @@ sync_widget_card_css = function(focused)
 						row_sel, css_escape(info.state_text), state_color
 					))
 				end
-				table.insert(rules, row_sel .. " .wgc-plugin-v { flex: none; display: block; position: relative; box-sizing: border-box; width: 134px; padding-left: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; color: var(--t1); }")
+				table.insert(rules, string.format("%s .wgc-plugin-v { flex: none; display: block; position: relative; box-sizing: border-box; width: %dpx; padding-left: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; color: var(--t1); }", row_sel, model_col_px))
 				if model_spec then
 					table.insert(rules, row_sel .. " .wgc-plugin-v::before { " .. model_icon_css(info.model_icon, model_spec) .. " }")
 				end
@@ -1262,7 +1270,7 @@ sync_widget_card_css = function(focused)
 				'%s .wgc-k::after { content: "%s"; margin-left: auto; padding-left: 10px; min-width: 58px; text-align: left; flex: none; font: 11.5px var(--sans); color: %s; white-space: nowrap; }',
 				row_sel, css_escape(info.status or ""), tone_color
 			))
-			table.insert(rules, row_sel .. " .wgc-plugin-v { flex: none; display: block; position: relative; box-sizing: border-box; width: 134px; padding-left: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; color: var(--t1); }")
+			table.insert(rules, string.format("%s .wgc-plugin-v { flex: none; display: block; position: relative; box-sizing: border-box; width: %dpx; padding-left: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; color: var(--t1); }", row_sel, model_col_px))
 			if model_spec then
 				table.insert(rules, row_sel .. " .wgc-plugin-v::before { " .. model_icon_css(info.model_icon, model_spec) .. " }")
 			end
