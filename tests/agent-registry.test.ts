@@ -40,6 +40,7 @@ test('discovers built-in and custom agents with case-insensitive overrides',()=>
  delete process.env.TERN_CLAUDE_ACP
  process.env.TERN_COPILOT_BIN = process.execPath
  process.env.TERN_AGY_BIN = process.execPath
+ process.env.TERN_OMP_BIN = process.execPath
  try {
   for (const [id, pkg] of [['codex','codex-acp'],['claude','claude-agent-acp']]) {
    const script = join(dir,'Tern','agents',id,'node_modules','@agentclientprotocol',pkg,'dist','index.js')
@@ -54,10 +55,11 @@ test('discovers built-in and custom agents with case-insensitive overrides',()=>
   ]
   writeFileSync(settingsPath,JSON.stringify({agents:{custom}}))
   const agents = discoverAgents(options)
-  expect(agents.map(agent=>agent.id)).toEqual(['codex','claude','copilot','agy','custom-agent','unavailable'])
-  expect(agents.slice(0,4).every(agent=>agent.source==='builtin'&&agent.ready)).toBe(true)
+  expect(agents.map(agent=>agent.id)).toEqual(['codex','claude','copilot','agy','omp','custom-agent','unavailable'])
+  expect(agents.slice(0,5).every(agent=>agent.source==='builtin'&&agent.ready)).toBe(true)
   expect(resolveAgent('CoPiLoT',options).args).toEqual(['--acp'])
   expect(resolveAgent('AGY',options).args).toEqual(['acp'])
+  expect(resolveAgent('OMP',options).args).toEqual(['acp'])
   expect(resolveAgent('CUSTOM-AGENT',options)).toMatchObject({...custom[0],source:'custom',ready:true})
   expect(()=>resolveAgent('disabled',options)).toThrow(/Unknown Tern ACP agent.*Available agent IDs:.*custom-agent/)
   expect(()=>resolveAgent('unavailable',options)).toThrow(/Unavailable Tern ACP agent.*Available agent IDs:.*custom-agent/)
@@ -65,10 +67,34 @@ test('discovers built-in and custom agents with case-insensitive overrides',()=>
   expect(discoverAgents(options).filter(agent=>agent.id.toLowerCase()==='codex')).toHaveLength(1)
   expect(resolveAgent('codex',options)).toMatchObject({source:'custom',id:'CODEX',name:'CODEX',args:[],env:{}})
  } finally {
-  for(const key of ['TERN_CODEX_ACP','TERN_CLAUDE_ACP','TERN_COPILOT_BIN','TERN_AGY_BIN']){
+  for(const key of ['TERN_CODEX_ACP','TERN_CLAUDE_ACP','TERN_COPILOT_BIN','TERN_AGY_BIN','TERN_OMP_BIN']){
    if(prior[key]===undefined)delete process.env[key]
    else process.env[key]=prior[key]
   }
+ }
+})
+
+test('built-in omp prefers TERN_OMP_BIN, then PATH outside shims, then Tern bundled omp',()=>{
+ const dir = tempDir()
+ const settingsPath = join(dir,'settings.json')
+ const shim = resolve('shims')
+ const ompSpec = (path:string)=>discoverAgents({settingsPath,localAppData:dir,path}).find(agent=>agent.id==='omp')!
+ const prior = process.env.TERN_OMP_BIN
+ try {
+  delete process.env.TERN_OMP_BIN
+  expect(ompSpec(shim).ready).toBe(false)
+  const bundled = join(dir,'Tern','omp','bin',process.platform==='win32'?'omp.exe':'omp')
+  mkdirSync(dirname(bundled),{recursive:true})
+  writeFileSync(bundled,'',{mode:0o755})
+  expect(ompSpec(shim)).toMatchObject({command:bundled,args:['acp'],ready:true})
+  const onPath = join(dir,process.platform==='win32'?'omp.exe':'omp')
+  writeFileSync(onPath,'',{mode:0o755})
+  expect(ompSpec([shim,dir].join(delimiter))).toMatchObject({command:onPath,args:['acp'],ready:true})
+  process.env.TERN_OMP_BIN = process.execPath
+  expect(ompSpec(shim)).toMatchObject({command:process.execPath,args:['acp'],ready:true})
+ } finally {
+  if(prior===undefined)delete process.env.TERN_OMP_BIN
+  else process.env.TERN_OMP_BIN=prior
  }
 })
 

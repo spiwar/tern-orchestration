@@ -17,6 +17,7 @@ export interface ProviderProfile{
  readonly backgroundDialect:BackgroundDialect
  readonly orchestrationToolMatcher?:RegExp
  readonly handoffModes:Readonly<Record<string,NormalizedPermissionMode>>
+ prepareArgs?(args:readonly string[],o:{mode?:NormalizedPermissionMode}):string[]
  prepareEnv?(env:NodeJS.ProcessEnv,o:{effort?:string;baseEnv?:NodeJS.ProcessEnv}):void
 }
 
@@ -34,24 +35,27 @@ function modes(full:string[],auto:string[],ask:string[],readOnly:string[],accept
 }
 const genericHandoff={fullaccess:'full-access',readonly:'read-only'} as const
 const assistedHandoff={...genericHandoff,plan:'read-only',planmode:'read-only',readonlymode:'read-only',
- auto:'auto',autoreview:'auto',assisted:'auto',acceptedits:'auto',workspacewrite:'auto'} as const
+ auto:'auto',autoreview:'auto',assisted:'auto',acceptedits:'auto',workspacewrite:'auto',smart:'auto',smartapproval:'auto'} as const
+const ompApprovalModes:Readonly<Record<NormalizedPermissionMode,string>>={
+ 'full-access':'yolo',auto:'yolo','accept-edits':'write',ask:'always-ask','read-only':'always-ask',
+}
 
 export const defaultProfile:ProviderProfile={
  id:'',name:'',aliases:[],icon:'user',efforts:['xhigh','high','medium','low'],
- modeCandidates:modes(['full-access','bypassPermissions','agent-full-access','approveAll','auto'],['auto','agent','default'],['default','agent'],['read-only','plan']),
+ modeCandidates:modes(['full-access','bypassPermissions','agent-full-access','approveAll','yolo','auto'],['auto','agent','full-access','bypassPermissions','agent-full-access','approveAll','yolo','default'],['default','agent'],['read-only','plan']),
  strictOptions:false,steering:'none',asyncTasks:false,textOnlyModes:[],backgroundDialect:'standard',handoffModes:genericHandoff,
 }
 const define=(profile:Pick<ProviderProfile,'id'|'name'|'icon'>&Partial<ProviderProfile>):ProviderProfile=>({...defaultProfile,...profile})
 
 export const providerProfiles:readonly ProviderProfile[]=[
  define({id:'codex',name:'Codex',aliases:['openai'],icon:'provider:openai',efforts:['xhigh','high','medium','low','minimal'],
-  modeCandidates:modes(['agent-full-access','full-access','bypassPermissions','approveAll'],['agent','auto'],['workspace-write','agent','default'],['read-only','plan']),
+  modeCandidates:modes(['agent-full-access','full-access','bypassPermissions','approveAll'],['agent','auto','agent-full-access','full-access'],['workspace-write','agent','default'],['read-only','plan']),
   steering:'acp-steering',asyncTasks:true,backgroundDialect:'codex',
   handoffModes:{...assistedHandoff,agent:'auto',workspacewrite:'ask',agentfullaccess:'full-access','agent(fullaccess)':'full-access'},
   prepareEnv(env,{effort,baseEnv}){env.CODEX_CONFIG=codexConfig(env.CODEX_CONFIG??baseEnv?.CODEX_CONFIG,effort)},
  }),
  define({id:'claude',name:'Claude Code',aliases:['anthropic'],icon:'provider:anthropic',
-  modeCandidates:modes(['bypassPermissions','full-access','agent-full-access','approveAll'],['auto','acceptEdits','default'],['default'],['plan','read-only']),
+  modeCandidates:modes(['bypassPermissions','full-access','agent-full-access','approveAll'],['auto','bypassPermissions','acceptEdits','default'],['default'],['plan','read-only'],['acceptEdits','default']),
   steering:'acp-steering',asyncTasks:true,backgroundDialect:'claude',
   handoffModes:{...assistedHandoff,bypass:'full-access',bypasspermissions:'full-access'},
  }),
@@ -67,13 +71,21 @@ export const providerProfiles:readonly ProviderProfile[]=[
   modeCandidates:modes(['bypass'],['smart'],['ask'],['plan'],['accept-edits']),
   strictOptions:true,textOnlyModes:['ask','read-only'],
   orchestrationToolMatcher:/^Calling (?:report_done|report_progress|ask_coordinator) from tern-orchestration$/i,
-  handoffModes:{bypasspermissions:'full-access',bypass:'full-access',smart:'auto',code:'accept-edits',acceptedits:'accept-edits',plan:'read-only'},
+  handoffModes:{bypasspermissions:'full-access',bypass:'full-access',smart:'auto',smartapproval:'auto',code:'accept-edits',acceptedits:'accept-edits',plan:'read-only'},
  }),
  define({id:'zcode',name:'ZCode',aliases:['zcode-acp'],icon:'provider:zai',
   modeCandidates:modes(['yolo'],['guarded'],['build'],['plan'],['edit']),
   strictOptions:true,steering:'acp-steering',handoffModes:{yolo:'full-access',guarded:'auto',edit:'accept-edits',plan:'read-only'},
  }),
- define({id:'omp',name:'omp',icon:'app-omp',efforts:['auto','xhigh','high','medium','low','minimal','max','off']}),
+ define({id:'omp',name:'omp',icon:'app-omp',efforts:['auto','xhigh','high','medium','low','minimal','max','off','persistent'],
+  modeCandidates:modes(['default'],['default'],['default'],['plan']),
+  steering:'acp-steering',
+  handoffModes:{...assistedHandoff,yolo:'full-access',write:'accept-edits',alwaysask:'ask',alwaysaskcached:'ask'},
+  prepareArgs(args,{mode}){
+   const approval=ompApprovalModes[mode??'ask']
+   return args.some(arg=>arg==='--approval-mode'||arg.startsWith('--approval-mode='))?[...args]:[...args,`--approval-mode=${approval}`]
+  },
+ }),
 ]
 const byId=new Map(providerProfiles.flatMap(profile=>[profile.id,...profile.aliases].map(id=>[id,profile] as const)))
 

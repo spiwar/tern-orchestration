@@ -67,7 +67,7 @@ test('provider profiles own every built-in dialect and fall back cleanly for cus
   for(const mode of ['full-access','auto','accept-edits','ask','read-only'] as const)expect(profile.modeCandidates[mode].length).toBeGreaterThan(0)
  }
  expect(Object.fromEntries(providerProfiles.map(profile=>[profile.id,profile.steering]))).toMatchObject({
-  codex:'acp-steering',claude:'acp-steering',copilot:'none',agy:'session-prompt',devin:'none',zcode:'acp-steering',omp:'none',
+  codex:'acp-steering',claude:'acp-steering',copilot:'none',agy:'session-prompt',devin:'none',zcode:'acp-steering',omp:'acp-steering',
  })
  for(const id of known){
   expect(providerProfile(id).strictOptions).toBe(['devin','zcode'].includes(id))
@@ -96,22 +96,36 @@ test('provider profiles own every built-in dialect and fall back cleanly for cus
  expect(custom.modeCandidates).toBe(defaultProfile.modeCandidates)
  expect(custom.prepareEnv).toBeUndefined()
  expect([
-  ['codex','Agent (full access)'],['openai','Agent'],['codex','Workspace Write'],
+  ['codex','Agent (full access)'],['openai','Agent'],['codex','Workspace Write'],['codex','Smart Approval'],
   ['claude','Workspace write'],['anthropic','Bypass Permissions'],
   ['copilot','Autopilot'],['github-copilot','Allow all'],
   ['agy','Auto review'],['antigravity','Plan mode'],
-  ['devin','Full access'],['devin-acp','Bypass Permissions'],['devin','Code'],
+  ['devin','Full access'],['devin-acp','Bypass Permissions'],['devin','Code'],['devin','Smart Approval'],
   ['zcode','Guarded'],['zcode-acp','yolo'],['zcode','edit'],
+  ['omp','yolo'],['omp','write'],['omp','Always ask'],
   ['custom','read only'],['custom','constructor'],
  ].map(([agent,label])=>handoffMode(agent,label))).toEqual([
-  'full-access','auto','ask',
+  'full-access','auto','ask','auto',
   'auto','full-access',
   'full-access','full-access',
   'auto','read-only',
-  'ask','full-access','accept-edits',
+  'ask','full-access','accept-edits','auto',
   'auto','full-access','accept-edits',
+  'full-access','accept-edits','ask',
   'read-only','ask',
  ])
+ const ompArgs=(mode?:Parameters<NonNullable<ReturnType<typeof providerProfile>['prepareArgs']>>[1]['mode'],args:string[]=['acp'])=>
+  providerProfile('omp').prepareArgs?.(args,{mode})
+ expect(ompArgs('full-access')).toEqual(['acp','--approval-mode=yolo'])
+ expect(ompArgs('auto')).toEqual(['acp','--approval-mode=yolo'])
+ expect(ompArgs('accept-edits')).toEqual(['acp','--approval-mode=write'])
+ expect(ompArgs('ask')).toEqual(['acp','--approval-mode=always-ask'])
+ expect(ompArgs('read-only')).toEqual(['acp','--approval-mode=always-ask'])
+ expect(ompArgs(undefined)).toEqual(['acp','--approval-mode=always-ask'])
+ expect(ompArgs('auto',['acp','--approval-mode=write'])).toEqual(['acp','--approval-mode=write'])
+ expect(providerProfile('claude').modeCandidates.auto.slice(0,2)).toEqual(['auto','bypassPermissions'])
+ expect(providerProfile('codex').modeCandidates.auto.slice(0,3)).toEqual(['agent','auto','agent-full-access'])
+ expect(defaultProfile.modeCandidates.auto.slice(0,4)).toEqual(['auto','agent','full-access','bypassPermissions'])
 })
 
 test('MCP probes only requested agents, caches discoveries, pins recent models, and routes model aliases',async()=>{

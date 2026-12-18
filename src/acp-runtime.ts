@@ -240,7 +240,9 @@ export class AcpWorkerRuntime{
   const override=this.opts.command??(profile.id==='codex'&&this.opts.codexAcpPath
    ?[Bun.which('node')??process.execPath,this.opts.codexAcpPath]:undefined)
   const spec=override?undefined:resolveAgent(agent,{settingsPath:this.opts.settingsPath})
-  const cmd=spec?[spec.command,...spec.args]:override!
+  const normalizedMode=normalizePermissionMode(this.worker.mode)??'ask'
+  const args=spec?(profile.prepareArgs?.(spec.args,{mode:normalizedMode})??spec.args):undefined
+  const cmd=spec?[spec.command,...args!]:override!
   const env:Record<string,string>={
    ...spec?.env,
    TERN_ORCH_WORKER_ID:this.worker.id,
@@ -253,6 +255,8 @@ export class AcpWorkerRuntime{
    TERN_ORCH_BROKER:undefined,
    TERN_ORCH_CONNECTION:undefined,
    TERN_ORCH_GENERATION:undefined,
+   TERN_PANE:undefined,
+   TERN_WINDOW_PANE:undefined,
   })
   client.on('notification',m=>{if(this.client===client)this.notification(m)})
   client.on('request',m=>{if(this.client===client)void this.request(client,m).catch(()=>client.respondError(m.id,-32603,'ACP client could not handle the request'))})

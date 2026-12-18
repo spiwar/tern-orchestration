@@ -433,6 +433,7 @@ local handoff_modes = {
 	devin = {["full-access"] = "bypass", ["accept-edits"] = "accept-edits", auto = "smart", ["read-only"] = "plan", ask = "ask"},
 	zcode = {["full-access"] = "yolo", ["accept-edits"] = "edit", auto = "guarded", ["read-only"] = "plan", ask = "build"},
 }
+local omp_approval_modes = {["full-access"] = "yolo", auto = "yolo", ["accept-edits"] = "write", ask = "always-ask", ["read-only"] = "always-ask"}
 local function setting_string(cx, key)
 	local ok, value = pcall(function() return cx.settings:get(key) end)
 	return ok and text_value(value) or nil
@@ -472,6 +473,7 @@ local function handoff_command(h, cx)
 	if h.agent == "omp" then
 		parts = {"omp"}
 		if text_value(h.model) then table.insert(parts, arg("--model=" .. h.model)) end
+		if text_value(h.mode) then table.insert(parts, arg("--approval-mode=" .. (omp_approval_modes[h.mode] or "always-ask"))) end
 		if text_value(h.effort) then table.insert(parts, arg("--thinking=" .. h.effort)) end
 	else
 		parts = {"tern", "acp", arg(h.agent)}

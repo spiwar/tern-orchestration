@@ -90,6 +90,9 @@ export function discoverAgents(opts: DiscoveryOptions = {}): AgentSpec[] {
  const agy = process.env.TERN_AGY_BIN || executable('agy')
   || (windows ? join(localAppData, 'agy', 'bin', 'agy.exe') : 'agy')
  const agyReady = !!executable(agy)
+ const omp = process.env.TERN_OMP_BIN || executable('omp', opts.path)
+  || join(ternData, 'omp', 'bin', windows ? 'omp.exe' : 'omp')
+ const ompReady = !!executable(omp, opts.path)
  const builtins: AgentSpec[] = [
   codex,
   nodeAgent('claude', 'Claude Code', 'claude-agent-acp', process.env.TERN_CLAUDE_ACP),
@@ -97,6 +100,8 @@ export function discoverAgents(opts: DiscoveryOptions = {}): AgentSpec[] {
    detail: copilotReady ? undefined : `Executable not found: ${copilot}`},
   {id: 'agy', name: 'Antigravity', source: 'builtin', command: agy, args: ['acp'], ready: agyReady,
    detail: agyReady ? undefined : `Executable not found: ${agy}`},
+  {id: 'omp', name: 'omp', source: 'builtin', command: omp, args: ['acp'], ready: ompReady,
+   detail: ompReady ? undefined : `Executable not found: ${omp}`},
  ]
  const agents = new Map(builtins.map(agent => [agent.id, agent]))
  for (const agent of customAgents(opts.settingsPath ?? defaultSettingsPath())) agents.set(agent.id.toLowerCase(), agent)
