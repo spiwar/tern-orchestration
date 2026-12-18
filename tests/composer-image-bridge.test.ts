@@ -1,10 +1,12 @@
 import {afterEach,expect,test} from 'bun:test'
 import {createHash} from 'node:crypto'
-import {mkdtempSync,readFileSync,readdirSync,rmSync} from 'node:fs'
+import {mkdtempSync,readFileSync,readdirSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {TspProxy,apc} from '../src/tsp-proxy'
 import {MAX_BLOB_BYTES} from '../src/read-image-preview'
+import {encodePng} from '../src/composer-media-drop'
+import {extractManifest} from '../src/media-attachments'
 import type {TrayWorkerSnapshot} from '../src/types'
 
 const st='\x1b\\',bel='\x07',chips='dock.composer.chips'
@@ -47,11 +49,11 @@ function ops(s:string):any[]{
  return [...s.matchAll(/\x1b_tsp;f;(\{.*?\})\x1b\\/g)].flatMap(m=>JSON.parse(m[1]).ops)
 }
 
-function setup(features=['annotate'],sf='acp',kinds=['card','image','attachment','row','text','button']){
+function setup(features=['annotate'],sf='acp',kinds=['card','image','attachment','row','text','button'],writeChild?:(s:string)=>void){
  delete process.env.TERN_BLOB_DIR
  const injected:string[]=[]
  const worker:TrayWorkerSnapshot={id:'w',name:'Worker',agent:'codex',status:'running',elapsedMs:1,toolCount:0,task:'task',filesModified:[],events:[]}
- const proxy=new TspProxy({workers:()=>[worker],action(){}},s=>injected.push(s))
+ const proxy=new TspProxy({workers:()=>[worker],action(){},writeChild},s=>injected.push(s))
  const input=(s:string)=>Buffer.from(proxy.input(Buffer.from(s),true)).toString()
  const output=(s:string)=>Buffer.from(proxy.output(Buffer.from(s))).toString()
  let seq=0
@@ -250,4 +252,89 @@ test('native omp and unrelated protocol traffic pass through untouched',async()=
   await Bun.sleep(0)
   expect(injected.join('')).not.toContain('_tsp;b;')
  }
+})
+
+const b64=(s:string)=>Buffer.from(s).toString('base64')
+const quoted=(path:string)=>"'"+path.replaceAll("'","'\\''")+"'"
+const ternPasteEvent=read('OK:pw=cHc=')+read('DATA:mime=Lg==:pw=cHc=;'+b64('text/plain\n'))+read('DONE:pw=cHc=')
+const textReply=(text:string)=>read('OK')+read('DATA:mime='+b64('text/plain')+';'+b64(text))+read('DONE')
+async function until(check:()=>unknown){
+ for(let i=0;i<400&&!check();i++)await Bun.sleep(5)
+ expect(check()).toBeTruthy()
+}
+function dropSetup(gateway=true,sf='acp'){
+ dir=mkdtempSync(join(tmpdir(),'tern-drop-'))
+ const files={png:join(dir,'shot one.png'),md:join(dir,'notes.md'),mp3:join(dir,'tone.mp3')}
+ writeFileSync(files.png,encodePng(new Uint8Array(4*3*2).fill(90),3,2))
+ writeFileSync(files.md,'notes');writeFileSync(files.mp3,'x')
+ const child:string[]=[]
+ const env=setup([],sf,['card','image','attachment','row','text','button','toast'],s=>child.push(s))
+ env.proxy.mediaGateway=gateway
+ return {...env,child,files}
+}
+const pwOf=(event:string)=>event.match(/type=read:status=OK:pw=([^\x1b]+)\x1b\\/)?.[1]
+const childRead=(pw:string,mime:string)=>osc('type=read:pw='+pw+':name='+b64('Paste event')+';'+b64(mime))
+
+test('a dropped image path becomes a native composer image with a manifest and a named chip',async()=>{
+ const {input,output,add,child,files}=dropSetup()
+ expect(input(ternPasteEvent)).toBe(ternPasteEvent)
+ expect([...textReply(quoted(files.png)+' ')].map(input).join('')).toBe(read('OK')+read('DONE'))
+ await until(()=>child.length)
+ const pw=pwOf(child[0])!
+ expect(child[0]).toContain(':mime=Lg==:pw='+pw+';'+b64('image/png'))
+ expect(output('a'+childRead(pw,'image/png')+'b')).toBe('ab')
+ const data=Buffer.concat([...child[1].matchAll(/status=DATA:mime=aW1hZ2UvcG5n;([A-Za-z0-9+/=]+)/g)].map(m=>Buffer.from(m[1],'base64')))
+ expect(extractManifest(data,'image/png')?.manifest).toMatchObject({kind:'image',path:files.png,name:'shot one.png'})
+ const card=add(0)
+ expect(card).toMatchObject({k:'card',p:{role:'omp.composer.chip',kind:'image',head:[{s:'strong',t:'shot one.png'}]}})
+ expect(card.c[0].p.blob).toBe(sha(data))
+ expect(card.c[1].c[0].p.text).toBe('3×2')
+ expect(card.c[1].c[1].p.title).toBe('Remove shot one.png')
+})
+
+test('bracketed-paste drops are intercepted too and split frames are reassembled',async()=>{
+ const {input,child,files}=dropSetup()
+ const wire='x\x1b[200~'+quoted(files.png)+' \x1b[201~y'
+ expect([...wire].map(input).join('')).toBe('xy')
+ await until(()=>child.length)
+ expect(child[0]).toContain(b64('image/png'))
+})
+
+test('non-media, mixed and native omp drops pass through untouched',async()=>{
+ for(const [sf,text] of [['acp','md'],['acp','mixed'],['omp','png']] as const){
+  const {input,child,files}=dropSetup(true,sf)
+  const payload=text==='md'?quoted(files.md):text==='mixed'?quoted(files.png)+' '+quoted(files.md):quoted(files.png)
+  const reply=textReply(payload+' ')
+  expect([...reply].map(input).join('')).toBe(reply)
+  const paste='\x1b[200~'+payload+'\x1b[201~'
+  expect(input(paste)).toBe(paste)
+  await Bun.sleep(20)
+  expect(child).toEqual([])
+  rmSync(dir!,{recursive:true,force:true})
+ }
+})
+
+test('media that cannot attach falls back to pasting the original path with a warning toast',async()=>{
+ const {input,output,injected,child,files}=dropSetup(false)
+ const raw=quoted(files.mp3)
+ input(textReply(raw+' '))
+ await until(()=>child.length)
+ const pw=pwOf(child[0])!
+ expect(child[0]).toContain(b64('text/plain'))
+ output(childRead(pw,'text/plain'))
+ await until(()=>child.length>1)
+ expect(Buffer.from(child[1].match(/;([A-Za-z0-9+/=]+)\x1b\\/)![1],'base64').toString()).toBe(raw+' ')
+ await until(()=>ops(injected.join('')).some(op=>op[0]==='add'&&op[4]?.k==='toast'))
+ const toast=ops(injected.join('')).find(op=>op[0]==='add'&&op[4]?.k==='toast')
+ expect(toast[4].p).toMatchObject({tone:'warning',sub:'tone.mp3',text:expect.stringContaining('gateway')})
+})
+
+test('a session reset cancels queued drops and ignores the stale child read',async()=>{
+ const {proxy,input,output,child,files}=dropSetup()
+ input(textReply(quoted(files.png)+' '+quoted(files.png)+' '))
+ await until(()=>child.length)
+ proxy.resetSession()
+ output(childRead(pwOf(child[0])!,'image/png'))
+ await Bun.sleep(30)
+ expect(child).toHaveLength(1)
 })

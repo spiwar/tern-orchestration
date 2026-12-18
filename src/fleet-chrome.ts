@@ -2,12 +2,13 @@ import type {TrayWorkerSnapshot,WorkerStatus} from './types'
 import type {BackgroundJob} from './background-jobs'
 import {jobHovercardNode,jobWidgetNode,parseJobProgress} from './job-progress'
 import {providerProfile} from './provider-profiles'
+import {formatModelLabel} from './model-icons'
 
 export function txt(id:string,role:string,text:string,extra:any={}){return{id,k:'text',p:{role,text,...extra}}}
 export function row(id:string,role:string,c:any[],p:any={}){return{id,k:'row',p:{role,...p},c}}
 export function col(id:string,role:string,c:any[],p:any={}){return{id,k:'col',p:{role,...p},c}}
 export function btn(id:string,text:string,click:string){return{id,k:'button',p:{text,actions:{click}}}}
-export function modelLine(w:TrayWorkerSnapshot){return[w.model,w.effort].filter(Boolean).join(' · ')}
+export function modelLine(w:TrayWorkerSnapshot){return[formatModelLabel(w.model,w.effort)||w.model,w.effort].filter(Boolean).join(' · ')}
 export function oneLine(text:string){return text.replace(/\s+/g,' ').trim()}
 export function isLive(status:WorkerStatus){return status==='running'||status==='queued'}
 

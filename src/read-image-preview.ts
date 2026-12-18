@@ -1,13 +1,18 @@
 import {createHash} from 'node:crypto'
 import {existsSync} from 'node:fs'
-import {open,readFile,rename,stat,unlink,writeFile} from 'node:fs/promises'
+import {mkdtemp,open,readFile,rename,rm,stat,unlink,writeFile} from 'node:fs/promises'
+import {homedir,tmpdir} from 'node:os'
 import {basename,extname,isAbsolute,join,resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
+import {mediaTool,runMediaTool} from './media-attachments'
 
 const ST='\x1b\\'
 export const MAX_BLOB_BYTES=16*1024*1024
+export const MAX_SVG_BYTES=256*1024
 const MAX_MEDIA_BYTES=64*1024*1024
 const MAX_RASTER_SIDE=4096
+const MAX_PREVIEW_SIDE=2048
+const SVG_MIME='image/svg+xml'
 const IMAGE_MIMES:Record<string,string>={
  '.png':'image/png',
  '.jpg':'image/jpeg',
@@ -22,10 +27,14 @@ const READ_PREFIX=/^(?:read|view|open|inspect)(?:\s+(?:file|image|media|video|au
 let tmpCounter=0
 
 export type ImageDimensions={width:number;height:number}
-export type ImageBlob=ImageDimensions&{id:string;mime:string;bytes:Uint8Array}
+export type StagedBlob={id:string;mime:string;bytes:Uint8Array}
+export type ImageBlob=ImageDimensions&StagedBlob
 export type LoadedReadImage=
  |(ImageBlob&{kind:'blob';name:string;path:string;cachedInBlobDir:boolean})
+ |(StagedBlob&{kind:'svg';name:string;path:string;cachedInBlobDir:boolean})
  |{kind:'media';path:string;name:string}
+
+const isSvgPath=(path:string)=>extname(path).toLowerCase()==='.svg'
 
 export function imageMimeForPath(path:string){
  return IMAGE_MIMES[extname(path).toLowerCase()]
@@ -111,16 +120,40 @@ function normalizeCandidatePath(raw:string,cwd?:string){
    candidate=fileURLToPath(url)
   }catch{return undefined}
  }else if(/^\w+:\/\//.test(candidate))return undefined
- if(!imageMimeForPath(candidate)&&!STREAM_MEDIA.test(candidate))return undefined
+ else if(/^~[\\/]/.test(candidate)){
+  const rest=candidate.replace(/^~[\\/]+/,'')
+  candidate=join(homedir(),process.platform==='win32'?rest:rest.replaceAll('\\','/'))
+ }
+ if(!imageMimeForPath(candidate)&&!isSvgPath(candidate)&&!STREAM_MEDIA.test(candidate))return undefined
  return isAbsolute(candidate)||/^[A-Za-z]:[\\/]/.test(candidate)?candidate:resolve(cwd??process.cwd(),candidate)
 }
 
-type ReadProps={title?:string;target?:string;name?:string;href?:string;children?:string[]}
+function spanText(span:unknown):string{
+ if(typeof span==='string')return span
+ if(Array.isArray(span))return span.map(spanText).join('')
+ if(span&&typeof span==='object'){
+  if('text'in span)return spanText((span as {text?:unknown}).text)
+  if('t'in span)return spanText((span as {t?:unknown}).t)
+ }
+ return ''
+}
 
-export function extractReadMediaPaths(props:ReadProps,cwd?:string,nodes?:Map<string,ReadNode>){
+function collectSpanHrefs(span:unknown,out:string[]){
+ if(Array.isArray(span)){for(const item of span)collectSpanHrefs(item,out);return}
+ if(span&&typeof span==='object'){
+  const obj=span as {href?:unknown;text?:unknown;t?:unknown}
+  if(typeof obj.href==='string')out.push(obj.href)
+  if(obj.text!==undefined)collectSpanHrefs(obj.text,out)
+  if(obj.t!==undefined)collectSpanHrefs(obj.t,out)
+ }
+}
+
+type ReadProps={title?:string;target?:string;name?:string;role?:string;href?:string;children?:string[]}
+
+export function extractReadMediaPaths(props:ReadProps,cwd?:string,nodes?:ReadonlyMap<string,ReadNode>){
  const title=props.title?.trim()??''
  const match=title.match(READ_PREFIX)
- if(!match&&!READ_VERB.test(title)&&!READ_VERB.test(props.name?.trim()??''))return []
+ if(!match&&!READ_VERB.test(title)&&!READ_VERB.test(props.name?.trim()??'')&&props.role!=='omp.tool.read')return []
  const paths=new Map<string,string>(),short=new Set<string>(),names=new Set<string>()
  const add=(raw?:string)=>{
   if(typeof raw!=='string')return
@@ -133,18 +166,46 @@ export function extractReadMediaPaths(props:ReadProps,cwd?:string,nodes?:Map<str
   }else if(!paths.has(key))short.add(key)
   paths.set(key,path)
  }
+ const textOf=(node:ReadNode)=>node.text||spanText(node.spans)
+ const addNode=(node:ReadNode)=>{
+  add(node.href)
+  if(node.spans!==undefined){
+   const hrefs:string[]=[]
+   collectSpanHrefs(node.spans,hrefs)
+   for(const href of hrefs)add(href)
+  }
+  add(node.path)
+  add(textOf(node))
+ }
  add(props.href)
  for(const source of [props.target,match?.[1]??title]){
   for(const part of source?.split(/(?<=\.\w{1,8}["']?)\s*,\s*/)??[])add(part)
  }
+ const collectFileRow=(id:string,parts:string[])=>{
+  const node=nodes?.get(id)
+  if(!node||node.k==='tool'||node.k==='image'||node.k==='media')return
+  if(node.role&&node.role!=='omp.tool.file'&&node.role.startsWith('omp.tool.'))return
+  if(node.role==='omp.tool.file'||node.k==='text'){
+   addNode(node)
+   const text=textOf(node)
+   if(text)parts.push(text)
+  }
+  for(const childId of node.children)collectFileRow(childId,parts)
+ }
  const visit=(id:string)=>{
   const child=nodes?.get(id)
   if(!child||child.k==='tool'||child.k==='image'||child.k==='media')return
-  if(child.role==='omp.tool.file'||child.k==='text'){
-   add(child.href)
-   add(child.path)
-   add(child.text)
+  if(child.role==='omp.tool.file'){
+   const parts:string[]=[]
+   collectFileRow(id,parts)
+   let combined=''
+   for(const part of parts){
+    combined+=part
+    add(combined)
+   }
+   return
   }
+  if(child.k==='text')addNode(child)
   child.children.forEach(visit)
  }
  props.children?.forEach(visit)
@@ -160,7 +221,7 @@ export function imageBlob(bytes:Uint8Array,mime:string,dims=parseImageDimensions
  return {...dims,id:createHash('sha256').update(bytes).digest('hex'),bytes,mime}
 }
 
-export async function stageImageBlob({id,bytes}:ImageBlob,blobDir=process.env.TERN_BLOB_DIR){
+export async function stageImageBlob({id,bytes}:StagedBlob,blobDir=process.env.TERN_BLOB_DIR){
  if(!blobDir||!existsSync(blobDir))return false
  const dest=join(blobDir,id)
  if(existsSync(dest))return true
@@ -175,13 +236,45 @@ export async function stageImageBlob({id,bytes}:ImageBlob,blobDir=process.env.TE
  }
 }
 
-export async function loadReadImagePreview(path:string,blobDir=process.env.TERN_BLOB_DIR):Promise<LoadedReadImage|undefined>{
+export async function transcodePreviewBlob(path:string):Promise<ImageBlob|undefined>{
+ if(!mediaTool('ffmpeg'))return undefined
+ const dir=await mkdtemp(join(tmpdir(),'tern-orch-preview-'))
+ try{
+  const scale=`scale='min(${MAX_PREVIEW_SIDE},iw)':'min(${MAX_PREVIEW_SIDE},ih)':force_original_aspect_ratio=decrease`
+  for(const quality of ['3','6']){
+   const out=join(dir,`preview-${quality}.jpg`)
+   try{
+    await runMediaTool('ffmpeg',['-i',path,'-frames:v','1','-vf',scale,'-q:v',quality,out])
+   }catch{return undefined}
+   let bytes:Uint8Array
+   try{bytes=await readFile(out)}catch{continue}
+   const blob=imageBlob(bytes,'image/jpeg')
+   if(blob)return blob
+  }
+  return undefined
+ }finally{await rm(dir,{recursive:true,force:true}).catch(()=>{})}
+}
+
+export async function loadReadImagePreview(
+ path:string,
+ blobDir=process.env.TERN_BLOB_DIR,
+ transcode:typeof transcodePreviewBlob=transcodePreviewBlob,
+):Promise<LoadedReadImage|undefined>{
  const mime=imageMimeForPath(path)
- if(!mime&&!STREAM_MEDIA.test(path))return undefined
+ const svg=!mime&&isSvgPath(path)
+ if(!mime&&!svg&&!STREAM_MEDIA.test(path))return undefined
  let info
  try{info=await stat(path)}catch{return undefined}
  if(!info.isFile()||info.size<=0)return undefined
  const name=basename(path)
+ if(svg){
+  if(info.size>MAX_SVG_BYTES)return undefined
+  let bytes:Uint8Array
+  try{bytes=await readFile(path)}catch{return undefined}
+  if(!/<svg\b/i.test(Buffer.from(bytes).toString('utf8')))return undefined
+  const blob:StagedBlob={id:createHash('sha256').update(bytes).digest('hex'),mime:SVG_MIME,bytes}
+  return {kind:'svg',...blob,name,path,cachedInBlobDir:await stageImageBlob(blob,blobDir)}
+ }
  if(!mime)return {kind:'media',path,name}
  if(info.size>MAX_MEDIA_BYTES)return undefined
  if(info.size>MAX_BLOB_BYTES){
@@ -190,15 +283,17 @@ export async function loadReadImagePreview(path:string,blobDir=process.env.TERN_
    const head=new Uint8Array(Math.min(info.size,65536))
    const {bytesRead}=await fh.read(head,0,head.byteLength,0)
    if(!parseImageDimensions(head.subarray(0,bytesRead),mime))return undefined
-   return {kind:'media',path,name}
   }catch{return undefined}finally{await fh.close()}
+  const preview=await transcode(path)
+  if(!preview)return undefined
+  return {kind:'blob',...preview,name,path,cachedInBlobDir:await stageImageBlob(preview,blobDir)}
  }
  let bytes:Uint8Array
  try{bytes=await readFile(path)}catch{return undefined}
  const dims=parseImageDimensions(bytes,mime)
  if(!dims)return undefined
- const blob=imageBlob(bytes,mime,dims)
- if(!blob)return {kind:'media',path,name}
+ const blob=imageBlob(bytes,mime,dims)??await transcode(path)
+ if(!blob)return undefined
  return {kind:'blob',...blob,name,path,cachedInBlobDir:await stageImageBlob(blob,blobDir)}
 }
 
@@ -221,7 +316,7 @@ export function tspBlob(bytes:Uint8Array,mime:string,limit=65_536,chunkId?:strin
  return out
 }
 
-type ReadNode=ReadProps&{id:string;parentId:string;k:string;role?:string;chatPart?:string;blob?:string;path?:string;text?:string;status?:string;children:string[]}
+type ReadNode=ReadProps&{id:string;parentId:string;k:string;chatPart?:string;blob?:string;path?:string;text?:string;spans?:unknown;status?:string;children:string[]}
 type PreviewNode={id:string;k:string;p?:Record<string,any>;c?:PreviewNode[]}
 type ReadEntry={loaded?:LoadedReadImage}
 type Gallery={parent:string;before:string|null;node:PreviewNode}
@@ -233,11 +328,14 @@ function previewItem(id:string,loaded:LoadedReadImage,kinds?:Set<string>):Previe
   return {id:id+'.media',k:'media',p:{role:'orch.read.media',path:loaded.path,max:{w:'36ch',h:'12lines'}}}
  }
  if(kinds&&!kinds.has('image'))return
- const {name,path,width,height}=loaded
- const picture={blob:loaded.id,w:width,h:height,alt:name}
+ const {name,path}=loaded
+ const picture=loaded.kind==='blob'
+  ?{blob:loaded.id,w:loaded.width,h:loaded.height,alt:name}
+  :{blob:loaded.id,alt:name}
+ const caption=loaded.kind==='blob'?`${name} · ${loaded.width}×${loaded.height}`:name
  const hovercard={k:'col',p:{role:'omp.reads.peek'},c:[
   {k:'image',p:picture},
-  {k:'text',p:{text:`${name} · ${width}×${height}`,truncate:'middle'}},
+  {k:'text',p:{text:caption,truncate:'middle'}},
  ]}
  return {id:id+'.pic',k:'image',p:{role:'omp.reads.image',...picture,title:path,path,hovercard},
   c:[{id:id+'.name',k:'text',p:{text:name,truncate:'middle'}}]}
@@ -247,9 +345,22 @@ export class ReadGallery{
  private entries=new Map<string,Map<string,ReadEntry>>()
  private pending=new Map<string,Promise<LoadedReadImage|undefined>>()
  private mounted=new Map<string,Gallery>()
+ private readyQueue:Array<()=>void>=[]
+ private flushing=false
+ private generation=0
  private dirty=true
  private hidden=false
  invalidate(){this.dirty=true}
+ private enqueueReady(fn:()=>void){
+  const gen=this.generation
+  this.readyQueue.push(()=>{if(gen===this.generation)fn()})
+  if(this.flushing)return
+  this.flushing=true
+  queueMicrotask(()=>{
+   this.flushing=false
+   for(const run of this.readyQueue.splice(0))run()
+  })
+ }
  observe(id:string,paths:string[],load:typeof loadReadImagePreview,ready:(image?:LoadedReadImage)=>void){
   const previous=this.entries.get(id)
   if(!previous&&!paths.length)return
@@ -273,13 +384,15 @@ export class ReadGallery{
     }
     this.invalidate()
     entry.loaded=loaded
-    ready(loaded)
+    this.enqueueReady(()=>ready(loaded))
    })
   }
   this.entries.set(id,next)
  }
  blob(id:string){
-  for(const group of this.entries.values())for(const {loaded} of group.values())if(loaded?.kind==='blob'&&loaded.id===id)return loaded
+  for(const group of this.entries.values())for(const {loaded} of group.values()){
+   if((loaded?.kind==='blob'||loaded?.kind==='svg')&&loaded.id===id)return loaded
+  }
  }
  forget(removed:Set<string>){
   this.invalidate()
@@ -287,13 +400,15 @@ export class ReadGallery{
   for(const [key,gallery] of this.mounted)if(removed.has(gallery.parent))this.mounted.delete(key)
  }
  reset(){
+  this.generation++
+  this.readyQueue.length=0
   this.entries.clear()
   this.pending.clear()
   const ops=[...this.mounted.keys()].map(id=>['del',id])
   this.mounted.clear()
   return ops
  }
- sync(roots:Set<string>,nodes:Map<string,ReadNode>,cwd:string|undefined,hidden:boolean,
+ sync(roots:Set<string>,nodes:ReadonlyMap<string,ReadNode>,cwd:string|undefined,hidden:boolean,
   kinds:Set<string>|undefined,update:(ops:any[],before:PreviewNode,after:PreviewNode)=>void){
   if(!this.dirty&&hidden===this.hidden||!this.entries.size&&!this.mounted.size)return []
   this.hidden=hidden
@@ -327,31 +442,39 @@ export class ReadGallery{
   }
   const next=new Map<string,Gallery>()
   for(const [scope,{tools,native}] of groups){
-   const items:PreviewNode[]=[],files:PreviewNode[]=[],seen=new Set<string>()
+   const images:PreviewNode[]=[],files:PreviewNode[]=[],seen=new Set<string>()
    for(const tool of tools){
     let index=0
     for(const [key,{loaded:image}] of this.entries.get(tool.id)!){
      const id=index?'orch.read.item.'+index+'.'+tool.id:'orch.read.img.'+tool.id
      index++
-     if(!image||native.has(key)||seen.has(key)||image.kind==='blob'&&native.has(image.id))continue
+     const isImage=image?.kind==='blob'||image?.kind==='svg'
+     if(!image||native.has(key)||seen.has(key)||isImage&&native.has(image.id))continue
      const item=previewItem(id,image,kinds)
      if(!item)continue
      seen.add(key)
-     items.push(item)
-     files.push({id:id+'.file',k:'text',p:{text:image.name,title:image.path,path:image.path,truncate:'middle'}})
+     if(isImage)images.push(item)
+     else files.push(item)
     }
    }
-   if(!items.length)continue
+   if(!images.length&&!files.length)continue
    const anchor=tools[0],parent=anchor.parentId
    const siblings=parent==='main'?[...roots]:nodes.get(parent)?.children??[]
    const before=siblings[siblings.indexOf(anchor.id)+1]??null
    const id='orch.read.img.'+anchor.id
-   const images={id,k:'row',p:{role:'omp.reads.images',wrap:true,hidden},c:items}
    const root=nodes.get(scope)
    const standalone=tools.length===1&&this.entries.get(anchor.id)?.size===1&&!root?.role&&!root?.chatPart
-   const node=standalone?images:{id:id+'.gallery',k:'col',p:{role:'omp.reads',chatPart:'reply',hidden},c:[
-    images,{id:id+'.files',k:'row',p:{role:'omp.reads.files',wrap:true},c:files},
-   ]}
+   let node:PreviewNode
+   if(standalone){
+    node=images.length
+     ?{id,k:'row',p:{role:'omp.reads.images',wrap:true,hidden},c:images}
+     :{id,k:'row',p:{role:'omp.reads.files',gap:'sm',wrap:true,hidden},c:files}
+   }else{
+    const rows:PreviewNode[]=[]
+    if(images.length)rows.push({id,k:'row',p:{role:'omp.reads.images',wrap:true},c:images})
+    if(files.length)rows.push({id:id+'.files',k:'row',p:{role:'omp.reads.files',gap:'sm',wrap:true},c:files})
+    node={id:id+'.gallery',k:'col',p:{role:'omp.reads',chatPart:'reply',gap:'sm',hidden},c:rows}
+   }
    next.set(node.id,{node,parent,before})
   }
   const ops:any[]=[]

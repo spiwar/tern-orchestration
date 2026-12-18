@@ -7,6 +7,7 @@ import {delimiter,join,resolve} from 'node:path'
 import {SessionIdentityTracker} from '../src/session-identity'
 import {TraySession} from '../src/tray-session'
 import type {CoordinatorBinding,TrayWorkerSnapshot,WorkerView} from '../src/types'
+import {widgetNode,type WidgetSpec} from '../src/widget-nodes'
 
 test('stripShimsFromPath removes Windows shim entries while preserving the remaining PATH',()=>{
  const before='C:\\Program Files (x86)\\Agent Tools\\bin'
@@ -665,7 +666,7 @@ test('a coordinator wake becomes a native receipt and Open preserves the hidden 
     {id:receiptId+'.av',k:'avatar',p:{role:'orch.avatar',icon:'provider:openai',text:'BrokerWorkflow',seed:'codex',size:'xs',status:'success',title:'BrokerWorkflow'}},
     {id:receiptId+'.name',k:'text',p:{role:'omp.fleet.receipt.name',text:'BrokerWorkflow'}},
     {id:receiptId+'.verb',k:'text',p:{role:'omp.fleet.receipt.verb',text:'finished'}},
-    {id:receiptId+'.meta',k:'text',p:{role:'omp.fleet.receipt.meta',text:'gpt-5.4 · 19.7s · 15 tools'}},
+    {id:receiptId+'.meta',k:'text',p:{role:'omp.fleet.receipt.meta',text:'GPT-5.4 · 19.7s · 15 tools'}},
    ]},
    {id:receiptId+'.line',k:'text',p:{role:'omp.fleet.receipt.line',text:'Broker reviewed'}},
    {id:receiptId+'.acts',k:'row',p:{role:'omp.fleet.receipt.acts'},c:[
@@ -802,7 +803,7 @@ test('tray cards expose native metadata, tool spans, and failed-worker actions',
  for(const card of [active,ok]){
   expect(card.c.some((n:any)=>n.p.role==='omp.tray.acts')).toBe(false)
   const meta=card.c.find((n:any)=>n.p.role==='omp.tray.meta')
-  expect(meta.c.map((n:any)=>n.p.text)).toEqual(['gpt-5.4 · xhigh',card===active?'8%':'2%'])
+  expect(meta.c.map((n:any)=>n.p.text)).toEqual(['GPT-5.4 · xhigh',card===active?'8%':'2%'])
  }
  const role=(card:any,name:string)=>card.c.find((n:any)=>n.p.role===`omp.tray.${name}`)
  expect(role(bad,'why').p.text).toBe('Worker exited')
@@ -853,7 +854,7 @@ test('delegate subtree becomes a live native agent while ACP retains the origina
  expect(mount[4]).toMatchObject({id:wrap,k:'row',p:{role:'orch.agent.wrap',align:'start',gap:'xs',hidden:false}})
  const [avatar,nativeAgent]=mount[4].c
  expect(avatar).toEqual({id:`${agent}.av`,k:'avatar',p:{role:'orch.avatar',icon:'provider:openai',text:'WorkerRuntime',seed:'codex',size:'sm',status:'pending',title:'WorkerRuntime'}})
- expect(nativeAgent).toMatchObject({id:agent,k:'agent',p:{name:'WorkerRuntime',agent:'codex',status:'running',model:'gpt-5.4',thinking:'thinkingXhigh',
+ expect(nativeAgent).toMatchObject({id:agent,k:'agent',p:{name:'WorkerRuntime',agent:'codex',status:'running',model:'GPT-5.4',thinking:'thinkingXhigh',
   badges:[{text:'read-only'},{text:'background'}],stats:{tools:15,context:0.08,age:19700},tool:{name:'Grep',intent:'shader'},collapsible:true,collapsed:true,hidden:false}})
  expect(nativeAgent.p.stats.tokens).toBeUndefined()
  expect(nativeAgent.p.task).toStartWith('Review TSP')
@@ -1444,7 +1445,7 @@ test('worker chat mounts in main, streams in place, switches workers and restore
  const [model,extras,send]=bar[4].c
  expect(model.p.composerPart).toBe('model')
  expect(model.p.actions).toBeUndefined()
- expect(model.c).toMatchObject([{k:'icon',p:{name:'provider:openai'}},{p:{text:'gpt-5.4'}},{p:{text:'xhigh',composerPart:'effort'}}])
+ expect(model.c).toMatchObject([{k:'icon',p:{name:'provider:openai'}},{p:{text:'GPT-5.4'}},{p:{text:'xhigh',composerPart:'effort'}}])
  expect(extras).toMatchObject({k:'status',p:{composerPart:'extras',grow:1},c:[{p:{text:'full-access',icon:'shield'}}]})
  expect(extras.c[0].p.actions).toBeUndefined()
  expect(opened.find(op=>op[0]==='add'&&op[1]==='orch.worker.cwd')?.[4].p).toMatchObject({text:'project',icon:'folder',title:a.worker.cwd})
@@ -2448,4 +2449,243 @@ test('ACP composer model pill icon survives resetSession(true) between initial m
  expect(effortAdd?.[3]).toBe('dock.composer.editor.bar.model.orch-icon')
  const iconSet=ops.find(([op,id])=>op==='set'&&id==='dock.composer.editor.bar.model.orch-icon')
  expect(iconSet?.[2]).toEqual({role:'orch.composer.model.icon',name:'provider:gemini',hidden:false})
+})
+
+test('reports coordinator model changes on ACP and native omp surfaces while ignoring placeholders, effort and worker pills',()=>{
+ const acpModels:string[]=[]
+ const acpProxy=new TspProxy({workers:()=>[],action(){},modelChanged:model=>acpModels.push(model)},()=>{},undefined,'devin')
+ acpOps(acpProxy,1,[['add','dock','root',null,{id:'dock',k:'col',c:[
+  {id:'dock.composer',k:'col',p:{role:'omp.composer'},c:[
+   {id:'dock.composer.bar',k:'row',p:{role:'omp.composer.bar'},c:[
+    {id:'dock.composer.bar.model',k:'row',p:{role:'omp.composer.model',title:'Model'},c:[
+     {id:'m.effort',k:'effort',p:{role:'omp.composer.model.effort',text:'high'}},
+     {id:'m.name',k:'text',p:{text:'Loading'}},
+     {id:'m.chev',k:'icon',p:{name:'chev'}},
+    ]},
+   ]},
+  ]},
+ ]}]])
+ expect(acpModels).toEqual([])
+ expect(acpProxy.coordinatorModel).toBeUndefined()
+
+ acpOps(acpProxy,2,[['text','m.name','replace','Model']])
+ acpOps(acpProxy,3,[['text','m.name','replace','Default']])
+ expect(acpModels).toEqual([])
+
+ acpOps(acpProxy,4,[['text','m.name','replace','Gemini 4 Neon']])
+ acpOps(acpProxy,5,[['text','m.name','replace','Gemini 4 Neon']])
+ acpOps(acpProxy,6,[['set','m.name',{spans:[{t:'Claude '},{t:'Opus 5.5'}]}]])
+ expect(acpModels).toEqual(['Gemini 4 Neon','Claude Opus 5.5'])
+ expect(acpProxy.coordinatorModel).toBe('Claude Opus 5.5')
+
+ acpProxy.syncModel()
+ expect(acpModels).toEqual(['Gemini 4 Neon','Claude Opus 5.5','Claude Opus 5.5'])
+
+ const ompModels:string[]=[]
+ const ompProxy=new TspProxy({workers:()=>[],action(){},modelChanged:model=>ompModels.push(model)},()=>{},undefined,'omp')
+ ompProxy.output(Buffer.from(apc('o',{id:'native',role:'omp.session'})))
+ frameOps(ompProxy.output(Buffer.from(apc('f',{sf:'native',s:1,ops:[['add','dock','root',null,{id:'dock',k:'col',c:[
+  {id:'dock.composer',k:'col',p:{role:'omp.composer'},c:[
+   {id:'dock.composer.bar',k:'row',p:{role:'omp.composer.bar'},c:[
+    {id:'orch.worker.model',k:'row',p:{role:'omp.composer.model'},c:[{id:'owm.name',k:'text',p:{text:'Claude Haiku 4'}}]},
+    {id:'omp.model',k:'row',p:{role:'omp.composer.model',title:'Model'},c:[
+     {id:'omp.model.icon',k:'icon',p:{name:'model'}},
+     {id:'omp.model.name',k:'text',p:{text:'GPT-6.3 Astra'}},
+     {id:'omp.model.effort',k:'text',p:{role:'omp.composer.effort',text:'xhigh'}},
+    ]},
+   ]},
+  ]},
+ ]}]]}))))
+ expect(ompModels).toEqual(['GPT-6.3 Astra'])
+ expect(ompProxy.coordinatorModel).toBe('GPT-6.3 Astra')
+
+ frameOps(ompProxy.output(Buffer.from(apc('f',{sf:'native',s:2,ops:[['set','omp.model.name',{text:'GLM-5.4'}]]}))))
+ expect(ompModels).toEqual(['GPT-6.3 Astra','GLM-5.4'])
+ expect(ompProxy.coordinatorModel).toBe('GLM-5.4')
+})
+
+const testWidget=(id:string,extra:Partial<WidgetSpec>={}):WidgetSpec=>({
+ id,pane:'1',windowKey:'win',kind:'html',title:'Theme Mockup',summary:'Interactive preview',
+ placement:'auto',url:`http://127.0.0.1/artifacts/${id}`,createdAt:1,...extra,
+})
+
+test('render_widget anchors live and resumed snapshot widgets after their tool calls and skips unanchored history',()=>{
+ const anchoredId='a_1111222233334444'
+ const staleId='a_9999888877776666'
+ const anchored=testWidget(anchoredId)
+ const stale=testWidget(staleId,{title:'Old Mockup'})
+
+ const {p:resumed,injected:resumedInjected}=setup([])
+ resumed.setWidgets([stale,anchored])
+ acpOps(resumed,1,[['add','main','acp',null,{id:'main',k:'col',c:[
+  {id:'turn1',k:'col',c:[
+   {id:'t1',k:'tool',p:{title:'mcp__tern-orchestration__render_widget'},c:[
+    resultNode('t1.out',JSON.stringify({ok:true,widget_id:anchoredId,url:anchored.url})),
+   ]},
+   {id:'reply1',k:'md',p:{text:'Here is the mockup.'}},
+  ]},
+  {id:'turn2',k:'col',c:[
+   {id:'u2',k:'card',p:{role:'omp.user'},c:[{id:'u2.t',k:'text',p:{text:`render_widget widget_id="${staleId}"`}}]},
+   {id:'r2',k:'md',p:{text:'Follow-up reply.'}},
+  ]},
+ ]}]])
+ const resumedOps=resumedInjected.flatMap(frameOps)
+ expect(resumedOps).toEqual([
+  ['add',`orch.widget.${anchoredId}`,'turn1','reply1',widgetNode(anchored)],
+ ])
+ expect(resumedOps.some(([,id])=>id===`orch.widget.${staleId}`)).toBe(false)
+
+ const {p:live,injected:liveInjected}=setup([])
+ acpOps(live,1,[['add','main','acp',null,{id:'main',k:'col',c:[
+  {id:'turn1',k:'col',c:[
+   {id:'t1',k:'tool',p:{title:'call_mcp_tool',target:'ServerName="tern-orchestration", ToolName="render_widget"'},c:[
+    resultNode('t1.out',`{"ok":true,"widget_id":"${anchoredId}"}`),
+   ]},
+   {id:'reply1',k:'md',p:{text:'Rendered.'}},
+  ]},
+ ]}]])
+ live.mountWidget(anchored)
+ expect(liveInjected.flatMap(frameOps)).toEqual([
+  ['add',`orch.widget.${anchoredId}`,'turn1','reply1',widgetNode(anchored)],
+ ])
+
+ const {p:omp,injected:ompInjected}=setup([])
+ omp.output(Buffer.from(apc('o',{id:'omp-1',role:'omp.session'})))
+ omp.output(Buffer.from(apc('f',{sf:'omp-1',s:1,ops:[['add','main','omp-1',null,{id:'main',k:'col',c:[
+  {id:'t1',k:'tool',p:{name:'render_widget',role:'omp.tool.render_widget',title:'Render widget'},c:[
+   {id:'t1.r',k:'rows',p:{lines:[`{"ok":true,"widget_id":"${anchoredId}"}`]}},
+  ]},
+  {id:'r1',k:'md',p:{text:'After widget'}},
+ ]}]]})))
+ omp.setWidgets([stale,anchored])
+ expect(ompInjected.flatMap(frameOps)).toEqual([
+  ['add',`orch.widget.${anchoredId}`,'main','r1',widgetNode(anchored)],
+ ])
+})
+
+test('live-mounted widget moves into place when tool output arrives late and tracks tool moves without redundant churn',()=>{
+ const widgetId='a_aaaabbbbccccdddd'
+ const widget=testWidget(widgetId)
+ const {p,injected}=setup([])
+ acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col',c:[
+  {id:'turn1',k:'col',c:[
+   {id:'t1',k:'tool',p:{title:'Called render_widget from tern-orchestration'},c:[resultNode('t1.out','{"ok":true,"widget_id":"a_aaaa')]},
+   {id:'reply1',k:'md',p:{text:'Working...'}},
+  ]},
+ ]}]])
+ p.mountWidget(widget)
+ expect(injected.flatMap(frameOps)).toEqual([
+  ['add',`orch.widget.${widgetId}`,'main',null,widgetNode(widget)],
+ ])
+
+ acpOps(p,2,[['text','t1.out','append','bbbbccccdddd"}']])
+ expect(injected.flatMap(frameOps).at(-1)).toEqual(['move',`orch.widget.${widgetId}`,'turn1','reply1'])
+
+ const beforeIdle=injected.length
+ acpOps(p,3,[['add','turn2','main',null,{id:'turn2',k:'col',c:[{id:'r2',k:'md',p:{text:'Next turn'}}]}]])
+ expect(injected.length).toBe(beforeIdle)
+
+ acpOps(p,4,[
+  ['add','fold1','turn1','reply1',{id:'fold1',k:'section',c:[]}],
+  ['move','t1','fold1',null],
+ ])
+ expect(injected.flatMap(frameOps).at(-1)).toEqual(['move',`orch.widget.${widgetId}`,'fold1',null])
+})
+
+test('live mountWidget works immediately without a tool anchor and survives reconnect snapshots without mounting stale widgets',()=>{
+ const liveId='a_1234567890abcdef'
+ const staleId='a_fedcba0987654321'
+ const liveWidget=testWidget(liveId,{kind:'doc',spec:{text:'Live doc'}})
+ const staleWidget=testWidget(staleId,{title:'Stale'})
+ const {p,injected}=setup([])
+ p.output(Buffer.from(apc('o',{id:'omp-live',role:'omp.session'})))
+ p.output(Buffer.from(apc('f',{sf:'omp-live',s:1,ops:[['add','main','omp-live',null,{id:'main',k:'col',c:[
+  {id:'u1',k:'card',p:{role:'omp.user'}},
+ ]}]]})))
+ p.mountWidget(liveWidget)
+ expect(injected.flatMap(frameOps)).toEqual([
+  ['add',`orch.widget.${liveId}`,'main',null,widgetNode(liveWidget)],
+ ])
+
+ const countBeforeReconnect=injected.length
+ p.resetSession(false)
+ p.setWidgets([staleWidget,liveWidget])
+ const reconnectOps=injected.slice(countBeforeReconnect).flatMap(frameOps)
+ expect(reconnectOps.some(([,id])=>id===`orch.widget.${staleId}`)).toBe(false)
+ expect(reconnectOps.some(([op,id])=>op==='del'&&id===`orch.widget.${liveId}`)).toBe(false)
+ expect(reconnectOps.some(([op,id])=>op==='add'&&id===`orch.widget.${liveId}`)).toBe(false)
+})
+
+test('removing or rewinding an anchor tool removes its widget cleanly without resurrecting on snapshot updates',()=>{
+ const id1='a_0011223344556677'
+ const id2='a_8899aabbccddeeff'
+ const w1=testWidget(id1)
+ const w2=testWidget(id2)
+ const {p,injected}=setup([])
+ acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col',c:[
+  {id:'t1',k:'tool',p:{title:'tern-orchestration: render_widget'},c:[resultNode('t1.out',`widget_id=${id1}`)]},
+  {id:'r1',k:'md',p:{text:'One'}},
+  {id:'turn2',k:'col',c:[
+   {id:'t2',k:'tool',p:{title:'Render widget'},c:[resultNode('t2.out',`widget_id=${id2}`)]},
+  ]},
+ ]}]])
+ p.mountWidget(w1)
+ p.mountWidget(w2)
+ expect(injected.flatMap(frameOps)).toEqual([
+  ['add',`orch.widget.${id1}`,'main','r1',widgetNode(w1)],
+  ['add',`orch.widget.${id2}`,'turn2',null,widgetNode(w2)],
+ ])
+
+ const delTool=acpOps(p,2,[['del','t1']])
+ expect(delTool).toContainEqual(['del',`orch.widget.${id1}`])
+ const delTurn=acpOps(p,3,[['del','turn2']])
+ expect(delTurn.some(([op,id])=>op==='del'&&id===`orch.widget.${id2}`)).toBe(false)
+
+ const beforeSnapshot=injected.length
+ p.setWidgets([w1,w2])
+ expect(injected.slice(beforeSnapshot)).toEqual([])
+
+ acpOps(p,4,[['add','t1b','main','r1',{id:'t1b',k:'tool',p:{title:'Render widget'},c:[resultNode('t1b.out',`widget_id=${id1}`)]}]])
+ expect(injected.slice(beforeSnapshot).flatMap(frameOps)).toEqual([
+  ['add',`orch.widget.${id1}`,'main','r1',widgetNode(w1)],
+ ])
+})
+
+test('worker-chat hide and restore preserve anchored widgets and mount deferred anchored widgets in place',async()=>{
+ const id1='a_1010101010101010'
+ const id2='a_2020202020202020'
+ const w1=testWidget(id1)
+ const w2=testWidget(id2,{kind:'doc',spec:{text:'Second'}})
+ for(const features of [[],['dock']]){
+  const {p,injected}=setup([w(workerId,'running')])
+  p.input(Buffer.from(apc('r',{r:'hello',kinds:['doc','web'],credits:32,features})))
+  acpOps(p,1,[
+   ['add','main','acp',null,{id:'main',k:'col',c:[
+    {id:'turn1',k:'col',c:[
+     {id:'t1',k:'tool',p:{title:'Called render_widget from tern-orchestration'},c:[resultNode('t1.out',`{"widget_id":"${id1}"}`)]},
+     {id:'reply1',k:'md',p:{text:'First'}},
+    ]},
+    {id:'turn2',k:'col',c:[
+     {id:'t2',k:'tool',p:{title:'Called render_widget from tern-orchestration'},c:[resultNode('t2.out',`{"widget_id":"${id2}"}`)]},
+     {id:'reply2',k:'md',p:{text:'Second'}},
+    ]},
+   ]}],
+   composerMount,
+  ])
+  p.mountWidget(w1)
+  await p.openWorkerChat(workerId)
+  p.mountWidget(w2)
+  const whileHidden=injected.flatMap(frameOps)
+  expect(whileHidden).toContainEqual(['set',`orch.widget.${id1}`,{hidden:true}])
+  expect(whileHidden.some(([,id])=>id===`orch.widget.${id2}`)).toBe(false)
+
+  p.exitWorkerChat()
+  const allOps=injected.flatMap(frameOps)
+  expect(allOps).toContainEqual(['set',`orch.widget.${id1}`,{hidden:false}])
+  expect(allOps.filter(([op,id])=>op==='add'&&id===`orch.widget.${id1}`)).toEqual([
+   ['add',`orch.widget.${id1}`,'turn1','reply1',widgetNode(w1)],
+  ])
+  expect(allOps).toContainEqual(['add',`orch.widget.${id2}`,'turn2','reply2',widgetNode(w2)])
+  expect(allOps.some(([op,id])=>op==='move'&&id===`orch.widget.${id1}`)).toBe(false)
+ }
 })

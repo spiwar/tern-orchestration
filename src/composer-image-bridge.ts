@@ -7,7 +7,8 @@ const MAX_ENCODED=4*Math.ceil(MAX_BLOB_BYTES/3)
 type Node={id:string;k:string;p?:Record<string,any>;c?:Node[]}
 type Pill={id:string;parent:string;props:Record<string,any>}
 type DockEntry=[string,{parent:string;k:string;props:Record<string,any>}]
-type Slot={pill:Pill;image?:ImageBlob;thumb:string;editable:boolean}
+export type MediaChip={kind:'image'|'video'|'audio';name:string;meta:string}
+type Slot={pill:Pill;image?:ImageBlob;media?:MediaChip;thumb:string;editable:boolean}
 type Paste={mime:string;parts:Buffer[];size:number}
 
 function decode(data:string){
@@ -37,13 +38,14 @@ function thumbnail(image:ImageBlob,label:string,editable:boolean){
 
 function dimensions(image:ImageBlob){return {text:`${image.width}×${image.height}`,tone:'muted',wrap:'none'}}
 
-function chip({pill:{id,props},thumb,image,editable}:Slot):Node{
+function chip({pill:{id,props},thumb,image,media,editable}:Slot):Node{
  if(!image)return {id,k:'attachment',p:props}
- return {id,k:'card',p:{key:props.key,role:'omp.composer.chip',tone:'accent',kind:'image',head:[{s:'strong',t:props.name}]},c:[
-  {id:thumb,k:'image',p:thumbnail(image,props.name,editable)},
+ const name=media?.name??props.name
+ return {id,k:'card',p:{key:props.key,role:'omp.composer.chip',tone:'accent',kind:media?.kind??'image',head:[{s:'strong',t:name}]},c:[
+  {id:thumb,k:'image',p:thumbnail(image,name,editable)},
   {id:thumb+'.info',k:'row',p:{gap:'xs',align:'center'},c:[
-   {id:thumb+'.dims',k:'text',p:dimensions(image)},
-   {id:thumb+'.remove',k:'button',p:{text:'×',title:'Remove '+props.name,variant:'quiet',size:'sm',actions:{click:'remove'}}},
+   {id:thumb+'.dims',k:'text',p:media?.meta?{text:media.meta,tone:'muted',wrap:'none'}:dimensions(image)},
+   {id:thumb+'.remove',k:'button',p:{text:'×',title:'Remove '+name,variant:'quiet',size:'sm',actions:{click:'remove'}}},
   ]},
  ]}
 }
@@ -52,7 +54,7 @@ export class ComposerImageBridge{
  private readonly tag='orch'+crypto.randomUUID().replaceAll('-','')
  readonly localRead=CLIPBOARD_OSC+'type=read:pw='+this.tag
  private transfer?:Paste
- private pending:{mime:string;image?:ImageBlob}[]=[]
+ private pending:{mime:string;image?:ImageBlob;media?:MediaChip}[]=[]
  private slots:Slot[]=[]
  private added=new Map<string,Node>()
  private serial=0
@@ -96,6 +98,10 @@ export class ComposerImageBridge{
   }
  }
 
+ expect(image:ImageBlob,media:MediaChip){
+  if(this.enabled)this.pending.push({mime:image.mime,image,media})
+ }
+
  addedNode(node:Node){
   if(node.k==='attachment')this.added.set(node.id,node)
  }
@@ -127,28 +133,28 @@ export class ComposerImageBridge{
   }
   const position=(pill:Pill)=>Number(pill.id.match(/\.a(\d+)$/)?.[1])
   pills.sort((a,b)=>position(a)-position(b))
-  const images=previous.map(s=>s.image)
+  const items=previous.map(({image,media})=>({image,media}))
   // ACP indexes attachments by position. Removing the first of two identical pills only deletes a1.
   if(pills.length<previous.length){
    const removed=this.removed??previous.findIndex(s=>!pills.some(p=>p.id===s.pill.id))
-   if(removed>=0)images.splice(removed,previous.length-pills.length)
+   if(removed>=0)items.splice(removed,previous.length-pills.length)
    this.removed=undefined
   }
-  const slots=pills.map((pill,i)=>{
+  const slots:Slot[]=pills.map((pill,i)=>{
    const old=previous[i]
    const {name,mime,removable}=pill.props
-   let image=images[i]
-   if(i>=images.length&&this.enabled&&removable&&/^Image \d+$/.test(name)&&this.pending[0]?.mime===mime){
-    image=this.pending.shift()?.image
+   let {image,media}=items[i]??{}
+   if(i>=items.length&&this.enabled&&removable&&/^Image \d+$/.test(name)&&this.pending[0]?.mime===mime){
+    ({image,media}=this.pending.shift()!)
     if(image)this.stage(image)
    }
    const thumb=old&&old.image===image?old.thumb:PREFIX+(++this.serial)
-   return {pill,image,thumb,editable:false}
+   return {pill,image,media,thumb,editable:false}
   })
   let editable=this.annotate
   for(let i=slots.length-1;i>=0;i--){
    const slot=slots[i],old=previous[i]
-   editable=editable&&!!slot.image
+   editable=editable&&!!slot.image&&!slot.media
    slot.editable=editable
    const node=this.added.get(slot.pill.id)
    if(node){

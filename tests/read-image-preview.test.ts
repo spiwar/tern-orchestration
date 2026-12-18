@@ -1,7 +1,7 @@
 import {afterEach,describe,expect,test} from 'bun:test'
 import {createHash} from 'node:crypto'
 import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,truncateSync,writeFileSync} from 'node:fs'
-import {tmpdir} from 'node:os'
+import {homedir,tmpdir} from 'node:os'
 import {basename,join} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {extractReadImagePath,extractReadMediaPaths,imageBlob,loadReadImagePreview,parseImageDimensions,tspBlob} from '../src/read-image-preview'
@@ -66,13 +66,52 @@ describe('read-image-preview helpers',()=>{
   expect(parseImageDimensions(new TextEncoder().encode('not a png'),'image/png')).toBeUndefined()
  })
 
- test('extracts Read/View image paths including spaces, quotes, relative paths, and file URLs',()=>{
+ test('extracts Read/View image paths including spaces, quotes, relative paths, tilde paths, and file URLs',()=>{
   const dir=tmpDir()
   expect(extractReadImagePath({title:'Read',target:'shots/banner.png'},dir)).toBe(join(dir,'shots','banner.png'))
   expect(extractReadImagePath({title:'Read "shots/my banner.webp"'},dir)).toBe(join(dir,'shots','my banner.webp'))
   expect(extractReadImagePath({name:'view_image',target:'preview.jpg'},dir)).toBe(join(dir,'preview.jpg'))
+  expect(extractReadImagePath({title:'Read',target:'~/AppData/Local/Temp/devin-pasted-images\\1-pasted.png'},dir))
+   .toBe(join(homedir(),'AppData','Local','Temp','devin-pasted-images','1-pasted.png'))
+  expect(extractReadImagePath({title:'Read',target:'"~\\shots\\my banner.png"'},dir))
+   .toBe(join(homedir(),'shots','my banner.png'))
+  expect(extractReadImagePath({title:'Read',target:'~other/banner.png'},dir))
+   .toBe(join(dir,'~other','banner.png'))
   expect(extractReadImagePath({title:'Edit',target:'banner.png'},dir)).toBeUndefined()
   expect(extractReadImagePath({title:'Read',target:'README.md'},dir)).toBeUndefined()
+ })
+
+ test('combines split omp.tool.file child text, spans, and span hrefs while deduplicating shortened targets',()=>{
+  const dir=tmpDir()
+  const first='1797565667758970500-15412-1-pasted.png'
+  const second='1797565667769662400-15412-2-pasted.png'
+  const third=join(dir,'shots','span-href.webp')
+  const nodes=new Map<string,any>([
+   ['f1',{id:'f1',parentId:'read',k:'row',role:'omp.tool.file',children:['ic1','dir1','name1','chip1','size1']}],
+   ['ic1',{id:'ic1',parentId:'f1',k:'icon',children:[]}],
+   ['dir1',{id:'dir1',parentId:'f1',k:'text',text:'~/AppData/Local/Temp/devin-pasted-images\\',children:[]}],
+   ['name1',{id:'name1',parentId:'f1',k:'text',text:first,children:[]}],
+   ['chip1',{id:'chip1',parentId:'f1',k:'text',role:'omp.tool.chip',text:'12 KB',children:[]}],
+   ['size1',{id:'size1',parentId:'f1',k:'text',text:' · 800×600',children:[]}],
+   ['f2',{id:'f2',parentId:'read',k:'row',role:'omp.tool.file',children:['sp2']}],
+   ['sp2',{id:'sp2',parentId:'f2',k:'text',text:'',spans:[
+    {t:'~/AppData/Local/Temp/devin-pasted-images\\',s:'muted'},
+    {t:second,s:'strong'},
+   ],children:[]}],
+   ['f3',{id:'f3',parentId:'read',k:'row',role:'omp.tool.file',children:['sp3']}],
+   ['sp3',{id:'sp3',parentId:'f3',k:'text',text:'',spans:[
+    {t:'span-href.webp',s:'path',href:pathToFileURL(third).href},
+   ],children:[]}],
+  ])
+  expect(extractReadMediaPaths({
+   title:'Read',
+   target:`${first}, ${second}, span-href.webp`,
+   children:['f1','f2','f3'],
+  },dir,nodes)).toEqual([
+   join(homedir(),'AppData','Local','Temp','devin-pasted-images',first),
+   join(homedir(),'AppData','Local','Temp','devin-pasted-images',second),
+   third,
+  ])
  })
 
  test('streams nonempty audio and video without image validation or the raster size limit',async()=>{
@@ -104,7 +143,7 @@ describe('read-image-preview helpers',()=>{
   expect(extractReadImagePath({title:'Read',target:clip},dir)).toBeUndefined()
  })
 
- test('stages valid images in TERN_BLOB_DIR and falls back to media when over 4096 px',async()=>{
+ test('stages valid images in TERN_BLOB_DIR and downscales oversized rasters to blobs instead of media',async()=>{
   const dir=tmpDir(),blobDir=tmpDir()
   const banner=join(dir,'SilverPalace-RenoDX.png')
   const bytes=pngBytes(3840,2160)
@@ -123,12 +162,27 @@ describe('read-image-preview helpers',()=>{
 
   const huge=join(dir,'panorama.png')
   writeFileSync(huge,pngBytes(5000,1000))
-  const loadedHuge=await loadReadImagePreview(huge,blobDir)
-  expect(loadedHuge).toEqual({kind:'media',path:huge,name:'panorama.png'})
+  const preview=imageBlob(jpegBytes(2048,410),'image/jpeg')!
+  const transcoded:string[]=[]
+  const loadedHuge=await loadReadImagePreview(huge,blobDir,async path=>{
+   transcoded.push(path)
+   return preview
+  })
+  expect(transcoded).toEqual([huge])
+  expect(loadedHuge).toEqual({kind:'blob',...preview,name:'panorama.png',path:huge,cachedInBlobDir:true})
+  expect(existsSync(join(blobDir,preview.id))).toBe(true)
+
+  const bigBytes=join(dir,'4k-uncompressed.png')
+  writeFileSync(bigBytes,pngBytes(3840,2160))
+  truncateSync(bigBytes,22*1024*1024)
+  const loadedBig=await loadReadImagePreview(bigBytes,blobDir,async ()=>preview)
+  expect(loadedBig).toEqual({kind:'blob',...preview,name:'4k-uncompressed.png',path:bigBytes,cachedInBlobDir:true})
+  expect(await loadReadImagePreview(bigBytes,blobDir,async ()=>undefined)).toBeUndefined()
+  expect(await loadReadImagePreview(huge,blobDir,async ()=>undefined)).toBeUndefined()
 
   const fake=join(dir,'fake.png')
   writeFileSync(fake,'definitely not a png')
-  expect(await loadReadImagePreview(fake,blobDir)).toBeUndefined()
+  expect(await loadReadImagePreview(fake,blobDir,async ()=>preview)).toBeUndefined()
  })
 
  test('chunks TSP b verb with mime only on the first chunk',()=>{
@@ -237,9 +291,54 @@ describe('TspProxy Read image previews',()=>{
   expect(loaded).toEqual(paths)
   const nodes=added(),gallery=nodes.find(n=>n.p?.role==='omp.reads')
   expect(gallery.p.chatPart).toBe('reply')
-  const items=[...gallery.c[0].c,...nodes.filter(n=>n.k==='media')]
-  expect(items.map(n=>[n.k,n.p.path])).toEqual([['image',paths[0]],['media',paths[1]],['media',paths[2]]])
-  expect(new Set(items.map(n=>n.id)).size).toBe(3)
+  expect(gallery.c.map((n:any)=>n.p.role)).toEqual(['omp.reads.images','omp.reads.files'])
+  expect(gallery.c[0].c.map((n:any)=>[n.k,n.p.path])).toEqual([['image',paths[0]]])
+  expect(gallery.c[1].c.map((n:any)=>[n.k,n.p.path])).toEqual([['media',paths[1]],['media',paths[2]]])
+  const items=gallery.c.flatMap((row:any)=>row.c)
+  expect(new Set(items.map((n:any)=>n.id)).size).toBe(3)
+ })
+
+ test('single and batched image reads in an ACP turn omit omp.reads.files and never duplicate filenames',async()=>{
+  const {dir,output,added,loaded}=groupedRead()
+  const first='1797565667758970500-15412-1-pasted.png'
+  const second='1797565667769662400-15412-2-pasted.png'
+  const singlePath=join(dir,'solo.png')
+  output(['add','main','acp',null,{id:'main',k:'col',c:[
+   {id:'u1',k:'col',p:{role:'omp.user'}},
+   {id:'r1',k:'tool',p:{title:'Read',target:singlePath,status:'done'}},
+   {id:'u2',k:'col',p:{role:'omp.user'}},
+   {id:'r2',k:'tool',p:{title:`Read ${first}, ${second}`,status:'running'}},
+  ]}])
+  await Bun.sleep(0)
+  const firstGallery=added().find(n=>n.p?.role==='omp.reads'&&n.id==='orch.read.img.r1.gallery')
+  expect(firstGallery).toBeDefined()
+  expect(firstGallery.c.map((n:any)=>n.p.role)).toEqual(['omp.reads.images'])
+  const flatten=(node:any):any[]=>[node,...(node.c??[]).flatMap(flatten)]
+  expect(flatten(firstGallery).filter(n=>n.k==='text'&&n.p?.text==='solo.png')).toHaveLength(1)
+
+  loaded.length=0
+  output(
+   ['add','f1','r2',null,{id:'f1',k:'row',p:{role:'omp.tool.file'},c:[
+    {id:'d1',k:'text',p:{text:'~/AppData/Local/Temp/devin-pasted-images\\'}},
+    {id:'n1',k:'text',p:{text:first}},
+   ]}],
+   ['add','f2','r2',null,{id:'f2',k:'row',p:{role:'omp.tool.file'},c:[
+    {id:'d2',k:'text',p:{text:'~/AppData/Local/Temp/devin-pasted-images\\'}},
+    {id:'n2',k:'text',p:{text:second}},
+   ]}],
+   ['set','r2',{status:'done'}],
+  )
+  await Bun.sleep(0)
+  const expected=[
+   join(homedir(),'AppData','Local','Temp','devin-pasted-images',first),
+   join(homedir(),'AppData','Local','Temp','devin-pasted-images',second),
+  ]
+  expect(loaded).toEqual(expected)
+  const secondGallery=added().find(n=>n.p?.role==='omp.reads'&&n.id==='orch.read.img.r2.gallery')
+  expect(secondGallery).toBeDefined()
+  expect(secondGallery.c.map((n:any)=>n.p.role)).toEqual(['omp.reads.images'])
+  expect(secondGallery.c[0].c.map((n:any)=>n.p.path)).toEqual(expected)
+  expect(flatten(secondGallery).filter(n=>n.k==='text').map(n=>n.p.text)).toEqual([first,second])
  })
 
  test('reconciles late add, set and del rows, drops stale loads and restores native-suppressed grouped paths',async()=>{
@@ -250,6 +349,7 @@ describe('TspProxy Read image previews',()=>{
   output(['set','row',{text:'',href:pathToFileURL(clip).href}])
   await Bun.sleep(0)
   const gallery=added().find(n=>n.p?.role==='omp.reads')
+  expect(gallery.c.map((n:any)=>n.p.role)).toEqual(['omp.reads.files'])
   expect(gallery.c[0].c.map((n:any)=>n.p.path)).toEqual([clip])
   expect(output(['add','player','body',null,{id:'player',k:'media',p:{path:clip}}])).toContain(JSON.stringify(['del',gallery.id]))
   expect(output(['del','player'])).toContain(JSON.stringify(clip))
@@ -257,7 +357,7 @@ describe('TspProxy Read image previews',()=>{
   expect(output(['del','row'])).toContain(JSON.stringify(['del',gallery.id]))
   output(['del','first'],['set','read',{href:pathToFileURL(audio).href}])
   await Bun.sleep(0)
-  expect(added().find(n=>n.p?.role==='omp.reads.images').c[0].p.path).toBe(audio)
+  expect(added().find(n=>n.p?.role==='omp.reads.files').c[0].p.path).toBe(audio)
   expect(loaded).toEqual([join(dir,'stage.png'),join(dir,'old.mov'),clip,audio])
   expect(output(['set','read',{href:null}])).toContain('["del","orch.read.img.read"]')
  })
@@ -280,6 +380,81 @@ describe('TspProxy Read image previews',()=>{
   const remaining=join(dir,'two.mp4')
   expect(added().find(n=>n.p?.role==='omp.reads').c[0].c.map((n:any)=>n.p.path)).toEqual([remaining])
   expect(output(['del','one'])).toContain(JSON.stringify(remaining))
+ })
+
+ test('tracks span-based omp.tool.file chips on add and late set updates',async()=>{
+  const {dir,main,output,added,loaded}=groupedRead()
+  const first='span-one.png',second='span-two.png'
+  const secondPath=join(dir,'nested',second)
+  main({title:'Read',target:`${first}, ${second}`},[
+   {id:'f1',k:'row',p:{role:'omp.tool.file'},c:[{id:'f1.t',k:'text',p:{spans:[{t:'~/AppData/Local/Temp/devin-pasted-images/'},{t:first,s:'strong'}]}}]},
+   {id:'f2',k:'row',p:{role:'omp.tool.file'},c:[{id:'f2.t',k:'text',p:{text:''}}]},
+  ])
+  output(['set','f2.t',{spans:[{t:second,href:pathToFileURL(secondPath).href}]}])
+  await Bun.sleep(0)
+  const expected=[
+   join(homedir(),'AppData','Local','Temp','devin-pasted-images',first),
+   secondPath,
+  ]
+  expect(loaded).toContain(expected[0])
+  expect(loaded).toContain(expected[1])
+  const gallery=added().find(n=>n.p?.role==='omp.reads')
+  expect(gallery).toBeDefined()
+  expect(gallery.c.map((n:any)=>n.p.role)).toEqual(['omp.reads.images'])
+  expect(gallery.c[0].c.map((n:any)=>n.p.path)).toEqual(expected)
+ })
+
+ test('previews valid SVG reads up to 256 KiB in omp.reads.images while keeping raster image extraction raster-only',async()=>{
+  const dir=tmpDir(),blobDir=tmpDir()
+  const icon=join(dir,'gemini.svg')
+  const svgBytes=new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/></svg>')
+  writeFileSync(icon,svgBytes)
+  expect(extractReadMediaPaths({title:'Read',target:'gemini.svg'},dir)).toEqual([icon])
+  expect(extractReadImagePath({title:'Read',target:'gemini.svg'},dir)).toBeUndefined()
+
+  const loaded=await loadReadImagePreview(icon,blobDir)
+  expect(loaded?.kind).toBe('svg')
+  if(loaded?.kind==='svg'){
+   const expectedId=createHash('sha256').update(svgBytes).digest('hex')
+   expect(loaded.id).toBe(expectedId)
+   expect(loaded.mime).toBe('image/svg+xml')
+   expect(loaded.cachedInBlobDir).toBe(true)
+   expect(existsSync(join(blobDir,expectedId))).toBe(true)
+  }
+
+  const oversized=join(dir,'huge.svg')
+  writeFileSync(oversized,`<svg>${'a'.repeat(256*1024)}</svg>`)
+  expect(await loadReadImagePreview(oversized,blobDir)).toBeUndefined()
+
+  const fake=join(dir,'not-an-svg.svg')
+  writeFileSync(fake,'plain text without svg tag')
+  expect(await loadReadImagePreview(fake,blobDir)).toBeUndefined()
+
+  const injected:string[]=[]
+  const proxy=new TspProxy(
+   {workers:()=>[],action:()=>{},loadReadImage:path=>loadReadImagePreview(path,blobDir)},
+   chunk=>injected.push(chunk),
+  )
+  proxy.output(Buffer.from(apc('o',{id:'acp',role:'acp'})))
+  proxy.input(Buffer.from(apc('r',{r:'hello',kinds:['image','media'],credits:32})))
+  proxy.output(Buffer.from(apc('f',{sf:'acp',s:1,ops:[
+   ['add','main','acp',null,{id:'main',k:'col',c:[
+    {id:'turn1',k:'col',c:[
+     {id:'t1',k:'tool',p:{title:'Read',target:icon,status:'done'}},
+    ]},
+   ]}],
+  ]})))
+  await Bun.sleep(25)
+  const out=injected.join('')
+  expect(out).toContain('"role":"omp.reads.images"')
+  expect(out).toContain('"role":"omp.reads.image"')
+  expect(out).toContain('"text":"gemini.svg"')
+  expect(out).not.toContain('undefined×undefined')
+  expect(out).toContain('"q":"blobs"')
+  if(loaded?.kind==='svg'){
+   proxy.input(Buffer.from(`\x1b]877;tsp;r;${JSON.stringify({r:'blobs',have:[]})}\x1b\\`),true)
+   expect(injected.join('')).toContain('mime=image/svg+xml;')
+  }
  })
 
  test('does not duplicate Read image previews on native omp surfaces',async()=>{

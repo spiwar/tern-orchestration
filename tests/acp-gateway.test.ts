@@ -1,6 +1,11 @@
 import {expect,test} from 'bun:test'
 import {PassThrough,Writable} from 'node:stream'
 import {AcpGateway,AcpStateFacts,idKey,lineSplitter,optionalTransform,runAcpGateway,zcodeSteeringShield,type AcpFrame,type AcpMessage,type AcpMiddleware} from '../src/acp-gateway'
+import {mkdtempSync,rmSync,writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {encodePng} from '../src/composer-media-drop'
+import {embedManifest,extractManifest,mediaAttachmentMiddleware,type MediaManifest} from '../src/media-attachments'
 
 const decode=(value:AcpMessage|AcpFrame)=>{
  try{return typeof value==='string'||Buffer.isBuffer(value)?JSON.parse(String(value)):value}catch{return {raw:String(value)}}
@@ -368,3 +373,72 @@ test('runAcpGateway kills an agent and its descendant process tree when stdin EO
   if(childPid)try{process.kill(childPid,'SIGKILL')}catch{}
  }
 },15000)
+
+function mediaCarrier(manifest:MediaManifest){
+ return {type:'image',mimeType:'image/png',data:embedManifest(encodePng(new Uint8Array(16).fill(9),2,2),'image/png',manifest)!.toString('base64')}
+}
+function wavBytes(){
+ const data=Buffer.alloc(800),head=Buffer.alloc(44)
+ head.write('RIFF',0);head.writeUInt32LE(36+data.length,4);head.write('WAVE',8);head.write('fmt ',12)
+ head.writeUInt32LE(16,16);head.writeUInt16LE(1,20);head.writeUInt16LE(1,22);head.writeUInt32LE(8000,24);head.writeUInt32LE(16000,28);head.writeUInt16LE(2,32);head.writeUInt16LE(16,34)
+ head.write('data',36);head.writeUInt32LE(data.length,40)
+ return Buffer.concat([head,data])
+}
+
+for(const audio of [true,false])test(`media carriers resolve to stripped images, hidden notices and ${audio?'native audio':'audio notices'}`,async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'tern-media-gateway-'))
+ try{
+  const wav=join(dir,'tone one.wav'),png=join(dir,'shot.png'),mp4=join(dir,'clip.mp4')
+  writeFileSync(wav,wavBytes())
+  const h=harness([mediaAttachmentMiddleware()])
+  await h.fromClient({id:0,method:'initialize',params:{protocolVersion:1}})
+  await h.fromAgent({id:0,result:{protocolVersion:1,agentCapabilities:{promptCapabilities:{image:true,audio,embeddedContext:true}}}})
+  const image=mediaCarrier({v:1,kind:'image',path:png,name:'shot.png',width:2,height:2})
+  const video=mediaCarrier({v:1,kind:'video',path:mp4,name:'clip.mp4',mime:'video/mp4',durationSec:4,width:640,height:360,fps:10,videoCodec:'h264',audioCodec:'aac',size:2048})
+  const sound=mediaCarrier({v:1,kind:'audio',path:wav,name:'tone one.wav',mime:'audio/wav',durationSec:0.05,audioCodec:'pcm_s16le',sampleRate:8000,channels:1,size:844})
+  const plain={type:'image',mimeType:'image/png',data:encodePng(new Uint8Array(4),1,1).toString('base64')}
+  await h.fromClient({id:1,method:'session/prompt',params:{sessionId:'s',prompt:[{type:'text',text:'look'},image,sound,video,plain]}})
+  const prompt=h.agent.at(-1)!.params.prompt
+  expect(prompt.map((b:any)=>b.type)).toEqual(['text','image','text',...(audio?['audio','text']:['text']),'image','text','image'])
+  expect(Buffer.from(prompt[1].data,'base64').equals(encodePng(new Uint8Array(16).fill(9),2,2))).toBe(true)
+  expect(prompt[2].text).toContain('`[Image #1]`')
+  expect(prompt[2].text).toContain('Source path: `'+png+'`')
+  const notice=prompt[audio?4:3].text
+  expect(notice).toContain('`[Audio #1]`')
+  expect(notice).toContain('Details: tone one.wav (0s, pcm_s16le, 8 kHz, mono, 844 B)')
+  expect(notice.includes('does not accept audio input')).toBe(!audio)
+  if(audio)expect(prompt[3]).toEqual({type:'audio',mimeType:'audio/wav',data:wavBytes().toString('base64')})
+  const sheet=prompt.at(-3),videoNotice=prompt.at(-2).text
+  expect(extractManifest(Buffer.from(sheet.data,'base64'),'image/png')).toBeUndefined()
+  expect(videoNotice).toContain('`[Video #1]`')
+  expect(videoNotice).toContain('- Resolution: 640x360')
+  expect(videoNotice).toContain('contact-sheet preview')
+  expect(prompt.at(-1)).toEqual(plain)
+  await h.fromClient({id:2,method:'_session/steering',params:{sessionId:'s',prompt:[video]}})
+  expect(h.agent.at(-1)!.params.prompt.map((b:any)=>b.type)).toEqual(['image','text'])
+  const untouched=JSON.stringify({jsonrpc:'2.0',id:3,method:'session/prompt',params:{sessionId:'s',prompt:[plain]}})
+  await h.gateway.fromClient(untouched)
+  expect(h.raw.agent.at(-1)).toBe(untouched)
+ }finally{rmSync(dir,{recursive:true,force:true})}
+})
+
+test('audio carriers whose file vanished fall back to the notice even on audio-capable agents',async()=>{
+ const h=harness([mediaAttachmentMiddleware()])
+ await h.fromClient({id:0,method:'initialize',params:{}})
+ await h.fromAgent({id:0,result:{agentCapabilities:{promptCapabilities:{audio:true}}}})
+ await h.fromClient({id:1,method:'session/prompt',params:{sessionId:'s',prompt:[mediaCarrier({v:1,kind:'audio',path:join(tmpdir(),'tern-missing-'+crypto.randomUUID()+'.mp3'),name:'gone.mp3'})]}})
+ expect(h.agent.at(-1)!.params.prompt).toEqual([{type:'text',text:expect.stringContaining('does not accept audio input')}])
+})
+
+test('audio carriers never inline files without an audio or video extension',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'tern-media-gateway-'))
+ try{
+  const secret=join(dir,'secret.txt')
+  writeFileSync(secret,'token')
+  const h=harness([mediaAttachmentMiddleware()])
+  await h.fromClient({id:0,method:'initialize',params:{}})
+  await h.fromAgent({id:0,result:{agentCapabilities:{promptCapabilities:{audio:true}}}})
+  await h.fromClient({id:1,method:'session/prompt',params:{sessionId:'s',prompt:[mediaCarrier({v:1,kind:'audio',path:secret,name:'secret.txt',mime:'audio/wav'})]}})
+  expect(h.agent.at(-1)!.params.prompt).toEqual([{type:'text',text:expect.stringContaining('does not accept audio input')}])
+ }finally{rmSync(dir,{recursive:true,force:true})}
+})

@@ -1,6 +1,7 @@
 import {runAcpGateway,type AcpGatewayRunOptions,type AcpMiddleware,type AcpMiddlewareContext} from './acp-gateway'
 import {configOptions,type AcpSessionConfig} from './agent-catalog'
 import {modes,sessionModes} from './copilot-modes'
+import {mediaAttachmentMiddleware} from './media-attachments'
 import {modePersistenceMiddleware} from './mode-persistence'
 import {orchMcpAutoApproveMiddleware} from './orch-mcp-approve'
 import {visualMiddleware} from './visual-bridge'
@@ -152,6 +153,7 @@ export async function runCopilotAcpBridge(command:string[],opts:CopilotBridgeOpt
  const persistence=modePersistenceMiddleware('copilot',{env})
  const middleware:AcpMiddleware[]=[
   ...(guidance?[visualMiddleware('copilot',guidance)]:[]),
+  mediaAttachmentMiddleware(),
   orchMcpAutoApproveMiddleware('copilot',{enabled:env.TERN_ORCH_AUTO_APPROVE_MCP!=='0'}),
   persistence,
   copilotModeMiddleware(persistence.saveMode),
