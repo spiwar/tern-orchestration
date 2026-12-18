@@ -4,6 +4,29 @@ import {now,rid,type CoordinatorBinding,type MessageSessionInput,type Normalized
 export const MAX_PEER_MESSAGE_BYTES=16_000
 export const MAX_PEER_THREAD_HOPS=6
 
+export interface ParsedPeerMessage{
+ messageId:string
+ threadId:string
+ hop:number
+ maxHops:number
+ senderName:string
+ provider:string
+ model?:string
+ cwd?:string
+ body:string
+}
+
+const peerFooter=/\r?\n\r?\n(?:Reply with message_session\(\{[\s\S]*?\}\) only if a substantive answer is needed — do not send courtesy acknowledgments|Final message in this thread \(exchange limit reached\); do not reply)\.$/
+
+export function parsePeerMessageWake(text:string):ParsedPeerMessage|undefined{
+ const match=text.match(/^Peer message (msg_[a-f0-9]+) \(thread (thr_[a-f0-9]+), (\d+)\/(\d+)\) from (.+?) \(([^(),\r\n]+?)(?: · (.+?))?(?:, (.+))?\):\r?\n\r?\n([\s\S]+)$/)
+ if(!match)return
+ const [,messageId,threadId,hop,maxHops,senderName,provider,model,cwd,raw]=match
+ const body=raw.replace(peerFooter,'')
+ if(!body.trim())return
+ return {messageId,threadId,hop:Number(hop),maxHops:Number(maxHops),senderName,provider,model,cwd,body}
+}
+
 export interface PeerMessageReceipt{
  ok:true
  message_id:string

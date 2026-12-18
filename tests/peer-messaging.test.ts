@@ -4,7 +4,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {Broker} from '../src/broker'
 import {callTool,type McpEnv} from '../src/mcp-server'
-import {MAX_PEER_MESSAGE_BYTES,MAX_PEER_THREAD_HOPS} from '../src/peer-messaging'
+import {MAX_PEER_MESSAGE_BYTES,MAX_PEER_THREAD_HOPS,parsePeerMessageWake} from '../src/peer-messaging'
 import type {CoordinatorBinding,NormalizedPermissionMode} from '../src/types'
 
 const directories:string[]=[]
@@ -187,7 +187,7 @@ test('list_agents includes attached peer sessions excluding self, detached, and 
 
 test('sending by basename, normalized cwd, and coordinator_id delivers wake_coordinator with sender metadata and reply hint',async()=>{
  const {broker,dir}=await setup()
- const pianistCwd=projectDir(dir,'magica-pianist')
+ const pianistCwd=projectDir(dir,'Program Files (x86)','Code, Tools','magica-pianist')
  const renodxCwd=projectDir(dir,'renodx-pr')
  const pianist=attachPeer(broker,{pane:'p1',windowKey:'win-1',provider:'codex',cwd:pianistCwd,model:'gpt-5.4',mode:'auto'})
  const renodx=attachPeer(broker,{pane:'p2',windowKey:'win-2',provider:'claude',cwd:renodxCwd,model:'sonnet',mode:'auto'})
@@ -217,6 +217,10 @@ test('sending by basename, normalized cwd, and coordinator_id delivers wake_coor
  })
  expect(wake1.wake.text).toContain(`Peer message ${byName.message_id} (thread ${byName.thread_id}, 1/${MAX_PEER_THREAD_HOPS}) from magica-pianist (codex · gpt-5.4, ${pianistCwd}):`)
  expect(wake1.wake.text).toContain('What shader API changed?')
+ expect(parsePeerMessageWake(wake1.wake.text.replaceAll('\n','\r\n'))).toEqual({
+  messageId:byName.message_id,threadId:byName.thread_id,hop:1,maxHops:MAX_PEER_THREAD_HOPS,
+  senderName:'magica-pianist',provider:'codex',model:'gpt-5.4',cwd:pianistCwd,body:'What shader API changed?',
+ })
  expect(wake1.wake.text).toContain(`Reply with message_session({ to: "${pianist.id}", reply_to: "${byName.message_id}", message: "..." }) only if a substantive answer is needed — do not send courtesy acknowledgments.`)
 
  const slashVariant=renodxCwd.replace(/\\/g,'/')+'/'
@@ -270,13 +274,19 @@ test('ambiguous target returns 409, unknown target returns 404 with peers, and s
  expect(selfTarget.status).toBe(400)
 })
 
+test('peer wake parsing requires a header and nonempty message',()=>{
+ const header='Peer message msg_a (thread thr_b, 1/6) from codex (codex · gpt-5.4):\n\n'
+ expect(parsePeerMessageWake('Quote: '+header+'Hello')).toBeUndefined()
+ expect(parsePeerMessageWake(header+'  ')).toBeUndefined()
+ expect(parsePeerMessageWake(header+'Hello')).toMatchObject({provider:'codex',model:'gpt-5.4',body:'Hello'})
+})
+
 test('reply flow preserves thread, increments hop, enforces ownership and target match, and caps at MAX_PEER_THREAD_HOPS',async()=>{
  const {broker,dir}=await setup()
- const cwdA=projectDir(dir,'alpha')
  const cwdB=projectDir(dir,'beta')
  const cwdC=projectDir(dir,'gamma')
 
- const alpha=attachPeer(broker,{pane:'p1',windowKey:'win-a',provider:'codex',cwd:cwdA,mode:'auto'})
+ const alpha=attachPeer(broker,{pane:'p1',windowKey:'win-a',provider:'codex',mode:'auto'})
  const beta=attachPeer(broker,{pane:'p2',windowKey:'win-b',provider:'claude',cwd:cwdB,mode:'auto'})
  const gamma=attachPeer(broker,{pane:'p3',windowKey:'win-c',provider:'agy',cwd:cwdC,mode:'auto'})
 
@@ -287,7 +297,10 @@ test('reply flow preserves thread, increments hop, enforces ownership and target
 
  const hop1=await callTool('message_session',{to:'beta',message:'Hop 1'},coordEnv(dir,alpha))
  expect(hop1.hop).toBe(1)
- expect((await streamB.nextWake()).type).toBe('wake_coordinator')
+ expect(parsePeerMessageWake((await streamB.nextWake()).wake.text)).toEqual({
+  messageId:hop1.message_id,threadId:hop1.thread_id,hop:1,maxHops:6,
+  senderName:'codex',provider:'codex',model:undefined,cwd:undefined,body:'Hop 1',
+ })
 
  expect((await postMessage(broker,beta,{reply_to:'msg_missing',message:'Nope'})).status).toBe(404)
  expect((await postMessage(broker,gamma,{reply_to:hop1.message_id,message:'Intruder'})).status).toBe(403)
@@ -297,7 +310,10 @@ test('reply flow preserves thread, increments hop, enforces ownership and target
  expect(hop2.thread_id).toBe(hop1.thread_id)
  expect(hop2.hop).toBe(2)
  expect(hop2.to.id).toBe(alpha.id)
- expect((await streamA.nextWake()).wake.text).toContain('Hop 2')
+ expect(parsePeerMessageWake((await streamA.nextWake()).wake.text)).toEqual({
+  messageId:hop2.message_id,threadId:hop1.thread_id,hop:2,maxHops:6,
+  senderName:'beta',provider:'claude',model:undefined,cwd:cwdB,body:'Hop 2',
+ })
 
  const hop3=await callTool('message_session',{to:beta.id,reply_to:hop2.message_id,message:'Hop 3'},coordEnv(dir,alpha))
  expect(hop3.thread_id).toBe(hop1.thread_id)
@@ -318,6 +334,7 @@ test('reply flow preserves thread, increments hop, enforces ownership and target
  expect(finalWake.wake.text).toContain(`6/${MAX_PEER_THREAD_HOPS}`)
  expect(finalWake.wake.text).toContain('Final message in this thread (exchange limit reached); do not reply.')
  expect(finalWake.wake.text).not.toContain('Reply with message_session(')
+ expect(parsePeerMessageWake(finalWake.wake.text)).toMatchObject({messageId:hop6.message_id,threadId:hop1.thread_id,hop:6,body:'Hop 6 final'})
 
  const hop7=await postMessage(broker,alpha,{reply_to:hop6.message_id,message:'Hop 7 rejected'})
  expect(hop7.status).toBe(400)

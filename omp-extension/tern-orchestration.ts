@@ -63,9 +63,9 @@ function oneLine(text:string,limit=140){
  return characters.length>limit?characters.slice(0,limit-1).join('')+'…':line
 }
 
-function component(text:string,limit=140){
- const line=oneLine(text,limit)
- return {render:()=>[line],invalidate(){},isTranscriptBlockCompact:()=>true}
+function component(text:string|string[],limit=140){
+ const lines=typeof text==='string'?[oneLine(text,limit)]:text
+ return {render:()=>lines,invalidate(){},isTranscriptBlockCompact:()=>true}
 }
 
 function workerLabel(worker:Pick<Worker,'name'|'agent'|'model'|'status'>){
@@ -310,8 +310,15 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
  let workers:Worker[]=[]
 
  pi.registerMessageRenderer(receiptType,(message:{content:string;details?:Receipt})=>{
-  if(!message.content.startsWith('Worker w_'))return component(message.content,1200)
-  if(wrapped&&/^Worker w_[a-f0-9]+ /.test(message.content))return component('[tern-orch-receipt] '+message.content,1200)
+  const {content}=message
+  if(wrapped&&/^(?:Worker w_[a-f0-9]+ |Peer message msg_[a-f0-9]+ )/.test(content)){
+   const marked='[tern-orch-receipt] '+content
+   return content.startsWith('Peer message ')?component(marked.split(/\r?\n/)):component(marked,1200)
+  }
+  if(!wrapped&&content.startsWith('Peer message msg_')){
+   return component(content.replace(/\r?\n\r?\n(?:Reply with message_session\(\{[\s\S]*?\}\) only if a substantive answer is needed — do not send courtesy acknowledgments|Final message in this thread \(exchange limit reached\); do not reply)\.$/,''),1200)
+  }
+  if(!content.startsWith('Worker w_'))return component(content,1200)
   return component(receiptLine(message))
  })
  pi.registerCommand('workers',{

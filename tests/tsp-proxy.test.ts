@@ -577,6 +577,12 @@ test('avatar stylesheet follows the first composer frame and is scoped to each A
   '[data-role="orch.agent.wrap"] > .sf-avatar { margin-top: 4px; flex-shrink: 0; }\n'+
   '[data-role="orch.agent.wrap"] > .sf-agent { flex: 1; min-width: 0; }\n'+
   '[data-role="orch.agent.wrap"] .sf-agent-g { display: none; }\n'+
+  '[data-role="orch.peer"] { gap: 8px; padding: 10px 14px; margin: 4px 0; border-radius: 10px; background: var(--accent-tint); box-shadow: inset 3px 0 0 var(--accent), inset 0 0 0 1px var(--accent-border); }\n'+
+  '[data-role="orch.peer.head"] { align-items: center; gap: 8px; min-width: 0; }\n'+
+  '[data-role="orch.peer.name"] { font: 600 13px/18px var(--sans); color: var(--t1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }\n'+
+  '[data-role="orch.peer.verb"] { font: 12.5px/18px var(--sans); color: var(--t3); white-space: nowrap; }\n'+
+  '[data-role="orch.peer.meta"] { margin-left: auto; font: 11.5px/16px var(--sans); color: var(--t3); white-space: nowrap; flex-shrink: 0; }\n'+
+  '[data-role="orch.peer.preview"] { font: 13px/19px var(--sans); color: var(--t2); }\n'+
   '[data-role="orch.avatar"].logo .av-face { background: transparent; border: none; box-shadow: none; padding: 0; }\n'+
   '[data-role="orch.avatar"].logo .av-face svg, [data-role="orch.avatar"].logo .av-face .ico { width: 100%; height: 100%; }\n'+
   '[data-role="omp.composer.model"] > .sf-icon[data-role="orch.composer.model.icon"] { color: var(--t1); flex-shrink: 0; }\n'+
@@ -650,6 +656,74 @@ test('streamed delegate text in an unlabelled wake stays inside the receipt',()=
  expect(ops.some(op=>op[1]==='orch.receipt.wake.0')).toBe(true)
  const update=acpOps(p,2,[['text','wake.text','append',` delegate_task worker_id="${workerId}"`]])
  expect(update.some(op=>op[1]==='orch.agent.wrap.'+workerId)).toBe(false)
+})
+
+const peerWake=(body:string,hop=1)=>`Peer message msg_abc (thread thr_def, ${hop}/6) from Project (codex · gpt-5.4, ${process.cwd()}):\n\n${body}\n\nReply with message_session({ to: "coord", reply_to: "msg_abc", message: "..." }) only if a substantive answer is needed — do not send courtesy acknowledgments.`
+
+test('ACP peer wakes replace the prompt with a provider card and clean Markdown',()=>{
+ const {p}=setup()
+ const body='Review **this**.\n\n[Source](src/index.ts)'
+ const ops=acpOps(p,1,[userPrompt('peer',peerWake(body))])
+ expect(ops).toContainEqual(['set','peer',{hidden:true}])
+ const card=ops.find(op=>op[0]==='add'&&op[1]==='orch.peer.peer.0')!
+ expect(card.slice(2,4)).toEqual(['main','peer'])
+ expect(card[4]).toMatchObject({k:'col',p:{role:'orch.peer',hidden:false},c:[
+  {k:'row',p:{role:'orch.peer.head'},c:[
+   {k:'avatar',p:{role:'orch.avatar',icon:'provider:openai',status:'success',title:'Project'}},
+   {p:{role:'orch.peer.name',text:'Project'}},
+   {p:{role:'orch.peer.verb',text:'messaged'}},
+   {p:{role:'orch.peer.meta',text:'GPT-5.4 · 1/6'}},
+  ]},
+  {k:'md',p:{text:body,cwd:process.cwd()}},
+ ]})
+})
+
+test('wrapped omp upgrades only marked peer rows and strips the marker from transcript text',()=>{
+ const {p}=setup()
+ ompOpen(p)
+ const text=peerWake('First line\n\nSecond line',2)
+ const lines=('[tern-orch-receipt] '+text).split('\n')
+ const receipt=['add','custom','main',null,{id:'custom',k:'col',p:{role:'omp.custom'},c:[
+  {id:'custom.rows',k:'rows',p:{lines}},
+ ]}]
+ const ops=ompOps(p,1,[...ompMount,userPrompt('human',text),receipt])
+ expect(ops).not.toContainEqual(['set','human',{hidden:true}])
+ expect(ops).toContainEqual(['set','custom',{hidden:true}])
+ const card=ops.find(op=>op[1]==='orch.peer.custom.0')![4]
+ expect(card.c[0].c[2].p.text).toBe('replied')
+ expect(card.c[0].c[3].p.text).toBe('GPT-5.4 · 2/6')
+ expect(card.c[1].p.text).toBe('First line\n\nSecond line')
+ expect(p.captureTranscript().at(-1)).toMatchObject({role:'assistant',text})
+})
+
+for(const body of ['a'.repeat(421),Array(9).fill('line').join('\n')]){
+ test('long peer messages collapse with a single-line preview ('+body.length+' characters)',()=>{
+  const {p}=setup()
+  const ops=acpOps(p,1,[userPrompt('long',peerWake(body))])
+  const [,preview,full]=ops.find(op=>op[1]==='orch.peer.long.0')![4].c
+  expect(preview.p).toEqual({role:'orch.peer.preview',text:body.length>420?'a'.repeat(139)+'…':body.replaceAll('\n',' ')})
+  expect(full).toMatchObject({k:'section',p:{head:'Full message',collapsible:true,collapsed:true},c:[{k:'md',p:{text:body}}]})
+ })
+}
+
+test('coalesced worker and peer receipts mount in order only when all blocks are wakes',()=>{
+ const {p,injected}=setup([w(workerId,'done')])
+ const text='Worker '+workerId+' done: Reviewed.\r\n\r\n---\r\n\r\n'+peerWake('Thanks')
+ const ops=acpOps(p,1,[composerMount,userPrompt('mix',text)])
+ expect(ops).toContainEqual(['set','mix',{hidden:true}])
+ const peer=ops.find(op=>op[1]==='orch.peer.mix.1')!
+ expect(peer.slice(0,4)).toEqual(['add','orch.peer.mix.1','main','mix'])
+ expect(peer[4].p.role).toBe('orch.peer')
+ const worker=ops.find(op=>op[1]==='orch.receipt.mix.0')!
+ expect(worker[3]).toBe(peer[1])
+ expect(worker[4].p.role).toBe('omp.fleet.receipt')
+ injected.length=0
+ p.workersUpdated()
+ expect(injected.flatMap(frameOps).some(op=>op[1].startsWith('orch.peer.'))).toBe(false)
+ const update=acpOps(p,2,[['text','mix.text','append','\n\n---\n\nHuman text']])
+ expect(update).toContainEqual(['set','mix',{hidden:false}])
+ expect(update).toContainEqual(['del',worker[1]])
+ expect(update).toContainEqual(['del',peer[1]])
 })
 
 test('a coordinator wake becomes a native receipt and Open preserves the hidden ACP prompt',()=>{
@@ -1677,6 +1751,8 @@ test('coordinator sends pass through while a worker chat is open',()=>{
  const coordinator='dock.composer.line.input'
  const wake={ev:'send',id:`orch.worker.input.${workerId}`,text:`Worker ${workerId} done: Review complete; details attached.`}
  expect(Buffer.from(p.input(oscEvent(wake)))).toEqual(oscEvent({...wake,id:coordinator}))
+ const peer={...wake,text:peerWake('Review requested')}
+ expect(Buffer.from(p.input(oscEvent(peer)))).toEqual(oscEvent({...peer,id:coordinator}))
  const external=oscEvent({ev:'send',id:coordinator,text:'Continue the review.'})
  expect(Buffer.from(p.input(external))).toEqual(external)
  expect(sent).toEqual([])

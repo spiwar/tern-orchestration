@@ -492,6 +492,22 @@ test('render_widget uses strict-mode-safe JSON string spec and accepts native ch
  expect(broker.store.getWidget(details.widget_id)?.spec).toEqual({kind:'scatter',points:[{label:'A',x:1,y:2}]})
 })
 
+test('peer receipts preserve marked multiline content when wrapped and omit machine footers otherwise',async()=>{
+ const {dir}=await setup()
+ const header='Peer message msg_abc (thread thr_def, 1/6) from Project (codex):'
+ const reply='Reply with message_session({ to: "coord", reply_to: "msg_abc", message: "..." }) only if a substantive answer is needed — do not send courtesy acknowledgments.'
+ const final='Final message in this thread (exchange limit reached); do not reply.'
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'pane',TERN_ORCH_TSP_WRAPPED:'1'})
+ const wrapped=mockPi(dir).renderers.get('tern-orch-receipt')!
+ const content=[header,'A'.repeat(1300),'**End**',reply].join('\n\n')
+ expect(wrapped({content}).render(100).join('\n')).toBe('[tern-orch-receipt] '+content)
+ env({TERN_ORCH_TSP_WRAPPED:undefined})
+ const native=mockPi(dir).renderers.get('tern-orch-receipt')!
+ for(const footer of [reply,final]){
+  expect(native({content:[header,'Hello',footer].join('\r\n\r\n')}).render(100)).toEqual([header+' Hello'])
+ }
+})
+
 test('message_session sends and receives peer messages in native omp sessions',async()=>{
  const {broker,dir}=await setup()
  const ompCwd=join(dir,'magica-pianist')

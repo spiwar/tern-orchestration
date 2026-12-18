@@ -28,6 +28,7 @@ import {WorkerComposer,type ComposerEvents} from './worker-composer'
 import {WorkerQuestion} from './worker-questions'
 import {startFastWinStdin} from './win-stdin'
 import {ToolDisplay} from './tool-display'
+import {parsePeerMessageWake,type ParsedPeerMessage} from './peer-messaging'
 import {createModelDecorationState,decorateModelPickerOps,formatModelLabel,modelProviderIcon,resetModelDecorationState} from './model-icons'
 export {normalizeToolHead} from './tool-display'
 
@@ -86,6 +87,12 @@ const avatarCss=`[data-role="orch.agent.wrap"] { align-items: flex-start; gap: 8
 [data-role="orch.agent.wrap"] > .sf-avatar { margin-top: 4px; flex-shrink: 0; }
 [data-role="orch.agent.wrap"] > .sf-agent { flex: 1; min-width: 0; }
 [data-role="orch.agent.wrap"] .sf-agent-g { display: none; }
+[data-role="orch.peer"] { gap: 8px; padding: 10px 14px; margin: 4px 0; border-radius: 10px; background: var(--accent-tint); box-shadow: inset 3px 0 0 var(--accent), inset 0 0 0 1px var(--accent-border); }
+[data-role="orch.peer.head"] { align-items: center; gap: 8px; min-width: 0; }
+[data-role="orch.peer.name"] { font: 600 13px/18px var(--sans); color: var(--t1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+[data-role="orch.peer.verb"] { font: 12.5px/18px var(--sans); color: var(--t3); white-space: nowrap; }
+[data-role="orch.peer.meta"] { margin-left: auto; font: 11.5px/16px var(--sans); color: var(--t3); white-space: nowrap; flex-shrink: 0; }
+[data-role="orch.peer.preview"] { font: 13px/19px var(--sans); color: var(--t2); }
 [data-role="orch.avatar"].logo .av-face { background: transparent; border: none; box-shadow: none; padding: 0; }
 [data-role="orch.avatar"].logo .av-face svg, [data-role="orch.avatar"].logo .av-face .ico { width: 100%; height: 100%; }
 [data-role="omp.composer.model"] > .sf-icon[data-role="orch.composer.model.icon"] { color: var(--t1); flex-shrink: 0; }
@@ -114,6 +121,22 @@ function receiptNode(id:string,match:RegExpMatchArray,worker:TrayWorkerSnapshot|
   txt(id+'.line','omp.fleet.receipt.line',oneLine(outcome==='asks'?parsedLine:(showSummary&&worker?.summary)||subject||worker?.summary||parsedLine)),
   row(id+'.acts','omp.fleet.receipt.acts',worker?workerActions(id,worker,readOnly):[btn(id+'.open','Open','tray.open='+workerId)]),
  ],{ref:workerId,status,hidden})
+}
+function peerMessageCardNode(id:string,msg:ParsedPeerMessage,hidden:boolean):ViewNode{
+ const meta=[formatModelLabel(msg.model)||msg.model,`${msg.hop}/${msg.maxHops}`].filter(Boolean).join(' · ')
+ const head=row(id+'.head','orch.peer.head',[
+  providerAvatar(id+'.av',msg.provider,msg.senderName,'done'),
+  txt(id+'.name','orch.peer.name',msg.senderName),
+  txt(id+'.verb','orch.peer.verb',msg.hop>1?'replied':'messaged'),
+  txt(id+'.meta','orch.peer.meta',meta),
+ ])
+ const body=md(id+'.body',msg.body,msg.cwd)
+ if(msg.body.length<=420&&msg.body.split(/\r?\n/).length<=8)return col(id,'orch.peer',[head,body],{hidden})
+ const preview=Array.from(oneLine(msg.body))
+ return col(id,'orch.peer',[
+  head,txt(id+'.preview','orch.peer.preview',preview.length>140?preview.slice(0,139).join('')+'…':preview.join('')),
+  {id:id+'.more',k:'section',p:{head:'Full message',collapsible:true,collapsed:true},c:[body]},
+ ],{hidden})
 }
 function handoffCardNode(id:string,header:ParsedHandoffHeader,fullText:string,hidden:boolean):ViewNode{
  const nextStep=handoffNextStep(fullText)
@@ -839,13 +862,23 @@ export class TspProxy{
    const handoff=parseHandoffHeader(fullText)
    const marked=fullText.startsWith(ompReceiptMarker)&&this.mainNodes.get(root)?.role==='omp.custom'
    if(marked)fullText=fullText.slice(ompReceiptMarker.length)
-   const blocks=fullText.split(/\r?\n\r?\n---\r?\n\r?\n/)
-   const wakes=handoff||(this.surfaceKind==='omp'&&!marked)?[]:blocks.filter(block=>block.trim()).map(block=>block.match(wakePattern))
-   const receipts=handoff
-    ?[handoffCardNode('orch.handoff.'+root,handoff,fullText,!!this.viewingWorkerId)]
-    :wakes.every(wake=>wake!==null)?wakes.map((wake,i)=>receiptNode(
-     'orch.receipt.'+root+'.'+i,wake,this.events.workers().find(w=>w.id===wake[1]),!!this.viewingWorkerId,this.surfaceKind==='omp',this.events.readOnly?.()
-    )):[]
+   const receipts:ViewNode[]=[]
+   const hidden=!!this.viewingWorkerId
+   if(handoff)receipts.push(handoffCardNode('orch.handoff.'+root,handoff,fullText,hidden))
+   else if(this.surfaceKind!=='omp'||marked){
+    const blocks=fullText.split(/\r?\n\r?\n---\r?\n\r?\n/).filter(block=>block.trim())
+    for(const [i,block] of blocks.entries()){
+     const wake=block.match(wakePattern)
+     if(wake){
+      const worker=this.events.workers().find(w=>w.id===wake[1])
+      receipts.push(receiptNode('orch.receipt.'+root+'.'+i,wake,worker,hidden,this.surfaceKind==='omp',this.events.readOnly?.()))
+      continue
+     }
+     const peer=parsePeerMessageWake(block)
+     if(!peer){receipts.length=0;break}
+     receipts.push(peerMessageCardNode('orch.peer.'+root+'.'+i,peer,hidden))
+    }
+   }
    if(receipts.length){
     if(!prompt.receipts.length)ops.push(['set',root,{hidden:true}])
     this.hiddenMainIds.add(root)
@@ -2593,7 +2626,7 @@ export class TspProxy{
    const workerField=id.startsWith('orch.worker.'),currentField=active&&id===workerInputId(active)&&this.workerRequest?.id===active
    if(j.ev==='send'){
     if(this.composerInputId&&(id===this.composerInputId||currentField)&&typeof j.text==='string'&&(
-     (this.surfaceKind==='acp'&&wakePattern.test(j.text))||parseHandoffHeader(j.text)
+     (this.surfaceKind==='acp'&&wakePattern.test(j.text))||!!parsePeerMessageWake(j.text)||parseHandoffHeader(j.text)
     )){
      if(!screen&&j.id===this.composerInputId)return false
      if(screen)j.sf=this.surfaceId
