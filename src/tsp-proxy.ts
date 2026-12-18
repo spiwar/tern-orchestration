@@ -87,12 +87,17 @@ const avatarCss=`[data-role="orch.agent.wrap"] { align-items: flex-start; gap: 8
 [data-role="orch.agent.wrap"] > .sf-avatar { margin-top: 4px; flex-shrink: 0; }
 [data-role="orch.agent.wrap"] > .sf-agent { flex: 1; min-width: 0; }
 [data-role="orch.agent.wrap"] .sf-agent-g { display: none; }
-[data-role="orch.peer"] { gap: 8px; padding: 10px 14px; margin: 4px 0; border-radius: 10px; background: var(--accent-tint); box-shadow: inset 3px 0 0 var(--accent), inset 0 0 0 1px var(--accent-border); }
-[data-role="orch.peer.head"] { align-items: center; gap: 8px; min-width: 0; }
+.sf-col[data-role="orch.peer"] { gap: 8px; padding: 10px 14px; margin: 4px 0; border-radius: 10px; background: var(--accent-tint); box-shadow: inset 3px 0 0 var(--accent), inset 0 0 0 1px var(--accent-border); }
+.sf-row[data-role="orch.peer.head"] { align-items: center; gap: 8px; min-width: 0; }
+[data-role="orch.peer.head"] > .sf-avatar { flex-shrink: 0; }
 [data-role="orch.peer.name"] { font: 600 13px/18px var(--sans); color: var(--t1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 [data-role="orch.peer.verb"] { font: 12.5px/18px var(--sans); color: var(--t3); white-space: nowrap; }
-[data-role="orch.peer.meta"] { margin-left: auto; font: 11.5px/16px var(--sans); color: var(--t3); white-space: nowrap; flex-shrink: 0; }
+.sf-row[data-role="orch.peer.meta"] { margin-left: auto; align-items: center; gap: 5px; color: var(--t3); flex-shrink: 0; }
+[data-role="orch.peer.meta.text"] { font: 11.5px/16px var(--sans); color: var(--t3); white-space: nowrap; }
+.sf-icon[data-role="orch.peer.model.icon"] { width: 14px; height: 14px; color: var(--t2); flex-shrink: 0; }
+.sf-icon[data-role="orch.peer.model.icon"] .ico { width: 13px; height: 13px; }
 [data-role="orch.peer.preview"] { font: 13px/19px var(--sans); color: var(--t2); }
+.sf-col[data-role="orch.peer"]:has(> .sf-section:not(.collapsed)) > [data-role="orch.peer.preview"] { display: none; }
 [data-role="orch.avatar"].logo .av-face { background: transparent; border: none; box-shadow: none; padding: 0; }
 [data-role="orch.avatar"].logo .av-face svg, [data-role="orch.avatar"].logo .av-face .ico { width: 100%; height: 100%; }
 [data-role="omp.composer.model"] > .sf-icon[data-role="orch.composer.model.icon"] { color: var(--t1); flex-shrink: 0; }
@@ -122,21 +127,35 @@ function receiptNode(id:string,match:RegExpMatchArray,worker:TrayWorkerSnapshot|
   row(id+'.acts','omp.fleet.receipt.acts',worker?workerActions(id,worker,readOnly):[btn(id+'.open','Open','tray.open='+workerId)]),
  ],{ref:workerId,status,hidden})
 }
+function peerPreviewText(body:string){
+ const plain=oneLine(body
+  .replace(/```[^\n]*\n?/g,' ')
+  .replace(/!\[([^\]]*)\]\([^)]*\)/g,'$1')
+  .replace(/\[([^\]]+)\]\([^)]*\)/g,'$1')
+  .replace(/(^|\n)\s{0,3}(?:#{1,6}\s+|>\s*)/g,'$1')
+  .replace(/[`*_~]+/g,''))
+ const chars=Array.from(plain)
+ return chars.length>140?chars.slice(0,139).join('')+'…':plain
+}
 function peerMessageCardNode(id:string,msg:ParsedPeerMessage,hidden:boolean):ViewNode{
  const meta=[formatModelLabel(msg.model)||msg.model,`${msg.hop}/${msg.maxHops}`].filter(Boolean).join(' · ')
+ const modelIcon=msg.model?modelProviderIcon(msg.model):undefined
+ const metaNode=row(id+'.meta','orch.peer.meta',[
+  ...(modelIcon?[{id:id+'.meta.icon',k:'icon',p:{role:'orch.peer.model.icon',name:modelIcon}}]:[]),
+  txt(id+'.meta.text','orch.peer.meta.text',meta),
+ ],{gap:'xs'})
  const head=row(id+'.head','orch.peer.head',[
   providerAvatar(id+'.av',msg.provider,msg.senderName,'done'),
   txt(id+'.name','orch.peer.name',msg.senderName),
   txt(id+'.verb','orch.peer.verb',msg.hop>1?'replied':'messaged'),
-  txt(id+'.meta','orch.peer.meta',meta),
- ])
+  metaNode,
+ ],{gap:'sm'})
  const body=md(id+'.body',msg.body,msg.cwd)
- if(msg.body.length<=420&&msg.body.split(/\r?\n/).length<=8)return col(id,'orch.peer',[head,body],{hidden})
- const preview=Array.from(oneLine(msg.body))
+ if(msg.body.length<=420&&msg.body.split(/\r?\n/).length<=8)return col(id,'orch.peer',[head,body],{gap:'sm',hidden})
  return col(id,'orch.peer',[
-  head,txt(id+'.preview','orch.peer.preview',preview.length>140?preview.slice(0,139).join('')+'…':preview.join('')),
+  head,txt(id+'.preview','orch.peer.preview',peerPreviewText(msg.body)),
   {id:id+'.more',k:'section',p:{head:'Full message',collapsible:true,collapsed:true},c:[body]},
- ],{hidden})
+ ],{gap:'sm',hidden})
 }
 function handoffCardNode(id:string,header:ParsedHandoffHeader,fullText:string,hidden:boolean):ViewNode{
  const nextStep=handoffNextStep(fullText)

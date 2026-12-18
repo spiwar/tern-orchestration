@@ -577,12 +577,17 @@ test('avatar stylesheet follows the first composer frame and is scoped to each A
   '[data-role="orch.agent.wrap"] > .sf-avatar { margin-top: 4px; flex-shrink: 0; }\n'+
   '[data-role="orch.agent.wrap"] > .sf-agent { flex: 1; min-width: 0; }\n'+
   '[data-role="orch.agent.wrap"] .sf-agent-g { display: none; }\n'+
-  '[data-role="orch.peer"] { gap: 8px; padding: 10px 14px; margin: 4px 0; border-radius: 10px; background: var(--accent-tint); box-shadow: inset 3px 0 0 var(--accent), inset 0 0 0 1px var(--accent-border); }\n'+
-  '[data-role="orch.peer.head"] { align-items: center; gap: 8px; min-width: 0; }\n'+
+  '.sf-col[data-role="orch.peer"] { gap: 8px; padding: 10px 14px; margin: 4px 0; border-radius: 10px; background: var(--accent-tint); box-shadow: inset 3px 0 0 var(--accent), inset 0 0 0 1px var(--accent-border); }\n'+
+  '.sf-row[data-role="orch.peer.head"] { align-items: center; gap: 8px; min-width: 0; }\n'+
+  '[data-role="orch.peer.head"] > .sf-avatar { flex-shrink: 0; }\n'+
   '[data-role="orch.peer.name"] { font: 600 13px/18px var(--sans); color: var(--t1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }\n'+
   '[data-role="orch.peer.verb"] { font: 12.5px/18px var(--sans); color: var(--t3); white-space: nowrap; }\n'+
-  '[data-role="orch.peer.meta"] { margin-left: auto; font: 11.5px/16px var(--sans); color: var(--t3); white-space: nowrap; flex-shrink: 0; }\n'+
+  '.sf-row[data-role="orch.peer.meta"] { margin-left: auto; align-items: center; gap: 5px; color: var(--t3); flex-shrink: 0; }\n'+
+  '[data-role="orch.peer.meta.text"] { font: 11.5px/16px var(--sans); color: var(--t3); white-space: nowrap; }\n'+
+  '.sf-icon[data-role="orch.peer.model.icon"] { width: 14px; height: 14px; color: var(--t2); flex-shrink: 0; }\n'+
+  '.sf-icon[data-role="orch.peer.model.icon"] .ico { width: 13px; height: 13px; }\n'+
   '[data-role="orch.peer.preview"] { font: 13px/19px var(--sans); color: var(--t2); }\n'+
+  '.sf-col[data-role="orch.peer"]:has(> .sf-section:not(.collapsed)) > [data-role="orch.peer.preview"] { display: none; }\n'+
   '[data-role="orch.avatar"].logo .av-face { background: transparent; border: none; box-shadow: none; padding: 0; }\n'+
   '[data-role="orch.avatar"].logo .av-face svg, [data-role="orch.avatar"].logo .av-face .ico { width: 100%; height: 100%; }\n'+
   '[data-role="omp.composer.model"] > .sf-icon[data-role="orch.composer.model.icon"] { color: var(--t1); flex-shrink: 0; }\n'+
@@ -667,12 +672,15 @@ test('ACP peer wakes replace the prompt with a provider card and clean Markdown'
  expect(ops).toContainEqual(['set','peer',{hidden:true}])
  const card=ops.find(op=>op[0]==='add'&&op[1]==='orch.peer.peer.0')!
  expect(card.slice(2,4)).toEqual(['main','peer'])
- expect(card[4]).toMatchObject({k:'col',p:{role:'orch.peer',hidden:false},c:[
-  {k:'row',p:{role:'orch.peer.head'},c:[
+ expect(card[4]).toMatchObject({k:'col',p:{role:'orch.peer',gap:'sm',hidden:false},c:[
+  {k:'row',p:{role:'orch.peer.head',gap:'sm'},c:[
    {k:'avatar',p:{role:'orch.avatar',icon:'provider:openai',status:'success',title:'Project'}},
    {p:{role:'orch.peer.name',text:'Project'}},
    {p:{role:'orch.peer.verb',text:'messaged'}},
-   {p:{role:'orch.peer.meta',text:'GPT-5.4 · 1/6'}},
+   {k:'row',p:{role:'orch.peer.meta',gap:'xs'},c:[
+    {k:'icon',p:{role:'orch.peer.model.icon',name:'provider:openai'}},
+    {p:{role:'orch.peer.meta.text',text:'GPT-5.4 · 1/6'}},
+   ]},
   ]},
   {k:'md',p:{text:body,cwd:process.cwd()}},
  ]})
@@ -691,17 +699,21 @@ test('wrapped omp upgrades only marked peer rows and strips the marker from tran
  expect(ops).toContainEqual(['set','custom',{hidden:true}])
  const card=ops.find(op=>op[1]==='orch.peer.custom.0')![4]
  expect(card.c[0].c[2].p.text).toBe('replied')
- expect(card.c[0].c[3].p.text).toBe('GPT-5.4 · 2/6')
+ expect(card.c[0].c[3]).toMatchObject({k:'row',p:{role:'orch.peer.meta',gap:'xs'},c:[
+  {k:'icon',p:{role:'orch.peer.model.icon',name:'provider:openai'}},
+  {p:{role:'orch.peer.meta.text',text:'GPT-5.4 · 2/6'}},
+ ]})
  expect(card.c[1].p.text).toBe('First line\n\nSecond line')
  expect(p.captureTranscript().at(-1)).toMatchObject({role:'assistant',text})
 })
 
-for(const body of ['a'.repeat(421),Array(9).fill('line').join('\n')]){
- test('long peer messages collapse with a single-line preview ('+body.length+' characters)',()=>{
+for(const body of ['a'.repeat(421),Array(9).fill('line').join('\n'),'## **Long** `orch.peer` [notes](src/index.ts)\n'+'\n'.repeat(8)+'Body']){
+ test('long peer messages collapse with a clean single-line preview ('+body.length+' characters)',()=>{
   const {p}=setup()
   const ops=acpOps(p,1,[userPrompt('long',peerWake(body))])
   const [,preview,full]=ops.find(op=>op[1]==='orch.peer.long.0')![4].c
-  expect(preview.p).toEqual({role:'orch.peer.preview',text:body.length>420?'a'.repeat(139)+'…':body.replaceAll('\n',' ')})
+  const expected=body.length>420?'a'.repeat(139)+'…':body.startsWith('##')?'Long orch.peer notes Body':body.replaceAll('\n',' ')
+  expect(preview.p).toEqual({role:'orch.peer.preview',text:expected})
   expect(full).toMatchObject({k:'section',p:{head:'Full message',collapsible:true,collapsed:true},c:[{k:'md',p:{text:body}}]})
  })
 }
