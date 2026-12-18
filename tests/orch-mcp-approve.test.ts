@@ -13,8 +13,8 @@ function harness(...middleware:AcpMiddleware[]){
  return {agent,client,gateway,send,update}
 }
 
-test('all 13 tools require an explicit orchestration identity across providers',()=>{
- expect(orchestrationToolNames).toHaveLength(13)
+test('all 14 tools require an explicit orchestration identity across providers',()=>{
+ expect(orchestrationToolNames).toHaveLength(14)
  for(const name of orchestrationToolNames){
   for(const title of ['mcp__tern-orchestration__'+name,'mcp__tern_orchestration__'+name,'tern-orchestration: '+name,'tern-orchestration/'+name,'Calling '+name+' from tern-orchestration']){
    expect(isOrchestrationMcpCall(title,{},providerProfile('copilot'))).toBe(true)

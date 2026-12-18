@@ -186,7 +186,7 @@ test('native tools, receipts, wake acknowledgement, and widget work with a live 
  const {broker,dir}=await setup()
  env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'native-pane',TERN_WINDOW_PANE:'unused-pane',TERN_WINDOW_KEY:'native-window',TERN_ORCH_TSP_WRAPPED:undefined})
  const mock=mockPi(dir)
- expect(mock.tools.size).toBe(10)
+ expect(mock.tools.size).toBe(11)
  expect([...mock.tools.keys()]).toEqual(toolsFor('coordinator').map(tool=>tool.name))
  expect([...mock.tools.values()].every(tool=>tool.loadMode==='essential')).toBe(true)
  mock.start()
@@ -278,7 +278,7 @@ test('wrapped omp sends direct wakes and exposes worker controls without a widge
  await eventually(()=>broker.ompSubs.get('pane')?.size||undefined)
  const delegated=await mock.call('delegate_task',{task:'Review',model:'test-model'})
  const {worker_id,dispatch_id}=delegated.details
- expect(mock.tools.size).toBe(10)
+ expect(mock.tools.size).toBe(11)
  expect(mock.tools.get('delegate_task').renderResult(delegated).render(100)).toEqual([`delegate_task worker_id=${worker_id}`])
  broker.reportDone(worker_id,dispatch_id,{outcome:'done',subject:'Reviewed',summary:'Review complete'})
  const {message,options}=await eventually(()=>mock.messages[0])
@@ -490,6 +490,49 @@ test('render_widget uses strict-mode-safe JSON string spec and accepts native ch
  const {details}=await mock.call('render_widget',{kind:'chart',title:'Fossil record',placement:'inline',spec})
  expect(details).toMatchObject({ok:true,kind:'chart',title:'Fossil record',placement:'inline'})
  expect(broker.store.getWidget(details.widget_id)?.spec).toEqual({kind:'scatter',points:[{label:'A',x:1,y:2}]})
+})
+
+test('message_session sends and receives peer messages in native omp sessions',async()=>{
+ const {broker,dir}=await setup()
+ const ompCwd=join(dir,'magica-pianist')
+ const acpCwd=join(dir,'renodx-pr')
+ mkdirSync(ompCwd,{recursive:true})
+ mkdirSync(acpCwd,{recursive:true})
+ const acp=broker.attachCoordinator({pane:'acp-pane',windowKey:'acp-win',connection:'acp-conn',provider:'codex',sessionId:'acp-sess',cwd:acpCwd,model:'gpt-5.4'})
+ broker.paneModes.set(acp.pane,'auto')
+ broker.coordinators.setMode(acp.id,'auto')
+ const windowEvents:any[]=[]
+ broker.winSubs.set('acp-win',new Set([event=>windowEvents.push(event)]))
+
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'omp-pane',TERN_WINDOW_KEY:'omp-win',TERN_ORCH_TSP_WRAPPED:undefined})
+ const sessionManager={getSessionFile:()=>join(dir,'omp-session.jsonl'),getSessionId:()=>'omp-session'}
+ const mock=mockPi(ompCwd,sessionManager)
+ mock.start()
+ await eventually(()=>broker.coordinators.current('omp-pane')&&broker.ompSubs.get('omp-pane')?.size||undefined)
+ const ompBinding=broker.coordinators.current('omp-pane')!
+
+ const sent=await mock.call('message_session',{to:'renodx-pr',message:'Need shader constants'})
+ expect(sent.details).toMatchObject({ok:true,hop:1,to:{id:acp.id,name:'renodx-pr',provider:'codex'}})
+ const acpWake=windowEvents.find(event=>event.type==='wake_coordinator')
+ expect(acpWake?.wake?.text).toContain('Need shader constants')
+
+ const replyRes=await fetch(`${broker.url}/api/sessions/message`,{
+  method:'POST',
+  headers:{
+   authorization:`Bearer ${broker.token}`,
+   'content-type':'application/json',
+   'x-tern-pane':acp.pane,
+   'x-tern-connection':acp.connection,
+  },
+  body:JSON.stringify({reply_to:sent.details.message_id,message:'Use kShaderV2'}),
+ })
+ expect(replyRes.status).toBe(200)
+ const received=await eventually(()=>mock.messages[0])
+ expect(received.message.content).toContain('Use kShaderV2')
+ expect(received.options).toEqual({triggerTurn:true,deliverAs:'followUp'})
+ const rendered=mock.renderers.get('tern-orch-receipt')!(received.message,{expanded:false},{}).render(100)
+ expect(rendered[0]).toContain('Use kShaderV2')
+ await eventually(()=>broker.store.pendingWakesForCoordinator(ompBinding.id).length===0)
 })
 
 test('install and uninstall manage the companion in the selected omp directory',async()=>{

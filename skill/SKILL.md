@@ -13,5 +13,6 @@ Any Tern ACP agent can coordinate. Call the `tern-orchestration` MCP tools direc
 4. Use `reply_to_worker` or `answer_worker` for blocking decisions, `list_agents` to see workers, and `stop_worker` to stop a worker.
 5. Use `handoff_session({ agent, model?, effort?, brief?, next_step? })` to continue this session with another Tern agent. It defaults to `placement: "tab"` and `transfer_workers: true`. Use `placement: "split"` to open beside this session or `transfer_workers: false` to keep its workers here. The new session receives a transcript excerpt, workspace state, and your optional brief and next step.
 6. Use `read_handoff({ handoff_id, offset? })` with the ID from the handoff receipt when more history is needed. Pass `next_offset` as `offset` for subsequent pages, or open the saved transcript file.
+7. Check `sessions` in `list_agents` for other live Tern orchestrator tabs and use `message_session({ to, message, reply_to? })` to message or reply asynchronously. Messages deliver when the target tab is idle and replies wake this chat automatically; only reply with substantive answers (never send courtesy acknowledgments).
 
 Workers call `report_done` once per dispatch with the current `dispatch_id`, outcome `"done"` or `"failed"`, a short subject, and a 3–5 sentence summary up to 800 characters. Include `report_path` if you wrote a longer report.

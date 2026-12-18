@@ -2,7 +2,7 @@ import type {WorkerImage} from './types'
 import {Database} from 'bun:sqlite'
 import {createHash} from 'node:crypto'
 import {boundedOutput,toolDetails} from './worker-output'
-import type {AgentCatalogEntry,DispatchUsage,DispatchRecord,HandoffRecord,HandoffState,QueuedWorkerMessage,QuestionRecord,ToolEvent,ToolUpdate,TranscriptEntry,WakeRecord,WidgetRecord,WorkerRecord} from './types'
+import type {AgentCatalogEntry,DispatchUsage,DispatchRecord,HandoffRecord,HandoffState,PeerMessageRecord,QueuedWorkerMessage,QuestionRecord,ToolEvent,ToolUpdate,TranscriptEntry,WakeRecord,WidgetRecord,WorkerRecord} from './types'
 import {now,rid} from './types'
 
 export const coordinatorAddressPrefix='@coordinator:'
@@ -149,6 +149,8 @@ CREATE TABLE IF NOT EXISTS agent_catalog(agentId TEXT PRIMARY KEY,models TEXT,ef
 CREATE TABLE IF NOT EXISTS coordinators(id TEXT PRIMARY KEY,provider TEXT NOT NULL,sessionId TEXT,launchConnection TEXT,cwd TEXT,generation INTEGER NOT NULL DEFAULT 0,mode TEXT,model TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS coordinators_session ON coordinators(provider,sessionId) WHERE sessionId IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS coordinators_launch ON coordinators(provider,launchConnection) WHERE launchConnection IS NOT NULL;
+CREATE TABLE IF NOT EXISTS peer_messages(id TEXT PRIMARY KEY,threadId TEXT NOT NULL,hop INTEGER NOT NULL,fromCoordinatorId TEXT NOT NULL,toCoordinatorId TEXT NOT NULL,replyTo TEXT,body TEXT NOT NULL,createdAt INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_peer_messages_thread ON peer_messages(threadId,createdAt);
 CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY,sourcePane TEXT,sourceWindowKey TEXT,sourceAgent TEXT,targetPane TEXT,targetWindowKey TEXT,targetAgent TEXT,targetModel TEXT,targetEffort TEXT,targetMode TEXT,placement TEXT,cwd TEXT,brief TEXT,nextStep TEXT,transcriptPath TEXT,turnsIncluded INTEGER,turnsOmitted INTEGER,totalTurns INTEGER,workersTransferred TEXT,parentHandoffId TEXT,createdAt INTEGER)`)
   this.db.transaction(()=>{
    for(const [table,column,definition] of [
@@ -608,6 +610,15 @@ INSERT OR IGNORE INTO coordinators(id,provider)
   const owner=coordinatorId?'coordinatorId=?':'coordinatorId IS NULL AND pane=?'
   return this.db.query<WidgetRow,[string,number]>(`SELECT * FROM widgets WHERE ${owner}${includeSide?'':" AND placement!='side'"} ORDER BY createdAt DESC,rowid DESC LIMIT ?`)
    .all(coordinatorId||pane||'',Math.max(0,limit)).map(rowWidget)
+ }
+ createPeerMessage(row:PeerMessageRecord):PeerMessageRecord{
+  this.db.run('INSERT INTO peer_messages (id,threadId,hop,fromCoordinatorId,toCoordinatorId,replyTo,body,createdAt) VALUES (?,?,?,?,?,?,?,?)',
+   [row.id,row.threadId,row.hop,row.fromCoordinatorId,row.toCoordinatorId,row.replyTo??null,row.body,row.createdAt])
+  return row
+ }
+ peerMessage(id:string):PeerMessageRecord|undefined{
+  const row=this.db.query<Omit<PeerMessageRecord,'replyTo'>&{replyTo:string|null},[string]>('SELECT * FROM peer_messages WHERE id=?').get(id)
+  return row?{...row,replyTo:row.replyTo??undefined}:undefined
  }
  close(){this.db.close()}
 }

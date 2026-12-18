@@ -12,7 +12,7 @@ import type {WorkerUsage} from './worker-output'
 import {lineageRoute} from './session-lineage'
 import {planPermission,type PlanDecision} from './plan-review'
 import {validateImages} from './worker-images'
-import type {AgentCatalogEntry,Compaction,CoordinatorBinding,DelegateInput,DispatchRecord,FollowUpMode,HandoffInput,HandoffTurn,NormalizedPermissionMode,PendingSteer,PermissionMode,QuestionRecord,ReportDoneInput,ToolEvent,ToolUpdate,TranscriptEntry,TrayWorkerSnapshot,WakeRecord,WorkerImage,WorkerOutcome,WorkerRecord,WorkerView} from './types'
+import type {AgentCatalogEntry,Compaction,CoordinatorBinding,DelegateInput,DispatchRecord,FollowUpMode,HandoffInput,HandoffTurn,NormalizedPermissionMode,PeerSession,PendingSteer,PermissionMode,QuestionRecord,ReportDoneInput,ToolEvent,ToolUpdate,TranscriptEntry,TrayWorkerSnapshot,WakeRecord,WorkerImage,WorkerOutcome,WorkerRecord,WorkerView} from './types'
 import {normalizePermissionMode,now,rid} from './types'
 import {fileURLToPath} from 'node:url'
 import {AcpWorkerRuntime,commandInput,isAllowOption,permissionOptions,permissionResult,type RuntimeHooks,type RuntimeStartOptions,type SteerResult} from './acp-runtime'
@@ -25,6 +25,7 @@ import {SessionRouter} from './session-router'
 import {widgetAction,widgetSnapshot} from './worker-widget'
 import {runtimeRetention} from './runtime-retention'
 import {workspaceDirectory} from './workspace'
+import {listPeerSessions,sendPeerMessage} from './peer-messaging'
 
 type BoundarySteer=PendingSteer&{abort:AbortController;turn:Promise<void>;messages:Set<string>}
 export interface RuntimeLike{
@@ -198,6 +199,18 @@ export class Broker implements RuntimeHooks{
   if(p==='/api/sessions/lineage'){
    if(caller.role!=='host')throw new RequestError('Session lineage requires the host token',403)
    return json(await lineageRoute(this.store.db,req,u))
+  }
+  if(p==='/api/sessions'&&req.method==='GET'){
+   const binding=this.sessions.current(req,false)
+   if(binding&&!this.matchingBinding(binding))throw new RequestError('stale coordinator attachment',409)
+   return json({sessions:listPeerSessions(this,binding?.id)})
+  }
+  if(p==='/api/sessions/message'&&req.method==='POST'){
+   if(caller.role!=='coordinator')throw new RequestError('message_session requires an attached coordinator session',403)
+   const binding=this.sessions.current(req,true)
+   if(!binding)throw new RequestError('message_session requires an attached coordinator session',403)
+   this.requireBinding(binding)
+   return json(sendPeerMessage(this,await body(req),binding))
   }
   if(p==='/health'&&req.method==='GET')return json({ok:!this.closed,pid:process.pid,epoch:this.epoch,...this.store.activity()})
   if(p==='/api/broker/shutdown'&&req.method==='POST'){
@@ -694,6 +707,27 @@ export class Broker implements RuntimeHooks{
   const available_agents:typeof entries[number]['row'][]=[]
   const workers:ListedWorker[]=[]
   let index=0,budget=6300
+  let sessions:PeerSession[]|undefined
+  if(!agent&&offset===0){
+   const peers=listPeerSessions(this,coordinatorId)
+   if(peers.length){
+    const fitted:PeerSession[]=[]
+    let remaining=2000
+    for(const peer of peers){
+     const size=jsonBytes(peer)+1
+     if(size>remaining)break
+     fitted.push(peer)
+     remaining-=size
+    }
+    if(fitted.length){
+     sessions=fitted
+     budget-=jsonBytes(fitted)+14
+    }
+   }
+  }
+  const page=(next_offset?:number):{available_agents:typeof available_agents;workers:ListedWorker[];sessions?:PeerSession[];next_offset?:number}=>({
+   available_agents,workers,...(sessions?{sessions}:{}),...(next_offset!==undefined?{next_offset}:{}),
+  })
   const maxModels=entries.reduce((n,e)=>Math.max(n,e.models?.length??0),1)
   for(let i=0;i<maxModels;i++){
    for(const entry of entries){
@@ -704,7 +738,7 @@ export class Broker implements RuntimeHooks{
     const bytes=header+(model?jsonBytes(model)+1:0)
     if(bytes>budget){
      if(index-1===offset)throw new Error(`Agent ${row.id} has a catalog entry too large for list_agents`)
-     return {available_agents,workers,next_offset:index-1}
+     return page(index-1)
     }
     if(header){available_agents.push(row);entry.header=0}
     if(model)row.models!.push(model)
@@ -718,11 +752,11 @@ export class Broker implements RuntimeHooks{
    budget-=jsonBytes(row)+1
    if(budget<0){
     if(index-1===offset)throw new Error(`Worker ${w.id} has metadata too large for list_agents`)
-    return {available_agents,workers,next_offset:index-1}
+    return page(index-1)
    }
    workers.push(row)
   }
-  return {available_agents,workers}
+  return page()
  }
  catalog(entry:AgentCatalogEntry){
   if(this.closed)return
@@ -751,7 +785,7 @@ export class Broker implements RuntimeHooks{
   const planRequest=pending?{questionId:pending.id,dispatchId:pending.dispatchId,document:this.questions.get(pending.id)!.plan!.document}:undefined
   return{worker:{...worker,pendingSteer:this.steerSnapshot(id)},planRequest,plan:worker.plan,tools,dispatches:this.store.dispatchesFor(id).map(d=>({...d,images:this.store.dispatchImages(d.id)})),transcript:mergeTranscript(this.store.transcriptFor(id),tools),queuedMessages:this.store.queuedWorkerMessages(id),questions}
  }
- private requestKey(operation:string,key:string,pane:string,windowKey:string,binding?:CoordinatorBinding){
+ requestKey(operation:string,key:string,pane:string,windowKey:string,binding?:CoordinatorBinding){
   return JSON.stringify(binding?[operation,binding.id,key]:[operation,null,pane,windowKey,key])
  }
  async delegate(input:DelegateInput,binding?:CoordinatorBinding):Promise<DelegateReceipt>{
@@ -1659,7 +1693,7 @@ export class Broker implements RuntimeHooks{
   const worker=workerId?this.store.worker(workerId):undefined
   return this.store.wake({windowKey:worker?.windowKey??pane,pane:worker?.pane??pane,workerId,kind,text,...link})
  }
- private routeWake(wake:WakeRow,delivery:'owner'|'fallback'='fallback'){
+ routeWake(wake:WakeRow,delivery:'owner'|'fallback'='fallback'){
   if(wake.coordinatorId){this.sessions.wake(wake);this.notifyStatus()}
   else if(!this.coordinators.current(wake.pane)&&!this.emitOmpWake(wake)){
    const event={type:wake.kind,wake}

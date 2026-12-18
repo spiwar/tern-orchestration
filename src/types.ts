@@ -35,6 +35,9 @@ export type PlanStep={content:string;status:'pending'|'in_progress'|'completed';
 export type ToolDiff={path:string;oldText?:string;newText?:string}
 export interface CoordinatorBinding{id:string;provider:string;sessionId?:string;pane:string;windowKey:string;connection:string;generation:number;readOnly:boolean;cwd?:string;model?:string}
 export type CoordinatorSummary=Pick<CoordinatorBinding,'id'|'provider'|'sessionId'|'generation'|'cwd'|'model'>&{pane?:string;windowKey?:string;state:'attached'|'detached'|'unbound';activeCount:number;waitingCount:number;unreadCount:number;interruptedCount:number;viewers:string[]}
+export interface PeerSession{id:string;name:string;provider:string;model?:string;cwd?:string;mode?:NormalizedPermissionMode}
+export interface PeerMessageRecord{id:string;threadId:string;hop:number;fromCoordinatorId:string;toCoordinatorId:string;replyTo?:string;body:string;createdAt:number}
+export interface MessageSessionInput{to?:string;message:string;reply_to?:string;client_request_id?:string}
 export type WorkerImage={id:string;name:string;mime:string;data:string;width:number;height:number}
 export type PlanRequest={questionId:string;dispatchId:string;document:string}
 export interface WorkerRecord{supportsImages?:boolean;id:string;name:string;windowKey:string;pane:string;task:string;agent:string;model?:string;effort?:string;mode:PermissionMode;status:WorkerStatus;dismissed:boolean;createdAt:number;updatedAt:number;startedAt?:number;settledAt?:number;interruptedAt?:number;summary?:string;output?:string;error?:string;reportPath?:string;filesModified:string[];toolCount:number;tokens?:number;contextPct?:number;currentDoing?:string;acpSessionId?:string;executedModel?:string;executedEffort?:string;worktreePath?:string;worktreeBranch?:string;cwd:string;plan?:PlanStep[];currentMode?:string;sessionTitle?:string;coordinatorId?:string}

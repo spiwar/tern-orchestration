@@ -218,7 +218,7 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
   })
  }
 
- register('list_agents','List agents','List external Tern ACP agents, models, efforts and this conversation’s workers. Filter by agent for its full catalog. Continue with next_offset. If catalog_status is refreshing, read again without refresh. Not needed for native subagents.',object({
+ register('list_agents','List agents','List external Tern ACP agents, models, efforts, this conversation’s workers, and other live peer sessions. Filter by agent for its full catalog. Continue with next_offset. If catalog_status is refreshing, read again without refresh. Not needed for native subagents.',object({
   refresh:optional(Type.Boolean({description:'Probe ready ACP agents for their current catalog.'})),
   agent:optional(text('ACP agent ID to list or probe, including model variants')),offset,
  }), async(args,_ctx,request,signal)=>{
@@ -298,6 +298,13 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
   html:optional(text('Self-contained HTML/CSS/JS. Use window.ternWidget.send(event, data) for feedback.')),
   spec:optional(Type.String({description:'JSON-encoded spec object for native widgets: chart {"kind":"bars"|"spark"|"line"|"area"|"donut" with "series", "scatter" with "points", "heatmap" with "cells"}, table {"cols","rows"}, stats {"items"}, carousel {"slides"}, doc {"text"}, media {"path"}, or TSP view {"k","p","c"}.'})),
  }), (args,_ctx,request,signal)=>request('/api/widgets',{...args,...scope},signal))
+
+ register('message_session','Message session','Send an asynchronous message or reply to another live Tern orchestrator session (listed in list_agents sessions). Delivers when the target tab is idle; replies wake this chat automatically.',object({
+  to:optional(text('Target peer session coordinator_id, folder name (e.g. renodx-pr), or cwd from list_agents sessions. Optional when reply_to is set.')),
+  message:text('Concise question, answer, or context to send to the peer session'),
+  reply_to:optional(text('Optional peer message ID (msg_...) you are replying to')),
+  client_request_id:optional(text('Optional idempotency key for safe retries')),
+ }), (args,_ctx,request,signal)=>request('/api/sessions/message',args,signal))
 
  const delivered=new Set<string>()
  let workers:Worker[]=[]

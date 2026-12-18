@@ -5,7 +5,7 @@ import {visualGuidance} from './visual-guidance'
 import {WIDGET_KINDS} from './artifacts'
 export interface McpEnv{TERN_ORCH_BROKER?:string;TERN_ORCH_URL?:string;TERN_ORCH_DISPATCH_TOKEN?:string;TERN_ORCH_WORKER_ID?:string;TERN_ORCH_DISPATCH_ID?:string;TERN_ORCH_CONNECTION?:string;TERN_ORCH_GENERATION?:string;TERN_PANE?:string;TERN_WINDOW_PANE?:string;TERN_WINDOW_KEY?:string;[k:string]:any}
 const workerTools=['report_done','ask_coordinator','report_progress']
-const coordTools=['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','answer_worker','stop_worker','handoff_session','read_handoff','render_widget']
+const coordTools=['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','answer_worker','stop_worker','handoff_session','read_handoff','render_widget','message_session']
 export function roleFor(env:McpEnv=process.env){return env.TERN_ORCH_WORKER_ID?'worker':'coordinator'}
 function obj(properties:any={},required:string[]=[]){return{type:'object',properties,required,additionalProperties:false}}
 const str=(description:string,extra:any={})=>({type:'string',description,...extra})
@@ -31,16 +31,23 @@ export const schemas:Record<string,any>={
  answer_worker:obj({question_id:str('Question id'),answer:str('Answer to deliver'),worker_id:str('Optional worker id')},['question_id','answer']),
  stop_worker:obj({worker_id:str('Worker id'),close:bool('Close the worker process entirely rather than only cancelling the active turn')},['worker_id']),
  handoff_session:obj({agent:str('Target agent ID: codex, claude, copilot, agy, omp, or a custom Tern ACP agent'),model:str('Optional target model ID, e.g. gpt-5.4, opus'),effort:{type:'string',enum:['auto','minimal','low','medium','high','xhigh','max','off'],description:'Optional reasoning/thinking effort'},placement:{type:'string',enum:['tab','split'],default:'tab',description:'Open the target agent in a new Tern tab (default) or split'},brief:str('Optional concise departing notes (decisions made, open risks) to include ahead of transcript history'),next_step:str('Optional instruction for what the target agent should do next'),transfer_workers:bool('Move active and recent orchestration workers from this pane to the new tab tray (default true)')},['agent']),
- read_handoff:obj({handoff_id:str('Handoff ID from a [Tern Handoff ...] header'),offset:{type:'integer',minimum:0,default:0,description:'Use next_offset to read the next page of the saved full transcript'}},['handoff_id'])
+ read_handoff:obj({handoff_id:str('Handoff ID from a [Tern Handoff ...] header'),offset:{type:'integer',minimum:0,default:0,description:'Use next_offset to read the next page of the saved full transcript'}},['handoff_id']),
+ message_session:obj({
+  to:str('Target peer session coordinator_id, folder name (e.g. renodx-pr), or cwd from list_agents sessions. Optional when reply_to is set.'),
+  message:str('Concise question, answer, or context to send to the peer session'),
+  reply_to:str('Optional peer message ID (msg_...) you are replying to'),
+  client_request_id:str('Optional idempotency key for safe retries'),
+ },['message']),
 }
 const descriptions:Record<string,string>={
  render_widget:'Show an interactive HTML widget or native Tern visualization inline or beside this chat.',
- list_agents:'List external Tern ACP agents, their models and efforts, and this conversation’s workers. Filter by agent for its full catalog. Continue with next_offset. If catalog_status is refreshing, read again without refresh.',
+ list_agents:'List external Tern ACP agents, their models and efforts, this conversation’s workers, and other live peer sessions. Filter by agent for its full catalog. Continue with next_offset. If catalog_status is refreshing, read again without refresh.',
  delegate_task:'Delegate asynchronously to an external Tern ACP agent and return immediately so the user can keep chatting. Completions wake this chat automatically. Prefer native subagents when available, unless the user asks for a specific external agent or provider, a model not offered natively, or Tern orchestration.',
  send_to_worker:'Continue or iterate on an existing worker in any state (running, done, or closed), reusing its session and context instead of spawning a new worker. Prefer this for follow-ups, review fixes, or debug iterations on the same files or topic.',
  read_worker:'Read a compact worker summary, a page of plain-text transcript, or a page of tool history.',
  handoff_session:'Hand off this session to another Tern agent/model in a new tab (or split) with a budgeted transcript, full saved transcript file, live git state, and optional transfer of active workers.',
- read_handoff:'Read pages of a saved full handoff transcript by handoff_id.'
+ read_handoff:'Read pages of a saved full handoff transcript by handoff_id.',
+ message_session:'Send an asynchronous message or reply to another live Tern orchestrator session (listed in list_agents sessions). Delivers when the target tab is idle; replies wake this chat automatically.',
 }
 export function toolsFor(role:string){
  const names=role==='worker'?workerTools:coordTools
@@ -115,6 +122,7 @@ export async function callTool(name:string,args:any,env:McpEnv=process.env){
   const query=new URLSearchParams({offset:String(args.offset??0)})
   return api(env,`/api/handoffs/${encodeURIComponent(args.handoff_id)}/read?${query}`,{},'GET')
  }
+ if(name==='message_session')return api(env,'/api/sessions/message',args)
 }
 function result(x:any,compact=false){return{content:[{type:'text',text:typeof x==='string'?x:JSON.stringify(x,null,compact?0:2)}]}}
 export async function serveMcp(env:McpEnv=process.env){
