@@ -451,8 +451,8 @@ test('legacy history stays out of the idle widget and can be attached without a 
 test('legacy history attach transfers question mail without replaying an old report for the same worker',async()=>{
  let b=await setup()
  const past={pane:'past',windowKey:'past-win'}
- const worker=b.store.createWorker({...past,cwd:'.',task:'Saved task',status:'done'})
- const dispatch=b.store.createDispatch({workerId:worker.id,task:worker.task,status:'done'})
+ const worker=b.store.createWorker({...past,cwd:'.',task:'Saved task',status:'failed'})
+ const dispatch=b.store.createDispatch({workerId:worker.id,task:worker.task,status:'failed'})
  const q=b.store.question({workerId:worker.id,dispatchId:dispatch.id,kind:'question',question:'Keep this question'})
  b.store.wake({...past,workerId:worker.id,kind:'wake_coordinator',text:'Old completion',createdAt:1})
  const question=b.store.wake({...past,workerId:worker.id,kind:'wake_coordinator',text:`Worker ${worker.id} asks: ${q.question}. Use reply_to_worker("${q.id}", answer).`})

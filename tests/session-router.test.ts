@@ -129,6 +129,58 @@ test('duplicate viewers read without receiving mail, and takeover fences both ol
  expect(s.attach(launch).readOnly).toBe(true)
 })
 
+test.each(['before','after'])('an HTTP question disconnected %s report_done is retracted and never redriven',async order=>{
+ const b=setup(),events=record(b.winSubs,launch.windowKey)
+ const owner=b.sessions.attach(launch)
+ const worker=b.store.createWorker({...launch,coordinatorId:owner.id,task:'Ask then finish',status:'running'})
+ const dispatch=b.store.createDispatch({workerId:worker.id,task:worker.task})
+ const controller=new AbortController()
+ const pending=b.fetch(new Request('http://localhost/api/worker/ask',{
+  method:'POST',signal:controller.signal,headers:{authorization:`Bearer ${b.token}`},
+  body:JSON.stringify({worker_id:worker.id,dispatch_id:dispatch.id,question:'Which branch?'}),
+ }))
+ await Bun.sleep(0)
+ const [q]=b.store.pendingQuestionsForWorker(worker.id)
+ const [wake]=b.store.pendingWakesForQuestion(worker.id,q.id)
+ expect(events.some(e=>e.type==='wake_coordinator'&&e.wake?.id===wake.id)).toBe(true)
+ const disconnect=async()=>{
+  controller.abort()
+  expect(await (await pending).json()).toEqual({answer:'error: requester disconnected'})
+ }
+ if(order==='before')await disconnect()
+ expect(b.store.getQuestion(q.id)?.status).toBe('pending')
+ expect(b.reportDone(worker.id,dispatch.id,{outcome:'done',subject:'Complete',summary:'Saved'}).ok).toBe(true)
+ if(order==='after'){
+  expect(b.store.getQuestion(q.id)?.status).toBe('pending')
+  expect(b.store.pendingWake(wake.id)).toBeTruthy()
+  await disconnect()
+ }
+ expect(b.store.getQuestion(q.id)?.status).toBe('cancelled')
+ expect(b.store.db.query('SELECT status FROM wakes WHERE id=?').get(wake.id)).toEqual({status:'cancelled'})
+ expect(events.some(e=>e.type==='cancel_wake'&&e.wake?.id===wake.id)).toBe(true)
+ const [completion]=b.store.pendingWakesForWorker(worker.id)
+ b.sessions.detach(owner)
+ events.length=0
+ expect(b.sessions.attach({...launch,connection:'reopen'}).id).toBe(owner.id)
+ expect(events.filter(e=>e.type==='wake_coordinator').map(e=>e.wake?.id)).toEqual([completion.id])
+})
+
+test('reopening a completed turn skips orphaned questions with and without existing wakes',()=>{
+ const b=setup(),events=record(b.winSubs,launch.windowKey)
+ const owner=b.sessions.attach(launch)
+ b.sessions.detach(owner)
+ const worker=b.store.createWorker({...launch,coordinatorId:owner.id,task:'Finished',status:'done'})
+ const dispatch=b.store.createDispatch({workerId:worker.id,task:worker.task,status:'done'})
+ const turn={workerId:worker.id,dispatchId:dispatch.id}
+ const q=b.store.question({...turn,kind:'question',question:'Pending wake?'})
+ b.store.wake({...launch,...turn,kind:'wake_coordinator',questionId:q.id,text:q.question})
+ b.store.question({...turn,kind:'question',question:'Missing wake?'})
+ expect(b.sessions.attach({...launch,connection:'reopen'}).id).toBe(owner.id)
+ expect(events.filter(e=>e.type==='wake_coordinator')).toEqual([])
+ expect(b.store.pendingQuestionsForWorker(worker.id)).toEqual([])
+ expect(b.store.pendingWakesForWorker(worker.id)).toEqual([])
+})
+
 test('pane switch cancels pending mail and redrives only pending messages to a verified reconnect',()=>{
  const b=setup(),s=b.sessions,windowEvents=record(b.winSubs,launch.windowKey)
  const owner=s.attach(launch)

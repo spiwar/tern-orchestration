@@ -305,10 +305,17 @@ export class SessionRouter{
  }
 
  private redrive(binding:CoordinatorBinding,workers?:Set<string>,moved?:WakeRow[]){
-  const pending=moved??this.b.store.pendingWakesForCoordinator(binding.id)
+  const {store}=this.b
+  const questions=store.pendingQuestionsForCoordinator(binding.id).filter(q=>{
+   if(workers&&!workers.has(q.workerId))return false
+   if(this.b.questions.has(q.id))return true
+   if(store.dispatch(q.dispatchId)?.status!=='done'&&store.worker(q.workerId)?.status!=='done')return true
+   store.cancelQuestionAndWakes(q)
+   return false
+  })
+  const pending=moved?moved.filter(wake=>store.pendingWake(wake.id)):store.pendingWakesForCoordinator(binding.id)
   for(const wake of pending)this.deliver(binding,moved?{...wake,pane:binding.pane,windowKey:binding.windowKey,coordinatorId:binding.id}:wake)
-  for(const q of this.b.store.pendingQuestionsForCoordinator(binding.id)){
-   if(workers&&!workers.has(q.workerId))continue
+  for(const q of questions){
    if(pending.some(wake=>wake.workerId===q.workerId&&questionMail(wake,q.id)))continue
    const choices=q.options?.length?' Options: '+q.options.join(', ')+'.':''
    this.b.queueWake(binding.pane,'wake_coordinator',`Worker ${q.workerId} asks: ${q.question.slice(0,500)}${choices}${questionSuffix(q.id)}`,q.workerId,{questionId:q.id,dispatchId:q.dispatchId})

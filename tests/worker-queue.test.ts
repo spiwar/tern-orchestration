@@ -322,6 +322,27 @@ test('idle cleanup waits for completion and leaves the worker available for foll
  expect(b.store.activeDispatchFor(worker_id)?.followUpOf).toBe(dispatch_id)
 })
 
+test('restart cancels unanswered questions on completed turns and preserves interrupted ones',async()=>{
+ const {b,dataDir,worker_id,dispatch_id}=await setup()
+ const other=await b.delegate({task:'Interrupted task',agent:'codex',pane:'p',window_key:'win'})
+ const completed=b.askCoordinator(worker_id,dispatch_id,'Already finished?',undefined,'question')
+ const interrupted=b.askCoordinator(other.worker_id,other.dispatch_id,'Still needed?',undefined,'question')
+ const [stale]=b.store.pendingQuestionsForWorker(worker_id)
+ const [saved]=b.store.pendingQuestionsForWorker(other.worker_id)
+ b.reportDone(worker_id,dispatch_id,report)
+ expect(b.store.pendingWakesForQuestion(worker_id,stale.id)).toHaveLength(1)
+ await b.stop()
+ broker=undefined
+ await Promise.all([completed,interrupted])
+ const restarted=await start(dataDir)
+ expect(restarted.store.dispatch(dispatch_id)?.status).toBe('done')
+ expect(restarted.store.getQuestion(stale.id)?.status).toBe('cancelled')
+ expect(restarted.store.pendingWakesForQuestion(worker_id,stale.id)).toEqual([])
+ expect(restarted.store.dispatch(other.dispatch_id)?.status).toBe('stopped')
+ expect(restarted.store.getQuestion(saved.id)?.status).toBe('pending')
+ expect(restarted.store.pendingWakesForQuestion(other.worker_id,saved.id)).toHaveLength(1)
+})
+
 test('an HTTP worker question survives restart and delivers its answer without replaying the interrupted turn',async()=>{
  const {b,dataDir,worker_id,dispatch_id}=await setup()
  const pending=b.fetch(new Request(b.url+'/api/worker/ask',{

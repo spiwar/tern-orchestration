@@ -262,8 +262,10 @@ CREATE INDEX IF NOT EXISTS dispatches_token ON dispatches(tokenHash) WHERE token
  recoverWorkers():{workerId:string}[]{
   const queued=this.db.transaction(()=>{
    const t=now()
-   const actionableQuestion=(alias:string)=>`(${alias}.kind IS 'question' AND COALESCE(${alias}.dispatchId=(
-    SELECT id FROM dispatches WHERE workerId=${alias}.workerId ORDER BY createdAt DESC,rowid DESC LIMIT 1),0))`
+   const actionableQuestion=(alias:string)=>`(${alias}.kind IS 'question' AND COALESCE((
+    SELECT d.id=${alias}.dispatchId AND d.status<>'done' AND w.status<>'done'
+    FROM dispatches d JOIN workers w ON w.id=d.workerId
+    WHERE d.workerId=${alias}.workerId ORDER BY d.createdAt DESC,d.rowid DESC LIMIT 1),0))`
    this.db.run(`UPDATE wakes SET status='cancelled',deliveredAt=? WHERE status='pending' AND EXISTS (
     SELECT 1 FROM questions q WHERE q.workerId=wakes.workerId AND q.status='pending' AND NOT ${actionableQuestion('q')}
      AND (wakes.questionId=q.id OR (wakes.questionId IS NULL AND wakes.dispatchId IS NULL AND (
@@ -460,6 +462,14 @@ INSERT OR IGNORE INTO coordinators(id,provider)
  }
  cancelQuestion(id:string){
   this.db.run("UPDATE questions SET status='cancelled',answeredAt=? WHERE id=? AND status='pending'",[now(),id])
+ }
+ cancelQuestionAndWakes(q:QuestionRecord){
+  return this.db.transaction(()=>{
+   this.cancelQuestion(q.id)
+   const wakes=this.pendingWakesForQuestion(q.workerId,q.id)
+   for(const wake of wakes)this.markWake(wake.id,'cancelled')
+   return wakes
+  }).immediate()
  }
  pendingWakesForQuestion(workerId:string,questionId:string){
   return this.db.query<WakeRow,[string,string,string]>(`SELECT * FROM wakes WHERE status='pending' AND workerId=?1

@@ -939,13 +939,8 @@ export class Broker implements RuntimeHooks{
   const settled=this.store.db.transaction(():Settlement=>{
    this.store.finishDispatch(dispatchId,status,reported)
    const worker=this.store.updateWorker(workerId,{status,summary:undefined,reportPath:undefined,filesModified:[],...patch,settledAt:now()})
-   const questions=status==='done'?[]:this.store.pendingQuestionsForWorker(workerId).filter(q=>q.dispatchId===dispatchId)
-   const retracted=questions.filter(q=>status!=='failed'||q.kind!=='question').flatMap(q=>{
-    this.store.cancelQuestion(q.id)
-    const wakes=this.store.pendingWakesForQuestion(workerId,q.id)
-    for(const {id} of wakes)this.store.markWake(id,'cancelled')
-    return wakes
-   })
+   const questions=this.store.pendingQuestionsForWorker(workerId).filter(q=>q.dispatchId===dispatchId&&(status!=='done'||!this.questions.has(q.id)))
+   const retracted=questions.filter(q=>status!=='failed'||q.kind!=='question').flatMap(q=>this.store.cancelQuestionAndWakes(q))
    if(wake===undefined)return{worker,questions,retracted}
    if(this.store.hasPendingWorkerMessages(workerId))return{worker,questions,retracted,followUp:this.canDrain(workerId)?this.claimFollowUp(workerId):undefined}
    return{worker,questions,retracted,wake:this.recordWake(worker.pane,'wake_coordinator',wake,workerId,{dispatchId})}
@@ -1098,9 +1093,8 @@ export class Broker implements RuntimeHooks{
   this.scheduleTray(workerId)
   const abort=()=>{
    if(!this.questions.delete(q.id))return
-   if(kind!=='question'&&!this.closed){
-    this.store.cancelQuestion(q.id)
-    for(const wake of this.store.pendingWakesForQuestion(workerId,q.id))this.resolveWake(wake,'cancelled')
+   if(!this.closed&&(kind!=='question'||this.store.dispatch(q.dispatchId)?.status==='done')){
+    for(const wake of this.store.cancelQuestionAndWakes(q))this.retractWake(wake)
     this.scheduleTray(workerId)
     this.workerDirty(workerId)
     this.drainQueuedMessages(workerId)
@@ -1144,8 +1138,7 @@ export class Broker implements RuntimeHooks{
    this.questions.get(q.id)?.resolve('error: worker turn ended')
    this.questions.delete(q.id)
    if(keepDurable&&q.kind==='question')continue
-   this.store.cancelQuestion(q.id)
-   for(const wake of this.store.pendingWakesForQuestion(workerId,q.id))this.resolveWake(wake,'cancelled')
+   for(const wake of this.store.cancelQuestionAndWakes(q))this.retractWake(wake)
   }
   return questions.length!==0
  }
