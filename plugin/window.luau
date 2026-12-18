@@ -2038,6 +2038,18 @@ tern.css("orch-widgets", [[
 .sf-card[data-role="orch.widget"] .sf-chart[data-kind="bars"][data-size="lg"] .bars {
 	min-height: 210px;
 }
+.sf-col:is([data-role="omp.approval"], [data-role="omp.dock.dialog"]) > .sf-row[data-role="omp.actions"]:last-child {
+	flex-wrap: wrap !important;
+	row-gap: 6px;
+}
+.sf-col:is([data-role="omp.approval"], [data-role="omp.dock.dialog"]) > .sf-row[data-role="omp.actions"]:last-child > .sf-button[data-role="omp.btn"] {
+	max-width: 100%;
+	height: auto;
+	min-height: 28px;
+	padding-block: 5px;
+	white-space: normal;
+	text-align: left;
+}
 ]])
 tern.chrome.widget("worker", {name = "Workers", description = "Tern orchestration workers", icon = "sparkle", render = function(pane)
 	local active = widget.active
