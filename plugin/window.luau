@@ -182,6 +182,64 @@ local function pick_worker_history(b, scope, cx, offset)
 		end)
 	end)
 end
+local card_icons = {
+	["app-omp"] = {file = "plugin/icons/omp.svg", mono = true},
+	["provider:openai"] = {file = "plugin/icons/openai.svg", mono = true},
+	["provider:anthropic"] = {file = "plugin/icons/anthropic.svg", mono = false},
+	["provider:gemini"] = {file = "plugin/icons/gemini.svg", mono = false},
+	["provider:google-antigravity"] = {file = "plugin/icons/google-antigravity.svg", mono = false},
+	["provider:devin"] = {file = "plugin/icons/devin.svg", mono = false},
+	["provider:zai"] = {file = "plugin/icons/zai.svg", mono = true},
+	["provider:github-copilot"] = {file = "plugin/icons/github-copilot.svg", mono = true},
+	["provider:deepseek"] = {file = "plugin/icons/deepseek.svg", mono = false},
+	["provider:xai"] = {file = "plugin/icons/xai.svg", mono = true},
+	["provider:meta"] = {file = "plugin/icons/meta.svg", mono = false},
+	["provider:mistral"] = {file = "plugin/icons/mistral.svg", mono = false},
+	["provider:qwen-portal"] = {file = "plugin/icons/qwen-portal.svg", mono = false},
+	["provider:minimax"] = {file = "plugin/icons/minimax.svg", mono = false},
+	["provider:kimi-code"] = {file = "plugin/icons/kimi-code.svg", mono = true},
+	["provider:cohere"] = {file = "plugin/icons/cohere.svg", mono = false},
+}
+local provider_icon_aliases = {
+	omp = "app-omp",
+	codex = "provider:openai",
+	["codex-acp"] = "provider:openai",
+	openai = "provider:openai",
+	claude = "provider:anthropic",
+	["claude-code"] = "provider:anthropic",
+	["claude-agent-acp"] = "provider:anthropic",
+	anthropic = "provider:anthropic",
+	copilot = "provider:github-copilot",
+	["github-copilot"] = "provider:github-copilot",
+	agy = "provider:google-antigravity",
+	antigravity = "provider:google-antigravity",
+	["antigravity-acp"] = "provider:google-antigravity",
+	devin = "provider:devin",
+	["devin-acp"] = "provider:devin",
+	zcode = "provider:zai",
+	["zcode-acp"] = "provider:zai",
+	zai = "provider:zai",
+	gemini = "provider:gemini",
+}
+local surface_title_providers = {
+	omp = "omp",
+	codex = "codex",
+	claude = "claude",
+	["claude code"] = "claude",
+	copilot = "copilot",
+	["github copilot"] = "copilot",
+	agy = "agy",
+	antigravity = "agy",
+	devin = "devin",
+	zcode = "zcode",
+}
+local function resolve_provider_icon(icon, provider)
+	local direct = text_value(icon)
+	if direct and card_icons[direct] then return direct end
+	local key = text_value(provider)
+	key = key and string.lower(key) or nil
+	return (key and provider_icon_aliases[key]) or direct
+end
 local function shell_tokens(text)
 	local words = {}
 	local i = 1
@@ -215,6 +273,10 @@ local function acp_source_from_args(acp)
 		local word = tokens[i]
 		local typed = string.match(word, "^%-%-typed=([%w_.-]+)$")
 		if typed then return typed end
+		if word == "--typed" then
+			local next_word = tokens[i + 1]
+			return (next_word and string.match(next_word, "^([%w_][%w_.-]*)")) or session
+		end
 		local inline_session = string.match(word, "^%-%-resume=([%w_.-]+):")
 			or string.match(word, "^%-%-restore=([%w_.-]+):")
 			or string.match(word, "^%-%-fork=([%w_.-]+):")
@@ -232,16 +294,101 @@ local function acp_source_from_args(acp)
 	end
 	return session
 end
-local function pane_agent(cx, pane)
-	for _, agent in ipairs(cx.agents:list()) do
-		if pane_key(agent.pane) == pane_key(pane) then
-			local command = text_value(agent.command)
-			local acp = command and string.match(command, "%f[%w]acp['\"]?%s+(.+)")
-			local source = acp and acp_source_from_args(acp)
-			if command and string.match(command, "%f[%w]omp%f[%W]") then source = source or "omp" end
-			return text_value(agent.cwd), source
+local function normalized_program(token)
+	local base = string.lower(string.match(token, "([^/\\]+)$") or token)
+	base = string.gsub(base, "%.exe$", "")
+	base = string.gsub(base, "%.cmd$", "")
+	base = string.gsub(base, "%.bat$", "")
+	base = string.gsub(base, "%.com$", "")
+	base = string.gsub(base, "%.ps1$", "")
+	return base
+end
+local function command_provider(command)
+	local raw = text_value(command)
+	if not raw then return nil end
+	local acp = string.match(raw, "%f[%w]acp['\"]?%s+(.+)")
+	local source = acp and acp_source_from_args(acp)
+	if source then return string.lower(source) end
+	local tokens = shell_tokens(raw)
+	local i = 1
+	while i <= #tokens do
+		local word = tokens[i]
+		if word == "&" or word == "env" or string.match(word, "^[%w_]+=.*$") then
+			i += 1
+		elseif word == "tsp-wrap" then
+			while i <= #tokens and tokens[i] ~= "--" do i += 1 end
+			i += 1
+		else
+			local prog = normalized_program(word)
+			if prog == "pwsh" or prog == "powershell" or prog == "cmd" or prog == "sh" or prog == "bash" or prog == "zsh" then
+				local sub
+				for j = i + 1, #tokens - 1 do
+					local opt = string.lower(tokens[j])
+					if opt == "-c" or opt == "-lc" or opt == "-cl" or opt == "-command" or opt == "/c" then
+						sub = tokens[j + 1]
+						break
+					end
+				end
+				return sub and command_provider(sub) or nil
+			end
+			if prog == "bun" or prog == "node" then
+				local found = false
+				for j = i + 1, #tokens do
+					if tokens[j] == "tsp-wrap" then
+						i = j
+						found = true
+						break
+					end
+				end
+				if not found then break end
+			elseif provider_icon_aliases[prog] then
+				return prog
+			else
+				break
+			end
 		end
 	end
+	local tail = string.match(raw, "[;&|]+%s*([^;&|]+)$")
+	if tail and tail ~= raw then return command_provider(tail) end
+	return nil
+end
+local function surface_provider(cx, num)
+	if not num then return nil end
+	local ok, sf = pcall(function() return cx.session:surface(num, {depth = 0, nodes = 1}) end)
+	if not ok or type(sf) ~= "table" or type(sf.surface) ~= "table" then return nil end
+	local info = sf.surface
+	if info.role == "omp.session" and info.id ~= "acp" then return "omp" end
+	local title = text_value(info.title)
+	if title then
+		local clean = string.lower(string.match(title, "^%s*(.-)%s*$") or "")
+		if surface_title_providers[clean] then return surface_title_providers[clean] end
+	end
+	return nil
+end
+local function pane_agent(cx, pane)
+	local key = pane_key(pane)
+	local num = tonumber(pane)
+	local listed, cwd, source, model = false, nil, nil, nil
+	for _, agent in ipairs(cx.agents:list()) do
+		if pane_key(agent.pane) == key then
+			listed = true
+			cwd = text_value(agent.cwd)
+			source = command_provider(agent.command)
+			model = text_value(agent.model)
+			break
+		end
+	end
+	local p = num and cx.session:pane(num) or nil
+	if not source and p then
+		source = (type(p.running) == "table" and command_provider(p.running.line))
+			or command_provider(p.program)
+	end
+	if not source and num and (listed or p) then
+		source = surface_provider(cx, num)
+	end
+	if not cwd and (listed or source) and p then cwd = text_value(p.cwd) end
+	if not listed and not source then return nil, nil, nil end
+	return cwd, source, model
 end
 local function capture_transcript(x, cx)
 	local b = read_broker()
@@ -516,8 +663,10 @@ tern.override("new_tab", function(cx)
 end)
 local panel_kind = "tern-orchestration.workers"
 local panel_target, focused_panel
+local last_focused_pane = ""
 local function remember_target(cx)
 	local pane = cx.session:focused()
+	last_focused_pane = pane_key(pane)
 	local info = pane and cx.session:pane(pane)
 	focused_panel = info and info.block == panel_kind and pane_key(pane) or nil
 	if info and not focused_panel then panel_target = pane_key(pane) end
@@ -580,22 +729,143 @@ end
 local function project(cwd)
 	return string.match(cwd or "", "([^/\\]+)[/\\]*$")
 end
+local effort_suffixes = {
+	low = true, medium = true, high = true, xhigh = true,
+	max = true, minimal = true, auto = true, off = true,
+}
+local model_acronyms = {gpt = true, swe = true, glm = true}
+local function format_model_label(model, effort)
+	local raw = text_value(model)
+	if not raw then return nil end
+	raw = string.match(raw, "([^/\\]+)$") or raw
+	raw = string.match(raw, "^%s*(.-)%s*$")
+	if raw == "" then return nil end
+	local extra = text_value(effort)
+	extra = extra and string.lower(extra) or nil
+	while true do
+		local head, tail = string.match(raw, "^(.-)[-_%s]+([%w]+)$")
+		if not head then break end
+		head = string.match(head, "^%s*(.-)%s*$")
+		if head == "" then break end
+		local lower = string.lower(tail)
+		if not effort_suffixes[lower] and lower ~= extra then break end
+		raw = head
+	end
+	while true do
+		local next_raw = string.gsub(raw, "(%d)[-_](%d)", "%1.%2")
+		if next_raw == raw then break end
+		raw = next_raw
+	end
+	raw = string.gsub(raw, "[-_%s]+", " ")
+	raw = string.match(raw, "^%s*(.-)%s*$")
+	local words = {}
+	for word in string.gmatch(raw, "%S+") do
+		local first, rest = string.match(word, "^(%a)(.*)$")
+		if first then
+			local lower = string.lower(word)
+			if model_acronyms[lower] then
+				word = string.upper(word)
+			else
+				word = string.upper(first) .. rest
+			end
+		end
+		table.insert(words, word)
+	end
+	local out = {}
+	for i, word in ipairs(words) do
+		if i > 1 then
+			local prev = words[i - 1]
+			local sep = (model_acronyms[string.lower(prev)] and string.match(word, "^%d")) and "-" or " "
+			table.insert(out, sep)
+		end
+		table.insert(out, word)
+	end
+	local formatted = table.concat(out)
+	return formatted ~= "" and formatted or nil
+end
 local function short_model(w)
-	local model = text_value(w.model) or w.agent or "Worker"
-	model = string.match(model, "[^/]+$") or model
-	model = string.gsub(model, "^[Gg][Pp][Tt]%-", "")
-	model = string.gsub(model, "[-_]([a-z])", function(letter) return " " .. string.upper(letter) end)
-	return concise(model, 16)
+	local model = text_value(w.modelLabel) or format_model_label(w.model, w.effort) or text_value(w.agent) or "Worker"
+	return concise(model, 20)
 end
 local function row_id(value)
 	if #value > 64 or string.find(value, "[^%w:_%-]") then return tern.sha256(value) end
 	return value
 end
 local status_names = {running = "Running", queued = "Queued", done = "Done", failed = "Failed", stopped = "Stopped"}
+local status_colors = {
+	Running = "var(--t2)",
+	Queued = "var(--t3)",
+	Waiting = "var(--warn-ink)",
+	Interrupted = "var(--warn-ink)",
+	Done = "var(--ok-ink)",
+	Failed = "var(--bad-ink)",
+	Stopped = "var(--t3)",
+}
+local model_icon_words = {
+	claude = "provider:anthropic", anthropic = "provider:anthropic", opus = "provider:anthropic",
+	sonnet = "provider:anthropic", haiku = "provider:anthropic", fable = "provider:anthropic",
+	gemini = "provider:gemini", gemma = "provider:gemini", google = "provider:gemini",
+	gpt = "provider:openai", openai = "provider:openai", codex = "provider:openai",
+	chatgpt = "provider:openai", o1 = "provider:openai", o3 = "provider:openai", o4 = "provider:openai",
+	astra = "provider:openai", sol = "provider:openai",
+	glm = "provider:zai", zai = "provider:zai", zhipu = "provider:zai",
+	deepseek = "provider:deepseek", grok = "provider:xai", xai = "provider:xai",
+	qwen = "provider:qwen-portal", qwq = "provider:qwen-portal", minimax = "provider:minimax",
+	kimi = "provider:kimi-code", moonshot = "provider:kimi-code",
+	llama = "provider:meta", meta = "provider:meta",
+	mistral = "provider:mistral", mixtral = "provider:mistral", codestral = "provider:mistral",
+	devstral = "provider:mistral", pixtral = "provider:mistral",
+	command = "provider:cohere", cohere = "provider:cohere",
+	devin = "provider:devin", swe = "provider:devin", cognition = "provider:devin",
+}
+local function resolve_model_icon(icon, model)
+	local direct = text_value(icon)
+	if direct and card_icons[direct] then return direct end
+	local raw = text_value(model)
+	if not raw then return nil end
+	raw = string.gsub(raw, "^[Gg][Ii][Tt][Hh][Uu][Bb]%-[Cc][Oo][Pp][Ii][Ll][Oo][Tt]/", "")
+	if string.match(string.lower(raw), "^account:zai%-") then return "provider:zai" end
+	local prefix = string.match(raw, "^([^/]+)/")
+	if prefix and model_icon_words[string.lower(prefix)] then return model_icon_words[string.lower(prefix)] end
+	for word in string.gmatch(string.lower(raw), "[a-z0-9]+") do
+		local found = model_icon_words[word] or model_icon_words[string.gsub(word, "%d+$", "")]
+		if found then return found end
+	end
+	return nil
+end
+local function css_escape(text)
+	return (string.gsub(text, '[\\"\r\n]', function(ch) return "\\" .. ch end))
+end
 local function widget_pages()
 	return math.max(1, math.ceil((#widget.attached + #widget.detached) / page_size))
 end
-local function set_widget(x)
+local sync_widget_card_css
+local function refresh_widget_ui()
+	if sync_widget_card_css then sync_widget_card_css(last_focused_pane) end
+	tern.chrome.refresh()
+end
+local known_coordinators = {}
+local function remember_coordinator(owner)
+	if not owner or not text_value(owner.id) then return end
+	local provider = text_value(owner.provider)
+	local icon = resolve_provider_icon(owner.icon, provider)
+	local cwd = text_value(owner.cwd)
+	local model = text_value(owner.model)
+	local model_label = text_value(owner.modelLabel) or format_model_label(model)
+	local model_icon = resolve_model_icon(owner.modelIcon, model)
+	if provider or icon or cwd or model or model_label or model_icon then
+		local prev = known_coordinators[owner.id]
+		known_coordinators[owner.id] = {
+			provider = provider or (prev and prev.provider),
+			icon = icon or (prev and prev.icon),
+			cwd = cwd or (prev and prev.cwd),
+			model = model or (prev and prev.model),
+			model_label = model_label or (prev and prev.model_label),
+			model_icon = model_icon or (prev and prev.model_icon),
+		}
+	end
+end
+local function set_widget(x, cx)
 	local view = empty_widget()
 	view.received = tern.now()
 	local groups, owners = {}, {}
@@ -608,11 +878,20 @@ local function set_widget(x)
 		local status = w.interrupted and "Interrupted" or w.waiting and "Waiting" or status_names[w.status]
 		local name = text_value(w.name) or w.agent
 		if name == w.id then name = w.agent end
+		local harness_icon = resolve_provider_icon(w.icon, w.agent)
+		local model_icon = resolve_model_icon(w.modelIcon, w.model)
+		local model_short = short_model(w)
+		local has_model_icon = model_icon ~= nil and card_icons[model_icon] ~= nil
 		local row = {
-			id = id, label = concise(name, 22), text = status .. " · " .. short_model(w),
-			tone = (w.interrupted or w.waiting) and "warn" or nil,
+			id = id,
+			label = concise(name, 22),
+			text = model_short,
 		}
-		local entry = {row = row, worker = w, owner = owner, name = name, interrupted = w.interrupted, history = history, status = status}
+		local entry = {
+			row = row, worker = w, owner = owner, name = name, interrupted = w.interrupted,
+			history = history, status = status, harness_icon = harness_icon,
+			model_icon = has_model_icon and model_icon or nil,
+		}
 		view.entries[id] = entry
 		return entry
 	end
@@ -626,10 +905,58 @@ local function set_widget(x)
 	end
 	for _, owner in ipairs(x.coordinators or {}) do
 		owners[owner.id] = owner
+		remember_coordinator(owner)
 		local detached = owner.state ~= "attached"
 		if owner.activeCount > 0 or owner.interruptedCount > 0 or (detached and owner.unreadCount > 0) then
 			add_group(owner.id, owner, owner.pane, owner.windowKey)
 			if detached or owner.waitingCount > 0 then view.warn = true end
+		end
+	end
+	if type(x.attached) == "table" then
+		for _, owner in ipairs(x.attached) do
+			remember_coordinator(owner)
+			local existing = owners[owner.id]
+			if not existing then
+				owners[owner.id] = owner
+				add_group(owner.id, owner, owner.pane, owner.windowKey)
+			else
+				if not text_value(existing.model) and text_value(owner.model) then existing.model = owner.model end
+				if not text_value(existing.modelLabel) and text_value(owner.modelLabel) then existing.modelLabel = owner.modelLabel end
+				if not text_value(existing.modelIcon) and text_value(owner.modelIcon) then existing.modelIcon = owner.modelIcon end
+				if not view.groups[owner.id] then
+					add_group(owner.id, existing, existing.pane or owner.pane, existing.windowKey or owner.windowKey)
+				end
+			end
+		end
+	else
+		for _, b in ipairs(x.bindings or {}) do
+			if not b.readOnly then
+				local existing = owners[b.id]
+				if not existing then
+					local cached = known_coordinators[b.id]
+					local same_win = b.windowKey == window_key
+					local p = cx and same_win and cx.session:pane(tonumber(b.pane)) or nil
+					local agent_cwd, detected, detected_model
+					if cx and same_win then agent_cwd, detected, detected_model = pane_agent(cx, b.pane) end
+					local provider = text_value(b.provider) or detected or (cached and cached.provider)
+					local icon = resolve_provider_icon(cached and cached.icon, provider)
+					local cwd = text_value(b.cwd) or agent_cwd or (p and text_value(p.cwd)) or (cached and cached.cwd)
+					local model = text_value(b.model) or detected_model or (cached and cached.model)
+					local owner = {
+						id = b.id, pane = b.pane, windowKey = b.windowKey, generation = b.generation,
+						state = "attached", cwd = cwd, provider = provider, icon = icon, model = model,
+						activeCount = 0, waitingCount = 0, interruptedCount = 0, unreadCount = 0,
+					}
+					owners[owner.id] = owner
+					remember_coordinator(owner)
+					add_group(owner.id, owner, owner.pane, owner.windowKey)
+				else
+					if not text_value(existing.model) and text_value(b.model) then existing.model = b.model end
+					if not view.groups[b.id] then
+						add_group(b.id, existing, existing.pane or b.pane, existing.windowKey or b.windowKey)
+					end
+				end
+			end
 		end
 	end
 	local function add_worker(w)
@@ -653,11 +980,27 @@ local function set_widget(x)
 		local id = row_id(owner and ("c:" .. owner.id .. ":" .. tostring(owner.generation)) or group.key)
 		local first = group.workers[1]
 		local folder = project(owner and owner.cwd) or project(first and first.worker.cwd)
-		local provider = owner and text_value(owner.provider) or (first and first.worker.agent) or "Coordinator"
-		local label = folder and (concise(folder, 24) .. " · " .. concise(provider, 14)) or concise(provider, 24)
-		local text = detached and "Detached" or ""
-		if detached and owner.unreadCount > 0 then text ..= " · " .. tostring(owner.unreadCount) .. " unread" end
-		group.row = {id = id, label = label, text = text, tone = detached and "warn" or "muted"}
+		local provider = (owner and text_value(owner.provider)) or (not owner and first and text_value(first.worker.agent)) or nil
+		local icon = resolve_provider_icon(owner and owner.icon, provider)
+		local has_icon = icon ~= nil and card_icons[icon] ~= nil
+		local label = folder and ((has_icon or not provider) and concise(folder, 28) or (concise(folder, 24) .. " · " .. concise(provider, 14))) or concise(provider or "Coordinator", 24)
+		local raw_model = owner and text_value(owner.model) or nil
+		if not raw_model and not detached and cx and group.windowKey == window_key and group.pane then
+			local _, _, detected_model = pane_agent(cx, group.pane)
+			raw_model = detected_model
+		end
+		local cached = owner and known_coordinators[owner.id] or nil
+		local model_label = (owner and text_value(owner.modelLabel)) or format_model_label(raw_model) or (cached and cached.model_label)
+		local model_icon = resolve_model_icon(owner and owner.modelIcon, raw_model or model_label) or (cached and cached.model_icon)
+		if model_icon and not card_icons[model_icon] then model_icon = nil end
+		local state = detached and "Detached" or ""
+		if detached and owner.unreadCount > 0 then state ..= " · " .. tostring(owner.unreadCount) .. " unread" end
+		group.row = {id = id, label = label, text = state, tone = detached and "warn" or "muted"}
+		group.state = state
+		group.icon = icon
+		group.provider = provider
+		group.model_label = model_label and concise(model_label, 20) or nil
+		group.model_icon = model_icon
 		group.detached = detached
 		view.entries[id] = group
 		local section = detached and view.detached or view.attached
@@ -669,10 +1012,14 @@ local function set_widget(x)
 		end
 		group.last = #section
 	end
+	for id in pairs(known_coordinators) do
+		if not owners[id] then known_coordinators[id] = nil end
+	end
 	widget = view
 	widget_page = math.min(widget_page, widget_pages())
 	if widget_detail and not view.entries[widget_detail.id] then widget_detail = nil end
-	tern.chrome.refresh()
+	if cx then remember_target(cx) end
+	refresh_widget_ui()
 end
 local function entry_actions(entry, binding)
 	local owner, worker = entry.owner, entry.worker
@@ -720,27 +1067,64 @@ end
 local function panel_link()
 	return {id = "panel", text = "", actions = {action("open_panel", "Open Workers panel")}}
 end
-local function widget_card(focused)
-	if widget_detail and focused == widget_detail.pane then return widget_detail.rows end
+local function widget_card_layout(focused)
+	if widget_detail and focused == widget_detail.pane then
+		local meta = {}
+		for i, row in ipairs(widget_detail.rows) do
+			meta[i] = {kind = row.id == "panel" and "panel" or "other"}
+		end
+		return widget_detail.rows, meta
+	end
 	local binding = local_binding(focused == focused_panel and panel_target or focused)
 	local group = widget.groups[binding and binding.id or legacy_key(focused, window_key)]
 	if group and group.detached then group = nil end
-	local rows = {}
+	local rows, meta = {}, {}
 	local page = math.min(widget_page, widget_pages())
 	local skip, left = (page - 1) * page_size, page_size
+	local function push(row, info)
+		table.insert(rows, row)
+		table.insert(meta, info or {kind = "other"})
+	end
 	local function append(entry)
 		local row = table.clone(entry.row)
 		local actions = entry_actions(entry, binding)
-		if #actions > 2 then
+		if entry.worker and not entry.interrupted then
+			actions = {action("inspect", "Go to")}
+		elseif #actions > 2 then
 			if entry.interrupted then table.remove(actions, 1) end
 			while #actions > 2 do table.remove(actions) end
 		end
-		if entry == group then
-			row.text = binding and binding.readOnly and "Viewing" or "Current"
-			row.tone = "accent"
+		if #actions > 0 then row.actions = actions else row.actions = nil end
+		if entry.worker then
+			push(row, {
+				kind = "worker",
+				harness_icon = entry.harness_icon,
+				model_icon = entry.model_icon,
+				status = entry.status,
+			})
+		else
+			local state_text = entry.detached and (entry.state or "Detached") or ""
+			local state_tone = entry.detached and "warn" or "muted"
+			if entry == group then
+				state_text = binding and binding.readOnly and "Viewing" or "Current"
+				state_tone = "accent"
+			end
+			if entry.model_label then
+				row.text = entry.model_label
+				row.tone = nil
+			else
+				row.text = state_text
+				row.tone = state_tone
+			end
+			push(row, {
+				kind = "group",
+				icon = entry.icon,
+				model_label = entry.model_label,
+				model_icon = entry.model_icon,
+				state_text = state_text,
+				state_tone = state_tone,
+			})
 		end
-		if #actions > 0 then row.actions = actions end
-		table.insert(rows, row)
 	end
 	local function section(entries, first, last)
 		if left == 0 or last < first then return end
@@ -762,22 +1146,130 @@ local function widget_card(focused)
 	end
 	section(widget.detached, 1, #widget.detached)
 	if #widget.attached == 0 and #widget.detached == 0 then
-		if #widget.recent > 0 then
-			table.insert(rows, {id = "recent", label = "Recent", text = tostring(#widget.recent), tone = "muted"})
-			for i = 1, math.min(#widget.recent, page_size - 1) do append(widget.recent[i]) end
-		else
-			table.insert(rows, {id = "empty", label = "No workers yet", text = "", tone = "muted"})
-		end
+		push({id = "empty", label = "No active agents", text = "", tone = "muted"}, {kind = "other"})
 	end
 	local pages = widget_pages()
 	if pages > 1 then
 		local actions = {}
 		if page > 1 then table.insert(actions, action("prev", "Previous")) end
 		if page < pages then table.insert(actions, action("next", "Next")) end
-		table.insert(rows, {id = "pages", label = "Page", text = tostring(page) .. " of " .. tostring(pages), actions = actions})
+		push({id = "pages", label = "Page", text = tostring(page) .. " of " .. tostring(pages), actions = actions}, {kind = "other"})
 	end
-	table.insert(rows, panel_link())
-	return rows
+	push(panel_link(), {kind = "panel"})
+	for i, info in ipairs(meta) do
+		if info.kind == "worker" then
+			local prev = meta[i - 1]
+			local next_info = meta[i + 1]
+			info.tree_first = prev ~= nil and prev.kind == "group"
+			info.tree_last = next_info == nil or next_info.kind ~= "worker"
+		end
+	end
+	return rows, meta
+end
+local function icon_paint_css(spec)
+	if spec.mono then
+		return string.format(
+			'background-color: currentColor; mask: url("%s") center / contain no-repeat; -webkit-mask: url("%s") center / contain no-repeat;',
+			spec.file, spec.file
+		)
+	end
+	return string.format('background: url("%s") center / contain no-repeat;', spec.file)
+end
+sync_widget_card_css = function(focused)
+	local scope = ':root:has(#widgetbar .wg.open[data-widget="tern-orchestration/worker"]) .kit-popover.wgc'
+	local rules = {
+		scope .. [[ {
+	width: 532px;
+	max-width: calc(100vw - 32px);
+}]],
+		scope .. [[ .wgc-plugin-row {
+	gap: 8px;
+	min-height: 26px;
+}]],
+		scope .. [[ .wgc-acts {
+	flex: none;
+	min-width: 44px;
+	display: inline-flex;
+	justify-content: flex-end;
+}]],
+	}
+	local function model_icon_css(icon_key, spec)
+		local oversize = icon_key == "provider:gemini"
+		local size = oversize and "14px" or "13px"
+		local left = oversize and "-0.5px" or "0"
+		return string.format(
+			'content: ""; position: absolute; left: %s; top: 50%%; transform: translateY(-50%%); width: %s; height: %s; color: var(--t1); %s',
+			left, size, size, icon_paint_css(spec)
+		)
+	end
+	local _, meta = widget_card_layout(focused)
+	for i, info in ipairs(meta) do
+		local row_sel = string.format("%s .wgc-plugin-rows > .wgc-plugin-row:nth-child(%d)", scope, i)
+		if info.kind == "group" then
+			if i > 1 then
+				table.insert(rules, row_sel .. " { margin-top: 4px; padding-top: 5px; border-top: 1px solid var(--l1); }")
+			end
+			local icon_spec = info.icon and card_icons[info.icon] or nil
+			local model_spec = info.model_icon and card_icons[info.model_icon] or nil
+			if info.model_label then
+				table.insert(rules, row_sel .. " .wgc-k { display: inline-flex; align-items: center; gap: 6px; flex: 1 1 auto; max-width: none; min-width: 0; color: var(--t1); font-weight: 550; }")
+				if icon_spec then
+					table.insert(rules, row_sel .. ' .wgc-k::before { content: ""; flex: none; width: 14px; height: 14px; ' .. icon_paint_css(icon_spec) .. " }")
+				end
+				if info.state_text and info.state_text ~= "" then
+					local state_color = info.state_tone == "accent" and "var(--accent)" or info.state_tone == "warn" and "var(--warn-ink)" or "var(--t3)"
+					table.insert(rules, string.format(
+						'%s .wgc-k::after { content: "%s"; margin-left: auto; padding-left: 10px; min-width: 58px; text-align: left; flex: none; font: 400 11.5px var(--sans); color: %s; white-space: nowrap; }',
+						row_sel, css_escape(info.state_text), state_color
+					))
+				end
+				table.insert(rules, row_sel .. " .wgc-plugin-v { flex: none; display: block; position: relative; box-sizing: border-box; width: 134px; padding-left: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; color: var(--t1); }")
+				if model_spec then
+					table.insert(rules, row_sel .. " .wgc-plugin-v::before { " .. model_icon_css(info.model_icon, model_spec) .. " }")
+				end
+			elseif icon_spec then
+				table.insert(rules, row_sel .. " .wgc-k { display: inline-flex; align-items: center; gap: 6px; color: var(--t1); font-weight: 550; max-width: 65%; }")
+				table.insert(rules, row_sel .. ' .wgc-k::before { content: ""; flex: none; width: 14px; height: 14px; ' .. icon_paint_css(icon_spec) .. " }")
+			else
+				table.insert(rules, row_sel .. " .wgc-k { color: var(--t1); font-weight: 550; }")
+			end
+		elseif info.kind == "worker" then
+			table.insert(rules, row_sel .. " { position: relative; padding-left: 22px; }")
+			local top_off = info.tree_first and "-3px" or "0"
+			if info.tree_last then
+				local h_expr = info.tree_first and "calc(50% + 3px)" or "50%"
+				table.insert(rules, string.format(
+					'%s::before { content: ""; position: absolute; left: 7px; top: %s; width: 10px; height: %s; border-left: 1px solid var(--l2, var(--l1)); border-bottom: 1px solid var(--l2, var(--l1)); border-bottom-left-radius: 4px; pointer-events: none; box-sizing: border-box; }',
+					row_sel, top_off, h_expr
+				))
+			else
+				table.insert(rules, string.format(
+					'%s::before { content: ""; position: absolute; left: 7px; top: %s; bottom: 0; width: 1px; background: var(--l2, var(--l1)); pointer-events: none; }',
+					row_sel, top_off
+				))
+				table.insert(rules, row_sel .. '::after { content: ""; position: absolute; left: 7px; top: 50%; width: 10px; height: 1px; background: var(--l2, var(--l1)); pointer-events: none; }')
+			end
+			local harness_spec = info.harness_icon and card_icons[info.harness_icon] or nil
+			local model_spec = info.model_icon and card_icons[info.model_icon] or nil
+			table.insert(rules, row_sel .. " .wgc-k { display: inline-flex; align-items: center; gap: 6px; flex: 1 1 auto; max-width: none; min-width: 0; color: var(--t2); }")
+			if harness_spec then
+				table.insert(rules, row_sel .. ' .wgc-k::before { content: ""; flex: none; width: 14px; height: 14px; color: var(--t2); ' .. icon_paint_css(harness_spec) .. " }")
+			end
+			local tone_color = status_colors[info.status] or "var(--t2)"
+			table.insert(rules, string.format(
+				'%s .wgc-k::after { content: "%s"; margin-left: auto; padding-left: 10px; min-width: 58px; text-align: left; flex: none; font: 11.5px var(--sans); color: %s; white-space: nowrap; }',
+				row_sel, css_escape(info.status or ""), tone_color
+			))
+			table.insert(rules, row_sel .. " .wgc-plugin-v { flex: none; display: block; position: relative; box-sizing: border-box; width: 134px; padding-left: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; color: var(--t1); }")
+			if model_spec then
+				table.insert(rules, row_sel .. " .wgc-plugin-v::before { " .. model_icon_css(info.model_icon, model_spec) .. " }")
+			end
+		elseif info.kind == "panel" and i > 1 then
+			table.insert(rules, row_sel .. " { margin-top: 4px; padding-top: 6px; border-top: 1px solid var(--l1); }")
+			table.insert(rules, row_sel .. " .wgc-acts { min-width: auto; margin-left: auto; }")
+		end
+	end
+	tern.css("worker-card", table.concat(rules, "\n"))
 end
 local function panel_context(binding)
 	return tern.sha256(tern.json.encode({window_key, panel_target or "", binding and binding.generation or 0, focus_epoch}))
@@ -790,17 +1282,23 @@ local function panel_data(cx)
 	if binding then
 		local current = widget.groups[binding.id]
 		local pane = cx.session:pane(tonumber(panel_target))
-		local name = current and current.row.label or (pane and pane.title) or "Coordinator"
+		local folder = project(text_value(binding.cwd) or (pane and text_value(pane.cwd)))
+		local name = (current and current.row.label) or folder or "Coordinator"
+		local _, source = pane_agent(cx, panel_target)
 		data.target = (binding.readOnly and "Viewing · " or "Controller · ") .. concise(name, 44)
+		data.targetIcon = (current and current.icon) or resolve_provider_icon(nil, text_value(binding.provider) or source)
 	elseif widget.interrupted > 0 or #widget.detached > 0 then
 		data.target = "Open from a coordinator to attach or recover workers"
 	end
 	local function worker_data(entry)
 		local w = entry.worker
 		local live = not entry.history and not entry.interrupted
+		local raw_model = text_value(w.model)
 		return {
 			id = entry.row.id, name = concise(entry.name, 64),
-			agent = w.agent, icon = w.icon, model = text_value(w.model), effort = text_value(w.effort),
+			agent = w.agent, icon = entry.harness_icon or w.icon, modelIcon = entry.model_icon,
+			model = raw_model, modelLabel = text_value(w.modelLabel) or format_model_label(raw_model, w.effort),
+			effort = text_value(w.effort),
 			project = project(w.cwd), status = entry.status, elapsed = w.elapsedMs + (live and age or 0), tools = w.toolCount,
 			detail = (live and w.doing) or w.error or w.summary,
 			attention = w.waiting or w.interrupted or (entry.group and entry.group.detached),
@@ -809,9 +1307,11 @@ local function panel_data(cx)
 	end
 	for _, entries in ipairs({widget.attached, widget.detached}) do
 		for _, entry in ipairs(entries) do
-			if not entry.worker then
+			if not entry.worker and (#entry.workers > 0 or entry.detached) then
 				local group = {
-					id = entry.row.id, label = entry.row.label, state = entry.row.text,
+					id = entry.row.id, label = entry.row.label, state = entry.state or "",
+					icon = entry.icon, provider = entry.provider,
+					modelLabel = entry.model_label, modelIcon = entry.model_icon,
 					actions = entry_actions(entry, binding), workers = {}, attention = entry.detached,
 				}
 				for _, worker in ipairs(entry.workers) do
@@ -865,7 +1365,7 @@ local function show_details(entry, scope, data, cx)
 	table.insert(rows, {id = "details", text = "", actions = {action("back", "Back")}})
 	table.insert(rows, panel_link())
 	widget_detail = {id = id, pane = scope.pane, rows = rows}
-	tern.chrome.refresh()
+	refresh_widget_ui()
 end
 local function go_to(b, scope, cx, pane, key, owner)
 	local function focus(next_cx)
@@ -1005,7 +1505,7 @@ local function worker_action(ev, cx, scope)
 		confirm(cx, spec[1], spec[2], detail, function(next_cx)
 			widget_request(b, scope, input, next_cx, function()
 				widget_detail = nil
-				tern.chrome.refresh()
+				refresh_widget_ui()
 			end)
 		end)
 	end
@@ -1017,10 +1517,10 @@ tern.on("widget_action", function(ev, cx)
 		open_panel(cx)
 	elseif ev.row == "pages" and (ev.act == "prev" or ev.act == "next") then
 		widget_page = math.clamp(math.min(widget_page, widget_pages()) + (ev.act == "prev" and -1 or 1), 1, widget_pages())
-		tern.chrome.refresh()
+		refresh_widget_ui()
 	elseif ev.row == "details" and ev.act == "back" then
 		widget_detail = nil
-		tern.chrome.refresh()
+		refresh_widget_ui()
 	else
 		return worker_action(ev, cx, worker_scope(cx))
 	end
@@ -1263,7 +1763,7 @@ local function update_snapshot(x, cx)
 		end)
 		if pending_wakes[pane] then schedule_recheck(pane, 0) end
 	end
-	set_widget(x)
+	set_widget(x, cx)
 	notify_workers(x, cx)
 	refresh_panels(cx)
 end
@@ -1373,11 +1873,41 @@ local function connect()
 		if not received then backoff = math.min(backoff * 2, 2000) end
 	end)
 end
+local default_program_icons = {
+	agy = "provider:google-antigravity",
+	antigravity = "provider:google-antigravity",
+	["antigravity-acp"] = "provider:google-antigravity",
+	devin = "provider:devin",
+	["devin-acp"] = "provider:devin",
+	zcode = "provider:zai",
+	["zcode-acp"] = "provider:zai",
+}
+local applied_program_icons = {}
+local function sync_program_icons(cx)
+	if not cx or type(tern.chrome) ~= "table" or type(tern.chrome.program_icon) ~= "function" then return end
+	local ok, configured = pcall(function() return cx.settings:get("program_icons") end)
+	if not ok then return end
+	local user = {}
+	if type(configured) == "table" then
+		for key in pairs(configured) do
+			if type(key) == "string" then user[string.lower(key)] = true end
+		end
+	end
+	for program, icon in pairs(default_program_icons) do
+		local wanted = not user[program] and icon or nil
+		if applied_program_icons[program] ~= wanted then
+			local set, err = pcall(tern.chrome.program_icon, program, wanted)
+			if set then applied_program_icons[program] = wanted else tern.log.warn("program_icon", tostring(err)) end
+		end
+	end
+end
 local function boot(cx)
 	if booted or stopped or not cx then return end
 	booted = true
 	remember_target(cx)
+	sync_widget_card_css(last_focused_pane)
 	ensure_mcp_registered(cx)
+	sync_program_icons(cx)
 	local ok, key = pcall(function() return cx:window_key() end)
 	if ok and key then window_key = key end
 	backoff = 200
@@ -1389,9 +1919,10 @@ tern.timer(0, boot)
 tern.on("focus", function(_, cx)
 	focus_epoch += 1
 	remember_target(cx)
+	sync_program_icons(cx)
 	if focused_panel then tern.timer(0, refresh_panels) end
 	widget_page, widget_detail = 1, nil
-	tern.chrome.refresh()
+	refresh_widget_ui()
 end)
 tern.on("agent_state", function(ev)
 	local pane = pane_key(ev.pane)
@@ -1423,12 +1954,57 @@ tern.on("pane_closed", function(ev)
 	end
 	post_event("pane_closed", ev)
 end)
-tern.css("worker-card", [[
-:root:has(#widgetbar .wg.open[data-widget="tern-orchestration/worker"]) .kit-popover.wgc {
-	width: 448px;
-	max-width: calc(100vw - 32px);
+sync_widget_card_css(last_focused_pane)
+local worker_panel_css = {[[
+.sf-main[data-surface="plugin.tern-orchestration.workers"] {
+	align-items: center !important;
+	gap: 20px !important;
+	padding: 32px 32px 28px !important;
 }
-]])
+.sf-main[data-surface="plugin.tern-orchestration.workers"] > * {
+	align-self: center;
+	width: 100%;
+	max-width: var(--rd-measure, 880px);
+}
+.sf-main[data-surface="plugin.tern-orchestration.workers"] [data-role="orch.panel.item"] {
+	padding: 12px 14px;
+	border-radius: 10px;
+	background: var(--bg-3);
+	box-shadow: inset 0 0 0 1px var(--l1);
+}
+.sf-main[data-surface="plugin.tern-orchestration.workers"] [data-role="orch.panel.group"] {
+	padding-top: 4px;
+}
+.sf-main[data-surface="plugin.tern-orchestration.workers"] .sf-agent[data-role^="orch.panel.model."] .sf-agent-stats .model {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+}
+.sf-main[data-surface="plugin.tern-orchestration.workers"] .sf-agent[data-role^="orch.panel.model."] .sf-agent-stats .model::before {
+	content: "";
+	flex: none;
+	width: 13px;
+	height: 13px;
+}
+.sf-dock[data-surface="plugin.tern-orchestration.workers"] {
+	align-items: center !important;
+	padding: 10px 32px 14px !important;
+	border-top: 1px solid var(--l1);
+}
+.sf-dock[data-surface="plugin.tern-orchestration.workers"] > * {
+	align-self: center;
+	width: 100%;
+	max-width: var(--rd-measure, 880px);
+}
+]]}
+for icon_name, spec in pairs(card_icons) do
+	local role = "orch.panel.model." .. string.gsub(icon_name, "[^%w%-]", "-")
+	table.insert(worker_panel_css, string.format(
+		'.sf-main[data-surface="plugin.tern-orchestration.workers"] .sf-agent[data-role="%s"] .sf-agent-stats .model::before { %s }',
+		role, icon_paint_css(spec)
+	))
+end
+tern.css("worker-panel", table.concat(worker_panel_css, "\n"))
 tern.css("orch-widgets", [[
 .sf-card[data-role="orch.widget"] .sf-chart:not([data-kind="spark"]) {
 	--ph: 220px;
@@ -1477,9 +2053,8 @@ tern.chrome.widget("worker", {name = "Workers", description = "Tern orchestratio
 	end
 	return {
 		text = text,
-		command = "plugin.tern-orchestration.open_panel",
 		tone = tone,
-		card = widget_card(pane_key(pane and pane.pane)),
+		card = (widget_card_layout(pane_key(pane and pane.pane))),
 	}
 end})
 tern.on("unload", function() stopped = true end)

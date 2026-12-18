@@ -49,6 +49,16 @@ export class SessionRouter{
    const mode=input.mode??this.b.coordinators.modeOf(binding.id)
    if(input.mode)this.b.coordinators.setMode(binding.id,input.mode)
    if(mode)this.b.paneModes.set(binding.pane,mode)
+   const model=binding.model??this.b.paneModels.get(binding.pane)
+   let modelChanged=previous?.model!==binding.model
+   if(binding.model){
+    if(this.b.paneModels.get(binding.pane)!==binding.model)modelChanged=true
+    this.b.paneModels.set(binding.pane,binding.model)
+   }else if(model){
+    if(this.b.coordinators.setModel(binding.id,model))modelChanged=true
+    binding.model=model
+   }
+   if(!routeChanged&&modelChanged)this.b.notifyStatus()
   }
   if(routeChanged&&!binding.readOnly)this.redrive(binding)
   this.targets.get(binding.pane)?.(binding)
@@ -140,6 +150,7 @@ export class SessionRouter{
     const provider=field(input.provider,'provider'),windowKey=field(input.windowKey,'windowKey',true)
     const sessionId=input.sessionId===undefined?undefined:field(input.sessionId,'sessionId',true)
     const cwd=input.cwd===undefined?undefined:field(input.cwd,'cwd',true)
+    const model=input.model===undefined?undefined:field(input.model,'model',true).trim()||undefined
     let mode:NormalizedPermissionMode|undefined
     if(input.mode!==undefined){
      mode=normalizePermissionMode(input.mode)
@@ -156,10 +167,17 @@ export class SessionRouter{
        this.b.coordinators.setMode(existing.id,mode)
        this.b.paneModes.set(existing.pane,mode)
       }
+      if(model&&!existing.readOnly){
+       const prevPane=this.b.paneModels.get(existing.pane)
+       this.b.paneModels.set(existing.pane,model)
+       const changed=this.b.coordinators.setModel(existing.id,model)
+       if(changed||prevPane!==model)this.b.notifyStatus()
+       existing.model=model
+      }
       return Response.json(existing)
      }
     }
-    return Response.json(this.attach({pane,connection,provider,windowKey,sessionId,cwd,mode}))
+    return Response.json(this.attach({pane,connection,provider,windowKey,sessionId,cwd,mode,model}))
    }
    return Response.json({error:'not found'},{status:404})
   }catch(error){

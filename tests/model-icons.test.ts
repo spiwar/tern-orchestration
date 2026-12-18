@@ -1,5 +1,5 @@
 import {expect,test} from 'bun:test'
-import {createModelDecorationState,decorateModelPickerOps,modelPickerMark,modelProviderIcon} from '../src/model-icons'
+import {createModelDecorationState,decorateModelPickerOps,formatModelLabel,modelPickerMark,modelProviderIcon} from '../src/model-icons'
 import {apc,TspProxy} from '../src/tsp-proxy'
 
 const families={
@@ -225,4 +225,31 @@ test('decoration tolerates malformed operations and preserves the original marks
  decorateModelPickerOps(ops,state)
  expect(rows[4].mark).toBe(original)
  expect(rows).toEqual([null,'bad',{id:'Claude',icon:'custom'},{id:'Grok',mark:{text:'X'}},{id:'gpt',mark:{text:'gpt',icon:'provider:openai',seed:'provider:openai'}}])
+})
+
+test('formatModelLabel strips prefixes and effort suffixes, formats versions and preserves acronyms',()=>{
+ const cases:[string|undefined,string|undefined,string][]=[
+  ['claude-opus-5-5-medium','high','Claude Opus 5.5'],
+  ['gemini-4-neon-high','high','Gemini 4 Neon'],
+  ['anthropic/claude-sonnet-5',undefined,'Claude Sonnet 5'],
+  ['openai/gpt-6-3-astra-xhigh',undefined,'GPT-6.3 Astra'],
+  ['github-copilot/gpt-6.3-astra',undefined,'GPT-6.3 Astra'],
+  ['google/gemini-3-5-flash-minimal',undefined,'Gemini 3.5 Flash'],
+  ['account:zai-individual-coding-plan\\GLM-5.4',undefined,'GLM-5.4'],
+  ['SWE-2.1 Medium',undefined,'SWE-2.1'],
+  ['cognition/swe-2-1-low',undefined,'SWE-2.1'],
+  ['claude-3-8-sonnet_max',undefined,'Claude 3.8 Sonnet'],
+  ['Gemini 4 Neon Auto',undefined,'Gemini 4 Neon'],
+  ['Gemini 4 Neon Off',undefined,'Gemini 4 Neon'],
+  ['gpt-4o-mini',undefined,'GPT-4o Mini'],
+  ['DeepSeek-R1',undefined,'DeepSeek R1'],
+  ['MiniMax-M1',undefined,'MiniMax M1'],
+  ['swe-2.1-priority','priority','SWE-2.1'],
+  ['auto',undefined,'Auto'],
+  ['',undefined,''],
+  [undefined,'high',''],
+ ]
+ for(const [model,effort,expected] of cases){
+  expect(formatModelLabel(model,effort)).toBe(expected)
+ }
 })

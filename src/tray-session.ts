@@ -11,6 +11,7 @@ export class TraySession{
  private endpoint?:Endpoint
  private binding?:CoordinatorBinding
  private mode?:NormalizedPermissionMode
+ private model?:string
  private ompRegistered=false
  private listening?:Promise<void>
  private closing?:Promise<void>
@@ -27,6 +28,13 @@ export class TraySession{
   if(mode!==undefined&&!normalized)return
   this.mode=normalized
   if(normalized&&this.route.pane)void this.request(`/api/panes/${encodeURIComponent(this.route.pane)}/mode`,{mode:normalized},true)
+ }
+
+ setModel(model:string|undefined){
+  const normalized=model?.trim()||undefined
+  if(normalized===this.model)return
+  this.model=normalized
+  if(normalized&&this.route.pane)void this.request(`/api/panes/${encodeURIComponent(this.route.pane)}/model`,{model:normalized},true)
  }
 
  switchTo(sessionId:string|undefined){
@@ -85,7 +93,7 @@ export class TraySession{
   return await result.json() as CoordinatorBinding
  }
 
- private async attach(endpoint:Endpoint,sessionId:string|undefined,signal:AbortSignal):Promise<{binding:CoordinatorBinding;syncedMode?:NormalizedPermissionMode}|undefined>{
+ private async attach(endpoint:Endpoint,sessionId:string|undefined,signal:AbortSignal):Promise<{binding:CoordinatorBinding;syncedMode?:NormalizedPermissionMode;syncedModel?:string}|undefined>{
   const omp=this.route.provider==='omp'
   const current=await this.current(endpoint)
   if(signal.aborted)return
@@ -93,20 +101,28 @@ export class TraySession{
   if(!omp&&current&&current.provider===this.route.provider&&current.sessionId===sessionId)return {binding:current}
   if(omp&&this.ompRegistered)return
   const sentMode=this.mode
+  const sentModel=this.model
   const result=await fetch(`${endpoint.url}/api/coordinators/attach`,{
    method:'POST',headers:{...this.headers(endpoint,current),'content-type':'application/json'},
-   body:JSON.stringify({...this.route,sessionId,cwd:this.cwd(),...(sentMode?{mode:sentMode}:{}),...(omp?{provisionalOnly:true}:{})}),signal:AbortSignal.timeout(2000)
+   body:JSON.stringify({...this.route,sessionId,cwd:this.cwd(),...(sentMode?{mode:sentMode}:{}),...(sentModel?{model:sentModel}:{}),...(omp?{provisionalOnly:true}:{})}),signal:AbortSignal.timeout(2000)
   })
   if(!result.ok)throw new Error(`coordinator attach failed (${result.status})`)
   const binding=await result.json() as CoordinatorBinding
   if(omp)this.ompRegistered=true
-  return {binding,syncedMode:sentMode}
+  return {binding,syncedMode:sentMode,syncedModel:sentModel}
  }
 
  private async syncMode(){
   const mode=this.mode
   if(!mode||!this.route.pane)return true
   const response=await this.request(`/api/panes/${encodeURIComponent(this.route.pane)}/mode`,{mode},true)
+  return !!response?.ok
+ }
+
+ private async syncModel(){
+  const model=this.model
+  if(!model||!this.route.pane)return true
+  const response=await this.request(`/api/panes/${encodeURIComponent(this.route.pane)}/model`,{model},true)
   return !!response?.ok
  }
 
@@ -129,9 +145,12 @@ export class TraySession{
      this.accept(attached.binding)
      if(this.mode&&attached.syncedMode!==this.mode&&!attached.binding.readOnly&&!(await this.syncMode()))
       throw new Error('coordinator mode sync failed')
-    }else if(this.mode&&this.route.pane){
+     if(this.model&&attached.syncedModel!==this.model&&!attached.binding.readOnly&&!(await this.syncModel()))
+      throw new Error('coordinator model sync failed')
+    }else if((this.mode||this.model)&&this.route.pane){
      if(this.scope.signal.aborted)this.scope=new AbortController()
-     if(!(await this.syncMode()))throw new Error('pane mode sync failed')
+     if(this.mode&&!(await this.syncMode()))throw new Error('pane mode sync failed')
+     if(this.model&&!(await this.syncModel()))throw new Error('pane model sync failed')
     }
     const query=new URLSearchParams({pane:this.route.pane,windowKey:this.route.windowKey,token:endpoint.token})
     if(this.binding){query.set('connection',this.binding.connection);query.set('generation',String(this.binding.generation))}
@@ -158,8 +177,10 @@ export class TraySession{
          if(this.route.provider!=='omp'&&message.binding.sessionId!==sessionId)throw new Error('tray identity changed')
          const wasReadOnly=this.readOnly
          this.accept(message.binding)
-         if(wasReadOnly&&!this.readOnly&&this.mode&&this.route.pane)
-          void this.syncMode().then(ok=>{if(!ok)stream.abort()})
+         if(wasReadOnly&&!this.readOnly&&this.route.pane){
+          if(this.mode)void this.syncMode().then(ok=>{if(!ok)stream.abort()})
+          if(this.model)void this.syncModel().then(ok=>{if(!ok)stream.abort()})
+         }
         }else if(message.workers)throw new Error('tray binding missing')
        }
        this.event(message)

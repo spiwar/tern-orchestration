@@ -1,5 +1,6 @@
 import {win32} from 'node:path'
 import {discoverAgents,providerIcon,type AgentSpec} from './agent-registry'
+import {formatModelLabel,modelProviderIcon} from './model-icons'
 import {workspaceDirectory} from './workspace'
 import type {Broker} from './broker'
 import {now,type CoordinatorBinding,type WorkerRecord} from './types'
@@ -21,7 +22,9 @@ function compact(text?:string|null){
 
 function widgetWorker(b:Broker,{coordinatorId,summary,error,doing,...row}:WidgetWorker){
  const route=coordinatorId?b.store.resolveRoute(coordinatorId,row.pane,row.windowKey):{pane:row.pane,windowKey:row.windowKey}
- return{...row,...route,icon:providerIcon(row.agent),coordinatorId:coordinatorId??undefined,
+ return{...row,...route,icon:providerIcon(row.agent),modelIcon:row.model?modelProviderIcon(row.model):undefined,
+  modelLabel:row.model?formatModelLabel(row.model,row.effort??undefined)||undefined:undefined,
+  coordinatorId:coordinatorId??undefined,
   summary:compact(summary),error:compact(error),doing:compact(doing)}
 }
 
@@ -46,6 +49,16 @@ function reviewableQuestionId(b:Broker,workerId:string,interrupted:boolean,quest
   ORDER BY createdAt,rowid LIMIT 1`).get(workerId,questionId??null,dispatchId??null)?.id
 }
 
+function coordinatorModel(b:Broker,model?:string,pane?:string){
+ const resolved=model?.trim()||(pane?b.paneModels.get(pane):undefined)
+ if(!resolved)return {}
+ return {
+  model:resolved,
+  modelLabel:formatModelLabel(resolved)||undefined,
+  modelIcon:modelProviderIcon(resolved),
+ }
+}
+
 export function widgetSnapshot(b:Broker){
  const workers=[],recoverable=[]
  const rows=b.store.db.query<WidgetWorker&{waiting:number},[number]>(`SELECT ${widgetFields},
@@ -68,9 +81,16 @@ export function widgetSnapshot(b:Broker){
  const bindings=b.coordinators.bindings()
  let agents:AgentSpec[]|undefined
  const coordinators=b.coordinators.summaries().map(owner=>({
-  ...owner,resumable:owner.state==='detached'&&!!resumeTarget(owner,()=>agents??=discoverAgents({settingsPath:b.opts.settingsPath})),
+  ...owner,...coordinatorModel(b,owner.model,owner.pane),
+  icon:providerIcon(owner.provider),resumable:owner.state==='detached'&&!!resumeTarget(owner,()=>agents??=discoverAgents({settingsPath:b.opts.settingsPath})),
  }))
- return{workers,coordinators,recoverable,bindings,recent}
+ const attached=bindings.filter(item=>!item.readOnly&&item.provider).map(item=>({
+  id:item.id,provider:item.provider,icon:providerIcon(item.provider),cwd:item.cwd,
+  ...coordinatorModel(b,item.model,item.pane),
+  pane:item.pane,windowKey:item.windowKey,generation:item.generation,state:'attached' as const,
+  activeCount:0,waitingCount:0,interruptedCount:0,unreadCount:0,
+ }))
+ return{workers,coordinators,attached,recoverable,bindings,recent}
 }
 
 function legacyHistory(b:Broker,offset:number){

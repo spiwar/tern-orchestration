@@ -76,6 +76,38 @@ export function modelProviderIcon(id:string,label=''):string|undefined{
  return familyIcon(values[0])??familyIcon(values[1])
 }
 
+const effortSuffixes=new Set(['low','medium','high','xhigh','max','minimal','auto','off'])
+const modelAcronyms=new Set(['gpt','swe','glm'])
+
+export function formatModelLabel(model?:string,effort?:string):string{
+ let text=typeof model==='string'?model.trim():''
+ if(!text)return ''
+ text=text.replace(/^.*[/\\]/,'').trim()
+ if(!text)return ''
+ const extraEffort=typeof effort==='string'?effort.trim().toLowerCase():''
+ while(true){
+  const match=text.match(/^(.*?)[-_\s]+([a-z0-9]+)$/i)
+  if(!match||!match[1].trim())break
+  const tail=match[2].toLowerCase()
+  if(!effortSuffixes.has(tail)&&(!extraEffort||tail!==extraEffort))break
+  text=match[1].trim()
+ }
+ text=text.replace(/(?<=\d)[-_](?=\d)/g,'.')
+ text=text.replace(/[-_\s]+/g,' ').trim()
+ const words=text.split(' ').filter(Boolean).map(word=>{
+  if(!/^[a-z]/i.test(word))return word
+  const lower=word.toLowerCase()
+  if(modelAcronyms.has(lower))return word.toUpperCase()
+  return word[0].toUpperCase()+word.slice(1)
+ })
+ return words.reduce((acc,word,index)=>{
+  if(index===0)return word
+  const prev=words[index-1]
+  const sep=modelAcronyms.has(prev.toLowerCase())&&/^\d/.test(word)?'-':' '
+  return acc+sep+word
+ },'')
+}
+
 export function modelPickerMark(item:any):{mark?:{text:string;seed?:string;icon?:string};icon?:string}|undefined{
  if(!item||item.icon||item.mark)return
  const id=typeof item.id==='string'?item.id.trim():''

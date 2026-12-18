@@ -33,8 +33,8 @@ export type CatalogModel={id:string;name?:string}
 export type AgentCatalogEntry={agentId:string;models:CatalogModel[];efforts:string[];modes:string[];capabilities:{loadSession?:boolean;fork?:boolean};updatedAt:number}
 export type PlanStep={content:string;status:'pending'|'in_progress'|'completed';priority?:string}
 export type ToolDiff={path:string;oldText?:string;newText?:string}
-export interface CoordinatorBinding{id:string;provider:string;sessionId?:string;pane:string;windowKey:string;connection:string;generation:number;readOnly:boolean;cwd?:string}
-export type CoordinatorSummary=Pick<CoordinatorBinding,'id'|'provider'|'sessionId'|'generation'|'cwd'>&{pane?:string;windowKey?:string;state:'attached'|'detached'|'unbound';activeCount:number;waitingCount:number;unreadCount:number;interruptedCount:number;viewers:string[]}
+export interface CoordinatorBinding{id:string;provider:string;sessionId?:string;pane:string;windowKey:string;connection:string;generation:number;readOnly:boolean;cwd?:string;model?:string}
+export type CoordinatorSummary=Pick<CoordinatorBinding,'id'|'provider'|'sessionId'|'generation'|'cwd'|'model'>&{pane?:string;windowKey?:string;state:'attached'|'detached'|'unbound';activeCount:number;waitingCount:number;unreadCount:number;interruptedCount:number;viewers:string[]}
 export type WorkerImage={id:string;name:string;mime:string;data:string;width:number;height:number}
 export type PlanRequest={questionId:string;dispatchId:string;document:string}
 export interface WorkerRecord{supportsImages?:boolean;id:string;name:string;windowKey:string;pane:string;task:string;agent:string;model?:string;effort?:string;mode:PermissionMode;status:WorkerStatus;dismissed:boolean;createdAt:number;updatedAt:number;startedAt?:number;settledAt?:number;interruptedAt?:number;summary?:string;output?:string;error?:string;reportPath?:string;filesModified:string[];toolCount:number;tokens?:number;contextPct?:number;currentDoing?:string;acpSessionId?:string;executedModel?:string;executedEffort?:string;worktreePath?:string;worktreeBranch?:string;cwd:string;plan?:PlanStep[];currentMode?:string;sessionTitle?:string;coordinatorId?:string}

@@ -32,6 +32,7 @@ type StreamEvent=
  | {type:'ping'}
 interface Context {
  cwd?:string
+ model?:{id?:string; name?:string}
  sessionManager?:{
   getSessionFile():string|undefined
   getSessionId():string
@@ -106,6 +107,11 @@ function sessionIdentity(ctx:Context){
  return file&&isAbsolute(file)?file:ctx.sessionManager?.getSessionId()||undefined
 }
 
+function contextModel(ctx?:Context){
+ const raw=ctx?.model?.name??ctx?.model?.id
+ return typeof raw==='string'?raw.trim()||undefined:undefined
+}
+
 async function untilAborted<T>(pending:Promise<T>,signal:AbortSignal){
  signal.throwIfAborted()
  const {promise,reject}=Promise.withResolvers<never>()
@@ -129,6 +135,7 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
  const currentPath='/api/coordinators/current?'+query({pane,connection})
  let registration:Registration|undefined
  let registrationLane=Promise.resolve()
+ let lastReportedModel:string|undefined
  let active:{
   ctx:Context
   sessionId?:string
@@ -310,11 +317,26 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
   },
  })
 
+ function reportModel(model:string|undefined,ctx?:Context){
+  const next=(model??contextModel(ctx))?.trim()||undefined
+  if(!next||next===lastReportedModel)return
+  if(active&&ctx?.sessionManager&&active.ctx.sessionManager!==ctx.sessionManager)return
+  const access=registration
+  if(access?.binding.readOnly)return
+  const broker=access?.broker??readBroker(brokerPath)
+  if(!broker)return
+  lastReportedModel=next
+  void api('/api/panes/'+encodeURIComponent(pane)+'/model',{model:next},AbortSignal.timeout(1500),access).catch(()=>{
+   if(lastReportedModel===next)lastReportedModel=undefined
+  })
+ }
+
  function startSession(_event:unknown,ctx:Context){
   const managed=!!ctx.sessionManager||!!wrappedConnection
   const sessionId=sessionIdentity(ctx)
   if(managed&&active&&active.ctx.sessionManager===ctx.sessionManager&&active.sessionId===sessionId)return
   active?.stop()
+  lastReportedModel=undefined
   const controller=new AbortController()
   const {signal}=controller
   const pending=new Map<string,Receipt>()
@@ -334,15 +356,20 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
     const response=await send(broker,currentPath,undefined,deadline,{broker})
     let binding:Binding|undefined=response.status===404?undefined:await json(response)
     if(response.status===404)await response.body?.cancel()
+    const model=contextModel(ctx)
     if(!matches(binding,sessionId)){
      if(!currentSession())throw new Error('Tern orchestration session changed')
      binding=await api('/api/coordinators/attach',{
       pane,windowKey,connection,provider:'omp',sessionId,cwd:ctx.cwd??process.cwd(),
+      ...(model?{model}:{}),
       provisionalOnly:!!wrappedConnection&&!sessionId,
      },deadline,{broker})
+     if(model&&!binding?.readOnly)lastReportedModel=model
     }
     if(!matches(binding,sessionId))throw new Error('Broker returned a different Tern orchestration session')
-    return registration={broker,binding}
+    registration={broker,binding}
+    if(model&&!binding.readOnly&&lastReportedModel!==model)reportModel(model,ctx)
+    return registration
    })
   }
 
@@ -518,8 +545,12 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
  pi.on('session_start',startSession)
  pi.on('session_switch',startSession)
  pi.on('session_fork',startSession)
+ pi.on('model_select',(event:{model?:{id?:string;name?:string}}|undefined,ctx?:Context)=>{
+  reportModel(event?.model?.name??event?.model?.id,ctx)
+ })
  pi.on('session_shutdown',(_event:unknown,ctx?:Context)=>{
   if(!active||ctx?.sessionManager&&active.ctx.sessionManager!==ctx.sessionManager)return
+  lastReportedModel=undefined
   active.stop()
   active=undefined
   return serializeRegistration(async()=>{

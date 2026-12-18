@@ -64,7 +64,14 @@ test('widget reports global active work and actionable detached state but exclud
   expect.objectContaining({id:unbound.id,state:'unbound',interruptedCount:1}),
  ]))
  expect(snapshot.coordinators).toHaveLength(4)
- expect(snapshot.bindings).toContainEqual({id:idle.id,pane:idle.pane,windowKey:idle.windowKey,generation:idle.generation,readOnly:false})
+ expect(snapshot.attached).toEqual(expect.arrayContaining([
+  expect.objectContaining({id:current.id,provider:'codex',icon:'provider:openai',pane:current.pane,state:'attached'}),
+  expect.objectContaining({id:other.id,provider:'codex',icon:'provider:openai',pane:other.pane,state:'attached'}),
+  expect.objectContaining({id:idle.id,provider:'codex',icon:'provider:openai',pane:idle.pane,state:'attached'}),
+ ]))
+ expect(snapshot.attached.map(c=>c.id)).not.toContain(detached.id)
+ expect(snapshot.attached.map(c=>c.id)).not.toContain(unbound.id)
+ expect(snapshot.bindings).toContainEqual({id:idle.id,pane:idle.pane,windowKey:idle.windowKey,generation:idle.generation,readOnly:false,provider:'codex',cwd:dir})
  expect(snapshot.bindings.every(row=>!('connection'in row))).toBe(true)
  expect(await (await post(b,'inspect',scope(current,detached))).json()).toEqual({ok:true,summary:'Detached result'})
 })
@@ -78,12 +85,13 @@ test('live and interrupted rows show execution details and bounded progress with
  const interrupted=addWorker(b,owner,'stopped',{agent:'codex',model:'gpt-6.3-astra',effort:'medium',toolCount:3,
   startedAt:100,settledAt:1600,interruptedAt:3000,cwd:dir!,currentDoing:'a'.repeat(300),error:'Broker restarted',summary:'Prior turn'})
  const snapshot=widgetSnapshot(b)
- expect(snapshot.workers[0]).toMatchObject({id:running.id,agent:'claude',icon:'provider:anthropic',model:'sonnet',effort:'high',
+ expect(snapshot.workers[0]).toMatchObject({id:running.id,agent:'claude',icon:'provider:anthropic',modelIcon:'provider:anthropic',model:'sonnet',effort:'high',
   startedAt,toolCount:7,doing:'Running tests',cwd:dir,summary:'Latest update'})
  expect(snapshot.workers[0].elapsedMs).toBeGreaterThanOrEqual(3000)
  expect(snapshot.workers[0]).not.toHaveProperty('output')
- expect(snapshot.recoverable[0]).toMatchObject({id:interrupted.id,agent:'codex',model:'gpt-6.3-astra',effort:'medium',
+ expect(snapshot.recoverable[0]).toMatchObject({id:interrupted.id,agent:'codex',icon:'provider:openai',modelIcon:'provider:openai',model:'gpt-6.3-astra',effort:'medium',
   elapsedMs:1500,startedAt:100,toolCount:3,doing:'a'.repeat(200),cwd:dir,error:'Broker restarted',summary:'Broker restarted'})
+ expect(snapshot.coordinators[0]).toMatchObject({id:owner.id,provider:'codex',icon:'provider:openai'})
  expect(snapshot.recent).toEqual([])
 })
 
@@ -409,7 +417,7 @@ test('legacy history stays out of the idle widget and can be attached without a 
  const q=b.store.question({workerId:approval.id,dispatchId:d.id,question:'Obsolete permission'})
  b.store.wake({pane:approval.pane,windowKey:approval.windowKey,workerId:approval.id,kind:'wake_coordinator',text:`Worker ${approval.id} asks: Obsolete permission. Use reply_to_worker("${q.id}", answer).`})
  b=await setup()
- expect(widgetSnapshot(b)).toEqual({workers:[],coordinators:[],recoverable:[],bindings:[],recent:[]})
+ expect(widgetSnapshot(b)).toEqual({workers:[],coordinators:[],attached:[],recoverable:[],bindings:[],recent:[]})
  expect(b.store.getQuestion(q.id)?.status).toBe('cancelled')
  const focus=b.attachCoordinator({...binding('focus','Focus'),windowKey:''})
  await using window=await openWindowStream(b,focus.windowKey)
@@ -480,4 +488,106 @@ test('dismiss clears detached notices and the selected recovery badge without de
  expect(widgetSnapshot(b).recoverable).toEqual([])
  expect(b.store.worker(restore.id)).toMatchObject({status:'stopped',coordinatorId:source.id})
  expect((await post(b,'recover',{...scope(focus,source),workerId:restore.id})).ok).toBe(false)
+})
+
+test('attached coordinators and bindings expose provider, cwd and harness icon for all supported harnesses',async()=>{
+ const b=await setup()
+ const expected:[string,string][]=[
+  ['omp','app-omp'],
+  ['devin','provider:devin'],
+  ['agy','provider:google-antigravity'],
+  ['codex','provider:openai'],
+  ['claude','provider:anthropic'],
+  ['copilot','provider:github-copilot'],
+  ['zcode','provider:zai'],
+ ]
+ const attached=expected.map(([provider],i)=>b.attachCoordinator(binding(`p-${i}`,`s-${i}`,provider)))
+ const viewer=b.attachCoordinator(binding('p-view','s-1','devin'))
+ const snapshot=widgetSnapshot(b)
+ for(let i=0;i<expected.length;i++){
+  const [provider,icon]=expected[i]
+  const owner=attached[i]
+  expect(snapshot.attached).toContainEqual(expect.objectContaining({
+   id:owner.id,pane:owner.pane,windowKey:owner.windowKey,provider,icon,cwd:dir,state:'attached',
+  }))
+  expect(snapshot.bindings).toContainEqual({
+   id:owner.id,pane:owner.pane,windowKey:owner.windowKey,generation:owner.generation,readOnly:false,provider,cwd:dir,
+  })
+ }
+ expect(snapshot.attached.map(c=>c.pane)).not.toContain(viewer.pane)
+ expect(snapshot.bindings).toContainEqual({
+  id:viewer.id,pane:viewer.pane,windowKey:viewer.windowKey,generation:viewer.generation,readOnly:true,provider:'devin',cwd:dir,
+ })
+})
+
+test('widget worker rows expose clean modelLabel while preserving raw model and modelIcon',async()=>{
+ const b=await setup()
+ const owner=b.attachCoordinator(binding('models','Models','devin'))
+ addWorker(b,owner,'running',{agent:'devin',model:'claude-opus-5-5-medium',effort:'high'})
+ addWorker(b,owner,'running',{agent:'devin',model:'gemini-4-neon-high',effort:'high'})
+ addWorker(b,owner,'running',{agent:'codex',model:'openai/gpt-6-3-astra',effort:'medium'})
+ addWorker(b,owner,'running',{agent:'zcode',model:'account:zai-individual-coding-plan\\GLM-5.4'})
+ const snapshot=widgetSnapshot(b)
+ expect(snapshot.workers.map(w=>({model:w.model,modelLabel:w.modelLabel,modelIcon:w.modelIcon,effort:w.effort}))).toEqual([
+  {model:'claude-opus-5-5-medium',modelLabel:'Claude Opus 5.5',modelIcon:'provider:anthropic',effort:'high'},
+  {model:'gemini-4-neon-high',modelLabel:'Gemini 4 Neon',modelIcon:'provider:gemini',effort:'high'},
+  {model:'openai/gpt-6-3-astra',modelLabel:'GPT-6.3 Astra',modelIcon:'provider:openai',effort:'medium'},
+  {model:'account:zai-individual-coding-plan\\GLM-5.4',modelLabel:'GLM-5.4',modelIcon:'provider:zai',effort:null},
+ ])
+})
+
+test('coordinator model persists via attach and /api/panes/:pane/model and populates widgetSnapshot without redundant broadcasts',async()=>{
+ const b=await setup()
+ const owner=b.attachCoordinator({...binding('coord-1','sess-1','devin'),model:'gemini-4-neon-high'})
+ const other=b.attachCoordinator(binding('coord-2','sess-2','omp'))
+ const viewer=b.attachCoordinator(binding('coord-view','sess-1','devin'))
+ addWorker(b,owner,'running',{agent:'devin',model:'claude-opus-5-5-medium',effort:'high'})
+ b.paneModels.set(other.pane,'openai/gpt-6-3-astra')
+
+ const initial=widgetSnapshot(b)
+ expect(initial.coordinators).toContainEqual(expect.objectContaining({
+  id:owner.id,model:'gemini-4-neon-high',modelLabel:'Gemini 4 Neon',modelIcon:'provider:gemini',
+ }))
+ expect(initial.attached).toContainEqual(expect.objectContaining({
+  id:owner.id,model:'gemini-4-neon-high',modelLabel:'Gemini 4 Neon',modelIcon:'provider:gemini',
+ }))
+ expect(initial.attached).toContainEqual(expect.objectContaining({
+  id:other.id,model:'openai/gpt-6-3-astra',modelLabel:'GPT-6.3 Astra',modelIcon:'provider:openai',
+ }))
+ expect(initial.bindings).toContainEqual(expect.objectContaining({
+  id:owner.id,pane:owner.pane,model:'gemini-4-neon-high',
+ }))
+
+ const events:any[]=[]
+ const subs=new Set<(x:any)=>void>([x=>events.push(x)])
+ b.winSubs.set(owner.windowKey,subs)
+ const postModel=(target:CoordinatorBinding,model:unknown)=>b.fetch(new Request(`${b.url}/api/panes/${encodeURIComponent(target.pane)}/model`,{
+  method:'POST',
+  headers:{
+   authorization:`Bearer ${b.token}`,'content-type':'application/json',
+   'x-tern-pane':target.pane,'x-tern-connection':target.connection,'x-tern-generation':String(target.generation),
+  },
+  body:JSON.stringify({model}),
+ }))
+
+ expect((await postModel(viewer,'claude-opus-5-5-medium')).status).toBe(403)
+ expect((await postModel(owner,123)).status).toBe(400)
+ expect(events).toHaveLength(0)
+
+ expect((await postModel(owner,'gemini-4-neon-high')).status).toBe(200)
+ expect(events).toHaveLength(0)
+
+ expect((await postModel(owner,'claude-opus-5-5-medium')).status).toBe(200)
+ expect(events).toHaveLength(1)
+ expect((await postModel(owner,'claude-opus-5-5-medium')).status).toBe(200)
+ expect(events).toHaveLength(1)
+
+ const updated=widgetSnapshot(b)
+ expect(updated.coordinators).toContainEqual(expect.objectContaining({
+  id:owner.id,model:'claude-opus-5-5-medium',modelLabel:'Claude Opus 5.5',modelIcon:'provider:anthropic',
+ }))
+ expect(updated.attached).toContainEqual(expect.objectContaining({
+  id:owner.id,model:'claude-opus-5-5-medium',modelLabel:'Claude Opus 5.5',modelIcon:'provider:anthropic',
+ }))
+ b.winSubs.delete(owner.windowKey)
 })

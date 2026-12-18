@@ -102,6 +102,7 @@ export class Broker implements RuntimeHooks{
  ompSubs=new Map<string,Set<(x:any)=>void>>()
  reported=new Set<string>();timers=new Set<ReturnType<typeof setTimeout>>();closed=false
  readonly paneModes=new Map<string,NormalizedPermissionMode>()
+ readonly paneModels=new Map<string,string>()
  private dirtyWorkers=new Set<string>()
  private dirtyTrays=new Set<string>()
  private idleTimers=new Map<string,ReturnType<typeof setTimeout>>()
@@ -329,6 +330,22 @@ export class Broker implements RuntimeHooks{
    if(binding&&!binding.readOnly)this.coordinators.setMode(binding.id,mode)
    return json({ok:true})
   }
+  const paneModel=p.match(/^\/api\/panes\/([^/]+)\/model$/)
+  if(paneModel&&req.method==='POST'){
+   const binding=this.sessions.current(req,true),raw=(await body(req))?.model
+   const pane=decodeURIComponent(paneModel[1])
+   this.checkPane(binding,pane)
+   if(binding)this.requireBinding(binding)
+   if(!binding&&this.coordinators.current(pane))throw new RequestError('managed pane requires a coordinator connection',403)
+   if(raw!==undefined&&raw!==null&&typeof raw!=='string')return json({error:'invalid model'},{status:400})
+   const model=typeof raw==='string'?raw.trim()||undefined:undefined
+   const prevPane=this.paneModels.get(pane)
+   if(model)this.paneModels.set(pane,model)
+   else this.paneModels.delete(pane)
+   const changed=binding&&!binding.readOnly?this.coordinators.setModel(binding.id,model):false
+   if(changed||prevPane!==model)this.notifyStatus()
+   return json({ok:true})
+  }
   const pm=p.match(/^\/api\/panes\/([^/]+)\/transcript$/)
   if(pm&&req.method==='POST'){
    const b=await body(req),pane=decodeURIComponent(pm[1]),binding=this.sessions.current(req,true)
@@ -545,7 +562,7 @@ export class Broker implements RuntimeHooks{
  }
  windowEvent(x:any,binding?:CoordinatorBinding){
   const ev=x.ev??{},pane=typeof ev.pane==='string'?ev.pane:undefined
-  if(x.kind==='pane_closed'&&pane&&!this.coordinators.current(pane))this.paneModes.delete(pane)
+  if(x.kind==='pane_closed'&&pane&&!this.coordinators.current(pane)){this.paneModes.delete(pane);this.paneModels.delete(pane)}
   if(x.kind!=='wake_delivered'&&x.kind!=='wake_failed')return true
   const ids=Array.isArray(ev.wake_ids)?ev.wake_ids:ev.wake_id?[ev.wake_id]:[]
   const status=x.kind==='wake_delivered'?'delivered':'cancelled'

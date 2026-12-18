@@ -2,10 +2,10 @@ import {coordinatorAddressPrefix,type LiveBinding,type Store,type WakeRow} from 
 import {workspaceDirectory} from './workspace'
 import {normalizePermissionMode,rid,type CoordinatorBinding,type CoordinatorSummary,type NormalizedPermissionMode} from './types'
 
-type Attachment={pane:string;windowKey:string;connection:string;provider:string;sessionId?:string;cwd?:string;takeover?:boolean}
+type Attachment={pane:string;windowKey:string;connection:string;provider:string;sessionId?:string;cwd?:string;model?:string;takeover?:boolean}
 type OwnerRequest={pane:string;connection:string;generation?:number}
-type CoordinatorRow={id:string;provider:string;sessionId:string|null;cwd:string|null;generation:number;mode:string|null}
-type SummaryRow={id:string;provider:string;sessionId:string|null;generation:number;cwd:string|null;activeCount:number;waitingCount:number;interruptedCount:number;unreadCount:number}
+type CoordinatorRow={id:string;provider:string;sessionId:string|null;cwd:string|null;generation:number;mode:string|null;model:string|null}
+type SummaryRow={id:string;provider:string;sessionId:string|null;generation:number;cwd:string|null;model:string|null;activeCount:number;waitingCount:number;interruptedCount:number;unreadCount:number}
 
 const displacedView=2 as const
 
@@ -16,6 +16,7 @@ function toBinding(coord:CoordinatorRow,lease?:LiveBinding):CoordinatorBinding{
   provider:coord.provider,
   sessionId:coord.sessionId??undefined,
   cwd:coord.cwd??undefined,
+  ...(coord.model?{model:coord.model}:{}),
   pane:lease?.pane??address,
   windowKey:lease?.windowKey??address,
   connection:lease?.connection??'',
@@ -30,6 +31,7 @@ export class Coordinators{
  attach(input:Attachment):CoordinatorBinding{
   const {pane,windowKey,connection,takeover}=input
   const cwd=input.cwd?.includes('%')?workspaceDirectory(input.cwd)??input.cwd:input.cwd
+  const model=input.model?.trim()||undefined
   const provider=input.provider.trim().toLowerCase(),sessionId=input.sessionId||undefined
   if(!provider||!pane||!connection||pane.startsWith(coordinatorAddressPrefix)||windowKey.startsWith(coordinatorAddressPrefix))throw new Error('invalid coordinator attachment')
   const db=this.store.db,leases=this.store.leases
@@ -52,7 +54,7 @@ export class Coordinators{
    }
    if(!id){
     id=rid('coord')
-    db.run('INSERT INTO coordinators(id,provider,sessionId,launchConnection,cwd) VALUES (?,?,?,?,?)',[id,provider,sessionId??null,sessionId?null:connection,cwd??null])
+    db.run('INSERT INTO coordinators(id,provider,sessionId,launchConnection,cwd,model) VALUES (?,?,?,?,?,?)',[id,provider,sessionId??null,sessionId?null:connection,cwd??null,model??null])
    }
    const same=previous?.coordinatorId===id&&previous.connection===connection?previous:undefined
    if(sessionId&&launch&&(!same||promoted))db.run('UPDATE coordinators SET launchConnection=NULL WHERE launchConnection=?',[connection])
@@ -70,6 +72,7 @@ export class Coordinators{
    const newGen=replaceBinding?++nextGen:same!.generation
    if(replaceBinding&&!readOnly)db.run('UPDATE coordinators SET generation=? WHERE id=?',[newGen,id])
    if(!readOnly&&cwd!==undefined)db.run('UPDATE coordinators SET cwd=? WHERE id=? AND cwd IS NOT ?',[cwd,id,cwd])
+   if(!readOnly&&model!==undefined)db.run('UPDATE coordinators SET model=? WHERE id=? AND model IS NOT ?',[model,id,model])
    if(nextGen>leases.nextGeneration)db.exec(`PRAGMA user_version=${nextGen}`)
    return {id,same,other,readOnly,otherDemotedGen,replaceBinding,newGen,nextGen}
   }).immediate()
@@ -112,9 +115,16 @@ export class Coordinators{
   return toBinding(coord,this.store.leases.controllerFor(id))
  }
 
- bindings():Array<Pick<CoordinatorBinding,'pane'|'windowKey'|'id'|'generation'|'readOnly'>>{
-  return this.store.leases.allBindings()
-   .map(b=>({pane:b.pane,windowKey:b.windowKey,id:b.coordinatorId,generation:b.generation,readOnly:b.readOnly!==0}))
+ bindings():Array<Pick<CoordinatorBinding,'pane'|'windowKey'|'id'|'generation'|'readOnly'|'provider'|'cwd'|'model'>>{
+  return this.store.leases.allBindings().map(b=>{
+   const coord=this.coordRow(b.coordinatorId)
+   return{
+    pane:b.pane,windowKey:b.windowKey,id:b.coordinatorId,generation:b.generation,readOnly:b.readOnly!==0,
+    provider:coord?.provider??'',
+    ...(coord?.cwd?{cwd:coord.cwd}:{}),
+    ...(coord?.model?{model:coord.model}:{}),
+   }
+  })
  }
 
  bindingsFor(coordinatorId:string):CoordinatorBinding[]{
@@ -170,7 +180,7 @@ export class Coordinators{
    FROM workers w WHERE coordinatorId IS NOT NULL AND NOT COALESCE(dismissed,0) GROUP BY coordinatorId
   ), mail_counts AS (
    SELECT coordinatorId,COUNT(*) AS unreadCount FROM wakes WHERE status='pending' AND coordinatorId IS NOT NULL GROUP BY coordinatorId
-  ) SELECT c.id,c.provider,c.sessionId,c.generation,c.cwd,
+  ) SELECT c.id,c.provider,c.sessionId,c.generation,c.cwd,c.model,
    COALESCE(w.activeCount,0) AS activeCount,COALESCE(w.waitingCount,0) AS waitingCount,
    COALESCE(w.interruptedCount,0) AS interruptedCount,COALESCE(m.unreadCount,0) AS unreadCount
   FROM coordinators c LEFT JOIN worker_counts w ON w.coordinatorId=c.id LEFT JOIN mail_counts m ON m.coordinatorId=c.id
@@ -187,6 +197,7 @@ export class Coordinators{
     sessionId:row.sessionId??undefined,
     generation:controller?.generation??row.generation,
     cwd:row.cwd??undefined,
+    ...(row.model?{model:row.model}:{}),
     pane:controller?.pane,
     windowKey:controller?.windowKey,
     state:controller?'attached':row.sessionId?'detached':'unbound',
@@ -208,7 +219,12 @@ export class Coordinators{
   this.store.db.run('UPDATE coordinators SET mode=? WHERE id=? AND mode IS NOT ?',[mode,id,mode])
  }
 
+ setModel(id:string,model:string|undefined):boolean{
+  const next=model?.trim()||null
+  return this.store.db.run('UPDATE coordinators SET model=? WHERE id=? AND model IS NOT ?',[next,id,next]).changes>0
+ }
+
  private coordRow(id:string){
-  return this.store.db.query<CoordinatorRow,[string]>('SELECT id,provider,sessionId,cwd,generation,mode FROM coordinators WHERE id=?').get(id)??undefined
+  return this.store.db.query<CoordinatorRow,[string]>('SELECT id,provider,sessionId,cwd,generation,mode,model FROM coordinators WHERE id=?').get(id)??undefined
  }
 }
