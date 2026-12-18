@@ -2,6 +2,7 @@ import {test,expect} from 'bun:test'
 import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
+import {fileURLToPath} from 'node:url'
 import {roleFor,toolsFor,callTool,type McpEnv} from '../src/mcp-server'
 
 type BrokerRequest={path:string;method:string;headers:Headers;body:any}
@@ -135,4 +136,44 @@ test('worker tools prefer the dispatch URL and capability token, which a coordin
   ])
   expect(requests[0].body).toMatchObject({worker_id:'w',dispatch_id:'d'})
  })
+})
+test('serveMcp reports tool failures as MCP isError results instead of JSON-RPC transport errors',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'orch-mcp-err-')),path=join(dir,'broker.json')
+ const server=Bun.serve({hostname:'127.0.0.1',port:0,fetch(){
+  return Response.json({error:'Model "gpt-5.4" is not available on agent "codex".'},{status:400})
+ }})
+ const cli=fileURLToPath(new URL('../src/cli.ts',import.meta.url))
+ writeFileSync(path,JSON.stringify({url:server.url.origin,token:'test-token'}))
+ const child=Bun.spawn({cmd:[process.execPath,cli,'mcp'],env:{...process.env,TERN_ORCH_BROKER:path,TERN_ORCH_WORKER_ID:undefined},stdin:'pipe',stdout:'pipe',stderr:'pipe'})
+ try{
+  const payloads=[
+   {jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'delegate_task',arguments:{task:'hi',agent:'codex',model:'gpt-5.4'}}},
+   {jsonrpc:'2.0',id:2,method:'tools/call',params:{name:'spawn_worker',arguments:{}}},
+  ]
+  child.stdin.write(payloads.map(p=>JSON.stringify(p)+'\n').join(''))
+  const replies=new Map<number,any>()
+  let buf=''
+  const timer=setTimeout(()=>child.kill(),5000)
+  try{
+   for await(const chunk of child.stdout.pipeThrough(new TextDecoderStream())){
+    buf+=chunk
+    let nl:number
+    while((nl=buf.indexOf('\n'))>=0){
+     const msg=JSON.parse(buf.slice(0,nl))
+     buf=buf.slice(nl+1)
+     replies.set(msg.id,msg)
+    }
+    if(replies.size===payloads.length)break
+   }
+  }finally{clearTimeout(timer)}
+  expect(replies.get(1)?.error).toBeUndefined()
+  expect(replies.get(1)?.result).toEqual({isError:true,content:[{type:'text',text:'Model "gpt-5.4" is not available on agent "codex".'}]})
+  expect(replies.get(2)?.error).toBeUndefined()
+  expect(replies.get(2)?.result).toEqual({isError:true,content:[{type:'text',text:'tool spawn_worker is not available in coordinator role'}]})
+ }finally{
+  child.kill()
+  await child.exited
+  await server.stop(true)
+  rmSync(dir,{recursive:true,force:true})
+ }
 })

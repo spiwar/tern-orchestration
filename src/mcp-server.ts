@@ -127,8 +127,12 @@ export async function serveMcp(env:McpEnv=process.env){
    }
    else if(m.method==='tools/list')res={tools:toolsFor(roleFor(env))}
    else if(m.method==='tools/call'){
-    const {name,arguments:args}=m.params
-    res=result(await callTool(name,args??{},env),name==='read_worker'||name==='list_agents'||name==='read_handoff')
+    const {name,arguments:args}=m.params??{}
+    try{
+     res=result(await callTool(name,args??{},env),name==='read_worker'||name==='list_agents'||name==='read_handoff')
+    }catch(e){
+     res={content:[{type:'text',text:e instanceof Error?e.message:String(e)}],isError:true}
+    }
    }
    process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result:res})+'\n')
   }catch(e){process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,error:{code:-32000,message:e instanceof Error?e.message:String(e)}})+'\n')}
