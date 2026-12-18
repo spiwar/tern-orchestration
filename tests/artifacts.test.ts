@@ -53,6 +53,8 @@ test('fragments get theme tokens, escaped titles and a scoped POST bridge before
  expect(wrapped).toContain('<title>A &amp; &lt;/title&gt;</title>')
  expect(wrapped).toContain('color-scheme: light dark')
  expect(wrapped).toContain('prefers-color-scheme:dark')
+ expect(wrapped).not.toMatch(/html\{[^}]*background:/)
+ expect(wrapped).toContain('body{margin:0;min-height:100vh;align-items:flex-start;padding:18px 20px;background:var(--bg);color:var(--fg);overflow-wrap:anywhere}')
  for(const key of ['bg','surface','fg','muted','border','accent','success','warning','error','c1','c2','c3','c4','c5','c6'])expect(wrapped).toContain('--'+key+':')
  expect(wrapped).toEndWith('<body><script>run()</script></body></html>')
  const bridge=wrapped.match(/<script>([\s\S]*?)<\/script>/)![1]
