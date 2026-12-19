@@ -1928,7 +1928,7 @@ sync_pane_icons_css = function(cx)
 				local _, source = pane_agent(cx, key)
 				provider = source
 			end
-			local cached = binding and coordinator_meta[binding.id] or nil
+			local cached = binding and known_coordinators[binding.id] or nil
 			local icon = resolve_provider_icon(nil, provider) or (cached and resolve_provider_icon(cached.icon, nil))
 			local spec = icon and card_icons[icon] or nil
 			if spec then
