@@ -33,9 +33,10 @@ cx = {
 	toast = function(_, _, text) toast = text end,
 	pick = function(_, options)
 		menu = options.items
+		local want = type(choice) == "table" and table.remove(choice, 1) or choice
 		return {next = function(_, callback)
 			for _, item in ipairs(options.items) do
-				if choice == item.label then callback(item, nil, cx); return end
+				if want == item.label then callback(item, nil, cx); return end
 			end
 		end}
 	end,
@@ -49,6 +50,10 @@ local replies = {
 		{ready = false, name = "Offline"}, {ready = true, source = "native", name = "Native"},
 		{ready = true, name = "Agent", id = "agent"},
 	}},
+	["/api/handoff/options?defaults=1&agent=agent&window_key=win"] = {
+		models = {{id = "gpt-6.3-astra", name = "GPT-6.3 Astra"}},
+		efforts = {"medium", "high"},
+	},
 	["/api/window/delegate"] = {worker_id = "w", name = "Alice"},
 	["/api/sessions"] = {sessions = {{id = "me"}, {id = "peer", name = "Peer", provider = "claude"}}},
 	["/api/window/message"] = {message_id = "m", to_name = "Peer", to_pane = "2", to_coordinator_id = "peer"},
@@ -100,12 +105,12 @@ me.readOnly = true
 commands.delegate_selection(cx)
 assert(toast == "Focus a session you control" and next(requests) == nil)
 me.readOnly = false
-choice = "Agent"
+choice = {"Agent", "GPT-6.3 Astra", "high"}
 commands.delegate_selection(cx)
-assert(#menu == 2 and menu[1].label == "Default worker")
 local request = requests["/api/window/delegate"]
 assert(request.headers["x-tern-generation"] == "7" and request.headers["x-tern-pane"] == "1")
-assert(request.body.agent == "agent" and request.body.task == "Review the highlighted passage.\\n\\n> one\\n> two")
+assert(request.body.agent == "agent" and request.body.model == "gpt-6.3-astra" and request.body.effort == "high")
+assert(request.body.task == "Review the highlighted passage.\\n\\n> one\\n> two")
 local id = "wpin:w"
 local note = notes[id]
 assert(#note.ranges == 16 and not note.ranges[1].text and note.surface == "chat")

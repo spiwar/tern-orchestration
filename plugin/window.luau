@@ -1961,48 +1961,63 @@ local function send_passage(cx, passage, peer)
 		end
 		pick_cx:pick({items = items, placeholder = peer and "Send selection to peer tab" or "Delegate selection"}):next(function(choice, _, prompt_cx)
 			if not choice or not focus_unchanged(scope, prompt_cx) then return end
-			prompt_cx:prompt({
-				placeholder = peer and "Optional note or question" or "Optional instruction (Enter to review the passage)",
-				action = peer and "send" or "delegate", value = passage.note,
-			}):next(function(text, _, send_cx)
-				if text == nil or not focus_unchanged(scope, send_cx) then return end
-				local instruction = string.find(text, "%S") and text or passage.note
-				if not peer and not instruction then instruction = "Review the highlighted passage." end
-				local message = (instruction and instruction .. "\n\n" or "") .. "> " .. string.gsub(passage.quote, "\n", "\n> ")
-				local input = peer and {to = choice.value, message = message} or {agent = choice.value, task = message}
-				input.window_key = scope.windowKey
-				broker_request(b, peer and "/api/window/message" or "/api/window/delegate", input, function(result, next_cx)
-					if stopped or not next_cx or not same_binding(scope.binding, local_binding(scope.pane)) then return end
-					local receipt, problem = broker_result(result)
-					if not receipt then next_cx:toast("error", peer and "Cannot send selection" or "Cannot delegate selection", problem); return end
-					local pin = {quote = passage.quote, ranges = passage.ranges, surface = passage.surface}
-					if peer then
-						local name = receipt.to_name or choice.label
-						pin.kind, pin.id = "peer", "ppin:" .. receipt.message_id
-						pin.targetPane, pin.targetId = receipt.to_pane, receipt.to_coordinator_id
-						pin.look, pin.tone, pin.badge = "underline", "info", "↗ " .. concise(name, 26)
-						pin.title = concise(instruction or pin.quote, 180)
-						apply_pin(next_cx, pane, pin)
-						next_cx:toast("success", "Sent selection to " .. name)
-					else
-						pin.kind, pin.id = "worker", "wpin:" .. receipt.worker_id
-						pin.workerId, pin.workerName = receipt.worker_id, receipt.name or receipt.agent
-						pin.instruction = instruction
-						stamp_worker(next_cx, pane, pin)
-						sync_chat_pins(next_cx)
-						next_cx:toast("success", "Delegated selection to " .. pin.workerName)
-					end
-				end, handoff_headers(scope))
-			end)
+			local function prompt_and_send(selected, ask_cx)
+				if not focus_unchanged(scope, ask_cx) then return end
+				ask_cx:prompt({
+					placeholder = peer and "Optional note or question" or "Optional instruction (Enter to review the passage)",
+					action = peer and "send" or "delegate", value = passage.note,
+				}):next(function(text, _, send_cx)
+					if text == nil or not focus_unchanged(scope, send_cx) then return end
+					local instruction = string.find(text, "%S") and text or passage.note
+					if not peer and not instruction then instruction = "Review the highlighted passage." end
+					local message = (instruction and instruction .. "\n\n" or "") .. "> " .. string.gsub(passage.quote, "\n", "\n> ")
+					local input = peer and {to = choice.value, message = message}
+						or {agent = selected.agent, model = selected.model, effort = selected.effort, task = message}
+					input.window_key = scope.windowKey
+					broker_request(b, peer and "/api/window/message" or "/api/window/delegate", input, function(result, next_cx)
+						if stopped or not next_cx or not same_binding(scope.binding, local_binding(scope.pane)) then return end
+						local receipt, problem = broker_result(result)
+						if not receipt then next_cx:toast("error", peer and "Cannot send selection" or "Cannot delegate selection", problem); return end
+						local pin = {quote = passage.quote, ranges = passage.ranges, surface = passage.surface}
+						if peer then
+							local name = receipt.to_name or choice.label
+							pin.kind, pin.id = "peer", "ppin:" .. receipt.message_id
+							pin.targetPane, pin.targetId = receipt.to_pane, receipt.to_coordinator_id
+							pin.look, pin.tone, pin.badge = "underline", "info", "↗ " .. concise(name, 26)
+							pin.title = concise(instruction or pin.quote, 180)
+							apply_pin(next_cx, pane, pin)
+							next_cx:toast("success", "Sent selection to " .. name)
+						else
+							pin.kind, pin.id = "worker", "wpin:" .. receipt.worker_id
+							pin.workerId, pin.workerName = receipt.worker_id, receipt.name or receipt.agent
+							pin.instruction = instruction
+							stamp_worker(next_cx, pane, pin)
+							sync_chat_pins(next_cx)
+							next_cx:toast("success", "Delegated selection to " .. pin.workerName)
+						end
+					end, handoff_headers(scope))
+				end)
+			end
+			if peer or not choice.value then
+				prompt_and_send({agent = choice.value}, prompt_cx)
+				return
+			end
+			local path = "/api/handoff/options?defaults=1&agent=" .. url_part(choice.value) .. "&window_key=" .. url_part(scope.windowKey)
+			broker_request(b, path, nil, function(model_response, model_cx)
+				if not focus_unchanged(scope, model_cx) then return end
+				local catalog, problem = broker_result(model_response)
+				if not catalog then model_cx:toast("error", "Cannot load models", problem); return end
+				pick_handoff_model(b, {agent = choice.value}, catalog, scope, model_cx, prompt_and_send)
+			end, handoff_headers(scope))
 		end)
 	end
 	if peer then broker_request(b, "/api/sessions", nil, pick, handoff_headers(scope))
 	else handoff_options(b, scope, nil, pick) end
 end
-tern.command({id = "delegate_selection", title = "Orchestration: Delegate Selection…", icon = "sparkle", run = function(cx)
+tern.command({id = "delegate_selection", title = "Orchestration: Delegate Selection…", icon = "sparkle", keys = {"alt+shift+d"}, run = function(cx)
 	send_passage(cx, passage_selection(cx), false)
 end})
-tern.command({id = "peer_selection", title = "Orchestration: Send Selection to Peer Tab…", icon = "forward", run = function(cx)
+tern.command({id = "peer_selection", title = "Orchestration: Send Selection to Peer Tab…", icon = "forward", keys = {"alt+shift+p"}, run = function(cx)
 	send_passage(cx, passage_selection(cx), true)
 end})
 tern.command({id = "clear_pins", title = "Orchestration: Clear Chat Passage Pins", icon = "x", run = function(cx)
