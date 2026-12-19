@@ -1348,7 +1348,9 @@ local function refresh_panels(cx)
 	if #panels == 0 then return end
 	local payload = tern.json.encode(panel_data(cx))
 	for _, pane in ipairs(panels) do
-		cx.session:event(pane, {ev = "action", id = "main", act = "workers_snapshot", value = payload})
+		pcall(function()
+			cx.session:event(pane, {ev = "action", id = "main", act = "workers_snapshot", value = payload})
+		end)
 	end
 end
 local function can_clear_unread(entry, binding)

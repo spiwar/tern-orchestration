@@ -228,6 +228,7 @@ export class FleetChrome{
  private retry?:Retry
  private mounted=new Map<string,ViewNode>()
  private jobsAnchor?:string|null
+ private nativeJobs?:{parent:string;rows:ViewNode[]}
  private receipts:ViewNode[]=[]
  private sentCount=0
  private serial=0
@@ -241,6 +242,7 @@ export class FleetChrome{
   this.follow=true
   this.selected=this.paused=this.address=this.retry=undefined
   this.jobsAnchor=undefined
+  this.forgetJobs(ops)
   for(const node of this.mounted.values())ops.push(['del',node.id])
   this.mounted.clear()
   if(transcript){
@@ -250,9 +252,14 @@ export class FleetChrome{
   }
  }
  forgetDock(){
+  this.forgetJobs()
   this.mounted.delete('orch.hud.jobs')
   this.mounted.delete('orch.to')
   this.jobsAnchor=undefined
+ }
+ forgetJobs(ops?:any[]){
+  if(ops&&this.nativeJobs)updateChildren(ops,this.nativeJobs.parent,this.nativeJobs.rows,[])
+  this.nativeJobs=undefined
  }
  hasJob(ref:string){return !!ref&&this.jobs.some(j=>j.ref===ref||j.id===ref)}
  validate(){
@@ -271,15 +278,22 @@ export class FleetChrome{
   }
   return !!old
  }
- render(ops:any[],dock?:{anchor:string;input?:string;tray:string;jobsAnchor?:string|null;hidden:boolean}){
+ render(ops:any[],dock?:{anchor:string;input?:string;tray:string;jobsAnchor?:string|null;jobsParent?:string;hidden:boolean}){
   this.validate()
   const jobs=this.jobs
   if(dock){
    const strip=jobsStrip(jobs,this.jobsEnabled&&!dock.hidden)
    const jobsAnchor=dock.jobsAnchor!==undefined?dock.jobsAnchor:dock.tray
-   const hadJobs=this.mount(ops,'orch.hud.jobs','dock',strip,jobsAnchor)
-   if(strip&&hadJobs&&jobsAnchor!==this.jobsAnchor)ops.push(['move','orch.hud.jobs','dock',jobsAnchor])
-   this.jobsAnchor=strip?jobsAnchor:undefined
+   if(this.nativeJobs?.parent!==dock.jobsParent)this.forgetJobs(ops)
+   const standalone=dock.jobsParent?undefined:strip
+   const hadJobs=this.mount(ops,'orch.hud.jobs','dock',standalone,jobsAnchor)
+   if(standalone&&hadJobs&&jobsAnchor!==this.jobsAnchor)ops.push(['move','orch.hud.jobs','dock',jobsAnchor])
+   this.jobsAnchor=standalone?jobsAnchor:undefined
+   if(dock.jobsParent){
+    const rows=strip?.c??[]
+    updateChildren(ops,dock.jobsParent,this.nativeJobs?.rows??[],rows)
+    this.nativeJobs={parent:dock.jobsParent,rows}
+   }
    const w=this.recipient
    const address=w&&this.address&&!dock.hidden?addressNode(w,this.address):undefined
    const previousRecipient=this.mounted.get('orch.to')?.c?.[0].p?.ref

@@ -4,7 +4,8 @@ import {mkdtempSync,readFileSync,readdirSync,rmSync,writeFileSync} from 'node:fs
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {TspProxy,apc} from '../src/tsp-proxy'
-import {MAX_BLOB_BYTES} from '../src/read-image-preview'
+import {MAX_BLOB_BYTES,imageBlob} from '../src/read-image-preview'
+import {ComposerImageBridge} from '../src/composer-image-bridge'
 import {encodePng} from '../src/composer-media-drop'
 import {extractManifest} from '../src/media-attachments'
 import type {TrayWorkerSnapshot} from '../src/types'
@@ -41,6 +42,15 @@ function pill(n:number,mime='image/png'){
  return {id:chips+'.'+key,k:'attachment',p:{name:'Image '+(n+1),key,variant:'pill',mime,removable:true}}
 }
 
+function nativeChip(n:number){
+ const {id,p:{key,name}}=pill(n)
+ return {id,k:'card',p:{key,role:'omp.composer.chip',kind:'image',head:'#'+(n+1),end:id+'.end'},c:[
+  {id:id+'.picture',k:'image',p:{key:'picture',blob:'native',alt:name,w:2,h:2}},
+  {id:id+'.size',k:'text',p:{key:'size',text:'2×2'}},
+  {id:id+'.end',k:'icon',p:{key:'end',name:'x',title:'Remove image',actions:{click:'click'}}},
+ ]}
+}
+
 function change(id:string,bytes:Buffer){
  return host({sf:'acp',ev:'change',id,value:{mime:'image/png',data:bytes.toString('base64'),w:bytes.readUInt32BE(16),h:bytes.readUInt32BE(20)}},bel)
 }
@@ -73,6 +83,79 @@ function setup(features=['annotate'],sf='acp',kinds=['card','image','attachment'
  }
  return {proxy,injected,input,output,frame,add}
 }
+
+test('native ACP pictures annotate in place and replay a mixed suffix with the original removal controls',()=>{
+ const {input,frame,injected,proxy}=setup()
+ const card=nativeChip(0),legacy=pill(1),picture=card.c[0].id
+ const next=png(5,6)
+ input(transfer(png(2,2))+transfer(next))
+ const added=ops(frame(['set',chips,{hidden:false}],['add',card.id,chips,null,card],['add',legacy.id,chips,null,legacy]))
+ const mounted=added.find(op=>op[1]===card.id)[4]
+ const annotate={title:'Annotate',actions:{click:'annotate'}}
+ expect(mounted.p).toEqual(card.p)
+ expect(mounted.c[0].p).toEqual({...card.c[0].p,...annotate})
+ expect(mounted.c.slice(1)).toEqual(card.c.slice(1))
+ expect(input(change(picture,png(5000,1)))).toBe('')
+ const edited=png(7,8),wire=input(change(picture,edited))
+ expect(wire).toContain(edited.toString('base64'))
+ expect(wire).toContain(next.toString('base64'))
+ expect(wire.endsWith(host({sf:'acp',ev:'action',id:legacy.id,act:'remove'})+host({sf:'acp',ev:'action',id:card.p.end,act:'click'}))).toBe(true)
+ expect(ops(injected.join(''))).toContainEqual(['set',picture,{blob:sha(edited),w:7,h:8,...annotate}])
+ expect(ops(injected.join(''))).toContainEqual(['set',card.c[1].id,{text:'7×8'}])
+ proxy.resetSession()
+ const reset=ops(injected.join(''))
+ expect(reset).toContainEqual(['set',picture,{title:null,actions:null}])
+ expect(reset.some(op=>op[0]==='del'&&op[1]===card.id)).toBe(false)
+})
+
+test('native end clicks pass through and shift annotation eligibility when ACP deletes only the tail',()=>{
+ const {input,frame}=setup()
+ const first=nativeChip(0),last=nativeChip(1)
+ input(transfer(png(2,2)))
+ frame(['set',chips,{hidden:false}],['add',first.id,chips,null,first])
+ const added=ops(frame(['add',last.id,chips,null,last]))
+ expect(added).toContainEqual(['set',first.c[0].id,{title:null,actions:null}])
+ const click=host({sf:'acp',ev:'act',id:first.p.end,act:'click'})
+ expect(input(click)).toBe(click)
+ const shifted=ops(frame(['del',last.id]))
+ expect(shifted.some(op=>op[1]===first.c[0].id)).toBe(false)
+ expect(input(change(first.c[0].id,png(3,4)))).toBe('')
+})
+
+test('native media cards keep their picture and end icon while restoring dropped metadata after ACP updates',()=>{
+ const bridge=new ComposerImageBridge(()=>{},()=>{})
+ bridge.annotate=true
+ const nodes:[string,{parent:string;k:string;props:Record<string,any>}][]=[[chips,{parent:'dock',k:'row',props:{role:'omp.composer.chips'}}]]
+ const image=imageBlob(png(2,2),'image/png')!
+ const media=[
+  {kind:'video',name:'clip.mp4',meta:'5s · 720p'},
+  {kind:'audio',name:'song.mp3',meta:'12s'},
+  {kind:'image',name:'shot.png',meta:'640×480'},
+ ] as const
+ for(const [i,m] of media.entries()){
+  const card=nativeChip(i)
+  if(i!==0)card.p.kind=''
+  if(i===2)card.p.head=''
+  const original=structuredClone(card)
+  nodes.push([card.id,{parent:chips,k:card.k,props:original.p}])
+  for(const child of original.c)nodes.push([child.id,{parent:card.id,k:child.k,props:child.p}])
+  bridge.expect(image,m)
+  bridge.addedNode(card)
+  const initial:any[]=[]
+  bridge.sync(nodes,initial)
+  expect(initial).toEqual([])
+  const props={...original.p,head:m.name,kind:m.kind,tone:'accent'}
+  expect(card.p).toEqual(props)
+  expect(card.c[0]).toEqual(original.c[0])
+  expect(card.c[1].p.text).toBe(m.meta)
+  expect(card.c[2]).toEqual(original.c[2])
+  const update:any[]=[['set',card.id,{head:'#1'}],['set',card.c[1].id,{text:'2×2'}]]
+  bridge.sync(nodes,update)
+  expect(update).toContainEqual(['set',card.id,{head:m.name,kind:m.kind,tone:'accent'}])
+  expect(update).toContainEqual(['set',card.c[1].id,{text:m.meta}])
+  expect(bridge.event(card.c[0].id,'change','',{},true)).toBeUndefined()
+ }
+})
 
 test('split ST and BEL paste frames preserve bytes and upgrade only matching pills with parsed dimensions',async()=>{
  const {input,add,injected}=setup([])

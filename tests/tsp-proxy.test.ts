@@ -178,6 +178,21 @@ test('tray peek splits omp.tray.ev.tool and omp.tray.ev.text and inline agents e
  expect(agent.p?.hovercard).toMatchObject({k:'md',p:{text:longTask}})
 })
 
+test('ACP restores the latest native working spans after a temporary tool label',()=>{
+ const {p}=setup([])
+ const id='dock.activity.hud.working.label'
+ const initial=acpOps(p,1,[
+  ['add','dock.activity.hud.working','dock',null,{id:'dock.activity.hud.working',k:'row',p:{role:'omp.working'},c:[
+   {id,k:'shimmer',p:{role:'omp.working.label',spans:[{t:'Working',s:'muted'}]}},
+  ]}],
+  ['add','t1','main',null,{id:'t1',k:'tool',p:{title:'Bash',intent:'Building',status:'running'}}],
+ ])
+ expect(initial).toContainEqual(['set',id,{spans:[{t:'Building',s:'muted'}]}])
+ const spans=[{t:'Working',s:'strong'},{t:'…',s:'muted'}]
+ expect(acpOps(p,2,[['set',id,{spans}]])).toContainEqual(['set',id,{spans:[{t:'Building',s:'strong'}]}])
+ expect(acpOps(p,3,[['set','t1',{status:'done'}]])).toContainEqual(['set',id,{spans}])
+})
+
 test('ACP live omp.working label follows active tools and running workers without touching native omp',()=>{
  const workers:TrayWorkerSnapshot[]=[]
  const injected:any[]=[]
@@ -1792,6 +1807,53 @@ test('native steer, editor edit and send events target the opened worker while s
  expect(Buffer.from(p.input(system))).toEqual(system)
  const ack=Buffer.from('\x1b]877;tsp;r;{"r":"ack","sf":"acp","s":2}\x1b\\')
  expect(Buffer.from(p.input(ack)).toString()).toContain('"s":1')
+})
+
+test('ACP jobs share native dock.jobs and return to a standalone strip when the parent disappears',()=>{
+ const jobs=Array.from({length:4},(_,i)=>({id:String(i),sessionId:'s',kind:'terminal' as const,label:'Job '+i,
+  startedAt:100,output:'',status:'running' as const,cancellable:false}))
+ const injected:string[]=[]
+ const p=new TspProxy({workers:()=>[],jobs:()=>jobs,action(){}},s=>{if(s.startsWith('\x1b_tsp;f;'))injected.push(s)})
+ const take=()=>injected.splice(0).flatMap(frameOps)
+ p.input(Buffer.from(apc('r',{r:'hello',features:['dock','jobs'],credits:100})))
+ acpOps(p,1,[['add','dock.activity','dock',null,{id:'dock.activity',k:'row',p:{role:'omp.hud.activity'}}],composerMount])
+ const standalone=take().find(op=>op[0]==='add'&&op[1]==='orch.hud.jobs')
+ const ids=standalone[4].c.map((row:any)=>row.id)
+ expect(ids).toHaveLength(4)
+ expect(ids[3]).toBe('orch.jobs.more')
+ acpOps(p,2,[['add','dock.jobs','dock','dock.composer',{id:'dock.jobs',k:'col',p:{role:'omp.hud.jobs'},c:[
+  {id:'dock.jobs.shell',k:'row',p:{role:'omp.hud.job'}},
+ ]}]])
+ const merged=take()
+ expect(merged).toContainEqual(['del','orch.hud.jobs'])
+ expect(merged.filter(op=>op[0]==='add'&&op[2]==='dock.jobs').map(op=>op[1]).reverse()).toEqual(ids)
+ expect(merged.some(op=>op[4]?.p?.role==='omp.hud.jobs')).toBe(false)
+ jobs.pop()
+ p.workersUpdated()
+ expect(take()).toContainEqual(['del','orch.jobs.more'])
+ acpOps(p,3,[['del','dock.jobs']])
+ const fallback=take()
+ expect(fallback.some(op=>op[0]==='del'&&ids.includes(op[1]))).toBe(false)
+ const restored=fallback.find(op=>op[1]==='orch.hud.jobs')
+ expect(restored.slice(0,4)).toEqual(['add','orch.hud.jobs','dock','orch.tray'])
+ expect(restored[4].c.map((row:any)=>row.id)).toEqual(ids.slice(0,3))
+})
+
+test('worker chat routes coordinator sends and restores focus to the native nested ACP editor',()=>{
+ const {p,injected,sent}=setup([w(workerId,'done')])
+ const line='dock.composer.editor.line',id=line+'.input'
+ acpOps(p,1,[['add','dock.composer','dock',null,{id:'dock.composer',k:'col',p:{role:'omp.composer'},c:[
+  {id:'dock.composer.editor',k:'col',p:{role:'omp.editor'},c:[
+   {id:line,k:'row',p:{role:'omp.composer.line'},c:[{id,k:'editor'}]},
+  ]},
+ ]}]])
+ p.openWorkerChat(workerId)
+ for(const text of [peerWake('Review requested'),`Worker ${workerId} done: Update`,'[Tern Handoff h_abc | from=codex | to=claude | turns=1/1 | omitted=0 | workers=1]\nContinue']){
+  expect(Buffer.from(p.input(oscEvent({ev:'send',id:'orch.worker.input.'+workerId,text})))).toEqual(oscEvent({ev:'send',id,text}))
+ }
+ expect(sent).toEqual([])
+ p.exitWorkerChat()
+ expect(injected.flatMap(frameOps)).toContainEqual(['focus',id])
 })
 
 test('coordinator sends pass through while a worker chat is open',()=>{

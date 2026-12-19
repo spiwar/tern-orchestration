@@ -583,10 +583,12 @@ export class TspProxy{
  private composerBarId:string|undefined
  private composerInputId:string|undefined
  private nativeHudActivityId:string|undefined
+ private nativeHudJobsId:string|undefined
  private nativeHudTodoId:string|undefined
  private nativeWorkingId:string|undefined
  private nativeWorkingLabelId:string|undefined
  private workingBaseText:string|undefined
+ private workingBaseSpans?:{t:string;s?:string}[]
  private workingApplied:string|undefined
  private workingInjected=false
  private workingProgressApplied:string|undefined
@@ -1175,8 +1177,8 @@ export class TspProxy{
   this.fleet.forgetDock()
   this.dockNodes.clear();this.dockChildOrder=[];this.composerControls.clear()
   this.composerId=undefined;this.composerLineId=undefined;this.composerBarId=undefined;this.composerInputId=undefined
-  this.nativeHudActivityId=undefined;this.nativeHudTodoId=undefined;this.nativeTrayId=undefined;this.nativePeekId=undefined;this.suppressedNativePeekId=undefined
-  this.nativeWorkingId=undefined;this.nativeWorkingLabelId=undefined;this.workingBaseText=undefined;this.workingApplied=undefined;this.workingInjected=false;this.workingProgressApplied=undefined
+  this.nativeHudActivityId=undefined;this.nativeHudJobsId=undefined;this.nativeHudTodoId=undefined;this.nativeTrayId=undefined;this.nativePeekId=undefined;this.suppressedNativePeekId=undefined
+  this.nativeWorkingId=undefined;this.nativeWorkingLabelId=undefined;this.setWorkingBase();this.workingInjected=false;this.workingProgressApplied=undefined
   this.hudTodoNodes=[];this.hudTodoParent=undefined
   this.composerSeen=false;this.trayActive=false;this.tray=undefined;this.trayAnchor=null
   this.nativeTrayOrderDirty=false
@@ -1204,9 +1206,10 @@ export class TspProxy{
   if(id===this.tray?.id){this.tray=undefined;this.dirty=true}
   if(id===this.suppressedNativePeekId)this.suppressedNativePeekId=undefined
   if(id===this.composerId)this.workerComposer=undefined
+  if(id===this.nativeHudJobsId){this.nativeHudJobsId=undefined;this.fleet.forgetJobs();this.dirty=true}
   if(id===this.hudTodoParent){this.hudTodoNodes=[];this.hudTodoParent=undefined}
   if(id===this.nativeWorkingId){this.nativeWorkingId=undefined;this.workingInjected=false;this.workingApplied=undefined}
-  if(id===this.nativeWorkingLabelId){this.nativeWorkingLabelId=undefined;this.workingBaseText=undefined;this.workingApplied=undefined}
+  if(id===this.nativeWorkingLabelId){this.nativeWorkingLabelId=undefined;this.setWorkingBase()}
   for(const [child,node] of this.dockNodes)if(node.parent===id)this.forgetDockTree(child)
  }
  private discoverDock(hide:Set<string>,ops:any[]){
@@ -1218,6 +1221,8 @@ export class TspProxy{
    this.composerId=composer;this.composerSeen=!!composer;this.dirty=true
   }
   const hud=findRole('omp.hud.activity')
+  const jobs=nodes.find(([,node])=>node.parent==='dock'&&node.props.role==='omp.hud.jobs')?.[0]
+  if(jobs!==this.nativeHudJobsId){this.nativeHudJobsId=jobs;this.dirty=true}
   const hudTodo=findRole('omp.hud.todo')
   const tray=nodes.find(([,node])=>node.parent==='dock'&&node.props.role==='omp.tray')?.[0]
   const peek=tray?nodes.find(([,node])=>node.parent===tray&&node.props.role==='omp.tray.peek')?.[0]:undefined
@@ -1241,9 +1246,7 @@ export class TspProxy{
    }
    if(workingLabel!==this.nativeWorkingLabelId){
     this.nativeWorkingLabelId=workingLabel
-    this.workingApplied=undefined
-    const props=workingLabel?this.dockNodes.get(workingLabel)?.props:undefined
-    this.workingBaseText=props?.text??(spanText(props?.spans)||props?.label||undefined)
+    this.setWorkingBase(workingLabel?this.dockNodes.get(workingLabel)?.props:undefined)
    }
    this.composerImages.sync(nodes,ops)
    const pill=nodes.find(([id,node])=>node.props.role==='omp.composer.mode'&&inside(id,'dock',true))?.[0]
@@ -1276,7 +1279,7 @@ export class TspProxy{
   this.composerLineId=control('omp.composer.line','dock.composer.line')
   this.composerBarId=control('omp.composer.bar','dock.composer.bar')
   const editor=(root:string|undefined)=>nodes.find(([id,node])=>node.k==='editor'&&inside(id,root))?.[0]
-  this.composerInputId=this.surfaceKind==='acp'?'dock.composer.line.input':editor(this.composerLineId)??editor(composer)
+  this.composerInputId=editor(this.composerLineId)??editor(composer)??(this.surfaceKind==='acp'?'dock.composer.line.input':undefined)
   const controls=new Map<string,boolean>()
   for(const [id,node] of nodes){
    if(composer&&(node.parent===composer||id===this.composerLineId||id===this.composerBarId)){
@@ -1475,10 +1478,7 @@ export class TspProxy{
       if(!('text'in parent))delete dockNode.props.text
       if(!('spans'in parent))delete dockNode.props.spans
       if(!('label'in parent))delete dockNode.props.label
-      if(id===this.nativeWorkingLabelId){
-       this.workingBaseText=dockNode.props.text??(spanText(dockNode.props.spans)||dockNode.props.label||undefined)
-       this.workingApplied=undefined
-      }
+      if(id===this.nativeWorkingLabelId)this.setWorkingBase(parent)
      }
      Object.assign(dockNode.props,parent)
      if('hidden'in parent&&this.composerControls.has(id))hide.add(id)
@@ -1635,6 +1635,11 @@ export class TspProxy{
    this.workingProgressApplied=undefined
   }
  }
+ private setWorkingBase(props?:DockProps){
+  this.workingApplied=undefined
+  this.workingBaseText=props?.text??(spanText(props?.spans)||props?.label||undefined)
+  this.workingBaseSpans=Array.isArray(props?.spans)?props.spans:undefined
+ }
  private syncWorkingLabel(ops:any[]){
   if(this.surfaceKind!=='acp')return
   const visible=this.dockVisible(this.nativeWorkingId)
@@ -1644,13 +1649,14 @@ export class TspProxy{
     ops.push(['del','orch.working.label'],['del','orch.working.sep'])
     this.workingInjected=false
    }
+   const spans=this.workingBaseSpans
    if(label){
     if(label!==this.workingApplied){
-     ops.push(['set',this.nativeWorkingLabelId,{text:label}])
+     ops.push(['set',this.nativeWorkingLabelId,spans?{spans:[{t:label,s:spans[0]?.s??'muted'}]}:{text:label}])
      this.workingApplied=label
     }
    }else if(this.workingApplied!==undefined){
-    ops.push(['set',this.nativeWorkingLabelId,{text:this.workingBaseText??'Working'}])
+    ops.push(['set',this.nativeWorkingLabelId,spans?{spans}:{text:this.workingBaseText??'Working'}])
     this.workingApplied=undefined
    }
    this.syncWorkingProgress(ops,visible)
@@ -1973,7 +1979,7 @@ export class TspProxy{
   this.nativeTrayOrderDirty=false
   const nextAfterHud=this.nativeHudActivityId?this.nextDockSibling(this.nativeHudActivityId):undefined
   const jobsAnchor=this.nativeHudActivityId?(nextAfterHud===anchor||nextAfterHud===undefined?tray.id:nextAfterHud):tray.id
-  this.fleet.render(ops,{anchor:this.composerId??tray.id,input:this.composerInputId,tray:tray.id,jobsAnchor,hidden:!!this.viewingWorkerId})
+  this.fleet.render(ops,{anchor:this.composerId??tray.id,input:this.composerInputId,tray:tray.id,jobsAnchor,jobsParent:this.nativeHudJobsId,hidden:!!this.viewingWorkerId})
   this.syncWorkingLabel(ops)
   return ops
  }
