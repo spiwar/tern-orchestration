@@ -5,8 +5,9 @@ import {apc,TspProxy} from '../src/tsp-proxy'
 const families={
  anthropic:['Claude Opus 5','Claude Fable 5.1','anthropic/claude-sonnet-5','Haiku','opus','Sonnet','Fable','ClaudeFable'],
  gemini:['Gemini 3.5 Flash','Gemini 4 Neon','Gemini 4 Argon','Gemini 4 Hydrogen','google/gemini-pro','gemini-4-neon','Gemma','customGemini4Neon'],
+ 'google-antigravity':['Antigravity','agy'],
  openai:['GPT-6.3 Astra','GPT 6.3 Astra','gpt-6.2-sol','o1','o3-mini','o4-mini','codex-mini','ChatGPT','Astra','Sol','github-copilot/gpt-6.3-astra'],
- zai:['GLM-5.4','account:zai-individual-coding-plan\\GLM-5.4','Zhipu'],
+ zai:['GLM-5.4','account:zai-individual-coding-plan\\GLM-5.4','Zhipu','ZCode'],
  deepseek:['deepseek-r1','DeepSeek','DeepSeekR1'],
  xai:['grok-4','xAI'],
  'qwen-portal':['qwen3-coder','QwQ'],

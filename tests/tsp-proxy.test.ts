@@ -593,7 +593,10 @@ test('avatar stylesheet follows the first composer frame and is scoped to each A
   '[data-role="omp.composer.model"] > .sf-icon[data-role="orch.composer.model.icon"] { color: var(--t1); flex-shrink: 0; }\n'+
   '[data-role="omp.composer.model"] > .sf-icon[data-role="orch.composer.model.icon"]:first-child { color: var(--t1); }\n'+
   '[data-role="omp.composer.model"]:has(> .sf-icon[data-role="orch.composer.model.icon"]:not([hidden]):not(.sf-hidden)) > .sf-icon:not([data-role="orch.composer.model.icon"]):not(:last-child) { display: none; }\n'+
-  '[data-role="omp.composer.model"] > :is(.sf-effort, .sf-deco.sf-effort):not(.sf-cut) + .sf-icon[data-role="orch.composer.model.icon"]:not([hidden]):not(.sf-hidden) { display: inline-grid !important; }'
+  '[data-role="omp.composer.model"] > :is(.sf-effort, .sf-deco.sf-effort):not(.sf-cut) + .sf-icon[data-role="orch.composer.model.icon"]:not([hidden]):not(.sf-hidden) { display: inline-grid !important; }\n'+
+  '[data-role="omp.welcome"] [data-role="omp.welcome.logo"] { color: var(--t1); }\n'+
+  '[data-role="omp.welcome"] [data-role="omp.welcome.logo"]::after { display: none !important; opacity: 0 !important; }\n'+
+  '[data-role="omp.welcome"] [data-role="omp.welcome.logo"] .sf-img-svg { opacity: 1 !important; }'
  })
  expect(JSON.parse(written[4].slice(8,-2)).s).toBe(3)
  const styles=()=>written.filter(frame=>frame.startsWith('\x1b_tsp;s;'))
@@ -664,6 +667,40 @@ test('streamed delegate text in an unlabelled wake stays inside the receipt',()=
 })
 
 const peerWake=(body:string,hop=1)=>`Peer message msg_abc (thread thr_def, ${hop}/6) from Project (codex · gpt-5.4, ${process.cwd()}):\n\n${body}\n\nReply with message_session({ to: "coord", reply_to: "msg_abc", message: "..." }) only if a substantive answer is needed — do not send courtesy acknowledgments.`
+
+test('ACP welcome lockups inject missing provider logos, normalize monochrome fills, and keep native omp untouched',()=>{
+ const acpInjected:string[]=[]
+ const acp=new TspProxy({workers:()=>[],action(){}},chunk=>acpInjected.push(Buffer.from(chunk).toString()),undefined,'devin')
+ acp.output(Buffer.from(apc('o',{id:'acp'})))
+ const welcome=(wordmark:string,withLogo=false)=>['add','main','acp',null,{id:'main',k:'col',c:[
+  {id:'main.e0',k:'card',p:{role:'omp.welcome'},c:[
+   {id:'main.e0.lockup',k:'row',p:{role:'omp.welcome.lockup'},c:[
+    ...(withLogo?[{id:'main.e0.lockup.logo',k:'image',p:{role:'omp.welcome.logo',blob:'existing-blob',alt:wordmark,w:52,h:52}}]:[]),
+    {id:'main.e0.lockup.mark',k:'col',p:{role:'omp.welcome.mark'},c:[
+     {id:'main.e0.lockup.mark.wordmark',k:'text',p:{role:'omp.welcome.wordmark',spans:[{t:wordmark,s:'strong'}]}},
+    ]},
+   ]},
+  ]},
+ ]}]
+ const devinOut=acp.output(Buffer.from(apc('f',{sf:'acp',s:1,ops:[welcome('Devin')]}))).toString()
+ expect(devinOut).toContain('\x1b_tsp;b;mime=image/svg+xml;')
+ const devinFrame=JSON.parse(devinOut.slice(devinOut.indexOf('\x1b_tsp;f;')+8,-2))
+ expect(devinFrame.ops[0][4].c[0].c[0].c[0]).toMatchObject({id:'main.e0.lockup.logo',k:'image',p:{role:'omp.welcome.logo',alt:'Devin',w:52,h:52}})
+ const zcodeOut=acp.output(Buffer.from(apc('f',{sf:'acp',s:2,ops:[welcome('ZCode')]}))).toString()
+ const zcodeBlob=zcodeOut.match(/\x1b_tsp;b;mime=image\/svg\+xml;([A-Za-z0-9+/=]+)\x1b\\/)?.[1]
+ expect(zcodeBlob).toBeTruthy()
+ expect(Buffer.from(zcodeBlob!,'base64').toString('utf8')).toContain('fill="currentColor"')
+ const agyOut=acp.output(Buffer.from(apc('f',{sf:'acp',s:3,ops:[welcome('Antigravity',true)]}))).toString()
+ expect(agyOut).not.toContain('\x1b_tsp;b;mime=image/svg+xml;')
+ const agyFrame=JSON.parse(agyOut.slice(agyOut.indexOf('\x1b_tsp;f;')+8,-2))
+ expect(agyFrame.ops[0][4].c[0].c[0].c[0].p.blob).toBe('existing-blob')
+ const ompInjected:string[]=[]
+ const omp=new TspProxy({workers:()=>[],action(){}},chunk=>ompInjected.push(Buffer.from(chunk).toString()))
+ omp.output(Buffer.from(apc('o',{id:'omp1',role:'omp.session'})))
+ omp.output(Buffer.from(apc('f',{sf:'omp1',s:1,ops:[['add','dock.composer','dock',null,{id:'dock.composer',k:'col'}]]})))
+ const ompSheet=ompInjected.find(frame=>frame.startsWith('\x1b_tsp;s;'))!
+ expect(JSON.parse(ompSheet.slice(8,-2)).css).not.toContain('omp.welcome.logo')
+})
 
 test('ACP peer wakes replace the prompt with a provider card and clean Markdown',()=>{
  const {p}=setup()
@@ -2522,7 +2559,7 @@ test('ACP composer model pill icon survives resetSession(true) between initial m
   'dock.composer.editor.bar.model.name',
   'dock.composer.editor.bar.model.chev',
  ])
- expect(mountedPill.c[1].p).toEqual({role:'orch.composer.model.icon',name:'sparkle',hidden:true})
+ expect(mountedPill.c[1].p).toEqual({role:'orch.composer.model.icon',name:'provider:google-antigravity',hidden:false})
 
  p.resetSession(true)
 

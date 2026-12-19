@@ -30,6 +30,7 @@ import {startFastWinStdin} from './win-stdin'
 import {ToolDisplay} from './tool-display'
 import {parsePeerMessageWake,type ParsedPeerMessage} from './peer-messaging'
 import {createModelDecorationState,decorateModelPickerOps,formatModelLabel,modelProviderIcon,resetModelDecorationState} from './model-icons'
+import {decorateWelcomeLockups} from './welcome-logo'
 export {normalizeToolHead} from './tool-display'
 
 const ST='\x1b\\'
@@ -104,6 +105,9 @@ const avatarCss=`[data-role="orch.agent.wrap"] { align-items: flex-start; gap: 8
 [data-role="omp.composer.model"] > .sf-icon[data-role="orch.composer.model.icon"]:first-child { color: var(--t1); }
 [data-role="omp.composer.model"]:has(> .sf-icon[data-role="orch.composer.model.icon"]:not([hidden]):not(.sf-hidden)) > .sf-icon:not([data-role="orch.composer.model.icon"]):not(:last-child) { display: none; }
 [data-role="omp.composer.model"] > :is(.sf-effort, .sf-deco.sf-effort):not(.sf-cut) + .sf-icon[data-role="orch.composer.model.icon"]:not([hidden]):not(.sf-hidden) { display: inline-grid !important; }`
+const acpWelcomeCss=`[data-role="omp.welcome"] [data-role="omp.welcome.logo"] { color: var(--t1); }
+[data-role="omp.welcome"] [data-role="omp.welcome.logo"]::after { display: none !important; opacity: 0 !important; }
+[data-role="omp.welcome"] [data-role="omp.welcome.logo"] .sf-img-svg { opacity: 1 !important; }`
 function providerAvatar(id:string,agent:string,name:string,status:WorkerStatus,size:'xs'|'sm'|'md'='xs'):ViewNode{
  return{id,k:'avatar',p:{role:'orch.avatar',icon:providerProfile(agent).icon,text:name,seed:agent,size,status:avatarStatus[status],title:name}}
 }
@@ -610,6 +614,7 @@ export class TspProxy{
  private trayFocus=0
  private tray?:ViewNode
  private avatarStylesInstalled=false
+ private welcomeBlobs=new Set<string>()
  private fleet:FleetChrome
  tickTape(){
   if(this.fleet.tapeOpen)this.refreshTray()
@@ -712,7 +717,8 @@ export class TspProxy{
   }
   if(this.composerSeen&&!this.avatarStylesInstalled){
    this.avatarStylesInstalled=true
-   this.writeInjected(tspOutput('s',{sf:this.surfaceId,name:'orch-avatars',css:avatarCss},'orch-avatars',this.apcLimit))
+   const css=this.surfaceKind==='acp'?`${avatarCss}\n${acpWelcomeCss}`:avatarCss
+   this.writeInjected(tspOutput('s',{sf:this.surfaceId,name:'orch-avatars',css},'orch-avatars',this.apcLimit))
   }
   this.flushWorkerChat()
   this.flushWidgets()
@@ -768,7 +774,7 @@ export class TspProxy{
       this.composerImages.reset();this.resetMediaDrop()
       this.review.reset();this.review.unmount();this.workerImages.reset()
       this.surfaceId=j.id;this.surfaceKind=kind
-      this.avatarStylesInstalled=false;this.mainSeen=false
+      this.avatarStylesInstalled=false;this.mainSeen=false;this.welcomeBlobs.clear()
       this.outToChildS.clear();this.outstandingMain.clear()
       this.pendingInjectedOps.length=0;this.pendingTeardownOps.length=0
       this.wakePrompts.clear();this.forgetMainTree('main',[],new Set())
@@ -815,6 +821,7 @@ export class TspProxy{
     if(this.surfaceKind==='acp'){
      decorateModelPickerOps(j.ops,this.modelUi)
      if(this.modelUi.pill?.text)this.setCoordinatorModel(this.modelUi.pill.text)
+     for(const blob of decorateWelcomeLockups(j.ops,this.sourceAgent,this.welcomeBlobs,this.apcLimit))out.push(Buffer.from(blob))
     }
    }
    out.push(Buffer.from(tspOutput('f',j,`orch${assigned}`,this.apcLimit)))

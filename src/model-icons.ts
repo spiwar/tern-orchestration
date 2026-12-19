@@ -1,8 +1,9 @@
 const families={
  anthropic:['claude','anthropic','opus','sonnet','haiku','fable'],
  gemini:['gemini','gemma','google'],
+ 'google-antigravity':['antigravity','agy'],
  openai:['gpt','openai','codex','chatgpt','o1','o3','o4','astra','sol'],
- zai:['glm','zai','zhipu'],
+ zai:['glm','zai','zhipu','zcode'],
  deepseek:['deepseek'],
  xai:['grok','xai'],
  'qwen-portal':['qwen','qwq'],
