@@ -1321,7 +1321,7 @@ local function icon_paint_css(spec)
 end
 sync_widget_card_css = function(focused)
 	local scope = ':root:has(#widgetbar .wg.open[data-widget="tern-orchestration/worker"]) .kit-popover.wgc'
-	local _, meta = widget_card_layout(focused)
+	local rows, meta = widget_card_layout(focused)
 	local max_model_chars = 0
 	for _, info in ipairs(meta) do
 		if info.model_label and #info.model_label > max_model_chars then
@@ -1356,7 +1356,9 @@ sync_widget_card_css = function(focused)
 		)
 	end
 	for i, info in ipairs(meta) do
-		local row_sel = string.format("%s .wgc-plugin-rows > .wgc-plugin-row:nth-child(%d)", scope, i)
+		local id = rows[i] and rows[i].id
+		local row_sel = id and string.format('%s .wgc-plugin-row[data-id="%s"]', scope, css_escape(id))
+			or string.format("%s .wgc-plugin-rows > .wgc-plugin-row:nth-child(%d)", scope, i)
 		if info.kind == "group" then
 			if i > 1 and meta[i - 1].kind ~= "heading" then
 				table.insert(rules, row_sel .. " { margin-top: 4px; padding-top: 5px; border-top: 1px solid var(--l1); }")
