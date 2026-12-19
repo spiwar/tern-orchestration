@@ -2024,21 +2024,19 @@ tern.command({id = "clear_pins", title = "Orchestration: Clear Chat Passage Pins
 	local pane = cx.session:focused()
 	if pane then clear_pin(cx, pane) end
 end})
-local function collect_passages(node, passages)
-	if not node then return end
-	if node.id and (node.k == "text" or node.k == "md" or node.k == "code") then
-		local props = node.p or {}
-		local text = text_value(props.text)
-		if not text and type(props.spans) == "table" then
-			local parts = {}
-			for _, span in ipairs(props.spans) do
-				table.insert(parts, type(span) == "string" and span or span.t or span.text or "")
-			end
-			text = table.concat(parts)
+local function node_passage(node)
+	if not node or not node.id or (node.k ~= "text" and node.k ~= "md" and node.k ~= "code") then return nil end
+	local props = node.p or {}
+	local text = text_value(props.text)
+	if not text and type(props.spans) == "table" then
+		local parts = {}
+		for _, span in ipairs(props.spans) do
+			table.insert(parts, type(span) == "string" and span or span.t or span.text or "")
 		end
-		if text and text ~= "" then table.insert(passages, {node = node.id, text = text, of = node.k == "md" and "source" or "drawn"}) end
+		text = table.concat(parts)
 	end
-	for _, child in ipairs(node.c or {}) do collect_passages(child, passages) end
+	if not text or text == "" then return nil end
+	return {node = node.id, text = text, of = node.k == "md" and "source" or "drawn"}
 end
 local function passage_offsets(text, quote)
 	local first, last = string.find(text, quote, 1, true)
@@ -2057,24 +2055,87 @@ local function passage_offsets(text, quote)
 	return first - 1, last
 end
 local function audit_pins(cx, pane, event)
-	local ok, tree = pcall(function() return cx.session:surface(pane) end)
-	if not ok or not tree then return end
-	local passages = {}
-	collect_passages(tree.main, passages)
-	for _, pin in ipairs(event.pins) do
-		for i = #passages, 1, -1 do
-			local passage = passages[i]
+	local ok, tree = pcall(function() return cx.session:surface(pane, {depth = 1, nodes = 5000, max_chars = 64000}) end)
+	if not ok or not tree or not tree.main then return end
+	local remaining = {}
+	for i, pin in ipairs(event.pins) do remaining[i] = pin end
+	local surface_id = tree.surface and tree.surface.id
+	local budget = {calls = 24}
+	local function fetch(id, opts)
+		local sub_ok, sub = pcall(function() return cx.session:surface(pane, opts or {root = id, nodes = 5000, max_chars = 64000}) end)
+		return sub_ok and sub and sub.main or nil
+	end
+	local function probe(id)
+		return fetch(id, {root = id, depth = 0, nodes = 1}) ~= nil
+	end
+	local function scan(node)
+		if not node or not next(remaining) then return end
+		if node ~= tree.main and node.more and node.id and budget.calls > 0 then
+			budget.calls -= 1
+			node = fetch(node.id) or node
+		end
+		local children = node.c
+		if children then
+			for i = #children, 1, -1 do
+				scan(children[i])
+				if not next(remaining) then return end
+			end
+		end
+		local passage = node_passage(node)
+		if not passage then return end
+		for idx, pin in pairs(remaining) do
 			local from, to = passage_offsets(passage.text, pin.quote)
 			if from then
+				remaining[idx] = nil
 				apply_pin(cx, pane, {
 					id = pin.id, kind = "audit", quote = pin.quote, note = pin.note, workerName = event.workerName,
-					surface = tree.surface.id, ranges = {{node = passage.node, from = from, to = to, of = passage.of}},
+					surface = surface_id, ranges = {{node = passage.node, from = from, to = to, of = passage.of}},
 					badge = pin.badge, title = pin.note, look = pin.look or "underline", tone = pin.tone or "warning",
 				})
-				break
 			end
 		end
 	end
+	local children = tree.main.c
+	local last = children and children[#children]
+	if tree.main.more and last and last.id then
+		local prefix, raw = string.match(last.id, "^(.-)(%d+)")
+		local base = raw and tonumber(raw)
+		if prefix and base then
+			local function has_epoch(n)
+				return probe(prefix .. tostring(n)) or probe(prefix .. tostring(n) .. "-1")
+			end
+			local lo, step = base, 1
+			while step <= 65536 and has_epoch(lo + step) do lo += step; step *= 2 end
+			local hi = lo + step
+			while lo + 1 < hi do
+				local mid = math.floor((lo + hi) / 2)
+				if has_epoch(mid) then lo = mid else hi = mid end
+			end
+			for epoch = lo, math.max(base, lo - 24), -1 do
+				if not next(remaining) or budget.calls <= 0 then break end
+				local root_id = prefix .. tostring(epoch)
+				if probe(root_id .. "-1") then
+					local slo, sstep = 1, 1
+					while sstep <= 512 and probe(root_id .. "-" .. tostring(slo + sstep)) do slo += sstep; sstep *= 2 end
+					local shi = slo + sstep
+					while slo + 1 < shi do
+						local smid = math.floor((slo + shi) / 2)
+						if probe(root_id .. "-" .. tostring(smid)) then slo = smid else shi = smid end
+					end
+					for seq = slo, math.max(1, slo - 8), -1 do
+						if not next(remaining) or budget.calls <= 0 then break end
+						budget.calls -= 1
+						scan(fetch(root_id .. "-" .. tostring(seq)))
+					end
+				end
+				if next(remaining) and budget.calls > 0 then
+					budget.calls -= 1
+					scan(fetch(root_id))
+				end
+			end
+		end
+	end
+	if next(remaining) then scan(tree.main) end
 end
 tern.on("annotation", function(ev, cx)
 	if ev.act ~= "click" then return false end

@@ -17,7 +17,12 @@ cx = {
 		panes = function() return {} end,
 		pane = function() return {} end,
 		selection = function() return selection end,
-		surface = function() return surface end,
+		surface = function(_, _, opts)
+			if opts and opts.root and type(surface) == "table" and surface.roots then
+				return {surface = surface.surface, main = surface.roots[opts.root]}
+			end
+			return surface
+		end,
 		annotate = function(_, pane, spec)
 			assert(pane == 1 and #spec.ranges > 0 and #spec.ranges <= 16)
 			renders += 1
@@ -193,4 +198,27 @@ assert(not click("one", "Clear pin"))
 handle(event, cx)
 events.unload({}, cx)
 assert(not next(notes))
+surface = {
+	surface = {id = "chat"},
+	main = {id = "root", k = "col", c = {
+		{id = "turn-old", k = "col", more = 10},
+		{id = "turn-new", k = "col", more = 4},
+	}},
+	roots = {
+		["turn-new"] = {id = "turn-new", k = "col", c = {{id = "latest-md", k = "md", p = {text = "Deep recent quote"}}}},
+	},
+}
+handle({type = "annotations", pane = "1", windowKey = "win", pins = {{id = "deep", badge = "Deep", note = "Found", quote = "Deep recent quote"}}}, cx)
+assert(notes.deep and notes.deep.ranges[1].node == "latest-md" and notes.deep.ranges[1].from == 0 and notes.deep.ranges[1].to == 17)
+surface = {
+	surface = {id = "acp"},
+	main = {id = "main", k = "col", more = 1500, c = {{id = "main.e581-5", k = "col", more = 3}}},
+	roots = {
+		["main.e582"] = {id = "main.e582", k = "col", c = {}},
+		["main.e583"] = {id = "main.e583", k = "col", c = {}},
+		["main.e584"] = {id = "main.e584", k = "col", c = {{id = "tail-md", k = "md", p = {text = "Past five thousand children"}}}},
+	},
+}
+handle({type = "annotations", pane = "1", windowKey = "win", pins = {{id = "tail", badge = "Tail", note = "Reached", quote = "Past five thousand children"}}}, cx)
+assert(notes.tail and notes.tail.ranges[1].node == "tail-md" and notes.tail.ranges[1].from == 0 and notes.tail.ranges[1].to == 27)
 `))
