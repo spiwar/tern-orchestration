@@ -2060,7 +2060,7 @@ local function audit_pins(cx, pane, event)
 	local remaining = {}
 	for i, pin in ipairs(event.pins) do remaining[i] = pin end
 	local surface_id = tree.surface and tree.surface.id
-	local budget = {calls = 24}
+	local budget = {calls = 48}
 	local function fetch(id, opts)
 		local sub_ok, sub = pcall(function() return cx.session:surface(pane, opts or {root = id, nodes = 5000, max_chars = 64000}) end)
 		return sub_ok and sub and sub.main or nil
@@ -2102,7 +2102,8 @@ local function audit_pins(cx, pane, event)
 		local base = raw and tonumber(raw)
 		if prefix and base then
 			local function has_epoch(n)
-				return probe(prefix .. tostring(n)) or probe(prefix .. tostring(n) .. "-1")
+				local id = prefix .. tostring(n)
+				return probe(id) or probe(id .. "-0") or probe(id .. "-1")
 			end
 			local lo, step = base, 1
 			while step <= 65536 and has_epoch(lo + step) do lo += step; step *= 2 end
@@ -2114,21 +2115,26 @@ local function audit_pins(cx, pane, event)
 			for epoch = lo, math.max(base, lo - 24), -1 do
 				if not next(remaining) or budget.calls <= 0 then break end
 				local root_id = prefix .. tostring(epoch)
-				if probe(root_id .. "-1") then
-					local slo, sstep = 1, 1
-					while sstep <= 512 and probe(root_id .. "-" .. tostring(slo + sstep)) do slo += sstep; sstep *= 2 end
-					local shi = slo + sstep
-					while slo + 1 < shi do
-						local smid = math.floor((slo + shi) / 2)
-						if probe(root_id .. "-" .. tostring(smid)) then slo = smid else shi = smid end
-					end
-					for seq = slo, math.max(1, slo - 8), -1 do
-						if not next(remaining) or budget.calls <= 0 then break end
-						budget.calls -= 1
-						scan(fetch(root_id .. "-" .. tostring(seq)))
+				local hits = {}
+				if probe(root_id .. "-0") or probe(root_id .. "-1") then
+					local misses = 0
+					for seq = 0, 512 do
+						local id = root_id .. "-" .. tostring(seq)
+						if probe(id) then
+							table.insert(hits, id)
+							misses = 0
+						else
+							misses += 1
+							if misses >= 32 then break end
+						end
 					end
 				end
-				if next(remaining) and budget.calls > 0 then
+				for i = #hits, 1, -1 do
+					if not next(remaining) or budget.calls <= 0 then break end
+					budget.calls -= 1
+					scan(fetch(hits[i]))
+				end
+				if next(remaining) and budget.calls > 0 and probe(root_id) then
 					budget.calls -= 1
 					scan(fetch(root_id))
 				end

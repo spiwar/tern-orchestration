@@ -215,8 +215,10 @@ surface = {
 	main = {id = "main", k = "col", more = 1500, c = {{id = "main.e581-5", k = "col", more = 3}}},
 	roots = {
 		["main.e582"] = {id = "main.e582", k = "col", c = {}},
-		["main.e583"] = {id = "main.e583", k = "col", c = {}},
-		["main.e584"] = {id = "main.e584", k = "col", c = {{id = "tail-md", k = "md", p = {text = "Past five thousand children"}}}},
+		["main.e583-0"] = {id = "main.e583-0", k = "col", c = {}},
+		["main.e583-3"] = {id = "main.e583-3", k = "col", c = {}},
+		["main.e583-19"] = {id = "main.e583-19", k = "col", c = {{id = "tail-md", k = "md", p = {text = "Past five thousand children"}}}},
+		["main.e584"] = {id = "main.e584", k = "col", c = {{id = "user-md", k = "md", p = {text = "what?"}}}},
 	},
 }
 handle({type = "annotations", pane = "1", windowKey = "win", pins = {{id = "tail", badge = "Tail", note = "Reached", quote = "Past five thousand children"}}}, cx)
