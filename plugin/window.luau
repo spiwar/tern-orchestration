@@ -710,12 +710,17 @@ local function worker_scope(cx)
 	return scope
 end
 local function empty_widget()
-	return {attached = {}, detached = {}, recent = {}, groups = {}, entries = {}, active = 0, interrupted = 0}
+	return {
+		attached = {}, detached = {}, recent = {}, groups = {}, entries = {}, active = 0, interrupted = 0,
+		waiting = {}, recoveries = {}, unattended = {}, attached_count = 0, detached_count = 0,
+	}
 end
 local widget = empty_widget()
+local activity_samples = {}
+local widget_tab = "live"
 local widget_page = 1
 local widget_detail
-local page_size = 27
+local page_size = 24
 local function action(id, label)
 	return {id = id, label = label}
 end
@@ -838,8 +843,42 @@ end
 local function css_escape(text)
 	return (string.gsub(text, '[\\"\r\n]', function(ch) return "\\" .. ch end))
 end
+local function attention_count()
+	return #widget.waiting + #widget.recoveries + #widget.unattended
+end
 local function widget_pages()
-	return math.max(1, math.ceil((#widget.attached + #widget.detached) / page_size))
+	if widget_tab == "recent" then return 1 end
+	local count = widget_tab == "attention" and attention_count() or (#widget.attached + #widget.detached)
+	return math.max(1, math.ceil(count / page_size))
+end
+local function sample_activity(view)
+	local last = activity_samples[#activity_samples]
+	local count = view.active + view.interrupted
+	if last and view.received - last.at < 3000 and last.count == count and last.active == view.active
+		and last.warn == view.warn and last.done == #view.recent then return end
+	if #activity_samples == 20 then table.remove(activity_samples, 1) end
+	table.insert(activity_samples, {
+		at = view.received, count = count, active = view.active, warn = view.warn, done = #view.recent,
+	})
+end
+local function activity_peak()
+	local peak = widget.active + widget.interrupted
+	for _, sample in ipairs(activity_samples) do peak = math.max(peak, sample.count) end
+	return peak
+end
+local function worker_meter(w)
+	for _, text in ipairs({w.doing or "", w.summary or ""}) do
+		local padded = " " .. text
+		for a, b, tail in string.gmatch(padded, "[^%d.%-/](%d+)%s*/%s*(%d+)([./]?%d?)") do
+			local current, total = tonumber(a), tonumber(b)
+			if #tail <= 1 and total > 0 and current <= total then return current / total end
+		end
+		for percent in string.gmatch(padded, "[^%d%.%-](%d+)%%") do
+			local value = tonumber(percent)
+			if value <= 100 then return value / 100 end
+		end
+	end
+	return nil
 end
 local sync_widget_card_css
 local function refresh_widget_ui()
@@ -889,6 +928,10 @@ local function set_widget(x, cx)
 			label = concise(name, 22),
 			text = model_short,
 		}
+		if not history and not w.interrupted then
+			row.meter = worker_meter(w)
+			if row.meter then row.tone = w.waiting and "warn" or w.status == "failed" and "error" or "accent" end
+		end
 		local entry = {
 			row = row, worker = w, owner = owner, name = name, interrupted = w.interrupted,
 			history = history, status = status, harness_icon = harness_icon,
@@ -900,7 +943,7 @@ local function set_widget(x, cx)
 	local function add_group(key, owner, pane, key_window)
 		local group = view.groups[key]
 		if group then return group end
-		group = {key = key, workers = {}, pane = pane, windowKey = key_window, owner = owner}
+		group = {key = key, workers = {}, active = 0, pane = pane, windowKey = key_window, owner = owner}
 		view.groups[key] = group
 		table.insert(groups, group)
 		return group
@@ -967,8 +1010,16 @@ local function set_widget(x, cx)
 			local pane, key = pane_key(w.pane), w.windowKey or window_key
 			group = add_group(w.coordinatorId or legacy_key(pane, key), owners[w.coordinatorId], pane, key)
 		end
-		table.insert(group.workers, worker_row(w, false))
-		if w.interrupted then view.interrupted += 1 else view.active += 1 end
+		local entry = worker_row(w, false)
+		table.insert(group.workers, entry)
+		if w.waiting then table.insert(view.waiting, entry)
+		elseif w.interrupted then table.insert(view.recoveries, entry) end
+		if w.interrupted then
+			view.interrupted += 1
+		else
+			view.active += 1
+			group.active += 1
+		end
 		if w.waiting or w.interrupted then view.warn = true end
 	end
 	for _, w in ipairs(x.workers or {}) do
@@ -1004,6 +1055,12 @@ local function set_widget(x, cx)
 		group.model_label = model_label and concise(model_label, 20) or nil
 		group.model_icon = model_icon
 		group.detached = detached
+		if detached then
+			view.detached_count += 1
+			if owner.unreadCount > 0 or #group.workers == 0 then table.insert(view.unattended, group) end
+		else
+			view.attached_count += 1
+		end
 		view.entries[id] = group
 		local section = detached and view.detached or view.attached
 		group.first = #section + 1
@@ -1017,6 +1074,7 @@ local function set_widget(x, cx)
 	for id in pairs(known_coordinators) do
 		if not owners[id] then known_coordinators[id] = nil end
 	end
+	sample_activity(view)
 	widget = view
 	widget_page = math.min(widget_page, widget_pages())
 	if widget_detail and not view.entries[widget_detail.id] then widget_detail = nil end
@@ -1069,6 +1127,65 @@ end
 local function panel_link()
 	return {id = "panel", text = "", actions = {action("open_panel", "Open Workers panel")}}
 end
+local function format_duration(ms)
+	local seconds = math.floor(((ms or 0) + 500) / 1000)
+	if seconds < 60 then return tostring(seconds) .. "s" end
+	if seconds < 3600 then return string.format("%dm %02ds", math.floor(seconds / 60), seconds % 60) end
+	return string.format("%dh %02dm", math.floor(seconds / 3600), math.floor(seconds / 60) % 60)
+end
+local function widget_chart()
+	if widget_tab == "live" and #activity_samples >= 2 then
+		local peak = activity_peak()
+		if peak == 0 then return nil end
+		local bars = {}
+		for _, sample in ipairs(activity_samples) do
+			table.insert(bars, {
+				value = sample.count, tone = sample.warn and "warn" or sample.active > 0 and "accent" or "ok",
+				title = tostring(sample.active) .. " live" .. (sample.warn and " · attention" or ""),
+			})
+		end
+		return {id = "activity_chart", label = "Fleet activity", text = "peak " .. tostring(peak), tone = "muted",
+			chart = {kind = "bars", series = bars, min = 0, max = peak}}
+	elseif widget_tab == "recent" and #widget.recent >= 2 then
+		local bars = {}
+		for i = math.min(10, #widget.recent), 1, -1 do
+			local entry = widget.recent[i]
+			local w, name = entry.worker, concise(entry.name, 180)
+			table.insert(bars, {
+				value = math.max(1, math.floor(((w.elapsedMs or 0) + 500) / 1000)),
+				label = name, title = name .. " · " .. format_duration(w.elapsedMs),
+				tone = w.status == "failed" and "error" or w.status == "done" and "ok" or "muted",
+			})
+		end
+		return {id = "recent_chart", label = "Recent durations", text = tostring(#widget.recent) .. " settled", tone = "muted",
+			chart = {kind = "bars", series = bars, min = 0}}
+	end
+	return nil
+end
+local function card_actions(entry, binding)
+	if entry.history then return {action("details", "Details")} end
+	local actions = entry_actions(entry, binding)
+	if entry.worker and not entry.interrupted then
+		local go = action("inspect", "Go to")
+		if widget_tab == "attention" then return {action("review", "Review"), go} end
+		return {go}
+	end
+	if widget_tab == "attention" and entry.detached then
+		local choices = {}
+		for _, choice in ipairs(actions) do
+			if choice.id ~= "inspect" and choice.id ~= "lineage" then table.insert(choices, choice) end
+		end
+		if #choices > 0 then return choices end
+	end
+	if #actions > 2 and entry.interrupted then table.remove(actions, 1) end
+	while #actions > 2 do table.remove(actions) end
+	if widget_tab == "attention" and entry.interrupted then
+		for _, choice in ipairs(actions) do
+			if choice.id == "dismiss" then choice.label = "Stop" end
+		end
+	end
+	return actions
+end
 local function widget_card_layout(focused)
 	if widget_detail and focused == widget_detail.pane then
 		local meta = {}
@@ -1087,15 +1204,20 @@ local function widget_card_layout(focused)
 		table.insert(rows, row)
 		table.insert(meta, info or {kind = "other"})
 	end
+	local function tab(id, name, count)
+		local label = count > 0 and (name .. " (" .. tostring(count) .. ")") or name
+		return {id = id, label = label, selected = widget_tab == id}
+	end
+	push({id = "tabs", tabs = true, actions = {
+		tab("live", "Live", widget.active),
+		tab("attention", "Attention", attention_count()),
+		tab("recent", "Recent", #widget.recent),
+	}}, {kind = "tabs"})
+	local chart = widget_chart()
+	if chart then push(chart, {kind = "chart"}) end
 	local function append(entry)
 		local row = table.clone(entry.row)
-		local actions = entry_actions(entry, binding)
-		if entry.worker and not entry.interrupted then
-			actions = {action("inspect", "Go to")}
-		elseif #actions > 2 then
-			if entry.interrupted then table.remove(actions, 1) end
-			while #actions > 2 do table.remove(actions) end
-		end
+		local actions = card_actions(entry, binding)
 		if #actions > 0 then row.actions = actions else row.actions = nil end
 		if entry.worker then
 			push(row, {
@@ -1129,27 +1251,46 @@ local function widget_card_layout(focused)
 			})
 		end
 	end
-	local function section(entries, first, last)
+	local heading
+	local function section(title, label, entries, first, last)
+		first, last = first or 1, last or #entries
 		if left == 0 or last < first then return end
 		local count = last - first + 1
 		if skip >= count then skip -= count; return end
+		if heading ~= title then
+			heading = title
+			push({heading = true, text = title, label = label, tone = title == "Detached" and "warn" or nil}, {kind = "heading"})
+		end
 		local start = first + skip
 		local finish = math.min(last, start + left - 1)
-		if entries[start].group then append(entries[start].group) end
+		if widget_tab == "live" and entries[start].group then append(entries[start].group) end
 		for i = start, finish do append(entries[i]) end
 		skip, left = 0, left - (finish - start + 1)
 	end
-	local attached = widget.attached
-	if group then
-		section(attached, group.first, group.last)
-		section(attached, 1, group.first - 1)
-		section(attached, group.last + 1, #attached)
+	if widget_tab == "recent" then
+		section("Recent tasks", tostring(#widget.recent) .. " settled", widget.recent, 1, math.min(8, #widget.recent))
+		if #widget.recent == 0 then push({id = "no_recent", label = "No recent tasks", text = "", tone = "muted"}) end
+	elseif widget_tab == "attention" then
+		section("Needs input", tostring(#widget.waiting), widget.waiting)
+		section("Interrupted", tostring(#widget.recoveries), widget.recoveries)
+		section("Detached", tostring(#widget.unattended), widget.unattended)
+		if attention_count() == 0 then
+			push({id = "all_clear", label = "All clear", text = "No waiting, interrupted, or detached work", tone = "ok"})
+		end
 	else
-		section(attached, 1, #attached)
-	end
-	section(widget.detached, 1, #widget.detached)
-	if #widget.attached == 0 and #widget.detached == 0 then
-		push({id = "empty", label = "No active agents", text = "", tone = "muted"}, {kind = "other"})
+		local attached = widget.attached
+		if group then
+			local others = tostring(widget.attached_count - 1)
+			section("Current tab", tostring(group.active) .. " live", attached, group.first, group.last)
+			section("Other sessions", others, attached, 1, group.first - 1)
+			section("Other sessions", others, attached, group.last + 1, #attached)
+		else
+			section("Other sessions", tostring(widget.attached_count), attached)
+		end
+		section("Detached", tostring(widget.detached_count), widget.detached)
+		if #attached == 0 and #widget.detached == 0 then
+			push({id = "empty", label = "No active agents", text = "", tone = "muted"})
+		end
 	end
 	local pages = widget_pages()
 	if pages > 1 then
@@ -1188,16 +1329,17 @@ sync_widget_card_css = function(focused)
 		end
 	end
 	local model_col_px = math.max(82, math.min(138, math.ceil(max_model_chars * 6.0) + 19))
+	local normal = scope .. " .wgc-plugin-row:not(.wgc-sh):not(.wgc-plugin-tabrow):not(:has(.wgc-plugin-chart))"
 	local rules = {
 		scope .. [[ {
 	width: 472px;
 	max-width: calc(100vw - 32px);
 }]],
-		scope .. [[ .wgc-plugin-row {
+		normal .. [[ {
 	gap: 6px;
 	min-height: 26px;
 }]],
-		scope .. [[ .wgc-acts {
+		normal .. [[ .wgc-acts {
 	flex: none;
 	min-width: 0;
 	display: inline-flex;
@@ -1216,7 +1358,7 @@ sync_widget_card_css = function(focused)
 	for i, info in ipairs(meta) do
 		local row_sel = string.format("%s .wgc-plugin-rows > .wgc-plugin-row:nth-child(%d)", scope, i)
 		if info.kind == "group" then
-			if i > 1 then
+			if i > 1 and meta[i - 1].kind ~= "heading" then
 				table.insert(rules, row_sel .. " { margin-top: 4px; padding-top: 5px; border-top: 1px solid var(--l1); }")
 			end
 			local icon_spec = info.icon and card_icons[info.icon] or nil
@@ -1244,20 +1386,22 @@ sync_widget_card_css = function(focused)
 				table.insert(rules, row_sel .. " .wgc-k { color: var(--t1); font-weight: 550; }")
 			end
 		elseif info.kind == "worker" then
-			table.insert(rules, row_sel .. " { position: relative; padding-left: 22px; }")
+			if widget_tab == "live" then
+				table.insert(rules, row_sel .. " { position: relative; padding-left: 22px; }")
+			end
 			local top_off = info.tree_first and "-3px" or "0"
-			if info.tree_last then
-				local h_expr = info.tree_first and "calc(50% + 3px)" or "50%"
+			if widget_tab == "live" and info.tree_last then
+				local h_expr = info.tree_first and "16px" or "13px"
 				table.insert(rules, string.format(
 					'%s::before { content: ""; position: absolute; left: 7px; top: %s; width: 10px; height: %s; border-left: 1px solid var(--l2, var(--l1)); border-bottom: 1px solid var(--l2, var(--l1)); border-bottom-left-radius: 4px; pointer-events: none; box-sizing: border-box; }',
 					row_sel, top_off, h_expr
 				))
-			else
+			elseif widget_tab == "live" then
 				table.insert(rules, string.format(
 					'%s::before { content: ""; position: absolute; left: 7px; top: %s; bottom: 0; width: 1px; background: var(--l2, var(--l1)); pointer-events: none; }',
 					row_sel, top_off
 				))
-				table.insert(rules, row_sel .. '::after { content: ""; position: absolute; left: 7px; top: 50%; width: 10px; height: 1px; background: var(--l2, var(--l1)); pointer-events: none; }')
+				table.insert(rules, row_sel .. '::after { content: ""; position: absolute; left: 7px; top: 13px; width: 10px; height: 1px; background: var(--l2, var(--l1)); pointer-events: none; }')
 			end
 			local harness_spec = info.harness_icon and card_icons[info.harness_icon] or nil
 			local model_spec = info.model_icon and card_icons[info.model_icon] or nil
@@ -1360,6 +1504,9 @@ end
 local function show_details(entry, scope, data, cx)
 	local id = entry.row.id
 	local rows = {{label = entry.row.label, text = "", tone = "accent"}}
+	if entry.history then
+		table.insert(rows, {label = entry.status, text = format_duration(entry.worker.elapsedMs)})
+	end
 	for _, field in ipairs({"task", "summary"}) do
 		local value = text_value(data[field])
 		if value then table.insert(rows, {label = field == "task" and "Task" or "Summary", text = clip(value)}) end
@@ -1525,7 +1672,18 @@ local function worker_action(ev, cx, scope)
 end
 tern.on("widget_action", function(ev, cx)
 	if ev.widget ~= "worker" then return false end
-	if ev.row == "panel" and ev.act == "open_panel" then
+	if ev.row == "tabs" then
+		if ev.act == "live" or ev.act == "attention" or ev.act == "recent" then
+			widget_tab, widget_page, widget_detail = ev.act, 1, nil
+			refresh_widget_ui()
+		end
+	elseif ev.act == "details" then
+		local entry = widget.entries[ev.row]
+		if entry and entry.history then
+			local w = entry.worker
+			show_details(entry, focus_scope(cx), {task = w.task, summary = w.summary or w.error or w.doing}, cx)
+		end
+	elseif ev.row == "panel" and ev.act == "open_panel" then
 		open_panel(cx)
 	elseif ev.row == "pages" and (ev.act == "prev" or ev.act == "next") then
 		widget_page = math.clamp(math.min(widget_page, widget_pages()) + (ev.act == "prev" and -1 or 1), 1, widget_pages())
@@ -2104,8 +2262,11 @@ tern.css("orch-widgets", [[
 	text-align: left;
 }
 ]])
-tern.chrome.widget("worker", {name = "Workers", description = "Tern orchestration workers", icon = "sparkle", render = function(pane)
+local function render_worker_widget(pane)
 	local active = widget.active
+	local peak = math.max(1, activity_peak())
+	local series = {}
+	for _, sample in ipairs(activity_samples) do table.insert(series, sample.count / peak) end
 	local text, tone = "Workers", "muted"
 	if active > 0 or widget.interrupted > 0 or #widget.detached > 0 then
 		text = active > 0 and (tostring(active) .. " live") or ""
@@ -2119,7 +2280,13 @@ tern.chrome.widget("worker", {name = "Workers", description = "Tern orchestratio
 	return {
 		text = text,
 		tone = tone,
+		value = math.clamp((active + widget.interrupted) / math.max(4, peak), 0, 1),
+		series = series,
 		card = (widget_card_layout(pane_key(pane and pane.pane))),
 	}
-end})
+end
+tern.chrome.widget("worker", {
+	name = "Workers", description = "Tern orchestration workers", icon = "sparkle",
+	styles = {"text", "graph", "ring", "bar"}, render = render_worker_widget,
+})
 tern.on("unload", function() stopped = true end)
