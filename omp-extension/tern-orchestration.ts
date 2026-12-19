@@ -306,6 +306,20 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
   client_request_id:optional(text('Optional idempotency key for safe retries')),
  }), (args,_ctx,request,signal)=>request('/api/sessions/message',args,signal))
 
+ const pinFields={
+  quote:Type.String({description:'Exact passage in the chat',minLength:1,maxLength:400}),
+  badge:Type.String({description:'Short visible label',minLength:1,maxLength:32}),
+  note:Type.String({description:'Review note shown on click',minLength:1,maxLength:600}),
+  id:optional(Type.String({description:'Pin ID to add, update or clear',pattern:'^[A-Za-z0-9_.:-]{1,64}$',minLength:1,maxLength:64})),
+  tone:optional(choice(['error','warning','info','success','accent'],'Badge tone, defaults to warning')),
+  look:optional(choice(['underline','highlight'],'Passage style, defaults to underline')),
+ }
+ register('annotate_chat','Annotate chat','Add review pins to this chat using quote, badge and note or a pins array. Use action clear with an id to remove one pin or omit id to clear all.',object({
+  action:optional(choice(['add','clear'],'Add or clear pins')),
+  pins:optional(Type.Array(object(pinFields),{minItems:1,maxItems:8})),
+  ...pinFields,quote:optional(pinFields.quote),badge:optional(pinFields.badge),note:optional(pinFields.note),
+ }), (args,_ctx,request,signal)=>request('/api/annotations',args,signal))
+
  const delivered=new Set<string>()
  let workers:Worker[]=[]
 

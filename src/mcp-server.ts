@@ -3,14 +3,25 @@ import {join} from 'node:path'
 import {homedir} from 'node:os'
 import {visualGuidance} from './visual-guidance'
 import {WIDGET_KINDS} from './artifacts'
+import {pinIdPattern,pinLooks,pinTones} from './annotations'
 export interface McpEnv{TERN_ORCH_BROKER?:string;TERN_ORCH_URL?:string;TERN_ORCH_DISPATCH_TOKEN?:string;TERN_ORCH_WORKER_ID?:string;TERN_ORCH_DISPATCH_ID?:string;TERN_ORCH_CONNECTION?:string;TERN_ORCH_GENERATION?:string;TERN_PANE?:string;TERN_WINDOW_PANE?:string;TERN_WINDOW_KEY?:string;[k:string]:any}
 const workerTools=['report_done','ask_coordinator','report_progress']
-const coordTools=['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','answer_worker','stop_worker','handoff_session','read_handoff','render_widget','message_session']
+const coordTools=['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','answer_worker','stop_worker','handoff_session','read_handoff','render_widget','message_session','annotate_chat']
 export function roleFor(env:McpEnv=process.env){return env.TERN_ORCH_WORKER_ID?'worker':'coordinator'}
 function obj(properties:any={},required:string[]=[]){return{type:'object',properties,required,additionalProperties:false}}
 const str=(description:string,extra:any={})=>({type:'string',description,...extra})
 const bool=(description:string)=>({type:'boolean',description})
+const pinFields={
+ quote:str('Exact passage in the chat',{minLength:1,maxLength:400}),
+ badge:str('Short visible label',{minLength:1,maxLength:32}),
+ note:str('Review note shown on click',{minLength:1,maxLength:600}),
+ id:str('Pin ID to add, update or clear',{pattern:pinIdPattern.source,minLength:1,maxLength:64}),
+ tone:{type:'string',enum:pinTones,default:'warning'},
+ look:{type:'string',enum:pinLooks,default:'underline'},
+}
+const pins={type:'array',minItems:1,maxItems:8,items:obj(pinFields,['quote','badge','note']),description:'Pin review notes to exact quotes in the coordinator chat.'}
 export const schemas:Record<string,any>={
+ annotate_chat:obj({action:{type:'string',enum:['add','clear'],default:'add'},pins,...pinFields}),
  render_widget:obj({
   kind:{type:'string',enum:WIDGET_KINDS},
   title:str('Short widget title',{minLength:1,maxLength:200}),
@@ -20,7 +31,7 @@ export const schemas:Record<string,any>={
   html:str('For html, supply self-contained HTML/CSS/JS using Tern theme variables. Use window.ternWidget.send(event, data) for feedback.'),
   spec:{type:'object',description:'Native spec: chart {kind: bars|spark|line|area|donut with series, scatter with points, heatmap with cells}, table {cols, rows}, stats {items}, carousel {slides}, doc {text}, media {path}, or TSP view {k, p, c}.'},
  },['kind','title']),
- report_done:obj({outcome:{type:'string',enum:['done','succeeded','failed','stopped'],description:'Terminal outcome for the active dispatch. succeeded is an alias for done.'},subject:str('Short outcome subject'),summary:str('Result summary in 3–5 sentences and at most 800 characters'),files_modified:{type:'array',items:{type:'string'},description:'Files modified'},report_path:str('Optional full report path'),dispatch_id:str('Current dispatch ID from the task prompt. Pass it explicitly for follow-ups.')},['outcome','subject','summary']),
+ report_done:obj({annotations:pins,outcome:{type:'string',enum:['done','succeeded','failed','stopped'],description:'Terminal outcome for the active dispatch. succeeded is an alias for done.'},subject:str('Short outcome subject'),summary:str('Result summary in 3–5 sentences and at most 800 characters'),files_modified:{type:'array',items:{type:'string'},description:'Files modified'},report_path:str('Optional full report path'),dispatch_id:str('Current dispatch ID from the task prompt. Pass it explicitly for follow-ups.')},['outcome','subject','summary']),
  ask_coordinator:obj({question:str('Question that blocks this worker until the coordinator answers'),options:{type:'array',items:{type:'string'},description:'Optional answer choices'},dispatch_id:str('Optional dispatch id')},['question']),
  report_progress:obj({text:str('Brief progress update'),dispatch_id:str('Optional dispatch id')},['text']),
  list_agents:obj({refresh:bool('Probe ready ACP agents for their current models and efforts'),agent:str('Optional ACP agent ID to list or probe, including model variants'),offset:{type:'integer',minimum:0,description:'Continue with next_offset using the same agent filter.'}}),
@@ -40,6 +51,7 @@ export const schemas:Record<string,any>={
  },['message']),
 }
 const descriptions:Record<string,string>={
+ annotate_chat:'Add review pins to this chat using quote, badge and note or a pins array. Use action clear with an id to remove one pin or omit id to clear all.',
  render_widget:'Show an interactive HTML widget or native Tern visualization inline or beside this chat.',
  list_agents:'List external Tern ACP agents, their models and efforts, this conversation’s workers, and other live peer sessions. Filter by agent for its full catalog. Continue with next_offset. If catalog_status is refreshing, read again without refresh.',
  delegate_task:'Delegate asynchronously to an external Tern ACP agent and return immediately so the user can keep chatting. Completions wake this chat automatically. Prefer native subagents when available, unless the user asks for a specific external agent or provider, a model not offered natively, or Tern orchestration.',
@@ -123,6 +135,7 @@ export async function callTool(name:string,args:any,env:McpEnv=process.env){
   return api(env,`/api/handoffs/${encodeURIComponent(args.handoff_id)}/read?${query}`,{},'GET')
  }
  if(name==='message_session')return api(env,'/api/sessions/message',args)
+ if(name==='annotate_chat')return api(env,'/api/annotations',args)
 }
 function result(x:any,compact=false){return{content:[{type:'text',text:typeof x==='string'?x:JSON.stringify(x,null,compact?0:2)}]}}
 export async function serveMcp(env:McpEnv=process.env){

@@ -843,13 +843,9 @@ end
 local function css_escape(text)
 	return (string.gsub(text, '[\\"\r\n]', function(ch) return "\\" .. ch end))
 end
-local function attention_count()
-	return #widget.waiting + #widget.recoveries + #widget.unattended
-end
 local function widget_pages()
 	if widget_tab == "recent" then return 1 end
-	local count = widget_tab == "attention" and attention_count() or (#widget.attached + #widget.detached)
-	return math.max(1, math.ceil(count / page_size))
+	return math.max(1, math.ceil((#widget.attached + #widget.detached) / page_size))
 end
 local function sample_activity(view)
 	local last = activity_samples[#activity_samples]
@@ -1133,57 +1129,16 @@ local function format_duration(ms)
 	if seconds < 3600 then return string.format("%dm %02ds", math.floor(seconds / 60), seconds % 60) end
 	return string.format("%dh %02dm", math.floor(seconds / 3600), math.floor(seconds / 60) % 60)
 end
-local function widget_chart()
-	if widget_tab == "live" and #activity_samples >= 2 then
-		local peak = activity_peak()
-		if peak == 0 then return nil end
-		local bars = {}
-		for _, sample in ipairs(activity_samples) do
-			table.insert(bars, {
-				value = sample.count, tone = sample.warn and "warn" or sample.active > 0 and "accent" or "ok",
-				title = tostring(sample.active) .. " live" .. (sample.warn and " · attention" or ""),
-			})
-		end
-		return {id = "activity_chart", label = "Fleet activity", text = "peak " .. tostring(peak), tone = "muted",
-			chart = {kind = "bars", series = bars, min = 0, max = peak}}
-	elseif widget_tab == "recent" and #widget.recent >= 2 then
-		local bars = {}
-		for i = math.min(10, #widget.recent), 1, -1 do
-			local entry = widget.recent[i]
-			local w, name = entry.worker, concise(entry.name, 180)
-			table.insert(bars, {
-				value = math.max(1, math.floor(((w.elapsedMs or 0) + 500) / 1000)),
-				label = name, title = name .. " · " .. format_duration(w.elapsedMs),
-				tone = w.status == "failed" and "error" or w.status == "done" and "ok" or "muted",
-			})
-		end
-		return {id = "recent_chart", label = "Recent durations", text = tostring(#widget.recent) .. " settled", tone = "muted",
-			chart = {kind = "bars", series = bars, min = 0}}
-	end
-	return nil
-end
 local function card_actions(entry, binding)
 	if entry.history then return {action("details", "Details")} end
 	local actions = entry_actions(entry, binding)
 	if entry.worker and not entry.interrupted then
 		local go = action("inspect", "Go to")
-		if widget_tab == "attention" then return {action("review", "Review"), go} end
+		if entry.worker.waiting then return {action("review", "Review"), go} end
 		return {go}
-	end
-	if widget_tab == "attention" and entry.detached then
-		local choices = {}
-		for _, choice in ipairs(actions) do
-			if choice.id ~= "inspect" and choice.id ~= "lineage" then table.insert(choices, choice) end
-		end
-		if #choices > 0 then return choices end
 	end
 	if #actions > 2 and entry.interrupted then table.remove(actions, 1) end
 	while #actions > 2 do table.remove(actions) end
-	if widget_tab == "attention" and entry.interrupted then
-		for _, choice in ipairs(actions) do
-			if choice.id == "dismiss" then choice.label = "Stop" end
-		end
-	end
 	return actions
 end
 local function widget_card_layout(focused)
@@ -1210,11 +1165,8 @@ local function widget_card_layout(focused)
 	end
 	push({id = "tabs", tabs = true, actions = {
 		tab("live", "Live", widget.active),
-		tab("attention", "Attention", attention_count()),
 		tab("recent", "Recent", #widget.recent),
 	}}, {kind = "tabs"})
-	local chart = widget_chart()
-	if chart then push(chart, {kind = "chart"}) end
 	local function append(entry)
 		local row = table.clone(entry.row)
 		local actions = card_actions(entry, binding)
@@ -1270,13 +1222,6 @@ local function widget_card_layout(focused)
 	if widget_tab == "recent" then
 		section("Recent tasks", tostring(#widget.recent) .. " settled", widget.recent, 1, math.min(8, #widget.recent))
 		if #widget.recent == 0 then push({id = "no_recent", label = "No recent tasks", text = "", tone = "muted"}) end
-	elseif widget_tab == "attention" then
-		section("Needs input", tostring(#widget.waiting), widget.waiting)
-		section("Interrupted", tostring(#widget.recoveries), widget.recoveries)
-		section("Detached", tostring(#widget.unattended), widget.unattended)
-		if attention_count() == 0 then
-			push({id = "all_clear", label = "All clear", text = "No waiting, interrupted, or detached work", tone = "ok"})
-		end
 	else
 		local attached = widget.attached
 		if group then
@@ -1675,7 +1620,7 @@ end
 tern.on("widget_action", function(ev, cx)
 	if ev.widget ~= "worker" then return false end
 	if ev.row == "tabs" then
-		if ev.act == "live" or ev.act == "attention" or ev.act == "recent" then
+		if ev.act == "live" or ev.act == "recent" then
 			widget_tab, widget_page, widget_detail = ev.act, 1, nil
 			refresh_widget_ui()
 		end
@@ -1914,6 +1859,244 @@ local function notify_workers(x, cx)
 	end
 	seen_workers = current
 end
+local chat_pins = {}
+local function pin_ranges(ranges)
+	local result = {}
+	for _, r in ipairs(ranges or {}) do
+		if #result == 16 then break end
+		table.insert(result, {node = r.node, from = r.from, to = r.to, of = r.of})
+	end
+	return result
+end
+local function apply_pin(cx, pane, pin)
+	if #pin.ranges == 0 then return end
+	local key = pane_key(pane)
+	local spec = {
+		id = pin.id, ranges = pin.ranges, surface = pin.surface, look = pin.look, tone = pin.tone,
+		badge = concise(pin.badge, 32), title = concise(pin.title, 200),
+	}
+	local previous = pin.rendered
+	if previous and previous.look == spec.look and previous.tone == spec.tone
+		and previous.badge == spec.badge and previous.title == spec.title then return end
+	local ok, applied = pcall(function() return cx.session:annotate(pane, spec) end)
+	if not ok or not applied then return end
+	pin.rendered = spec
+	chat_pins[key] = chat_pins[key] or {}
+	chat_pins[key][pin.id] = pin
+end
+local function clear_pin(cx, pane, id)
+	local key = pane_key(pane)
+	pcall(function() cx.session:unannotate(pane, id) end)
+	if id and chat_pins[key] then
+		chat_pins[key][id] = nil
+		if next(chat_pins[key]) then return end
+	end
+	chat_pins[key] = nil
+end
+local worker_badges = {
+	running = {"→ ", "running", "accent"},
+	waiting = {"! ", "input", "warning"},
+	interrupted = {"! ", "paused", "warning"},
+	done = {"✓ ", "done", "success"},
+	failed = {"✕ ", "failed", "error"},
+	stopped = {"■ ", "stopped", "muted"},
+}
+local function stamp_worker(cx, pane, pin, entry)
+	local w = entry and entry.worker
+	local status = w and (w.interrupted and "interrupted" or w.waiting and "waiting" or w.status) or "running"
+	if status == "queued" then status = "running" end
+	local style = worker_badges[status]
+	if not style then return end
+	pin.status, pin.row = status, entry and entry.row.id
+	pin.summary = w and (w.summary or w.error)
+	pin.look = status == "running" and "highlight" or "underline"
+	pin.tone = style[3]
+	pin.badge = style[1] .. concise(pin.workerName, 16) .. " · " .. style[2]
+	pin.title = concise(pin.summary or pin.instruction, 180)
+	apply_pin(cx, pane, pin)
+end
+local function sync_chat_pins(cx)
+	if not cx or not next(chat_pins) then return end
+	local by_worker = {}
+	for _, entry in pairs(widget.entries) do
+		if entry.worker and (not entry.history or not by_worker[entry.worker.id]) then by_worker[entry.worker.id] = entry end
+	end
+	for pane, pins in pairs(chat_pins) do
+		for _, pin in pairs(pins) do
+			if pin.kind == "worker" and by_worker[pin.workerId] then stamp_worker(cx, tonumber(pane), pin, by_worker[pin.workerId]) end
+		end
+	end
+end
+local function passage_selection(cx)
+	local pane = cx.session:focused()
+	local ok, sel = pcall(function() return cx.session:selection(pane) end)
+	if not ok or not sel or not string.find(sel.text, "%S") then
+		cx:toast("info", "Highlight text in a chat first")
+		return
+	end
+	local source = sel.source
+	return {quote = sel.text, surface = source and source.surface, ranges = pin_ranges(source and source.ranges)}
+end
+local function send_passage(cx, passage, peer)
+	if not passage then return end
+	local scope, b = focus_scope(cx), read_broker()
+	if not b or not scope.binding or scope.binding.readOnly then cx:toast("error", "Focus a session you control"); return end
+	local pane = tonumber(scope.pane)
+	local function pick(response, pick_cx)
+		if not focus_unchanged(scope, pick_cx) then return end
+		local data, err = broker_result(response)
+		if not data then pick_cx:toast("error", peer and "Cannot load peers" or "Cannot load agents", err); return end
+		local items = {}
+		if peer then
+			for _, session in ipairs(data.sessions or {}) do
+				if session.id ~= scope.binding.id then
+					table.insert(items, {label = session.name, value = session.id, detail = session.provider .. " · " .. (session.model or session.id)})
+				end
+			end
+			if #items == 0 then pick_cx:toast("info", "No other live peer sessions"); return end
+		else
+			table.insert(items, {label = "Default worker"})
+			for _, agent in ipairs(data.agents or {}) do
+				if agent.ready and agent.source ~= "native" then table.insert(items, {label = agent.name, value = agent.id, icon = agent.icon}) end
+			end
+		end
+		pick_cx:pick({items = items, placeholder = peer and "Send selection to peer tab" or "Delegate selection"}):next(function(choice, _, prompt_cx)
+			if not choice or not focus_unchanged(scope, prompt_cx) then return end
+			prompt_cx:prompt({
+				placeholder = peer and "Optional note or question" or "Optional instruction (Enter to review the passage)",
+				action = peer and "send" or "delegate", value = passage.note,
+			}):next(function(text, _, send_cx)
+				if text == nil or not focus_unchanged(scope, send_cx) then return end
+				local instruction = string.find(text, "%S") and text or passage.note
+				if not peer and not instruction then instruction = "Review the highlighted passage." end
+				local message = (instruction and instruction .. "\n\n" or "") .. "> " .. string.gsub(passage.quote, "\n", "\n> ")
+				local input = peer and {to = choice.value, message = message} or {agent = choice.value, task = message}
+				input.window_key = scope.windowKey
+				broker_request(b, peer and "/api/window/message" or "/api/window/delegate", input, function(result, next_cx)
+					if stopped or not next_cx or not same_binding(scope.binding, local_binding(scope.pane)) then return end
+					local receipt, problem = broker_result(result)
+					if not receipt then next_cx:toast("error", peer and "Cannot send selection" or "Cannot delegate selection", problem); return end
+					local pin = {quote = passage.quote, ranges = passage.ranges, surface = passage.surface}
+					if peer then
+						local name = receipt.to_name or choice.label
+						pin.kind, pin.id = "peer", "ppin:" .. receipt.message_id
+						pin.targetPane, pin.targetId = receipt.to_pane, receipt.to_coordinator_id
+						pin.look, pin.tone, pin.badge = "underline", "info", "↗ " .. concise(name, 26)
+						pin.title = concise(instruction or pin.quote, 180)
+						apply_pin(next_cx, pane, pin)
+						next_cx:toast("success", "Sent selection to " .. name)
+					else
+						pin.kind, pin.id = "worker", "wpin:" .. receipt.worker_id
+						pin.workerId, pin.workerName = receipt.worker_id, receipt.name or receipt.agent
+						pin.instruction = instruction
+						stamp_worker(next_cx, pane, pin)
+						sync_chat_pins(next_cx)
+						next_cx:toast("success", "Delegated selection to " .. pin.workerName)
+					end
+				end, handoff_headers(scope))
+			end)
+		end)
+	end
+	if peer then broker_request(b, "/api/sessions", nil, pick, handoff_headers(scope))
+	else handoff_options(b, scope, nil, pick) end
+end
+tern.command({id = "delegate_selection", title = "Orchestration: Delegate Selection…", icon = "sparkle", run = function(cx)
+	send_passage(cx, passage_selection(cx), false)
+end})
+tern.command({id = "peer_selection", title = "Orchestration: Send Selection to Peer Tab…", icon = "forward", run = function(cx)
+	send_passage(cx, passage_selection(cx), true)
+end})
+tern.command({id = "clear_pins", title = "Orchestration: Clear Chat Passage Pins", icon = "x", run = function(cx)
+	local pane = cx.session:focused()
+	if pane then clear_pin(cx, pane) end
+end})
+local function collect_passages(node, passages)
+	if not node then return end
+	if node.id and (node.k == "text" or node.k == "md" or node.k == "code") then
+		local props = node.p or {}
+		local text = text_value(props.text)
+		if not text and type(props.spans) == "table" then
+			local parts = {}
+			for _, span in ipairs(props.spans) do
+				table.insert(parts, type(span) == "string" and span or span.t or span.text or "")
+			end
+			text = table.concat(parts)
+		end
+		if text and text ~= "" then table.insert(passages, {node = node.id, text = text, of = node.k == "md" and "source" or "drawn"}) end
+	end
+	for _, child in ipairs(node.c or {}) do collect_passages(child, passages) end
+end
+local function passage_offsets(text, quote)
+	local first, last = string.find(text, quote, 1, true)
+	if first then return first - 1, last end
+	if not string.find(text, "\r\n", 1, true) and not string.find(quote, "\r\n", 1, true) then return end
+	first, last = string.find(string.gsub(text, "\r\n", "\n"), string.gsub(quote, "\r\n", "\n"), 1, true)
+	if not first then return end
+	local pos = 1
+	while true do
+		local cr = string.find(text, "\r\n", pos, true)
+		if not cr or cr > last then break end
+		if cr < first then first += 1 end
+		last += 1
+		pos = cr + 2
+	end
+	return first - 1, last
+end
+local function audit_pins(cx, pane, event)
+	local ok, tree = pcall(function() return cx.session:surface(pane) end)
+	if not ok or not tree then return end
+	local passages = {}
+	collect_passages(tree.main, passages)
+	for _, pin in ipairs(event.pins) do
+		for i = #passages, 1, -1 do
+			local passage = passages[i]
+			local from, to = passage_offsets(passage.text, pin.quote)
+			if from then
+				apply_pin(cx, pane, {
+					id = pin.id, kind = "audit", quote = pin.quote, note = pin.note, workerName = event.workerName,
+					surface = tree.surface.id, ranges = {{node = passage.node, from = from, to = to, of = passage.of}},
+					badge = pin.badge, title = pin.note, look = pin.look or "underline", tone = pin.tone or "warning",
+				})
+				break
+			end
+		end
+	end
+end
+tern.on("annotation", function(ev, cx)
+	if ev.act ~= "click" then return false end
+	local key = pane_key(ev.pane)
+	local pin = chat_pins[key] and chat_pins[key][ev.id]
+	if not pin then return false end
+	local scope, items = focus_scope(cx), {}
+	if pin.kind == "worker" then
+		table.insert(items, {label = pin.workerName .. " · " .. pin.status, detail = pin.summary or pin.title})
+		if pin.status == "waiting" then table.insert(items, action("review", "Review / Answer")) end
+		table.insert(items, action("panel", "Open Workers panel"))
+	elseif pin.kind == "peer" then
+		if pin.targetPane then table.insert(items, action("focus", "Focus peer tab")) end
+	else
+		table.insert(items, {label = pin.workerName or "Coordinator", detail = pin.note})
+		table.insert(items, action("fix", "Fix with worker…"))
+	end
+	table.insert(items, action("clear", "Clear pin"))
+	if pin.kind == "audit" then table.insert(items, action("all", "Clear all pins in chat")) end
+	cx:pick({placeholder = pin.badge, items = items}):next(function(choice, _, next_cx)
+		if not choice or not next_cx or stopped or not chat_pins[key] or chat_pins[key][ev.id] ~= pin then return end
+		if choice.id == "clear" then clear_pin(next_cx, ev.pane, ev.id)
+		elseif choice.id == "all" then clear_pin(next_cx, ev.pane)
+		elseif choice.id == "panel" then open_panel(next_cx)
+		elseif scope.pane ~= key or not focus_unchanged(scope, next_cx) then return
+		elseif choice.id == "review" then worker_action({act = "review", row = pin.row}, next_cx, scope)
+		elseif choice.id == "fix" then send_passage(next_cx, pin, false)
+		elseif choice.id == "focus" then
+			local b, owner = read_broker(), bindings[pin.targetPane]
+			if b and owner and owner.id == pin.targetId and not owner.readOnly then
+				go_to(b, scope, next_cx, pin.targetPane, owner.windowKey, owner)
+			else next_cx:toast("info", "Coordinator pane is no longer available") end
+		end
+	end)
+	return true
+end)
 local sync_pane_icons_css
 local function update_snapshot(x, cx)
 	local old = bindings
@@ -1937,6 +2120,7 @@ local function update_snapshot(x, cx)
 		if pending_wakes[pane] then schedule_recheck(pane, 0) end
 	end
 	set_widget(x, cx)
+	sync_chat_pins(cx)
 	if sync_pane_icons_css then sync_pane_icons_css(cx) end
 	notify_workers(x, cx)
 	refresh_panels(cx)
@@ -2019,6 +2203,8 @@ local function handle(line, cx)
 	elseif x.type == "capture_transcript" and cx then capture_transcript(x, cx)
 	elseif x.type == "launch_handoff" and cx then launch_handoff(x, cx)
 	elseif x.type == "open_widget" and cx then open_widget(x, cx)
+	elseif x.type == "annotations" and cx and x.windowKey == window_key and tonumber(x.pane) then audit_pins(cx, tonumber(x.pane), x)
+	elseif x.type == "annotations_clear" and cx and x.windowKey == window_key and tonumber(x.pane) then clear_pin(cx, tonumber(x.pane), x.id)
 	elseif x.type == "status_snapshot" or x.type == "snapshot" then update_snapshot(x, cx) end
 	return true
 end
@@ -2154,6 +2340,7 @@ pcall(tern.on, "notification_action", function(ev, cx)
 end)
 tern.on("pane_closed", function(ev, cx)
 	local pane = pane_key(ev.pane)
+	chat_pins[pane] = nil
 	widget_canvases[pane] = nil
 	widget_browsers[pane] = nil
 	for owner, block in pairs(widget_browsers) do
@@ -2291,4 +2478,7 @@ tern.chrome.widget("worker", {
 	name = "Workers", description = "Tern orchestration workers", icon = "sparkle",
 	styles = {"text", "graph", "ring", "bar"}, render = render_worker_widget,
 })
-tern.on("unload", function() stopped = true end)
+tern.on("unload", function(_, cx)
+	stopped = true
+	for pane in pairs(chat_pins) do clear_pin(cx, tonumber(pane)) end
+end)

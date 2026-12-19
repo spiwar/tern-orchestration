@@ -410,9 +410,8 @@ tern.on("reopen", function(ev)
 end)
 local ui = tern.ui
 local worker_tabs = {
-	{id = "all", label = "All"},
-	{id = "attention", label = "Attention"},
-	{id = "history", label = "History"},
+	{id = "all", label = "Live"},
+	{id = "history", label = "Recent"},
 }
 local worker_states = {
 	Running = {status = "running", tone = "accent"},
@@ -470,7 +469,6 @@ local function worker_view(state, worker)
 end
 local empty_views = {
 	all = {icon = "sparkle", title = "No active workers", text = "Delegate a task from any coordinator chat to run workers in parallel."},
-	attention = {icon = "check", title = "Nothing needs attention", text = "No workers are waiting for input or recovery right now."},
 	history = {icon = "clock", title = "No recent results", text = "Completed workers from recent sessions will appear here."},
 }
 local function worker_panel_view(state)
@@ -500,17 +498,15 @@ local function worker_panel_view(state)
 	end
 	table.insert(main, ui.stats({
 		{label = "Running", value = tostring(data.running), tone = data.running > 0 and "accent" or nil},
-		{label = "Attention", value = tostring(data.attention), tone = data.attention > 0 and "warning" or nil},
 		{label = "Done", value = tostring(data.done), sub = "Recent history"},
 	}))
 	local active_count = 0
 	for _, group in ipairs(data.groups) do active_count += #group.workers end
 	local tabs = {
-		{id = "all", label = "All", badge = active_count > 0 and tostring(active_count) or nil},
-		{id = "attention", label = "Attention", badge = data.attention > 0 and tostring(data.attention) or nil, tone = data.attention > 0 and "warning" or nil},
-		{id = "history", label = "History", badge = #data.recent > 0 and tostring(#data.recent) or nil},
+		{id = "all", label = "Live", badge = active_count > 0 and tostring(active_count) or nil},
+		{id = "history", label = "Recent", badge = #data.recent > 0 and tostring(#data.recent) or nil},
 	}
-	local active = worker_tabs[state.tab].id
+	local active = worker_tabs[state.tab] and worker_tabs[state.tab].id or "all"
 	table.insert(main, ui.node("tabs", {key = "tabs", items = tabs, active = active}))
 	local entries = {}
 	if active == "history" then
@@ -518,30 +514,28 @@ local function worker_panel_view(state)
 	else
 		local group_count = 0
 		for _, group in ipairs(data.groups) do
-			if active == "all" or group.attention then
-				group_count += 1
-				if group_count > 1 then table.insert(entries, ui.rule()) end
-				local label = {ui.span(group.label, "strong")}
-				if group.state ~= "" then table.insert(label, ui.span(" · " .. group.state, "warning")) end
-				local group_lead = {}
-				if group.icon then
-					table.insert(group_lead, ui.node("avatar", {icon = group.icon, text = group.provider or group.label, size = "sm"}))
+			group_count += 1
+			if group_count > 1 then table.insert(entries, ui.rule()) end
+			local label = {ui.span(group.label, "strong")}
+			if group.state ~= "" then table.insert(label, ui.span(" · " .. group.state, "warning")) end
+			local group_lead = {}
+			if group.icon then
+				table.insert(group_lead, ui.node("avatar", {icon = group.icon, text = group.provider or group.label, size = "sm"}))
+			end
+			table.insert(group_lead, ui.text(label))
+			if group.modelLabel then
+				table.insert(group_lead, ui.text(ui.span("·", "muted")))
+				if group.modelIcon then
+					table.insert(group_lead, ui.node("avatar", {icon = group.modelIcon, text = group.modelLabel, size = "sm"}))
 				end
-				table.insert(group_lead, ui.text(label))
-				if group.modelLabel then
-					table.insert(group_lead, ui.text(ui.span("·", "muted")))
-					if group.modelIcon then
-						table.insert(group_lead, ui.node("avatar", {icon = group.modelIcon, text = group.modelLabel, size = "sm"}))
-					end
-					table.insert(group_lead, ui.text(ui.span(group.modelLabel, "muted")))
-				end
-				table.insert(entries, ui.node("row", {key = group.id, role = "orch.panel.group", gap = "sm", justify = "between", align = "center", wrap = true}, {
-					ui.node("row", {gap = "sm", align = "center"}, group_lead),
-					worker_buttons(state, group),
-				}))
-				for _, worker in ipairs(group.workers) do
-					if active == "all" or worker.attention then table.insert(entries, worker_view(state, worker)) end
-				end
+				table.insert(group_lead, ui.text(ui.span(group.modelLabel, "muted")))
+			end
+			table.insert(entries, ui.node("row", {key = group.id, role = "orch.panel.group", gap = "sm", justify = "between", align = "center", wrap = true}, {
+				ui.node("row", {gap = "sm", align = "center"}, group_lead),
+				worker_buttons(state, group),
+			}))
+			for _, worker in ipairs(group.workers) do
+				table.insert(entries, worker_view(state, worker))
 			end
 		end
 	end

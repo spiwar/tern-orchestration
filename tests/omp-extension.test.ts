@@ -186,7 +186,7 @@ test('native tools, receipts, wake acknowledgement, and widget work with a live 
  const {broker,dir}=await setup()
  env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'native-pane',TERN_WINDOW_PANE:'unused-pane',TERN_WINDOW_KEY:'native-window',TERN_ORCH_TSP_WRAPPED:undefined})
  const mock=mockPi(dir)
- expect(mock.tools.size).toBe(11)
+ expect(mock.tools.size).toBe(12)
  expect([...mock.tools.keys()]).toEqual(toolsFor('coordinator').map(tool=>tool.name))
  expect([...mock.tools.values()].every(tool=>tool.loadMode==='essential')).toBe(true)
  mock.start()
@@ -245,6 +245,26 @@ test('native tools, receipts, wake acknowledgement, and widget work with a live 
  await eventually(()=>mock.widgets.at(-1)===undefined)
 })
 
+test('annotate_chat adds and clears pins for the active omp session',async()=>{
+ const {broker,dir}=await setup()
+ const pane='review-pane'
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:pane,TERN_WINDOW_KEY:'window'})
+ const mock=mockPi(dir,{getSessionFile:()=>undefined,getSessionId:()=>'session'})
+ const {properties}=mock.tools.get('annotate_chat').parameters
+ expect(properties.pins).toMatchObject({minItems:1,maxItems:8,optional:true,items:{additionalProperties:false}})
+ expect(properties.quote.optional).toBe(true)
+ expect(properties.pins.items.properties.quote.optional).toBeUndefined()
+ mock.start()
+ await eventually(()=>broker.ompSubs.get(pane)?.size)
+ const events:unknown[]=[]
+ broker.winSubs.set('window',new Set([event=>events.push(event)]))
+ const pin={quote:'review',badge:'Check',note:'Confirm',id:'check'}
+ expect((await mock.call('annotate_chat',{pins:[pin]})).details).toEqual({ok:true,count:1,ids:['check']})
+ expect((await mock.call('annotate_chat',{action:'clear',id:'check'})).details).toEqual({ok:true,cleared:'check'})
+ expect(events).toContainEqual({type:'annotations',pane,windowKey:'window',pins:[{...pin,tone:'warning',look:'underline'}]})
+ expect(events).toContainEqual({type:'annotations_clear',pane,windowKey:'window',id:'check'})
+})
+
 test('render_widget exposes the coordinator schema and creates widgets for the active omp session',async()=>{
  const {broker,dir}=await setup()
  const pane='widget-pane'
@@ -278,7 +298,7 @@ test('wrapped omp sends direct wakes and exposes worker controls without a widge
  await eventually(()=>broker.ompSubs.get('pane')?.size||undefined)
  const delegated=await mock.call('delegate_task',{task:'Review',model:'test-model'})
  const {worker_id,dispatch_id}=delegated.details
- expect(mock.tools.size).toBe(11)
+ expect(mock.tools.size).toBe(12)
  expect(mock.tools.get('delegate_task').renderResult(delegated).render(100)).toEqual([`delegate_task worker_id=${worker_id}`])
  broker.reportDone(worker_id,dispatch_id,{outcome:'done',subject:'Reviewed',summary:'Review complete'})
  const {message,options}=await eventually(()=>mock.messages[0])

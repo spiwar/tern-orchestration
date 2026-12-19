@@ -26,6 +26,7 @@ import {widgetAction,widgetSnapshot} from './worker-widget'
 import {runtimeRetention} from './runtime-retention'
 import {workspaceDirectory} from './workspace'
 import {listPeerSessions,sendPeerMessage} from './peer-messaging'
+import {annotationId,sanitizeAnnotations} from './annotations'
 
 type BoundarySteer=PendingSteer&{abort:AbortController;turn:Promise<void>;messages:Set<string>}
 export interface RuntimeLike{
@@ -269,6 +270,42 @@ export class Broker implements RuntimeHooks{
    this.sessions.guardWorker(binding,result.worker_id)
    const worker=u.searchParams.get('worker')==='1'?this.store.worker(result.worker_id):undefined
    return json(worker?{...result,worker:ompWorker(worker)}:result)
+  }
+  if((p==='/api/window/delegate'||p==='/api/window/message')&&req.method==='POST'){
+   this.requireWindow(req)
+   const pane=req.headers.get('x-tern-pane')
+   if(caller.role!=='host'||req.headers.get('x-tern-widget')!=='1'||!pane)throw new RequestError('window client required',403)
+   const input=await body(req),binding=this.coordinators.current(pane)
+   if(!binding||String(binding.generation)!==req.headers.get('x-tern-generation')||
+    (input.window_key!==undefined&&input.window_key!==binding.windowKey))throw new RequestError('stale coordinator attachment',409)
+   this.checkPane(binding,input.pane)
+   this.requireBinding(binding)
+   if(p==='/api/window/message'){
+    const {message_id,thread_id,to}=sendPeerMessage(this,{to:input.to,message:input.message},binding)
+    return json({message_id,thread_id,to_name:to.name,to_pane:this.coordinators.byId(to.id)!.pane,to_coordinator_id:to.id})
+   }
+   const {task,agent,model,effort,name}=input
+   const {worker_id,dispatch_id}=await this.delegate({task,agent,model,effort,name,cwd:binding.cwd,isolation:'current'},binding)
+   this.requireBinding(binding)
+   const worker=this.store.worker(worker_id)!
+   return json({worker_id,dispatch_id,name:worker.name,agent:worker.agent,model:worker.model})
+  }
+  if(p==='/api/annotations'&&req.method==='POST'){
+   if(caller.role!=='coordinator')throw new RequestError('coordinator required',403)
+   const binding=this.sessions.current(req,true)
+   if(!binding)throw new RequestError('annotate_chat requires an attached coordinator session',403)
+   const {action='add',pins:batch,...single}=await body(req)
+   const {pane,windowKey}=this.requireBinding(binding)
+   if(action==='clear'){
+    if(batch!==undefined||Object.keys(single).some(key=>key!=='id'))throw new RequestError('clear accepts only an optional id',400)
+    const id=single.id===undefined?undefined:annotationId(single.id)
+    this.emitMap(this.winSubs,windowKey,{type:'annotations_clear',pane,windowKey,id})
+    return json({ok:true,cleared:id??'all'})
+   }
+   if(action!=='add'||(batch!==undefined&&Object.keys(single).length))throw new RequestError('Expected a single annotation or pins',400)
+   const pins=sanitizeAnnotations(batch===undefined?[single]:batch)
+   this.emitMap(this.winSubs,windowKey,{type:'annotations',pane,windowKey,pins})
+   return json({ok:true,count:pins.length,ids:pins.map(pin=>pin.id)})
   }
   if(p==='/api/worker-defaults'&&req.method==='POST'){
    if(caller.role!=='host')throw new RequestError('Worker defaults require the window client',403)
@@ -965,10 +1002,15 @@ export class Broker implements RuntimeHooks{
  }
  reportDone(workerId:string,dispatchId:string|undefined,r:Omit<ReportDoneInput,'outcome'>&{outcome:ReportDoneInput['outcome']|'succeeded'}){
   const rr=this.activeOrResolve(workerId,dispatchId);if('error'in rr)return{ok:false,error:rr.error};const d=rr.dispatch
+  const pins=r.annotations===undefined?undefined:sanitizeAnnotations(r.annotations)
   this.reported.add(d.id);this.store.transcript({workerId,dispatchId:d.id,kind:'report',text:r.summary,createdAt:now(),report:{files_modified:r.files_modified,report_path:r.report_path}})
   const outcome=r.outcome==='done'||r.outcome==='succeeded'?'done':r.outcome==='failed'?'failed':'stopped'
   this.finish(workerId,d.id,outcome,{summary:r.summary,reportPath:r.report_path,filesModified:r.files_modified??[],error:outcome==='failed'?r.subject:undefined},
    compactWake({workerId,outcome,subject:r.subject,summary:r.summary,dispatchId:d.id}))
+  if(pins){
+   const {pane,windowKey,name}=this.store.worker(workerId)!
+   this.emitMap(this.winSubs,windowKey,{type:'annotations',pane,windowKey,workerId,workerName:name,pins})
+  }
   return{ok:true,dispatch_id:d.id}
  }
  promptDone(worker:WorkerRecord,dispatch:DispatchRecord,output:string,stopReason?:string){

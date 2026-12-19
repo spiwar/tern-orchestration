@@ -64,7 +64,7 @@ const toolTitles:Record<string,string>={
  read_worker:'Read worker',list_agents:'List agents',delegate_task:'Delegate task',send_to_worker:'Send to worker',
  stop_worker:'Stop worker',render_widget:'Render widget',report_done:'Report done',ask_coordinator:'Ask coordinator',
  handoff_session:'Hand off session',read_handoff:'Read handoff',reply_to_worker:'Reply to worker',answer_worker:'Answer worker',
- message_session:'Message session',
+ message_session:'Message session',annotate_chat:'Annotate chat',
 }
 function mcpCall(title:string){
  const called=/^Called ([\w.-]+) from ([\w.-]+)$/i.exec(title)
