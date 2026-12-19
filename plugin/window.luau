@@ -1204,14 +1204,14 @@ local function widget_card_layout(focused)
 		end
 	end
 	local heading
-	local function section(title, label, entries, first, last)
+	local function section(title, entries, first, last)
 		first, last = first or 1, last or #entries
 		if left == 0 or last < first then return end
 		local count = last - first + 1
 		if skip >= count then skip -= count; return end
 		if heading ~= title then
 			heading = title
-			push({heading = true, text = title, label = label, tone = title == "Detached" and "warn" or nil}, {kind = "heading"})
+			push({heading = true, text = title, tone = title == "Detached" and "warn" or nil}, {kind = "heading"})
 		end
 		local start = first + skip
 		local finish = math.min(last, start + left - 1)
@@ -1220,19 +1220,18 @@ local function widget_card_layout(focused)
 		skip, left = 0, left - (finish - start + 1)
 	end
 	if widget_tab == "recent" then
-		section("Recent tasks", tostring(#widget.recent) .. " settled", widget.recent, 1, math.min(8, #widget.recent))
+		section("Recent tasks", widget.recent, 1, math.min(8, #widget.recent))
 		if #widget.recent == 0 then push({id = "no_recent", label = "No recent tasks", text = "", tone = "muted"}) end
 	else
 		local attached = widget.attached
 		if group then
-			local others = tostring(widget.attached_count - 1)
-			section("Current tab", tostring(group.active) .. " live", attached, group.first, group.last)
-			section("Other sessions", others, attached, 1, group.first - 1)
-			section("Other sessions", others, attached, group.last + 1, #attached)
+			section("Current tab", attached, group.first, group.last)
+			section("Other sessions", attached, 1, group.first - 1)
+			section("Other sessions", attached, group.last + 1, #attached)
 		else
-			section("Other sessions", tostring(widget.attached_count), attached)
+			section("Other sessions", attached)
 		end
-		section("Detached", tostring(widget.detached_count), widget.detached)
+		section("Detached", widget.detached)
 		if #attached == 0 and #widget.detached == 0 then
 			push({id = "empty", label = "No active agents", text = "", tone = "muted"})
 		end
