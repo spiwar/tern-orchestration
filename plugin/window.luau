@@ -1752,6 +1752,7 @@ local function notify_workers(x, cx)
 	end
 	seen_workers = current
 end
+local sync_pane_icons_css
 local function update_snapshot(x, cx)
 	local old = bindings
 	bindings = {}
@@ -1774,6 +1775,7 @@ local function update_snapshot(x, cx)
 		if pending_wakes[pane] then schedule_recheck(pane, 0) end
 	end
 	set_widget(x, cx)
+	if sync_pane_icons_css then sync_pane_icons_css(cx) end
 	notify_workers(x, cx)
 	refresh_panels(cx)
 end
@@ -1893,6 +1895,7 @@ local default_program_icons = {
 	["zcode-acp"] = "provider:zai",
 }
 local applied_program_icons = {}
+local last_pane_icons_css = nil
 local function sync_program_icons(cx)
 	if not cx or type(tern.chrome) ~= "table" or type(tern.chrome.program_icon) ~= "function" then return end
 	local ok, configured = pcall(function() return cx.settings:get("program_icons") end)
@@ -1911,6 +1914,40 @@ local function sync_program_icons(cx)
 		end
 	end
 end
+sync_pane_icons_css = function(cx)
+	if not cx or stopped then return end
+	local ok, panes = pcall(function() return cx.session:panes() end)
+	if not ok or type(panes) ~= "table" then return end
+	local rules = {}
+	for _, p in ipairs(panes) do
+		if type(p) == "table" and p.pane and not p.block then
+			local key = pane_key(p.pane)
+			local binding = bindings[key]
+			local provider = surface_provider(cx, p.pane) or (binding and text_value(binding.provider))
+			if not provider then
+				local _, source = pane_agent(cx, key)
+				provider = source
+			end
+			local cached = binding and coordinator_meta[binding.id] or nil
+			local icon = resolve_provider_icon(nil, provider) or (cached and resolve_provider_icon(cached.icon, nil))
+			local spec = icon and card_icons[icon] or nil
+			if spec then
+				local paint = icon_paint_css(spec)
+				local face_sel = string.format('.tn-face[data-pane="%s"][data-program="agent"]:not([data-icon])', key)
+				local card_sel = string.format('.tn-dk-c[data-pane="%s"][data-program="agent"]:not([data-icon])', key)
+				table.insert(rules, face_sel .. " { " .. paint .. " }")
+				table.insert(rules, face_sel .. " > svg { visibility: hidden; }")
+				table.insert(rules, card_sel .. ' > .tn-dk-g::before { content: ""; display: block; width: 1em; height: 1em; ' .. paint .. " }")
+				table.insert(rules, card_sel .. " > .tn-dk-g > svg { display: none; }")
+			end
+		end
+	end
+	table.sort(rules)
+	local css = table.concat(rules, "\n")
+	if css == last_pane_icons_css then return end
+	last_pane_icons_css = css
+	tern.css("pane-icons", css)
+end
 local function boot(cx)
 	if booted or stopped or not cx then return end
 	booted = true
@@ -1918,6 +1955,7 @@ local function boot(cx)
 	sync_widget_card_css(last_focused_pane)
 	ensure_mcp_registered(cx)
 	sync_program_icons(cx)
+	sync_pane_icons_css(cx)
 	local ok, key = pcall(function() return cx:window_key() end)
 	if ok and key then window_key = key end
 	backoff = 200
@@ -1930,17 +1968,19 @@ tern.on("focus", function(_, cx)
 	focus_epoch += 1
 	remember_target(cx)
 	sync_program_icons(cx)
+	sync_pane_icons_css(cx)
 	if focused_panel then tern.timer(0, refresh_panels) end
 	widget_page, widget_detail = 1, nil
 	refresh_widget_ui()
 end)
-tern.on("agent_state", function(ev)
+tern.on("agent_state", function(ev, cx)
 	local pane = pane_key(ev.pane)
 	if (ev.new or ev.state) == "idle" then
 		if pending_wakes[pane] then schedule_recheck(pane, 0) end
 	else
 		inflight_until[pane] = nil
 	end
+	sync_pane_icons_css(cx)
 	post_event("agent_state", ev)
 end)
 tern.on("agent_finished", function(ev) post_event("agent_finished", ev) end)
@@ -1950,7 +1990,7 @@ pcall(tern.on, "notification_action", function(ev, cx)
 		pcall(function() cx.session:clear_alert(ev.pane) end)
 	end
 end)
-tern.on("pane_closed", function(ev)
+tern.on("pane_closed", function(ev, cx)
 	local pane = pane_key(ev.pane)
 	widget_canvases[pane] = nil
 	widget_browsers[pane] = nil
@@ -1962,6 +2002,7 @@ tern.on("pane_closed", function(ev)
 		recheck_pending[pane].timer:cancel()
 		recheck_pending[pane] = nil
 	end
+	sync_pane_icons_css(cx)
 	post_event("pane_closed", ev)
 end)
 sync_widget_card_css(last_focused_pane)
