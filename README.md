@@ -16,7 +16,7 @@ To uninstall: `tern plugin remove tern-orchestration`
 
 ### Multi-Agent Orchestration
 
-Spin up external ACP workers directly from native `omp` or any ACP chat without opening extra tabs or splits — native subagents stay preferred when available, and external workers launch when you ask for a different agent, provider, or model. Workers appear as inline cards and merge directly into Tern's native subagent tray (`omp.tray`) with provider icons, live tool status, hover peeks, inherited permissions, optional git worktree isolation, and automatic completion wakes.
+Spin up external ACP workers directly from native `omp` or any ACP chat without opening extra tabs or splits. Workers appear as inline cards and merge directly into Tern's native subagent tray with provider icons, live tool status, hover peeks, inherited permissions, optional git worktree isolation, and automatic completion wakes.
 
 ![Multi-Agent Orchestration & Unified Tray](docs/screenshots/orchestration-tray.png)
 
@@ -46,7 +46,7 @@ Agents receive compact theme-aware visual instructions (`tern-visuals`) for stat
 
 ### Chat Passage Pins & Delegation
 
-Select any passage in chat to delegate it to a worker or send it to a peer tab with a live status pin anchored to the text, or attach verified/flagged notes via `annotate_chat`. Multiple pins on the same block stay individually clickable and collapse colliding margin pills into a grouped picker (`2 pins`).
+Select any passage in chat to delegate it to a worker or send it to a peer tab with a live status pin anchored to the text, or attach verified/flagged notes via `annotate_chat`.
 
 ![Chat Passage Pins & Grouped Badges](docs/screenshots/passage-pins.png)
 
