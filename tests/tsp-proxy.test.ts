@@ -654,6 +654,121 @@ test('the tray activity row remains mounted until the worker list is empty',()=>
  expect(empty.find(op=>op[0]==='add'&&op[1]==='orch.tray')?.[4].p.hidden).toBe(true)
 })
 
+const chipsId='dock.composer.editor.chips'
+function composerChip(n:number,blob?:string,kind='image'){
+ const key='a'+n,id=chipsId+'.'+key
+ return {id,k:'card',p:{key,role:'omp.composer.chip',kind,head:'#'+(n+1)},c:[
+  {id:id+'.picture',k:'image',p:{key:'picture',blob,alt:'Image '+(n+1),w:2,h:2,actions:{click:'annotate'}}},
+  {id:id+'.size',k:'text',p:{text:'2×2'}},
+ ]}
+}
+function composerDraft(...chips:ReturnType<typeof composerChip>[]){
+ const {p}=setup([])
+ acpOps(p,1,[['add','dock','acp',null,{id:'dock',k:'col',c:[
+  {id:'dock.composer',k:'col',p:{role:'omp.composer'},c:[
+   {id:chipsId,k:'row',p:{role:'omp.composer.chips'},c:chips},
+  ]},
+ ]}]])
+ return p
+}
+function imageTurn(count:number,id='main.e1'){
+ return ['add',id,'main',null,{id,k:'card',p:{role:'omp.user',tone:'user'},c:[
+  {id:id+'.tools',k:'row',p:{role:'omp.user.tools'}},
+  {id:id+'.body',k:'md',p:{text:'Look at this'}},
+  {id:id+'.images',k:'badge',p:{key:'images',text:count+' image'+(count===1?'':'s')}},
+ ]}] as const
+}
+test('live ACP submit promotes the image badge in place using the outgoing chip blob',()=>{
+ const chip=composerChip(0,'pasted'),turn=imageTurn(1),p=composerDraft(chip)
+ const clear=[['set',chipsId,{hidden:true}],['del',chip.id]]
+ const [added,...rest]=acpOps(p,2,[turn,...clear])
+ expect(rest).toEqual(clear)
+ expect(added[4].c.slice(0,2)).toEqual(turn[4].c.slice(0,2))
+ expect(added[4].c[2]).toEqual({
+  id:'main.e1.images',k:'row',p:{key:'images',role:'omp.user.images',gap:'xs',wrap:true},
+  c:[{id:'main.e1.images.i0',k:'image',p:{key:'i0',role:'omp.user.image',blob:'pasted'}}],
+ })
+ expect(JSON.stringify(added)).not.toContain('1 image')
+})
+
+test('live ACP thumbnails follow chip order and current blobs, ignoring other media previews',()=>{
+ const first=composerChip(0,'original'),video=composerChip(1,'poster','video'),last=composerChip(2,'second')
+ const p=composerDraft()
+ acpOps(p,2,[['add',last.id,chipsId,null,last],['add',first.id,chipsId,last.id,first],['add',video.id,chipsId,last.id,video]])
+ acpOps(p,3,[['set',first.c[0].id,{blob:'edited'}]])
+ const ops=acpOps(p,4,[['del',last.id],['del',video.id],['del',first.id],imageTurn(2)])
+ const images=ops.at(-1)[4].c[2]
+ expect(images.p.role).toBe('omp.user.images')
+ expect(images.c.map((n:any)=>n.p.blob)).toEqual(['edited','second'])
+ expect(JSON.stringify(ops)).not.toContain('2 images')
+})
+
+test('ACP honors chip moves and only reuses blobs from the current draft',()=>{
+ const a=composerChip(0,'one'),b=composerChip(1,'two'),p=composerDraft(a,b)
+ acpOps(p,2,[['move',b.id,chipsId,a.id]])
+ const [first]=acpOps(p,3,[imageTurn(2),['set',chipsId,{hidden:true}],['del',a.id],['del',b.id]])
+ expect(first[4].c[2].c.map((n:any)=>n.p.blob)).toEqual(['two','one'])
+ const fresh=composerChip(0,'new')
+ acpOps(p,4,[['set',chipsId,{hidden:false}],['add',fresh.id,chipsId,null,fresh]])
+ const [second]=acpOps(p,5,[imageTurn(1,'main.e2'),['del',fresh.id]])
+ expect(second[4].c[2].c.map((n:any)=>n.p.blob)).toEqual(['new'])
+ const unrelated=imageTurn(1,'main.e3')
+ expect(acpOps(p,6,[unrelated,['set',chipsId,{hidden:true}]])[0]).toEqual(unrelated)
+})
+
+test('ACP retains the badge if the terminal lacks image support',()=>{
+ const chip=composerChip(0,'one'),p=composerDraft(chip)
+ p.input(Buffer.from(apc('r',{r:'hello',kinds:['row','badge','card','md'],credits:100})))
+ const ops=[imageTurn(1),['del',chip.id]]
+ expect(acpOps(p,2,ops)).toEqual(ops)
+})
+
+test('live ACP keeps native badges for ambiguous, incomplete and mismatched image submissions',()=>{
+ const a=composerChip(0,'one'),b=composerChip(1,'two')
+ const turn=imageTurn(1),clear=['set',chipsId,{hidden:true}]
+ for(const [p,ops] of [
+  [composerDraft(),[turn,clear]],
+  [composerDraft(a,b),[turn,['del',a.id],['del',b.id]]],
+  [composerDraft(a,b),[imageTurn(2),['del',a.id]]],
+  [composerDraft(a),[imageTurn(2),clear]],
+  [composerDraft(a),[turn,imageTurn(1,'main.e2'),clear]],
+  [composerDraft(a),[turn]],
+  [composerDraft(a),[turn,clear,['set',chipsId,{hidden:false}]]],
+  [composerDraft(composerChip(0,'waveform','audio')),[turn,clear]],
+  [composerDraft(a,composerChip(1)),[turn,clear]],
+  [composerDraft(a),[['set',a.c[0].id,{blob:'unknown'}],turn,clear]],
+ ] as const)expect(acpOps(p,2,[...ops])).toEqual([...ops])
+})
+
+test('ACP replay thumbnails and partial image badges are left untouched',()=>{
+ const p=composerDraft(composerChip(0,'outgoing'))
+ const turn=imageTurn(1)
+ const thumbs={id:'main.e1.thumbs',k:'row',p:{role:'omp.user.images'},c:[
+  {id:'main.e1.thumbs.i0',k:'image',p:{role:'omp.user.image',blob:'replayed'}},
+ ]}
+ const replay={...turn[4],c:[...turn[4].c,thumbs]}
+ const ops=[['add',replay.id,'main',null,replay],['del',chipsId]]
+ expect(acpOps(p,2,ops)).toEqual(ops)
+ const separate=[turn,['add',thumbs.id,turn[1],null,thumbs],['del',chipsId]]
+ expect(acpOps(composerDraft(composerChip(0,'outgoing')),2,separate)).toEqual(separate)
+})
+
+test('image chips cannot carry over after a clear, session reset or surface close',()=>{
+ const chip=composerChip(0,'stale')
+ for(const reset of ['delete','hide','session','close']){
+  const p=composerDraft(chip)
+  if(reset==='delete')acpOps(p,2,[['del',chip.id]])
+  if(reset==='hide'){
+   acpOps(p,2,[['set',chipsId,{hidden:true}]])
+   acpOps(p,3,[['set',chipsId,{hidden:false}]])
+  }
+  if(reset==='session')p.resetSession()
+  if(reset==='close')p.output(Buffer.from(apc('x',{id:'acp'})))
+  const turn=imageTurn(1)
+  expect(acpOps(p,4,[turn,['set',chipsId,{hidden:true}]])[0]).toEqual(turn)
+ }
+})
+
 const userPrompt=(id:string,text:string,p:Record<string,string>={role:'omp.user'})=>['add',id,'main',null,{
  id,k:'card',p,c:[
   {id:id+'.tools',k:'row',p:{role:'omp.user.tools'},c:[{id:id+'.dot',k:'text',p:{text:'·'}}]},

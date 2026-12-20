@@ -492,7 +492,7 @@ function isRenderWidgetProps(p:Record<string,unknown>){
 
 type WakePrompt={texts:Map<string,string>;receipts:ViewNode[];hidden:boolean}
 type TrackedNode={blob?:string;path?:string;href?:string;spans?:unknown;id:string;parentId:string;k:string;role?:string;chatPart?:string;title?:string;intent?:string;target?:string;targetKind?:string;name?:string;status?:string;text:string;children:string[]}
-type DockProps={role?:string|null;hidden?:boolean|null;quiet?:boolean|null;main?:boolean|null;peek?:string|null;focus?:number|null;hub?:boolean|null;text?:string|null;label?:string|null;spans?:unknown}
+type DockProps={role?:string|null;kind?:string;blob?:string;hidden?:boolean|null;quiet?:boolean|null;main?:boolean|null;peek?:string|null;focus?:number|null;hub?:boolean|null;text?:string|null;label?:string|null;spans?:unknown}
 type DockNode={parent:string;k:string;props:DockProps}
 type WorkerScreen={
  id:string;workerId:string;sequence:number;acked:number
@@ -566,9 +566,13 @@ export class TspProxy{
  private childWrites:string[]=[]
  private mediaToastId?:string
  private mediaToastSerial=0
+ private nonImagePreviews=new WeakSet<StagedBlob>()
  private mediaDrop=new ComposerMediaDrop({
   writeChild:data=>this.writeChild(data),
-  expect:(image,media)=>this.composerImages.expect(image,media),
+  expect:(image,media)=>{
+   if(media.kind!=='image')this.nonImagePreviews.add(image)
+   this.composerImages.expect(image,media)
+  },
   toast:(text,sub)=>this.mediaToast(text,sub),
   gateway:()=>this.mediaGateway,
   cwd:()=>this.currentCwd,
@@ -578,6 +582,7 @@ export class TspProxy{
  private composerControls=new Map<string,boolean>()
  private dockNodes=new Map<string,DockNode>()
  private dockChildOrder:string[]=[]
+ private composerChipOrder:string[]=[]
  private composerId:string|undefined
  private composerLineId:string|undefined
  private composerBarId:string|undefined
@@ -1161,12 +1166,21 @@ export class TspProxy{
   this.currentModel=model
   this.events.modelChanged?.(model)
  }
- private orderDockChild(id:string,before?:string){
-  const existing=this.dockChildOrder.indexOf(id)
-  if(existing>=0)this.dockChildOrder.splice(existing,1)
-  const index=before?this.dockChildOrder.indexOf(before):-1
-  if(index<0)this.dockChildOrder.push(id)
-  else this.dockChildOrder.splice(index,0,id)
+ private dockOrder(parent?:string){
+  if(parent==='dock')return this.dockChildOrder
+  if(parent&&this.dockNodes.get(parent)?.props.role==='omp.composer.chips')return this.composerChipOrder
+ }
+ private orderDockChild(id:string,parent?:string,before?:string){
+  const old=this.dockOrder(this.dockNodes.get(id)?.parent)
+  if(old){
+   const index=old.indexOf(id)
+   if(index>=0)old.splice(index,1)
+  }
+  const order=this.dockOrder(parent)
+  if(!order)return
+  const index=before?order.indexOf(before):-1
+  if(index<0)order.push(id)
+  else order.splice(index,0,id)
  }
  private nextDockSibling(id:string){
   const index=this.dockChildOrder.indexOf(id)
@@ -1175,7 +1189,7 @@ export class TspProxy{
  private resetDock(){
   resetModelDecorationState(this.modelUi)
   this.fleet.forgetDock()
-  this.dockNodes.clear();this.dockChildOrder=[];this.composerControls.clear()
+  this.dockNodes.clear();this.dockChildOrder=[];this.composerChipOrder=[];this.composerControls.clear()
   this.composerId=undefined;this.composerLineId=undefined;this.composerBarId=undefined;this.composerInputId=undefined
   this.nativeHudActivityId=undefined;this.nativeHudJobsId=undefined;this.nativeHudTodoId=undefined;this.nativeTrayId=undefined;this.nativePeekId=undefined;this.suppressedNativePeekId=undefined
   this.nativeWorkingId=undefined;this.nativeWorkingLabelId=undefined;this.setWorkingBase();this.workingInjected=false;this.workingProgressApplied=undefined
@@ -1188,7 +1202,7 @@ export class TspProxy{
   if(node.id.startsWith('orch.'))return
   if(node.id!=='dock'){
    if(parent!=='dock'&&!this.dockNodes.has(parent))return
-   if(parent==='dock')this.orderDockChild(node.id,before)
+   this.orderDockChild(node.id,parent,before)
    this.dockNodes.set(node.id,{parent,k:node.k,props:{...node.p}})
    if(this.surfaceKind==='acp')this.composerImages.addedNode(node)
    if(parent===this.nativeTrayId)this.nativeTrayOrderDirty=true
@@ -1200,8 +1214,8 @@ export class TspProxy{
  }
  private forgetDockTree(id:string){
   if(this.nativeTrayId&&this.dockNodes.get(id)?.parent===this.nativeTrayId)this.nativeTrayOrderDirty=true
-  const dockIndex=this.dockChildOrder.indexOf(id)
-  if(dockIndex>=0)this.dockChildOrder.splice(dockIndex,1)
+  this.orderDockChild(id)
+  if(this.dockNodes.get(id)?.props.role==='omp.composer.chips')this.composerChipOrder=[]
   if(!this.dockNodes.delete(id))return
   if(id===this.tray?.id){this.tray=undefined;this.dirty=true}
   if(id===this.suppressedNativePeekId)this.suppressedNativePeekId=undefined
@@ -1369,7 +1383,54 @@ export class TspProxy{
   else if(screen.todo)ops.push(['del',screen.todo.id])
   screen.todo=node
  }
+ private promoteUserImages(ops:any[]){
+  if(!this.composerChipOrder.length||this.surfaceKind!=='acp'||this.helloKinds&&!this.helloKinds.has('image'))return
+  const turns=ops.filter(([op,,parent,,node])=>op==='add'&&parent==='main'&&node?.p?.role==='omp.user')
+  if(turns.length!==1)return
+  const card:ViewNode=turns[0][4]
+  if(card.k!=='card'||!card.c||card.c.some(n=>n.p?.role==='omp.user.images'||n.k==='image'))return
+  const badges=card.c.filter(n=>n.k==='badge'&&(n.p?.key==='images'||n.id===card.id+'.images'))
+  if(badges.length!==1)return
+  const badge=badges[0]
+  const count=Number(/^([1-9]\d*) images?$/.exec(badge.p?.text)?.[1])
+  if(!count)return
+  const chips=this.dockNodes.get(this.composerChipOrder[0])?.parent
+  if(!chips||this.dockNodes.get(chips)?.props.role!=='omp.composer.chips'||!this.dockVisible(chips))return
+  const pictures=new Map<string,string|undefined>()
+  for(const id of this.composerChipOrder){
+   const chip=this.dockNodes.get(id)
+   if(!chip||chip.parent!==chips)return
+   if(chip.k==='card'&&chip.props.role==='omp.composer.chip'&&chip.props.kind==='image')pictures.set(id,undefined)
+  }
+  if(pictures.size<count)return
+  for(const [id,node] of this.dockNodes){
+   if(node.k!=='image'||!pictures.has(node.parent))continue
+   const blob=node.props.blob
+   if(pictures.get(node.parent)||!this.dockVisible(id)||typeof blob!=='string'||!blob.trim())return
+   pictures.set(node.parent,blob)
+  }
+  const deleted=new Set<string>()
+  let cleared=false
+  for(const [op,id,parent] of ops){
+   if((id==='main'||id==='dock')&&(op==='add'||op==='del'))return
+   if((op==='add'||op==='move')&&(parent===card.id||parent===chips||pictures.has(parent)))return
+   if(op==='set'&&(pictures.has(id)||pictures.has(this.dockNodes.get(id)?.parent??'')))return
+   if(op==='del')deleted.add(id)
+   if(id===chips&&op==='set'&&parent&&'hidden'in parent)cleared=parent.hidden===true
+  }
+  const images:ViewNode[]=[]
+  for(const [id,blob] of pictures){
+   if(!blob)return
+   const preview=this.composerImages.blob(blob)
+   if(preview&&this.nonImagePreviews.has(preview))continue
+   if(!cleared&&!deleted.has(chips)&&!deleted.has(id))return
+   const key='i'+images.length
+   images.push({id:badge.id+'.'+key,k:'image',p:{key,role:'omp.user.image',blob}})
+  }
+  if(images.length===count)card.c[card.c.indexOf(badge)]=row(badge.id,'omp.user.images',images,{key:badge.p?.key,gap:'xs',wrap:true})
+ }
  private trackChildOps(ops:any[]){
+  this.promoteUserImages(ops)
   const hide=new Set<string>(),changedWakes=new Set<string>(),changedReads=new Set<string>()
   const markRead=(id?:string)=>{
    if(this.surfaceKind!=='acp')return
@@ -1422,11 +1483,8 @@ export class TspProxy{
     const dockNode=this.dockNodes.get(id)
     if(dockNode){
      if(dockNode.parent===this.nativeTrayId||parent===this.nativeTrayId)this.nativeTrayOrderDirty=true
-     if(dockNode.parent==='dock'&&parent!=='dock'){
-      const i=this.dockChildOrder.indexOf(id)
-      if(i>=0)this.dockChildOrder.splice(i,1)
-     }
-     if(parent==='dock'){dockNode.parent=parent;this.orderDockChild(id,value);this.dirty=true}
+     this.orderDockChild(id,parent,value)
+     if(parent==='dock'){dockNode.parent=parent;this.dirty=true}
      else if(this.dockNodes.has(parent))dockNode.parent=parent
      else this.forgetDockTree(id)
     }
@@ -1481,6 +1539,7 @@ export class TspProxy{
       if(id===this.nativeWorkingLabelId)this.setWorkingBase(parent)
      }
      Object.assign(dockNode.props,parent)
+     if(dockNode.props.role==='omp.composer.chips'&&parent.hidden===true)this.composerChipOrder=[]
      if('hidden'in parent&&this.composerControls.has(id))hide.add(id)
      if(dockNode.parent==='dock'&&dockNode.props.role==='omp.tray'){
       const merged=this.mergedTrayProps(dockNode.props,this.events.workers())
@@ -1817,6 +1876,7 @@ export class TspProxy{
   }
  }
  resetSession(transcript=true){
+  this.composerChipOrder=[]
   if(transcript&&this.activeChunk)this.activeChunk.sessionEnded=true
   if(transcript&&this.blockedChild)this.blockedChild.sessionEnded=true
   this.closeWorkerScreen()
