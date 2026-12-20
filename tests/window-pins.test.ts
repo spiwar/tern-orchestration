@@ -7,6 +7,7 @@ const harness=`
 local function noop() end
 local function identity(value) return value end
 local commands, events, notes, requests = {}, {}, {}, {}
+local pane_notes = {[1] = notes, [2] = {}}
 local renders, selection, surface, toast, choice, prompt, menu, focused = 0, nil, nil, nil, nil, nil, nil, 1
 local cx
 cx = {
@@ -24,13 +25,13 @@ cx = {
 			return surface
 		end,
 		annotate = function(_, pane, spec)
-			assert(pane == 1 and #spec.ranges > 0 and #spec.ranges <= 16)
+			assert(#spec.ranges > 0 and #spec.ranges <= 16)
 			renders += 1
-			notes[spec.id] = spec
+			pane_notes[pane][spec.id] = spec
 			return true
 		end,
 		unannotate = function(_, pane, id)
-			if id then notes[id] = nil else table.clear(notes) end
+			if id then pane_notes[pane][id] = nil else table.clear(pane_notes[pane]) end
 			return true
 		end,
 	},
@@ -90,6 +91,12 @@ snapshot()
 local function click(id, label)
 	choice = label
 	return events.annotation({act = "click", pane = 1, id = id}, cx)
+end
+local function audit(pins, pane)
+	handle({type = "annotations", pane = pane or "1", windowKey = "win", pins = pins}, cx)
+end
+local function clear(id)
+	handle({type = "annotations_clear", pane = "1", windowKey = "win", id = id}, cx)
 end
 local ranges = {}
 for i = 1, 17 do table.insert(ranges, {node = tostring(i), from = 0, to = 4, of = "drawn", text = "word"}) end
@@ -158,6 +165,145 @@ assert(not next(notes) and not click("ppin:m", "Focus peer tab"))
 replies["/api/sessions"] = {sessions = {{id = "me"}}}
 commands.peer_selection(cx)
 assert(toast == "No other live peer sessions")
+`))
+
+test('a shared badge opens both audit pins and the secondary mark opens its own actions',()=>run(`
+local first = {id = "verified", badge = "✓ verified", note = "Verified live", quote = "Good thing we tested it live", tone = "success"}
+local second = {id = "bug", badge = "! click me", note = "Investigate", quote = "caught a huge real-world bug", tone = "warning", look = "highlight"}
+surface = {surface = {id = "chat"}, main = {id = "message", k = "md", p = {text = first.quote .. " and " .. second.quote}}}
+audit({first})
+assert(notes.verified.badge == first.badge and click("verified", nil) and menu[1].detail == first.note)
+audit({second})
+local a, b = notes.verified, notes.bug
+assert(a.badge == "2 pins" and b.badge == nil)
+assert(a.look == "underline" and a.tone == "success" and a.title == first.note)
+assert(b.look == "highlight" and b.tone == "warning" and b.title == second.note)
+assert(a.ranges[1].from == 0 and a.ranges[1].to == #first.quote)
+assert(b.ranges[1].from == #first.quote + 5 and b.ranges[1].to == #surface.main.p.text)
+assert(click("verified", nil) and #menu == 2)
+assert(menu[1].label == first.badge and menu[1].detail == first.quote)
+assert(menu[2].label == second.badge and menu[2].detail == second.quote)
+assert(click("verified", first.badge) and menu[1].detail == first.note)
+assert(click("verified", second.badge) and menu[1].detail == second.note)
+assert(click("bug", nil) and menu[1].detail == second.note)
+assert(click("verified", {second.badge, "Clear pin"}))
+assert(not notes.bug and notes.verified.badge == first.badge)
+assert(click("verified", nil) and menu[1].detail == first.note)
+`))
+
+test('group counts survive replacement, promotion, moving a pin and clearing the whole pane',()=>run(`
+surface = {surface = {id = "chat"}, main = {k = "col", c = {
+	{id = "one", k = "text", p = {text = "first second third"}},
+	{id = "two", k = "code", p = {text = "fourth fifth"}},
+}}}
+local function pin(id, quote)
+	return {id = id, badge = "Review " .. quote, note = "Check " .. quote, quote = quote}
+end
+audit({pin("a", "first"), pin("b", "second"), pin("c", "third"), pin("d", "fourth")})
+assert(notes.a.badge == "3 pins" and not notes.b.badge and not notes.c.badge)
+assert(notes.d.badge == "Review fourth")
+clear("a")
+assert(not notes.a and notes.b.badge == "2 pins" and not notes.c.badge)
+audit({pin("b", "first"), pin("c", "second")})
+assert(notes.b.badge == "2 pins" and not notes.c.badge)
+assert(click("b", nil) and #menu == 2 and menu[1].label == "Review first" and menu[2].label == "Review second")
+assert(notes.b.ranges[1].from == 0 and notes.c.ranges[1].from == 6)
+audit({pin("b", "fifth")})
+assert(notes.c.badge == "Review second" and notes.d.badge == "2 pins" and not notes.b.badge)
+assert(click("d", "Review fifth") and menu[1].detail == "Check fifth")
+clear("d")
+assert(notes.b.badge == "Review fifth" and notes.b.ranges[1].node == "two")
+clear(nil)
+assert(not next(notes) and not click("b", nil))
+audit({pin("a", "first")})
+assert(notes.a.badge == "Review first")
+`))
+
+test('pane and surface isolate groups with identical node ids',()=>run(`
+surface = {surface = {id = "chat"}, main = {id = "shared", k = "text", p = {text = "alpha beta"}}}
+local a = {id = "a", badge = "A", note = "first", quote = "alpha"}
+local b = {id = "b", badge = "B", note = "second", quote = "beta"}
+audit({a})
+audit({a}, "2")
+surface.surface.id = "other"
+audit({b})
+assert(notes.a.badge == "A" and notes.b.badge == "B" and pane_notes[2].a.badge == "A")
+surface.surface.id = "chat"
+audit({b})
+assert(notes.a.badge == "2 pins" and not notes.b.badge and pane_notes[2].a.badge == "A")
+clear(nil)
+assert(pane_notes[2].a.badge == "A")
+`))
+
+test('a stale group picker cannot act on a replacement pin and rejected annotations do not change membership',()=>run(`
+surface = {surface = {id = "chat"}, main = {id = "message", k = "text", p = {text = "alpha beta gamma"}}}
+local a = {id = "a", badge = "A", note = "first", quote = "alpha"}
+local b = {id = "b", badge = "B", note = "second", quote = "beta"}
+audit({a})
+local annotate = cx.session.annotate
+cx.session.annotate = function() return false end
+audit({b})
+assert(notes.a.badge == "A" and not notes.b and not click("b", nil))
+cx.session.annotate = annotate
+audit({b})
+local pick, select_second = cx.pick
+cx.pick = function(_, options)
+	return {next = function(_, callback)
+		select_second = function() callback(options.items[2], nil, cx) end
+	end}
+end
+assert(click("a", nil))
+cx.pick = pick
+audit({{id = "b", badge = "New", note = "replacement", quote = "gamma"}})
+choice = "Clear pin"
+select_second()
+assert(notes.b and notes.a.badge == "2 pins")
+assert(click("a", "New") and menu[1].detail == "replacement")
+`))
+
+test('a multi-node selection shares badges with pins on later nodes and counts repeated ranges once',()=>run(`
+local first = {node = "first", from = 0, to = 3, of = "drawn"}
+local last = {node = "last", from = 0, to = 3, of = "drawn"}
+local extra = {node = "last", from = 4, to = 8, of = "drawn"}
+selection = {text = "one two more", source = {surface = "chat", ranges = {first, last, extra}}}
+choice = "Peer"
+commands.peer_selection(cx)
+local id = "ppin:m"
+assert(notes[id].badge == "↗ Peer")
+surface = {surface = {id = "chat"}, main = {k = "col", c = {
+	{id = "first", k = "text", p = {text = "one"}},
+	{id = "last", k = "text", p = {text = "two more"}},
+}}}
+audit({{id = "end", badge = "End", note = "second", quote = "two"}})
+assert(notes["end"].badge == "2 pins" and not notes[id].badge and #notes[id].ranges == 3)
+assert(click("end", "↗ Peer") and menu[1].label == "Focus peer tab")
+audit({{id = "start", badge = "Start", note = "first", quote = "one"}})
+assert(notes.start.badge == "2 pins" and notes["end"].badge == "2 pins" and not notes[id].badge)
+assert(click("start", nil) and #menu == 2 and menu[2].label == "↗ Peer")
+clear("end")
+assert(notes.start.badge == "2 pins" and not notes[id].badge)
+clear("start")
+assert(notes[id].badge == "↗ Peer" and #notes[id].ranges == 3)
+`))
+
+test('mixed groups retain selection ranges and restore the latest worker status without redundant renders',()=>run(`
+selection, choice = passage, "Peer"
+commands.peer_selection(cx)
+choice = "Default worker"
+commands.delegate_selection(cx)
+local id = "wpin:w"
+assert(notes["ppin:m"].badge == "2 pins" and not notes[id].badge and #notes[id].ranges == 16)
+local worker = {id = "w", agent = "agent", name = "Alice", pane = "1", windowKey = "win", status = "running", waiting = true}
+snapshot({worker})
+assert(notes[id].tone == "warning" and not notes[id].badge)
+local count = renders
+snapshot({worker})
+assert(renders == count)
+assert(click("ppin:m", "↗ Peer") and menu[1].label == "Focus peer tab")
+assert(click("ppin:m", "! Alice · input") and menu[2].label == "Review / Answer")
+clear("ppin:m")
+assert(notes[id].badge == "! Alice · input")
+assert(click(id, "Review / Answer") and requests["/api/widget/action"].body.workerId == "w")
 `))
 
 test('audit pins use newest literal matches, original UTF-8 byte offsets, full notes and scoped cleanup',()=>run(`

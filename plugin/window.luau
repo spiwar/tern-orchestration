@@ -1859,6 +1859,7 @@ local function notify_workers(x, cx)
 	seen_workers = current
 end
 local chat_pins = {}
+local pin_order = 0
 local function pin_ranges(ranges)
 	local result = {}
 	for _, r in ipairs(ranges or {}) do
@@ -1867,30 +1868,84 @@ local function pin_ranges(ranges)
 	end
 	return result
 end
+local function pin_groups(pins)
+	local surfaces, ordered, groups = {}, {}, {}
+	for _, pin in pairs(pins) do table.insert(ordered, pin) end
+	table.sort(ordered, function(a, b)
+		if #a.ranges ~= #b.ranges then return #a.ranges < #b.ranges end
+		return a.order < b.order
+	end)
+	for _, pin in ipairs(ordered) do
+		local surface = pin.surface or false
+		local nodes = surfaces[surface] or {}
+		surfaces[surface] = nodes
+		for _, range in ipairs(pin.ranges) do
+			local group = nodes[range.node] or {}
+			nodes[range.node] = group
+			if group[#group] ~= pin then table.insert(group, pin) end
+		end
+	end
+	for _, pin in ipairs(ordered) do
+		local nodes = surfaces[pin.surface or false]
+		local shared
+		for _, range in ipairs(pin.ranges) do
+			local group = nodes[range.node]
+			if group.carrier then shared = group; break end
+			if #group > 1 and not shared then shared = group end
+		end
+		if shared then
+			shared.carrier = shared.carrier or pin
+			groups[pin] = shared
+		end
+	end
+	return groups
+end
+local function render_pin(cx, pane, pin, group)
+	local badge
+	if not group then badge = concise(pin.badge, 32)
+	elseif group.carrier == pin then badge = tostring(#group) .. " pins" end
+	local spec = {
+		id = pin.id, ranges = pin.ranges, surface = pin.surface, look = pin.look, tone = pin.tone,
+		badge = badge, title = concise(pin.title, 200),
+	}
+	local previous = pin.rendered
+	if not previous or previous.look ~= spec.look or previous.tone ~= spec.tone
+		or previous.badge ~= spec.badge or previous.title ~= spec.title then
+		local ok, applied = pcall(function() return cx.session:annotate(pane, spec) end)
+		if not ok or not applied then return false end
+		pin.rendered = spec
+	end
+	pin.group = group
+	return true
+end
+local function regroup_pins(cx, pane, pins, added)
+	local groups = pin_groups(pins)
+	if added and not render_pin(cx, pane, added, groups[added]) then return false end
+	for _, pin in pairs(pins) do
+		if pin ~= added then render_pin(cx, pane, pin, groups[pin]) end
+	end
+	return true
+end
 local function apply_pin(cx, pane, pin)
 	if #pin.ranges == 0 then return end
 	local key = pane_key(pane)
-	local spec = {
-		id = pin.id, ranges = pin.ranges, surface = pin.surface, look = pin.look, tone = pin.tone,
-		badge = concise(pin.badge, 32), title = concise(pin.title, 200),
-	}
-	local previous = pin.rendered
-	if previous and previous.look == spec.look and previous.tone == spec.tone
-		and previous.badge == spec.badge and previous.title == spec.title then return end
-	local ok, applied = pcall(function() return cx.session:annotate(pane, spec) end)
-	if not ok or not applied then return end
-	pin.rendered = spec
-	chat_pins[key] = chat_pins[key] or {}
-	chat_pins[key][pin.id] = pin
+	local pins = chat_pins[key] or {}
+	local previous = pins[pin.id]
+	if previous == pin then render_pin(cx, pane, pin, pin.group); return end
+	pin_order += 1
+	pin.order = previous and previous.order or pin_order
+	pins[pin.id] = pin
+	if not regroup_pins(cx, pane, pins, pin) then pins[pin.id] = previous; return end
+	chat_pins[key] = pins
 end
 local function clear_pin(cx, pane, id)
 	local key = pane_key(pane)
 	pcall(function() cx.session:unannotate(pane, id) end)
-	if id and chat_pins[key] then
-		chat_pins[key][id] = nil
-		if next(chat_pins[key]) then return end
-	end
-	chat_pins[key] = nil
+	local pins = chat_pins[key]
+	if not id then chat_pins[key] = nil; return end
+	if not pins or not pins[id] then return end
+	pins[id] = nil
+	if next(pins) then regroup_pins(cx, pane, pins) else chat_pins[key] = nil end
 end
 local worker_badges = {
 	running = {"→ ", "running", "accent"},
@@ -2143,12 +2198,8 @@ local function audit_pins(cx, pane, event)
 	end
 	if next(remaining) then scan(tree.main) end
 end
-tern.on("annotation", function(ev, cx)
-	if ev.act ~= "click" then return false end
-	local key = pane_key(ev.pane)
-	local pin = chat_pins[key] and chat_pins[key][ev.id]
-	if not pin then return false end
-	local scope, items = focus_scope(cx), {}
+local function pin_actions(cx, pane, pin, scope)
+	local key, items = pane_key(pane), {}
 	if pin.kind == "worker" then
 		table.insert(items, {label = pin.workerName .. " · " .. pin.status, detail = pin.summary or pin.title})
 		if pin.status == "waiting" then table.insert(items, action("review", "Review / Answer")) end
@@ -2162,9 +2213,9 @@ tern.on("annotation", function(ev, cx)
 	table.insert(items, action("clear", "Clear pin"))
 	if pin.kind == "audit" then table.insert(items, action("all", "Clear all pins in chat")) end
 	cx:pick({placeholder = pin.badge, items = items}):next(function(choice, _, next_cx)
-		if not choice or not next_cx or stopped or not chat_pins[key] or chat_pins[key][ev.id] ~= pin then return end
-		if choice.id == "clear" then clear_pin(next_cx, ev.pane, ev.id)
-		elseif choice.id == "all" then clear_pin(next_cx, ev.pane)
+		if not choice or not next_cx or stopped or not chat_pins[key] or chat_pins[key][pin.id] ~= pin then return end
+		if choice.id == "clear" then clear_pin(next_cx, pane, pin.id)
+		elseif choice.id == "all" then clear_pin(next_cx, pane)
 		elseif choice.id == "panel" then open_panel(next_cx)
 		elseif scope.pane ~= key or not focus_unchanged(scope, next_cx) then return
 		elseif choice.id == "review" then worker_action({act = "review", row = pin.row}, next_cx, scope)
@@ -2175,6 +2226,28 @@ tern.on("annotation", function(ev, cx)
 				go_to(b, scope, next_cx, pin.targetPane, owner.windowKey, owner)
 			else next_cx:toast("info", "Coordinator pane is no longer available") end
 		end
+	end)
+end
+tern.on("annotation", function(ev, cx)
+	if ev.act ~= "click" then return false end
+	local key = pane_key(ev.pane)
+	local pin = chat_pins[key] and chat_pins[key][ev.id]
+	if not pin then return false end
+	local scope = focus_scope(cx)
+	local group = pin.group
+	if not group or group.carrier ~= pin then
+		pin_actions(cx, ev.pane, pin, scope)
+		return true
+	end
+	local items, members = {}, {}
+	for _, member in ipairs(group) do
+		members[member.id] = member
+		table.insert(items, {id = member.id, label = member.badge, detail = concise(member.quote, 100)})
+	end
+	cx:pick({placeholder = "Choose a pin", items = items}):next(function(choice, _, next_cx)
+		local selected = choice and members[choice.id]
+		if not selected or not next_cx or stopped or not chat_pins[key] or chat_pins[key][selected.id] ~= selected then return end
+		pin_actions(next_cx, ev.pane, selected, scope)
 	end)
 	return true
 end)
