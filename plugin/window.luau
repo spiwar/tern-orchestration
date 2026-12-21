@@ -561,7 +561,8 @@ local function pick_handoff_model(b, input, options, scope, cx, save_defaults)
 		end
 	end)
 end
-tern.command({id = "worker_defaults", title = "Orchestration: Worker Defaults…", icon = "settings", run = function(cx)
+tern.command({id = "worker_defaults", title = "Orchestration: Worker Defaults…", icon = "settings",
+	description = "Set or reset the default agent, model and effort for new workers.", run = function(cx)
 	local scope, b = focus_scope(cx), read_broker()
 	if not b or not scope.binding or scope.binding.readOnly then cx:toast("error", "Focus a session you control"); return end
 	local function save(input, save_cx)
@@ -595,7 +596,8 @@ tern.command({id = "worker_defaults", title = "Orchestration: Worker Defaults…
 		end)
 	end)
 end})
-tern.command({id = "handoff_session", title = "Orchestration: Handoff Session to Agent…", icon = "forward", run = function(cx)
+tern.command({id = "handoff_session", title = "Orchestration: Handoff Session to Agent…", icon = "forward",
+	description = "Continue the focused chat with another agent or recover previous worker history.", run = function(cx)
 	local scope = focus_scope(cx)
 	local cwd, source = pane_agent(cx, scope.pane)
 	if not cwd then cx:toast("error", "Focus an agent session to hand off"); return end
@@ -671,7 +673,7 @@ local function remember_target(cx)
 	last_focused_pane = pane_key(pane)
 	local info = pane and cx.session:pane(pane)
 	focused_panel = info and info.block == panel_kind and pane_key(pane) or nil
-	if info and not focused_panel then panel_target = pane_key(pane) end
+	if info and not focused_panel and cx.hosts:current().kind == "local" then panel_target = last_focused_pane end
 end
 local function local_panels(cx)
 	local panels = {}
@@ -690,14 +692,22 @@ local function local_panels(cx)
 	return {}
 end
 local function open_panel(cx)
+	if cx.hosts:current().kind ~= "local" then
+		local ok = pcall(function() cx.hosts:switch("local") end)
+		if not ok or cx.hosts:current().kind ~= "local" then
+			cx:toast("error", "Could not switch to the local host for Workers")
+			return
+		end
+	end
 	remember_target(cx)
 	local existing = local_panels(cx)[1]
 	if existing then cx.layout:focus(existing); return end
-	if cx.hosts:current().kind ~= "local" or not cx.layout:new_tab({block = panel_kind}) then
-		cx:toast("info", "Open Workers in a local session with Tern Orchestration enabled")
+	if not cx.layout:new_tab({block = panel_kind}) then
+		cx:toast("info", "Enable Tern Orchestration on the local host to open Workers")
 	end
 end
-tern.command({id = "open_panel", title = "Open Workers panel", icon = "sparkle", run = open_panel})
+tern.command({id = "open_panel", title = "Open Workers panel", icon = "mark",
+	description = "View live workers, answer requests and review recent results on the local host.", run = open_panel})
 local function worker_scope(cx)
 	local scope = focus_scope(cx)
 	local pane = cx.session:focused()
@@ -1859,7 +1869,6 @@ local function notify_workers(x, cx)
 	seen_workers = current
 end
 local chat_pins = {}
-local pin_order = 0
 local function pin_ranges(ranges)
 	local result = {}
 	for _, r in ipairs(ranges or {}) do
@@ -1868,75 +1877,22 @@ local function pin_ranges(ranges)
 	end
 	return result
 end
-local function pin_groups(pins)
-	local surfaces, ordered, groups = {}, {}, {}
-	for _, pin in pairs(pins) do table.insert(ordered, pin) end
-	table.sort(ordered, function(a, b)
-		if #a.ranges ~= #b.ranges then return #a.ranges < #b.ranges end
-		return a.order < b.order
-	end)
-	for _, pin in ipairs(ordered) do
-		local surface = pin.surface or false
-		local nodes = surfaces[surface] or {}
-		surfaces[surface] = nodes
-		for _, range in ipairs(pin.ranges) do
-			local group = nodes[range.node] or {}
-			nodes[range.node] = group
-			if group[#group] ~= pin then table.insert(group, pin) end
-		end
-	end
-	for _, pin in ipairs(ordered) do
-		local nodes = surfaces[pin.surface or false]
-		local shared
-		for _, range in ipairs(pin.ranges) do
-			local group = nodes[range.node]
-			if group.carrier then shared = group; break end
-			if #group > 1 and not shared then shared = group end
-		end
-		if shared then
-			shared.carrier = shared.carrier or pin
-			groups[pin] = shared
-		end
-	end
-	return groups
-end
-local function render_pin(cx, pane, pin, group)
-	local badge
-	if not group then badge = concise(pin.badge, 32)
-	elseif group.carrier == pin then badge = tostring(#group) .. " pins" end
+local function apply_pin(cx, pane, pin)
+	if #pin.ranges == 0 then return end
 	local spec = {
 		id = pin.id, ranges = pin.ranges, surface = pin.surface, look = pin.look, tone = pin.tone,
-		badge = badge, title = concise(pin.title, 200),
+		badge = concise(pin.badge, 32), title = concise(pin.title, 200),
 	}
 	local previous = pin.rendered
 	if not previous or previous.look ~= spec.look or previous.tone ~= spec.tone
 		or previous.badge ~= spec.badge or previous.title ~= spec.title then
 		local ok, applied = pcall(function() return cx.session:annotate(pane, spec) end)
-		if not ok or not applied then return false end
+		if not ok or not applied then return end
 		pin.rendered = spec
 	end
-	pin.group = group
-	return true
-end
-local function regroup_pins(cx, pane, pins, added)
-	local groups = pin_groups(pins)
-	if added and not render_pin(cx, pane, added, groups[added]) then return false end
-	for _, pin in pairs(pins) do
-		if pin ~= added then render_pin(cx, pane, pin, groups[pin]) end
-	end
-	return true
-end
-local function apply_pin(cx, pane, pin)
-	if #pin.ranges == 0 then return end
 	local key = pane_key(pane)
-	local pins = chat_pins[key] or {}
-	local previous = pins[pin.id]
-	if previous == pin then render_pin(cx, pane, pin, pin.group); return end
-	pin_order += 1
-	pin.order = previous and previous.order or pin_order
-	pins[pin.id] = pin
-	if not regroup_pins(cx, pane, pins, pin) then pins[pin.id] = previous; return end
-	chat_pins[key] = pins
+	chat_pins[key] = chat_pins[key] or {}
+	chat_pins[key][pin.id] = pin
 end
 local function clear_pin(cx, pane, id)
 	local key = pane_key(pane)
@@ -1945,7 +1901,7 @@ local function clear_pin(cx, pane, id)
 	if not id then chat_pins[key] = nil; return end
 	if not pins or not pins[id] then return end
 	pins[id] = nil
-	if next(pins) then regroup_pins(cx, pane, pins) else chat_pins[key] = nil end
+	if not next(pins) then chat_pins[key] = nil end
 end
 local worker_badges = {
 	running = {"→ ", "running", "accent"},
@@ -1961,8 +1917,10 @@ local function stamp_worker(cx, pane, pin, entry)
 	if status == "queued" then status = "running" end
 	local style = worker_badges[status]
 	if not style then return end
-	pin.status, pin.row = status, entry and entry.row.id
-	pin.summary = w and (w.summary or w.error)
+	local row, summary = entry and entry.row.id, w and (w.summary or w.error)
+	if pin.status == status and pin.row == row and pin.summary == summary then return end
+	if pin.rendered then pin = table.clone(pin) end
+	pin.status, pin.row, pin.summary = status, row, summary
 	pin.look = status == "running" and "highlight" or "underline"
 	pin.tone = style[3]
 	pin.badge = style[1] .. concise(pin.workerName, 16) .. " · " .. style[2]
@@ -2069,13 +2027,16 @@ local function send_passage(cx, passage, peer)
 	if peer then broker_request(b, "/api/sessions", nil, pick, handoff_headers(scope))
 	else handoff_options(b, scope, nil, pick) end
 end
-tern.command({id = "delegate_selection", title = "Orchestration: Delegate Selection…", icon = "sparkle", keys = {"alt+shift+d"}, run = function(cx)
+tern.command({id = "delegate_selection", title = "Orchestration: Delegate Selection…", icon = "mark", keys = {"alt+shift+d"},
+	description = "Give a worker the selected chat passage and instructions for the task.", run = function(cx)
 	send_passage(cx, passage_selection(cx), false)
 end})
-tern.command({id = "peer_selection", title = "Orchestration: Send Selection to Peer Tab…", icon = "forward", keys = {"alt+shift+p"}, run = function(cx)
+tern.command({id = "peer_selection", title = "Orchestration: Send Selection to Peer Tab…", icon = "forward", keys = {"alt+shift+p"},
+	description = "Send the selected passage as a quote to another live agent tab.", run = function(cx)
 	send_passage(cx, passage_selection(cx), true)
 end})
-tern.command({id = "clear_pins", title = "Orchestration: Clear Chat Passage Pins", icon = "x", run = function(cx)
+tern.command({id = "clear_pins", title = "Orchestration: Clear Chat Passage Pins", icon = "x",
+	description = "Remove all passage highlights and badges from the focused chat.", run = function(cx)
 	local pane = cx.session:focused()
 	if pane then clear_pin(cx, pane) end
 end})
@@ -2233,22 +2194,7 @@ tern.on("annotation", function(ev, cx)
 	local key = pane_key(ev.pane)
 	local pin = chat_pins[key] and chat_pins[key][ev.id]
 	if not pin then return false end
-	local scope = focus_scope(cx)
-	local group = pin.group
-	if not group or group.carrier ~= pin then
-		pin_actions(cx, ev.pane, pin, scope)
-		return true
-	end
-	local items, members = {}, {}
-	for _, member in ipairs(group) do
-		members[member.id] = member
-		table.insert(items, {id = member.id, label = member.badge, detail = concise(member.quote, 100)})
-	end
-	cx:pick({placeholder = "Choose a pin", items = items}):next(function(choice, _, next_cx)
-		local selected = choice and members[choice.id]
-		if not selected or not next_cx or stopped or not chat_pins[key] or chat_pins[key][selected.id] ~= selected then return end
-		pin_actions(next_cx, ev.pane, selected, scope)
-	end)
+	pin_actions(cx, ev.pane, pin, focus_scope(cx))
 	return true
 end)
 local sync_pane_icons_css
@@ -2629,7 +2575,7 @@ local function render_worker_widget(pane)
 	}
 end
 tern.chrome.widget("worker", {
-	name = "Workers", description = "Tern orchestration workers", icon = "sparkle",
+	name = "Workers", description = "Tern orchestration workers", icon = "mark",
 	styles = {"text", "graph", "ring", "bar"}, render = render_worker_widget,
 })
 tern.on("unload", function(_, cx)

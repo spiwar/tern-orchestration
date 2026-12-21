@@ -12,6 +12,7 @@ local renders, selection, surface, toast, choice, prompt, menu, focused = 0, nil
 local cx
 cx = {
 	agents = {list = function() return {} end},
+	hosts = {current = function() return {kind = "local"} end},
 	window_key = function() return "win" end,
 	session = {
 		focused = function() return focused end,
@@ -68,9 +69,13 @@ local replies = {
 	["/window/event"] = {},
 }
 local tern = {
-	command = function(c) commands[c.id] = c.run end,
+	command = function(c)
+		assert(c.description and #c.description > 0 and not string.find(c.description, "\\n"))
+		commands[c.id] = c.run
+	end,
 	on = function(name, callback) events[name] = callback end,
-	route = {link = noop}, chrome = {widget = noop, refresh = noop},
+	route = {link = function(callback) events.link = callback end}, chrome = {widget = noop, refresh = noop},
+	sha256 = function(input) return string.format("%x", input[4]) end,
 	timer = noop, override = noop, css = noop, now = function() return 100 end,
 	plugin = {data = ""}, fs = {read = function() return {url = "", hostToken = "host"} end},
 	json = {decode = identity, encode = identity},
@@ -109,6 +114,72 @@ async function run(script:string){
  }finally{state.destroy()}
 }
 
+test('remote Workers commands switch to the local host and keep snapshots and actions there',()=>run(`
+local here = {kind = "local", panes = {1, 2}}
+local remote = {kind = "remote", panes = {8, 9}}
+local current, switches, opened, sent = remote, 0, 0, {}
+local panels = {{pane = 9, block = "tern-orchestration.workers"}}
+focused = 8
+cx.hosts = {
+	current = function() return current end,
+	list = function() return {remote, here} end,
+	switch = function(_, host)
+		assert(host == "local" and current == remote)
+		switches += 1
+		current, focused = here, opened == 0 and 1 or 3
+	end,
+}
+cx.session.panes = function() return panels end
+cx.session.pane = function(_, id)
+	for _, panel in ipairs(panels) do if panel.pane == id then return panel end end
+	return {}
+end
+cx.layout.new_tab = function(_, launch)
+	assert(current == here and launch.block == "tern-orchestration.workers")
+	opened += 1
+	focused = 3
+	table.insert(here.panes, focused)
+	table.insert(panels, {pane = focused, block = launch.block})
+	return focused
+end
+cx.session.event = function(_, pane, ev)
+	table.insert(sent, {pane = pane, act = ev.act, value = ev.value})
+end
+commands.open_panel(cx)
+assert(switches == 1 and opened == 1 and focused == 3)
+local w = {id = "w", agent = "agent", name = "Alice", pane = "1", windowKey = "win", status = "running", elapsedMs = 20}
+snapshot({w})
+assert(#sent == 1 and sent[1].pane == 3 and sent[1].act == "workers_snapshot")
+local payload = sent[1].value
+assert(payload.running == 1 and payload.target)
+local url = "tern-tern-orchestration:workers/" .. payload.context .. "/" .. payload.groups[1].workers[1].id .. "/inspect"
+current, focused = remote, 9
+events.link({url = url, pane = 9}, cx)
+assert(not requests["/api/widget/action"])
+focused = 8
+snapshot({w})
+assert(#sent == 2 and sent[2].pane == 3)
+commands.open_panel(cx)
+assert(switches == 2 and opened == 1 and focused == 3)
+events.link({url = url, pane = 3}, cx)
+local input = requests["/api/widget/action"].body
+assert(input.action == "inspect" and input.workerId == "w" and input.pane == "1" and input.targetCoordinatorId == "me")
+focused = 1
+commands.open_panel(cx)
+assert(switches == 2 and opened == 1 and focused == 3)
+`))
+
+test('a failed local host switch never opens a remote Workers block',()=>run(`
+cx.hosts.current = function() return {kind = "remote"} end
+cx.hosts.switch = function() error("offline") end
+commands.open_panel(cx)
+assert(toast == "Could not switch to the local host for Workers")
+toast = nil
+cx.hosts.switch = noop
+commands.open_panel(cx)
+assert(toast == "Could not switch to the local host for Workers")
+`))
+
 test('selection requires text and control, delegates with bounded ranges, and updates changed worker badges only',()=>run(`
 commands.delegate_selection(cx)
 assert(toast == "Highlight text in a chat first")
@@ -133,6 +204,11 @@ w.status = "running"
 snapshot({w})
 assert(renders == 1)
 w.waiting = true
+local annotate = cx.session.annotate
+cx.session.annotate = function() return false end
+snapshot({w})
+assert(notes[id].badge == "→ Alice · running" and click(id, nil) and menu[1].label == "Alice · running")
+cx.session.annotate = annotate
 snapshot({w})
 assert(notes[id].badge == "! Alice · input" and notes[id].tone == "warning")
 assert(click(id, "Review / Answer") and requests["/api/widget/action"].body.action == "review")
@@ -167,7 +243,7 @@ commands.peer_selection(cx)
 assert(toast == "No other live peer sessions")
 `))
 
-test('a shared badge opens both audit pins and the secondary mark opens its own actions',()=>run(`
+test('audit pins on the same node each open their own actions directly',()=>run(`
 local first = {id = "verified", badge = "✓ verified", note = "Verified live", quote = "Good thing we tested it live", tone = "success"}
 local second = {id = "bug", badge = "! click me", note = "Investigate", quote = "caught a huge real-world bug", tone = "warning", look = "highlight"}
 surface = {surface = {id = "chat"}, main = {id = "message", k = "md", p = {text = first.quote .. " and " .. second.quote}}}
@@ -175,23 +251,19 @@ audit({first})
 assert(notes.verified.badge == first.badge and click("verified", nil) and menu[1].detail == first.note)
 audit({second})
 local a, b = notes.verified, notes.bug
-assert(a.badge == "2 pins" and b.badge == nil)
+assert(a.badge == first.badge and b.badge == second.badge and renders == 2)
 assert(a.look == "underline" and a.tone == "success" and a.title == first.note)
 assert(b.look == "highlight" and b.tone == "warning" and b.title == second.note)
 assert(a.ranges[1].from == 0 and a.ranges[1].to == #first.quote)
 assert(b.ranges[1].from == #first.quote + 5 and b.ranges[1].to == #surface.main.p.text)
-assert(click("verified", nil) and #menu == 2)
-assert(menu[1].label == first.badge and menu[1].detail == first.quote)
-assert(menu[2].label == second.badge and menu[2].detail == second.quote)
-assert(click("verified", first.badge) and menu[1].detail == first.note)
-assert(click("verified", second.badge) and menu[1].detail == second.note)
+assert(click("verified", nil) and menu[1].detail == first.note)
 assert(click("bug", nil) and menu[1].detail == second.note)
-assert(click("verified", {second.badge, "Clear pin"}))
-assert(not notes.bug and notes.verified.badge == first.badge)
+assert(click("bug", "Clear pin"))
+assert(not notes.bug and notes.verified == a and renders == 2)
 assert(click("verified", nil) and menu[1].detail == first.note)
 `))
 
-test('group counts survive replacement, promotion, moving a pin and clearing the whole pane',()=>run(`
+test('replacing, moving and clearing pins leaves neighboring badges untouched',()=>run(`
 surface = {surface = {id = "chat"}, main = {k = "col", c = {
 	{id = "one", k = "text", p = {text = "first second third"}},
 	{id = "two", k = "code", p = {text = "fourth fifth"}},
@@ -200,26 +272,25 @@ local function pin(id, quote)
 	return {id = id, badge = "Review " .. quote, note = "Check " .. quote, quote = quote}
 end
 audit({pin("a", "first"), pin("b", "second"), pin("c", "third"), pin("d", "fourth")})
-assert(notes.a.badge == "3 pins" and not notes.b.badge and not notes.c.badge)
-assert(notes.d.badge == "Review fourth")
+assert(notes.a.badge == "Review first" and notes.b.badge == "Review second" and notes.c.badge == "Review third")
+assert(notes.d.badge == "Review fourth" and renders == 4)
 clear("a")
-assert(not notes.a and notes.b.badge == "2 pins" and not notes.c.badge)
+assert(not notes.a and renders == 4)
 audit({pin("b", "first"), pin("c", "second")})
-assert(notes.b.badge == "2 pins" and not notes.c.badge)
-assert(click("b", nil) and #menu == 2 and menu[1].label == "Review first" and menu[2].label == "Review second")
+assert(notes.b.badge == "Review first" and notes.c.badge == "Review second" and renders == 6)
 assert(notes.b.ranges[1].from == 0 and notes.c.ranges[1].from == 6)
 audit({pin("b", "fifth")})
-assert(notes.c.badge == "Review second" and notes.d.badge == "2 pins" and not notes.b.badge)
-assert(click("d", "Review fifth") and menu[1].detail == "Check fifth")
+assert(notes.c.badge == "Review second" and notes.d.badge == "Review fourth" and notes.b.badge == "Review fifth")
+assert(click("b", nil) and menu[1].detail == "Check fifth")
 clear("d")
-assert(notes.b.badge == "Review fifth" and notes.b.ranges[1].node == "two")
+assert(notes.b.ranges[1].node == "two" and renders == 7)
 clear(nil)
 assert(not next(notes) and not click("b", nil))
 audit({pin("a", "first")})
 assert(notes.a.badge == "Review first")
 `))
 
-test('pane and surface isolate groups with identical node ids',()=>run(`
+test('pins retain pane and surface identity across identical node ids',()=>run(`
 surface = {surface = {id = "chat"}, main = {id = "shared", k = "text", p = {text = "alpha beta"}}}
 local a = {id = "a", badge = "A", note = "first", quote = "alpha"}
 local b = {id = "b", badge = "B", note = "second", quote = "beta"}
@@ -228,40 +299,46 @@ audit({a}, "2")
 surface.surface.id = "other"
 audit({b})
 assert(notes.a.badge == "A" and notes.b.badge == "B" and pane_notes[2].a.badge == "A")
+assert(notes.a.surface == "chat" and notes.b.surface == "other")
 surface.surface.id = "chat"
 audit({b})
-assert(notes.a.badge == "2 pins" and not notes.b.badge and pane_notes[2].a.badge == "A")
+assert(notes.a.badge == "A" and notes.b.badge == "B" and notes.b.surface == "chat")
+assert(pane_notes[2].a.surface == "chat" and not pane_notes[2].b)
 clear(nil)
 assert(pane_notes[2].a.badge == "A")
 `))
 
-test('a stale group picker cannot act on a replacement pin and rejected annotations do not change membership',()=>run(`
+test('failed annotations preserve existing pins and stale actions cannot clear replacements',()=>run(`
 surface = {surface = {id = "chat"}, main = {id = "message", k = "text", p = {text = "alpha beta gamma"}}}
 local a = {id = "a", badge = "A", note = "first", quote = "alpha"}
 local b = {id = "b", badge = "B", note = "second", quote = "beta"}
 audit({a})
 local annotate = cx.session.annotate
+local replacement = {id = "a", badge = "New", note = "replacement", quote = "gamma"}
 cx.session.annotate = function() return false end
-audit({b})
+audit({b, replacement})
 assert(notes.a.badge == "A" and not notes.b and not click("b", nil))
+assert(click("a", nil) and menu[1].detail == "first")
+cx.session.annotate = function() error("unavailable") end
+audit({replacement})
+assert(notes.a.badge == "A" and click("a", nil) and menu[1].detail == "first")
 cx.session.annotate = annotate
-audit({b})
-local pick, select_second = cx.pick
+local pick, clear_old = cx.pick
 cx.pick = function(_, options)
 	return {next = function(_, callback)
-		select_second = function() callback(options.items[2], nil, cx) end
+		for _, item in ipairs(options.items) do
+			if item.id == "clear" then clear_old = function() callback(item, nil, cx) end end
+		end
 	end}
 end
 assert(click("a", nil))
 cx.pick = pick
-audit({{id = "b", badge = "New", note = "replacement", quote = "gamma"}})
-choice = "Clear pin"
-select_second()
-assert(notes.b and notes.a.badge == "2 pins")
-assert(click("a", "New") and menu[1].detail == "replacement")
+audit({replacement})
+clear_old()
+assert(notes.a.badge == "New" and click("a", nil) and menu[1].detail == "replacement")
 `))
 
-test('a multi-node selection shares badges with pins on later nodes and counts repeated ranges once',()=>run(`
+test('a multi-node selection keeps all ranges and its own badge beside individual audit pins',()=>run(`
 local first = {node = "first", from = 0, to = 3, of = "drawn"}
 local last = {node = "last", from = 0, to = 3, of = "drawn"}
 local extra = {node = "last", from = 4, to = 8, of = "drawn"}
@@ -275,34 +352,33 @@ surface = {surface = {id = "chat"}, main = {k = "col", c = {
 	{id = "last", k = "text", p = {text = "two more"}},
 }}}
 audit({{id = "end", badge = "End", note = "second", quote = "two"}})
-assert(notes["end"].badge == "2 pins" and not notes[id].badge and #notes[id].ranges == 3)
-assert(click("end", "↗ Peer") and menu[1].label == "Focus peer tab")
+assert(notes["end"].badge == "End" and notes[id].badge == "↗ Peer" and #notes[id].ranges == 3)
+assert(click("end", nil) and menu[1].detail == "second")
 audit({{id = "start", badge = "Start", note = "first", quote = "one"}})
-assert(notes.start.badge == "2 pins" and notes["end"].badge == "2 pins" and not notes[id].badge)
-assert(click("start", nil) and #menu == 2 and menu[2].label == "↗ Peer")
+assert(notes.start.badge == "Start" and notes["end"].badge == "End" and notes[id].badge == "↗ Peer")
+assert(click("start", nil) and menu[1].detail == "first")
+assert(click(id, nil) and menu[1].label == "Focus peer tab")
 clear("end")
-assert(notes.start.badge == "2 pins" and not notes[id].badge)
 clear("start")
-assert(notes[id].badge == "↗ Peer" and #notes[id].ranges == 3)
+assert(notes[id].badge == "↗ Peer" and #notes[id].ranges == 3 and renders == 3)
 `))
 
-test('mixed groups retain selection ranges and restore the latest worker status without redundant renders',()=>run(`
+test('overlapping peer and worker badges update independently without redundant renders',()=>run(`
 selection, choice = passage, "Peer"
 commands.peer_selection(cx)
 choice = "Default worker"
 commands.delegate_selection(cx)
 local id = "wpin:w"
-assert(notes["ppin:m"].badge == "2 pins" and not notes[id].badge and #notes[id].ranges == 16)
+assert(notes["ppin:m"].badge == "↗ Peer" and notes[id].badge == "→ Alice · running" and #notes[id].ranges == 16)
 local worker = {id = "w", agent = "agent", name = "Alice", pane = "1", windowKey = "win", status = "running", waiting = true}
 snapshot({worker})
-assert(notes[id].tone == "warning" and not notes[id].badge)
-local count = renders
+assert(notes[id].tone == "warning" and notes[id].badge == "! Alice · input" and renders == 3)
 snapshot({worker})
-assert(renders == count)
-assert(click("ppin:m", "↗ Peer") and menu[1].label == "Focus peer tab")
-assert(click("ppin:m", "! Alice · input") and menu[2].label == "Review / Answer")
+assert(renders == 3)
+assert(click("ppin:m", nil) and menu[1].label == "Focus peer tab")
+assert(click(id, nil) and menu[2].label == "Review / Answer")
 clear("ppin:m")
-assert(notes[id].badge == "! Alice · input")
+assert(notes[id].badge == "! Alice · input" and renders == 3)
 assert(click(id, "Review / Answer") and requests["/api/widget/action"].body.workerId == "w")
 `))
 

@@ -3,12 +3,15 @@ id = "tern-orchestration"
 name = "Tern Orchestration"
 version = "0.1.0"
 description = "Native multi-agent orchestration and cross-agent session handoff across omp and ACP chats."
-icon = "sparkle"
+icon = "mark"
 host = "plugin/host.luau"
 window = "plugin/window.luau"
+
+[icons]
+mark = "plugin/icons/mark.svg"
 
 [[blocks]]
 id = "workers"
 title = "Workers"
-icon = "sparkle"
+icon = "mark"
 palette = true
