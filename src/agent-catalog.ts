@@ -93,27 +93,54 @@ export function unavailableModel(requested:string,agent:string,models:CatalogMod
  return `Model "${requested}" is not available on agent "${agent}".${found} Available on "${agent}": ${available}${models.length>25?', …':''}.`
 }
 
-export async function probeAgentCatalog(spec:AgentSpec,opts:{cwd?:string;signal?:AbortSignal}={}):Promise<AgentCatalogEntry>{
+type ProbeStage='spawn'|'initialize'|'session/new'|'parse'
+
+export class CatalogProbeError extends Error{
+ constructor(readonly stage:ProbeStage,readonly reason:string,readonly elapsedMs:number){
+  super(`${stage}: ${reason}`)
+ }
+}
+
+function probeFailureReason(stage:ProbeStage,error:unknown){
+ if(stage==='spawn'){
+  const code=(error as NodeJS.ErrnoException)?.code
+  return code==='ENOENT'?'executable or cwd not found':code==='EACCES'||code==='EPERM'?'permission denied':'could not start process'
+ }
+ if(stage==='parse')return 'invalid catalog response'
+ const message=error instanceof Error?error.message:''
+ if(/^acp process (exited|stopped)/.test(message))return 'ACP process exited'
+ if(/authentication required|not authenticated|unauthorized/i.test(message))return 'authentication required'
+ if(/method not found/i.test(message))return 'method not found'
+ return 'ACP request failed'
+}
+
+export async function probeAgentCatalog(spec:AgentSpec,opts:{cwd?:string;signal?:AbortSignal;timeoutMs?:number}={}):Promise<AgentCatalogEntry>{
+ const started=performance.now()
  const cwd=opts.cwd??process.cwd()
- const deadline=AbortSignal.timeout(spec.source==='custom'||spec.id==='omp'?20_000:5000)
+ const timeoutMs=opts.timeoutMs??20_000
+ const deadline=AbortSignal.timeout(timeoutMs)
  const signal=opts.signal?AbortSignal.any([opts.signal,deadline]):deadline
- signal.throwIfAborted()
- const client=new AcpClient([spec.command,...spec.args],cwd,{
-  ...spec.env,TERN_ORCH_TSP_WRAPPED:'1',TERN_PANE:undefined,TERN_WINDOW_PANE:undefined,
- })
- const stop=()=>{void client.stop()}
- let updates:AcpSessionConfig={}
- client.on('notification',m=>{
-  const u=m.params?.update??m.params
-  if((u?.sessionUpdate??u?.type)==='config_option_update')updates=mergeSessionConfig(updates,u)
- })
- signal.addEventListener('abort',stop,{once:true})
+ let stage:ProbeStage='spawn',client:AcpClient|undefined
  try{
-  const init=await client.request('initialize',acpInitialize)
-  const config=await client.request('session/new',{cwd,mcpServers:[]})
+  signal.throwIfAborted()
+  client=new AcpClient([spec.command,...spec.args],cwd,{
+   ...spec.env,TERN_ORCH_TSP_WRAPPED:'1',TERN_PANE:undefined,TERN_WINDOW_PANE:undefined,
+  })
+  let updates:AcpSessionConfig={}
+  client.on('notification',m=>{
+   const u=m.params?.update??m.params
+   if((u?.sessionUpdate??u?.type)==='config_option_update')updates=mergeSessionConfig(updates,u)
+  })
+  stage='initialize'
+  const init=await client.request(stage,acpInitialize,{signal})
+  stage='session/new'
+  const config=await client.request(stage,{cwd,mcpServers:[]},{signal})
+  stage='parse'
   return parseAgentCatalog(spec.id,init,mergeSessionConfig(mergeSessionConfig(init,config),updates))
+ }catch(error){
+  const reason=deadline.aborted?'timed out after '+timeoutMs+'ms':signal.aborted?'broker shutdown':probeFailureReason(stage,error)
+  throw new CatalogProbeError(stage,reason,Math.round(performance.now()-started))
  }finally{
-  signal.removeEventListener('abort',stop)
-  await client.stop()
+  await client?.stop()
  }
 }

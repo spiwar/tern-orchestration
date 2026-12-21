@@ -132,7 +132,7 @@ test('MCP probes only requested agents, caches discoveries, pins recent models, 
  const {b,env,calls}=await setup()
  expect((await callTool('list_agents',{agent:'agy'},env)).available_agents[0].models).toBeUndefined()
  const agy=(await callTool('list_agents',{agent:'AGY',refresh:true},env)).available_agents
- expect(agy).toEqual([{id:'agy',name:'agy',source:'custom',ready:true,models:[{id:'gemini-3-pro',name:'Gemini 3 Pro'},{id:'default-model'},{id:'gemini-3-pro-low',name:'Gemini 3 Pro (Low)'}],efforts:['Low','High']}])
+ expect(agy).toEqual([{id:'agy',name:'agy',source:'custom',ready:true,models:[{id:'gemini-3-pro',name:'Gemini 3 Pro'},{id:'default-model'},{id:'gemini-3-pro-low',name:'Gemini 3 Pro (Low)'}],efforts:['Low','High'],catalog_updated_at:b.store.agentCatalog('agy')[0].updatedAt}])
  expect(calls('agy').map(call=>call.method)).toEqual(['initialize','session/new'])
  expect(calls('agy')[1].params.mcpServers).toEqual([])
  expect(b.store.agentCatalog().map(entry=>entry.agentId)).toEqual(['agy'])

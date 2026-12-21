@@ -1,13 +1,13 @@
-import {afterEach, expect, test} from 'bun:test'
+import {afterEach, expect, spyOn, test} from 'bun:test'
 import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {delimiter, dirname, join, resolve} from 'node:path'
 import {discoverAgents, providerIcon, resolveAgent} from '../src/agent-registry'
+import {probeAgentCatalog} from '../src/agent-catalog'
 import {createBroker} from '../src/broker'
 import {Store} from '../src/db'
 import {callTool} from '../src/mcp-server'
 import {settledWorker} from './helpers/settled-worker'
-import {cleanEnv} from './helpers/clean-env'
 
 let scratch: string | undefined
 function tempDir() {return scratch = mkdtempSync(join(tmpdir(), 'tern-agents-'))}
@@ -125,6 +125,30 @@ test('built-in Codex prefers an explicit executable, then native Codex outside s
  }
 })
 
+test('built-in Claude skips batch files and shims, prefers an explicit CLI and otherwise uses the SDK fallback',()=>{
+ const dir=tempDir(),settingsPath=join(dir,'settings.json')
+ const batch=join(dir,'batch'),native=join(dir,process.platform==='win32'?'claude.exe':'claude')
+ mkdirSync(batch)
+ for(const ext of ['cmd','bat'])writeFileSync(join(batch,'claude.'+ext),'',{mode:0o755})
+ const path=[resolve('shims'),batch,dir].join(delimiter)
+ const cli=()=>discoverAgents({settingsPath,localAppData:dir,path}).find(spec=>spec.id==='claude')?.env?.CLAUDE_CODE_EXECUTABLE
+ const prior=process.env.CLAUDE_CODE_EXECUTABLE
+ try{
+  delete process.env.CLAUDE_CODE_EXECUTABLE
+  expect(cli()).toBeUndefined()
+  writeFileSync(native,'',{mode:0o755})
+  expect(cli()).toBe(native)
+  process.env.CLAUDE_CODE_EXECUTABLE=process.execPath
+  expect(cli()).toBe(process.execPath)
+  const override=join(dir,'custom')
+  writeFileSync(settingsPath,JSON.stringify({agents:{custom:[{id:'claude',command:process.execPath,env:{CLAUDE_CODE_EXECUTABLE:override}}]}}))
+  expect(cli()).toBe(override)
+ }finally{
+  if(prior===undefined)delete process.env.CLAUDE_CODE_EXECUTABLE
+  else process.env.CLAUDE_CODE_EXECUTABLE=prior
+ }
+})
+
 test('migrates an existing workers table and preserves legacy rows',()=>{
  const path = join(tempDir(),'orch.sqlite')
  const old = new Store(path)
@@ -143,20 +167,106 @@ test('migrates an existing workers table and preserves legacy rows',()=>{
  finally {reopened.close()}
 })
 
-test('a failed custom catalog refresh keeps the last usable model and reports the failed refresh',async()=>{
+function catalogAdapter(dir:string){
+ const script=join(dir,'adapter.cjs')
+ writeFileSync(script,`
+  const fs=require('node:fs'),path=require('node:path')
+  const behavior=process.argv[2]
+  const lines=require('node:readline').createInterface({input:process.stdin})
+  lines.on('close',()=>process.exit(0))
+  lines.on('line',line=>{
+   const {id,method}=JSON.parse(line)
+   fs.appendFileSync(path.join(__dirname,'requests'),method+'\\n')
+   const send=body=>console.log(JSON.stringify({jsonrpc:'2.0',id,...body}))
+   if(behavior===method)return send({error:{code:-32603,message:'private request details\\nsecret'}})
+   if(method==='initialize')return send({result:{protocolVersion:1}})
+   const respond=()=>send({result:{sessionId:'catalog',models:{availableModels:[{modelId:'fresh'}]}}})
+   if(behavior==='ready')return respond()
+   const timer=setInterval(()=>{
+    if(!fs.existsSync(path.join(__dirname,'release')))return
+    clearInterval(timer)
+    respond()
+   },10)
+  })
+ `)
+ return script
+}
+
+test('slow built-in refresh shares one probe past the list wait and replaces cached models',async()=>{
  const dir=tempDir(),settingsPath=join(dir,'settings.json')
- writeFileSync(settingsPath,JSON.stringify({agents:{custom:[{id:'zcode',command:process.execPath,args:['-e','process.exit(1)']}]}}))
+ const script=catalogAdapter(dir)
+ const broker=await createBroker({dataDir:dir,settingsPath,catalogWaitMs:30,catalogProbeTimeoutMs:3000})
+ const prior=process.env.TERN_CLAUDE_ACP
+ try{
+  process.env.TERN_CLAUDE_ACP=script
+  broker.catalog({agentId:'claude',models:[{id:'old'}],efforts:[],modes:[],capabilities:{},updatedAt:1})
+  const env={TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'test'}
+  const list=async(agent:string,refresh=false)=>(await callTool('list_agents',{agent,refresh},env)).available_agents[0]
+  const pages=await Promise.all([list('claude',true),list('CLAUDE',true)])
+  for(const row of pages){
+   expect(row).toMatchObject({source:'builtin',catalog_status:'refreshing',catalog_updated_at:1,models:[{id:'old'}]})
+   expect(row).not.toHaveProperty('catalog_error')
+  }
+  writeFileSync(join(dir,'release'),'')
+  const end=Date.now()+3500
+  let row=await list('claude')
+  while(row.catalog_status==='refreshing'&&Date.now()<end){
+   await Bun.sleep(15)
+   row=await list('claude')
+  }
+  expect(row.models).toEqual([{id:'fresh'}])
+  expect(row.catalog_updated_at).toBeGreaterThan(1)
+  expect(row).not.toHaveProperty('catalog_status')
+  expect(row).not.toHaveProperty('catalog_error')
+  expect(readFileSync(join(dir,'requests'),'utf8').trim().split('\n')).toEqual(['initialize','session/new'])
+ }finally{
+  if(prior===undefined)delete process.env.TERN_CLAUDE_ACP
+  else process.env.TERN_CLAUDE_ACP=prior
+  await broker.stop()
+ }
+})
+
+test('catalog errors distinguish spawn, ACP requests, deadline and shutdown without exposing adapter text',async()=>{
+ const dir=tempDir(),script=catalogAdapter(dir)
+ const spec={id:'claude',name:'Claude',source:'builtin' as const,ready:true,command:process.execPath,args:[script]}
+ await expect(probeAgentCatalog({...spec,command:join(dir,'missing')})).rejects.toThrow(/^spawn: /)
+ for(const stage of ['initialize','session/new']){
+  await expect(probeAgentCatalog({...spec,args:[script,stage]})).rejects.toThrow(new RegExp('^'+stage+': ACP request failed$'))
+ }
+ await expect(probeAgentCatalog(spec,{timeoutMs:500})).rejects.toThrow(/^session\/new: timed out after 500ms$/)
+ const shutdown=new AbortController()
+ const pending=probeAgentCatalog(spec,{signal:shutdown.signal})
+ shutdown.abort()
+ await expect(pending).rejects.toThrow(/^initialize: broker shutdown$/)
+})
+
+test('a failed custom catalog refresh keeps the last usable model and clears diagnostics after recovery',async()=>{
+ const dir=tempDir(),settingsPath=join(dir,'settings.json')
+ const configure=(args:string[])=>writeFileSync(settingsPath,JSON.stringify({agents:{custom:[{id:'zcode',command:process.execPath,args}]}}))
+ configure(['-e','console.error("private stderr\\nsecret");process.exit(1)'])
  const broker=await createBroker({dataDir:dir,settingsPath})
+ const warn=spyOn(console,'warn').mockImplementation(()=>{})
  try{
   const env={TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'test'}
   const catalog={agentId:'zcode',models:[{id:'plan\\GLM-5.4'}],efforts:['high'],modes:['plan'],capabilities:{},updatedAt:1}
   broker.catalog(catalog)
   const {available_agents}=await callTool('list_agents',{agent:'ZCode',refresh:true},env)
-  expect(available_agents[0]).toMatchObject({ready:true,catalog_status:'refresh_failed',models:catalog.models})
+  expect(available_agents[0]).toMatchObject({ready:true,catalog_status:'refresh_failed',catalog_updated_at:1,catalog_error:'initialize: ACP process exited',models:catalog.models})
+  expect(warn).toHaveBeenCalledWith(expect.stringMatching(/agent="zcode" stage=initialize elapsedMs=\d+ reason=ACP process exited$/))
+  expect(JSON.stringify(warn.mock.calls)).not.toMatch(/private|secret/)
+  expect((await callTool('list_agents',{agent:'zcode'},env)).available_agents[0]).toEqual(available_agents[0])
   broker.catalog({...catalog,updatedAt:Date.now()})
   const current=await callTool('list_agents',{agent:'zcode'},env)
   expect(current.available_agents[0]).not.toHaveProperty('catalog_status')
- }finally{await broker.stop()}
+  expect(current.available_agents[0]).not.toHaveProperty('catalog_error')
+  const retry=async()=>(await callTool('list_agents',{agent:'zcode',refresh:true},env)).available_agents[0]
+  expect((await retry()).catalog_status).toBe('refresh_failed')
+  configure([catalogAdapter(dir),'ready'])
+  const recovered=await retry()
+  expect(recovered.models).toEqual([{id:'fresh'}])
+  expect(recovered).not.toHaveProperty('catalog_status')
+  expect(recovered).not.toHaveProperty('catalog_error')
+ }finally{warn.mockRestore();await broker.stop()}
 })
 
 test('delegates to a custom ACP agent and lists it through status and MCP',async()=>{
@@ -199,7 +309,7 @@ test('delegates to a custom ACP agent and lists it through status and MCP',async
   expect(status.available_agents.at(-1)?.ready).toBe(true)
   expect(status.available_agents.at(-1)?.env).toBeUndefined()
   const agents = await callTool('list_agents',{},mcpEnv)
-  expect(agents.available_agents.at(-1)).toEqual({id:custom.id,name:custom.id,source:'custom',ready:true,models:[],efforts:[]})
+  expect(agents.available_agents.at(-1)).toEqual({id:custom.id,name:custom.id,source:'custom',ready:true,models:[],efforts:[],catalog_updated_at:expect.any(Number)})
   expect(agents.workers).toContainEqual(expect.objectContaining({id:result.worker_id,agent:custom.id,status:'done'}))
  } finally {await broker.stop()}
 })

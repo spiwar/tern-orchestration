@@ -84,6 +84,10 @@ export function discoverAgents(opts: DiscoveryOptions = {}): AgentSpec[] {
  const codexPath = process.env.CODEX_PATH || executable(windows ? 'codex.exe' : 'codex', opts.path)
   || (windows && executable(join(localAppData, 'Programs', 'OpenAI', 'Codex', 'bin', 'codex.exe'), opts.path))
  if (codexPath) codex.env = {CODEX_PATH: codexPath}
+ const claude = nodeAgent('claude', 'Claude Code', 'claude-agent-acp', process.env.TERN_CLAUDE_ACP)
+ const claudePath = claude.env?.CLAUDE_CODE_EXECUTABLE ?? process.env.CLAUDE_CODE_EXECUTABLE
+  ?? executable(windows ? 'claude.exe' : 'claude', opts.path)
+ if (claudePath) claude.env = {...claude.env, CLAUDE_CODE_EXECUTABLE: claudePath}
  const copilot = process.env.TERN_COPILOT_BIN || executable('copilot',opts.path)
   || (windows ? join(localAppData, 'Programs', 'Microsoft VS Code', 'bin', 'copilot-shim', 'copilot.exe') : 'copilot')
  const copilotReady = !!executable(copilot,opts.path)
@@ -95,7 +99,7 @@ export function discoverAgents(opts: DiscoveryOptions = {}): AgentSpec[] {
  const ompReady = !!executable(omp, opts.path)
  const builtins: AgentSpec[] = [
   codex,
-  nodeAgent('claude', 'Claude Code', 'claude-agent-acp', process.env.TERN_CLAUDE_ACP),
+  claude,
   {id: 'copilot', name: 'GitHub Copilot', source: 'builtin', command: copilot, args: ['--acp'], ready: copilotReady,
    detail: copilotReady ? undefined : `Executable not found: ${copilot}`},
   {id: 'agy', name: 'Antigravity', source: 'builtin', command: agy, args: ['acp'], ready: agyReady,

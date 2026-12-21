@@ -18,7 +18,7 @@ import {fileURLToPath} from 'node:url'
 import {AcpWorkerRuntime,commandInput,isAllowOption,permissionOptions,permissionResult,type RuntimeHooks,type RuntimeStartOptions,type SteerResult} from './acp-runtime'
 import {discoverAgents,effortsForAgent,handoffAgents} from './agent-registry'
 import {isTextOnlyMode} from './provider-profiles'
-import {matchCatalogModel,ModelUnavailableError,probeAgentCatalog,unavailableModel} from './agent-catalog'
+import {CatalogProbeError,matchCatalogModel,ModelUnavailableError,probeAgentCatalog,unavailableModel} from './agent-catalog'
 import {buildHandoffPacket,captureGitSnapshot} from './handoff'
 import {Coordinators} from './coordinators'
 import {SessionRouter} from './session-router'
@@ -35,7 +35,7 @@ export interface RuntimeLike{
  waitForToolBoundary?(toolIds:Iterable<string>,signal?:AbortSignal):Promise<'settled'|'aborted'>
  readonly jobs?:TrayWorkerSnapshot['jobs'];start(d:DispatchRecord,prompt:string):Promise<void>;stop():Promise<void>;cancel?():Promise<void>;steer?(prompt:string):Promise<SteerResult>;supportsSteer?:boolean;sessionId?:string;readonly hasBackgroundWork?:boolean}
 export type RuntimeFactory=(w:WorkerRecord,h:RuntimeHooks,o:RuntimeStartOptions)=>RuntimeLike
-export interface BrokerOpts{dataDir:string;port?:number;token?:string;quietGraceMs?:number;idleRuntimeMs?:number;runtimeFactory?:RuntimeFactory;cliPath?:string;bunExe?:string;settingsPath?:string;onShutdown?:()=>void}
+export interface BrokerOpts{dataDir:string;port?:number;token?:string;quietGraceMs?:number;idleRuntimeMs?:number;catalogProbeTimeoutMs?:number;catalogWaitMs?:number;runtimeFactory?:RuntimeFactory;cliPath?:string;bunExe?:string;settingsPath?:string;onShutdown?:()=>void}
 const defaultCliPath=fileURLToPath(new URL('./cli.ts',import.meta.url))
 const defaultFactory:RuntimeFactory=(w,h,o)=>new AcpWorkerRuntime(w,h,o)
 const workerCompletion='Completion will wake this chat automatically — do not poll; continue other work or end your turn.'
@@ -121,7 +121,7 @@ export class Broker implements RuntimeHooks{
  private handoffLaunches=new Map<string,(x:HandoffLaunch)=>void>()
  private shutdown=new AbortController()
  private catalogProbes=new Map<string,Promise<void>>()
- private failedProbes=new Set<string>()
+ private catalogErrors=new Map<string,string>()
  private storeHandle?:Store
  private coordinatorHandle?:Coordinators
  private lockHeld=false
@@ -164,6 +164,7 @@ export class Broker implements RuntimeHooks{
   for(const resolve of this.handoffLaunches.values())resolve({ok:false,error:'broker stopped'})
   this.handoffLaunches.clear()
   for(const r of this.runtimes.values())await r.stop().catch(()=>{})
+  await Promise.allSettled(this.catalogProbes.values())
   this.server?.stop(true)
   this.storeHandle?.close()
   if(this.lockHeld)releaseBrokerLock(this.opts.dataDir,this.epoch)
@@ -251,7 +252,7 @@ export class Broker implements RuntimeHooks{
    if(u.searchParams.get('refresh')==='1'){
     const refresh=this.warmCatalog(agent)
     const budget=Promise.withResolvers<void>()
-    const timer=setTimeout(budget.resolve,5000)
+    const timer=setTimeout(budget.resolve,this.opts.catalogWaitMs??5000)
     try{await Promise.race([refresh,budget.promise])}finally{clearTimeout(timer)}
    }
    if(binding&&!this.matchingBinding(binding))throw new RequestError('stale coordinator attachment',409)
@@ -718,8 +719,12 @@ export class Broker implements RuntimeHooks{
    const id=spec.id.toLowerCase(),pending=this.catalogProbes.get(id)
    if(pending)return pending
    const updatedAt=now()
-   const probe=probeAgentCatalog(spec,{signal:this.shutdown.signal})
-    .then(entry=>this.catalog({...entry,updatedAt}),()=>{this.failedProbes.add(id)})
+   const probe=probeAgentCatalog(spec,{signal:this.shutdown.signal,timeoutMs:this.opts.catalogProbeTimeoutMs})
+    .then(entry=>this.catalog({...entry,updatedAt}),error=>{
+     const failure=error instanceof CatalogProbeError?error:new CatalogProbeError('spawn','probe failed',now()-updatedAt)
+     console.warn(`Catalog refresh failed: agent=${JSON.stringify(id)} stage=${failure.stage} elapsedMs=${failure.elapsedMs} reason=${failure.reason}`)
+     this.catalogErrors.set(id,failure.message)
+    })
     .finally(()=>this.catalogProbes.delete(id))
    this.catalogProbes.set(id,probe)
    return probe
@@ -737,8 +742,11 @@ export class Broker implements RuntimeHooks{
      return !variant||!ids.has(variant[1])||!entry.efforts.includes(variant[2])
     })
    }
-   const catalog_status=this.catalogProbes.has(key)?'refreshing':this.failedProbes.has(key)?'refresh_failed':undefined
-   const row={id,name,source,ready,models:entry?[] as AgentCatalogEntry['models']:undefined,efforts:entry?.efforts,catalog_status}
+   const refreshing=this.catalogProbes.has(key)
+   const catalog_error=refreshing?undefined:this.catalogErrors.get(key)
+   const catalog_status=refreshing?'refreshing':catalog_error?'refresh_failed':undefined
+   const row={id,name,source,ready,models:entry?[] as AgentCatalogEntry['models']:undefined,efforts:entry?.efforts,
+    catalog_status,catalog_error,catalog_updated_at:entry?.updatedAt}
    return {row,models,header:jsonBytes(row)+1}
   })
   const available_agents:typeof entries[number]['row'][]=[]
@@ -797,8 +805,8 @@ export class Broker implements RuntimeHooks{
  }
  catalog(entry:AgentCatalogEntry){
   if(this.closed)return
-  this.failedProbes.delete(entry.agentId.toLowerCase())
   this.store.putAgentCatalog(entry)
+  this.catalogErrors.delete(entry.agentId.toLowerCase())
  }
  private modelMatches(model:string){
   return this.store.agentCatalog().flatMap(({agentId,models})=>{
