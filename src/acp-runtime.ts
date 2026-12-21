@@ -93,7 +93,8 @@ export class AcpWorkerRuntime{
  private init:any
  private config:AcpSessionConfig={}
  private opening=false
- private prompting=false
+ private promptsInFlight=0
+ private promptResult?:{stopReason?:string;usage?:unknown}
  private cancelled=false
  private steers=new Set<Promise<SteerResult>>()
  private replaying=false
@@ -115,6 +116,7 @@ export class AcpWorkerRuntime{
  constructor(public worker:WorkerRecord,private hooks:RuntimeHooks,private opts:RuntimeStartOptions){}
  private get profile(){return providerProfile(this.worker.agent||'codex')}
  private get strictOptions(){return this.profile.strictOptions}
+ private get prompting(){return this.promptsInFlight>0}
  get promptEnded(){return !this.prompting&&!this.opening}
  get supportsSteer(){
   const {steering}=this.profile
@@ -185,14 +187,12 @@ export class AcpWorkerRuntime{
      throw this.optionError
     }
    }
-   this.prompting=true
-   const pr=await this.prompt(prompt,dispatch.images).finally(async()=>{
-    this.prompting=false
-    this.planApproval?.controller.abort()
-    await Promise.all(this.steers)
-   })
+   try{await this.prompt(prompt,dispatch.images)}finally{
+    while(this.steers.size)await Promise.all(this.steers)
+   }
    await this.optionUpdate
    if(this.optionError)throw this.optionError
+   const pr=this.promptResult
    if(pr?.stopReason==='end_turn')for(const id of this.agyCommands)this.agyBackground.add(id)
    if(pr?.usage)this.hooks.usage(this.worker.id,providerUsage(pr.usage),dispatch.id)
    this.hooks.promptDone({...this.worker,acpSessionId:this.sessionId},dispatch,this.output,pr?.stopReason)
@@ -205,10 +205,15 @@ export class AcpWorkerRuntime{
    this.hooks.error({...this.worker,acpSessionId:this.sessionId},dispatch,error instanceof Error?error.message:String(error))
   }finally{this.clearTools();this.agyCommands.clear();this.executing=false;this.opening=false}
  }
- private prompt(text:string,images?:DispatchRecord['images']){
+ private async prompt(text:string,images?:DispatchRecord['images']){
   if(images?.length&&this.init?.agentCapabilities?.promptCapabilities?.image!==true)throw new Error('This worker does not support image prompts')
   const prompt=[...(text?[{type:'text',text}]:[]),...(images??[]).map(({mime,data})=>({type:'image',mimeType:mime,data}))]
-  return this.client!.request('session/prompt',{sessionId:this.sessionId,prompt})
+  this.promptsInFlight++
+  try{
+   this.promptResult=await this.client!.request('session/prompt',{sessionId:this.sessionId,prompt})
+  }finally{
+   if(--this.promptsInFlight===0)this.planApproval?.controller.abort()
+  }
  }
  async steer(text:string):Promise<SteerResult>{
   if(!this.supportsSteer||!this.prompting||this.cancelled)return false

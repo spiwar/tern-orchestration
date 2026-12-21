@@ -4,6 +4,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {ARTIFACT_CSP,WIDGET_KINDS,buildCanvasNode,isSafeArtifactId,readHtmlArtifact,saveHtmlArtifact,validateWidgetInput,wrapHtmlArtifact} from '../src/artifacts'
 import {Broker} from '../src/broker'
+import {widgetNode} from '../src/widget-nodes'
 import type {CoordinatorBinding,WidgetKind} from '../src/types'
 
 let dir:string|undefined,broker:Broker|undefined
@@ -97,6 +98,17 @@ test('artifact reads and atomic writes only use exact lowercase IDs',async()=>{
  saveHtmlArtifact(dir!,widgetId,'second')
  expect(readHtmlArtifact(dir!,widgetId)).toBe('second')
  expect(readdirSync(join(dir!,'artifacts'))).toEqual([widgetId+'.html'])
+})
+
+test.each([
+ {kind:'bars'},{kind:'bars',stacked:true},{kind:'bars',yLog:true},{kind:'line',yLog:true},{kind:'area',yLog:true},
+])('native charts preserve category labels, series and axis options for %j',options=>{
+ const spec={...options,labels:['Mon','Tue'],series:[{label:'Web',values:[80,95]},{label:'Mobile',values:[45,60]}]}
+ const fields=validateWidgetInput({kind:'chart',title:'Requests',spec:structuredClone(spec)})
+ expect(fields.spec).toEqual(spec)
+ const widget={...fields,id:widgetId,pane:'p',windowKey:'win',createdAt:1}
+ expect(widgetNode(widget).c?.find(child=>child.k==='chart')?.p).toEqual(spec)
+ expect(buildCanvasNode(widget).p).toEqual(spec)
 })
 
 test('all native kinds validate, preserve specs and produce canvas nodes',()=>{

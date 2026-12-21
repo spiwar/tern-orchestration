@@ -58,7 +58,7 @@ Use a direct answer for quick questions, simple code edits and short explanation
 
 Prefer native `render_widget` kinds whenever they fit. They render razor-sharp directly inline in chat in Tern's GPU theme without a WebView and support two-way events such as selections and comments. For standalone scatter plots, Pareto trade-offs, line/area trends, bar comparisons, donuts or heatmaps without custom simulation sliders, always pick native `kind: "chart"` over HTML. If your host's `render_widget` schema types `spec` as a string (such as `omp`), pass the same `spec` object as a JSON-encoded string.
 
-- `kind: "chart"` — `bars`/`spark`/`line`/`area`/`donut` take `series` (`[{value, label?, title?}]` or multi-series `[{label, values}]`), `scatter` takes `points` (`[{x, y, label?, group?, tag?, size?}]`), and `heatmap` takes `cells` (rows of `0–1`). Set `size: "lg"` for detailed plots.
+- `kind: "chart"` — `bars`/`spark`/`line`/`area`/`donut` take `series` (`[{value, label?, title?}]` or multi-series `[{label, values}]` with category `labels`; add `stacked: true` on `bars`, or `yLog: true` on `bars`/`line`/`area` for positive log scales), `scatter` takes `points` (`[{x, y, label?, group?, tag?, size?}]`), and `heatmap` takes `cells` (rows of `0–1`). Set `size: "lg"` for detailed plots.
 - `kind: "table"` — let readers sort or select rows. Add sparklines for history, meters for progress, badges for status or buttons for row actions.
 - `kind: "stats"` — group related headline KPIs in a strip.
 - `kind: "carousel"` — let readers swipe through slides or mockups. Use `peek`, `arrows` or `strip` for navigation.

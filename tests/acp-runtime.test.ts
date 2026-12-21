@@ -313,19 +313,51 @@ function protocolRuntime(agent='codex',acpSessionId?:string,exe=process.execPath
  const worker:WorkerRecord={id:'w_test',name:'test',windowKey:'win',pane:'pane',task:'test',agent,mode:'full-access',
   status:'running',dismissed:false,createdAt:0,updatedAt:0,filesModified:[],toolCount:0,cwd:process.cwd(),acpSessionId}
  const dispatch:DispatchRecord={id:'d_test',workerId:worker.id,task:worker.task,status:'running',createdAt:0,reported:false}
- const messages:string[]=[],sessionChanges:Partial<WorkerRecord>[]=[]
+ const messages:string[]=[],sessionChanges:Partial<WorkerRecord>[]=[],stops:(string|undefined)[]=[]
  const runtime=new AcpWorkerRuntime(worker,{
   output:(_worker,_dispatch,_kind,text)=>{messages.push(text)},
   sessionReady:(_worker,patch)=>{sessionChanges.push(patch)},
-  tool:()=>{},usage:()=>{},promptDone:()=>{},permission:async()=>({outcome:{outcome:'cancelled'}}),
+  tool:()=>{},usage:()=>{},promptDone:(_worker,_dispatch,_output,reason)=>{stops.push(reason)},permission:async()=>({outcome:{outcome:'cancelled'}}),
   error:(_worker,_dispatch,message)=>{throw new Error(message)},
  },{brokerJsonPath:'',cliPath:'',bunExe:process.execPath,command:[exe,'-e',script],...extra})
  return {
-  runtime,messages,sessionChanges,
+  runtime,messages,sessionChanges,stops,
   start:(updates:object[]=[])=>runtime.start(dispatch,JSON.stringify(updates)),
   update:(sessionId:string,sessionUpdate:string,fields:object={})=>runtime.client!.request('test/update',{sessionId,update:{sessionUpdate,...fields}}),
  }
 }
+
+test('agy accepts repeated steers after earlier prompts end and settles only on the last reply',async()=>{
+ const {runtime,start,stops}=protocolRuntime('agy')
+ const prompts=Array.from({length:3},()=>Promise.withResolvers<{stopReason:string}>())
+ const texts:string[]=[]
+ runtime.sessionId='agy'
+ runtime.client={
+  request(method:string,params:{prompt:{text:string}[]}){
+   expect(method).toBe('session/prompt')
+   texts.push(params.prompt[0].text)
+   return prompts[texts.length-1].promise
+  },
+ } as unknown as AcpClient
+ const turn=start()
+ const first=runtime.steer('Review parser')
+ prompts[0].resolve({stopReason:'end_turn'})
+ await Bun.sleep(0)
+ expect(runtime.promptEnded).toBe(false)
+ const second=runtime.steer('Check errors')
+ expect(texts).toEqual(['[]','Review parser','Check errors'])
+ prompts[1].resolve({stopReason:'end_turn'})
+ expect(await first).toBe(true)
+ await Bun.sleep(0)
+ expect(runtime.promptEnded).toBe(false)
+ expect(stops).toEqual([])
+ prompts[2].resolve({stopReason:'max_tokens'})
+ expect(await second).toBe(true)
+ await turn
+ expect(runtime.promptEnded).toBe(true)
+ expect(stops).toEqual(['max_tokens'])
+ expect(await runtime.steer('Too late')).toBe(false)
+})
 
 test('native child work survives the parent turn and late child output never mutates the parent',async()=>{
  const {runtime,start,update,messages,sessionChanges}=protocolRuntime()
