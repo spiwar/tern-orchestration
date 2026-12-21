@@ -193,6 +193,72 @@ test('ACP restores the latest native working spans after a temporary tool label'
  expect(acpOps(p,3,[['set','t1',{status:'done'}]])).toContainEqual(['set',id,{spans}])
 })
 
+const workingRow=['add','wrk','dock',null,{id:'wrk',k:'row',p:{role:'omp.working'},c:[
+ {id:'wrk.label',k:'shimmer',p:{role:'omp.working.label',text:'Thinking'}}
+]}]
+const nativeJobs=(text:string)=>['add','jobs','dock',null,{id:'jobs',k:'col',p:{role:'omp.hud.jobs'},c:[
+ {id:'job',k:'row',p:{role:'omp.hud.job'},c:[{id:'job.name',k:'text',p:{role:'omp.hud.job.name',text}}]}
+]}]
+const runningShell=(intent:string)=>['add','shell','main',null,{id:'shell',k:'tool',p:{title:'Bash',intent,status:'running'}}]
+
+test('ACP restores the native working label when a matching job appears and keeps streaming progress',()=>{
+ const {p}=setup([])
+ const label='Render alternating side/stack Ode showcase'
+ expect(acpOps(p,1,[workingRow,runningShell(label)])).toContainEqual(['set','wrk.label',{text:label}])
+ const start=acpOps(p,2,[nativeJobs('  Render alternating\nside/stack  Ode showcase '),
+  ['add','output','shell',null,{id:'output',k:'code',p:{text:'[1/4] Rendering'}}]])
+ expect(start).toContainEqual(['set','wrk.label',{text:'Thinking'}])
+ expect(start).toContainEqual(['add','orch.working.progress','wrk',null,expect.objectContaining({p:expect.objectContaining({value:0.25})})])
+ const update=acpOps(p,3,[['text','output','append','\n[3/4] Rendering']])
+ expect(update).toContainEqual(['set','orch.working.progress',expect.objectContaining({value:0.75})])
+ expect(update.some(op=>op[1]==='wrk.label')).toBe(false)
+ expect(acpOps(p,4,[['del','jobs']])).toContainEqual(['set','wrk.label',{text:label}])
+})
+
+test('ACP suppresses matching job names only while their row and strip are visible',()=>{
+ const {p}=setup([])
+ const label='Build the desktop release'
+ const tool=['set','wrk.label',{text:label}],base=['set','wrk.label',{text:'Thinking'}]
+ expect(acpOps(p,1,[workingRow,nativeJobs('Build the desktop'),runningShell(label)])).toContainEqual(tool)
+ expect(acpOps(p,2,[['set','job.name',{spans:[{t:'Build the desktop…'}]}]])).toContainEqual(base)
+ expect(acpOps(p,3,[['set','jobs',{hidden:true}]])).toContainEqual(tool)
+ expect(acpOps(p,4,[['set','jobs',{hidden:false}]])).toContainEqual(base)
+ expect(acpOps(p,5,[['set','job',{hidden:true}]])).toContainEqual(tool)
+ expect(acpOps(p,6,[['set','job',{hidden:false}]])).toContainEqual(base)
+ expect(acpOps(p,7,[['text','job.name','replace','Build the desktop tests']])).toContainEqual(tool)
+})
+
+test('ACP keeps native status for first-line and UTF-8 truncated job names',()=>{
+ const prefix='x'.repeat(238)
+ for(const [name,intent] of [['Run checks','Run checks\nthen report'],[prefix,prefix+'🚀 finish']]){
+  const {p}=setup([])
+  const ops=acpOps(p,1,[workingRow,nativeJobs(name),runningShell(intent)])
+  expect(ops.some(op=>op[0]==='set'&&op[1]==='wrk.label')).toBe(false)
+ }
+ const {p}=setup([])
+ expect(acpOps(p,1,[workingRow,nativeJobs(prefix),runningShell(prefix+' finish')]))
+  .toContainEqual(['set','wrk.label',{text:'x'.repeat(79)+'…'}])
+})
+
+test('ACP falls through to worker status when the running tool is already in the jobs strip',()=>{
+ const {p,workers}=setup([{...w('builder','running'),doing:'Compiling'}])
+ const label='Run unit tests'
+ const ops=acpOps(p,1,[workingRow,nativeJobs(label),runningShell(label)])
+ expect(ops).toContainEqual(['set','wrk.label',{text:'Waiting for builder · Compiling'}])
+ workers.push(w('tester','running'))
+ expect(acpOps(p,2,[['set','job.name',{text:'Run unit...'}]])).toContainEqual(['set','wrk.label',{text:'Waiting for 2 workers'}])
+})
+
+test('ACP suppresses only foreground jobs actually named in the standalone strip',()=>{
+ const jobs=Array.from({length:4},(_,i)=>({id:String(i),sessionId:'s',kind:'terminal' as const,label:'Job '+i,
+  startedAt:100,output:'',status:'running' as const,cancellable:false}))
+ const p=new TspProxy({workers:()=>[],jobs:()=>jobs,action(){}},()=>{})
+ p.input(Buffer.from(apc('r',{r:'hello',features:['dock','jobs'],credits:100})))
+ const initial=acpOps(p,1,[composerMount,workingRow,runningShell('Job 0')])
+ expect(initial.some(op=>op[0]==='set'&&op[1]==='wrk.label')).toBe(false)
+ expect(acpOps(p,2,[['set','shell',{intent:'Job 3'}]])).toContainEqual(['set','wrk.label',{text:'Job 3'}])
+})
+
 test('ACP live omp.working label follows active tools and running workers without touching native omp',()=>{
  const workers:TrayWorkerSnapshot[]=[]
  const injected:any[]=[]

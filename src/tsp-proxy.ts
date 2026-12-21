@@ -1662,6 +1662,32 @@ export class TspProxy{
   }
   return !!id
  }
+ private jobLabelVisible(text:string,label:string){
+  const jobs=this.nativeHudJobsId
+  const foreground=this.fleet.jobsEnabled&&(this.composerSeen||this.nativeTrayId)?this.events.jobs?.():undefined
+  if(!jobs&&!foreground?.length)return false
+  const firstLine=text.trim().split(/\r?\n/,1)[0]
+  const nativeName=oneLine(Buffer.byteLength(firstLine)<=240?firstLine:
+   new TextDecoder().decode(Buffer.from(firstLine).subarray(0,240),{stream:true}))
+  const matches=(raw:string)=>{
+   const name=oneLine(raw)
+   if(!name)return false
+   if(name===label||name===nativeName)return true
+   const prefix=name.replace(/(?:…|\.\.\.)$/,'').trimEnd()
+   return !!prefix&&prefix!==name&&label.startsWith(prefix)
+  }
+  if(jobs){
+   const visibleName=(id:string):boolean=>{
+    const node=this.dockNodes.get(id)
+    if(!node||node.props.hidden)return false
+    if(node.props.role==='omp.hud.job.name')return matches(nodeContent(node.props)||node.props.label||'')
+    return node.children.some(visibleName)
+   }
+   if(!this.dockVisible(jobs))return false
+   if(visibleName(jobs))return true
+  }
+  return foreground?.filter(job=>job.endedAt==null).slice(0,3).some(job=>matches(job.label))??false
+ }
  private activeWorkingLabel(){
   if(this.surfaceKind!=='acp'||this.viewingWorkerId)return
   const runningWorkers=this.events.workers().filter(w=>w.status==='running')
@@ -1673,8 +1699,9 @@ export class TspProxy{
   }
   const clip=(text:string)=>text.length<=80?text:`${text.slice(0,79).replace(/[\uD800-\uDBFF]$/,'')}…`
   if(activeTool){
-   const label=oneLine(activeTool.intent||[activeTool.title,activeTool.target].filter(Boolean).join(' · ')||activeTool.name||'')
-   if(label)return clip(label)
+   const text=activeTool.intent||[activeTool.title,activeTool.target].filter(Boolean).join(' · ')||activeTool.name||''
+   const label=oneLine(text)
+   if(label&&!this.jobLabelVisible(text,label))return clip(label)
   }
   if(runningWorkers.length===1){
    const w=runningWorkers[0],doing=w.doing?oneLine(w.doing):''
