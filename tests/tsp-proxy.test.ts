@@ -341,7 +341,7 @@ test('native omp chunked frames discover the composer, tray and HUD on their own
  expect(tspFrameBody(Buffer.from(p.output(last)).toString())).toMatchObject({sf:ompSurface,s:1,ops:ompMount})
  expect(frames[0]).toContain(`"sf":"${ompSurface}","name":"orch-avatars"`)
  expect(tspFrameBody(frames[1])).toMatchObject({sf:ompSurface,s:2})
- expect(frameOps(frames[1])[0]).toEqual(['set','dock/3~1',{hidden:false,quiet:false,peek:null,focus:null}])
+ expect(frameOps(frames[1])[0]).toEqual(['set','dock/3~1',{hidden:false,quiet:false,peek:null,focus:null,batch:false,readonly:false}])
  expect(frameOps(frames[1])[1].slice(0,4)).toEqual(['add','orch.tray.w_123','dock/3~1',null])
  const ack=p.input(oscAck(2,ompSurface))
  expect(Buffer.from(ack)).toEqual(oscAck(1,ompSurface))
@@ -414,12 +414,124 @@ test('native omp shares tray visibility, card order, peek and focus with externa
  workers.push(w('a','running'),w('b','done'));p.workersUpdated();flush()
  workers[0].status='stopped';workers[1].status='running'
  workers.push(w('x','failed'),w('y','done'));p.workersUpdated();flush()
- expect(ui.children(nativeTray)).toEqual([nativeCard,'orch.tray.x','orch.tray.b','orch.tray.y','orch.tray.a'])
+ expect(ui.children(nativeTray)).toEqual([nativeCard,'orch.tray.b','orch.tray.x','orch.tray.y','orch.tray.a'])
  send([['del',nativeTray]])
  expect(ui.nodes.has('orch.tray')).toBe(true)
  send([ompMount[3]])
  expect(ui.nodes.has('orch.tray')).toBe(false)
- expect(ui.children(nativeTray)).toEqual(['orch.tray.x','orch.tray.b','orch.tray.y','orch.tray.a'])
+ expect(ui.children(nativeTray)).toEqual(['orch.tray.b','orch.tray.x','orch.tray.y','orch.tray.a'])
+})
+
+test('merged tray keeps active workers between live and settled native cards through moves and status changes',()=>{
+ const {p,injected,workers}=setup([w('a','running'),w('b','queued'),{...w('c','done'),waiting:true},w('d','failed'),w('e','done')])
+ const ui=wireTree(),tray='dock/3~1'
+ const flush=()=>{for(const frame of injected.splice(0))ui.apply(frameOps(frame))}
+ let sequence=0
+ const send=(ops:any[])=>{ui.apply(ompOps(p,++sequence,ops));flush()}
+ const card=(id:string,status:string)=>({id,k:'col',p:{role:'omp.tray.card',ref:id,status}})
+ const active=['orch.tray.a','orch.tray.b','orch.tray.c']
+ const settled=['orch.tray.d','orch.tray.e','peek']
+ ompOpen(p)
+ send([...ompMount.slice(0,3),['add',tray,'dock',ompComposer,{id:tray,k:'col',p:{role:'omp.tray',batch:true},c:[
+  card('live','running'),card('banner','done'),{id:'peek',k:'col',p:{role:'omp.tray.peek'}}
+ ]}]])
+ expect(ui.children(tray)).toEqual(['live',...active,'banner',...settled])
+ expect(ui.props(tray)).toMatchObject({batch:true,readonly:false})
+ expect(ui.props('orch.tray.c')).toMatchObject({waiting:true})
+ expect(ui.props('orch.tray.a')).toMatchObject({waiting:false})
+ expect(ui.props('orch.tray.a')).not.toHaveProperty('switchModel')
+ send([['add','other',tray,'banner',card('other','stopped')]])
+ expect(ui.children(tray)).toEqual(['live',...active,'other','banner',...settled])
+ send([['move','banner',tray,'other']])
+ expect(ui.children(tray)).toEqual(['live',...active,'banner','other',...settled])
+ send([['set','banner',{status:'queued'}]])
+ expect(ui.children(tray)).toEqual(['live','banner',...active,'other',...settled])
+ send([['set','other',{waiting:true}]])
+ expect(ui.children(tray)).toEqual(['live','banner','other',...active,...settled])
+ send([['set','other',{waiting:false}],['set','banner',{status:'done'}]])
+ expect(ui.children(tray)).toEqual(['live',...active,'banner','other',...settled])
+ send([['del','banner']])
+ expect(ui.children(tray)).toEqual(['live',...active,'other',...settled])
+ workers[2].waiting=false
+ p.workersUpdated();flush()
+ expect(ui.children(tray)).toEqual(['live','orch.tray.a','orch.tray.b','other','orch.tray.d','orch.tray.c','orch.tray.e','peek'])
+ workers.splice(0,workers.length,w('a','running'))
+ p.workersUpdated();flush()
+ expect(ui.children(tray)).toEqual(['live','orch.tray.a','other','peek'])
+ workers[0].status='done'
+ p.workersUpdated();flush()
+ expect(ui.children(tray)).toEqual(['live','other','orch.tray.a','peek'])
+})
+
+test('standalone trays use native menu permissions and reserve the menu-free done ref only until a native tray mounts',()=>{
+ const workers=[w('w_one','done'),w('w_two','stopped'),{...w('w_live','running'),waiting:true}]
+ const tray=trayNode(workers)
+ expect(tray.p).toMatchObject({batch:true,readonly:false})
+ expect(tray.c[0].p).toMatchObject({waiting:true})
+ expect(tray.c[0].p).not.toHaveProperty('switchModel')
+ expect(tray.c[1].p).toMatchObject({item:'done',ref:'done',count:2})
+ expect(trayNode(workers,null,false,0,true).p).toMatchObject({batch:false,readonly:true})
+ const {p,injected,actions}=setup(workers)
+ acpOps(p,1,[composerMount])
+ const event=(id:string,act:string)=>oscEvent({sf:'acp',ev:'action',id,act,value:'done'})
+ expect(p.input(event('orch.tray','tray.open'))).toHaveLength(0)
+ expect(injected.at(-1)).toContain('omp.tray.done.item')
+ expect(p.input(event('orch.tray','tray.dismiss'))).toHaveLength(0)
+ expect(actions).toEqual([])
+ acpOps(p,2,[['add','native','dock',null,{id:'native',k:'col',p:{role:'omp.tray'},c:[
+  {id:'native.done',k:'col',p:{role:'omp.tray.card',ref:'done',status:'done'}}
+ ]}]])
+ expect(p.peekRef).toBeNull()
+ for(const name of ['tray.peek','tray.open']){
+  const native=event('native',name)
+  expect(p.input(native)).toEqual(native)
+ }
+})
+
+test.each(['stop','kill'])('tray.batch.%s partitions and deduplicates selections before single-worker routing',action=>{
+ const {p,actions}=setup([w('w_a','running'),w('w_b','queued')])
+ const act='tray.batch.'+action
+ const event=(refs:string[])=>ompEvent({ev:'action',id:'dock/3~1',act,value:JSON.stringify(refs)})
+ ompOpen(p)
+ ompOps(p,1,[...ompMount,['set','dock/3~1',{batch:true}]])
+ expect(p.input(event(['w_b','w_a','w_b']))).toHaveLength(0)
+ expect(actions.splice(0)).toEqual([['tray.'+action,'w_b'],['tray.'+action,'w_a']])
+ const native=event(['native-a','native-b'])
+ expect(p.input(native)).toEqual(native)
+ expect(actions).toEqual([])
+ expect(p.input(event(['native-a','w_a','native-a','w_b','native-b','w_a']))).toEqual(native)
+ expect(actions).toEqual([['tray.'+action,'w_a'],['tray.'+action,'w_b']])
+})
+
+test('batch parsing rejects malformed selections atomically and respects native and viewer permissions',()=>{
+ let readOnly=false
+ const actions:string[][]=[],ui=wireTree(),frames:string[]=[]
+ const p=new TspProxy({workers:()=>[w('w_a','running')],action:(act,id)=>actions.push([act,id!]),readOnly:()=>readOnly},frame=>{
+  if(frame.startsWith('\x1b_tsp;f;'))frames.push(frame)
+ })
+ const flush=()=>{for(const frame of frames.splice(0))ui.apply(frameOps(frame))}
+ const event=(value:unknown,id='native')=>Buffer.from(apc('e',{sf:'acp',ev:'act',id,act:'tray.batch.kill',value}))
+ ui.apply(acpOps(p,1,[composerMount]));flush()
+ for(const value of ['[','null','{}','[]','["w_a",1]','["w_a",""]','["w_a",null]',undefined,['w_a']]){
+  expect(p.input(event(value,'orch.tray'))).toHaveLength(0)
+ }
+ expect(actions).toEqual([])
+ expect(p.input(event('["w_a"]','orch.tray'))).toHaveLength(0)
+ expect(actions.splice(0)).toEqual([['tray.kill','w_a']])
+ ui.apply(acpOps(p,2,[['add','native','dock',null,{id:'native',k:'col',p:{role:'omp.tray',batch:true,readonly:true}}]]));flush()
+ expect(ui.props('native')).toMatchObject({readonly:true,batch:false})
+ const mixed=event('["w_a","other"]')
+ expect(p.input(mixed)).toHaveLength(0)
+ ui.apply(acpOps(p,3,[['set','native',{readonly:false,batch:false}]]));flush()
+ expect(ui.props('native')).toMatchObject({readonly:false,batch:false})
+ expect(p.input(mixed)).toHaveLength(0)
+ ui.apply(acpOps(p,4,[['set','native',{batch:true}]]));flush()
+ expect(ui.props('native')).toMatchObject({readonly:false,batch:true})
+ readOnly=true
+ p.workersUpdated();flush()
+ expect(ui.props('native')).toMatchObject({readonly:true,batch:false})
+ expect(p.input(mixed)).toHaveLength(0)
+ expect(actions).toEqual([])
 })
 
 test('native omp worker and workplane actions pass through while external worker actions are local',()=>{
@@ -1611,6 +1723,26 @@ test('gone releases a native screen and closes an evicted worker screen without 
  expect(Buffer.from(p.input(Buffer.from('main'))).toString()).toBe('main')
 })
 
+test('worker screens mirror native card order and route mixed batches back to the underlying tray',async()=>{
+ const frames:string[]=[],actions:any[]=[]
+ const p=new TspProxy({workers:()=>[w('w_a','running')],workerView:async id=>screenDetail(id),action:(a,v)=>actions.push([a,v])},s=>frames.push(s))
+ p.input(inlineHello)
+ ompOpen(p)
+ ompOps(p,1,[...ompMount,['set','dock/3~1',{batch:true}],
+  ['add','settled','dock/3~1',null,{id:'settled',k:'col',p:{role:'omp.tray.card',ref:'done',status:'done'}}],
+  ['add','native','dock/3~1','settled',{id:'native',k:'col',p:{role:'omp.tray.card',ref:'sub',status:'running'}}]])
+ frames.length=0
+ await p.openWorkerChat('w_a')
+ const sf=JSON.parse(frames[0].slice(8,-2)).id
+ const ui=wireTree()
+ for(const frame of frames)if(frame.startsWith('\x1b_tsp;f;'))ui.apply(frameOps(frame))
+ expect(ui.props('orch.tray')).toMatchObject({batch:true,readonly:false})
+ expect(ui.children('orch.tray')).toEqual(['native','orch.tray.w_a','settled'])
+ const batch={ev:'action',id:'orch.tray',act:'tray.batch.stop',value:'["sub","w_a"]'}
+ expect(p.input(oscEvent({sf,...batch}))).toEqual(ompEvent({...batch,id:'dock/3~1',value:'["sub"]'}))
+ expect(actions).toEqual([['tray.stop','w_a']])
+})
+
 test('native omp cards remain reachable from an external worker screen and session changes close it',async()=>{
  const frames:string[]=[]
  const p=new TspProxy({workers:()=>[w('a','running')],workerView:async id=>screenDetail(id),action(){}},s=>frames.push(s))
@@ -2698,6 +2830,40 @@ test('tray.dismiss_all dismisses all settled orchestration workers and forwards 
  const standaloneDismiss=Buffer.from(`\x1b_tsp;e;${JSON.stringify({sf:'acp',ev:'action',id:'orch.tray',act:'tray.dismiss_all'})}\x1b\\`)
  expect(standalone.input(standaloneDismiss)).toHaveLength(0)
  expect(standaloneActions).toEqual([['tray.dismiss','w_done']])
+})
+
+test('worker replies use one native hover footer with elapsed time, provider usage or snapshot stats and the executed model',()=>{
+ const detail=screenDetail('w_reply')
+ const footers=()=>workerChatBlocks(detail).filter(n=>n.p?.role==='omp.assistant').flatMap(n=>n.c?.filter(c=>c.p?.role==='omp.turn.usage')??[])
+ Object.assign(detail.worker,{status:'done',settledAt:2301,tokens:512,executedModel:'openai/gpt-5.5'})
+ detail.dispatches[0].status='done'
+ detail.transcript.push({...detail.transcript[0],id:2,text:'Final reply',createdAt:100})
+ expect(footers()).toHaveLength(1)
+ expect(footers()[0].c).toMatchObject([
+  {k:'elapsed',p:{role:'omp.turn.time',stopped:2300}},
+  {k:'text',p:{role:'omp.turn.tokens',text:'512 tokens'}},
+  {k:'text',p:{role:'omp.turn.model',text:'GPT-5.5'}}
+ ])
+ detail.dispatches[0].usage={inputTokens:25,outputTokens:20,cost:0,currency:'USD'}
+ expect(footers()[0].c?.slice(1).map(n=>n.p?.text)).toEqual(['25 in · 20 out','0 USD','GPT-5.5'])
+ detail.dispatches[0].finishedAt=2301
+ detail.dispatches.push({id:'second',workerId:'w_reply',task:'Next',createdAt:3000,finishedAt:3300,status:'done',reported:false})
+ detail.worker.output='Follow-up reply'
+ const [first,second]=footers()
+ expect(first.c?.slice(1).map(n=>n.p?.text)).toEqual(['25 in · 20 out','0 USD'])
+ expect(second.c?.slice(1).map(n=>n.p?.text)).toEqual(['512 tokens','GPT-5.5'])
+})
+
+test('worker replies omit the footer while streaming or when no timing, usage or model is available',()=>{
+ const detail=screenDetail('w_reply')
+ const footer=()=>workerChatBlocks(detail).flatMap(n=>n.c??[]).find(n=>n.p?.role==='omp.turn.usage')
+ expect(footer()).toBeUndefined()
+ detail.worker.status='done'
+ detail.worker.model=undefined
+ detail.dispatches[0].status='done'
+ expect(footer()).toBeUndefined()
+ detail.worker.contextPct=23
+ expect(footer()?.c?.map(n=>n.p?.text)).toEqual(['23% context'])
 })
 
 test('workerChatBlocks passes worker worktreePath or cwd onto md nodes for Tern 0.9.58 path resolution',()=>{

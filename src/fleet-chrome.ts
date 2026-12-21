@@ -26,10 +26,11 @@ export function updateView(ops:any[],before:ViewNode,after:ViewNode){
  if(Object.keys(props).length)ops.push(['set',after.id,props])
  updateChildren(ops,after.id,before.c??[],after.c??[])
 }
-export function updateChildren(ops:any[],parentId:string,before:ViewNode[],children:ViewNode[],anchor:string|null=null,reorder=false){
+export function updateChildren(ops:any[],parentId:string,before:ViewNode[],children:ViewNode[],anchor:string|null=null,reorder=false,boundary?:{index:number;before:string}){
  const oldChildren=new Map(before.map(node=>[node.id,node])),ids=new Set(children.map(node=>node.id))
  for(const id of oldChildren.keys())if(!ids.has(id))ops.push(['del',id])
  for(let i=children.length-1;i>=0;i--){
+  if(i===boundary?.index)anchor=boundary.before
   const node=children[i],old=oldChildren.get(node.id)
   if(old){
    if(reorder)ops.push(['move',node.id,parentId,anchor])
@@ -40,7 +41,7 @@ export function updateChildren(ops:any[],parentId:string,before:ViewNode[],child
  }
 }
 
-export const doneRef='orch-done'
+export const doneRef='done'
 const doneLimit=8
 export function doneGroup(workers:TrayWorkerSnapshot[],peek:string|null){
  const settled=workers.filter(w=>!w.waiting&&(w.status==='done'||w.status==='stopped'))

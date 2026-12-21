@@ -216,12 +216,21 @@ function card(w:TrayWorkerSnapshot,readOnly:boolean){
  const spans=verb?[{t:rest?`${verb} `:verb,s:'strong'},...(rest?[{t:rest}]:[])]:undefined
  const c=[row(`${w.id}.head`,'omp.tray.head',head),txt(`${w.id}.doing`,'omp.tray.doing',oneLine(w.summary??w.task),{spans,wrap:'none'}),row(`${w.id}.meta`,'omp.tray.meta',[txt(`${w.id}.model`,'omp.tray.model',modelLine(w),{wrap:'none'}),txt(`${w.id}.stats`,'omp.tray.stats',w.stats??'',{wrap:'none'})])]
  if(w.status==='failed')c.push(txt(`${w.id}.why`,'omp.tray.why',w.error??'failed'),row(`${w.id}.acts`,'omp.tray.acts',[btn(`${w.id}.result`,'Result',`tray.thread=${w.id}`),...(!readOnly&&w.retryDispatchId?[btn(w.id+'.retry','Retry','tray.retry='+w.id)]:[])]))
- return{id:`orch.tray.${w.id}`,k:'col',p:{role:'omp.tray.card',item:'agent',ref:w.id,status:w.status,look:true},c}
+ return{id:`orch.tray.${w.id}`,k:'col',p:{role:'omp.tray.card',item:'agent',ref:w.id,status:w.status,waiting:!!w.waiting,look:true},c}
+}
+function activeCard(props:{status?:string|null;waiting?:boolean|null}){
+ return !!props.waiting||props.status==='running'||props.status==='queued'||props.status==='waiting'
+}
+function activeCardCount(children:ViewNode[]){
+ return children.filter(child=>child.p?.role==='omp.tray.card'&&activeCard(child.p)).length
+}
+function trayAccess(readOnly=false,batch=true){
+ return {batch:batch&&!readOnly,readonly:readOnly}
 }
 export function trayNode(workers:TrayWorkerSnapshot[],peekRef:string|null=null,viewingWorker=false,focus=0,readOnly=false,groupDone=true){
- const ws=[...workers].sort((a,b)=>rank[a.status]-rank[b.status]||a.id.localeCompare(b.id))
+ const ws=[...workers].sort((a,b)=>(groupDone?0:Number(activeCard(b))-Number(activeCard(a)))||rank[a.status]-rank[b.status]||a.id.localeCompare(b.id))
  const group=groupDone?doneGroup(ws,peekRef):{individual:ws}
- const node=col('orch.tray','omp.tray',[...group.individual.map(w=>card(w,readOnly)),...(group.card?[group.card]:[])],{quiet:!viewingWorker&&!ws.some(w=>w.waiting||['queued','running','failed'].includes(w.status)),hidden:ws.length===0,peek:peekRef??undefined,focus})
+ const node=col('orch.tray','omp.tray',[...group.individual.map(w=>card(w,readOnly)),...(group.card?[group.card]:[])],{...trayAccess(readOnly),quiet:!viewingWorker&&!ws.some(w=>w.waiting||['queued','running','failed'].includes(w.status)),hidden:ws.length===0,peek:peekRef??undefined,focus})
  const peek=peekRef?ws.find(w=>w.id===peekRef):undefined
  if(group.detail)node.c.push(group.detail)
  if(peek)node.c.push(peekNode(peek,readOnly))
@@ -388,6 +397,25 @@ function workerComposer(w:TrayWorkerSnapshot,state:WorkerComposer,readOnly:boole
   state.controls(readOnly)
  ],{key:'composer',composerPart:'composer',markdown:true,foldUnfocused:true})
 }
+function replyFooter(root:string,turn:WorkerView['dispatches'][number],worker?:WorkerView['worker']){
+ if(turn.finishedAt==null&&turn.status==='running')return
+ const footer=usageFooter(root,turn)
+ const parts=footer.c!
+ if(turn.finishedAt==null||!Number.isFinite(turn.finishedAt-turn.createdAt)||turn.finishedAt<turn.createdAt){
+  parts.shift()
+  delete footer.p!.took
+ }
+ if(worker){
+  const usage=turn.usage
+  if(usage?.tokens==null&&usage?.inputTokens==null&&usage?.outputTokens==null){
+   const stats=worker.tokens!=null?`${worker.tokens.toLocaleString()} tokens`:worker.contextPct!=null?`${Math.round(worker.contextPct)}% context`:undefined
+   if(stats)parts.push(txt(footer.id+'.tokens','omp.turn.tokens',stats))
+  }
+  const model=formatModelLabel(worker.executedModel??worker.model,worker.executedEffort??worker.effort)
+  if(model)parts.push(txt(footer.id+'.model','omp.turn.model',model))
+ }
+ return parts.length?footer:undefined
+}
 export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.plan,planRequest,queuedMessages,questions}:WorkerView,readOnly=false,surface:'acp'|'omp'='acp',json=true,forms?:Map<string,WorkerQuestion>):ViewNode[]{
  const id=`orch.chat.${w.id}`,running=w.status==='running'||w.status==='queued',cwd=w.worktreePath||w.cwd||undefined
  const age=Math.max(0,(w.settledAt??Date.now())-(w.startedAt??w.createdAt))
@@ -422,12 +450,14 @@ export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.pl
   if(tools.some(t=>t.dispatchId===d.id&&t.diffs?.length))blocks.push(btn(root+'.review','Review & Annotate','orch.review_diff='+d.id))
   const entries=transcript.filter(e=>e.dispatchId===d.id)
   const latest=index===dispatches.length-1
-  const turn=d.finishedAt==null&&latest&&!running?{...d,finishedAt:w.settledAt??w.updatedAt}:d
+  const turn=d.finishedAt==null&&latest&&!running?{...d,finishedAt:w.settledAt}:d
+  const timeline=turn.finishedAt==null&&latest&&!running?{...turn,finishedAt:w.updatedAt}:turn
   const turnStart=blocks.length
-  blocks.push(...workerTimeline(root,turn,tools.filter(e=>e.dispatchId===d.id),entries,surface,json,cwd))
-  if(latest&&w.output&&!entries.some(e=>e.kind==='message'))blocks.push(col(`${root}.reply`,'omp.assistant',[md(`${root}.output`,w.output,cwd)],{chatPart:'reply'}))
+  blocks.push(...workerTimeline(root,timeline,tools.filter(e=>e.dispatchId===d.id),entries,surface,json,cwd))
+  const hasMessage=entries.some(e=>e.kind==='message')
+  if(latest&&w.output&&!hasMessage)blocks.push(col(`${root}.reply`,'omp.assistant',[md(`${root}.output`,w.output,cwd)],{chatPart:'reply'}))
   const report=entries.filter(e=>e.kind==='report').at(-1)
-  const footer=turn.finishedAt!=null?usageFooter(root,turn):undefined
+  const footer=replyFooter(root,turn,latest&&(hasMessage||w.output)?w:undefined)
   const abort=d.status==='stopped'?txt(`${root}.abort`,'omp.assistant.abort','Interrupted',{tone:'muted'}):undefined
   const hasReport=d.reported||report||(latest&&!running&&w.summary)
   if(hasReport){
@@ -483,6 +513,13 @@ function actionTarget(act:string,j:any){
  const ref=value??j.ref??(j.item==='agent'||j.item==='job'||j.item==='done'?j.value:undefined)??j.item??j.value??j.id??''
  return {name,value,ref:String(ref).replace(/^orch\.tray\./,'')}
 }
+function batchRefs(encoded:unknown){
+ if(typeof encoded!=='string')return
+ try{
+  const refs:unknown=JSON.parse(encoded)
+  if(Array.isArray(refs)&&refs.every(ref=>typeof ref==='string'&&ref.trim().length>0))return new Set<string>(refs)
+ }catch{}
+}
 type ToolCandidate={id:string;parentId:string;kind:string;text:string;textId?:string;delegate?:boolean;workerId?:string;renderWidget?:boolean;widgetId?:string;hidden?:boolean}
 type InlineAgent={toolNodeId:string|null;parentId:string;mounted?:ViewNode;ompTurnId?:string;before?:string|null;tail?:string}
 type MountedWidget={toolNodeId:string|null;parentId:string;before:string|null}
@@ -492,8 +529,8 @@ function isRenderWidgetProps(p:Record<string,unknown>){
 
 type WakePrompt={texts:Map<string,string>;receipts:ViewNode[];hidden:boolean}
 type TrackedNode={blob?:string;path?:string;href?:string;spans?:unknown;id:string;parentId:string;k:string;role?:string;chatPart?:string;title?:string;intent?:string;target?:string;targetKind?:string;name?:string;status?:string;text:string;children:string[]}
-type DockProps={role?:string|null;kind?:string;blob?:string;hidden?:boolean|null;quiet?:boolean|null;main?:boolean|null;peek?:string|null;focus?:number|null;hub?:boolean|null;text?:string|null;label?:string|null;spans?:unknown}
-type DockNode={parent:string;k:string;props:DockProps}
+type DockProps={role?:string|null;kind?:string;blob?:string;hidden?:boolean|null;quiet?:boolean|null;main?:boolean|null;peek?:string|null;focus?:number|null;hub?:boolean|null;text?:string|null;label?:string|null;spans?:unknown;status?:string|null;waiting?:boolean|null;ref?:string;readonly?:boolean;batch?:boolean}
+type DockNode={parent:string;k:string;props:DockProps;children:string[]}
 type WorkerScreen={
  id:string;workerId:string;sequence:number;acked:number
  composer:ViewNode;tray:ViewNode;chat:ViewNode[];peek:string|null;dirty:boolean;draftDirty:boolean;todo?:ViewNode
@@ -1169,6 +1206,7 @@ export class TspProxy{
  private dockOrder(parent?:string){
   if(parent==='dock')return this.dockChildOrder
   if(parent&&this.dockNodes.get(parent)?.props.role==='omp.composer.chips')return this.composerChipOrder
+  if(parent)return this.dockNodes.get(parent)?.children
  }
  private orderDockChild(id:string,parent?:string,before?:string){
   const old=this.dockOrder(this.dockNodes.get(id)?.parent)
@@ -1203,10 +1241,10 @@ export class TspProxy{
   if(node.id!=='dock'){
    if(parent!=='dock'&&!this.dockNodes.has(parent))return
    this.orderDockChild(node.id,parent,before)
-   this.dockNodes.set(node.id,{parent,k:node.k,props:{...node.p}})
+   this.dockNodes.set(node.id,{parent,k:node.k,props:{...node.p},children:[]})
    if(this.surfaceKind==='acp')this.composerImages.addedNode(node)
    if(parent===this.nativeTrayId)this.nativeTrayOrderDirty=true
-   if(this.peekRef&&this.dockNodes.get(parent)?.props.role==='omp.tray'&&node.p?.role==='omp.tray.peek'){
+   if(this.peekRef&&this.peekRef!==doneRef&&this.dockNodes.get(parent)?.props.role==='omp.tray'&&node.p?.role==='omp.tray.peek'){
     node.p={...node.p,hidden:true}
    }
   }
@@ -1239,7 +1277,11 @@ export class TspProxy{
   if(jobs!==this.nativeHudJobsId){this.nativeHudJobsId=jobs;this.dirty=true}
   const hudTodo=findRole('omp.hud.todo')
   const tray=nodes.find(([,node])=>node.parent==='dock'&&node.props.role==='omp.tray')?.[0]
-  const peek=tray?nodes.find(([,node])=>node.parent===tray&&node.props.role==='omp.tray.peek')?.[0]:undefined
+  const peek=tray?this.dockNodes.get(tray)?.children.find(id=>this.dockNodes.get(id)?.props.role==='omp.tray.peek'):undefined
+  if(tray){
+   if(this.peekRef===doneRef)this.peekRef=null
+   if(this.screen?.peek===doneRef)this.screen.peek=null
+  }
   if(hud!==this.nativeHudActivityId||hudTodo!==this.nativeHudTodoId||tray!==this.nativeTrayId||peek!==this.nativePeekId||this.nativeTrayOrderDirty){
    this.nativeHudActivityId=hud;this.nativeHudTodoId=hudTodo;this.nativeTrayId=tray;this.nativePeekId=peek;this.dirty=true
   }
@@ -1538,6 +1580,7 @@ export class TspProxy{
       if(!('label'in parent))delete dockNode.props.label
       if(id===this.nativeWorkingLabelId)this.setWorkingBase(parent)
      }
+     if(dockNode.parent===this.nativeTrayId&&['role','status','waiting','ref'].some(key=>key in parent&&parent[key]!==dockNode.props[key as keyof DockProps]))this.nativeTrayOrderDirty=true
      Object.assign(dockNode.props,parent)
      if(dockNode.props.role==='omp.composer.chips'&&parent.hidden===true)this.composerChipOrder=[]
      if('hidden'in parent&&this.composerControls.has(id))hide.add(id)
@@ -1939,6 +1982,7 @@ export class TspProxy{
    const present=new Set(workers.map(w=>w.id))
    if(!this.nativeTrayId&&workers.filter(w=>!w.waiting&&(w.status==='done'||w.status==='stopped')).length>1)present.add(doneRef)
    if(this.peekRef&&!present.has(this.peekRef))this.peekRef=null
+   if(this.screen?.peek&&!present.has(this.screen.peek))this.screen.peek=null
    for(const id of this.fallbackWorkers)if(!present.has(id))this.fallbackWorkers.delete(id)
    for(const id of this.rewoundWorkers)if(!present.has(id))this.rewoundWorkers.delete(id)
    for(const worker of workers){
@@ -1947,10 +1991,7 @@ export class TspProxy{
   }
   this.fetchedAt=Date.now()
   const requested=this.workerRequest?.id
-  if(this.screen){
-   this.screen.dirty=true
-   if(this.screen.peek&&this.screen.peek!==doneRef&&!workers.some(w=>w.id===this.screen!.peek))this.screen.peek=null
-  }
+  if(this.screen)this.screen.dirty=true
   if(requested&&!workers.some(w=>w.id===requested)){this.exitWorkerChat();this.refreshTray()}
   else{this.flushWorkerChat();this.refreshTray();if(requested)void this.refreshWorkerChat()}
  }
@@ -1967,8 +2008,20 @@ export class TspProxy{
   if(dockReady){this.trayActive=true;ops.push(...this.trayOps())}
   this.injectOps(ops)
  }
+ private trayPermissions(native=this.nativeTrayId?this.dockNodes.get(this.nativeTrayId)?.props:undefined){
+  return trayAccess(!!this.events.readOnly?.()||!!native?.readonly,!native||!!native.batch)
+ }
+ private nativeCards(tray:DockNode){
+  const cards=tray.children.filter(id=>this.dockNodes.get(id)?.props.role==='omp.tray.card')
+  const settled=cards.findIndex(id=>{
+   const props=this.dockNodes.get(id)!.props
+   return props.ref===doneRef||!!props.status&&!activeCard(props)
+  })
+  return {cards,split:settled<0?cards.length:settled}
+ }
  private mergedTrayProps(native:DockProps,workers:TrayWorkerSnapshot[]){
   return {
+   ...this.trayPermissions(native),
    hidden:!!native.hidden&&workers.length===0,
    quiet:!this.viewingWorkerId&&!!native.quiet&&!workers.some(w=>w.waiting||['queued','running','failed'].includes(w.status)),
    peek:this.peekRef??native.peek??null,
@@ -1978,7 +2031,7 @@ export class TspProxy{
  private trayOps(snapshot=this.events.workers()){
   const elapsedSinceSnapshot=this.fetchedAt===undefined?0:Math.max(0,Date.now()-this.fetchedAt)
   const workers=snapshot.map(w=>isLive(w.status)?{...w,elapsedMs:w.elapsedMs+elapsedSinceSnapshot}:w)
-  const tray=trayNode(workers,this.peekRef,!!this.viewingWorkerId,this.trayFocus,this.events.readOnly?.(),!this.nativeTrayId)
+  const tray=trayNode(workers,this.peekRef,!!this.viewingWorkerId,this.trayFocus,this.trayPermissions().readonly,!this.nativeTrayId)
   const ops:any[]=[]
   const previous=this.tray
   const nativeId=this.nativeTrayId
@@ -1997,7 +2050,7 @@ export class TspProxy{
    if(previous.id!=='orch.tray'){
     for(const child of previous.c??[])ops.push(['del',child.id])
     const source=this.dockNodes.get(previous.id)?.props
-    if(source)ops.push(['set',previous.id,{hidden:source.hidden??null,quiet:source.quiet??null,peek:source.peek??null,focus:source.focus??null}])
+    if(source)ops.push(['set',previous.id,{hidden:source.hidden??null,quiet:source.quiet??null,peek:source.peek??null,focus:source.focus??null,batch:source.batch??null,readonly:source.readonly??null}])
    }else ops.push(['del',previous.id])
   }
   if(nativeId&&native){
@@ -2006,7 +2059,10 @@ export class TspProxy{
    const previousProps=sameTray?.p??{}
    const changed=Object.fromEntries(Object.entries(merged).filter(([key,value])=>previousProps[key]!==value))
    if(Object.keys(changed).length)ops.push(['set',nativeId,changed])
-   updateChildren(ops,nativeId,oldChildren,tray.c,anchor,cardsChanged||this.nativeTrayOrderDirty||anchor!==this.trayAnchor)
+   const {cards,split}=this.nativeCards(native)
+   const live=activeCardCount(tray.c)
+   const reorder=cardsChanged||this.nativeTrayOrderDirty||anchor!==this.trayAnchor||live!==activeCardCount(oldChildren)
+   updateChildren(ops,nativeId,oldChildren,tray.c,anchor,reorder,split<cards.length?{index:live-1,before:cards[split]}:undefined)
   }else if(sameTray&&!cardsChanged){
    updateView(ops,sameTray,tray)
    if(anchor!==this.trayAnchor)ops.push(['move',tray.id,'dock',anchor])
@@ -2114,23 +2170,20 @@ export class TspProxy{
   else this.writeInjected(frame)
  }
  private screenTray(peek:string|null){
-  const tray=trayNode(this.events.workers(),peek,true,0,this.events.readOnly?.(),!this.nativeTrayId)
-  const native=this.nativeTrayId
+  const access=this.trayPermissions()
+  const tray=trayNode(this.events.workers(),peek,true,0,access.readonly,!this.nativeTrayId)
+  const native=this.nativeTrayId?this.dockNodes.get(this.nativeTrayId):undefined
   if(!native)return tray
-  const children=new Map<string,string[]>()
-  for(const [id,{parent}] of this.dockNodes){
-   const list=children.get(parent)
-   if(list)list.push(id)
-   else children.set(parent,[id])
-  }
+  Object.assign(tray.p,access)
   const copy=(id:string):ViewNode=>{
-   const {k,props}=this.dockNodes.get(id)!
-   return {id,k,p:{...props},c:children.get(id)?.map(copy)}
+   const {k,props,children}=this.dockNodes.get(id)!
+   return {id,k,p:{...props},c:children.length?children.map(copy):undefined}
   }
-  const cards=children.get(native)??[]
-  tray.c.unshift(...cards.filter(id=>this.dockNodes.get(id)?.props.role==='omp.tray.card').map(copy))
+  const {cards,split}=this.nativeCards(native)
+  tray.c.splice(activeCardCount(tray.c),0,...cards.slice(split).map(copy))
+  tray.c.unshift(...cards.slice(0,split).map(copy))
   if(!peek&&this.nativePeekId){
-   tray.p.peek=this.dockNodes.get(native)?.props.peek??undefined
+   tray.p.peek=native.props.peek??undefined
    tray.c.push(copy(this.nativePeekId))
   }
   return tray
@@ -2634,6 +2687,19 @@ export class TspProxy{
   this.flushTray()
   return false
  }
+ private routeBatch(action:'tray.stop'|'tray.kill',encoded:unknown){
+  const native=this.nativeTrayId?this.dockNodes.get(this.nativeTrayId)?.props:undefined
+  if(this.trayPermissions(native).readonly||native?.batch===false)return
+  const refs=batchRefs(encoded)
+  if(!refs)return
+  const workers=new Set(this.events.workers().map(w=>w.id))
+  const remaining:string[]=[]
+  for(const ref of refs){
+   if(workers.has(ref))this.events.action(action,ref)
+   else if(ref!==doneRef)remaining.push(ref)
+  }
+  if(remaining.length&&(this.nativeTrayId||this.surfaceKind==='omp'))return JSON.stringify(remaining)
+ }
  private handleInputFrame(frame:string,osc:boolean){
   try{
    const prefix=(osc?INPUT_OSC:INPUT_APC)+'e;'
@@ -2693,6 +2759,23 @@ export class TspProxy{
    if((id==='orch.hud.todo'||id==='orch.worker.hud.todo')&&['activate','action','act'].includes(j.ev))return true
    const active=this.activeWorkerId
    if(this.screen&&!screen&&(id.startsWith('orch.worker.')||id.startsWith('orch.composer.')||act.startsWith('orch.worker_')))return true
+   if(j.ev==='action'||j.ev==='act'){
+    const name=act.split('=',1)[0]
+    if(name==='tray.batch.stop'||name==='tray.batch.kill'){
+     const value=this.routeBatch(name==='tray.batch.kill'?'tray.kill':'tray.stop',act===name?j.value:act.slice(name.length+1))
+     if(!value)return true
+     if(screen){
+      if(!this.nativeTrayId)return true
+      j.sf=this.surfaceId
+      if(id==='orch.tray')j.id=this.nativeTrayId
+     }
+     if(act===name)j.value=value
+     else if(j.act!=null)j.act=name+'='+value
+     else j.action=name+'='+value
+     return prefix+JSON.stringify(j)+suffix
+    }
+    if(this.trayPermissions().readonly&&/^tray\.(stop|kill|dismiss|dismiss_all|retry)$/.test(name))return true
+   }
    if(screen&&(j.ev==='action'||j.ev==='act')){
     const {name,ref}=actionTarget(act,j)
     if(name==='tray.dismiss_all'){
@@ -2750,7 +2833,7 @@ export class TspProxy{
      this.dismissAllSettled()
      return !this.nativeTrayId&&this.surfaceKind!=='omp'
     }
-    const worker=ref===doneRef||ref===this.viewingWorkerId||ref===this.peekRef||this.events.workers().some(w=>w.id===ref)
+    const worker=(!this.nativeTrayId&&ref===doneRef)||ref===this.viewingWorkerId||ref===this.peekRef||this.events.workers().some(w=>w.id===ref)
     const job=this.fleet.hasJob(ref)
     if(ref&&!worker&&!job&&(name==='tray.peek'||name==='tray.open')&&!ours){
      if(this.peekRef!==null){this.peekRef=null;this.refreshTray()}
@@ -2846,7 +2929,10 @@ export class TspProxy{
    return
   }
   if(name!=='agent.steer'&&(this.screen?.fleet??this.fleet).action(name,id,val??j.value))return
-  if(name==='tray.open'&&id===doneRef){this.dispatch('tray.peek='+id,j);return}
+  if(!this.nativeTrayId&&id===doneRef){
+   if(name==='tray.open'){this.dispatch('tray.peek='+id,j);return}
+   if(name!=='tray.peek')return
+  }
   if(name==='tray.peek'&&this.screen){
    this.screen.peek=id||null;this.screen.dirty=true;this.flushWorkerChat()
   }else if(name==='tray.peek'){this.peekRef=id||null;this.refreshTray()}
