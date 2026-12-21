@@ -7,6 +7,7 @@ const harness=`
 local function noop() end
 local function identity(value) return value end
 local commands, events, notes, requests = {}, {}, {}, {}
+local sheets, css_calls, refreshes = {}, {}, 0
 local pane_notes = {[1] = notes, [2] = {}}
 local renders, selection, surface, toast, choice, prompt, menu, focused = 0, nil, nil, nil, nil, nil, nil, 1
 local cx
@@ -74,9 +75,14 @@ local tern = {
 		commands[c.id] = c.run
 	end,
 	on = function(name, callback) events[name] = callback end,
-	route = {link = function(callback) events.link = callback end}, chrome = {widget = noop, refresh = noop},
+	route = {link = function(callback) events.link = callback end},
+	chrome = {widget = function(_, def) events.render = def.render end, refresh = function() refreshes += 1 end},
 	sha256 = function(input) return string.format("%x", input[4]) end,
-	timer = noop, override = noop, css = noop, now = function() return 100 end,
+	timer = noop, override = noop, now = function() return 100 end,
+	css = function(name, css)
+		css_calls[name] = (css_calls[name] or 0) + 1
+		sheets[name] = css
+	end,
 	plugin = {data = ""}, fs = {read = function() return {url = "", hostToken = "host"} end},
 	json = {decode = identity, encode = identity},
 	fetch = function(path, options, callback)
@@ -113,6 +119,154 @@ async function run(script:string){
   await state.loadstring([harness,plugin,setup,script].join('\n'),'window-pins',true)()
  }finally{state.destroy()}
 }
+
+const paneHarness=`
+local panes = {
+	[1] = {pane = 1, program = "agent", kind = "agent"},
+	[2] = {pane = 2, program = "agent", kind = "agent"},
+}
+local scans, probes, lists = 0, 0, 0
+local agents, surfaces = {}, {}
+cx.session.panes = function()
+	scans += 1
+	local all = {}
+	for _, pane in pairs(panes) do table.insert(all, pane) end
+	return all
+end
+cx.session.pane = function(_, id) return panes[id] end
+cx.agents.list = function()
+	lists += 1
+	return agents
+end
+cx.session.surface = function(_, id, opts)
+	probes += 1
+	assert(opts.nodes == 1 and opts.depth == 0)
+	return surfaces[id]
+end
+local function focus(id)
+	focused = id
+	events.focus({pane = id}, cx)
+end
+`
+
+test('known tab switches preserve the current worker group without style, surface or window scans',()=>run(paneHarness+`
+me.model, peer.model, peer.readOnly = "gpt-5", "claude-opus", true
+me.state, peer.state = "attached", "attached"
+local function attached()
+	handle({type = "snapshot", bindings = {me, peer}, attached = {me, peer}}, cx)
+end
+attached()
+assert(probes == 0 and css_calls["pane-icons"] == 1)
+assert(string.find(sheets["pane-icons"], "openai.svg", 1, true))
+assert(string.find(sheets["pane-icons"], "anthropic.svg", 1, true))
+local function current(id, tone)
+	local card = events.render({pane = id}).card
+	assert(card[2].text == "Current tab" and card[3].tone == tone)
+end
+table.clear(css_calls)
+scans, lists, refreshes = 0, 0, 0
+for i = 1, 5 do
+	focus(2)
+	current(2, "muted")
+	focus(1)
+	current(1, "accent")
+end
+assert(not next(css_calls) and probes == 0 and scans == 0 and lists == 0 and refreshes == 0)
+focus(2)
+attached()
+assert(not next(css_calls) and probes == 0)
+`))
+
+test('paginated worker cards can promote any attached group without resubmitting styles',()=>run(paneHarness+`
+local attached = {}
+for i = 1, 26 do
+	panes[i] = {pane = i, kind = "agent", program = "agent"}
+	attached[i] = {id = "owner" .. i, pane = tostring(i), windowKey = "win", generation = 1,
+		provider = "codex", model = "gpt-5", state = "attached"}
+end
+local data = {type = "snapshot", bindings = attached, attached = attached}
+handle(data, cx)
+assert(string.find(sheets["worker-card"], 'data-id="c:owner26:1"', 1, true))
+table.clear(css_calls)
+focus(26)
+local card = events.render({pane = 26}).card
+assert(card[3].id == "c:owner26:1" and card[3].tone == "accent")
+assert(card[#card - 1].id == "pages")
+handle(data, cx)
+focus(1)
+assert(not next(css_calls) and probes == 0)
+`))
+
+test('worker card styles are submitted once per changed sheet across snapshots and focus',()=>run(paneHarness+`
+assert(css_calls["worker-card"] == 1)
+snapshot()
+focus(2)
+focus(1)
+assert(css_calls["worker-card"] == 1)
+local w = {id = "w", agent = "codex", name = "Alice", pane = "1", windowKey = "win", status = "running"}
+snapshot({w})
+assert(css_calls["worker-card"] == 2 and string.find(sheets["worker-card"], "Running", 1, true))
+focus(2)
+snapshot({w})
+focus(1)
+assert(css_calls["worker-card"] == 2)
+w.waiting = true
+snapshot({w})
+snapshot({w})
+assert(css_calls["worker-card"] == 3 and string.find(sheets["worker-card"], "Waiting", 1, true))
+assert(probes == 0 and css_calls["pane-icons"] == 1)
+`))
+
+test('provider discovery prefers command metadata and caches negative terminal probes',()=>run(paneHarness+`
+panes[3] = {pane = 3, program = "tern", args = {"acp", "agy"}}
+panes[4] = {pane = 4, kind = "agent", program = "agent"}
+panes[5] = {pane = 5, kind = "terminal", program = "shell", running = {line = "tern acp copilot", ms = 10}}
+panes[6] = {pane = 6, kind = "terminal", program = "shell"}
+panes[7] = {pane = 7, kind = "browser"}
+panes[8] = {pane = 8, kind = "agent", agent = {command = "tern acp gemini"}}
+agents[1] = {pane = 4, command = "tern acp devin"}
+snapshot()
+assert(probes == 1 and lists == 1)
+for _, file in ipairs({"google-antigravity.svg", "devin.svg", "github-copilot.svg", "gemini.svg"}) do
+	assert(string.find(sheets["pane-icons"], file, 1, true))
+end
+panes[5].running.ms = 20
+local before = lists
+for i = 1, 7 do focus(i) end
+assert(lists == before)
+snapshot()
+assert(probes == 1 and css_calls["pane-icons"] == 1)
+panes[6].running = {line = "tern acp zcode"}
+focus(6)
+assert(probes == 1 and string.find(sheets["pane-icons"], "zai.svg", 1, true))
+agents[1].command = "omp"
+events.agent_state({pane = 4, new = "idle"}, cx)
+assert(probes == 1 and string.find(sheets["pane-icons"], "omp.svg", 1, true))
+`))
+
+test('new unknown ACP panes probe once, invalidate changed metadata and forget closed ids',()=>run(paneHarness+`
+snapshot()
+panes[3] = {pane = 3, kind = "agent", program = "agent"}
+surfaces[3] = {surface = {id = "acp", title = "Antigravity"}}
+focus(3)
+assert(probes == 1 and string.find(sheets["pane-icons"], "google-antigravity.svg", 1, true))
+events.pane_created({pane = 3}, cx)
+focus(1)
+focus(3)
+snapshot()
+events.agent_state({pane = 3, new = "working"}, cx)
+assert(probes == 1 and css_calls["pane-icons"] == 2)
+panes[3].program = "wrapper"
+surfaces[3].surface.title = "Devin"
+focus(3)
+assert(probes == 2 and string.find(sheets["pane-icons"], "devin.svg", 1, true))
+events.pane_closed({pane = 3}, cx)
+assert(not string.find(sheets["pane-icons"], "devin.svg", 1, true))
+surfaces[3].surface.title = "ZCode"
+events.pane_created({pane = 3}, cx)
+focus(3)
+assert(probes == 3 and string.find(sheets["pane-icons"], "zai.svg", 1, true))
+`))
 
 test('remote Workers commands switch to the local host and keep snapshots and actions there',()=>run(`
 local here = {kind = "local", panes = {1, 2}}

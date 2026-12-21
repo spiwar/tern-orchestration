@@ -365,30 +365,63 @@ local function surface_provider(cx, num)
 	end
 	return nil
 end
-local function pane_agent(cx, pane)
-	local key = pane_key(pane)
-	local num = tonumber(pane)
-	local listed, cwd, source, model = false, nil, nil, nil
-	for _, agent in ipairs(cx.agents:list()) do
-		if pane_key(agent.pane) == key then
-			listed = true
-			cwd = text_value(agent.cwd)
-			source = command_provider(agent.command)
-			model = text_value(agent.model)
-			break
+local known_coordinators, pane_sources = {}, {}
+local function agent_lookup(cx)
+	local agents
+	return function(key)
+		if not agents then
+			agents = {}
+			for _, agent in ipairs(cx.agents:list()) do agents[pane_key(agent.pane)] = agent end
 		end
+		return agents[key]
 	end
-	local p = num and cx.session:pane(num) or nil
-	if not source and p then
-		source = (type(p.running) == "table" and command_provider(p.running.line))
-			or command_provider(p.program)
+end
+local function pane_source(cx, key, p, lookup)
+	if p.block or (p.kind and p.kind ~= "agent" and p.kind ~= "terminal") then
+		pane_sources[key] = nil
+		return nil, nil
 	end
-	if not source and num and (listed or p) then
-		source = surface_provider(cx, num)
+	local binding = local_binding(key)
+	local owner = binding and known_coordinators[binding.id]
+	local provider = (binding and text_value(binding.provider)) or (owner and owner.provider)
+	local icon = resolve_provider_icon(owner and owner.icon, provider)
+	local line = type(p.running) == "table" and text_value(p.running.line) or nil
+	local args = type(p.args) == "table" and table.concat(p.args, " ") or text_value(p.args)
+	local command = text_value(p.command)
+	local agent_command = type(p.agent) == "table" and text_value(p.agent.command) or text_value(p.agent)
+	local cached = pane_sources[key]
+	if cached and cached.kind == p.kind and cached.program == p.program and cached.line == line
+		and cached.command == command and cached.args == args and cached.agent_command == agent_command
+		and cached.provider == provider and cached.icon == icon then
+		if not lookup or not cached.needs_agent then return cached.source, cached.resolved end
+		local agent = lookup(key)
+		if cached.agent == (agent and agent.command) then return cached.source, cached.resolved end
 	end
-	if not cwd and (listed or source) and p then cwd = text_value(p.cwd) end
-	if not listed and not source then return nil, nil, nil end
-	return cwd, source, model
+	local source = provider or command_provider(line) or command_provider(agent_command)
+		or (args and command_provider((command or p.program or "") .. " " .. args))
+		or command_provider(command) or command_provider(p.program)
+	local needs_agent = not source and not icon and p.kind ~= "terminal"
+	local agent = needs_agent and (lookup or agent_lookup(cx))(key) or nil
+	if not source and not icon then
+		source = (agent and command_provider(agent.command)) or surface_provider(cx, tonumber(key))
+	end
+	local resolved = icon or resolve_provider_icon(nil, source)
+	pane_sources[key] = {
+		kind = p.kind, program = p.program, line = line, command = command, args = args, agent_command = agent_command,
+		provider = provider, icon = icon, needs_agent = needs_agent, agent = agent and agent.command,
+		source = source, resolved = resolved,
+	}
+	return source, resolved
+end
+local function pane_agent(cx, pane, lookup)
+	local key = pane_key(pane)
+	lookup = lookup or agent_lookup(cx)
+	local agent = lookup(key)
+	local p = tonumber(pane) and cx.session:pane(tonumber(pane))
+	if not agent and not p then return nil, nil, nil end
+	local source = pane_source(cx, key, p or {}, lookup)
+	if not agent and not source then return nil, nil, nil end
+	return (agent and text_value(agent.cwd)) or (p and text_value(p.cwd)), source, agent and text_value(agent.model)
 end
 local function capture_transcript(x, cx)
 	local b = read_broker()
@@ -674,6 +707,7 @@ local function remember_target(cx)
 	local info = pane and cx.session:pane(pane)
 	focused_panel = info and info.block == panel_kind and pane_key(pane) or nil
 	if info and not focused_panel and cx.hosts:current().kind == "local" then panel_target = last_focused_pane end
+	return pane, info
 end
 local function local_panels(cx)
 	local panels = {}
@@ -891,7 +925,6 @@ local function refresh_widget_ui()
 	if sync_widget_card_css then sync_widget_card_css(last_focused_pane) end
 	tern.chrome.refresh()
 end
-local known_coordinators = {}
 local function remember_coordinator(owner)
 	if not owner or not text_value(owner.id) then return end
 	local provider = text_value(owner.provider)
@@ -912,7 +945,7 @@ local function remember_coordinator(owner)
 		}
 	end
 end
-local function set_widget(x, cx)
+local function set_widget(x, cx, lookup)
 	local view = empty_widget()
 	view.received = tern.now()
 	local groups, owners = {}, {}
@@ -988,7 +1021,7 @@ local function set_widget(x, cx)
 					local same_win = b.windowKey == window_key
 					local p = cx and same_win and cx.session:pane(tonumber(b.pane)) or nil
 					local agent_cwd, detected, detected_model
-					if cx and same_win then agent_cwd, detected, detected_model = pane_agent(cx, b.pane) end
+					if cx and same_win then agent_cwd, detected, detected_model = pane_agent(cx, b.pane, lookup) end
 					local provider = text_value(b.provider) or detected or (cached and cached.provider)
 					local icon = resolve_provider_icon(cached and cached.icon, provider)
 					local cwd = text_value(b.cwd) or agent_cwd or (p and text_value(p.cwd)) or (cached and cached.cwd)
@@ -1045,8 +1078,8 @@ local function set_widget(x, cx)
 		local label = folder and ((has_icon or not provider) and concise(folder, 28) or (concise(folder, 24) .. " · " .. concise(provider, 14))) or concise(provider or "Coordinator", 24)
 		local raw_model = owner and text_value(owner.model) or nil
 		if not raw_model and not detached and cx and group.windowKey == window_key and group.pane then
-			local _, _, detected_model = pane_agent(cx, group.pane)
-			raw_model = detected_model
+			local agent = lookup(pane_key(group.pane))
+			raw_model = agent and text_value(agent.model)
 		end
 		local cached = owner and known_coordinators[owner.id] or nil
 		local model_label = (owner and text_value(owner.modelLabel)) or format_model_label(raw_model) or (cached and cached.model_label)
@@ -1151,7 +1184,7 @@ local function card_actions(entry, binding)
 	while #actions > 2 do table.remove(actions) end
 	return actions
 end
-local function widget_card_layout(focused)
+local function widget_card_layout(focused, include_all_attached)
 	if widget_detail and focused == widget_detail.pane then
 		local meta = {}
 		for i, row in ipairs(widget_detail.rows) do
@@ -1165,6 +1198,7 @@ local function widget_card_layout(focused)
 	local rows, meta = {}, {}
 	local page = math.min(widget_page, widget_pages())
 	local skip, left = (page - 1) * page_size, page_size
+	if include_all_attached then left = math.max(left, #widget.attached) end
 	local function push(row, info)
 		table.insert(rows, row)
 		table.insert(meta, info or {kind = "other"})
@@ -1198,7 +1232,7 @@ local function widget_card_layout(focused)
 			end
 			if entry.model_label then
 				row.text = entry.model_label
-				row.tone = nil
+				row.tone = entry == group and (binding and binding.readOnly and "muted" or "accent") or nil
 			else
 				row.text = state_text
 				row.tone = state_tone
@@ -1208,8 +1242,7 @@ local function widget_card_layout(focused)
 				icon = entry.icon,
 				model_label = entry.model_label,
 				model_icon = entry.model_icon,
-				state_text = state_text,
-				state_tone = state_tone,
+				detached = entry.detached and state_text,
 			})
 		end
 	end
@@ -1273,9 +1306,11 @@ local function icon_paint_css(spec)
 	end
 	return string.format('background: url("%s") center / contain no-repeat;', spec.file)
 end
+local last_worker_card_css
 sync_widget_card_css = function(focused)
 	local scope = ':root:has(#widgetbar .wg.open[data-widget="tern-orchestration/worker"]) .kit-popover.wgc'
-	local rows, meta = widget_card_layout(focused)
+	local first_page = not widget_detail and widget_page == 1
+	local rows, meta = widget_card_layout(first_page and "" or focused, first_page)
 	local max_model_chars = 0
 	for _, info in ipairs(meta) do
 		if info.model_label and #info.model_label > max_model_chars then
@@ -1314,9 +1349,7 @@ sync_widget_card_css = function(focused)
 		local row_sel = id and string.format('%s .wgc-plugin-row[data-id="%s"]', scope, css_escape(id))
 			or string.format("%s .wgc-plugin-rows > .wgc-plugin-row:nth-child(%d)", scope, i)
 		if info.kind == "group" then
-			if i > 1 and meta[i - 1].kind ~= "heading" then
-				table.insert(rules, row_sel .. " { margin-top: 4px; padding-top: 5px; border-top: 1px solid var(--l1); }")
-			end
+			table.insert(rules, row_sel .. ":nth-child(n+3) { margin-top: 4px; padding-top: 5px; border-top: 1px solid var(--l1); }")
 			local icon_spec = info.icon and card_icons[info.icon] or nil
 			local model_spec = info.model_icon and card_icons[info.model_icon] or nil
 			if info.model_label then
@@ -1324,12 +1357,17 @@ sync_widget_card_css = function(focused)
 				if icon_spec then
 					table.insert(rules, row_sel .. ' .wgc-k::before { content: ""; flex: none; width: 14px; height: 14px; ' .. icon_paint_css(icon_spec) .. " }")
 				end
-				if info.state_text and info.state_text ~= "" then
-					local state_color = info.state_tone == "accent" and "var(--accent)" or info.state_tone == "warn" and "var(--warn-ink)" or "var(--t3)"
+				local function state_label(selector, text, color)
 					table.insert(rules, string.format(
 						'%s .wgc-k::after { content: "%s"; margin-left: auto; padding-left: 10px; min-width: 58px; text-align: left; flex: none; font: 400 11.5px var(--sans); color: %s; white-space: nowrap; }',
-						row_sel, css_escape(info.state_text), state_color
+						row_sel .. selector, css_escape(text), color
 					))
+				end
+				if info.detached then
+					state_label("", info.detached, "var(--warn-ink)")
+				else
+					state_label('[data-tone="accent"]', "Current", "var(--accent)")
+					state_label('[data-tone="muted"]', "Viewing", "var(--accent)")
 				end
 				table.insert(rules, string.format("%s .wgc-plugin-v { flex: none; display: block; position: relative; box-sizing: border-box; width: %dpx; padding-left: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; color: var(--t1); }", row_sel, model_col_px))
 				if model_spec then
@@ -1379,7 +1417,10 @@ sync_widget_card_css = function(focused)
 			table.insert(rules, row_sel .. " .wgc-acts { min-width: auto; margin-left: auto; }")
 		end
 	end
-	tern.css("worker-card", table.concat(rules, "\n"))
+	local css = table.concat(rules, "\n")
+	if css == last_worker_card_css then return end
+	tern.css("worker-card", css)
+	last_worker_card_css = css
 end
 local function panel_context(binding)
 	return tern.sha256(tern.json.encode({window_key, panel_target or "", binding and binding.generation or 0, focus_epoch}))
@@ -1394,9 +1435,12 @@ local function panel_data(cx)
 		local pane = cx.session:pane(tonumber(panel_target))
 		local folder = project(text_value(binding.cwd) or (pane and text_value(pane.cwd)))
 		local name = (current and current.row.label) or folder or "Coordinator"
-		local _, source = pane_agent(cx, panel_target)
 		data.target = (binding.readOnly and "Viewing · " or "Controller · ") .. concise(name, 44)
-		data.targetIcon = (current and current.icon) or resolve_provider_icon(nil, text_value(binding.provider) or source)
+		data.targetIcon = (current and current.icon) or resolve_provider_icon(nil, binding.provider)
+		if not data.targetIcon and pane then
+			local _, icon = pane_source(cx, panel_target, pane)
+			data.targetIcon = icon
+		end
 	elseif widget.interrupted > 0 or #widget.detached > 0 then
 		data.target = "Open from a coordinator to attach or recover workers"
 	end
@@ -2219,9 +2263,10 @@ local function update_snapshot(x, cx)
 		end)
 		if pending_wakes[pane] then schedule_recheck(pane, 0) end
 	end
-	set_widget(x, cx)
+	local lookup = agent_lookup(cx)
+	set_widget(x, cx, lookup)
 	sync_chat_pins(cx)
-	if sync_pane_icons_css then sync_pane_icons_css(cx) end
+	if sync_pane_icons_css then sync_pane_icons_css(cx, lookup) end
 	notify_workers(x, cx)
 	refresh_panels(cx)
 end
@@ -2362,47 +2407,60 @@ local function sync_program_icons(cx)
 		end
 	end
 end
-sync_pane_icons_css = function(cx)
-	if not cx or stopped then return end
-	local ok, panes = pcall(function() return cx.session:panes() end)
-	if not ok or type(panes) ~= "table" then return end
+local pane_icons = {}
+local function render_pane_icons()
 	local rules = {}
-	for _, p in ipairs(panes) do
-		if type(p) == "table" and p.pane and not p.block then
-			local key = pane_key(p.pane)
-			local binding = bindings[key]
-			local provider = surface_provider(cx, p.pane) or (binding and text_value(binding.provider))
-			if not provider then
-				local _, source = pane_agent(cx, key)
-				provider = source
-			end
-			local cached = binding and known_coordinators[binding.id] or nil
-			local icon = resolve_provider_icon(nil, provider) or (cached and resolve_provider_icon(cached.icon, nil))
-			local spec = icon and card_icons[icon] or nil
-			if spec then
-				local paint = icon_paint_css(spec)
-				local face_sel = string.format('.tn-face[data-pane="%s"][data-program="agent"]:not([data-icon])', key)
-				local card_sel = string.format('.tn-dk-c[data-pane="%s"][data-program="agent"]:not([data-icon])', key)
-				table.insert(rules, face_sel .. " { " .. paint .. " }")
-				table.insert(rules, face_sel .. " > svg { visibility: hidden; }")
-				table.insert(rules, card_sel .. ' > .tn-dk-g::before { content: ""; display: block; width: 1em; height: 1em; ' .. paint .. " }")
-				table.insert(rules, card_sel .. " > .tn-dk-g > svg { display: none; }")
-			end
-		end
+	for key, spec in pairs(pane_icons) do
+		local paint = icon_paint_css(spec)
+		local face_sel = string.format('.tn-face[data-pane="%s"][data-program="agent"]:not([data-icon])', key)
+		local card_sel = string.format('.tn-dk-c[data-pane="%s"][data-program="agent"]:not([data-icon])', key)
+		table.insert(rules, face_sel .. " { " .. paint .. " }")
+		table.insert(rules, face_sel .. " > svg { visibility: hidden; }")
+		table.insert(rules, card_sel .. ' > .tn-dk-g::before { content: ""; display: block; width: 1em; height: 1em; ' .. paint .. " }")
+		table.insert(rules, card_sel .. " > .tn-dk-g > svg { display: none; }")
 	end
 	table.sort(rules)
 	local css = table.concat(rules, "\n")
 	if css == last_pane_icons_css then return end
-	last_pane_icons_css = css
 	tern.css("pane-icons", css)
+	last_pane_icons_css = css
+end
+local function update_pane_icon(cx, key, info, lookup)
+	local spec
+	if info then
+		local _, icon = pane_source(cx, key, info, lookup)
+		spec = card_icons[icon]
+	else
+		pane_sources[key] = nil
+	end
+	if spec == pane_icons[key] then return false end
+	pane_icons[key] = spec
+	return true
+end
+sync_pane_icons_css = function(cx, lookup)
+	if not cx or stopped then return end
+	sync_program_icons(cx)
+	local ok, panes = pcall(function() return cx.session:panes() end)
+	if not ok or type(panes) ~= "table" then return end
+	lookup = lookup or agent_lookup(cx)
+	local seen, changed = {}, false
+	for _, p in ipairs(panes) do
+		if type(p) == "table" and p.pane then
+			local key = pane_key(p.pane)
+			seen[key] = true
+			if update_pane_icon(cx, key, p, lookup) then changed = true end
+		end
+	end
+	for key in pairs(pane_sources) do
+		if not seen[key] and update_pane_icon(cx, key, nil) then changed = true end
+	end
+	if changed then render_pane_icons() end
 end
 local function boot(cx)
 	if booted or stopped or not cx then return end
 	booted = true
 	remember_target(cx)
-	sync_widget_card_css(last_focused_pane)
 	ensure_mcp_registered(cx)
-	sync_program_icons(cx)
 	sync_pane_icons_css(cx)
 	local ok, key = pcall(function() return cx:window_key() end)
 	if ok and key then window_key = key end
@@ -2414,13 +2472,21 @@ tern.on("window_start", boot)
 tern.timer(0, boot)
 tern.on("focus", function(_, cx)
 	focus_epoch += 1
-	remember_target(cx)
-	sync_program_icons(cx)
-	sync_pane_icons_css(cx)
+	local pane, info = remember_target(cx)
+	if pane and update_pane_icon(cx, last_focused_pane, info) then render_pane_icons() end
 	if focused_panel then tern.timer(0, refresh_panels) end
-	widget_page, widget_detail = 1, nil
-	refresh_widget_ui()
+	if widget_page ~= 1 or widget_detail then
+		widget_page, widget_detail = 1, nil
+		refresh_widget_ui()
+	elseif focused_panel then
+		tern.chrome.refresh()
+	end
 end)
+local function sync_event_pane(ev, cx)
+	local info = cx.session:pane(ev.pane)
+	if update_pane_icon(cx, pane_key(ev.pane), info, agent_lookup(cx)) then render_pane_icons() end
+end
+tern.on("pane_created", sync_event_pane)
 tern.on("agent_state", function(ev, cx)
 	local pane = pane_key(ev.pane)
 	if (ev.new or ev.state) == "idle" then
@@ -2428,7 +2494,7 @@ tern.on("agent_state", function(ev, cx)
 	else
 		inflight_until[pane] = nil
 	end
-	sync_pane_icons_css(cx)
+	sync_event_pane(ev, cx)
 	post_event("agent_state", ev)
 end)
 tern.on("agent_finished", function(ev) post_event("agent_finished", ev) end)
@@ -2451,7 +2517,7 @@ tern.on("pane_closed", function(ev, cx)
 		recheck_pending[pane].timer:cancel()
 		recheck_pending[pane] = nil
 	end
-	sync_pane_icons_css(cx)
+	if update_pane_icon(cx, pane, nil) then render_pane_icons() end
 	post_event("pane_closed", ev)
 end)
 sync_widget_card_css(last_focused_pane)
