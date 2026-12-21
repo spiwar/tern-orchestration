@@ -2027,7 +2027,7 @@ local function send_passage(cx, passage, peer)
 	if peer then broker_request(b, "/api/sessions", nil, pick, handoff_headers(scope))
 	else handoff_options(b, scope, nil, pick) end
 end
-tern.command({id = "delegate_selection", title = "Orchestration: Delegate Selection…", icon = "mark", keys = {"alt+shift+d"},
+tern.command({id = "delegate_selection", title = "Orchestration: Delegate Selection…", icon = "forward", keys = {"alt+shift+d"},
 	description = "Give a worker the selected chat passage and instructions for the task.", run = function(cx)
 	send_passage(cx, passage_selection(cx), false)
 end})
