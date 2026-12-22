@@ -1308,7 +1308,7 @@ local function icon_paint_css(spec)
 end
 local last_worker_card_css
 sync_widget_card_css = function(focused)
-	local scope = ':root:has(#widgetbar .wg.open[data-widget="tern-orchestration/worker"]) .kit-popover.wgc'
+	local scope = '.kit-popover.wgc[data-widget="tern-orchestration/worker"]'
 	local first_page = not widget_detail and widget_page == 1
 	local rows, meta = widget_card_layout(first_page and "" or focused, first_page)
 	local max_model_chars = 0
