@@ -31,6 +31,7 @@ type StreamEvent=
  | {type:'cancel_wake'; wake:Pick<Wake,'id'|'coordinatorId'|'generation'>}
  | {type:'ping'}
 interface Context {
+ agent?:{kind:'main'|'sub'}
  cwd?:string
  model?:{id?:string; name?:string}
  sessionManager?:{
@@ -203,6 +204,7 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
   pi.registerTool({
    name,label,description,parameters,loadMode:'essential',...renderers,
    async execute(_id:string,args:Record<string,any>,signal:AbortSignal|undefined,_onUpdate:unknown,ctx:Context){
+    if(ctx.agent?.kind==='sub')throw new Error('Tern orchestration requires the main omp session')
     const session=active
     if((ctx.sessionManager||wrappedConnection)&&!session)throw new Error('Tern orchestration session is not active')
     if(ctx.sessionManager&&session?.sessionId!==sessionIdentity(ctx))throw new Error('Tern orchestration session changed')
@@ -346,6 +348,7 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
  })
 
  function reportModel(model:string|undefined,ctx?:Context){
+  if(ctx?.agent?.kind==='sub')return
   const next=(model??contextModel(ctx))?.trim()||undefined
   if(!next||next===lastReportedModel)return
   if(active&&ctx?.sessionManager&&active.ctx.sessionManager!==ctx.sessionManager)return
@@ -360,6 +363,7 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
  }
 
  function startSession(_event:unknown,ctx:Context){
+  if(ctx.agent?.kind==='sub')return
   const managed=!!ctx.sessionManager||!!wrappedConnection
   const sessionId=sessionIdentity(ctx)
   if(managed&&active&&active.ctx.sessionManager===ctx.sessionManager&&active.sessionId===sessionId)return
@@ -577,7 +581,7 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
   reportModel(event?.model?.name??event?.model?.id,ctx)
  })
  pi.on('session_shutdown',(_event:unknown,ctx?:Context)=>{
-  if(!active||ctx?.sessionManager&&active.ctx.sessionManager!==ctx.sessionManager)return
+  if(ctx?.agent?.kind==='sub'||!active||ctx?.sessionManager&&active.ctx.sessionManager!==ctx.sessionManager)return
   lastReportedModel=undefined
   active.stop()
   active=undefined

@@ -471,6 +471,27 @@ test('native session switches isolate tools and queued receipts',async()=>{
  expect(broker.coordinators.current(pane)).toBeUndefined()
 })
 
+test('native subagents sharing a wrapped pane cannot replace the parent coordinator',async()=>{
+ const {broker,dir}=await setup()
+ const pane='parent'
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:pane,TERN_ORCH_TSP_WRAPPED:'1',TERN_ORCH_CONNECTION:'shared'})
+ const main=mockPi(dir,{getSessionFile:()=>join(dir,'main.jsonl'),getSessionId:()=>'main'})
+ main.handlers.get('session_start')!({},{...main.context,agent:{kind:'main'}})
+ await eventually(()=>broker.ompSubs.get(pane)?.size)
+ const binding=broker.coordinators.current(pane)!
+ for(const depth of [0,1,2]){
+  const child=mockPi(dir,{getSessionFile:()=>join(dir,`child-${depth}.jsonl`),getSessionId:()=>'child'})
+  Object.assign(child.context,{agent:{kind:'sub',depth}})
+  for(const event of ['session_start','session_switch','session_fork'])child.handlers.get(event)!({},child.context)
+  child.handlers.get('model_select')!({model:{id:'child-model'}},child.context)
+  await expect(child.call('delegate_task',{task:'child'})).rejects.toThrow('main omp session')
+  await child.handlers.get('session_shutdown')!({},child.context)
+ }
+ const {worker_id}=(await main.call('delegate_task',{task:'parent'})).details
+ expect(broker.coordinators.current(pane)).toMatchObject({id:binding.id,generation:binding.generation})
+ expect(broker.store.worker(worker_id)?.coordinatorId).toBe(binding.id)
+ expect(broker.store.db.query("SELECT count(*) AS n FROM coordinators WHERE provider='omp'").get()).toEqual({n:1})
+})
 test('managed wrapped receipts remain compact and acknowledge replay without another turn',async()=>{
  const {broker,dir}=await setup()
  const pane='wrapped-managed',connection='shared-launch'
