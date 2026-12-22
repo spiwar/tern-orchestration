@@ -82,7 +82,7 @@ function tspOutput(verb:string,message:object,id:string,limit:number){
  }
  return frames
 }
-const rank:Record<WorkerStatus,number>={failed:0,running:1,queued:1,done:2,stopped:3}
+const quietLimit=48
 const avatarStatus={queued:'pending',running:'pending',done:'success',failed:'error',stopped:'warning'} satisfies Record<WorkerStatus,string>
 const avatarCss=`[data-role="orch.agent.wrap"] { align-items: flex-start; gap: 8px; }
 [data-role="orch.agent.wrap"] > .sf-avatar { margin-top: 4px; flex-shrink: 0; }
@@ -221,17 +221,19 @@ function card(w:TrayWorkerSnapshot,readOnly:boolean){
 function activeCard(props:{status?:string|null;waiting?:boolean|null}){
  return !!props.waiting||props.status==='running'||props.status==='queued'||props.status==='waiting'
 }
+function quietWorkers(workers:TrayWorkerSnapshot[]){
+ return !workers.some(w=>activeCard(w)||w.status==='failed')
+}
 function activeCardCount(children:ViewNode[]){
  return children.filter(child=>child.p?.role==='omp.tray.card'&&activeCard(child.p)).length
 }
 function trayAccess(readOnly=false,batch=true){
  return {batch:batch&&!readOnly,readonly:readOnly}
 }
-export function trayNode(workers:TrayWorkerSnapshot[],peekRef:string|null=null,viewingWorker=false,focus=0,readOnly=false,groupDone=true){
- const ws=[...workers].sort((a,b)=>(groupDone?0:Number(activeCard(b))-Number(activeCard(a)))||rank[a.status]-rank[b.status]||a.id.localeCompare(b.id))
- const group=groupDone?doneGroup(ws,peekRef):{individual:ws}
- const node=col('orch.tray','omp.tray',[...group.individual.map(w=>card(w,readOnly)),...(group.card?[group.card]:[])],{...trayAccess(readOnly),quiet:!viewingWorker&&!ws.some(w=>w.waiting||['queued','running','failed'].includes(w.status)),hidden:ws.length===0,peek:peekRef??undefined,focus})
- const peek=peekRef?ws.find(w=>w.id===peekRef):undefined
+export function trayNode(workers:TrayWorkerSnapshot[],peekRef:string|null=null,viewingWorker=false,focus=0,readOnly=false,quietSlots=quietLimit){
+ const group=doneGroup(workers,peekRef,quietSlots)
+ const peek=peekRef?group.individual.find(w=>w.id===peekRef):undefined
+ const node=col('orch.tray','omp.tray',[...group.individual.map(w=>card(w,readOnly)),...(group.card?[group.card]:[])],{...trayAccess(readOnly),quiet:!viewingWorker&&quietWorkers(group.individual),hidden:workers.length===0,peek:group.detail?doneRef:peek?.id,focus})
  if(group.detail)node.c.push(group.detail)
  if(peek)node.c.push(peekNode(peek,readOnly))
  return node
@@ -529,7 +531,8 @@ function isRenderWidgetProps(p:Record<string,unknown>){
 
 type WakePrompt={texts:Map<string,string>;receipts:ViewNode[];hidden:boolean}
 type TrackedNode={blob?:string;path?:string;href?:string;spans?:unknown;id:string;parentId:string;k:string;role?:string;chatPart?:string;title?:string;intent?:string;target?:string;targetKind?:string;name?:string;status?:string;text:string;children:string[]}
-type DockProps={role?:string|null;kind?:string;blob?:string;hidden?:boolean|null;quiet?:boolean|null;main?:boolean|null;peek?:string|null;focus?:number|null;hub?:boolean|null;text?:string|null;label?:string|null;spans?:unknown;status?:string|null;waiting?:boolean|null;ref?:string;readonly?:boolean;batch?:boolean}
+type DockProps={role?:string|null;kind?:string;blob?:string;hidden?:boolean|null;quiet?:boolean|null;main?:boolean|null;peek?:string|null;focus?:number|null;hub?:boolean|null;text?:string|null;label?:string|null;spans?:unknown;status?:string|null;waiting?:boolean|null;ref?:string;readonly?:boolean;batch?:boolean;count?:number;aria?:string}
+type DoneOverlay={props:Map<string,DockProps>;list?:ViewNode;parent?:string}
 type DockNode={parent:string;k:string;props:DockProps;children:string[]}
 type WorkerScreen={
  id:string;workerId:string;sequence:number;acked:number
@@ -642,6 +645,7 @@ export class TspProxy{
  private toolDisplayHeads=new ToolDisplay(this.mainNodes)
  private nativeTrayId:string|undefined
  private nativePeekId:string|undefined
+ private doneOverlay?:DoneOverlay
  private suppressedNativePeekId:string|undefined
  private nativeTrayOrderDirty=false
  private hudMounted=false
@@ -867,6 +871,7 @@ export class TspProxy{
      if(this.modelUi.pill?.text)this.setCoordinatorModel(this.modelUi.pill.text)
      for(const blob of decorateWelcomeLockups(j.ops,this.sourceAgent,this.welcomeBlobs,this.apcLimit))out.push(Buffer.from(blob))
     }
+    if(this.pendingTeardownOps.length)j.ops=this.pendingTeardownOps.splice(0).flat().concat(j.ops)
    }
    out.push(Buffer.from(tspOutput('f',j,`orch${assigned}`,this.apcLimit)))
   }catch{out.push(...frames)}
@@ -1234,6 +1239,7 @@ export class TspProxy{
   this.hudTodoNodes=[];this.hudTodoParent=undefined
   this.composerSeen=false;this.trayActive=false;this.tray=undefined;this.trayAnchor=null
   this.nativeTrayOrderDirty=false
+  this.doneOverlay=undefined
   this.hudMounted=false;this.workerComposer=undefined
  }
  private trackDockTree(node:ViewNode,parent:string,before?:string){
@@ -1244,9 +1250,6 @@ export class TspProxy{
    this.dockNodes.set(node.id,{parent,k:node.k,props:{...node.p},children:[]})
    if(this.surfaceKind==='acp')this.composerImages.addedNode(node)
    if(parent===this.nativeTrayId)this.nativeTrayOrderDirty=true
-   if(this.peekRef&&this.peekRef!==doneRef&&this.dockNodes.get(parent)?.props.role==='omp.tray'&&node.p?.role==='omp.tray.peek'){
-    node.p={...node.p,hidden:true}
-   }
   }
   for(const child of node.c??[])this.trackDockTree(child,node.id)
  }
@@ -1257,6 +1260,8 @@ export class TspProxy{
   if(!this.dockNodes.delete(id))return
   if(id===this.tray?.id){this.tray=undefined;this.dirty=true}
   if(id===this.suppressedNativePeekId)this.suppressedNativePeekId=undefined
+  if(this.doneOverlay?.parent===id)this.doneOverlay.list=undefined
+  this.doneOverlay?.props.delete(id)
   if(id===this.composerId)this.workerComposer=undefined
   if(id===this.nativeHudJobsId){this.nativeHudJobsId=undefined;this.fleet.forgetJobs();this.dirty=true}
   if(id===this.hudTodoParent){this.hudTodoNodes=[];this.hudTodoParent=undefined}
@@ -1278,10 +1283,6 @@ export class TspProxy{
   const hudTodo=findRole('omp.hud.todo')
   const tray=nodes.find(([,node])=>node.parent==='dock'&&node.props.role==='omp.tray')?.[0]
   const peek=tray?this.dockNodes.get(tray)?.children.find(id=>this.dockNodes.get(id)?.props.role==='omp.tray.peek'):undefined
-  if(tray){
-   if(this.peekRef===doneRef)this.peekRef=null
-   if(this.screen?.peek===doneRef)this.screen.peek=null
-  }
   if(hud!==this.nativeHudActivityId||hudTodo!==this.nativeHudTodoId||tray!==this.nativeTrayId||peek!==this.nativePeekId||this.nativeTrayOrderDirty){
    this.nativeHudActivityId=hud;this.nativeHudTodoId=hudTodo;this.nativeTrayId=tray;this.nativePeekId=peek;this.dirty=true
   }
@@ -1473,6 +1474,7 @@ export class TspProxy{
  }
  private trackChildOps(ops:any[]){
   this.promoteUserImages(ops)
+  let traySets:{node:DockNode;patch:Record<string,unknown>}[]|undefined
   const hide=new Set<string>(),changedWakes=new Set<string>(),changedReads=new Set<string>()
   const markRead=(id?:string)=>{
    if(this.surfaceKind!=='acp')return
@@ -1495,6 +1497,11 @@ export class TspProxy{
   for(const operation of ops.splice(0)){
    const [op,id,parent,value,node]=operation
    const previousParent=op==='del'||op==='move'?this.nodeParent.get(id):undefined
+   if(this.doneOverlay){
+    const role=op==='add'?node?.p?.role:this.dockNodes.get(id)?.props.role
+    if(this.doneOverlay.props.has(id)||role==='omp.tray.peek'||
+     (op==='add'||op==='del'||op==='move')&&role?.startsWith('omp.tray.'))this.nativeTrayOrderDirty=true
+   }
    if(this.screen&&(this.nativeTrayId||node?.p?.role==='omp.tray')&&(id==='dock'||parent==='dock'||this.dockNodes.has(id)||this.dockNodes.has(parent)))this.screen.dirty=true
    if(op==='focus'&&this.viewingWorkerId&&(this.dockNodes.has(id)||this.underMain(id)))continue
    ops.push(operation)
@@ -1580,13 +1587,13 @@ export class TspProxy{
       if(!('label'in parent))delete dockNode.props.label
       if(id===this.nativeWorkingLabelId)this.setWorkingBase(parent)
      }
-     if(dockNode.parent===this.nativeTrayId&&['role','status','waiting','ref'].some(key=>key in parent&&parent[key]!==dockNode.props[key as keyof DockProps]))this.nativeTrayOrderDirty=true
+     if(dockNode.parent===this.nativeTrayId&&['role','status','waiting','ref','count'].some(key=>key in parent&&parent[key]!==dockNode.props[key as keyof DockProps]))this.nativeTrayOrderDirty=true
      Object.assign(dockNode.props,parent)
      if(dockNode.props.role==='omp.composer.chips'&&parent.hidden===true)this.composerChipOrder=[]
      if('hidden'in parent&&this.composerControls.has(id))hide.add(id)
      if(dockNode.parent==='dock'&&dockNode.props.role==='omp.tray'){
-      const merged=this.mergedTrayProps(dockNode.props,this.events.workers())
-      for(const key of Object.keys(merged))if(key in parent)parent[key]=merged[key as keyof typeof merged]
+      if('peek'in parent&&this.nativePeekId&&(parent.peek===doneRef||this.doneOverlay?.parent))this.nativeTrayOrderDirty=true
+      ;(traySets??=[]).push({node:dockNode,patch:parent})
       this.dirty=true
      }else if(dockNode.props.role==='omp.tray.peek'&&this.dockNodes.get(dockNode.parent)?.props.role==='omp.tray'){
       if(this.peekRef&&'hidden'in parent)parent.hidden=true
@@ -1653,6 +1660,17 @@ export class TspProxy{
   this.wakeReceiptOps(ops,changedWakes)
   ops.push(...this.inlineAgentOps(),...this.readPreviewOps())
   this.syncWorkingLabel(ops)
+  if(!this.nativeTrayId)return
+  const reconcile=(this.surfaceKind==='omp'||this.tray||this.credits!==undefined)&&(this.tray?.id!==this.nativeTrayId||this.nativeTrayOrderDirty)&&this.events.workers().length
+  if(reconcile)this.appendTrayOps(ops,true)
+  if(traySets){
+   const native=this.dockNodes.get(this.nativeTrayId)!
+   const workers=this.events.workers()
+   const merged=reconcile?this.tray!.p!:this.mergedTrayProps(native.props,workers,this.nativeCards(native).quiet&&quietWorkers(workers))
+   for(const {node,patch} of traySets)if(node===native){
+    for(const [key,value] of Object.entries(merged))if(key in patch)patch[key]=value
+   }
+  }
  }
  private dockVisible(id:string|undefined){
   for(let cur=id;cur&&cur!=='dock';){
@@ -2007,7 +2025,7 @@ export class TspProxy{
   this.fleet.validate()
   if(paneKnown){
    const present=new Set(workers.map(w=>w.id))
-   if(!this.nativeTrayId&&workers.filter(w=>!w.waiting&&(w.status==='done'||w.status==='stopped')).length>1)present.add(doneRef)
+   if((this.peekRef===doneRef||this.screen?.peek===doneRef)&&workers.some(w=>!w.waiting&&(w.status==='done'||w.status==='stopped')))present.add(doneRef)
    if(this.peekRef&&!present.has(this.peekRef))this.peekRef=null
    if(this.screen?.peek&&!present.has(this.screen.peek))this.screen.peek=null
    for(const id of this.fallbackWorkers)if(!present.has(id))this.fallbackWorkers.delete(id)
@@ -2026,31 +2044,121 @@ export class TspProxy{
  private flushTray(){
   const dockReady=this.composerSeen||!!this.nativeTrayId
   if(this.inApc||this.mainFull||(!this.dirty&&(!dockReady||this.trayActive)))return
-  this.dirty=false
   const ops=this.inlineAgentOps()
+  this.appendTrayOps(ops,dockReady)
+  this.injectOps(ops)
+ }
+ private appendTrayOps(ops:any[],dockReady:boolean){
+  this.dirty=false
   this.wakeReceiptOps(ops,new Set([...this.wakePrompts].filter(([,prompt])=>
    prompt.receipts.some(receipt=>receipt.p?.role==='omp.fleet.receipt')
   ).map(([id])=>id)))
-  if(!dockReady)this.fleet.render(ops)
   if(dockReady){this.trayActive=true;ops.push(...this.trayOps())}
-  this.injectOps(ops)
+  else this.fleet.render(ops)
  }
  private trayPermissions(native=this.nativeTrayId?this.dockNodes.get(this.nativeTrayId)?.props:undefined){
   return trayAccess(!!this.events.readOnly?.()||!!native?.readonly,!native||!!native.batch)
  }
- private nativeCards(tray:DockNode){
-  const cards=tray.children.filter(id=>this.dockNodes.get(id)?.props.role==='omp.tray.card')
-  const settled=cards.findIndex(id=>{
+ private nativeCards(tray?:DockNode){
+  const cards:string[]=[]
+  let split=-1,done:string|undefined,quiet=true,slots=quietLimit
+  for(const id of tray?.children??[]){
    const props=this.dockNodes.get(id)!.props
-   return props.ref===doneRef||!!props.status&&!activeCard(props)
-  })
-  return {cards,split:settled<0?cards.length:settled}
+   if(props.role!=='omp.tray.card')continue
+   const active=activeCard(props)
+   if(active||props.status==='failed')quiet=false
+   if(props.ref===doneRef)done=id
+   else if(!active&&(props.status==='done'||props.status==='stopped'))slots--
+   if(split<0&&(props.ref===doneRef||props.status&&!active))split=cards.length
+   cards.push(id)
+  }
+  return {cards,split:split<0?cards.length:split,done,quiet,slots:quiet?Math.max(0,slots):0}
  }
- private mergedTrayProps(native:DockProps,workers:TrayWorkerSnapshot[]){
+ private doneLabel(root:string,headRole:string){
+  const children=this.dockNodes.get(root)!.children
+  const head=children.find(id=>this.dockNodes.get(id)?.props.role===headRole)
+  return (head?this.dockNodes.get(head)!.children:children).find(id=>this.dockNodes.get(id)?.props.role==='omp.tray.name')
+ }
+ private trayLayout(workers:TrayWorkerSnapshot[],peek:string|null,screen:boolean){
+  const native=this.nativeTrayId?this.dockNodes.get(this.nativeTrayId):undefined
+  const {cards,split,done,quiet,slots}=this.nativeCards(native)
+  const access=this.trayPermissions(native?.props)
+  if(done&&peek===doneRef)peek=null
+  const nativePeek=this.nativePeekId&&this.dockNodes.get(this.nativePeekId)
+  const nativeDone=done&&nativePeek&&!nativePeek.props.hidden&&
+   (native?.props.peek===undefined||native.props.peek===doneRef)&&(nativePeek.props.ref??native?.props.peek)===doneRef
+  const focus=screen?0:this.trayFocus
+  let tray=trayNode(workers,peek??(nativeDone?doneRef:null),false,focus,access.readonly,slots)
+  const shared=nativeDone&&(!peek||!tray.p.peek)
+  if(shared&&peek)tray=trayNode(workers,doneRef,false,focus,access.readonly,slots)
+  const allQuiet=quiet&&tray.p.quiet
+  tray.p.quiet=allQuiet&&!screen&&!this.viewingWorkerId
+  let overlay:DoneOverlay|undefined
+  if(native){
+   Object.assign(tray.p,access)
+   tray.c.sort((a:ViewNode,b:ViewNode)=>Number(activeCard(b.p!))-Number(activeCard(a.p!)))
+   const index=done?tray.c.findIndex((child:ViewNode)=>child.p?.ref===doneRef&&child.p.role==='omp.tray.card'):-1
+   if(done&&index>=0){
+    const [group]=tray.c.splice(index,1)
+    const source=this.dockNodes.get(done)!
+    const label=this.doneLabel(done,'omp.tray.head')
+    const peekLabel=shared&&this.nativePeekId?this.doneLabel(this.nativePeekId,'omp.tray.peek.head'):undefined
+    let rows=0,more:string|undefined
+    if(shared){
+     const nativeList=nativePeek.children.find(id=>this.dockNodes.get(id)?.props.role==='omp.tray.done')
+     for(const id of nativeList?this.dockNodes.get(nativeList)!.children:[]){
+      const role=this.dockNodes.get(id)?.props.role
+      if(role==='omp.tray.done.item')rows++
+      else if(role==='omp.tray.done.more')more=id
+     }
+    }
+    const labelCount=(text?:string)=>text?.match(/^(\d+) (?:more )?done\b/i)?.[1]
+    const nativeCount=source.props.count??Number(
+     labelCount(label?nodeContent(this.dockNodes.get(label)!.props):undefined)??labelCount(source.props.aria)??
+     labelCount(peekLabel?nodeContent(this.dockNodes.get(peekLabel)!.props):undefined)??
+     Math.max(1,rows+Number(more?this.dockNodes.get(more)?.props.text?.match(/^\+(\d+) earlier/)?.[1]??0:0))
+    )
+    const count=nativeCount+group.p.count
+    const name=count+(allQuiet&&slots<quietLimit?' more done':' done')
+    overlay={props:new Map([[done,{count,aria:name}]])}
+    if(label)overlay.props.set(label,{text:name})
+    if(peekLabel)overlay.props.set(peekLabel,{text:name})
+    if(shared){
+     overlay.parent=this.nativePeekId
+     const list=tray.c.pop().c.find((child:ViewNode)=>child.p?.role==='omp.tray.done')
+     const visible=Math.min(group.p.count,Math.max(0,50-rows))
+     list.c.length=visible
+     const earlier=Math.max(0,count-rows-visible)
+     if(more)overlay.props.set(more,{text:`+${earlier} earlier`})
+     else if(earlier>0)list.c.push(txt('orch.tray.done.more','omp.tray.done.more',`+${earlier} earlier`))
+     if(list.c.length)overlay.list=list
+    }
+   }
+  }
+  return {tray,native,cards,split,overlay,peek:shared?null:tray.p.peek??null}
+ }
+ private syncDoneOverlay(ops:any[],next?:DoneOverlay){
+  const old=this.doneOverlay
+  if(!old&&!next)return
+  for(const [id,props] of old?.props??[]){
+   const source=this.dockNodes.get(id)?.props
+   if(source&&!next?.props.has(id))ops.push(['set',id,Object.fromEntries(Object.keys(props).map(key=>[key,source[key as keyof DockProps]??null]))])
+  }
+  for(const [id,props] of next?.props??[]){
+   if(this.nativeTrayOrderDirty||JSON.stringify(props)!==JSON.stringify(old?.props.get(id)))ops.push(['set',id,props])
+  }
+  if(old?.list&&(!next?.list||old.parent!==next.parent))ops.push(['del',old.list.id])
+  if(next?.list){
+   if(old?.list&&old.parent===next.parent)updateView(ops,old.list,next.list)
+   else ops.push(['add',next.list.id,next.parent,null,next.list])
+  }
+  this.doneOverlay=next
+ }
+ private mergedTrayProps(native:DockProps,workers:TrayWorkerSnapshot[],quiet:boolean){
   return {
    ...this.trayPermissions(native),
    hidden:!!native.hidden&&workers.length===0,
-   quiet:!this.viewingWorkerId&&!!native.quiet&&!workers.some(w=>w.waiting||['queued','running','failed'].includes(w.status)),
+   quiet:!this.viewingWorkerId&&quiet,
    peek:this.peekRef??native.peek??null,
    focus:this.trayFocus>0?Math.max(native.focus??0,this.trayFocus):native.focus??null,
   }
@@ -2058,11 +2166,11 @@ export class TspProxy{
  private trayOps(snapshot=this.events.workers()){
   const elapsedSinceSnapshot=this.fetchedAt===undefined?0:Math.max(0,Date.now()-this.fetchedAt)
   const workers=snapshot.map(w=>isLive(w.status)?{...w,elapsedMs:w.elapsedMs+elapsedSinceSnapshot}:w)
-  const tray=trayNode(workers,this.peekRef,!!this.viewingWorkerId,this.trayFocus,this.trayPermissions().readonly,!this.nativeTrayId)
+  const {tray,native,cards,split,overlay,peek}=this.trayLayout(workers,this.peekRef,false)
+  this.peekRef=peek
   const ops:any[]=[]
   const previous=this.tray
   const nativeId=this.nativeTrayId
-  const native=nativeId?this.dockNodes.get(nativeId):undefined
   tray.id=nativeId??tray.id
   const anchor=native?this.nativePeekId??null:this.composerId??null
   const activityId='orch.hud.activity'
@@ -2080,13 +2188,13 @@ export class TspProxy{
     if(source)ops.push(['set',previous.id,{hidden:source.hidden??null,quiet:source.quiet??null,peek:source.peek??null,focus:source.focus??null,batch:source.batch??null,readonly:source.readonly??null}])
    }else ops.push(['del',previous.id])
   }
+  if(!overlay?.list)this.syncDoneOverlay(ops,overlay)
   if(nativeId&&native){
-   const merged=this.mergedTrayProps(native.props,workers)
+   const merged=this.mergedTrayProps(native.props,workers,tray.p.quiet)
    tray.p=merged
    const previousProps=sameTray?.p??{}
    const changed=Object.fromEntries(Object.entries(merged).filter(([key,value])=>previousProps[key]!==value))
    if(Object.keys(changed).length)ops.push(['set',nativeId,changed])
-   const {cards,split}=this.nativeCards(native)
    const live=activeCardCount(tray.c)
    const reorder=cardsChanged||this.nativeTrayOrderDirty||anchor!==this.trayAnchor||live!==activeCardCount(oldChildren)
    updateChildren(ops,nativeId,oldChildren,tray.c,anchor,reorder,split<cards.length?{index:live-1,before:cards[split]}:undefined)
@@ -2097,6 +2205,7 @@ export class TspProxy{
    if(sameTray)ops.push(['del',tray.id])
    ops.push(['add',tray.id,'dock',anchor,tray])
   }
+  if(overlay?.list)this.syncDoneOverlay(ops,overlay)
   const suppressed=this.peekRef?this.nativePeekId:undefined
   if(suppressed!==this.suppressedNativePeekId){
    const old=this.suppressedNativePeekId
@@ -2197,19 +2306,19 @@ export class TspProxy{
   else this.writeInjected(frame)
  }
  private screenTray(peek:string|null){
-  const access=this.trayPermissions()
-  const tray=trayNode(this.events.workers(),peek,true,0,access.readonly,!this.nativeTrayId)
-  const native=this.nativeTrayId?this.dockNodes.get(this.nativeTrayId):undefined
+  const layout=this.trayLayout(this.events.workers(),peek,true)
+  const {tray,native,cards,split,overlay}=layout
+  if(this.screen)this.screen.peek=layout.peek
   if(!native)return tray
-  Object.assign(tray.p,access)
   const copy=(id:string):ViewNode=>{
    const {k,props,children}=this.dockNodes.get(id)!
-   return {id,k,p:{...props},c:children.length?children.map(copy):undefined}
+   const c=children.map(copy)
+   if(id===overlay?.parent&&overlay.list)c.push(overlay.list)
+   return {id,k,p:{...props,...overlay?.props.get(id)},c:c.length?c:undefined}
   }
-  const {cards,split}=this.nativeCards(native)
   tray.c.splice(activeCardCount(tray.c),0,...cards.slice(split).map(copy))
   tray.c.unshift(...cards.slice(0,split).map(copy))
-  if(!peek&&this.nativePeekId){
+  if(!layout.peek&&this.nativePeekId){
    tray.p.peek=native.props.peek??undefined
    tray.c.push(copy(this.nativePeekId))
   }
@@ -2802,6 +2911,25 @@ export class TspProxy{
      return prefix+JSON.stringify(j)+suffix
     }
     if(this.trayPermissions().readonly&&/^tray\.(stop|kill|dismiss|dismiss_all|retry)$/.test(name))return true
+    if(name.startsWith('tray.')&&actionTarget(act,j).ref===doneRef&&name!=='tray.dismiss_all'){
+     const native=this.nativeTrayId&&this.dockNodes.get(this.nativeTrayId)
+     if(!native||!this.nativeCards(native).done){
+      this.dispatch(act,j)
+      return true
+     }
+     if(name==='tray.open'||name==='tray.peek'){
+      if(screen){
+       if(screen.peek){screen.peek=null;screen.dirty=true;this.flushWorkerChat()}
+       j.sf=this.surfaceId
+      }else if(this.peekRef){this.peekRef=null;this.refreshTray()}
+      if(id==='orch.tray'||id==='orch.tray.done')j.id=this.nativeTrayId
+      if(name==='tray.open'){
+       if(j.act!=null)j.act=act.replace('tray.open','tray.peek')
+       else j.action=act.replace('tray.open','tray.peek')
+      }
+      return prefix+JSON.stringify(j)+suffix
+     }
+    }
    }
    if(screen&&(j.ev==='action'||j.ev==='act')){
     const {name,ref}=actionTarget(act,j)
@@ -2860,7 +2988,7 @@ export class TspProxy{
      this.dismissAllSettled()
      return !this.nativeTrayId&&this.surfaceKind!=='omp'
     }
-    const worker=(!this.nativeTrayId&&ref===doneRef)||ref===this.viewingWorkerId||ref===this.peekRef||this.events.workers().some(w=>w.id===ref)
+    const worker=ref===this.viewingWorkerId||ref===this.peekRef||this.events.workers().some(w=>w.id===ref)
     const job=this.fleet.hasJob(ref)
     if(ref&&!worker&&!job&&(name==='tray.peek'||name==='tray.open')&&!ours){
      if(this.peekRef!==null){this.peekRef=null;this.refreshTray()}
@@ -2956,7 +3084,7 @@ export class TspProxy{
    return
   }
   if(name!=='agent.steer'&&(this.screen?.fleet??this.fleet).action(name,id,val??j.value))return
-  if(!this.nativeTrayId&&id===doneRef){
+  if(id===doneRef){
    if(name==='tray.open'){this.dispatch('tray.peek='+id,j);return}
    if(name!=='tray.peek')return
   }

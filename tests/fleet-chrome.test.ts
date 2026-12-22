@@ -6,7 +6,7 @@ import {AcpStateFacts} from '../src/acp-gateway'
 import {AcpWorkerRuntime,type RuntimeHooks} from '../src/acp-runtime'
 import {foregroundJobs,jobPublisher,outputLimit,type BackgroundJob} from '../src/background-jobs'
 import {Broker} from '../src/broker'
-import {activity,doneRef,fleetJobs,tapeNode,workerActions} from '../src/fleet-chrome'
+import {activity,doneGroup,doneRef,fleetJobs,tapeNode,workerActions} from '../src/fleet-chrome'
 import {TspProxy,apc,trayNode,type TspEvents} from '../src/tsp-proxy'
 import type {TrayWorkerSnapshot,WorkerRecord} from '../src/types'
 
@@ -247,14 +247,43 @@ test('Address rejection keeps the draft and never emits a delivery receipt',asyn
  expect(output).not.toContain('omp.fleet.sent')
 })
 
-test('Done group preserves active, failed and pending questions and opens all settled rows',()=>{
- const workers=[worker('live'),worker('bad','failed'),worker('first','done'),worker('second','stopped'),worker('third','done'),{...worker('ask','stopped'),waiting:true}]
- const tray=trayNode(workers,doneRef)
- expect(tray.c.slice(0,-1).map(c=>c.p.ref)).toEqual(['bad','live','ask',doneRef])
+test('Tray shows oldest failures, newest live workers and pending questions before newest-first Done actions',()=>{
+ const tray=trayNode([
+  {...worker('later','failed'),createdAt:6},{...worker('old'),createdAt:3},
+  {...worker('new','queued'),createdAt:4},{...worker('first','failed'),createdAt:2},
+  {...worker('stop','stopped'),waiting:true},{...worker('answer','done'),waiting:true},
+  {...worker('a','done'),createdAt:1},{...worker('c','done'),createdAt:3},{...worker('b','stopped'),createdAt:2}
+ ],doneRef)
+ expect(tray.c.slice(0,-1).map(c=>c.p.ref)).toEqual(['first','later','new','old','answer','stop',doneRef])
  expect(tray.c.at(-2).p).toMatchObject({item:'done',count:3})
  const list=tray.c.at(-1).c[1]
  expect(list.p.role).toBe('omp.tray.done')
- expect(list.c.map((c:any)=>c.p.actions.click)).toEqual(['tray.open=first','tray.open=third','tray.open=second'])
+ expect(list.c.map((c:any)=>c.p.actions.click)).toEqual(['tray.open=c','tray.open=b','tray.open=a'])
+})
+
+test('A question, failure, live worker or active native tray groups even one finished worker',()=>{
+ const finished=worker('finished','stopped')
+ for(const active of [{...worker('ask','done'),waiting:true},worker('bad','failed'),worker('queued','queued'),worker('live')]){
+  const group=doneGroup([finished,active],null)
+  expect(group.individual).toEqual([active])
+  expect(group.card?.c[0].c[0].p.text).toBe('1 done')
+  expect(group.detail).toBeUndefined()
+ }
+ expect(doneGroup([finished],null,0).card?.c[0].c[0].p.text).toBe('1 done')
+})
+
+test('Quiet cards use the newest available slots before grouping earlier done and stopped workers',()=>{
+ const workers=Array.from({length:49},(_,i)=>({...worker('w'+i,i===48?'stopped':'done'),createdAt:i,name:'Task '+i})).reverse()
+ const atLimit=doneGroup(workers.slice(0,48),doneRef)
+ expect(atLimit.individual).toHaveLength(48)
+ expect(atLimit.card).toBeUndefined()
+ expect(atLimit.detail).toBeUndefined()
+ const over=doneGroup(workers,doneRef)
+ expect(over.card?.c[0].c[0].p.text).toBe('1 more done')
+ expect(over.detail?.c[1].c[0].p.ref).toBe('w0')
+ const shared=doneGroup(workers,null,2)
+ expect(shared.individual.map(w=>w.id)).toEqual(['w47','w48'])
+ expect(shared.card?.c[1].p.text).toBe('Task 46, Task 45, Task 44 +44')
 })
 
 test('Retry requires confirmation and current dispatch, receipts and Tape respect read-only',async()=>{
@@ -358,7 +387,7 @@ test('Switching recipients isolates drafts and native tray actions with item and
  expect(JSON.stringify(opened)).toContain('orch.worker.input.w_456')
 })
 
-test('Jobs strip uses Tern native tree roles, anchors directly after omp.hud.activity and caps done peek rows',()=>{
+test('Jobs strip uses Tern native tree roles and anchors directly after omp.hud.activity',()=>{
  const jobs=[
   job({id:'j1',label:'Building UE Extended x64 Release',output:''}),
   job({id:'j2',label:'Queued lint',status:'paused',output:'waiting'}),
@@ -382,15 +411,18 @@ test('Jobs strip uses Tern native tree roles, anchors directly after omp.hud.act
  expect(strip.c[3].c[0].p.role).toBe('omp.hud.job.hook')
  expect(strip.c[3].c[1].p.text).toBe('+1 more')
  expect(JSON.stringify(strip)).not.toContain('"Open"')
- const settled=Array.from({length:10},(_,i)=>worker('w_done_'+i,'done'))
- const peek=trayNode(settled,doneRef).c.find((n:any)=>n.p.role==='omp.tray.peek')!
- const list=peek.c.find((n:any)=>n.p.role==='omp.tray.done')!
- expect(list.c.filter((n:any)=>n.p.role==='omp.tray.done.item')).toHaveLength(8)
- expect(list.c[0].c[0].p).toEqual({role:'omp.tray.dot',text:''})
- expect(list.c[0].c.slice(1).map((n:any)=>n.p.wrap)).toEqual(['none','none','none'])
- expect(list.c.at(-1).p).toEqual({role:'omp.tray.done.more',text:'+2 more'})
  const sub={...worker('w_sub','running'),jobs:[job({id:'sub-j1',label:'Worker shell'})]}
  const subOnly=setup([sub])
  subOnly.p.input(event({ev:'features',features:['dock','jobs']}))
  expect(subOnly.ops().some(op=>op[1]==='orch.hud.jobs')).toBe(false)
+})
+
+test('Quiet cards and Done peek use activity for legacy snapshots and preserve ties and zero creation times',()=>{
+ const settled=Array.from({length:51},(_,i)=>({...worker('w'+i,'done'),activityAt:Math.min(i,49)}))
+ settled.push({...worker('epoch','done'),createdAt:0,activityAt:100})
+ const quiet=doneGroup(settled,null)
+ expect(quiet.individual.map(w=>w.id)).toEqual(settled.slice(3,-1).map(w=>w.id))
+ const rows=doneGroup([worker(),...settled],doneRef).detail!.c[1].c
+ expect(rows.slice(0,-1).map((n:any)=>n.p.ref)).toEqual(['w49','w50',...Array.from({length:48},(_,i)=>'w'+(48-i))])
+ expect(rows.at(-1).p).toEqual({role:'omp.tray.done.more',text:'+2 earlier'})
 })

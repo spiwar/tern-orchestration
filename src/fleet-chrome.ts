@@ -42,16 +42,28 @@ export function updateChildren(ops:any[],parentId:string,before:ViewNode[],child
 }
 
 export const doneRef='done'
-const doneLimit=8
-export function doneGroup(workers:TrayWorkerSnapshot[],peek:string|null){
- const settled=workers.filter(w=>!w.waiting&&(w.status==='done'||w.status==='stopped'))
- if(settled.length<2)return {individual:workers}
- const individual=workers.filter(w=>!settled.includes(w))
- const id='orch.tray.done',name=settled.length+' settled'
+const doneLimit=50
+const urgency:Record<WorkerStatus,number>={failed:0,running:1,queued:1,done:2,stopped:3}
+function newestFirst(a:TrayWorkerSnapshot,b:TrayWorkerSnapshot){
+ return (b.createdAt??b.activityAt??0)-(a.createdAt??a.activityAt??0)
+}
+export function doneGroup(workers:TrayWorkerSnapshot[],peek:string|null,quietSlots=48){
+ const individual:TrayWorkerSnapshot[]=[],settled:TrayWorkerSnapshot[]=[]
+ for(const w of workers){
+  if(!w.waiting&&(w.status==='done'||w.status==='stopped'))settled.push(w)
+  else individual.push(w)
+ }
+ const quiet=individual.length===0&&quietSlots>0
+ if(!quiet||settled.length>quietSlots)settled.sort(newestFirst)
+ if(quiet)individual.push(...settled.splice(0,quietSlots))
+ individual.sort((a,b)=>urgency[a.status]-urgency[b.status]||(isLive(a.status)?newestFirst(a,b):newestFirst(b,a)))
+ if(!settled.length)return {individual}
+ const id='orch.tray.done',name=settled.length+(quiet?' more done':' done')
+ const summary=settled.slice(0,3).map(w=>oneLine(w.name)).join(', ')+(settled.length>3?' +'+(settled.length-3):'')
  const card=col(id,'omp.tray.card',[
   row(id+'.head','omp.tray.head',[txt(id+'.name','omp.tray.name',name,{wrap:'none'})]),
-  txt(id+'.summary','omp.tray.doing',settled.slice(0,2).map(w=>w.name).join(', ')+(settled.length>2?' +'+(settled.length-2):''),{wrap:'none'})
- ],{item:'done',ref:doneRef,count:settled.length,status:'done',look:true,aria:name})
+  txt(id+'.summary','omp.tray.doing',summary,{wrap:'none'})
+ ],{item:'done',ref:doneRef,count:settled.length,status:'done',look:true,aria:`${name}, finished and delivered, ${summary}`})
  const detail=peek===doneRef?col('orch.tray.peek','omp.tray.peek',[
   row(id+'.heading','omp.tray.peek.head',[txt(id+'.title','omp.tray.name',name,{wrap:'none'}),btn(id+'.close','Close','tray.peek=')]),
   col(id+'.list','omp.tray.done',[
@@ -62,7 +74,7 @@ export function doneGroup(workers:TrayWorkerSnapshot[],peek:string|null){
      txt(key+'.line','omp.tray.line',oneLine(w.summary??w.task),{wrap:'none'}),txt(key+'.meta','omp.tray.meta',modelLine(w),{wrap:'none'})
     ],{ref:w.id,status:w.status,actions:{click:'tray.open='+w.id}})
    }),
-   ...(settled.length>doneLimit?[txt(id+'.more','omp.tray.done.more','+'+(settled.length-doneLimit)+' more')]:[])
+   ...(settled.length>doneLimit?[txt(id+'.more','omp.tray.done.more','+'+(settled.length-doneLimit)+' earlier')]:[])
   ])
  ],{ref:doneRef}):undefined
  return {individual,card,detail}
