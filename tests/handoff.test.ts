@@ -418,7 +418,7 @@ test('captures chronological TSP text and tools and substitutes a collapsed hand
   ['add','root','main','answer',{id:'root',k:'card',p:{chatPart:'prompt'},c:[md('prompt',packet.prompt)]}],
   ['add','tool','main',null,{id:'tool',k:'tool',p:{title:'Read',target:'example.ts',status:'failed'},c:[md('tool-output','Read failed')]}],
  ])
- expect(ops).toContainEqual(['set','root',{hidden:true}])
+ expect(ops).toContainEqual(['set','root',{hidden:true,chatPart:'notice'}])
  const card=ops.find((op:any[])=>op[0]==='add'&&op[1]==='orch.handoff.root')?.[4]
  expect(card.c[0].p.text).toBe('Implement the follow-up')
  expect(card.c[1].p).toMatchObject({head:'Handoff context',collapsible:true,collapsed:true})

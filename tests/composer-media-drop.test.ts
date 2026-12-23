@@ -1,7 +1,7 @@
 import {afterEach,expect,test} from 'bun:test'
 import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
-import {tmpdir} from 'node:os'
-import {join} from 'node:path'
+import {homedir,tmpdir} from 'node:os'
+import {isAbsolute,join,relative} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {ComposerMediaDrop,dropTargets,encodePng,pasteEvent,pasteReply,peaksOf,prepareMedia,sniffImage,uriListTargets,waveformPng} from '../src/composer-media-drop'
 import {embedManifest,extractManifest,mediaTool,runMediaTool,type MediaManifest} from '../src/media-attachments'
@@ -23,32 +23,111 @@ function fixture(){
 }
 const quote=(path:string)=>"'"+path.replaceAll("'","'\\''")+"'"
 
-test('native attachments preserve audio, video, PDF and mixed transfers while image-only drops still attach',()=>{
+test('only native composers split images from audio, video and PDF paths',()=>{
  const {media,files}=fixture()
  const pdf=join(media,'paper.pdf')
  writeFileSync(pdf,'pdf')
- const drop=new ComposerMediaDrop({writeChild(){},expect(){},toast(){},gateway:()=>true,cwd:()=>media})
- const passthrough=(wire:string)=>{
-  const result=[...wire.matchAll(/\x1b\]5522;(.+?)\x1b\\/g)].map(([frame,body])=>drop.host5522(body,frame)).join('')
-  return result===wire
- }
- const reply=(mime:string,text:string)=>passthrough(pasteReply(mime,Buffer.from(text),'r1'))
+ const drop=new ComposerMediaDrop({writeChild(){},expect(){},toast(){},gateway:()=>false,cwd:()=>media})
+ const forward=(wire:string)=>[...wire.matchAll(/\x1b\]5522;(.+?)\x1b\\/g)].map(([frame,body])=>drop.host5522(body,frame)).join('')
+ const reply=(mime:string,text:string)=>pasteReply(mime,Buffer.from(text),'r1')
  try{
   for(const native of [false,true]){
    drop.nativeMedia=native
    for(const paths of [[files.mp3],[files.mp4],[files.png,files.mp3,files.mp4],[pdf],[pdf,files.png],[files.png]]){
+    const remaining=native?paths.filter(path=>path!==files.png):paths.includes(pdf)?paths:[]
     const text=paths.map(quote).join(' ')+' '
-    const pass=paths.includes(pdf)||native&&paths.some(path=>path!==files.png)
-    expect(drop.paste(text)).toBe(!pass)
-    expect(reply('text/plain',text)).toBe(pass)
-    expect(reply('text/uri-list',paths.map(path=>pathToFileURL(path).href).join('\r\n'))).toBe(pass)
+    const expected=remaining.length===paths.length?text:remaining.map(quote).join(' ')
+    expect(drop.paste(text)??text).toBe(expected)
+    expect(forward(reply('text/plain',text))).toBe(reply('text/plain',expected))
+    const urls=paths.map(path=>pathToFileURL(path).href)
+    expect(forward(reply('text/uri-list',urls.join('\r\n')))).toBe(reply('text/uri-list',urls.filter((_,i)=>remaining.includes(paths[i])).join('\r\n')))
    }
    drop.reset()
   }
   const image=pasteReply('text/plain',Buffer.from(quote(files.png)))
   const audio=pasteReply('audio/mpeg',Buffer.from('audio'))
   const mixed=image.slice(0,image.lastIndexOf('\x1b]5522;'))+audio.slice(audio.indexOf('\x1b]5522;',1))
-  expect(passthrough(mixed)).toBe(true)
+  expect(forward(mixed)).toBe(mixed)
+ }finally{drop.reset()}
+})
+
+test('native path rewriting quotes absolute files without consuming prose or partial lists',()=>{
+ const {media,files}=fixture()
+ const pdf=join(media,"it's here.pdf")
+ writeFileSync(pdf,'pdf')
+ const drop=new ComposerMediaDrop({writeChild(){},expect(){},toast(){},gateway:()=>false,cwd:()=>media})
+ drop.nativeMedia=true
+ try{
+  expect(drop.paste('./clip one.mp4')).toBe(quote(files.mp4))
+  expect(drop.paste(pathToFileURL(pdf).href)).toBe(quote(pdf))
+  expect(drop.paste('./tone.mp3 '+quote('./clip one.mp4'))).toBe(quote(files.mp3)+' '+quote(files.mp4))
+  const rel=relative(homedir(),files.mp4)
+  if(!isAbsolute(rel))expect(drop.paste('~/'+quote(rel))).toBe(quote(files.mp4))
+  for(const text of ['tone.mp3','see ./tone.mp3','./tone.mp3 please','./tone.mp3 ./notes.md','./tone.mp3 ./missing.png',pathToFileURL(pdf).href+'#page=2']){
+   expect(drop.paste(text)).toBeUndefined()
+  }
+ }finally{drop.reset()}
+})
+
+test('submissions stay between their own image and fallback transfers',async()=>{
+ const {media}=fixture()
+ const writes:string[]=[]
+ const first=Promise.withResolvers<void>(),second=Promise.withResolvers<void>(),sent=Promise.withResolvers<void>()
+ const drop=new ComposerMediaDrop({
+  writeChild(data){
+   writes.push(data)
+   if(writes.length===1)first.resolve()
+   if(writes.length===4)second.resolve()
+   if(data==='\n')sent.resolve()
+  },
+  expect(){},toast(){},gateway:()=>false,cwd:()=>media,
+ })
+ try{
+  drop.paste('./shot.png')
+  expect(drop.keys('one\r')).toBe('one')
+  drop.paste('./tone.mp3')
+  expect(drop.keys('\n')).toBe('')
+  await first.promise
+  drop.childRead(drop.localRead)
+  await second.promise
+  expect(writes[1]).toContain('status=DATA:mime='+Buffer.from('image/png').toString('base64'))
+  expect(writes[2]).toBe('\r')
+  expect(writes[3]).toContain(Buffer.from('text/plain').toString('base64'))
+  drop.childRead(drop.localRead)
+  await sent.promise
+  expect(writes.slice(4)).toEqual([pasteReply('text/plain',Buffer.from('./tone.mp3 ')),'\n'])
+ }finally{drop.reset()}
+})
+
+test('only submission keys start ordering subsequent input behind an image',()=>{
+ const {media}=fixture()
+ const drop=new ComposerMediaDrop({writeChild(){},expect(){},toast(){},gateway:()=>false,cwd:()=>media})
+ try{
+  for(const key of ['\x11','\x1b\r','\x1b\n','\x1b\x11','\x1bOM','\x1b[57414u','\x1b[13::13;5:1;13u','\x1b[113;5u','\x1b[81;69:2u','\x1b[27;5;113~']){
+   drop.paste('./shot.png')
+   for(const other of ['\x1bOP','\x1b[113u','\x1b[113;1u','\x1b[113;5:3u','\x1b[?1;2c'])expect(drop.keys(other)).toBe(other)
+   expect(drop.keys('draft'+key+'next')).toBe('draft')
+   expect(drop.keys('more')).toBe('')
+   expect(drop.keys('\x1b[?1;2c')).toBe('\x1b[?1;2c')
+   drop.reset()
+  }
+ }finally{drop.reset()}
+})
+
+test('reset during fallback cancels the pending read and warning',async()=>{
+ const {media}=fixture()
+ const warnings:string[]=[],writes:string[]=[]
+ const started=Promise.withResolvers<void>()
+ const drop=new ComposerMediaDrop({writeChild(data){writes.push(data);started.resolve()},expect(){},toast(text){warnings.push(text)},gateway:()=>false,cwd:()=>media})
+ try{
+  drop.paste('./tone.mp3')
+  expect(drop.keys('\r')).toBe('')
+  await started.promise
+  drop.reset()
+  drop.childRead(drop.localRead)
+  await Promise.resolve()
+  expect(writes).toHaveLength(1)
+  expect(warnings).toEqual([])
  }finally{drop.reset()}
 })
 

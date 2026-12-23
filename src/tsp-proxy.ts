@@ -1,4 +1,4 @@
-import {FleetChrome,btn,col,doneGroup,doneRef,isLive,modelLine,oneLine,row,txt,updateChildren,updateView,workerActions,type FleetJob,type ProviderDone,type ViewNode} from './fleet-chrome'
+import {FleetChrome,btn,col,doneGroup,donePageOps,doneRef,isLive,modelLine,oneLine,row,txt,updateChildren,updateView,workerActions,type FleetJob,type ProviderDone,type ViewNode} from './fleet-chrome'
 import {foregroundJobs,type BackgroundJob} from './background-jobs'
 import {jobWidgetNode,parseJobProgress} from './job-progress'
 export {tapeNode} from './fleet-chrome'
@@ -549,6 +549,9 @@ type WorkerScreen={
  fleet:FleetChrome
 }
 const workerScreenPrefix='orch.worker.screen.'
+const donePagePrefix='orch.done.screen.'
+type DoneEntry={ref:string;label:string;detail?:string;source?:DockNode;item?:string;createdAt?:number}
+type DonePage={id:string;entries:DoneEntry[];index:number;drawn:number;sequence:number;acked:number}
 const wakePattern=/^Worker (w_[a-f0-9]+) (done|failed|stopped|finished|asks)\b([\s\S]*)$/
 const ompReceiptMarker='[tern-orch-receipt] '
 function nodeContent(props:Record<string,unknown>){
@@ -670,6 +673,8 @@ export class TspProxy{
  private get mainFull(){return this.credits!==undefined&&this.outstandingMain.size>=this.credits}
  private screenSerial=0
  private screen?:WorkerScreen
+ private donePage?:DonePage
+ private doneEscape?:ReturnType<typeof setTimeout>
  private get activeWorkerId(){return this.screen?.workerId??this.viewingWorkerId}
  private trayFocus=0
  private tray?:ViewNode
@@ -704,7 +709,8 @@ export class TspProxy{
  private inputDecoder=new TextDecoder('utf-8',{ignoreBOM:true})
  private inputBuf=''
  private inputFragments:string[]=[]
- private coordinatorPaste=false
+ private coordinatorPaste:false|'live'|'queued'=false
+ private discardMediaFrame=false
  private localInputPending=false
  private discardLocalInput=false
  private discardPasteEnd:number|undefined
@@ -829,6 +835,7 @@ export class TspProxy{
    if(verb!=='f'){
     const kind=j.id==='acp'?'acp':j.role==='omp.session'&&typeof j.id==='string'&&j.id?'omp':undefined
     if(verb==='o'&&kind&&j.mode!=='screen'){
+     if(!j.adopt||this.surfaceId!==j.id)this.donePage=undefined
      if(this.screen){this.screen=undefined;void this.refreshWorkerChat()}
      if(!j.adopt||this.surfaceId!==j.id){
       this.composerImages.reset();this.resetMediaDrop()
@@ -845,6 +852,8 @@ export class TspProxy{
       this.setCoordinatorMode()
      }else if(this.mainChildIds.size||this.mountedWidgets.size)this.mainSeen=true
     }else if(verb==='x'&&j.id===this.surfaceId){
+     if(this.donePage)out.push(Buffer.from(apc('x',{id:this.donePage.id})))
+     this.donePage=undefined
      this.readPreviews.reset()
      this.review.reset();this.review.unmount();this.workerImages.reset()
      this.composerImages.reset();this.resetMediaDrop()
@@ -867,6 +876,7 @@ export class TspProxy{
      this.publishNativeAgents()
      this.setCoordinatorMode()
     }else if(verb==='o'&&j.mode==='screen'){
+     this.donePage=undefined
      this.nativeScreens.clear()
      this.nativeScreens.add(j.id)
      this.screen=undefined
@@ -943,11 +953,35 @@ export class TspProxy{
   else texts.set(id,append?(texts.get(id)??'')+text:text)
   changed.add(root)
  }
+ private wakeCandidate(role:unknown,chatPart:unknown,kind?:string){
+  if(this.surfaceKind==='omp'&&role==='omp.custom')return true
+  if(typeof chatPart==='string')return chatPart==='prompt'
+  return role==='omp.user'||this.surfaceKind!=='omp'&&role!=='omp.assistant'&&kind!=='tool'
+ }
+ private rebuildWake(root:string,changed:Set<string>){
+  const prompt=this.wakePrompts.get(root)
+  if(!prompt)return
+  prompt.texts.clear()
+  const collect=(id:string)=>{
+   const node=this.mainNodes.get(id)
+   if(!node||this.userToolRows.has(id))return
+   if(node.text)prompt.texts.set(id,node.text)
+   for(const child of node.children)collect(child)
+  }
+  collect(root)
+  changed.add(root)
+ }
+ private restoreWake(root:string,prompt:WakePrompt,hidden:boolean){
+  return ['set',root,prompt.receipts[0]?.p?.chatPart==='prompt'
+   ?{hidden,chatPart:this.mainNodes.get(root)?.chatPart??null}:{hidden}]
+ }
  private wakeReceiptOps(ops:any[],changed:Set<string>){
   for(const root of changed){
    const prompt=this.wakePrompts.get(root)
    if(!prompt)continue
-   let fullText=[...prompt.texts.values()].join('').trim()
+   const source=this.mainNodes.get(root)
+   const eligible=this.wakeCandidate(source?.role,source?.chatPart,source?.k)
+   let fullText=eligible?[...prompt.texts.values()].join('').trim():''
    const handoff=parseHandoffHeader(fullText)
    const marked=fullText.startsWith(ompReceiptMarker)&&this.mainNodes.get(root)?.role==='omp.custom'
    if(marked)fullText=fullText.slice(ompReceiptMarker.length)
@@ -969,14 +1003,16 @@ export class TspProxy{
     }
    }
    if(receipts.length){
-    if(!prompt.receipts.length)ops.push(['set',root,{hidden:true}])
+    if(handoff)ops.push(['set',root,{hidden:true,chatPart:'notice'}])
+    else if(!prompt.receipts.length||prompt.receipts[0]?.p?.chatPart==='prompt')ops.push(this.restoreWake(root,prompt,true))
     this.hiddenMainIds.add(root)
    }else if(prompt.receipts.length){
     if(!prompt.hidden)this.hiddenMainIds.delete(root)
-    ops.push(['set',root,{hidden:prompt.hidden||!!this.viewingWorkerId}])
+    ops.push(this.restoreWake(root,prompt,prompt.hidden||hidden))
    }
    updateChildren(ops,'main',prompt.receipts,receipts,root)
    prompt.receipts=receipts
+   if(!eligible)this.wakePrompts.delete(root)
   }
  }
  private orderMainChild(id:string,before?:string){
@@ -1135,7 +1171,7 @@ export class TspProxy{
  }
  private ompTurnBoundary(id:string){
   const node=this.mainNodes.get(id)
-  return node?.role==='omp.user'||node?.chatPart==='prompt'
+  return node?.chatPart==='prompt'||node?.chatPart===undefined&&node?.role==='omp.user'
    ||node?.role==='omp.custom'&&[...(this.wakePrompts.get(id)?.texts.values()??[])].join('').startsWith(ompReceiptMarker)
  }
  private ompTurnAt(id?:string){
@@ -1506,8 +1542,9 @@ export class TspProxy{
    const hidden=!!node?.p?.hidden
    if(hidden)this.hiddenMainIds.add(id)
    else this.hiddenMainIds.delete(id)
-   const {role,chatPart}=node?.p??{}
-   if(role==='omp.user'||chatPart==='prompt'||(this.surfaceKind==='omp'?role==='omp.custom':role!=='omp.assistant'&&!chatPart&&node?.k!=='tool')){
+   const tracked=node?undefined:this.mainNodes.get(id)
+   const {role,chatPart}=node?.p??tracked??{}
+   if(this.wakeCandidate(role,chatPart,node?.k??tracked?.k)){
     this.wakePrompts.set(id,{texts:new Map(),receipts:[],hidden})
    }
    hide.add(id)
@@ -1546,6 +1583,10 @@ export class TspProxy{
      if(this.viewingWorkerId)this.workerDirty(this.viewingWorkerId)
     }else if(parent==='main')add(id,node,value)
     if(node)this.trackMainTree(node,parent,changedWakes,changedReads,value)
+    if(value&&parent!=='main'){
+     const root=this.wakeRoot(parent)
+     if(root)this.rebuildWake(root,changedWakes)
+    }
     markRead(parent)
     if(id==='dock')this.resetDock()
     if(node)this.trackDockTree(node,parent,value)
@@ -1558,6 +1599,7 @@ export class TspProxy{
     if(id==='dock')this.resetDock()
     else this.forgetDockTree(id)
    }else if(op==='move'){
+    const oldWake=this.wakeRoot(id)
     markRead(previousParent)
     markRead(parent)
     const dockNode=this.dockNodes.get(id)
@@ -1589,19 +1631,22 @@ export class TspProxy{
     }
     if(parent==='main'&&!this.mainChildIds.has(id)){
      add(id,undefined,value)
-     const text=this.nodeText(id)
-     if(text)this.trackWakeText(id,text,changedWakes)
+     this.rebuildWake(id,changedWakes)
     }
     else if(parent!=='main'&&this.mainChildIds.delete(id)){
      const prompt=this.wakePrompts.get(id)
      if(prompt)for(const receipt of prompt.receipts)ops.push(['del',receipt.id])
-     if(this.viewingWorkerId||prompt?.receipts.length)ops.push(['set',id,{hidden:prompt?.hidden??this.hiddenMainIds.has(id)}])
+     if(prompt?.receipts.length)ops.push(this.restoreWake(id,prompt,prompt.hidden))
+     else if(this.viewingWorkerId)ops.push(['set',id,{hidden:this.hiddenMainIds.has(id)}])
      this.wakePrompts.delete(id)
      this.hiddenMainIds.delete(id);hide.delete(id)
     }else if(parent==='main'){
      this.orderMainChild(id,value)
      for(const receipt of this.wakePrompts.get(id)?.receipts??[])ops.push(['move',receipt.id,'main',id])
     }
+    if(oldWake&&oldWake!==id)this.rebuildWake(oldWake,changedWakes)
+    const newWake=this.wakeRoot(id)
+    if(newWake&&newWake!==id&&newWake!==oldWake)this.rebuildWake(newWake,changedWakes)
    }else if(op==='set'&&this.mainChildIds.has(id)&&parent&&'hidden'in parent){
     const prompt=this.wakePrompts.get(id)
     if(prompt)prompt.hidden=!!parent.hidden
@@ -1652,8 +1697,15 @@ export class TspProxy{
      if('targetKind'in parent)tracked.targetKind=typeof parent.targetKind==='string'?parent.targetKind:undefined
      if('name'in parent)tracked.name=typeof parent.name==='string'?parent.name:undefined
      if(typeof parent.status==='string')tracked.status=parent.status
-     if(typeof parent.role==='string')tracked.role=parent.role
-     if(typeof parent.chatPart==='string')tracked.chatPart=parent.chatPart
+     if('role'in parent)tracked.role=typeof parent.role==='string'?parent.role:undefined
+     if('chatPart'in parent)tracked.chatPart=typeof parent.chatPart==='string'?parent.chatPart:undefined
+     if(('role'in parent||'chatPart'in parent)&&this.mainChildIds.has(id)){
+      if(this.wakePrompts.has(id))changedWakes.add(id)
+      else if(this.wakeCandidate(tracked.role,tracked.chatPart,tracked.k)){
+       this.wakePrompts.set(id,{texts:new Map(),receipts:[],hidden:this.hiddenMainIds.has(id)})
+       this.rebuildWake(id,changedWakes)
+      }
+     }
      this.observeMainTodoProps(id,parent)
      if('title'in parent||'target'in parent||'name'in parent||'href'in parent||'path'in parent||'text'in parent||'lines'in parent||'spans'in parent||'role'in parent)markRead(id)
     }
@@ -1957,7 +2009,7 @@ export class TspProxy{
  }
  private writeChild(data:string){
   if(!this.events.writeChild)return
-  if(this.coordinatorPaste||this.inputBuf)this.childWrites.push(data)
+  if(this.coordinatorPaste==='live')this.childWrites.push(data)
   else this.events.writeChild(data)
  }
  private mediaToast(text:string,sub?:string){
@@ -1967,7 +2019,8 @@ export class TspProxy{
   ops.push(['add',id,'dock',null,{id,k:'toast',p:{text,...(sub?{sub}:{}),tone:'warning'}}])
   this.injectOps(ops)
  }
- private resetMediaDrop(){
+ resetMediaDrop(){
+  if(this.mediaDrop.pending&&this.inputBuf&&!this.localInputPending)this.discardMediaFrame=true
   this.mediaDrop.reset()
   this.childWrites.length=0
   this.mediaToastId=undefined
@@ -2012,6 +2065,10 @@ export class TspProxy{
     continue
    }
    for(const receipt of prompt.receipts)ops.push(['del',receipt.id])
+   if(prompt.receipts.length){
+    if(!prompt.hidden)this.hiddenMainIds.delete(root)
+    ops.push(this.restoreWake(root,prompt,prompt.hidden))
+   }
    this.wakePrompts.delete(root)
   }
   if(restore)ops.push(...this.receiptVisibilityOps(false))
@@ -2031,6 +2088,7 @@ export class TspProxy{
    if(this.activeChunk)this.activeChunk.sessionEnded=true
    if(this.blockedChild)this.blockedChild.sessionEnded=true
   }
+  this.closeDonePage(false)
   this.closeWorkerScreen()
   this.review.reset()
   this.workerRequest=undefined;this.pendingView=undefined;this.pendingExit=false;this.workerHudPlan=undefined
@@ -2383,6 +2441,7 @@ export class TspProxy{
  }
  openWorkerChat(id:string){
   if(!this.events.workers().some(w=>w.id===id))return
+  this.closeDonePage(false)
   if(this.fleet.address||this.fleet.tapeOpen){
    this.fleet.address=undefined
    this.fleet.tapeOpen=false
@@ -2442,6 +2501,89 @@ export class TspProxy{
  private clearWorkerChat(ops:any[]){
   for(const id of this.workerViewIds)ops.push(['del',id])
   this.workerViewIds=[];this.workerChat=[]
+ }
+ private doneEntries(){
+  const native=this.nativeTrayId?this.dockNodes.get(this.nativeTrayId):undefined
+  const providers:ProviderDone[]=[]
+  const {slots,done}=this.nativeCards(native,providers)
+  const {settled}=doneGroup(this.events.workers(),null,slots,providers)
+  const entries:DoneEntry[]=settled.map(w=>{
+   const source='task' in w?undefined:this.dockNodes.get(w.id)
+   return {ref:source?.props.ref??w.id,label:w.name,detail:w.summary||('task' in w?w.task:w.model),source,
+    item:source?.props.item,createdAt:source?source.props.createdAt:w.createdAt}
+  })
+  if(done&&entries.length){
+   const source=this.dockNodes.get(done)!
+   entries.push({ref:doneRef,label:'Open native Done',source,item:source.props.item,createdAt:source.props.createdAt})
+  }
+  return entries
+ }
+ private openDonePage(){
+  if(this.donePage)return true
+  if(this.nativeScreens.size)return false
+  const entries=this.doneEntries()
+  if(!entries.length)return false
+  this.closeWorkerScreen()
+  if(this.peekRef){this.peekRef=null;this.refreshTray()}
+  const id=donePagePrefix+(++this.screenSerial)
+  this.donePage={id,entries,index:0,drawn:0,sequence:1,acked:0}
+  this.writeInjected(apc('o',{id,mode:'screen',title:'Done',font:'sans'}))
+  this.writeInjected(tspOutput('f',{sf:id,s:1,ops:donePageOps(id,entries)},'orchdone',this.apcLimit))
+  return true
+ }
+ private closeDonePage(restore=true,gone=false){
+  if(!this.donePage)return
+  const {id}=this.donePage
+  this.donePage=undefined
+  if(!gone){
+   const frame=apc('x',{id})
+   if(this.rawOutput&&!this.activeChunk)this.rawOutput.push(Buffer.from(frame))
+   else this.writeInjected(frame)
+  }
+  if(restore){
+   if(!this.viewingWorkerId)this.pendingView=this.workerRequest?.view
+   this.flushWorkerChat()
+  }
+ }
+ private drawDoneSelection(page:DonePage){
+  if(page.drawn===page.index||page.sequence-page.acked>=(this.credits??2))return
+  page.drawn=page.index
+  const selected='orch.done.'+page.index
+  const ops=[['set','orch.done.list',{selected}],['reveal',selected,'nearest']]
+  this.writeInjected(tspOutput('f',{sf:page.id,s:++page.sequence,ops},'orchdone',this.apcLimit))
+ }
+ private currentDoneTarget({ref,source,item,createdAt}:DoneEntry){
+  if(!source)return this.events.workers().some(w=>w.id===ref&&w.createdAt===createdAt&&!w.waiting&&(w.status==='done'||w.status==='stopped'))
+  const {props}=source
+  return props.role==='omp.tray.card'&&props.ref===ref&&props.item===item&&props.createdAt===createdAt&&
+   !activeCard(props)&&(props.status==='done'||props.status==='stopped'||(item!=='agent'&&props.status==null))&&
+   this.nativeTrayId&&this.dockNodes.get(this.nativeTrayId)?.children.some(id=>this.dockNodes.get(id)===source)
+ }
+ private chooseDone(page:DonePage,index:number){
+  const entry=page.entries[index]
+  if(!entry)return ''
+  const {ref,source}=entry
+  if(!this.currentDoneTarget(entry)){
+   this.closeDonePage()
+   return ''
+  }
+  this.closeDonePage(false)
+  if(!source){
+   if(this.workerRequest?.id===ref)this.pendingView=this.workerRequest.view
+   void this.openWorkerChat(ref)
+   return ''
+  }
+  if(this.workerRequest)this.exitWorkerChat()
+  return INPUT_OSC+'e;'+JSON.stringify({sf:this.surfaceId,ev:'action',id:this.nativeTrayId,act:'tray.open',value:ref})+ST
+ }
+ private doneKey(page:DonePage,key:string){
+  if(key==='\r')return this.chooseDone(page,page.index)
+  if(key==='\x1b'||key==='\x03')this.closeDonePage()
+  else if(key==='\x1b[A'||key==='\x1b[B'){
+   page.index=Math.min(page.entries.length-1,Math.max(0,page.index+(key==='\x1b[A'?-1:1)))
+   this.drawDoneSelection(page)
+  }
+  return ''
  }
  private closeWorkerScreen(){
   if(!this.screen)return
@@ -2545,7 +2687,7 @@ export class TspProxy{
  private flushWorkerChat(){
   if(this.inApc)return
   if(this.pendingExit&&this.screen){this.closeWorkerScreen();this.pendingExit=false;this.flushWidgets()}
-  if(!this.composerId||this.nativeScreens.size)return
+  if(!this.composerId||this.nativeScreens.size||this.donePage)return
   if(this.supportsWorkerScreen&&!this.viewingWorkerId&&this.workerRequest){
    const worker=this.events.workers().find(w=>w.id===this.workerRequest!.id)
    if(worker)this.renderWorkerScreen(worker)
@@ -2704,6 +2846,7 @@ export class TspProxy{
   this.renderDraft(id)
  }
  input(chunk:Uint8Array,streaming=false):Uint8Array{
+  if(this.doneEscape){clearTimeout(this.doneEscape);this.doneEscape=undefined}
   const incoming=Buffer.from(chunk).toString('latin1')
   if(this.surfaceKind==='acp'&&this.inputBuf.length>=1024&&
    (this.inputBuf.startsWith(INPUT_OSC)||this.inputBuf.startsWith(INPUT_APC)||this.inputBuf.startsWith(CLIPBOARD_OSC))&&
@@ -2712,11 +2855,12 @@ export class TspProxy{
    return Buffer.alloc(0)
   }
   const s=this.inputBuf+(this.inputFragments.length?this.inputFragments.splice(0).join(''):'')+incoming
-  const workerInput=()=>!this.nativeScreens.size&&!!(this.viewingWorkerId||this.workerRequest||this.fleet.address)
+  const workerInput=()=>!this.nativeScreens.size&&!!(this.donePage||this.viewingWorkerId||this.workerRequest||this.fleet.address)
   const mainClipboard=this.inputBuf.length>0&&!this.localInputPending&&(CLIPBOARD_OSC.startsWith(s)||s.startsWith(CLIPBOARD_OSC))
   let out='',i=0,local=!mainClipboard&&(this.localInputPending||workerInput())
   while(i<s.length){
    const rest=s.slice(i),osc=rest.startsWith(INPUT_OSC),pasteEnd=this.discardPasteEnd
+   if(i)this.discardMediaFrame=false
    if(this.drainingClipboard){
     const end=this.clipboardEscape&&rest.startsWith('\\')?0:rest.search(/\x07|\x1b\\/)
     if(end<0){this.clipboardEscape=rest.endsWith('\x1b');i=s.length;break}
@@ -2729,29 +2873,43 @@ export class TspProxy{
     if(end<0){
      const esc=rest.lastIndexOf('\x1b')
      const size=esc>=0&&PASTE_END.startsWith(rest.slice(esc))?esc:rest.length
-     out+=rest.slice(0,size);i+=size
+     out+=this.mediaDrop.ordered(rest.slice(0,size));i+=size
      break
     }
-    out+=rest.slice(0,end+PASTE_END.length)
+    out+=this.mediaDrop.ordered(rest.slice(0,end+PASTE_END.length))
     i+=end+PASTE_END.length
     this.coordinatorPaste=false
+    if(this.childWrites.length)out+=this.childWrites.splice(0).join('')
     local=workerInput()
-   }else if(streaming&&rest==='\x1b')break
-   else if(!local&&pasteEnd===undefined&&rest.startsWith(PASTE_START)){
+   }else if(streaming&&rest==='\x1b'){
+    const page=this.donePage
+    if(page&&pasteEnd===undefined)this.doneEscape=setTimeout(()=>{
+     this.doneEscape=undefined
+     if(this.inputBuf!=='\x1b')return
+     this.inputBuf='';this.localInputPending=false
+     if(this.donePage===page)this.closeDonePage()
+    },50)
+    break
+   }else if(!local&&pasteEnd===undefined&&rest.startsWith(PASTE_START)){
     if(this.surfaceKind==='acp'&&this.events.writeChild){
      const end=rest.indexOf(PASTE_END,PASTE_START.length)
      if(end<0&&rest.length<MEDIA_PASTE_PROBE)break
-     if(end>=0&&this.mediaDrop.paste(Buffer.from(rest.slice(PASTE_START.length,end),'latin1').toString('utf8'))){
-      i+=end+PASTE_END.length
-      continue
+     if(end>=0){
+      const replacement=this.mediaDrop.paste(Buffer.from(rest.slice(PASTE_START.length,end),'latin1').toString('utf8'))
+      if(replacement!==undefined){
+       if(replacement)out+=this.mediaDrop.ordered(PASTE_START+Buffer.from(replacement).toString('latin1')+PASTE_END)
+       i+=end+PASTE_END.length
+       continue
+      }
      }
     }
-    this.coordinatorPaste=true
-    out+=PASTE_START;i+=PASTE_START.length
+    const start=this.mediaDrop.ordered(PASTE_START)
+    this.coordinatorPaste=start?'live':'queued'
+    out+=start;i+=PASTE_START.length
    }else if(!local&&rest.length>1&&PASTE_START.startsWith(rest)&&pasteEnd===undefined)break
    else if((local||pasteEnd!==undefined)&&rest.startsWith(CLIPBOARD_OSC)){
     const worker=this.activeWorkerId
-    const canCapture=local&&pasteEnd===undefined&&!this.review.open&&!this.fleet.address&&!!worker&&this.workerRequest?.id===worker&&
+    const canCapture=local&&pasteEnd===undefined&&!this.donePage&&!this.review.open&&!this.fleet.address&&!!worker&&this.workerRequest?.id===worker&&
      !this.discardLocalInput&&!this.events.readOnly?.()&&this.events.workers().find(w=>w.id===worker)?.supportsImages===true
     if(canCapture){
      const body=rest.slice(CLIPBOARD_OSC.length)
@@ -2764,7 +2922,7 @@ export class TspProxy{
      this.drainingClipboard=true
      this.clipboardEscape=false
      i+=CLIPBOARD_OSC.length
-     if(worker&&!this.discardLocalInput)this.state(worker).unsupportedPaste()
+     if(worker&&!this.donePage&&!this.discardLocalInput)this.state(worker).unsupportedPaste()
     }
    }else if(rest.startsWith(CLIPBOARD_OSC)){
     const body=rest.slice(CLIPBOARD_OSC.length)
@@ -2817,10 +2975,11 @@ export class TspProxy{
      i=next<0?s.length:next
     }
    }else if(!local){
+    if(streaming&&(this.mediaDrop.pending||this.discardMediaFrame)&&/^\x1b(?:\[[0-9:;?>=]*|O)$/.test(rest))break
     const next=s.indexOf('\x1b',i+1),end=next<0?s.length:next
-    out+=s.slice(i,end);i=end
+    out+=this.mediaDrop.keys(s.slice(i,end),this.discardMediaFrame);i=end
    }else if(rest.startsWith(PASTE_START)){
-    if(this.discardLocalInput){
+    if(this.discardLocalInput||this.donePage){
      this.discardPasteEnd=0
      i+=PASTE_START.length
      continue
@@ -2846,7 +3005,12 @@ export class TspProxy{
     const key=rest.match(/^(?:\x1b[bf\x7f\x08]|\x1b\[[0-?]*[ -/]*[@-~]|\x1bO[@-~]|[^\x00-\x1f\x7f]+)/)?.[0]
     if(!key&&/^\x1b(?:\[[0-?]*[ -/]*|O)$/.test(rest))break
     if(!key&&rest[0]==='\x1b'&&rest.length>1){i++;continue}
-    if(!this.discardLocalInput)this.workerKey(this.inputDecoder.decode(Buffer.from(key??rest[0],'latin1'),{stream:true}))
+    if(!this.discardLocalInput){
+     if(this.donePage){
+      const frame=this.doneKey(this.donePage,workerKeyText(key??rest[0]))
+      if(frame)out+=Buffer.from(frame).toString('latin1')
+     }else this.workerKey(this.inputDecoder.decode(Buffer.from(key??rest[0],'latin1'),{stream:true}))
+    }
     this.discardLocalInput=false
     i+=key?.length??1
    }
@@ -2854,7 +3018,7 @@ export class TspProxy{
   this.inputBuf=s.slice(i)
   this.localInputPending=local&&!this.coordinatorPaste&&!!this.inputBuf
   if(!this.localInputPending)this.discardLocalInput=false
-  if(this.childWrites.length&&!this.coordinatorPaste&&!this.inputBuf)out+=this.childWrites.splice(0).join('')
+  if(i)this.discardMediaFrame=false
   return Buffer.from(out,'latin1')
  }
  private rewriteAckFrame(frame:string,osc:boolean){
@@ -2899,6 +3063,18 @@ export class TspProxy{
      this.flushWorkerChat()
      void this.refreshWorkerChat()
     }
+   }
+   if(typeof j.sf==='string'&&j.sf.startsWith(donePagePrefix)){
+    const page=this.donePage
+    if(!page||page.id!==j.sf)return ''
+    if(j.ev==='ack'||j.r==='ack'){
+     if(Number.isSafeInteger(j.s)&&j.s>page.acked&&j.s<=page.sequence){
+      page.acked=j.s
+      this.drawDoneSelection(page)
+     }
+     return ''
+    }
+    return verb==='e;'?other:''
    }
    if(typeof j.sf==='string'&&j.sf.startsWith(workerScreenPrefix)){
     if(!this.screen||j.sf!==this.screen.id)return ''
@@ -2991,13 +3167,22 @@ export class TspProxy{
    const suffix=osc&&frame.endsWith('\x07')?'\x07':ST
    const j=JSON.parse(frame.slice(prefix.length,-suffix.length))
    const screen=this.screen&&j.sf===this.screen.id?this.screen:undefined
+   const page=this.donePage
+   if(page&&page.id===(j.sf??j.id)&&j.ev!=='resize'){
+    if(j.ev==='gone')this.closeDonePage(true,true)
+    else if((j.ev==='action'||j.ev==='act')&&(j.act??j.action)==='orch.done.close')this.closeDonePage()
+    else if((j.ev==='select'||j.ev==='activate')&&j.id==='orch.done.list'&&typeof j.item==='string'&&/^orch\.done\.\d+$/.test(j.item)){
+     return this.chooseDone(page,Number(j.item.slice('orch.done.'.length)))||true
+    }
+    return true
+   }
    if(j.ev==='gone')return this.handleGone(j)
    if(j.ev==='resize'){
     const cols=Number.isSafeInteger(j.cols)&&j.cols>0,rows=Number.isSafeInteger(j.rows)&&j.rows>0
     if(cols)this.cols=j.cols
     if(rows)this.rows=j.rows
     if((cols||rows)&&this.cols&&this.rows)this.events.resize?.(this.cols,this.rows)
-    return !!screen
+    return !!screen||!!page&&page.id===j.sf
    }
    if(!screen&&j.sf!==undefined&&j.sf!==this.surfaceId)return false
    const worker=this.activeWorkerId
@@ -3082,7 +3267,9 @@ export class TspProxy{
     }
     if(name.startsWith('tray.')&&actionTarget(act,j).ref===doneRef&&name!=='tray.dismiss_all'){
      const native=this.nativeTrayId&&this.dockNodes.get(this.nativeTrayId)
+     if(name==='tray.open'&&this.openDonePage())return true
      if(!native||!this.nativeCards(native).done){
+      if(name==='tray.open'&&(!native||!native.children.some(child=>this.dockNodes.get(child)?.props.ref===doneRef)))return true
       if(!native||(screen?.tray??this.tray)?.c?.some(child=>child.id==='orch.tray.done')){
        this.dispatch(act,j)
        return true
@@ -3093,10 +3280,7 @@ export class TspProxy{
        j.sf=this.surfaceId
       }else if(this.peekRef){this.peekRef=null;this.refreshTray()}
       if(id==='orch.tray'||id==='orch.tray.done')j.id=this.nativeTrayId
-      if(name==='tray.open'){
-       if(j.act!=null)j.act=act.replace('tray.open','tray.peek')
-       else j.action=act.replace('tray.open','tray.peek')
-      }
+      if(name==='tray.open'&&this.workerRequest)this.exitWorkerChat()
       return prefix+JSON.stringify(j)+suffix
      }
     }
@@ -3124,6 +3308,13 @@ export class TspProxy{
     return true
    }
    const workerField=id.startsWith('orch.worker.'),currentField=active&&id===workerInputId(active)&&this.workerRequest?.id===active
+   if(!screen&&!workerField&&this.surfaceKind==='acp'&&(this.mediaDrop.pending||this.discardMediaFrame)){
+    const sendClick=act==='click'&&(id==='dock.composer.bar.send'||this.dockNodes.get(id)?.props.role==='omp.composer.send')
+    const submit=j.ev==='send'||(j.ev==='action'||j.ev==='act')&&(act==='submit'||sendClick)
+    if(submit||j.ev==='edit'||j.ev==='undo'||j.ev==='redo'){
+     if(this.discardMediaFrame||!this.mediaDrop.ordered(Buffer.from(frame).toString('latin1'),submit))return true
+    }
+   }
    if(j.ev==='send'){
     if(this.composerInputId&&(id===this.composerInputId||currentField)&&typeof j.text==='string'&&(
      (this.surfaceKind==='acp'&&wakePattern.test(j.text))||!!parsePeerMessageWake(j.text)||parseHandoffHeader(j.text)
@@ -3255,7 +3446,7 @@ export class TspProxy{
   }
   if(name!=='agent.steer'&&(this.screen?.fleet??this.fleet).action(name,id,val??j.value))return
   if(id===doneRef){
-   if(name==='tray.open'){this.dispatch('tray.peek='+id,j);return}
+   if(name==='tray.open'){this.openDonePage();return}
    if(name!=='tray.peek')return
   }
   if(name==='tray.peek'&&this.screen){
@@ -3361,7 +3552,7 @@ export function createTrayBridge(o:{
  const isOmp=o.sourceAgent?providerProfile(o.sourceAgent).id==='omp':false
  let syncedWritable=false,switching=false
  return {
-  switchSession(){switching=true},
+  switchSession(){switching=true;o.proxy().resetMediaDrop()},
   modeChanged(mode:NormalizedPermissionMode){
    if(o.setMode)o.setMode(mode)
    else if(o.pane)void o.request(`/api/panes/${encodeURIComponent(o.pane)}/mode`,{mode},true)

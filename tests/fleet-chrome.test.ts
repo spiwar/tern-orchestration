@@ -6,7 +6,7 @@ import {AcpStateFacts} from '../src/acp-gateway'
 import {AcpWorkerRuntime,type RuntimeHooks} from '../src/acp-runtime'
 import {foregroundJobs,jobPublisher,outputLimit,type BackgroundJob} from '../src/background-jobs'
 import {Broker} from '../src/broker'
-import {activity,doneGroup,doneRef,fleetJobs,tapeNode,workerActions} from '../src/fleet-chrome'
+import {activity,doneGroup,donePageOps,doneRef,fleetJobs,tapeNode,workerActions} from '../src/fleet-chrome'
 import {TspProxy,apc,trayNode,type TspEvents} from '../src/tsp-proxy'
 import type {TrayWorkerSnapshot,WorkerRecord} from '../src/types'
 
@@ -299,6 +299,18 @@ test('Provider cards share quiet slots and the newest 50 Done rows with workers'
  expect(rows[2].p.actions.click).toBe('tray.open=orch.acp.First')
  expect(rows[49].p.actions.click).toBe('tray.open=w2')
  expect(rows[50].p.text).toBe('+2 earlier')
+})
+
+test('Done page keeps older rows beyond the peek limit and exposes a dock exit',()=>{
+ const finished=Array.from({length:51},(_,i)=>({...worker('w'+i,'done'),createdAt:i,name:'Task '+i}))
+ const {settled}=doneGroup([worker(),...finished],null)
+ const ops=donePageOps('page',settled.map(w=>({label:w.name})))
+ const list=ops[0][4].c[0]
+ expect(list.k).toBe('list')
+ expect(list.p.selected).toBe(list.c[0].id)
+ expect(list.c[0].p.label).toBe('Task 50')
+ expect(list.c[50].p.label).toBe('Task 0')
+ expect(ops[1][4].c[0].p).toMatchObject({composerPart:'exit',actions:{click:'orch.done.close'}})
 })
 
 test('Retry requires confirmation and current dispatch, receipts and Tape respect read-only',async()=>{

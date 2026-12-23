@@ -61,7 +61,7 @@ export function doneGroup(workers:TrayWorkerSnapshot[],peek:string|null,quietSlo
  if(!quiet||settled.length>quietSlots)settled.sort(newestFirst)
  if(quiet)for(const w of settled.splice(0,quietSlots))if('task' in w)individual.push(w)
  individual.sort((a,b)=>urgency[a.status]-urgency[b.status]||(isLive(a.status)?newestFirst(a,b):newestFirst(b,a)))
- if(!settled.length)return {individual,groupedProviders}
+ if(!settled.length)return {individual,groupedProviders,settled}
  if(providers.length)for(const w of settled)if(!('task' in w))groupedProviders.add(w.id)
  const id='orch.tray.done',name=settled.length+(quiet?' more done':' done')
  const summary=settled.slice(0,3).map(w=>oneLine(w.name)).join(', ')+(settled.length>3?' +'+(settled.length-3):'')
@@ -83,7 +83,16 @@ export function doneGroup(workers:TrayWorkerSnapshot[],peek:string|null,quietSlo
    ...(settled.length>doneLimit?[txt(id+'.more','omp.tray.done.more','+'+(settled.length-doneLimit)+' earlier')]:[])
   ])
  ],{ref:doneRef}):undefined
- return {individual,card,detail,groupedProviders}
+ return {individual,card,detail,groupedProviders,settled}
+}
+
+export function donePageOps(id:string,entries:{label:string;detail?:string}[]){
+ const items=entries.map(({label,detail},i)=>({id:'orch.done.'+i,k:'item',p:{label:oneLine(label),detail:detail&&oneLine(detail)}}))
+ const back=btn('orch.done.back','Back','orch.done.close')
+ return [
+  ['add','main',id,null,col('main','',[{id:'orch.done.list',k:'list',p:{selected:items[0].id},c:items}])],
+  ['add','dock',id,null,row('dock','',[{...back,p:{...back.p,composerPart:'exit'}},txt('orch.done.hint','','Done · ↑ ↓ select · Enter open · Esc back',{wrap:'none'})])]
+ ] as const
 }
 
 export function workerActions(id:string,w:TrayWorkerSnapshot,readOnly:boolean):ViewNode[]{

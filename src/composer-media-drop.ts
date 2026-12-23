@@ -2,7 +2,7 @@ import {statSync} from 'node:fs'
 import {mkdtemp,readFile,rm,stat} from 'node:fs/promises'
 import {homedir,tmpdir} from 'node:os'
 import {basename,extname,join,posix,win32} from 'node:path'
-import {fileURLToPath} from 'node:url'
+import {fileURLToPath,pathToFileURL} from 'node:url'
 import {deflateSync} from 'node:zlib'
 import {CLIPBOARD_OSC,type MediaChip} from './composer-image-bridge'
 import {MAX_AUDIO_SECONDS,audioMime,embedManifest,formatBytes,formatDuration,mediaKind,mediaTool,pngChunk,probeMedia,runMediaTool,type MediaKind,type MediaManifest,type MediaProbe} from './media-attachments'
@@ -25,7 +25,8 @@ const MEDIA_TIMEOUT_MS=60_000
 
 export class MediaDropError extends Error{}
 export interface DropTarget{raw:string;path:string;kind:MediaKind;name:string}
-export interface DropOptions{cwd?:string;home?:string;platform?:NodeJS.Platform}
+type FileTarget=DropTarget|{raw:string;path:string;kind:'pdf';name:string}
+export interface DropOptions{cwd?:string;home?:string;platform?:NodeJS.Platform;nativeMedia?:boolean}
 type Word={raw:string;value:string;tilde:boolean}
 
 function words(text:string,platform:NodeJS.Platform):Word[]|undefined{
@@ -59,41 +60,42 @@ function toPath(value:string,tilde:boolean,{cwd,home=homedir(),platform=process.
  let path=value.trim()
  if(!path||/[\r\n]/.test(path))return
  if(/^file:\/\//i.test(path)){
+  if(/[?#]/.test(path))return
   try{path=fileURLToPath(path)}catch{try{path=fileURLToPath(path,{windows:platform==='win32'})}catch{return}}
  }else if(/^[a-z][a-z0-9+.-]*:\/\//i.test(path))return
+ if(/[\r\n\x1b]/.test(path))return
  if(tilde&&(path==='~'||/^~[\\/]/.test(path)))path=api.join(home,path.slice(2))
  if(/^\.\.?[\\/]/.test(path))return api.resolve(cwd??process.cwd(),path)
  if(api.isAbsolute(path)||/^[A-Za-z]:[\\/]/.test(path)||path.startsWith('\\\\'))return api.normalize(path)
 }
 
-function target(raw:string,path:string|undefined):DropTarget|undefined{
+function target(raw:string,path:string|undefined,nativeMedia?:boolean):FileTarget|undefined{
  if(!path)return
- const kind=mediaKind(path)
+ const kind=nativeMedia&&extname(path).toLowerCase()==='.pdf'?'pdf':mediaKind(path)
  if(!kind)return
  try{if(!statSync(path).isFile())return}catch{return}
  return {raw,path,kind,name:basename(path)}
 }
 
-/** Paths in pasted or dropped text, only when every one is an existing image, video or audio file (omp's all-or-nothing rule). */
-export function dropTargets(text:string,opts:DropOptions={}):DropTarget[]|undefined{
+export function dropTargets(text:string,opts:DropOptions={}):FileTarget[]|undefined{
  const platform=opts.platform??process.platform
  const list=words(text.trim(),platform)
  if(list?.length){
-  const targets=list.map(word=>target(word.raw,toPath(word.value,word.tilde,opts)))
-  if(targets.every(Boolean))return targets as DropTarget[]
+  const targets=list.map(word=>target(word.raw,toPath(word.value,word.tilde,opts),opts.nativeMedia))
+  if(targets.every(Boolean))return targets as FileTarget[]
  }
  const whole=text.trim()
  if(!whole||/[\r\n]/.test(whole))return
  const unquoted=whole.length>1&&(whole[0]==='"'||whole[0]==="'")&&whole.at(-1)===whole[0]?whole.slice(1,-1):whole
- const single=target(whole,toPath(unquoted,unquoted.startsWith('~'),opts))
+ const single=target(whole,toPath(unquoted,unquoted.startsWith('~'),opts),opts.nativeMedia)
  return single&&[single]
 }
 
 export function uriListTargets(text:string,opts:DropOptions={}){
  const lines=text.split(/\r?\n/).map(line=>line.trim()).filter(line=>line&&!line.startsWith('#'))
  if(!lines.length)return
- const targets=lines.map(line=>target(line,toPath(line,false,opts)))
- return targets.every(Boolean)?targets as DropTarget[]:undefined
+ const targets=lines.map(line=>target(line,toPath(line,line.startsWith('~'),opts),opts.nativeMedia))
+ return targets.every(Boolean)?targets as FileTarget[]:undefined
 }
 
 export function sniffImage(bytes:Uint8Array){
@@ -240,14 +242,17 @@ export function pasteEvent(pw:string,mime:string){
  return read+'OK:pw='+pw+ST+read+'DATA:mime=Lg==:pw='+pw+';'+b64(mime)+ST+read+'DONE:pw='+pw+ST
 }
 
+function pasteData(header:string,buf:Buffer){
+ let frames=''
+ for(let i=0;i<buf.length;i+=3072)frames+=header+buf.toString('base64',i,i+3072)+ST
+ return frames
+}
+
 export function pasteReply(mime:string,bytes:Uint8Array,id?:string){
  const read=CLIPBOARD_OSC+'type=read:status=',tail=id?':id='+id:''
  const data=read+'DATA'+tail+':mime='+b64(mime)+';'
  const buf=Buffer.from(bytes.buffer,bytes.byteOffset,bytes.byteLength)
- const frames=[read+'OK'+tail+ST]
- for(let i=0;i<buf.length;i+=3072)frames.push(data+buf.toString('base64',i,i+3072)+ST)
- frames.push(read+'DONE'+tail+ST)
- return frames.join('')
+ return read+'OK'+tail+ST+pasteData(data,buf)+read+'DONE'+tail+ST
 }
 
 function attributes(header:string){
@@ -268,6 +273,20 @@ export interface MediaDropHost{
 }
 type Transfer={mime:string;bytes:Uint8Array;expect?:{image:ImageBlob;chip:MediaChip};done:(ok:boolean)=>void}
 
+function submissionKey(data:string){
+ const keys=/\x1b?[\r\n\x11]|\x1bOM|\x1b\[(?:0*(13|57414|81|113)(?::[\d:]*)?(?:;([\d:]*)(?:;[\d:;]*)?)?u|27;(\d+);(13|81|113)~)/g
+ for(const match of data.matchAll(keys)){
+  const [,kitty,params,xterm,code]=match
+  if(!kitty&&!code)return match
+  const [mods,event]=(params??xterm??'').split(':',2)
+  if(Number(event)===3)continue
+  const key=kitty??code
+  const chord=(Number(mods)-1)&(1|2|4|8|32)
+  if((key==='81'||key==='113')&&chord!==4)continue
+  return match
+ }
+}
+
 /** Turns dropped or pasted media paths into native composer image attachments through synthetic OSC 5522 paste events. */
 export class ComposerMediaDrop{
  nativeMedia=false
@@ -277,7 +296,8 @@ export class ComposerMediaDrop{
  private text:Record<string,Buffer[]>={}
  private size=0
  private passthrough=false
- private queue:DropTarget[]=[]
+ private queue:(DropTarget|string)[]=[]
+ private submitting=false
  private current?:Transfer
  private running=false
  private generation=0
@@ -295,7 +315,7 @@ export class ComposerMediaDrop{
   const end=body.indexOf(';'),header=end<0?body:body.slice(0,end)
   if(!header.startsWith('type=read:'))return frame
   const attrs=attributes(header)
-  if(attrs.pw!==undefined)return frame
+  if(attrs.pw!==undefined)return this.ordered(frame)
   if(attrs.status==='DATA'){
    if(this.passthrough)return frame
    let mime=''
@@ -319,24 +339,55 @@ export class ComposerMediaDrop{
    this.passthrough=false
    if(!this.held.length)return frame
    const text=this.text,held=this.release()
-   const opts={cwd:this.host.cwd()}
-   const uri=text['text/uri-list'],plain=text['text/plain']
-   const targets=uri?uriListTargets(Buffer.concat(uri).toString('utf8'),opts):plain?dropTargets(Buffer.concat(plain).toString('utf8'),opts):undefined
-   return this.enqueue(targets)?frame:held+frame
+   const uri=text['text/uri-list'],parts=uri??text['text/plain']
+   if(!parts)return held+frame
+   const replacement=this.paste(Buffer.concat(parts).toString('utf8'),!!uri)
+   if(replacement===undefined)return held+frame
+   if(!replacement)return frame
+   return pasteData(held.slice(0,held.indexOf(';',CLIPBOARD_OSC.length)+1),Buffer.from(replacement))+frame
   }
   this.passthrough=false
   return this.release()+frame
  }
 
- paste(text:string){
-  return this.enqueue(dropTargets(text,{cwd:this.host.cwd()}))
+ paste(text:string,uri=false){
+  const opts={cwd:this.host.cwd(),nativeMedia:this.nativeMedia}
+  const targets=uri?uriListTargets(text,opts):dropTargets(text,opts)
+  if(!targets)return
+  const native:string[]=[]
+  for(const item of targets){
+   if(item.kind==='pdf'||this.nativeMedia&&item.kind!=='image'){
+    native.push(uri?pathToFileURL(item.path).href:"'"+item.path.replaceAll("'","'\\''")+"'")
+   }else this.queue.push(item)
+  }
+  if(this.queue.length)void this.run()
+  const replacement=native.join(uri?'\r\n':' ')
+  if(native.length===targets.length&&replacement===text.trim())return
+  return replacement
  }
 
- private enqueue(targets:DropTarget[]|undefined){
-  if(!targets||this.nativeMedia&&targets.some(target=>target.kind!=='image'))return false
-  this.queue.push(...targets)
-  void this.run()
-  return true
+ get pending(){return this.running}
+
+ ordered(data:string,submit=false){
+  if(!this.running||!submit&&!this.submitting)return data
+  this.submitting=true
+  this.queue.push(data)
+  return ''
+ }
+
+ keys(data:string,discard=false):string{
+  if(discard){
+   const key=submissionKey(data)
+   return key?.index===0?data.slice(key[0].length):data
+  }
+  if(!this.running)return data
+  if(this.submitting){
+   const replies=data.match(/^(?:\x1b\[[?>=][0-9;:]*c)+/)?.[0]??''
+   return replies+this.ordered(data.slice(replies.length))
+  }
+  const at=submissionKey(data)?.index
+  if(at===undefined)return data
+  return data.slice(0,at)+this.ordered(data.slice(at),true)
  }
 
  private async run(){
@@ -346,6 +397,10 @@ export class ComposerMediaDrop{
   try{
    while(this.queue.length&&generation===this.generation){
     const item=this.queue.shift()!
+    if(typeof item==='string'){
+     this.host.writeChild(item)
+     continue
+    }
     let reason='The composer did not accept the attachment'
     try{
      const prepared=await prepareMedia(item.path,item.kind,{gateway:this.host.gateway(),signal:this.abort.signal})
@@ -355,9 +410,10 @@ export class ComposerMediaDrop{
     }catch(error){reason=error instanceof Error?error.message:String(error)}
     if(generation!==this.generation)return
     await this.transfer('text/plain',Buffer.from(item.raw+' ','utf8'))
+    if(generation!==this.generation)return
     this.host.toast(reason,item.name)
    }
-  }finally{if(generation===this.generation)this.running=false}
+  }finally{if(generation===this.generation)this.running=this.submitting=false}
  }
 
  private transfer(mime:string,bytes:Uint8Array,expect?:Transfer['expect']){
@@ -385,7 +441,7 @@ export class ComposerMediaDrop{
   this.generation++
   this.abort.abort()
   this.abort=new AbortController()
-  this.queue=[];this.running=false
+  this.queue=[];this.running=this.submitting=false
   this.release();this.passthrough=false
   const current=this.current
   this.current=undefined
