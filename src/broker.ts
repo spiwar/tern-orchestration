@@ -50,18 +50,22 @@ class RequestError extends Error{constructor(message:string,readonly status:numb
 function json(x:any,init:ResponseInit={}){return new Response(JSON.stringify(x),{...init,headers:{'content-type':'application/json',...(init.headers||{})}})}
 async function body(req:Request){try{return await req.json()}catch{return{}}}
 function shortName(task:string,explicit?:string){return(explicit??task).replace(/[\r\n]+/g,' ').replace(/\s+/g,' ').trim().slice(0,24)||'worker'}
+function nativeText(value:string,limit:number){
+ return value.slice(0,limit).replace(/[\uD800-\uDFFF]/gu,'')
+}
 function parseNativeAgents(input:unknown):NativeAgent[]{
  if(!Array.isArray(input)||input.length>128)throw new RequestError('invalid native agents',400)
  const ids=new Set<string>()
  return input.map(row=>{
   const {id,name,status,model,doing,startedAt,toolCount}=row??{}
-  if(typeof id!=='string'||!id.trim()||id.length>256||/[\x00-\x1f\x7f]/.test(id)||ids.has(id)||
+  if(typeof id!=='string'||!id.trim()||id.length>256||/[\x00-\x1f\x7f\uD800-\uDFFF]/u.test(id)||ids.has(id)||
    typeof name!=='string'||!name.trim()||(status!=='running'&&status!=='queued')||
    (model!==undefined&&typeof model!=='string')||(doing!==undefined&&typeof doing!=='string')||
    (startedAt!==undefined&&(!Number.isSafeInteger(startedAt)||startedAt<0))||
    (toolCount!==undefined&&(!Number.isSafeInteger(toolCount)||toolCount<0)))throw new RequestError('invalid native agent',400)
   ids.add(id)
-  return {id,name:name.trim().slice(0,100),status,model:model?.trim().slice(0,256),doing:doing?.slice(0,200),startedAt,toolCount}
+  return {id,name:nativeText(name.trim(),100)||'worker',status,model:model===undefined?undefined:nativeText(model.trim(),256),
+   doing:doing===undefined?undefined:nativeText(doing,200),startedAt,toolCount}
  })
 }
 function cliPath(opts:BrokerOpts){return opts.cliPath??defaultCliPath}

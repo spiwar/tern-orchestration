@@ -114,6 +114,11 @@ test('native omp agents share the live group only while their writable tray owns
  expect(live.workers[1]).not.toHaveProperty('output')
  expect(new Set(live.workers.map(w=>w.id)).size).toBe(3)
  expect(live.coordinators).toMatchObject([{id:owner.id,activeCount:3}])
+ const name='n'.repeat(99),model='m'.repeat(255),doing='d'.repeat(199),pair='\u{1f680}'
+ await publish(owner,[{...renderer,name:name+pair,model:model+pair,doing:doing+pair}])
+ expect(widgetSnapshot(b).workers[1]).toMatchObject({name,model,doing})
+ await publish(owner,[{...renderer,name:pair+name.slice(1),model:pair+model.slice(1),doing:pair+doing.slice(1)}])
+ expect(widgetSnapshot(b).workers[1]).toMatchObject({name:pair+name.slice(1),model:pair+model.slice(1),doing:pair+doing.slice(1)})
  await publish(owner,[renderer])
  expect(events.at(-1)?.workers).toMatchObject([{id:regular.id},{id:live.workers[2].id}])
  await publish(owner,[])

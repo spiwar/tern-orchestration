@@ -45,14 +45,26 @@ export class TraySession{
  }
 
  private async publishNativeAgents(){
-  if(this.publishing||!this.nativeAgents||!this.binding||this.readOnly||this.binding.provider!=='omp')return
+  if(this.publishing||!this.nativeAgents||this.binding?.provider!=='omp'||this.readOnly||this.closing)return
   this.publishing=true
-  const agents=this.nativeAgents,scope=this.scope
+  const {signal}=this.scope,path=`/api/panes/${encodeURIComponent(this.route.pane)}/native-agents`
+  let delay=250
   try{
-   await this.request(`/api/panes/${encodeURIComponent(this.route.pane)}/native-agents`,{agents})
+   while(!signal.aborted&&this.nativeAgents){
+    const agents:NativeAgent[]=this.nativeAgents
+    const result=await this.sendRequest(path,{agents},false,true)
+    if(signal.aborted)return
+    if(result?.ok||result&&result.status<500&&result.status!==408&&result.status!==429){
+     if(this.nativeAgents===agents)return
+     delay=250
+    }else{
+     await sleep(delay,undefined,{signal,ref:false}).catch(()=>{})
+     delay=Math.min(delay*2,2000)
+    }
+   }
   }finally{
    this.publishing=false
-   if(this.nativeAgents!==agents||this.scope!==scope)void this.publishNativeAgents()
+   if(signal!==this.scope.signal)void this.publishNativeAgents()
   }
  }
 
@@ -61,6 +73,7 @@ export class TraySession{
   this.target.controller.abort()
   this.target={sessionId,controller:new AbortController()}
   this.binding=undefined
+  this.nativeAgents=undefined
   this.clear(true)
  }
 
@@ -90,6 +103,10 @@ export class TraySession{
  }
 
  request(path:string,body?:object,ordered=false){
+  return this.sendRequest(path,body,ordered,false)
+ }
+
+ private sendRequest(path:string,body:object|undefined,ordered:boolean,includeErrors:boolean){
   const endpoint=this.endpoint,binding=this.binding,signal=this.scope.signal
   if(!endpoint||this.closing||signal.aborted||(this.managed&&(!binding||(body!==undefined&&binding.readOnly))))return
   const headers=this.headers(endpoint,binding)
@@ -98,7 +115,7 @@ export class TraySession{
    try{
     const options=body===undefined?{headers}:{method:'POST',headers:{...headers,'content-type':'application/json'},body:JSON.stringify(body)}
     const result=await fetch(endpoint.url+path,{...options,signal:AbortSignal.any([signal,AbortSignal.timeout(4000)])})
-    if(!signal.aborted&&result.ok)return result
+    if(!signal.aborted&&(result.ok||includeErrors))return result
    }catch{}
   }
   if(ordered)return this.ordered=this.ordered.then(send)

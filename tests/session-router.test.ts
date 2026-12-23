@@ -355,6 +355,51 @@ test('omp tray publishes pre-attach subagents to the widget and keeps rapid upda
  }finally{await tray.close(true)}
 })
 
+test('omp tray retries a failed final clear and sends only the latest agents after a failure',async()=>{
+ const b=await setup().start(),route={...launch,provider:'omp'}
+ const tray=new TraySession(route,async()=>({url:b.url,token:b.token}),()=>'.',()=>{},()=>{},()=>{})
+ const agent={id:'events',name:'Events',status:'running' as const}
+ const sent:string[][]=[],fetch=b.fetch.bind(b)
+ const initial=Promise.withResolvers<void>(),empty=Promise.withResolvers<void>(),latest=Promise.withResolvers<void>()
+ const stale=Promise.withResolvers<void>(),closing=Promise.withResolvers<void>()
+ b.winSubs.set(route.windowKey,new Set([event=>{
+  if(event.type!=='status_snapshot')return
+  if(event.workers[0]?.name==='Events')initial.resolve()
+  if(event.workers[0]?.name==='Latest')latest.resolve()
+  if(!event.workers.length&&sent.length>=3)empty.resolve()
+ }]))
+ b.fetch=async(req,server)=>{
+  if(req.url.endsWith('/native-agents')){
+   const {agents}=await req.clone().json() as {agents:typeof agent[]}
+   sent.push(agents.map(a=>a.name))
+   if(sent.length===2)return new Response(null,{status:503})
+   if(agents[0]?.name==='Stale'||agents[0]?.name==='Closing'){
+    if(agents[0].name==='Stale')stale.resolve()
+    else closing.resolve()
+    return new Response(null,{status:503})
+   }
+  }
+  return fetch(req,server)
+ }
+ try{
+  tray.setNativeAgents([agent])
+  tray.start()
+  await initial.promise
+  tray.setNativeAgents([])
+  await empty.promise
+  expect(b.nativeAgentsFor(route.pane)).toBeUndefined()
+  tray.setNativeAgents([{...agent,name:'Stale'}])
+  await stale.promise
+  tray.setNativeAgents([{...agent,name:'Latest'}])
+  await latest.promise
+  tray.setNativeAgents([{...agent,name:'Closing'}])
+  await closing.promise
+  await tray.close(true)
+  expect(b.nativeAgentsFor(route.pane)).toBeUndefined()
+  expect(sent).toEqual([['Events'],[],[],['Stale'],['Latest'],['Closing']])
+ }finally{await tray.close(true)}
+})
+
 test('TraySession.setMode re-syncs permission mode across broker restart without downgrading to ask',async()=>{
  const dataDir=dir=mkdtempSync(join(tmpdir(),'tern-tray-mode-sync-'))
  const dbPath=join(dataDir,'orch.sqlite')
