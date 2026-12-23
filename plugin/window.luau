@@ -1130,6 +1130,7 @@ local function entry_actions(entry, binding)
 	local owner, worker = entry.owner, entry.worker
 	local viewer = owner and binding and binding.readOnly and binding.id == owner.id
 	if worker then
+		if worker.native then return {action("go", "Go to")} end
 		local actions = {action("inspect", entry.interrupted and "Inspect" or "Open")}
 		if entry.history then return actions end
 		if worker.waiting and (not entry.interrupted or worker.reviewable) then
@@ -1181,7 +1182,7 @@ end
 local function card_actions(entry, binding)
 	if entry.history then return {action("details", "Details")} end
 	local actions = entry_actions(entry, binding)
-	if entry.worker and not entry.interrupted then
+	if entry.worker and not entry.worker.native and not entry.interrupted then
 		local go = action("inspect", "Go to")
 		if entry.worker.waiting then return {action("review", "Review"), go} end
 		return {go}
@@ -1637,13 +1638,16 @@ local function worker_action(ev, cx, scope)
 	local b = read_broker()
 	if not b then cx:toast("error", "Orchestration broker is unavailable"); return true end
 	local owner = entry.owner
+	if ev.act == "go" then
+		local target = entry.worker or entry
+		go_to(b, scope, cx, pane_key(target.pane), target.windowKey, owner)
+		return true
+	end
 	local input = {
 		action = ev.act, workerId = entry.worker and entry.worker.id,
 		coordinatorId = owner and owner.id, generation = owner and owner.generation,
 	}
-	if ev.act == "go" then
-		go_to(b, scope, cx, pane_key(entry.pane), entry.windowKey, owner)
-	elseif ev.act == "inspect" then
+	if ev.act == "inspect" then
 		widget_request(b, scope, input, cx, function(data, next_cx)
 			if not focus_unchanged(scope, next_cx) or not widget.entries[ev.row] then return end
 			if data.pane and not entry.interrupted then
@@ -1864,7 +1868,9 @@ local function notify_workers(x, cx)
 	local current, owners = {}, {}
 	for _, owner in ipairs(x.coordinators or {}) do owners[owner.id] = owner end
 	local list = {}
-	for _, w in ipairs(x.workers or {}) do table.insert(list, w) end
+	for _, w in ipairs(x.workers or {}) do
+		if not w.native then table.insert(list, w) end
+	end
 	for _, w in ipairs(x.recent or {}) do table.insert(list, w) end
 	for _, w in ipairs(list) do
 		current[w.id] = {status = w.status, waiting = w.waiting == true}

@@ -326,6 +326,35 @@ test('register endpoint accepts optional mode, rejects invalid modes, and preven
  expect(b.paneModes.has(duplicate.pane)).toBe(false)
 })
 
+test('omp tray publishes pre-attach subagents to the widget and keeps rapid updates in order',async()=>{
+ const b=await setup().start()
+ const route={...launch,provider:'omp'}
+ const tray=new TraySession(route,async()=>({url:b.url,token:b.token}),()=>'.',()=>{},()=>{},()=>{})
+ const agent={id:'events',name:'Events',status:'running' as const}
+ const visible=(...names:string[])=>{
+  const {promise,resolve}=Promise.withResolvers<void>()
+  b.winSubs.set(route.windowKey,new Set([event=>{
+   if(event.type==='status_snapshot'&&event.workers.length===names.length&&
+    event.workers.every((w:{name:string},i:number)=>w.name===names[i]))resolve()
+  }]))
+  return promise
+ }
+ try{
+  const initial=visible('Events')
+  tray.setNativeAgents([agent])
+  tray.start()
+  await initial
+  expect(b.traySnapshot(route.pane,b.coordinators.current(route.pane)!.id)).toEqual([])
+  const both=visible('Events','Renderer')
+  tray.setNativeAgents([])
+  tray.setNativeAgents([agent,{...agent,id:'renderer',name:'Renderer'}])
+  await both
+  const empty=visible()
+  tray.setNativeAgents([])
+  await empty
+ }finally{await tray.close(true)}
+})
+
 test('TraySession.setMode re-syncs permission mode across broker restart without downgrading to ask',async()=>{
  const dataDir=dir=mkdtempSync(join(tmpdir(),'tern-tray-mode-sync-'))
  const dbPath=join(dataDir,'orch.sqlite')

@@ -17,6 +17,7 @@ export interface WidgetRecord {
  createdAt: number
 }
 export type WorkerStatus='queued'|'running'|'done'|'failed'|'stopped';
+export type NativeAgent={id:string;name:string;status:'running'|'queued';model?:string;doing?:string;startedAt?:number;toolCount?:number}
 export type WorkerOutcome='done'|'failed'|'stopped';
 export type NormalizedPermissionMode='full-access'|'auto'|'accept-edits'|'ask'|'read-only';
 export type PermissionMode=NormalizedPermissionMode|'agent-full-access'|'agent';

@@ -8,7 +8,7 @@ import {pathToFileURL} from 'node:url'
 import {encodePng,pasteReply} from '../src/composer-media-drop'
 import {SessionIdentityTracker} from '../src/session-identity'
 import {TraySession} from '../src/tray-session'
-import type {CoordinatorBinding,TrayWorkerSnapshot,WorkerView} from '../src/types'
+import type {CoordinatorBinding,NativeAgent,TrayWorkerSnapshot,WorkerView} from '../src/types'
 import {widgetNode,type WidgetSpec} from '../src/widget-nodes'
 
 test('stripShimsFromPath removes Windows shim entries while preserving the remaining PATH',()=>{
@@ -435,6 +435,56 @@ test('native omp chunked frames discover the composer, tray and HUD on their own
 })
 
 const nativeCardNode=(id:string,status:string)=>({id,k:'col',p:{role:'omp.tray.card',ref:id,status}})
+
+test('native omp publishes only live agents from the child tray and updates their details once per frame',()=>{
+ const updates:NativeAgent[][]=[]
+ const p=new TspProxy({workers:()=>[w('external','running')],action(){},nativeAgents:agents=>updates.push(agents)},()=>{})
+ ompOpen(p)
+ const tray='dock/3~1'
+ const card=(ref:string,item:string,status:string,c:unknown[]=[])=>['add','tc.'+ref,tray,null,
+  {id:'tc.'+ref,k:'col',p:{role:'omp.tray.card',ref,item,status},c}]
+ const before=Date.now()
+ ompOps(p,1,[...ompMount,card('Events','agent','running',[
+  {id:'head',k:'row',p:{role:'omp.tray.head'},c:[
+   {id:'name',k:'text',p:{role:'omp.tray.name',text:'Events'}},
+   {id:'time',k:'elapsed',p:{role:'omp.tray.time',age:5000}},
+   {id:'tools',k:'row',p:{role:'omp.tray.tools'},c:[{id:'n',k:'text',p:{spans:[{t:'/'},{t:'12'}]}}]},
+  ]},
+  {id:'doing',k:'text',p:{role:'omp.tray.doing',spans:[{t:'read'},{t:' · '},{t:'Events'}]}},
+  {id:'meta',k:'row',p:{role:'omp.tray.meta'},c:[{id:'model',k:'text',p:{role:'omp.tray.model',text:'sonnet-5.5 · high'}}]},
+ ]),card('Renderer','agent','queued'),card('build','job','running'),card('done','done','done'),card('old','agent','failed')])
+ const startedAt=updates[0][0].startedAt!
+ expect(startedAt).toBeGreaterThanOrEqual(before-5000)
+ expect(startedAt).toBeLessThanOrEqual(Date.now()-5000)
+ const events:NativeAgent={id:'Events',name:'Events',status:'running',doing:'read · Events',model:'sonnet-5.5',toolCount:12,startedAt}
+ const renderer:NativeAgent={id:'Renderer',name:'Renderer',status:'queued'}
+ expect(updates).toEqual([[events,renderer]])
+ ompOps(p,2,[['focus','name'],['set',tray,{focus:2}],['set','time',{age:6000}],['text','name','replace','Events']])
+ expect(updates).toHaveLength(1)
+ ompOps(p,3,[['text','name','append',' UI'],['splice','model',0,10,'opus'],['set','n',{spans:[{t:'/13'}]}],['del','doing']])
+ expect(updates[1]).toEqual([{id:'Events',name:'Events UI',status:'running',model:'opus',toolCount:13,startedAt},renderer])
+ ompOps(p,4,[['set','tc.Events',{status:'done'}],['set','tc.Renderer',{status:'running'}]])
+ expect(updates[2]).toEqual([{...renderer,status:'running'}])
+ ompOps(p,5,[['del','tc.Renderer']])
+ expect(updates.slice(3)).toEqual([[]])
+})
+
+test('native agents clear on dock removal and surface close without reporting ACP provider cards',()=>{
+ const updates:NativeAgent[][]=[]
+ const p=new TspProxy({workers:()=>[],action(){},nativeAgents:agents=>updates.push(agents)},()=>{})
+ const mount=[['add','dock','root',null,{id:'dock',k:'col',c:[{id:'tray',k:'col',p:{role:'omp.tray'},c:[
+  {id:'tc.A',k:'col',p:{role:'omp.tray.card',item:'agent',ref:'A',status:'running'}},
+ ]}]}]]
+ acpOps(p,1,mount)
+ expect(updates).toEqual([])
+ ompOpen(p)
+ ompOps(p,1,mount)
+ ompOps(p,2,[['del','dock']])
+ ompOps(p,3,mount)
+ p.output(Buffer.from(apc('x',{id:ompSurface})))
+ const live:NativeAgent[]=[{id:'A',name:'A',status:'running'}]
+ expect(updates).toEqual([live,[],live,[]])
+})
 function ompTray(workers:TrayWorkerSnapshot[]){
  const {p,injected}=setup(workers),ui=wireTree()
  const flush=()=>{for(const frame of injected.splice(0))ui.apply(frameOps(frame))}

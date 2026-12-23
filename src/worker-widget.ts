@@ -7,7 +7,7 @@ import {now,type CoordinatorBinding,type WorkerRecord} from './types'
 
 type WidgetWorker=Pick<WorkerRecord,'id'|'name'|'agent'|'pane'|'windowKey'|'status'|'cwd'|'toolCount'>&{
  model:string|null;effort:string|null;startedAt:number;elapsedMs:number;coordinatorId:string|null
- summary:string|null;error:string|null;doing:string|null
+ summary:string|null;error:string|null;doing:string|null;native?:boolean
 }
 const widgetFields=`w.id,w.name,COALESCE(w.agent,'codex') AS agent,w.pane,w.windowKey,w.status,w.cwd,w.coordinatorId,
  COALESCE(w.executedModel,w.model) AS model,COALESCE(w.executedEffort,w.effort) AS effort,
@@ -90,6 +90,23 @@ export function widgetSnapshot(b:Broker){
   pane:item.pane,windowKey:item.windowKey,generation:item.generation,state:'attached' as const,
   activeCount:0,waitingCount:0,interruptedCount:0,unreadCount:0,
  }))
+ for(const owner of attached){
+  const agents=b.nativeAgentsFor(owner.pane)
+  if(!agents)continue
+  const summary=coordinators.find(c=>c.id===owner.id)??owner
+  summary.activeCount+=agents.length
+  const time=now()
+  for(const agent of agents){
+   const startedAt=agent.startedAt??time
+   const row=widgetWorker(b,{
+    id:`native:${owner.generation}:${agent.id}`,native:true,agent:'omp',name:agent.name,status:agent.status,
+    coordinatorId:owner.id,pane:owner.pane,windowKey:owner.windowKey,cwd:owner.cwd??'',
+    model:agent.model??null,effort:null,doing:agent.doing??null,toolCount:agent.toolCount??0,
+    startedAt,elapsedMs:Math.max(0,time-startedAt),summary:null,error:null,
+   })
+   workers.push({...row,waiting:false})
+  }
+ }
  return{workers,coordinators,attached,recoverable,bindings,recent}
 }
 

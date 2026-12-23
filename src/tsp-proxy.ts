@@ -4,7 +4,8 @@ import {jobWidgetNode,parseJobProgress} from './job-progress'
 export {tapeNode} from './fleet-chrome'
 import {WorkerReview,type PlanDecision} from './plan-review'
 import {asBlob,thumbnails,WorkerImages} from './worker-images'
-import type {FollowUpMode,HandoffToolSummary,HandoffTurn,NormalizedPermissionMode,PlanStep,TrayWorkerSnapshot,WorkerImage,WorkerStatus,WorkerView} from './types'
+import type {FollowUpMode,HandoffToolSummary,HandoffTurn,NativeAgent,NormalizedPermissionMode,PlanStep,TrayWorkerSnapshot,WorkerImage,WorkerStatus,WorkerView} from './types'
+import {isDeepStrictEqual} from 'node:util'
 import {usageFooter,workerTimeline} from './worker-transcript'
 import {createSocket} from 'node:dgram'
 import {appendFileSync,existsSync} from 'node:fs'
@@ -511,6 +512,7 @@ export interface TspEvents extends ComposerEvents{
  traceAction?(action:string,id:string):void
  modeChanged?(mode:NormalizedPermissionMode):void
  modelChanged?(model:string):void
+ nativeAgents?(agents:NativeAgent[]):void
  resumeOutput?(bytes:Uint8Array):void
  loadReadImage?(path:string):Promise<LoadedReadImage|undefined>
  writeChild?(data:string):void
@@ -537,7 +539,7 @@ function isRenderWidgetProps(p:Record<string,unknown>){
 type WakePrompt={texts:Map<string,string>;receipts:ViewNode[];hidden:boolean}
 type TrackedNode={blob?:string;path?:string;href?:string;spans?:unknown;id:string;parentId:string;k:string;role?:string;chatPart?:string;title?:string;intent?:string;target?:string;targetKind?:string;name?:string;status?:string;text:string;children:string[]}
 const providerPrefix='orch.acp.'
-type DockProps={role?:string|null;item?:string;createdAt?:number;kind?:string;blob?:string;hidden?:boolean|null;quiet?:boolean|null;main?:boolean|null;peek?:string|null;focus?:number|null;hub?:boolean|null;text?:string|null;label?:string|null;spans?:unknown;status?:string|null;waiting?:boolean|null;ref?:string;readonly?:boolean;batch?:boolean;count?:number;aria?:string}
+type DockProps={role?:string|null;item?:string;createdAt?:number;age?:number;kind?:string;blob?:string;hidden?:boolean|null;quiet?:boolean|null;main?:boolean|null;peek?:string|null;focus?:number|null;hub?:boolean|null;text?:string|null;label?:string|null;spans?:unknown;status?:string|null;waiting?:boolean|null;ref?:string;readonly?:boolean;batch?:boolean;count?:number;aria?:string}
 const groupedCard={role:null,hidden:true}
 type DoneOverlay={props:Map<string,DockProps>;list?:ViewNode;parent?:string}
 type DockNode={parent:string;k:string;props:DockProps;children:string[];observedAt?:number}
@@ -651,6 +653,7 @@ export class TspProxy{
  private workerHudPlan:PlanStep[]|undefined
  private toolDisplayHeads=new ToolDisplay(this.mainNodes)
  private nativeTrayId:string|undefined
+ private lastNativeAgents:NativeAgent[]|undefined=[]
  private nativePeekId:string|undefined
  private doneOverlay?:DoneOverlay
  private providerRows=new WeakMap<ViewNode,Map<string,string>>()
@@ -838,6 +841,7 @@ export class TspProxy{
       this.mainChildIds.clear();this.hiddenMainIds.clear();this.rewoundWorkers.clear()
       this.nativeScreens.clear();this.peekRef=null;this.fleet.reset([])
       this.resetDock()
+      this.publishNativeAgents()
       this.setCoordinatorMode()
      }else if(this.mainChildIds.size||this.mountedWidgets.size)this.mainSeen=true
     }else if(verb==='x'&&j.id===this.surfaceId){
@@ -860,6 +864,7 @@ export class TspProxy{
      this.discardLocalInput=false;this.localInputPending=false;this.discardPasteEnd=undefined
      this.pendingInjectedOps.length=0;this.pendingTeardownOps.length=0
      this.fleet.reset([]);this.resetDock();this.mainSeen=false
+     this.publishNativeAgents()
      this.setCoordinatorMode()
     }else if(verb==='o'&&j.mode==='screen'){
      this.nativeScreens.clear()
@@ -1508,9 +1513,20 @@ export class TspProxy{
    hide.add(id)
   }
   let providerContentChanged=false
+  const nativeTray=this.surfaceKind==='omp'&&this.events.nativeAgents?this.nativeTrayId:undefined
+  let agentsChanged=false
   for(const operation of ops.splice(0)){
    const [op,id,parent,value,node]=operation
    const previousParent=op==='del'||op==='move'?this.nodeParent.get(id):undefined
+   if(nativeTray&&!agentsChanged){
+    if(op==='add'||op==='del'||op==='move'){
+     agentsChanged=id==='dock'||this.inNativeTray(id,nativeTray)||op!=='del'&&this.inNativeTray(parent,nativeTray)
+    }else if(op==='text'||op==='splice'||op==='set'&&parent&&
+     ('role'in parent||'item'in parent||'ref'in parent||'status'in parent||'text'in parent||'spans'in parent||
+      'age'in parent&&this.dockNodes.get(id)?.props.age===undefined)){
+     agentsChanged=this.inNativeTray(id,nativeTray)
+    }
+   }
    if(this.doneOverlay){
     const role=op==='add'?node?.p?.role:this.dockNodes.get(id)?.props.role
     if(this.surfaceKind==='acp'&&(role==='omp.tray.name'||role==='omp.tray.doing'||role==='omp.tray.model'))providerContentChanged=true
@@ -1677,6 +1693,7 @@ export class TspProxy{
   }
   for(const id of changedReads)this.observeReadImageTool(id)
   this.discoverDock(hide,ops)
+  if(this.surfaceKind==='omp'&&this.events.nativeAgents&&(agentsChanged||nativeTray!==this.nativeTrayId))this.publishNativeAgents()
   for(const id of hide)if(this.viewingWorkerId||this.wakePrompts.get(id)?.receipts.length)ops.push(['set',id,{hidden:true}])
   this.wakeReceiptOps(ops,changedWakes)
   ops.push(...this.inlineAgentOps(),...this.readPreviewOps())
@@ -2009,6 +2026,7 @@ export class TspProxy{
  }
  resetSession(transcript=true){
   this.composerChipOrder=[]
+  if(transcript&&this.lastNativeAgents?.length)this.lastNativeAgents=undefined
   if(transcript&&this.surfaceKind!=='omp'){
    if(this.activeChunk)this.activeChunk.sessionEnded=true
    if(this.blockedChild)this.blockedChild.sessionEnded=true
@@ -2105,6 +2123,46 @@ export class TspProxy{
  private trayPermissions(native=this.nativeTrayId?this.dockNodes.get(this.nativeTrayId)?.props:undefined){
   return trayAccess(!!this.events.readOnly?.()||!!native?.readonly,!native||!!native.batch)
  }
+ private inNativeTray(id:string,tray:string){
+  if(id===tray)return true
+  const target=this.dockNodes.get(id)
+  for(let node=target;node;node=this.dockNodes.get(node.parent)){
+   if(node.parent===tray)return node===target||node.props.item==='agent'
+  }
+  return false
+ }
+ private trayText(id:string,role:string,container?:string){
+  const child=this.trayPart(id,role,container)
+  if(child)return nodeContent(this.dockNodes.get(child)!.props)
+ }
+ private publishNativeAgents(){
+  if(!this.events.nativeAgents)return
+  const agents:NativeAgent[]=[]
+  const tray=this.nativeTrayId&&this.dockNodes.get(this.nativeTrayId)
+  if(tray)for(const id of tray.children){
+   const card=this.dockNodes.get(id)!
+   const {role,item,ref,status}=card.props
+   if(role!=='omp.tray.card'||item!=='agent'||!ref||(status!=='running'&&status!=='queued'))continue
+   const agent:NativeAgent={id:ref,name:this.trayText(id,'omp.tray.name','omp.tray.head')||ref,status}
+   const model=this.trayText(id,'omp.tray.model','omp.tray.meta')?.split(' · ',1)[0]
+   const doing=this.trayText(id,'omp.tray.doing')
+   if(model)agent.model=model
+   if(doing)agent.doing=doing
+   const time=this.trayPart(id,'omp.tray.time','omp.tray.head')
+   const age=time?this.dockNodes.get(time)!.props.age:undefined
+   if(typeof age==='number'&&age>=0)agent.startedAt=card.observedAt??=Date.now()-age
+   const tools=this.trayPart(id,'omp.tray.tools','omp.tray.head')
+   const count=tools&&this.dockNodes.get(tools)!.children.find(child=>this.dockNodes.get(child)?.k==='text')
+   if(count){
+    const match=nodeContent(this.dockNodes.get(count)!.props).match(/\d+/)
+    if(match)agent.toolCount=Number(match[0])
+   }
+   agents.push(agent)
+  }
+  if(isDeepStrictEqual(agents,this.lastNativeAgents))return
+  this.lastNativeAgents=agents
+  this.events.nativeAgents(agents)
+ }
  private nativeCards(tray?:DockNode,providers?:ProviderDone[]){
   const cards:string[]=[]
   let split=-1,done:string|undefined,quiet=true,slots=quietLimit
@@ -2118,13 +2176,9 @@ export class TspProxy{
    else if(!active&&(props.status==='done'||props.status==='stopped')){
     if(!provider)slots--
     else if(providers){
-     const text=(role:string,container?:string)=>{
-      const child=this.trayPart(id,role,container)
-      if(child)return nodeContent(this.dockNodes.get(child)!.props)
-     }
-     providers.push({id,name:text('omp.tray.name','omp.tray.head')||provider,status:props.status,
+     providers.push({id,name:this.trayText(id,'omp.tray.name','omp.tray.head')||provider,status:props.status,
       createdAt:props.createdAt??node.observedAt??(node.observedAt=Date.now()),
-      summary:text('omp.tray.doing'),model:text('omp.tray.model','omp.tray.meta')})
+      summary:this.trayText(id,'omp.tray.doing'),model:this.trayText(id,'omp.tray.model','omp.tray.meta')})
     }
    }
    if(split<0&&(done===id||props.status&&!active))split=cards.length
@@ -3431,6 +3485,7 @@ export async function runTspWrap(argv:string[]){
   resize:sendResize,traceAction:(act,id)=>debug({event:'tray-action',act,id}),
   modeChanged:bridge.modeChanged,
   modelChanged:bridge.modelChanged,
+  nativeAgents:agents=>tray.setNativeAgents(agents),
   writeChild:data=>{p.stdin.write(Buffer.from(data,'latin1'))},
  }
  const identity=sourceAgent&&!isOmp?new SessionIdentityTracker(sourceAgent,id=>{foreground?.select(id);bridge.switchSession();tray.switchTo(id)}):undefined

@@ -283,6 +283,61 @@ focus(3)
 assert(probes == 3 and string.find(sheets["pane-icons"], "zai.svg", 1, true))
 `))
 
+test('native omp agents share live groups but only navigate to their validated pane',()=>run(paneHarness+`
+local function exercise_native_agents()
+peer.provider, peer.state = "omp", "attached"
+local native = {id = "native:events", native = true, name = "Events", agent = "omp", model = "openai/gpt-5",
+	coordinatorId = "peer", pane = "2", windowKey = "win", status = "running", elapsedMs = 10}
+local queued = table.clone(native)
+queued.id, queued.name, queued.status = "native:renderer", "Renderer", "queued"
+local worker = {id = "w", name = "Alice", agent = "codex", coordinatorId = "peer", pane = "2",
+	windowKey = "win", status = "running", elapsedMs = 20}
+local function live(workers)
+	handle({type = "snapshot", bindings = {me, peer}, attached = {peer}, workers = workers}, cx)
+end
+live({native, queued})
+local rendered = events.render({pane = 2})
+local card = rendered.card
+assert(rendered.text == "2 live" and card[1].actions[1].label == "Live (2)")
+assert(card[2].text == "Current tab" and card[4].label == "Events" and card[4].text == "GPT-5")
+assert(card[5].label == "Renderer" and #card[4].actions == 1 and card[4].actions[1].id == "go")
+local id = card[4].id
+local function act(action)
+	events.widget_action({widget = "worker", row = id, act = action}, cx)
+end
+for _, action in ipairs({"inspect", "stop", "review", "answer", "details"}) do act(action) end
+assert(not menu and not requests["/api/widget/action"] and not widget_detail)
+replies["/api/coordinators/validate"] = {ok = false}
+act("go")
+assert(focused == 1 and requests["/api/coordinators/validate"].body.coordinatorId == "peer")
+replies["/api/coordinators/validate"] = {ok = true}
+act("go")
+assert(focused == 2)
+panes[3] = {pane = 3, block = "tern-orchestration.workers"}
+cx.hosts.list = function() return {{kind = "local", panes = {1, 2, 3}}} end
+local payload
+cx.session.event = function(_, _, ev) payload = ev.value end
+focused = 3
+live({worker, native, queued})
+assert(payload.running == 2 and #payload.groups == 1 and #payload.recent == 0)
+local rows = payload.groups[1].workers
+assert(#rows == 3 and rows[2].id == id and rows[2].modelLabel == "GPT-5" and rows[3].status == "Queued")
+assert(#rows[2].actions == 1 and rows[2].actions[1].id == "go")
+local function link(row, action)
+	events.link({pane = 3, url = "tern-tern-orchestration:workers/" .. payload.context .. "/" .. row.id .. "/" .. action}, cx)
+end
+link(rows[2], "inspect")
+link(rows[2], "go")
+assert(focused == 2 and not requests["/api/widget/action"])
+focused = 3
+link(rows[1], "inspect")
+assert(requests["/api/widget/action"].body.workerId == "w")
+live({worker})
+assert(events.render({pane = 2}).text == "1 live" and #payload.recent == 0)
+end
+exercise_native_agents()
+`))
+
 test('remote Workers commands switch to the local host and keep snapshots and actions there',()=>run(`
 local here = {kind = "local", panes = {1, 2}}
 local remote = {kind = "remote", panes = {8, 9}}

@@ -76,6 +76,67 @@ test('widget reports global active work and actionable detached state but exclud
  expect(await (await post(b,'inspect',scope(current,detached))).json()).toEqual({ok:true,summary:'Detached result'})
 })
 
+test('native omp agents share the live group only while their writable tray owns the pane',async()=>{
+ const b=await setup()
+ const owner=b.attachCoordinator(binding('omp/1','First','omp'))
+ const viewer=b.attachCoordinator(binding('viewer','First','omp'))
+ const other=b.attachCoordinator(binding('other','Other'))
+ const regular=addWorker(b,owner)
+ const events:any[]=[]
+ b.winSubs.set(other.windowKey,new Set([(event:any)=>events.push(event)]))
+ const publish=(target:CoordinatorBinding,agents:unknown[],pane=target.pane)=>b.fetch(new Request(`${b.url}/api/panes/${encodeURIComponent(pane)}/native-agents`,{
+  method:'POST',headers:{
+   authorization:`Bearer ${b.token}`,'content-type':'application/json',
+   'x-tern-pane':target.pane,'x-tern-connection':target.connection,'x-tern-generation':String(target.generation),
+  },body:JSON.stringify({agents}),
+ }))
+ const startedAt=Date.now()-2000
+ const eventsAgent={id:regular.id,name:'Events',status:'running',model:'openai/gpt-6-3-astra',doing:'Reading\n files',startedAt,toolCount:4,output:'private'}
+ const renderer={id:'2',name:'Renderer',status:'queued'}
+ expect((await publish(viewer,[renderer])).status).toBe(403)
+ expect((await publish(other,[renderer])).status).toBe(403)
+ expect((await publish(owner,[renderer],other.pane)).status).toBe(403)
+ expect((await publish(owner,[renderer,renderer])).status).toBe(400)
+ expect((await publish(owner,[{...renderer,status:'done'}])).status).toBe(400)
+ expect(events).toHaveLength(0)
+ expect((await publish(owner,[eventsAgent,renderer])).status).toBe(200)
+ await publish(owner,[eventsAgent,renderer])
+ expect(events).toHaveLength(1)
+ const live=widgetSnapshot(b)
+ expect(events[0]).toMatchObject({type:'status_snapshot',workers:[{id:regular.id},{name:'Events'},{name:'Renderer'}]})
+ expect(live.workers).toMatchObject([
+  {id:regular.id},
+  {native:true,agent:'omp',icon:'app-omp',name:'Events',status:'running',coordinatorId:owner.id,pane:owner.pane,windowKey:owner.windowKey,
+   modelLabel:'GPT-6.3 Astra',doing:'Reading files',startedAt,toolCount:4,waiting:false},
+  {native:true,name:'Renderer',status:'queued',coordinatorId:owner.id},
+ ])
+ expect(live.workers[1].elapsedMs).toBeGreaterThanOrEqual(2000)
+ expect(live.workers[1]).not.toHaveProperty('output')
+ expect(new Set(live.workers.map(w=>w.id)).size).toBe(3)
+ expect(live.coordinators).toMatchObject([{id:owner.id,activeCount:3}])
+ await publish(owner,[renderer])
+ expect(events.at(-1)?.workers).toMatchObject([{id:regular.id},{id:live.workers[2].id}])
+ await publish(owner,[])
+ expect(events.at(-1)?.workers).toEqual([expect.objectContaining({id:regular.id})])
+ expect(events.at(-1)?.coordinators[0].activeCount).toBe(1)
+ await publish(owner,[renderer])
+ const next=b.attachCoordinator(binding(owner.pane,'Second','omp'))
+ expect(events.at(-1)?.workers).toEqual([expect.objectContaining({id:regular.id})])
+ expect((await publish(owner,[eventsAgent])).status).toBe(409)
+ await publish(next,[renderer])
+ expect(events.at(-1)?.workers[1]).toMatchObject({coordinatorId:next.id,name:'Renderer'})
+ const tray=await b.fetch(new Request(`${b.url}/tray/stream`,{headers:{
+  authorization:`Bearer ${b.token}`,'x-tern-pane':next.pane,'x-tern-connection':next.connection,'x-tern-generation':String(next.generation),
+ }}))
+ await tray.body!.cancel()
+ expect(events.at(-1)?.workers).toEqual([expect.objectContaining({id:regular.id})])
+ await publish(next,[renderer])
+ b.sessions.detach(next)
+ expect(events.at(-1)?.workers).toEqual([expect.objectContaining({id:regular.id})])
+ expect(widgetSnapshot(b).recent).toEqual([])
+ b.winSubs.delete(other.windowKey)
+})
+
 test('live and interrupted rows show execution details and bounded progress without exposing transcripts',async()=>{
  const b=await setup()
  const owner=b.attachCoordinator(binding('work','Work'))

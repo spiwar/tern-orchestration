@@ -1,5 +1,5 @@
 import {setTimeout as sleep} from 'node:timers/promises'
-import {normalizePermissionMode,type CoordinatorBinding,type NormalizedPermissionMode,type PermissionMode,type TrayWorkerSnapshot} from './types'
+import {normalizePermissionMode,type CoordinatorBinding,type NativeAgent,type NormalizedPermissionMode,type PermissionMode,type TrayWorkerSnapshot} from './types'
 
 type Route={pane:string;windowKey:string;connection:string;provider?:string}
 type Endpoint={url:string;token:string}
@@ -13,6 +13,8 @@ export class TraySession{
  private mode?:NormalizedPermissionMode
  private model?:string
  private ompRegistered=false
+ private nativeAgents?:NativeAgent[]
+ private publishing=false
  private listening?:Promise<void>
  private closing?:Promise<void>
  private ordered=Promise.resolve<Response|undefined>(undefined)
@@ -37,6 +39,23 @@ export class TraySession{
   if(normalized&&this.route.pane)void this.request(`/api/panes/${encodeURIComponent(this.route.pane)}/model`,{model:normalized},true)
  }
 
+ setNativeAgents(agents:NativeAgent[]){
+  this.nativeAgents=agents
+  void this.publishNativeAgents()
+ }
+
+ private async publishNativeAgents(){
+  if(this.publishing||!this.nativeAgents||!this.binding||this.readOnly||this.binding.provider!=='omp')return
+  this.publishing=true
+  const agents=this.nativeAgents,scope=this.scope
+  try{
+   await this.request(`/api/panes/${encodeURIComponent(this.route.pane)}/native-agents`,{agents})
+  }finally{
+   this.publishing=false
+   if(this.nativeAgents!==agents||this.scope!==scope)void this.publishNativeAgents()
+  }
+ }
+
  switchTo(sessionId:string|undefined){
   if(this.closing||sessionId===this.target.sessionId)return
   this.target.controller.abort()
@@ -55,8 +74,10 @@ export class TraySession{
   if(binding.pane!==this.route.pane||binding.connection!==this.route.connection||binding.provider!==this.route.provider)
    throw new Error('unexpected tray binding')
   const old=this.binding
-  if(old&&(old.id!==binding.id||old.sessionId!==binding.sessionId||old.generation!==binding.generation||old.readOnly!==binding.readOnly))
+  if(old&&(old.id!==binding.id||old.sessionId!==binding.sessionId||old.generation!==binding.generation||old.readOnly!==binding.readOnly)){
+   if(old.sessionId&&old.sessionId!==binding.sessionId)this.nativeAgents=undefined
    this.clear(old.sessionId!==binding.sessionId||old.id!==binding.id)
+  }
   if(this.scope.signal.aborted)this.scope=new AbortController()
   this.binding=binding
  }
@@ -181,6 +202,7 @@ export class TraySession{
           if(this.mode)void this.syncMode().then(ok=>{if(!ok)stream.abort()})
           if(this.model)void this.syncModel().then(ok=>{if(!ok)stream.abort()})
          }
+         if(message.type==='snapshot'||wasReadOnly&&!this.readOnly)void this.publishNativeAgents()
         }else if(message.workers)throw new Error('tray binding missing')
        }
        this.event(message)

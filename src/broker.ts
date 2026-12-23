@@ -1,8 +1,9 @@
 import {existsSync,mkdirSync,readFileSync,realpathSync} from 'node:fs'
 import {join} from 'node:path'
 import {randomBytes,timingSafeEqual} from 'node:crypto'
+import {isDeepStrictEqual} from 'node:util'
 import {ARTIFACT_CSP,buildCanvasNode,isSafeArtifactId,readHtmlArtifact,saveHtmlArtifact,validateWidgetInput,wrapHtmlArtifact} from './artifacts'
-import type {WidgetRecord} from './types'
+import type {NativeAgent,WidgetRecord} from './types'
 import {questionSuffix,Store,type WakeLink,type WakeRow} from './db'
 import {acquireBrokerLock,releaseBrokerLock,writeJsonAtomic} from './broker-lock'
 import {compactWake,fallbackWake,workerPreamble} from './preamble'
@@ -49,6 +50,20 @@ class RequestError extends Error{constructor(message:string,readonly status:numb
 function json(x:any,init:ResponseInit={}){return new Response(JSON.stringify(x),{...init,headers:{'content-type':'application/json',...(init.headers||{})}})}
 async function body(req:Request){try{return await req.json()}catch{return{}}}
 function shortName(task:string,explicit?:string){return(explicit??task).replace(/[\r\n]+/g,' ').replace(/\s+/g,' ').trim().slice(0,24)||'worker'}
+function parseNativeAgents(input:unknown):NativeAgent[]{
+ if(!Array.isArray(input)||input.length>128)throw new RequestError('invalid native agents',400)
+ const ids=new Set<string>()
+ return input.map(row=>{
+  const {id,name,status,model,doing,startedAt,toolCount}=row??{}
+  if(typeof id!=='string'||!id.trim()||id.length>256||/[\x00-\x1f\x7f]/.test(id)||ids.has(id)||
+   typeof name!=='string'||!name.trim()||(status!=='running'&&status!=='queued')||
+   (model!==undefined&&typeof model!=='string')||(doing!==undefined&&typeof doing!=='string')||
+   (startedAt!==undefined&&(!Number.isSafeInteger(startedAt)||startedAt<0))||
+   (toolCount!==undefined&&(!Number.isSafeInteger(toolCount)||toolCount<0)))throw new RequestError('invalid native agent',400)
+  ids.add(id)
+  return {id,name:name.trim().slice(0,100),status,model:model?.trim().slice(0,256),doing:doing?.slice(0,200),startedAt,toolCount}
+ })
+}
 function cliPath(opts:BrokerOpts){return opts.cliPath??defaultCliPath}
 function textOnlyReport(worker:WorkerRecord){
  return isTextOnlyMode(worker.agent,normalizePermissionMode(worker.mode))
@@ -105,6 +120,7 @@ export class Broker implements RuntimeHooks{
  reported=new Set<string>();timers=new Set<ReturnType<typeof setTimeout>>();closed=false
  readonly paneModes=new Map<string,NormalizedPermissionMode>()
  readonly paneModels=new Map<string,string>()
+ private nativeAgents=new Map<string,{generation:number;agents:NativeAgent[]}>()
  private dirtyWorkers=new Set<string>()
  private dirtyTrays=new Set<string>()
  private idleTimers=new Map<string,ReturnType<typeof setTimeout>>()
@@ -155,6 +171,7 @@ export class Broker implements RuntimeHooks{
  stop(){return this.stopping??=this.halt()}
  private async halt(){
   this.closed=true;this.sessions.close();this.shutdown.abort()
+  this.nativeAgents.clear()
   for(const id of this.pendingSteers.keys())this.discardSteer(id)
   for(const timer of this.timers)clearTimeout(timer)
   for(const {resolve} of this.questions.values())resolve('error: broker stopped')
@@ -379,6 +396,23 @@ export class Broker implements RuntimeHooks{
    if(!mode)return json({error:'invalid permission mode'},{status:400})
    this.paneModes.set(pane,mode)
    if(binding&&!binding.readOnly)this.coordinators.setMode(binding.id,mode)
+   return json({ok:true})
+  }
+  const native=p.match(/^\/api\/panes\/([^/]+)\/native-agents$/)
+  if(native&&req.method==='POST'){
+   const input=await body(req),binding=this.sessions.current(req,true)
+   if(caller.role!=='coordinator'||binding?.provider!=='omp')throw new RequestError('omp coordinator required',403)
+   this.checkPane(binding,decodeURIComponent(native[1]))
+   const {pane,generation}=binding
+   if(String(generation)!==req.headers.get('x-tern-generation'))throw new RequestError('stale coordinator attachment',409)
+   const agents=parseNativeAgents(input?.agents)
+   const previous=this.nativeAgents.get(pane)
+   if(!agents.length){
+    if(this.nativeAgents.delete(pane))this.notifyStatus()
+   }else if(previous?.generation!==generation||!isDeepStrictEqual(previous.agents,agents)){
+    this.nativeAgents.set(pane,{generation,agents})
+    this.notifyStatus()
+   }
    return json({ok:true})
   }
   const paneModel=p.match(/^\/api\/panes\/([^/]+)\/model$/)
@@ -670,6 +704,10 @@ export class Broker implements RuntimeHooks{
    return x
   },()=>{
    unwatch?.()
+   if(kind==='tray'&&binding&&!map.has(pane)&&this.nativeAgents.get(pane)?.generation===binding.generation){
+    this.nativeAgents.delete(pane)
+    this.notifyStatus()
+   }
    if(legacyOmp){
     const count=this.legacyOmp.get(pane)!
     if(count===1)this.legacyOmp.delete(pane)
@@ -1771,7 +1809,14 @@ export class Broker implements RuntimeHooks{
   this.emitMap(this.traySubs,pane,event)
   this.emitMap(this.ompSubs,pane,event)
  }
+ nativeAgentsFor(pane:string){
+  const entry=this.nativeAgents.get(pane)
+  if(!entry)return
+  if(this.store.leases.bindingForPane(pane)?.generation===entry.generation)return entry.agents
+  this.nativeAgents.delete(pane)
+ }
  emitTray(pane:string){
+  this.nativeAgentsFor(pane)
   this.emitPaneUpdate(pane)
   this.notifyStatus()
  }
