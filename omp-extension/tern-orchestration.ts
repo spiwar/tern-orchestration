@@ -291,7 +291,7 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
   offset:String(args.offset??0),
  }),undefined,signal))
 
- register('render_widget','Render widget','Show an interactive widget in Tern. Supply self-contained html for an HTML page or JSON-encoded spec for a native widget.',object({
+ register('render_widget','Render widget','Render a native Tern widget (chart, table, stats, doc, media, carousel, view) or an interactive HTML widget. Prefer inline Markdown images and fenced SVG for static visuals; use kind="html" only when interactivity, animation, or browser-only rendering is needed. Supply JSON-encoded spec for native widgets or self-contained html for interactive HTML.',object({
   kind:choice(['html','chart','table','stats','carousel','doc','media','view'],'Widget kind'),
   title:Type.String({description:'Short widget title',minLength:1,maxLength:200}),
   summary:optional(Type.String({description:'Brief text alternative',maxLength:500})),

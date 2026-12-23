@@ -2,14 +2,14 @@
 name: tern-visuals
 metadata:
   managed-by: tern-orchestration
-description: Use rich Markdown, SVG, Mermaid, TikZ and render_widget for charts, media previews and interactive HTML in Tern ACP and omp chats.
+description: Use render_widget for native Tern charts, interactive tables, commentable docs, media previews and interactive HTML. Full Tern Markdown/SVG reference for ACP chats.
 ---
 
 # Visuals in Tern
 
-Skip outside Tern, in headless worker reports or when `TERN_ORCH_VISUALS=0`. Follow the requested format. Use prose for simple answers, Markdown for structure, widgets for interaction. Fall back to static output without `render_widget`.
+Skip outside Tern, in headless worker reports or when `TERN_ORCH_VISUALS=0`. Follow the requested format. Use prose for simple answers, Markdown for structure, inline Markdown images (`![alt](path)`) or fenced SVG/Mermaid/TikZ for static visuals, and `render_widget` for native charts/tables/docs/media or interactive HTML. Fall back to static output without `render_widget`.
 
-Skip decorative dashboards, single-number charts and controls with no meaningful choice. Label sample data and assumptions. Don't repeat visuals in prose, run shell commands just to draw mockups or substitute a prototype for requested code.
+Skip decorative dashboards, single-number charts and controls with no meaningful choice. Label sample data and assumptions. Don't repeat visuals in prose, substitute a prototype for requested code, or shell out to draw diagrams that fenced SVG or Mermaid can express (compositing a PNG over an existing screenshot is fine).
 
 ## Markdown
 
@@ -111,7 +111,7 @@ Use native `kind: "chart"` over HTML for standalone plots, including Pareto comp
 
 ## Interactive HTML/CSS/JS
 
-Use `kind: "html"` for prototypes, scenario controls, simulations, Canvas, SVG animation or multi-step explorers. Default `placement: "auto"` opens a Browser split on Windows; `"side"` requests full height.
+Use `kind: "html"` only for interactive prototypes, scenario controls, simulations, Canvas, SVG animation or multi-step explorers where interactivity or browser-only rendering materially helps. Never wrap a static image or SVG in `kind: "html"` solely for display. Default `placement: "auto"` opens a Browser split on Windows; `"side"` requests full height.
 
 - Self-contained inline `<style>` and `<script>` only. CSP blocks external URLs and CDNs.
 - Use CSS `var()` with the SVG tokens plus `--bg`, `--surface-2`, `--border-strong`, `--accent-soft`. Sliders, buttons, selects and tabular numbers are pre-styled.

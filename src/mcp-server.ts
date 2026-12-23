@@ -52,7 +52,7 @@ export const schemas:Record<string,any>={
 }
 const descriptions:Record<string,string>={
  annotate_chat:'Add review pins to this chat using quote, badge and note or a pins array. Use action clear with an id to remove one pin or omit id to clear all.',
- render_widget:'Show an interactive HTML widget or native Tern visualization inline or beside this chat.',
+ render_widget:'Render a native Tern widget (chart, table, stats, doc, media, carousel, view) or an interactive HTML widget. Prefer inline Markdown images and fenced SVG for static visuals; use kind="html" only when interactivity, animation, or browser-only rendering is needed.',
  list_agents:'List external Tern ACP agents, their models and efforts, this conversation’s workers, and other live peer sessions. Filter by agent for its full catalog. Continue with next_offset. If catalog_status is refreshing, read again without refresh.',
  delegate_task:'Delegate asynchronously to an external Tern ACP agent and return immediately so the user can keep chatting. Completions wake this chat automatically. Prefer native subagents when available, unless the user asks for a specific external agent or provider, a model not offered natively, or Tern orchestration.',
  send_to_worker:'Continue or iterate on an existing worker in any state (running, done, or closed), reusing its session and context instead of spawning a new worker. Prefer this for follow-ups, review fixes, or debug iterations on the same files or topic.',
