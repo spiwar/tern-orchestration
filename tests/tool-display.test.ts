@@ -174,13 +174,23 @@ test('worker chat uses the same heads, raw targets, timestamps and diff stats as
  expect(grep.p).toMatchObject({name:'grep',target:'\\w+',targetKind:'pattern',access:'read'})
 })
 
-test('native omp tool adds, updates, nested diffs and worker heads retain their original props',()=>{
+test('native omp tool adds, updates and nested diffs retain their original props',()=>{
  const send=frames('s:9')
  const target=String.raw`~/src\test.ts`
  const ops=[add('t','tool',{title:'Edit',target,targetKind:'path'},'main',[diff('d','+one')]),
   add('m','tool',{title:'Called read_worker from tern-orchestration',target:'worker_id="w_2"'}),
   ['set','t',{title:'Bash bun test'}],add('late','diff',{hunks:[{lines:['-one']}]},'t')]
  expect(send(...ops)).toEqual(ops)
- const [node]=workerTools([{label:'Edit',kind:'edit',target,diffs:[{path:target,newText:'added'}]}],'omp')
- expect(JSON.parse(JSON.stringify(node.p))).toEqual({title:'Edit',name:'edit',target,targetKind:'path',status:'done',collapsible:true,collapsed:true,took:700})
+})
+
+test('omp worker edits and writes carry recorded changes and timing without ACP badges',()=>{
+ const target=String.raw`~/src\test.ts`
+ const [edit,write]=workerTools([
+  {label:'Edit',kind:'edit',target,cwd:'repo',diffs:[{path:target,oldText:'before',newText:'after\nextra'},{path:'b',oldText:'obsolete'}]},
+  {label:'Write file new.ts',t0:25,t1:50,diffs:[{path:'new.ts',newText:'added'}]},
+ ],'omp')
+ expect(edit.p).toMatchObject({title:'Edit',name:'edit',target:'~/src/test.ts',targetKind:'path',access:'write',meta:['repo','+2 −2'],at:10,took:700})
+ expect(edit.c?.map(node=>node.p?.path)).toEqual([target,'b'])
+ expect(edit.p?.badges).toBeUndefined()
+ expect(write.p).toMatchObject({name:'write',target:'new.ts',access:'write',meta:['+1'],at:25,took:25})
 })

@@ -4,6 +4,8 @@ import {providerProfile} from '../src/provider-profiles'
 import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {delimiter,join,resolve} from 'node:path'
+import {pathToFileURL} from 'node:url'
+import {encodePng,pasteReply} from '../src/composer-media-drop'
 import {SessionIdentityTracker} from '../src/session-identity'
 import {TraySession} from '../src/tray-session'
 import type {CoordinatorBinding,TrayWorkerSnapshot,WorkerView} from '../src/types'
@@ -1039,6 +1041,50 @@ test('live ACP submit promotes the image badge in place using the outgoing chip 
  expect(JSON.stringify(added)).not.toContain('1 image')
 })
 
+test('picker-tap negotiates native media and stable image keys together on each hello',()=>{
+ const {p}=setup([])
+ for(const features of [['links'],['links','picker-tap'],undefined,['picker-tap'],['annotate','links']]){
+  p.input(Buffer.from(apc('r',{r:'hello',features})))
+  const native=features?.includes('picker-tap')??false
+  expect(p['mediaDrop'].nativeMedia).toBe(native)
+  expect(p['composerImages'].stableKeys).toBe(native)
+ }
+})
+
+test('Tern 1.0.2 receives native media and mixed drops intact while image-only drops still use the bridge',()=>{
+ const dir=mkdtempSync(join(tmpdir(),'tern-drop-'))
+ const p=new TspProxy({workers:()=>[],action(){},writeChild(){}},()=>{})
+ try{
+  const paths=['voice.wav','clip.mp4','test image.png'].map(name=>join(dir,name))
+  for(const path of paths)writeFileSync(path,encodePng(new Uint8Array(4),1,1))
+  const [audio,video,image]=paths.map(path=>pathToFileURL(path).href)
+  const hello=(features:string[])=>p.input(Buffer.from(apc('r',{r:'hello',features})))
+  const paste=(text:string)=>Buffer.from('\x1b[200~'+text+'\x1b[201~')
+  const clipboard=(text:string,mime='text/uri-list')=>Buffer.from(pasteReply(mime,Buffer.from(text),'drop'))
+  hello(['annotate','links','picker-tap'])
+  for(const files of [[audio],[video],[image,video],[audio,image]]){
+   for(const bytes of [paste(files.join(' ')),clipboard(files.join('\r\n')),clipboard(files.join(' '),'text/plain')]){
+    const split=bytes.indexOf('status=DONE')>0?bytes.lastIndexOf('\x1b]5522;'):10
+    expect(Buffer.concat([p.input(bytes.subarray(0,split)),p.input(bytes.subarray(split))])).toEqual(bytes)
+   }
+  }
+  expect(p.input(paste(image))).toHaveLength(0)
+  expect(Buffer.from(p.input(clipboard(image))).toString()).not.toContain('status=DATA')
+  p.resetSession()
+  hello(['annotate','links'])
+  expect(p.input(paste(video))).toHaveLength(0)
+  expect(Buffer.from(p.input(clipboard(audio))).toString()).not.toContain('status=DATA')
+  p.resetSession()
+  p.input(oscEvent({ev:'features',features:['links','picker-tap']}))
+  const mixed=clipboard(image+'\r\n#'+'x'.repeat(3200)+'\r\n'+video)
+  const second=mixed.lastIndexOf('status=DATA')
+  expect(Buffer.concat([p.input(mixed.subarray(0,second)),p.input(mixed.subarray(second))])).toEqual(mixed)
+ }finally{
+  p.resetSession()
+  rmSync(dir,{recursive:true,force:true})
+ }
+})
+
 test('live ACP thumbnails follow chip order and current blobs, ignoring other media previews',()=>{
  const first=composerChip(0,'original'),video=composerChip(1,'poster','video'),last=composerChip(2,'second')
  const p=composerDraft()
@@ -1133,6 +1179,55 @@ test('a handoff prompt quoting a transferred delegate mounts only the handoff ca
  const added=[...ops,...injected.flatMap(frameOps)].filter(([op,id])=>op==='add'&&id.startsWith('orch.'))
  expect(added.map(op=>op[1])).toEqual(['orch.handoff.handoff'])
  expect(added[0][4].p.head).toStartWith('Handed off from codex')
+})
+
+test('native omp handoff survives late tray binding and follows its prompt through replacement and removal',()=>{
+ const {p,injected}=setup([]),ui=wireTree()
+ const bridge=createTrayBridge({pane:'pane',sourceAgent:'omp',proxy:()=>p,onWorkers(){},request:()=>undefined,isReadOnly:()=>false})
+ const flush=()=>ui.apply(injected.splice(0).flatMap(frameOps))
+ const text='[Tern Handoff h_abc | from=codex | to=omp | turns=1/1 | omitted=0 | workers=0]\n\nNext step:\nContinue'
+ const prompt=['add','p','main',null,{id:'p',k:'card',p:{role:'omp.user',tone:'user'},c:[
+  {id:'p.tools',k:'row',p:{role:'omp.user.tools'},c:[{id:'p.tools/dot',k:'text',p:{text:'·'}}]},
+  {id:'p.1',k:'md',p:{text}}
+ ]}]
+ ompOpen(p)
+ ui.apply(ompOps(p,1,ompMount));flush()
+ ui.apply(ompOps(p,2,[prompt]));flush()
+ bridge.reset(true);flush()
+ const card='orch.handoff.p'
+ expect(ui.children('main')).toEqual([card,'p'])
+ expect(ui.props('p')?.hidden).toBe(true)
+ expect(ui.props(card)).toMatchObject({role:'omp.user',chatPart:'prompt',hidden:false})
+ expect(ui.props(card+'.next')?.text).toBe('Continue')
+ expect(p.captureTranscript()).toMatchObject([{role:'user',text}])
+ ui.apply(ompOps(p,3,[['del','p'],prompt]))
+ expect(ui.children('main')).toEqual([card,'p'])
+ ui.apply(ompOps(p,4,[['del','p']]))
+ expect(ui.children('main')).toEqual([])
+ const payload=Buffer.from(JSON.stringify({sf:ompSurface,s:5,ops:[prompt]}))
+ const [start,end]=childChunks('f','handoff',payload,payload.length-12)
+ expect(p.output(start)).toHaveLength(0)
+ bridge.reset(true)
+ ui.apply(frameOps(p.output(end)));flush()
+ expect(ui.children('main')).toEqual([card,'p'])
+ expect(ui.props(card)?.hidden).toBe(false)
+})
+
+test('spans-only edits replace and retire a native handoff after a tray reset',()=>{
+ const {p,injected}=setup([]),ui=wireTree()
+ const header='[Tern Handoff h_abc | from=codex | to=omp | turns=1/1 | omitted=0 | workers=0]\n\nNext step:\n'
+ ompOpen(p)
+ ui.apply(ompOps(p,1,[...ompMount,userPrompt('prompt',header+'Original')]))
+ p.resetSession(true)
+ ui.apply(injected.splice(0).flatMap(frameOps))
+ expect(ui.props('orch.handoff.prompt.next')?.text).toBe('Original')
+ ui.apply(ompOps(p,2,[['set','prompt.text',{spans:[{t:header},{t:'Updated'}]}]]))
+ expect(ui.props('orch.handoff.prompt.next')?.text).toBe('Updated')
+ expect(ui.props('prompt')?.hidden).toBe(true)
+ ui.apply(ompOps(p,3,[['set','prompt.text',{spans:[{t:'Ordinary '},{t:'prompt'}]}]]))
+ expect(ui.children('main')).toEqual(['prompt'])
+ expect(ui.props('prompt')?.hidden).toBe(false)
+ expect(p.captureTranscript()).toMatchObject([{role:'user',text:'Ordinary prompt'}])
 })
 
 test('streamed delegate text in an unlabelled wake stays inside the receipt',()=>{
@@ -1320,13 +1415,14 @@ test('coalesced wakes mount in order with fallback metadata and stay hidden in t
  expect(restored).toContainEqual(['set','wake',{hidden:true}])
 })
 
-for(const kind of ['append','replace','add','set'])test('wake text arriving via descendant '+kind+' replaces the prompt',()=>{
+for(const kind of ['append','replace','add','set','spans'])test('wake text arriving via descendant '+kind+' replaces the prompt',()=>{
  const {p}=setup([])
  const text='Worker '+workerId+' done: Review complete.'
  const initial=userPrompt('wake',kind==='append'?text.slice(0,11):'',{chatPart:'prompt'})
  expect(acpOps(p,1,[initial])).toEqual([initial])
  const change=kind==='add'?['add','wake.new','wake.bubble',null,resultNode('wake.new',text)]
   :kind==='set'?['set','wake.text',{text}]
+  :kind==='spans'?['set','wake.text',{spans:[{t:text}]}]
   :['text','wake.text',kind,kind==='append'?text.slice(11):text]
  const ops=acpOps(p,2,[change])
  expect(ops).toContainEqual(['set','wake',{hidden:true}])
@@ -3041,6 +3137,113 @@ test('ACP merges orchestration workers into Tern 0.9.55 native subagent omp.tray
  expect(p.input(nativeClose)).toEqual(nativeClose)
 })
 
+const providerCard=(id:string,status:string,ref=id,waiting=false)=>({
+ id,k:'col',p:{role:'omp.tray.card',item:'agent',look:false,ref,status,waiting},
+ c:[{id:id+'.name',k:'text',p:{role:'omp.tray.name',text:ref}}]
+})
+const providerMount=(cards:unknown[])=>[
+ ['add','acp.tray','dock',null,{id:'acp.tray',k:'col',p:{role:'omp.tray',readonly:true,hub:true,quiet:false},c:cards}],composerMount
+]
+const providerName='Review = α / #2'
+
+test('ACP forwards a quiet agent named done but drops a removed Done row open',()=>{
+ const {p}=setup([])
+ acpOps(p,1,[...providerMount([providerCard('review','done','done')]),['set','acp.tray',{quiet:true}]])
+ const open=oscEvent({sf:'acp',ev:'action',id:'acp.tray',act:'tray.open',item:'agent',value:'done'})
+ expect(Buffer.from(p.input(open))).toEqual(open)
+ acpOps(p,2,[['del','review']])
+ expect(p.input(oscEvent({sf:'acp',ev:'action',id:'acp.tray',act:'tray.open',value:'orch.acp.review'}))).toHaveLength(0)
+})
+
+test('ACP preserves native Open targets with the same prefix as grouped provider rows',()=>{
+ const {p}=setup([])
+ const ref='orch.acp.review'
+ const named='orch.acp.'+providerName
+ acpOps(p,1,providerMount([
+  providerCard('review','running','Review'),providerCard('native','running',ref),
+  providerCard('orch.acp.other','running'),providerCard('named','running',named)
+ ]))
+ for(const [id,value] of [['acp.tray',ref],['native',ref],['orch.acp.other','orch.acp.other']]){
+  const open=oscEvent({sf:'acp',ev:'action',id,act:'tray.open',value})
+  expect(Buffer.from(p.input(open))).toEqual(open)
+ }
+ const click=oscEvent({sf:'acp',ev:'action',id:'named',act:'tray.open='+named})
+ expect(Buffer.from(p.input(click))).toEqual(click)
+})
+
+test('ACP assigns distinct keyboard targets when an agent name collides with a grouped row',()=>{
+ const {p,injected}=setup([]),ui=wireTree()
+ const ref='orch.acp.review'
+ const open=(value:string)=>oscEvent({sf:'acp',ev:'action',id:'acp.tray',act:'tray.open',value})
+ ui.apply(acpOps(p,1,providerMount([providerCard('native','running',ref),providerCard('review','done',providerName)])))
+ expect(p.input(open('done'))).toHaveLength(0)
+ ui.apply(injected.splice(0).flatMap(frameOps))
+ const [grouped]=ui.doneRows()
+ expect(grouped).toBeString()
+ expect(grouped).not.toBe(ref)
+ expect(JSON.parse(Buffer.from(p.input(open(String(grouped)))).toString().slice(12,-2)).value).toBe(providerName)
+ expect(Buffer.from(p.input(open(ref)))).toEqual(open(ref))
+ expect(p.input(open(String(grouped)))).toHaveLength(0)
+})
+
+test('ACP alone groups finished agents, opens the original transcript and restores cards when quiet',()=>{
+ const {p,injected}=setup([]),ui=wireTree()
+ const flush=()=>ui.apply(injected.splice(0).flatMap(frameOps))
+ ui.apply(acpOps(p,1,providerMount([
+  providerCard('error','failed'),providerCard('ask','done','Question',true),providerCard('review','stopped',providerName)
+ ])));flush()
+ for(const id of ['error','ask']){
+  expect(ui.props(id)?.role).toBe('omp.tray.card')
+  expect(ui.props(id)?.hidden).not.toBe(true)
+ }
+ expect(ui.props('review')).toMatchObject({role:null,hidden:true})
+ expect(ui.props('orch.tray.done')?.count).toBe(1)
+ expect(p.input(oscEvent({sf:'acp',ev:'action',id:'acp.tray',act:'tray.open',value:'done'}))).toHaveLength(0);flush()
+ const [id,row]=[...ui.nodes].find(([,n])=>n.props.role==='omp.tray.done.item')!
+ const {actions}=row.props
+ if(!actions||typeof actions!=='object'||!('click' in actions))throw new Error('Missing Done row click action')
+ const open=p.input(oscEvent({sf:'acp',ev:'action',id,act:actions.click}))
+ expect(JSON.parse(Buffer.from(open).toString().slice(12,-2))).toMatchObject({sf:'acp',id:'acp.tray',act:'tray.open',value:providerName})
+ flush()
+ ui.apply(acpOps(p,2,[['set','error',{status:'done'}],['set','ask',{waiting:false}],['set','acp.tray',{quiet:true}]]));flush()
+ expect(ui.props('orch.tray.done')).toBeUndefined()
+ expect(ui.props('review')).toMatchObject({role:'omp.tray.card',ref:providerName,status:'stopped'})
+ expect(ui.props('review')?.hidden).not.toBe(true)
+})
+
+test('ACP and orchestration share one active Done group and the newest 48 quiet slots',()=>{
+ const {p,workers,injected}=setup([{...w('w_old','done'),createdAt:1},{...w('w_new','running'),createdAt:Date.now()+60000}])
+ const ui=wireTree(),flush=()=>ui.apply(injected.splice(0).flatMap(frameOps))
+ const cards=Array.from({length:48},(_,i)=>providerCard('sub'+i,'done'))
+ ui.apply(acpOps(p,1,[...providerMount(cards),['set','acp.tray',{quiet:true}]]));flush()
+ const refs=()=>ui.children('acp.tray')?.filter(id=>ui.props(id)?.role==='omp.tray.card').map(id=>ui.props(id)?.ref).sort()
+ expect(refs()).toEqual(['done','w_new'])
+ expect(ui.props('orch.tray.done')?.count).toBe(49)
+ workers[1].status='done'
+ p.workersUpdated();flush()
+ expect(refs()).toEqual(['done','w_new',...cards.slice(1).map(c=>c.p.ref)].sort())
+ expect(ui.props('orch.tray.done')?.count).toBe(2)
+})
+
+test('worker screen omits grouped ACP cards and keyboard Open returns to the provider transcript',async()=>{
+ const frames:string[]=[]
+ const p=new TspProxy({workers:()=>[w(workerId,'running')],workerView:async id=>screenDetail(id),action(){}},s=>frames.push(s))
+ p.input(inlineHello)
+ acpOps(p,1,providerMount([providerCard('review','done',providerName)]))
+ frames.length=0
+ await p.openWorkerChat(workerId)
+ const sf=JSON.parse(frames[0].slice(8,-2)).id,ui=wireTree()
+ const flush=()=>{for(const frame of frames.splice(0))if(frame.startsWith('\x1b_tsp;f;'))ui.apply(frameOps(frame))}
+ flush()
+ expect(ui.children('orch.tray')).toEqual(['orch.tray.'+workerId,'orch.tray.done'])
+ p.input(oscAck(2,sf))
+ const open=(value:unknown)=>p.input(oscEvent({sf,ev:'action',id:'orch.tray',act:'tray.open',value}))
+ expect(open('done')).toHaveLength(0);flush()
+ expect(ui.doneRows()).toHaveLength(1)
+ expect(JSON.parse(Buffer.from(open(ui.doneRows()[0])).toString().slice(12,-2))).toMatchObject({sf:'acp',id:'acp.tray',act:'tray.open',value:providerName})
+ expect(frames).toContain(apc('x',{id:sf}))
+})
+
 test('tray.dismiss_all dismisses all settled orchestration workers and forwards to native omp.tray on ACP and omp',()=>{
  const doneW=w('w_done','done'),failedW=w('w_fail','failed'),stoppedW=w('w_stop','stopped')
  const runningW=w('w_run','running'),waitingW={...w('w_wait','done'),waiting:true}
@@ -3092,6 +3295,29 @@ test('worker replies use one native hover footer with elapsed time, provider usa
  const [first,second]=footers()
  expect(first.c?.slice(1).map(n=>n.p?.text)).toEqual(['25 in · 20 out','0 USD'])
  expect(second.c?.slice(1).map(n=>n.p?.text)).toEqual(['512 tokens','GPT-5.5'])
+})
+
+test('a completed worker closes trailing tools with one footer-only reply before its report',()=>{
+ const detail=screenDetail('w_tools')
+ detail.tools.push({workerId:'w_tools',dispatchId:'d',label:'Run',state:'ok',t0:3,t1:4})
+ expect(workerChatBlocks(detail).at(-1)?.k).toBe('tool')
+ Object.assign(detail.worker,{status:'done',settledAt:5,summary:'Checked'})
+ detail.dispatches[0].status='done'
+ for(const surface of ['acp','omp'] as const){
+  const [message,tool,closing,report]=workerChatBlocks(detail,false,surface).slice(2)
+  expect(message.c?.map(n=>n.k)).toEqual(['md'])
+  expect(tool.k).toBe('tool')
+  expect(closing.p).toMatchObject({role:'omp.assistant',chatPart:'reply'})
+  expect(closing.c?.map(n=>n.p?.role)).toEqual(['omp.turn.usage'])
+  expect(report.k).toBe('card')
+ }
+ detail.worker.settledAt=undefined
+ detail.worker.model=undefined
+ expect(workerChatBlocks(detail).at(-2)?.c).toMatchObject([{p:{role:'omp.turn.usage'},c:[]}])
+ detail.worker.settledAt=5
+ detail.transcript.push({...detail.transcript[0],id:2,text:'Finished',createdAt:5})
+ const blocks=workerChatBlocks(detail)
+ expect(blocks.at(-2)?.c?.map(n=>n.k)).toEqual(['md','row'])
 })
 
 test('worker replies omit the footer while streaming or when no timing, usage or model is available',()=>{

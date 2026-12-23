@@ -270,6 +270,7 @@ type Transfer={mime:string;bytes:Uint8Array;expect?:{image:ImageBlob;chip:MediaC
 
 /** Turns dropped or pasted media paths into native composer image attachments through synthetic OSC 5522 paste events. */
 export class ComposerMediaDrop{
+ nativeMedia=false
  private readonly tag=b64('orchdrop'+crypto.randomUUID().replaceAll('-',''))
  readonly localRead=CLIPBOARD_OSC+'type=read:pw='+this.tag
  private held:string[]=[]
@@ -300,6 +301,10 @@ export class ComposerMediaDrop{
    let mime=''
    try{mime=Buffer.from(attrs.mime??'','base64').toString().split(';')[0].trim().toLowerCase()}catch{}
    const text=TEXT_MIMES.has(mime)
+   if(this.nativeMedia&&(!text||end<0||this.held.length>0&&!this.text[mime])){
+    this.passthrough=true
+    return this.release()+frame
+   }
    if(!this.held.length&&!text)return frame
    this.held.push(frame)
    if(text&&end>=0){
@@ -317,24 +322,21 @@ export class ComposerMediaDrop{
    const opts={cwd:this.host.cwd()}
    const uri=text['text/uri-list'],plain=text['text/plain']
    const targets=uri?uriListTargets(Buffer.concat(uri).toString('utf8'),opts):plain?dropTargets(Buffer.concat(plain).toString('utf8'),opts):undefined
-   if(!targets)return held+frame
-   this.enqueue(targets)
-   return frame
+   return this.enqueue(targets)?frame:held+frame
   }
   this.passthrough=false
   return this.release()+frame
  }
 
  paste(text:string){
-  const targets=dropTargets(text,{cwd:this.host.cwd()})
-  if(!targets)return false
-  this.enqueue(targets)
-  return true
+  return this.enqueue(dropTargets(text,{cwd:this.host.cwd()}))
  }
 
- private enqueue(targets:DropTarget[]){
+ private enqueue(targets:DropTarget[]|undefined){
+  if(!targets||this.nativeMedia&&targets.some(target=>target.kind!=='image'))return false
   this.queue.push(...targets)
   void this.run()
+  return true
  }
 
  private async run(){

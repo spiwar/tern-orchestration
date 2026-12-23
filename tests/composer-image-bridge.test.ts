@@ -108,6 +108,190 @@ test('native ACP pictures annotate in place and replay a mixed suffix with the o
  expect(reset.some(op=>op[0]==='del'&&op[1]===card.id)).toBe(false)
 })
 
+test('removing the first identical image keeps surviving revision keys and thumbnail controls',()=>{
+ const {input,frame,add}=setup()
+ const bytes=png(2,2)
+ const cards=[0,1,2].map(key=>{
+  input(transfer(bytes))
+  return add(key)
+ })
+ const [first,second,last]=cards
+ const remove=host({ev:'action',id:first.c[1].c[1].id,act:'remove'})
+ expect(input(remove)).toBe(host({sf:'acp',ev:'action',id:first.id,act:'remove'}))
+ const update=ops(frame(['del',first.id],['set',second.id,{name:'Image 1'}],['set',last.id,{name:'Image 2'}]))
+ expect(update.filter(([op])=>op==='del'||op==='add')).toEqual([['del',first.id]])
+ expect(input(change(first.c[0].id,png(8,8)))).toBe('')
+ const wire=input(change(second.c[0].id,png(3,4)))
+ expect(wire).toContain(bytes.toString('base64'))
+ expect(wire.endsWith([last,second].map(card=>host({sf:'acp',ev:'action',id:card.id,act:'remove'})).join(''))).toBe(true)
+})
+
+test('a simultaneous deletion and paste match revision keys even when node IDs are opaque',()=>{
+ const {input,frame}=setup()
+ const [first,second,next]=[2,10,15].map((key,i)=>({...pill(key),id:chips+'.slot'+i}))
+ const add=(node:ReturnType<typeof pill>)=>['add',node.id,chips,null,node]
+ const a=png(1,2),b=png(3,4),c=png(5,6)
+ input(transfer(a)+transfer(b))
+ const initial=ops(frame(['set',chips,{hidden:false}],add(second),add(first)))
+ const thumb=initial.find(op=>op[1]===second.id)[4].c[0]
+ expect(thumb.p.blob).toBe(sha(b))
+ input(host({sf:'acp',ev:'action',id:first.id,act:'remove'})+transfer(c))
+ const update=ops(frame(['del',first.id],add(next)))
+ expect(update.find(op=>op[1]===next.id)[4].c[0].p.blob).toBe(sha(c))
+ expect(input(change(thumb.id,png(4,3)))).toContain(c.toString('base64'))
+})
+
+test('annotation rebinds the edited image and following attachments to new revision keys',()=>{
+ const {input,frame}=setup()
+ const [prefix,first,last]=[2,7,12].map(nativeChip)
+ const before=png(3,4),edited=png(9,10),tail=png(5,6)
+ const add=(node:ReturnType<typeof nativeChip>)=>['add',node.id,chips,null,node]
+ input(transfer(before)+transfer(png(4,5))+transfer(tail))
+ frame(['set',chips,{hidden:false}],add(prefix),add(first),add(last))
+ const wire=input(change(first.c[0].id,edited))
+ expect(wire).not.toContain(before.toString('base64'))
+ expect(wire).toContain(tail.toString('base64'))
+ const [replacement,next]=[19,21].map(nativeChip)
+ const update=ops(frame(['del',last.id],['del',first.id],add(next),add(replacement)))
+ for(const card of [replacement,next])expect(update.find(op=>op[1]===card.id)[4].c[0].p.actions.click).toBe('annotate')
+ const again=input(change(prefix.c[0].id,png(7,8)))
+ expect(again).toContain(edited.toString('base64'))
+ expect(again.indexOf(tail.toString('base64'))).toBeGreaterThan(again.indexOf(edited.toString('base64')))
+ expect(again.endsWith([next,replacement,prefix].map(card=>host({sf:'acp',ev:'action',id:card.p.end,act:'click'})).join(''))).toBe(true)
+})
+
+test('stable keys preserve a replay rendered before the original chip is detached',()=>{
+ const bridge=new ComposerImageBridge(()=>{},()=>{})
+ bridge.stableKeys=true
+ bridge.annotate=true
+ const original=nativeChip(0),replacement=nativeChip(1)
+ const sync=(...cards:ReturnType<typeof nativeChip>[])=>{
+  const nodes:Parameters<typeof bridge.sync>[0]=[[chips,{parent:'dock',k:'row',props:{role:'omp.composer.chips'}}]]
+  for(const card of cards){
+   nodes.push([card.id,{parent:chips,k:card.k,props:card.p}])
+   for(const child of card.c)nodes.push([child.id,{parent:card.id,k:child.k,props:child.p}])
+  }
+  bridge.sync(nodes,[])
+ }
+ bridge.capture('type=read:status=DATA:mime=aW1hZ2UvcG5n;'+png(1,2).toString('base64'))
+ bridge.capture('type=read:status=DONE')
+ bridge.addedNode(original)
+ sync(original)
+ const edit={data:png(3,4).toString('base64'),mime:'image/png',w:3,h:4}
+ expect(bridge.event(original.c[0].id,'change','',edit,false)).toContain(edit.data)
+ bridge.addedNode(replacement)
+ sync(original,replacement)
+ sync(replacement)
+ expect(bridge.blob(sha(png(3,4)))).toBeDefined()
+ expect(bridge.event(replacement.c[0].id,'change','',edit,false)).toContain(replacement.p.end)
+})
+
+test('annotation waits for every replacement and every original to retire before replaying again',()=>{
+ const {input,frame,injected}=setup(['annotate','picker-tap'])
+ const [first,last,replacement,tail]=[0,1,2,3].map(nativeChip)
+ const add=(card:ReturnType<typeof nativeChip>)=>['add',card.id,chips,null,card]
+ const next=png(5,6),edit=png(7,8)
+ input(transfer(png(1,2))+transfer(next))
+ frame(['set',chips,{hidden:false}],add(first),add(last))
+ expect(input(change(first.c[0].id,png(3,4)))).toContain(next.toString('base64'))
+ const blocked=(card:ReturnType<typeof nativeChip>)=>expect(input(change(card.c[0].id,edit))).toBe('')
+ blocked(first)
+ frame(add(replacement))
+ blocked(last)
+ frame(add(tail))
+ blocked(replacement)
+ frame(['del',last.id])
+ blocked(first)
+ blocked(tail)
+ expect(injected.join('')).not.toContain(sha(edit))
+ frame(['del',first.id])
+ const wire=input(change(replacement.c[0].id,edit))
+ expect(wire).toContain(edit.toString('base64'))
+ expect(wire).toContain(next.toString('base64'))
+ expect(wire.match(/status=OK:pw=/g)).toHaveLength(2)
+})
+
+test('contiguous replay without picker-tap retains the edited image when the original key disappears',()=>{
+ const {input,frame}=setup(['annotate'])
+ const original=nativeChip(0),replacement=nativeChip(1)
+ input(transfer(png(1,2)))
+ frame(['set',chips,{hidden:false}],['add',original.id,chips,null,original])
+ expect(input(change(original.c[0].id,png(3,4)))).toContain(original.p.end)
+ frame(['add',replacement.id,chips,null,replacement])
+ expect(input(change(original.c[0].id,png(5,6)))).toBe('')
+ frame(['del',original.id],['set',replacement.id,{head:'#1'}])
+ const wire=input(change(replacement.c[0].id,png(7,8)))
+ expect(wire).toContain(replacement.p.end)
+ expect(wire.match(/status=OK:pw=/g)).toHaveLength(1)
+})
+
+test('a positional replay unlocks the original after the temporary tail disappears',()=>{
+ const {input,add,frame}=setup()
+ input(transfer(png(1,2)))
+ const original=add()
+ const edit=change(original.c[0].id,png(3,4))
+ expect(input(edit)).toContain(original.id)
+ expect(add(1)).toEqual(pill(1))
+ frame(['del',pill(1).id])
+ expect(input(edit)).toContain(original.id)
+})
+
+test('a positional replay can settle in one native picture update',()=>{
+ const {input,frame}=setup()
+ const original=nativeChip(0),picture=original.c[0].id
+ input(transfer(png(1,2)))
+ frame(['set',chips,{hidden:false}],['add',original.id,chips,null,original])
+ const edited=png(3,4)
+ expect(input(change(picture,edited))).toContain(original.p.end)
+ frame(['set',original.id,{head:'#1'}])
+ expect(input(change(picture,png(5,6)))).toBe('')
+ frame(['set',picture,{blob:sha(edited)}])
+ expect(input(change(picture,png(5,6)))).toContain(original.p.end)
+})
+
+test('retiring the originals cannot unlock an incomplete replacement suffix',()=>{
+ const {input,frame}=setup()
+ const [prefix,first,last,replacement,tail]=[0,1,2,3,4].map(nativeChip)
+ const add=(card:ReturnType<typeof nativeChip>)=>['add',card.id,chips,null,card]
+ const edited=png(7,8),next=png(5,6)
+ input(transfer(png(1,2))+transfer(png(3,4))+transfer(next))
+ frame(['set',chips,{hidden:false}],add(prefix),add(first),add(last))
+ expect(input(change(first.c[0].id,edited))).toContain(next.toString('base64'))
+ frame(add(replacement))
+ frame(['del',last.id],['del',first.id])
+ const edit=change(prefix.c[0].id,png(9,10))
+ expect(input(edit)).toBe('')
+ frame(add(tail))
+ const wire=input(edit)
+ expect(wire).toContain(edited.toString('base64'))
+ expect(wire).toContain(next.toString('base64'))
+ expect(wire.match(/status=OK:pw=/g)).toHaveLength(3)
+})
+
+test('native audio, video and PDF pills retain their controls and bound image replay to a safe suffix',()=>{
+ const {input,frame}=setup()
+ const first=nativeChip(3),last=nativeChip(31)
+ const media=['audio','video','pdf'].map((kind,i)=>{
+  const {id,p}=pill(8+i,['audio/mpeg','video/mp4','application/pdf'][i])
+  return {id,k:'attachment',p:{...p,kind,role:'omp.composer.chip',path:join(tmpdir(),['tone.mp3','clip.mp4','paper.pdf'][i])}}
+ })
+ const tail=png(6,7)
+ input(transfer(png(1,2))+transfer(tail))
+ const mounted=ops(frame(['set',chips,{hidden:false}],...[first,...media,last].map(node=>['add',node.id,chips,null,node])))
+ for(const file of media)expect(mounted.find(op=>op[1]===file.id)[4]).toEqual(file)
+ expect(input(change(first.c[0].id,png(4,5)))).toBe('')
+ expect(mounted.find(op=>op[1]===last.id)[4].c[0].p.actions.click).toBe('annotate')
+ for(const [i,file] of media.entries()){
+  const remove=host({sf:'acp',ev:'action',id:file.id,act:'remove'})
+  expect(input(remove)).toBe(remove)
+  const update=ops(frame(['del',file.id]))
+  expect(update.some(op=>op[1]===first.c[0].id&&op[2]?.actions?.click==='annotate')).toBe(i===media.length-1)
+ }
+ const wire=input(change(first.c[0].id,png(4,5)))
+ expect(wire).toContain(tail.toString('base64'))
+ for(const file of media)expect(wire).not.toContain(file.id)
+})
+
 test('native end clicks pass through and shift annotation eligibility when ACP deletes only the tail',()=>{
  const {input,frame}=setup()
  const first=nativeChip(0),last=nativeChip(1)

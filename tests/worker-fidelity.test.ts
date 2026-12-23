@@ -110,6 +110,14 @@ test('huge replacements, additions and individual lines have bounded previews',(
  expect(workerDiff({path:'big',newText:'a'.repeat(200000)}).truncated).toBe(true)
 })
 
+test('omp worker change totals include lines beyond the diff preview',()=>{
+ const {view,tool}=setup()
+ const tools=[tool(1,'Write',{kind:'write',diffs:[{path:'1.ts',newText:'line\n'.repeat(1500)}]})]
+ const write=workerChatBlocks({...view(),tools},false,'omp').find(n=>n.k==='tool')!
+ expect(write.p).toMatchObject({at:10,took:5,access:'write',meta:['+1500']})
+ expect(write.c?.find(n=>n.k==='diff')?.p?.truncated).toBe(true)
+})
+
 test('multiple files, replay and edit badges survive partial updates',()=>{
  const {send,blocks}=setup()
  const toolCallId='edit'
@@ -213,6 +221,24 @@ test('structured content, location-only search, and updated snapshots render the
  expect(view().tools[3].truncated).toBeUndefined()
 })
 
+test('only the live worker reply streams until another event, report or finish',()=>{
+ const {view,tool,entry,dispatch}=setup()
+ const data={...view(),tools:[tool(2)],transcript:[entry('message',10,'Earlier'),entry('message',30,'Latest')]}
+ for(const surface of ['acp','omp'] as const){
+  const replies=(snapshot:typeof data)=>workerChatBlocks(snapshot,false,surface)
+   .filter(n=>n.p?.chatPart==='reply').flatMap(n=>n.c?.filter(c=>c.k==='md')??[])
+  const [earlier,latest]=replies(data)
+  expect(earlier.p?.stream).toBeUndefined()
+  expect(latest.p).toMatchObject({text:'Latest',stream:true,cwd:data.worker.cwd})
+  for(const patch of [{tools:[...data.tools,tool(4)]},{dispatches:[{...dispatch,reported:true}]},
+   {dispatches:[{...dispatch,status:'done' as const,finishedAt:40}]}]){
+   const settled=replies({...data,...patch})[1]
+   expect(settled.id).toBe(latest.id)
+   expect(settled.p?.stream).toBeUndefined()
+  }
+ }
+})
+
 test('live thoughts freeze at the next tool, message, report or interrupted finish and retain identity',()=>{
  const {view,tool,entry,dispatch}=setup()
  const data={...view(),transcript:[entry('thought',10)]}
@@ -222,6 +248,7 @@ test('live thoughts freeze at the next tool, message, report or interrupted fini
  expect(live.some(n=>n.k==='spinner')).toBe(true)
  expect(live.some(n=>n.k==='elapsed'&&n.p?.format==='short')).toBe(true)
  expect(thought.p?.took).toBeUndefined()
+ expect(thought.c?.[0].p?.stream).toBe(true)
  for(const patch of [{tools:[tool(2)]},{transcript:[...data.transcript,entry('message',20)]},
   {transcript:[...data.transcript,entry('report',20)]},{dispatches:[{...dispatch,status:'stopped' as const,finishedAt:20}]}]){
   const nodes=flatten(workerChatBlocks({...data,...patch}))

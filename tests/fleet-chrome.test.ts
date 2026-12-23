@@ -286,6 +286,21 @@ test('Quiet cards use the newest available slots before grouping earlier done an
  expect(shared.card?.c[1].p.text).toBe('Task 46, Task 45, Task 44 +44')
 })
 
+test('Provider cards share quiet slots and the newest 50 Done rows with workers',()=>{
+ const workers=Array.from({length:50},(_,i)=>({...worker('w'+i,'done'),createdAt:i}))
+ const providers=['First','Last'].map(name=>({id:'orch.acp.'+name,name,status:'stopped' as const,createdAt:48.5,summary:'Finished',model:'Example'}))
+ const quiet=doneGroup(workers,null,2,providers)
+ expect(quiet.individual.map(w=>w.id)).toEqual(['w49'])
+ expect(quiet.groupedProviders).toEqual(new Set(['orch.acp.First']))
+ const mixed=doneGroup([worker(),...workers],doneRef,48,providers)
+ const rows=mixed.detail!.c[1].c
+ expect(rows.slice(0,4).map((r:any)=>r.p.ref)).toEqual(['w49','orch.acp.Last','orch.acp.First','w48'])
+ expect(rows[2].c.slice(2).map((n:any)=>n.p.text)).toEqual(['Finished','Example'])
+ expect(rows[2].p.actions.click).toBe('tray.open=orch.acp.First')
+ expect(rows[49].p.actions.click).toBe('tray.open=w2')
+ expect(rows[50].p.text).toBe('+2 earlier')
+})
+
 test('Retry requires confirmation and current dispatch, receipts and Tape respect read-only',async()=>{
  const w={...worker('w_123','failed'),retryDispatchId:'d'}
  let readOnly=false

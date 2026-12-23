@@ -3,7 +3,7 @@ import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {pathToFileURL} from 'node:url'
-import {dropTargets,encodePng,pasteEvent,pasteReply,peaksOf,prepareMedia,sniffImage,uriListTargets,waveformPng} from '../src/composer-media-drop'
+import {ComposerMediaDrop,dropTargets,encodePng,pasteEvent,pasteReply,peaksOf,prepareMedia,sniffImage,uriListTargets,waveformPng} from '../src/composer-media-drop'
 import {embedManifest,extractManifest,mediaTool,runMediaTool,type MediaManifest} from '../src/media-attachments'
 import {parseImageDimensions} from '../src/read-image-preview'
 
@@ -22,6 +22,35 @@ function fixture(){
  return {home:dir,media,files}
 }
 const quote=(path:string)=>"'"+path.replaceAll("'","'\\''")+"'"
+
+test('native attachments preserve audio, video, PDF and mixed transfers while image-only drops still attach',()=>{
+ const {media,files}=fixture()
+ const pdf=join(media,'paper.pdf')
+ writeFileSync(pdf,'pdf')
+ const drop=new ComposerMediaDrop({writeChild(){},expect(){},toast(){},gateway:()=>true,cwd:()=>media})
+ const passthrough=(wire:string)=>{
+  const result=[...wire.matchAll(/\x1b\]5522;(.+?)\x1b\\/g)].map(([frame,body])=>drop.host5522(body,frame)).join('')
+  return result===wire
+ }
+ const reply=(mime:string,text:string)=>passthrough(pasteReply(mime,Buffer.from(text),'r1'))
+ try{
+  for(const native of [false,true]){
+   drop.nativeMedia=native
+   for(const paths of [[files.mp3],[files.mp4],[files.png,files.mp3,files.mp4],[pdf],[pdf,files.png],[files.png]]){
+    const text=paths.map(quote).join(' ')+' '
+    const pass=paths.includes(pdf)||native&&paths.some(path=>path!==files.png)
+    expect(drop.paste(text)).toBe(!pass)
+    expect(reply('text/plain',text)).toBe(pass)
+    expect(reply('text/uri-list',paths.map(path=>pathToFileURL(path).href).join('\r\n'))).toBe(pass)
+   }
+   drop.reset()
+  }
+  const image=pasteReply('text/plain',Buffer.from(quote(files.png)))
+  const audio=pasteReply('audio/mpeg',Buffer.from('audio'))
+  const mixed=image.slice(0,image.lastIndexOf('\x1b]5522;'))+audio.slice(audio.indexOf('\x1b]5522;',1))
+  expect(passthrough(mixed)).toBe(true)
+ }finally{drop.reset()}
+})
 
 function wav(seconds=0.2,rate=8000){
  const samples=Math.floor(seconds*rate),data=Buffer.alloc(samples*2)

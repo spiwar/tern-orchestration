@@ -5,7 +5,7 @@ const ST='\x1b\\'
 const PREFIX='orch.composer.image.'
 const MAX_ENCODED=4*Math.ceil(MAX_BLOB_BYTES/3)
 type Node={id:string;k:string;p?:Record<string,any>;c?:Node[]}
-type Pill={id:string;parent:string;props:Record<string,any>}
+type Pill={id:string;key:string;parent:string;props:Record<string,any>}
 type DockEntry=[string,{parent:string;k:string;props:Record<string,any>}]
 export type MediaChip={kind:'image'|'video'|'audio';name:string;meta:string}
 type Attachment={pill:Pill;image?:ImageBlob;media?:MediaChip;editable:boolean}
@@ -13,10 +13,19 @@ type LegacySlot=Attachment&{native:false;thumb:string}
 type NativeSlot=Attachment&{native:true;pictureId?:string;sizeId?:string;sizeText?:string;endId?:string}
 type Slot=LegacySlot|NativeSlot
 type Paste={mime:string;parts:Buffer[];size:number}
+type Replay={size:number;originals:Set<string>;images:ImageBlob[];replacements:Map<string,ImageBlob>}
 const annotateProps={title:'Annotate',actions:{click:'annotate'}}
 
 function isChip(k:string,role?:string){
  return k==='attachment'||k==='card'&&role==='omp.composer.chip'
+}
+
+function chipKey(id:string,props:Record<string,any>):string{
+ return /^a\d+$/.test(props.key)?props.key:id.match(/(?:^|\.)(a\d+)$/)?.[1]??id
+}
+
+function isMedia({props}:Pill){
+ return props.kind==='audio'||props.kind==='video'||props.kind==='pdf'
 }
 
 function decode(data:string){
@@ -86,10 +95,12 @@ export class ComposerImageBridge{
  readonly localRead=CLIPBOARD_OSC+'type=read:pw='+this.tag
  private transfer?:Paste
  private pending:{mime:string;image?:ImageBlob;media?:MediaChip}[]=[]
+ private replay?:Replay
  private slots:Slot[]=[]
  private added=new Map<string,Node>()
  private serial=0
- private removed?:number
+ private removed?:string
+ stableKeys=false
  annotate=false
  enabled=true
 
@@ -148,6 +159,21 @@ export class ComposerImageBridge{
   ops.push(['del',id],['add',id,parent,before,chip(slot)])
  }
 
+ private finishReplay(slots:Slot[],stable:boolean,ops:any[]){
+  const replay=this.replay
+  if(!replay)return
+  if(stable){
+   if(replay.replacements.size!==replay.images.length||slots.some(slot=>replay.originals.has(slot.pill.key)))return
+  }else{
+   if(slots.length!==replay.size)return
+   const updated=slots.some(slot=>replay.originals.has(slot.pill.key)&&(
+    this.added.has(slot.pill.id)||slot.native&&ops.some(([op,id,p])=>op==='set'&&id===slot.pictureId&&p?.blob)
+   ))
+   if(this.slots.length===slots.length&&!updated)return
+  }
+  this.replay=undefined
+ }
+
  sync(nodes:DockEntry[],ops:any[]){
   const previous=this.slots
   const chips=nodes.find(([,node])=>node.props.role==='omp.composer.chips')?.[0]
@@ -157,33 +183,38 @@ export class ComposerImageBridge{
    return
   }
   if(!previous.length&&!this.added.size&&!this.pending.length)return
-  const pills=nodes.flatMap(([id,node])=>node.parent===chips&&isChip(node.k,node.props.role)?[{id,parent:chips,props:node.props,native:node.k==='card'}]:[])
+  const pills=nodes.flatMap(([id,node])=>node.parent===chips&&isChip(node.k,node.props.role)?[{id,key:chipKey(id,node.props),parent:chips,props:node.props,native:node.k==='card'}]:[])
   if(ops.some(([op,id,p])=>op==='set'&&id===chips&&p?.hidden===true)){
    this.reset(pills.length?ops:undefined)
    return
   }
-  const position=(pill:Pill)=>Number(pill.id.match(/\.a(\d+)$/)?.[1])
-  pills.sort((a,b)=>position(a)-position(b))
-  const items=previous.map(({image,media})=>({image,media}))
-  // ACP indexes attachments by position. Removing the first of two identical pills only deletes a1.
-  if(pills.length<previous.length){
-   const removed=this.removed??previous.findIndex(s=>!pills.some(p=>p.id===s.pill.id))
-   if(removed>=0)items.splice(removed,previous.length-pills.length)
-   this.removed=undefined
-  }
+  pills.sort((a,b)=>Number(a.key.slice(1))-Number(b.key.slice(1)))
+  const byKey=new Map(previous.map(slot=>[slot.pill.key,slot]))
+  const stable=this.stableKeys||pills.some((pill,i)=>pill.key!=='a'+i||isMedia(pill))
+  const removed=previous.findIndex(slot=>slot.pill.key===this.removed)
+  const shrink=previous.length-pills.length
+  const shift=!stable&&removed>=0&&shrink>0
+  if(shift||!pills.some(pill=>pill.key===this.removed))this.removed=undefined
+  const replay=this.replay
   const slots:Slot[]=pills.map((pill,i)=>{
-   const old=previous[i]
+   const old=byKey.get(pill.key)
+   const source=isMedia(pill)?undefined:shift&&i>=removed?previous[i+shrink]:old
    const {name,mime,removable,kind,head,end}=pill.props
    const children=pill.native?nodes.filter(([,node])=>node.parent===pill.id):[]
    const picture=children.find(([,node])=>node.k==='image')
    const size=children.find(([,node])=>node.k==='text')
+   const replacement=replay?.images[replay.replacements.size]
    const matches=pill.native?kind==='image'||/^Image \d+$/.test(picture?.[1].props.alt)||/^#\d+$/.test(head)
-    :removable&&/^Image \d+$/.test(name)&&this.pending[0]?.mime===mime
-   let {image,media}=items[i]??{}
-   if(i>=items.length&&this.enabled&&matches&&this.pending.length){
-    ({image,media}=this.pending.shift()!)
-    if(image)this.stage(image)
+    :removable&&/^Image \d+$/.test(name)&&(replacement??this.pending[0])?.mime===mime
+   let image=source?.image,media=source?.media
+   if(!source&&this.enabled&&!isMedia(pill)&&matches){
+    if(replay&&replacement)replay.replacements.set(pill.key,replacement)
+    else if(this.pending.length){
+     ({image,media}=this.pending.shift()!)
+     if(image)this.stage(image)
+    }
    }
+   if(stable&&replay)image=replay.replacements.get(pill.key)??image
    if(pill.native){
     const endId=end??children.find(([,node])=>node.k==='icon'&&node.props.actions?.click)?.[0]
     return {pill,image,media,editable:false,native:true,pictureId:picture?.[0],sizeId:size?.[0],sizeText:size?.[1].props.text,endId}
@@ -191,9 +222,10 @@ export class ComposerImageBridge{
    const thumb=old&&!old.native&&old.image===image?old.thumb:PREFIX+(++this.serial)
    return {pill,image,media,thumb,editable:false,native:false}
   })
+  this.finishReplay(slots,stable,ops)
   let editable=this.annotate
   for(let i=slots.length-1;i>=0;i--){
-   const slot=slots[i],old=previous[i]
+   const slot=slots[i],old=byKey.get(slot.pill.key)
    editable=editable&&!!slot.image&&!slot.media&&(!slot.native||!!slot.endId)
    slot.editable=editable
    const node=this.added.get(slot.pill.id)
@@ -216,29 +248,30 @@ export class ComposerImageBridge{
   if(ev==='action'||ev==='act'){
    const index=this.slots.findIndex(s=>s.native?act==='click'&&s.endId===id:act==='remove'&&(s.thumb+'.remove'===id||s.pill.id===id))
    if(index>=0){
-    this.removed=index
+    this.removed=this.slots[index].pill.key
     if(ours)return remove(this.slots[index])
    }
   }
   if(ev!=='change')return ours||undefined
   const index=this.slots.findIndex(s=>(s.native?s.pictureId:s.thumb)===id)
   if(index<0)return ours||undefined
-  if(this.removed!==undefined||this.pending.length||this.transfer)return true
+  if(this.replay||this.removed!==undefined||this.pending.length||this.transfer)return true
   const slot=this.slots[index]
   if(!slot?.editable||!this.annotate||typeof value?.data!=='string'||!['image/png','image/jpeg'].includes(value.mime))return true
   const bytes=decode(value.data)
   const image=bytes&&imageBlob(bytes,value.mime)
   if(!image||image.width!==value.w||image.height!==value.h)return true
   slot.image=image
+  const suffix=this.slots.slice(index)
+  const images=suffix.map(s=>s.image!)
+  this.replay={size:this.slots.length,originals:new Set(suffix.map(s=>s.pill.key)),images,replacements:new Map()}
   this.stage(image)
   if(slot.native){
    const ops:any[]=[['set',id,{blob:image.id,w:image.width,h:image.height,...annotateProps}]]
    if(slot.sizeId)ops.push(['set',slot.sizeId,{text:dimensions(image).text}])
    this.inject(ops)
   }else this.inject([['set',id,thumbnail(image,slot.pill.props.name,true)],['set',id+'.dims',dimensions(image)]])
-  // ACP only appends. Paste the edited suffix before retiring its originals so intermediate renders never clear the draft.
-  const suffix=this.slots.slice(index)
-  return suffix.map(s=>paste(s.image!,this.tag)).join('')+suffix.reverse().map(remove).join('')
+  return images.map(image=>paste(image,this.tag)).join('')+suffix.reverse().map(remove).join('')
  }
 
  reset(ops?:any[]){
@@ -249,6 +282,7 @@ export class ComposerImageBridge{
   this.slots=[]
   this.added.clear()
   this.pending=[]
+  this.replay=undefined
   this.transfer=undefined
   this.removed=undefined
  }

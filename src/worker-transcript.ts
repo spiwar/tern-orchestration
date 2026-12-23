@@ -7,7 +7,7 @@ type Node={id:string;k:string;p?:Record<string,any>;c?:Node[]}
 type Item={time:number;key:string;tool?:ToolEvent;entry?:TranscriptEntry}
 const fold={collapsible:true,collapsed:true}
 const text=(id:string,value:string,role?:string):Node=>({id,k:'text',p:{text:value,role}})
-const md=(id:string,value:string,cwd?:string):Node=>({id,k:'md',p:{text:value,...(cwd?{cwd}:{})}})
+const md=(id:string,value:string,cwd?:string,stream=false):Node=>({id,k:'md',p:{text:value,...(cwd?{cwd}:{}),...(stream?{stream}:{})}})
 const read=(tool:ToolEvent)=>tool.kind==='read'||/^read(?:_file|\s+file)?(?:\s|$)/i.test(tool.label)
 const pathOf=(tool:ToolEvent)=>tool.locations?.[0]?.path??tool.files?.[0]??tool.target
 const lineNumber=(n:unknown)=>typeof n==='number'&&Number.isSafeInteger(n)&&n>0?n:undefined
@@ -106,9 +106,12 @@ function toolBody(key:string,e:ToolEvent,json:boolean):Node[]{
 
 function toolNode(key:string,e:ToolEvent,surface:'acp'|'omp',json:boolean):Node{
  const children=toolBody(key,e,json)
+ const counts={added:0,removed:0}
  const badges:{text:string;tone?:string}[]=[]
  for(const [i,diff] of (e.diffs??[]).entries()){
   const p=workerDiff(diff)
+  counts.added+=p.added
+  counts.removed+=p.removed
   children.push({id:key+'.diff.'+i,k:'diff',p})
   if(surface==='acp'){
    if(p.added)badges.push({text:'+'+p.added,tone:'success'})
@@ -119,7 +122,7 @@ function toolNode(key:string,e:ToolEvent,surface:'acp'|'omp',json:boolean):Node{
  if(e.truncated)badges.push({text:'Truncated · '+e.totalChars+' chars',tone:'warning'})
  const status={run:'running',ok:'done',err:'error',cancelled:'cancelled'}[e.state]
  return {id:key,k:'tool',p:{
-  ...workerToolProps(e,children,surface),exit:e.exitCode,status,...fold,
+  ...workerToolProps(e,counts),exit:e.exitCode,status,...fold,
   ...(badges.length?{badges}:{}),...(e.state==='cancelled'?{tone:'warning'}:{}),
   ...(e.state==='run'?{age:Math.max(0,Date.now()-e.t0),preview:'children'}:{took:Math.max(0,(e.t1??e.t0)-e.t0)}),
  },c:children}
@@ -138,7 +141,7 @@ function readGroup(items:Item[],json:boolean):Node{
 }
 
 function assistant(key:string,entry:TranscriptEntry,end?:number,live=false,cwd?:string):Node{
- const c:Node[]=[md(key+'.text',entry.text,cwd)]
+ const c:Node[]=[md(key+'.text',entry.text,cwd,live)]
  if(entry.kind==='message')return {id:key,k:'col',p:{role:'omp.assistant',chatPart:'reply'},c}
  const indicator:Node[] = live?[{id:key+'.live',k:'row',p:{role:'omp.thinking.live',chatPart:'thought'},c:[
   {id:key+'.spin',k:'spinner',p:{role:'omp.thinking.spin',style:'starburst'}},

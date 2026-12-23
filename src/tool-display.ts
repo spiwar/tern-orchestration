@@ -23,14 +23,14 @@ function inferToolTargetKind(verb:string|undefined,target:string){
 }
 const toolVerbPattern=/^(Read|Edit|Write|Open|Delete|Move|Copy|Bash|Ran|Run|Shell|Terminal|Execute|Grep|Glob|Rg|Search|List|LS)\s+(.+)$/
 const toolVerbFillers:Record<string,RegExp>={Read:/^(?:file|at)(?:\s+|$)/,Edit:/^file(?:\s+|$)/,Write:/^(?:file|to)(?:\s+|$)/,Run:/^command(?:\s+|$)/,Execute:/^command(?:\s+|$)/,Search:/^for(?:\s+|$)/,List:/^(?:files|directory|dir)(?:\s+|$)/}
-function splitToolHead(title?:string,target?:string,kind?:string,acp=true):ToolHead{
+function splitToolHead(title?:string,target?:string,kind?:string):ToolHead{
  const inferred=(verb:string|undefined,argument:string)=>{
   const targetKind=inferToolTargetKind(verb,argument)
   return targetKind==='text'?undefined:targetKind
  }
  if(target?.trim())return{title,target,targetKind:kind??inferred(title,target)}
  if(!title)return{title,target,targetKind:kind}
- const match=title.match(toolVerbPattern)??(acp&&title.match(/^(PowerShell|Exec|Eval|Patch|Apply|NotebookEdit|Find|Web Search)\s+(.+)$/i))
+ const match=title.match(toolVerbPattern)??title.match(/^(PowerShell|Exec|Eval|Patch|Apply|NotebookEdit|Find|Web Search)\s+(.+)$/i)
  if(!match)return{title,target,targetKind:kind}
  const [,verb,rest]=match
  let argument=rest.trim()
@@ -179,13 +179,10 @@ export function normalizeToolProps(source:Props,counts:Counts={added:0,removed:0
 export function normalizeToolHead(title?:string,target?:string,targetKind?:string){
  return normalizeToolProps({title,target,targetKind})
 }
-export function workerToolProps(event:ToolEvent,children:Node[],surface:'acp'|'omp'){
+export function workerToolProps(event:ToolEvent,counts:Counts){
  const {label,kind,target,cwd,t0}=event
  const meta=cwd?[cwd]:undefined
- const head=splitToolHead(label||'Tool',target&&!label.includes(target)?target:undefined,undefined,surface==='acp')
- if(surface==='omp')return {...head,name:kind,meta}
- const counts={added:0,removed:0}
- for(const child of children)if(child.k==='diff')addCounts(counts,diffCounts(child.p??{}))
+ const head=splitToolHead(label||'Tool',target&&!label.includes(target)?target:undefined)
  const name=icon(kind)
  const props=normalizeToolProps({name,title:head.title,target:target||head.target,meta,at:t0},counts)
  props.name??=kind
