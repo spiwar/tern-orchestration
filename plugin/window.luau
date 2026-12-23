@@ -11,7 +11,10 @@ local stream_ready = false
 local stopped = false
 local booted = false
 local backoff = 200
-local window_key = ""
+local window_key
+local function valid_window_key(key)
+	return type(key) == "string" and (key == "" or string.find(key, "%S")) and not string.find(key, "^@coordinator:")
+end
 local focus_epoch = 0
 local function find_bun()
 	local configured = tern.getenv("TERN_ORCH_BUN")
@@ -715,21 +718,21 @@ local function remember_target(cx)
 	if info and not focused_panel and cx.hosts:current().kind == "local" then panel_target = last_focused_pane end
 	return pane, info
 end
-local function local_panels(cx)
-	local panels = {}
-	for _, pane in ipairs(cx.session:panes()) do
-		if pane.block == panel_kind then table.insert(panels, pane.pane) end
-	end
-	if #panels == 0 then return panels end
+local function local_host_panes(cx)
 	for _, host in ipairs(cx.hosts:list()) do
-		if host.kind == "local" then
-			for i = #panels, 1, -1 do
-				if not table.find(host.panes, panels[i]) then table.remove(panels, i) end
-			end
-			return panels
-		end
+		if host.kind == "local" then return host.panes end
 	end
 	return {}
+end
+local function local_panels(cx)
+	local panels, owned = {}, nil
+	for _, pane in ipairs(cx.session:panes()) do
+		if pane.block == panel_kind then
+			owned = owned or local_host_panes(cx)
+			if table.find(owned, pane.pane) then table.insert(panels, pane.pane) end
+		end
+	end
+	return panels
 end
 local function open_panel(cx)
 	if cx.hosts:current().kind ~= "local" then
@@ -1192,6 +1195,7 @@ local function card_actions(entry, binding)
 	return actions
 end
 local function widget_card_layout(focused, include_all_attached)
+	if not window_key then return {}, {} end
 	if widget_detail and focused == widget_detail.pane then
 		local meta = {}
 		for i, row in ipairs(widget_detail.rows) do
@@ -1315,6 +1319,7 @@ local function icon_paint_css(spec)
 end
 local last_worker_card_css
 sync_widget_card_css = function(focused)
+	if window_key == nil then return end
 	local scope = '.kit-popover.wgc[data-widget="tern-orchestration/worker"]'
 	local first_page = not widget_detail and widget_page == 1
 	local rows, meta = widget_card_layout(first_page and "" or focused, first_page)
@@ -1534,6 +1539,7 @@ local function show_details(entry, scope, data, cx)
 	refresh_widget_ui()
 end
 local function go_to(b, scope, cx, pane, key, owner)
+	if not valid_window_key(key) then cx:toast("info", "Coordinator pane is no longer available"); return end
 	local function focus(next_cx)
 		if not focus_unchanged(scope, next_cx) then return end
 		if not owner and bindings[pane] then
@@ -1997,13 +2003,20 @@ local function sync_chat_pins(cx)
 end
 local function passage_selection(cx)
 	local pane = cx.session:focused()
-	local ok, sel = pcall(function() return cx.session:selection(pane) end)
+	local ok, sel = pcall(function() return cx.session:selection(pane, {max_chars = 64000}) end)
+	if ok and sel and sel.chars_clipped then
+		cx:toast("info", "Selection too long to send", "Select up to 64,000 characters and try again.")
+		return
+	end
 	if not ok or not sel or not string.find(sel.text, "%S") then
 		cx:toast("info", "Highlight text in a chat first")
 		return
 	end
 	local source = sel.source
-	return {quote = sel.text, surface = source and source.surface, ranges = pin_ranges(source and source.ranges)}
+	local ranges = pin_ranges(source and source.ranges)
+	local partial = source and ((source.more or 0) > 0 or (source.ranges and #source.ranges > #ranges))
+	return {quote = sel.text, surface = source and source.surface, ranges = ranges,
+		pinNotice = partial and "Full text sent. Only the first " .. #ranges .. " ranges are pinned." or nil}
 end
 local function send_passage(cx, passage, peer)
 	if not passage then return end
@@ -2055,14 +2068,14 @@ local function send_passage(cx, passage, peer)
 							pin.look, pin.tone, pin.badge = "underline", "info", "↗ " .. concise(name, 26)
 							pin.title = concise(instruction or pin.quote, 180)
 							apply_pin(next_cx, pane, pin)
-							next_cx:toast("success", "Sent selection to " .. name)
+							next_cx:toast("success", "Sent selection to " .. name, passage.pinNotice)
 						else
 							pin.kind, pin.id = "worker", "wpin:" .. receipt.worker_id
 							pin.workerId, pin.workerName = receipt.worker_id, receipt.name or receipt.agent
 							pin.instruction = instruction
 							stamp_worker(next_cx, pane, pin)
 							sync_chat_pins(next_cx)
-							next_cx:toast("success", "Delegated selection to " .. pin.workerName)
+							next_cx:toast("success", "Delegated selection to " .. pin.workerName, passage.pinNotice)
 						end
 					end, handoff_headers(scope))
 				end)
@@ -2253,15 +2266,63 @@ tern.on("annotation", function(ev, cx)
 	pin_actions(cx, ev.pane, pin, focus_scope(cx))
 	return true
 end)
-local sync_pane_icons_css
+local adoptions = {}
+local function cancel_adoption(pane)
+	local claim = adoptions[pane]
+	if claim and claim.timer then claim.timer:cancel() end
+	adoptions[pane] = nil
+end
+local function reset_adoptions()
+	for pane in pairs(adoptions) do cancel_adoption(pane) end
+end
+local function adopt_pane(cx, pane, info, owned, delay)
+	local binding = bindings[pane]
+	if stopped or not stream_ready or adoptions[pane] or not info or info.exited or not binding
+		or binding.windowKey == window_key or not valid_window_key(binding.windowKey) or not valid_window_key(window_key) then return owned end
+	owned = owned or local_host_panes(cx)
+	if not table.find(owned, info.pane) then return owned end
+	local claim = {binding = binding}
+	adoptions[pane] = claim
+	local function complete(result)
+		if adoptions[pane] ~= claim then return end
+		if result then
+			local status = result.status
+			if status >= 400 and status < 500 and status ~= 408 and status ~= 429 then return end
+			local data = broker_result(result)
+			if data and type(data.ok) == "boolean" then return end
+		end
+		delay = delay or 250
+		claim.timer = tern.timer(delay, function(next_cx)
+			if adoptions[pane] ~= claim then return end
+			adoptions[pane] = nil
+			if stopped or not stream_ready or not next_cx or not same_binding(binding, bindings[pane]) then return end
+			adopt_pane(next_cx, pane, next_cx.session:pane(tonumber(pane)), nil, math.min(delay * 2, 4000))
+		end)
+	end
+	local b = read_broker()
+	if b then
+		post_event("pane_adopted", {
+			pane = pane, coordinatorId = binding.id, generation = binding.generation, previousWindowKey = binding.windowKey,
+		}, b, complete)
+	else
+		complete(nil)
+	end
+	return owned
+end
+local sync_panes
 local function update_snapshot(x, cx)
 	local old = bindings
 	bindings = {}
 	for _, binding in ipairs(x.bindings or {}) do bindings[pane_key(binding.pane)] = binding end
 	if x.type == "snapshot" then
+		reset_adoptions()
 		stream_ready = true
 		pending_wakes, validating = {}, {}
 		for _, wake in ipairs(x.wakes or {}) do queue_wake(wake) end
+	else
+		for pane, claim in pairs(adoptions) do
+			if not same_binding(claim.binding, bindings[pane]) then cancel_adoption(pane) end
+		end
 	end
 	for pane in pairs(pending_wakes) do
 		local current, previous = bindings[pane], old[pane]
@@ -2278,7 +2339,7 @@ local function update_snapshot(x, cx)
 	local lookup = agent_lookup(cx)
 	set_widget(x, cx, lookup)
 	sync_chat_pins(cx)
-	if sync_pane_icons_css then sync_pane_icons_css(cx, lookup) end
+	sync_panes(cx, lookup, x.type == "status_snapshot" and old or nil)
 	notify_workers(x, cx)
 	refresh_panels(cx)
 end
@@ -2383,6 +2444,7 @@ local function connect()
 	end}, function(_, cx)
 		if stopped then return end
 		stream_ready = false
+		reset_adoptions()
 		focus_epoch += 1
 		refresh_panels(cx)
 		if received then backoff = 200 end
@@ -2451,19 +2513,25 @@ local function update_pane_icon(cx, key, info, lookup)
 	pane_icons[key] = spec
 	return true
 end
-sync_pane_icons_css = function(cx, lookup)
+sync_panes = function(cx, lookup, previous)
 	if not cx or stopped then return end
 	sync_program_icons(cx)
 	local ok, panes = pcall(function() return cx.session:panes() end)
 	if not ok or type(panes) ~= "table" then return end
 	lookup = lookup or agent_lookup(cx)
-	local seen, changed = {}, false
+	local seen, changed, owned = {}, false, nil
 	for _, p in ipairs(panes) do
 		if type(p) == "table" and p.pane then
 			local key = pane_key(p.pane)
 			seen[key] = true
+			if not previous or not same_binding(previous[key], bindings[key]) then
+				owned = adopt_pane(cx, key, p, owned)
+			end
 			if update_pane_icon(cx, key, p, lookup) then changed = true end
 		end
+	end
+	for key in pairs(adoptions) do
+		if not seen[key] then cancel_adoption(key) end
 	end
 	for key in pairs(pane_sources) do
 		if not seen[key] and update_pane_icon(cx, key, nil) then changed = true end
@@ -2472,12 +2540,14 @@ sync_pane_icons_css = function(cx, lookup)
 end
 local function boot(cx)
 	if booted or stopped or not cx then return end
+	local ok, key = pcall(function() return cx:window_key() end)
+	if not ok or not valid_window_key(key) then return end
+	window_key = key
 	booted = true
 	remember_target(cx)
+	sync_widget_card_css(last_focused_pane)
 	ensure_mcp_registered(cx)
-	sync_pane_icons_css(cx)
-	local ok, key = pcall(function() return cx:window_key() end)
-	if ok and key then window_key = key end
+	sync_panes(cx)
 	backoff = 200
 	tern.timer(backoff, connect)
 end
@@ -2499,8 +2569,12 @@ end)
 local function sync_event_pane(ev, cx)
 	local info = cx.session:pane(ev.pane)
 	if update_pane_icon(cx, pane_key(ev.pane), info, agent_lookup(cx)) then render_pane_icons() end
+	return info
 end
-tern.on("pane_created", sync_event_pane)
+tern.on("pane_created", function(ev, cx)
+	local info = sync_event_pane(ev, cx)
+	adopt_pane(cx, pane_key(ev.pane), info)
+end)
 tern.on("agent_state", function(ev, cx)
 	local pane = pane_key(ev.pane)
 	if (ev.new or ev.state) == "idle" then
@@ -2520,6 +2594,7 @@ pcall(tern.on, "notification_action", function(ev, cx)
 end)
 tern.on("pane_closed", function(ev, cx)
 	local pane = pane_key(ev.pane)
+	cancel_adoption(pane)
 	chat_pins[pane] = nil
 	widget_canvases[pane] = nil
 	widget_browsers[pane] = nil
@@ -2534,7 +2609,6 @@ tern.on("pane_closed", function(ev, cx)
 	if update_pane_icon(cx, pane, nil) then render_pane_icons() end
 	post_event("pane_closed", ev)
 end)
-sync_widget_card_css(last_focused_pane)
 local worker_panel_css = {[[
 .sf-main[data-surface="plugin.tern-orchestration.workers"] {
 	align-items: center !important;
@@ -2660,5 +2734,6 @@ tern.chrome.widget("worker", {
 })
 tern.on("unload", function(_, cx)
 	stopped = true
+	reset_adoptions()
 	for pane in pairs(chat_pins) do clear_pin(cx, tonumber(pane)) end
 end)

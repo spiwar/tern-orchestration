@@ -38,7 +38,7 @@ cx = {
 		end,
 	},
 	layout = {focus = function(_, pane) focused = pane end},
-	toast = function(_, _, text) toast = text end,
+	toast = function(self, _, text, detail) toast, self.detail = text, detail end,
 	pick = function(_, options)
 		menu = options.items
 		local want = type(choice) == "table" and table.remove(choice, 1) or choice
@@ -67,7 +67,7 @@ local replies = {
 	["/api/window/message"] = {message_id = "m", to_name = "Peer", to_pane = "2", to_coordinator_id = "peer"},
 	["/api/coordinators/validate"] = {ok = true},
 	["/api/widget/action"] = {ok = true},
-	["/window/event"] = {},
+	["/window/event"] = {ok = true},
 }
 local tern = {
 	command = function(c)
@@ -116,7 +116,7 @@ local passage = {text = "one\\ntwo", source = {surface = "chat", ranges = ranges
 async function run(script:string){
  const state=await LuauState.createAsync()
  try{
-  await state.loadstring([harness,plugin,setup,script].join('\n'),'window-pins',true)()
+  await state.loadstring([harness,plugin,'return (function()',setup,script,'end)()'].join('\n'),'window-pins',true)()
  }finally{state.destroy()}
 }
 
@@ -148,6 +148,200 @@ local function focus(id)
 	events.focus({pane = id}, cx)
 end
 `
+
+test('pane creation adopts only a live local pane and waits for a fresh binding before control or wake delivery',()=>run(paneHarness+`
+local foreign = table.clone(peer)
+foreign.windowKey = "source"
+local here = {kind = "local", panes = {1}}
+local remote = {kind = "remote", panes = {2}}
+cx.hosts.current = function() return remote end
+cx.hosts.list = function() return {remote, here} end
+local function created() events.pane_created({pane = 2}, cx) end
+local info = panes[2]
+panes[2] = nil
+handle({type = "status_snapshot", bindings = {me, foreign}}, cx)
+created()
+panes[2] = info
+created()
+here.panes, remote.panes = {1, 2}, {}
+info.exited = true
+created()
+assert(not requests["/window/event"])
+info.exited = false
+created()
+local request = requests["/window/event"]
+local body = request.body
+assert(request.method == "POST" and request.headers.authorization == "Bearer host")
+assert(body.kind == "pane_adopted" and body.windowKey == "win")
+assert(body.ev.pane == "2" and body.ev.coordinatorId == "peer" and body.ev.generation == 8 and body.ev.previousWindowKey == "source")
+focus(2)
+selection, choice = passage, "Default worker"
+commands.delegate_selection(cx)
+assert(toast == "Focus a session you control" and not requests["/api/window/delegate"])
+local asked
+agents = {{pane = 2, state = "idle"}}
+cx.agents.ask = function(_, pane, text) asked = {pane, text}; return true end
+tern.timer = function() return {cancel = noop} end
+local wake = {id = "approval", coordinatorId = "peer", generation = 8, pane = "2", text = "Review request"}
+handle({type = "wake_coordinator", wake = wake}, cx)
+try_flush("2", cx)
+assert(not asked)
+handle({type = "status_snapshot", bindings = {me, peer}}, cx)
+try_flush("2", cx)
+assert(asked[1] == 2 and asked[2] == wake.text and requests["/window/event"].body.kind == "wake_delivered")
+commands.delegate_selection(cx)
+assert(requests["/api/window/delegate"].headers["x-tern-generation"] == "8")
+`))
+
+test('snapshot adoption handles late bindings and reconnects without scanning hosts on focus or unchanged updates',()=>run(paneHarness+`
+local inventories = 0
+cx.hosts.list = function()
+	inventories += 1
+	return {{kind = "local", panes = {1, 2}}}
+end
+events.pane_created({pane = 2}, cx)
+assert(not requests["/window/event"] and inventories == 0)
+local foreign = table.clone(peer)
+foreign.windowKey, foreign.readOnly = "old", true
+local function update(kind)
+	handle({type = kind, bindings = {me, table.clone(foreign)}}, cx)
+end
+update("status_snapshot")
+local event = requests["/window/event"].body
+assert(event.kind == "pane_adopted" and event.ev.previousWindowKey == "old" and event.ev.generation == 8)
+requests["/window/event"] = nil
+focus(2)
+update("status_snapshot")
+assert(inventories == 1 and not requests["/window/event"])
+update("snapshot")
+assert(inventories == 2 and requests["/window/event"].body.ev.pane == "2")
+foreign.generation, foreign.windowKey = 9, "new"
+update("status_snapshot")
+assert(requests["/window/event"].body.ev.generation == 9 and requests["/window/event"].body.ev.previousWindowKey == "new")
+foreign.windowKey = "win"
+update("status_snapshot")
+selection, choice = passage, "Default worker"
+commands.delegate_selection(cx)
+assert(toast == "Focus a session you control" and not requests["/api/window/delegate"])
+panes[2] = nil
+events.pane_closed({pane = 2}, cx)
+foreign.windowKey = "elsewhere"
+update("snapshot")
+events.pane_created({pane = 2}, cx)
+assert(requests["/window/event"].body.kind == "pane_closed")
+`))
+
+test('the first window can adopt and navigate in either direction without inferring missing keys',()=>run(paneHarness+`
+cx.hosts.list = function() return {{kind = "local", panes = {1, 2}}} end
+local foreign = table.clone(peer)
+local function update(key)
+	foreign.windowKey = key
+	handle({type = "status_snapshot", bindings = {me, table.clone(foreign)}}, cx)
+end
+update(nil)
+update(false)
+update(" ")
+update("@coordinator:peer")
+assert(not requests["/window/event"])
+update("")
+local out = requests["/window/event"].body
+assert(out.kind == "pane_adopted" and out.windowKey == "win" and out.ev.previousWindowKey == "")
+local args
+tern.getenv = noop
+tern.process = {run = function(argv) args = argv end}
+go_to(read_broker(), focus_scope(cx), cx, "2", "", foreign)
+assert(args[2] == "focus" and args[3] == "2" and args[4] == "--window" and args[5] == "")
+assert(requests["/api/coordinators/validate"].body.windowKey == "")
+window_key, me.windowKey = "", ""
+cx.window_key = function() return "" end
+update("win")
+local back = requests["/window/event"].body
+assert(back.kind == "pane_adopted" and back.windowKey == "" and back.ev.previousWindowKey == "win")
+update("")
+go_to(read_broker(), focus_scope(cx), cx, "2", "", foreign)
+assert(focused == 2)
+`))
+
+const adoptionHarness=paneHarness+`
+local retries, claims, localPanes = {}, {}, {1, 2}
+cx.hosts.list = function() return {{kind = "local", panes = localPanes}} end
+tern.timer = function(delay, callback)
+	local timer = {delay = delay, fire = function() callback(cx) end, cancel = function(self) self.cancelled = true end}
+	table.insert(retries, timer)
+	return timer
+end
+local fetch = tern.fetch
+tern.fetch = function(path, options, callback)
+	if path == "/window/event" and options.body.kind == "pane_adopted" then
+		table.insert(claims, {stamp = options.body.ev, finish = callback})
+	else
+		fetch(path, options, callback)
+	end
+end
+local foreign = table.clone(peer)
+foreign.windowKey = ""
+local function update(kind)
+	handle({type = kind or "status_snapshot", bindings = {me, table.clone(foreign)}}, cx)
+end
+update()
+`
+
+test('transient adoption failures retry with capped backoff and a single claim per stamp',()=>run(adoptionHarness+`
+for i, delay in ipairs({250, 500, 1000, 2000, 4000, 4000}) do
+	events.pane_created({pane = 2}, cx)
+	assert(#claims == i and claims[i].stamp.previousWindowKey == "")
+	claims[i].finish({status = i == 1 and 0 or 503, body = ""})
+	update()
+	events.pane_created({pane = 2}, cx)
+	assert(#claims == i and #retries == i and retries[i].delay == delay)
+	retries[i].fire()
+end
+claims[7].finish({status = 200, body = {ok = true}})
+events.pane_created({pane = 2}, cx)
+update()
+assert(#claims == 7 and #retries == 6)
+`))
+
+test('retry requires a live pane on the local host and stops on removal or unload',()=>run(adoptionHarness+`
+claims[1].finish({status = 503})
+localPanes = {1}
+retries[1].fire()
+assert(#claims == 1)
+localPanes = {1, 2}
+events.pane_created({pane = 2}, cx)
+claims[2].finish({status = 0})
+panes[2].exited = true
+retries[2].fire()
+assert(#claims == 2)
+panes[2].exited = false
+events.pane_created({pane = 2}, cx)
+claims[3].finish({status = 503})
+events.pane_closed({pane = 2}, cx)
+retries[3].fire()
+assert(retries[3].cancelled and #claims == 3)
+events.pane_created({pane = 2}, cx)
+claims[4].finish({status = 503})
+events.unload(nil, cx)
+retries[4].fire()
+assert(retries[4].cancelled and #claims == 4)
+`))
+
+test('new stamps and reconnects invalidate delayed adoption callbacks and timers',()=>run(adoptionHarness+`
+claims[1].finish({status = 0})
+foreign.generation += 1
+update()
+retries[1].fire()
+assert(retries[1].cancelled and #claims == 2 and claims[2].stamp.generation == 9)
+update("snapshot")
+claims[2].finish({status = 503})
+assert(#claims == 3 and #retries == 1)
+claims[3].finish({status = 429})
+update("snapshot")
+retries[2].fire()
+assert(retries[2].cancelled and #claims == 4)
+claims[4].finish({status = 200, body = {ok = false}})
+assert(#retries == 2)
+`))
 
 test('known tab switches preserve the current worker group without style, surface or window scans',()=>run(paneHarness+`
 me.model, peer.model, peer.readOnly = "gpt-5", "claude-opus", true
@@ -404,6 +598,29 @@ commands.open_panel(cx)
 assert(toast == "Could not switch to the local host for Workers")
 `))
 
+test('clipped selections never start peer or worker sends',()=>run(`
+cx.session.selection = function(_, pane, opts)
+	assert(pane == 1 and opts.max_chars == 64000)
+	return {text = "partial", chars_clipped = true}
+end
+for _, command in ipairs({commands.delegate_selection, commands.peer_selection}) do
+	toast = nil
+	command(cx)
+	assert(toast == "Selection too long to send" and not next(requests) and not menu)
+end
+`))
+
+test('partial peer pins disclose omitted source ranges without shortening the quoted selection',()=>run(`
+selection = {text = string.rep("a", 8100) .. "\\ntail", source = {surface = "chat", ranges = {ranges[1], ranges[2]}, more = 3}}
+choice = "Peer"
+commands.peer_selection(cx)
+assert(requests["/api/window/message"].body.message == "> " .. string.rep("a", 8100) .. "\\n> tail")
+assert(#notes["ppin:m"].ranges == 2 and cx.detail == "Full text sent. Only the first 2 ranges are pinned.")
+selection.source.more = nil
+commands.peer_selection(cx)
+assert(not cx.detail)
+`))
+
 test('selection requires text and control, delegates with bounded ranges, and updates changed worker badges only',()=>run(`
 commands.delegate_selection(cx)
 assert(toast == "Highlight text in a chat first")
@@ -418,6 +635,7 @@ local request = requests["/api/window/delegate"]
 assert(request.headers["x-tern-generation"] == "7" and request.headers["x-tern-pane"] == "1")
 assert(request.body.agent == "agent" and request.body.model == "gpt-6.3-astra" and request.body.effort == "high")
 assert(request.body.task == "Review the highlighted passage.\\n\\n> one\\n> two")
+assert(cx.detail == "Full text sent. Only the first 16 ranges are pinned.")
 local id = "wpin:w"
 local note = notes[id]
 assert(#note.ranges == 16 and not note.ranges[1].text and note.surface == "chat")

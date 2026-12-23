@@ -530,7 +530,13 @@ export class Broker implements RuntimeHooks{
    return this.stream(this.winSubs,windowKey,()=>({type:'snapshot',...widgetSnapshot(this),wakes:this.windowWakes(windowKey)}))
   }
   if(p==='/window/event'&&req.method==='POST'){
-   const binding=this.sessions.current(req,true),x=await body(req)
+   const x=await body(req)
+   if(x?.kind==='pane_adopted'){
+    if(caller.role!=='host')throw new RequestError('pane adoption requires the host token',403)
+    this.requireWindow(req)
+    return json({ok:this.sessions.adopt(x.ev??{},x.windowKey)})
+   }
+   const binding=this.sessions.current(req,true)
    if(binding&&x.kind!=='wake_delivered'&&x.kind!=='wake_failed')throw new RequestError('window event requires the window client',403)
    return json({ok:this.windowEvent(x,binding)})
   }
@@ -658,7 +664,7 @@ export class Broker implements RuntimeHooks{
   if(binding||ev.coordinatorId!==undefined||ev.generation!==undefined){
    const current=pane?this.coordinators.current(pane):undefined
    if(!current||current.readOnly||current.id!==ev.coordinatorId||current.generation!==ev.generation||
-    (binding&&current.generation!==binding.generation)||(x.windowKey!==undefined&&x.windowKey!==current.windowKey))return false
+    (binding&&current.generation!==binding.generation)||(x.windowKey!==current.windowKey&&!(x.windowKey===undefined&&binding?.provider==='omp')))return false
    let changed=false
    for(const id of ids)if(typeof id==='string'&&this.store.acknowledgeWake(id,status,pane,current.windowKey,current.id))changed=true
    if(changed)this.notifyStatus()

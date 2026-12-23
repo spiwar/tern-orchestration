@@ -471,6 +471,41 @@ test('native session switches isolate tools and queued receipts',async()=>{
  expect(broker.coordinators.current(pane)).toBeUndefined()
 })
 
+test('moving an omp pane keeps its pending receipt and uses the destination on reconnect and fork',async()=>{
+ const {broker,dir}=await setup()
+ const pane='moved',connection='same-launch'
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:pane,TERN_WINDOW_KEY:'first',TERN_ORCH_TSP_WRAPPED:'1',TERN_ORCH_CONNECTION:connection})
+ let file=join(dir,'original.jsonl')
+ const mock=mockPi(dir,{getSessionFile:()=>file,getSessionId:()=>'unused'})
+ mock.context.isIdle=()=>false
+ mock.start()
+ await eventually(()=>broker.ompSubs.get(pane)?.size)
+ const original=broker.coordinators.current(pane)!
+ const {worker_id,dispatch_id}=(await mock.call('delegate_task',{task:'Inspect'})).details
+ broker.reportDone(worker_id,dispatch_id,{outcome:'done',subject:'Done',summary:'Ready'})
+ const response=await broker.fetch(new Request('http://localhost/window/event',{
+  method:'POST',headers:{authorization:`Bearer ${broker.hostToken}`,'content-type':'application/json'},
+  body:JSON.stringify({kind:'pane_adopted',windowKey:'second',ev:{
+   pane,coordinatorId:original.id,generation:original.generation,previousWindowKey:original.windowKey,
+  }}),
+ }))
+ expect(response.ok).toBe(true)
+ const connected=Promise.withResolvers<void>()
+ const tray=new TraySession({pane,connection,windowKey:'first',provider:'omp'},async()=>({url:broker.url,token:broker.token}),
+  ()=>dir,()=>{},event=>{if(event.binding?.windowKey==='second')connected.resolve()},connected.reject)
+ cleanups.push(()=>tray.close(false))
+ tray.start()
+ await connected.promise
+ mock.context.isIdle=()=>true
+ const receipt=await eventually(()=>mock.messages[0])
+ expect(receipt.message.details.wake.coordinatorId).toBe(original.id)
+ await eventually(()=>broker.store.pendingWakesForCoordinator(original.id).length===0)
+ file=join(dir,'fork.jsonl')
+ mock.handlers.get('session_fork')!({},mock.context)
+ await eventually(()=>broker.coordinators.current(pane)?.sessionId===file)
+ expect(broker.coordinators.current(pane)?.windowKey).toBe('second')
+ expect(mock.messages).toHaveLength(1)
+})
 test('native subagents sharing a wrapped pane cannot replace the parent coordinator',async()=>{
  const {broker,dir}=await setup()
  const pane='parent'

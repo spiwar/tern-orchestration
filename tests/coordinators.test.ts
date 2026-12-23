@@ -239,6 +239,20 @@ for(const sessionId of [first.sessionId,'']){
  })
 }
 
+test('adopting a viewer never claims a vacant controller lease',()=>{
+ const {s,coordinators}=setup()
+ const owner=coordinators.attach(first),view=coordinators.attach(second)
+ const worker=s.createWorker({...first,coordinatorId:owner.id,task:'owned'})
+ expect(coordinators.detach(owner)).toBe(true)
+ const stamp={pane:view.pane,previousWindowKey:view.windowKey,coordinatorId:view.id,generation:view.generation}
+ expect(coordinators.adopt(stamp,'destination')).toEqual(view)
+ expect(coordinators.current(view.pane)).toEqual({...view,windowKey:'destination',readOnly:true})
+ expect(()=>coordinators.assertOwner(view)).toThrow('read-only')
+ expect(coordinators.byId(owner.id)?.connection).toBe('')
+ expect(s.worker(worker.id)?.windowKey).toBe(`@coordinator:${owner.id}`)
+ expect(coordinators.adopt(stamp,'other')).toBeUndefined()
+})
+
 test('ephemeral leases compute live worker and wake routes without bulk DB pane rewrites',()=>{
  dir=mkdtempSync(join(tmpdir(),'orch-ephemeral-route-'))
  const path=join(dir,'orch.sqlite')
@@ -256,8 +270,11 @@ test('ephemeral leases compute live worker and wake routes without bulk DB pane 
  expect(s.pendingWakes(first.windowKey)).toMatchObject([{id:wake.id,pane:first.pane,windowKey:first.windowKey}])
  expect(s.pendingWakesForPane(first.pane)).toMatchObject([{id:wake.id,pane:first.pane,windowKey:first.windowKey}])
 
- const movedWindow=coordinators.attach({...first,windowKey:'window-moved'})
- expect(movedWindow.generation).toBe(owner.generation)
+ const stamp={pane:first.pane,coordinatorId:owner.id,generation:owner.generation,previousWindowKey:first.windowKey}
+ expect(coordinators.adopt(stamp,'window-moved')).toEqual(owner)
+ const movedWindow=coordinators.current(first.pane)!
+ expect(movedWindow).toEqual({...owner,windowKey:'window-moved'})
+ expect(coordinators.attach(first)).toEqual(movedWindow)
  expect(s.worker(worker.id)).toMatchObject({pane:first.pane,windowKey:'window-moved'})
  expect(s.pendingWakes(first.windowKey)).toEqual([])
  expect(s.pendingWakes('window-moved')).toMatchObject([{id:wake.id,pane:first.pane,windowKey:'window-moved'}])

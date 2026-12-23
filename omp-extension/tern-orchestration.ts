@@ -389,16 +389,18 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
     let binding:Binding|undefined=response.status===404?undefined:await json(response)
     if(response.status===404)await response.body?.cancel()
     const model=contextModel(ctx)
+    const currentWindow=binding?.windowKey??scope.window_key
     if(!matches(binding,sessionId)){
      if(!currentSession())throw new Error('Tern orchestration session changed')
      binding=await api('/api/coordinators/attach',{
-      pane,windowKey,connection,provider:'omp',sessionId,cwd:ctx.cwd??process.cwd(),
+      pane,windowKey:currentWindow,connection,provider:'omp',sessionId,cwd:ctx.cwd??process.cwd(),
       ...(model?{model}:{}),
       provisionalOnly:!!wrappedConnection&&!sessionId,
      },deadline,{broker})
      if(model&&!binding?.readOnly)lastReportedModel=model
     }
     if(!matches(binding,sessionId))throw new Error('Broker returned a different Tern orchestration session')
+    scope.window_key=binding.windowKey
     registration={broker,binding}
     if(model&&!binding.readOnly&&lastReportedModel!==model)reportModel(model,ctx)
     return registration
@@ -475,9 +477,13 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
      const binding=event.binding
      if(!matches(binding,sessionId))throw new Error('Broker stream changed Tern orchestration sessions')
      const previous=access?.binding
-     if(!previous||binding.generation!==previous.generation||binding.id!==previous.id||binding.readOnly!==previous.readOnly||binding.windowKey!==previous.windowKey){
+     const changed=!previous||binding.generation!==previous.generation||binding.id!==previous.id||binding.readOnly!==previous.readOnly
+     if(changed){
       pending.clear()
       unacknowledged.clear()
+     }
+     if(changed||binding.windowKey!==previous.windowKey){
+      scope.window_key=binding.windowKey
       access=registration={broker,binding}
      }
     }

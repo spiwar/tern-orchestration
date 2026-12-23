@@ -9,6 +9,10 @@ type SummaryRow={id:string;provider:string;sessionId:string|null;generation:numb
 
 const displacedView=2 as const
 
+function validWindowKey(key:string){
+ return key===''||(!key.startsWith(coordinatorAddressPrefix)&&key.trim()!=='')
+}
+
 function toBinding(coord:CoordinatorRow,lease?:LiveBinding):CoordinatorBinding{
  const address=coordinatorAddressPrefix+coord.id
  return {
@@ -33,7 +37,7 @@ export class Coordinators{
   const cwd=input.cwd?.includes('%')?workspaceDirectory(input.cwd)??input.cwd:input.cwd
   const model=input.model?.trim()||undefined
   const provider=input.provider.trim().toLowerCase(),sessionId=input.sessionId||undefined
-  if(!provider||!pane||!connection||pane.startsWith(coordinatorAddressPrefix)||windowKey.startsWith(coordinatorAddressPrefix))throw new Error('invalid coordinator attachment')
+  if(!provider||!pane||!connection||pane.startsWith(coordinatorAddressPrefix)||!validWindowKey(windowKey))throw new Error('invalid coordinator attachment')
   const db=this.store.db,leases=this.store.leases
   const existingConn=leases.connection(connection)
   if(existingConn){
@@ -85,12 +89,20 @@ export class Coordinators{
    leases.setBinding({...plan.other,generation:plan.otherDemotedGen!,readOnly:displacedView})
   }
   if(plan.replaceBinding){
-   leases.setBinding({coordinatorId:plan.id,pane,windowKey,connection,generation:plan.newGen,readOnly:plan.readOnly})
-  }else if(plan.same&&plan.same.windowKey!==windowKey){
-   leases.setBinding({...plan.same,windowKey})
+   const ownerWindow=previous?.connection===connection?previous.windowKey:windowKey
+   leases.setBinding({coordinatorId:plan.id,pane,windowKey:ownerWindow,connection,generation:plan.newGen,readOnly:plan.readOnly})
   }
   leases.nextGeneration=plan.nextGen
   return this.current(pane)!
+ }
+
+ adopt({pane,coordinatorId,generation,previousWindowKey}:{pane:string;coordinatorId:string;generation:number;previousWindowKey:string},windowKey:string){
+  if(!validWindowKey(previousWindowKey)||!validWindowKey(windowKey))throw new Error('invalid adoption window')
+  const leases=this.store.leases,lease=leases.bindingForPane(pane)
+  if(!lease||lease.coordinatorId!==coordinatorId||lease.generation!==generation||lease.windowKey!==previousWindowKey)return
+  const previous=this.current(pane)!
+  if(previousWindowKey!==windowKey)leases.setBinding({...lease,windowKey})
+  return previous
  }
 
  detach({pane,connection,generation}:Required<OwnerRequest>,retire=false):boolean{

@@ -92,6 +92,7 @@ export class TraySession{
    this.clear(old.sessionId!==binding.sessionId||old.id!==binding.id)
   }
   if(this.scope.signal.aborted)this.scope=new AbortController()
+  if(binding.windowKey!==this.route.windowKey)this.route={...this.route,windowKey:binding.windowKey}
   this.binding=binding
  }
 
@@ -142,7 +143,7 @@ export class TraySession{
   const sentModel=this.model
   const result=await fetch(`${endpoint.url}/api/coordinators/attach`,{
    method:'POST',headers:{...this.headers(endpoint,current),'content-type':'application/json'},
-   body:JSON.stringify({...this.route,sessionId,cwd:this.cwd(),...(sentMode?{mode:sentMode}:{}),...(sentModel?{model:sentModel}:{}),...(omp?{provisionalOnly:true}:{})}),signal:AbortSignal.timeout(2000)
+   body:JSON.stringify({...this.route,windowKey:current?.windowKey??this.route.windowKey,sessionId,cwd:this.cwd(),...(sentMode?{mode:sentMode}:{}),...(sentModel?{model:sentModel}:{}),...(omp?{provisionalOnly:true}:{})}),signal:AbortSignal.timeout(2000)
   })
   if(!result.ok)throw new Error(`coordinator attach failed (${result.status})`)
   const binding=await result.json() as CoordinatorBinding

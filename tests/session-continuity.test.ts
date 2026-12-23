@@ -27,20 +27,22 @@ afterEach(async()=>{
  }
 })
 
-async function start(){
+async function start(retention?:'warm'|'evicted'){
  dir??=mkdtempSync(join(tmpdir(),'orch-continuity-'))
  const settingsPath=join(dir,'settings.json'),turns=new Map<string,Turn[]>()
  writeFileSync(settingsPath,'{}')
- broker=new Broker({dataDir:dir,settingsPath,runtimeFactory:(worker,hooks)=>{
-  const history:Turn[]=[]
+ broker=new Broker({dataDir:dir,settingsPath,idleRuntimeMs:retention?0:undefined,runtimeFactory:(worker,hooks)=>{
+  const history:Turn[]=turns.get(worker.id)??[],releases:(()=>void)[]=[]
   turns.set(worker.id,history)
   return{
+   hasBackgroundWork:retention==='warm',
    start(dispatch,prompt){
     const {promise,resolve}=Promise.withResolvers<void>()
+    releases.push(resolve)
     history.push({worker,hooks,dispatch,prompt,release:resolve})
     return promise
    },
-   async stop(){for(const turn of history)turn.release()},
+   async stop(){for(const release of releases)release()},
   }
  }})
  await broker.start()
@@ -204,9 +206,10 @@ test('four Antigravity workers follow the conversation from A to B, not a fork o
  expect(ids((await snapshot(windowPath(b.windowKey))).wakes)).toEqual([newWake.id])
 },8000)
 
-test('a duplicate sees results without consuming wakes or controlling work until explicit takeover',async()=>{
- const turns=await start(),owner=await attach(launch('owner','origin'),'shared')
+test.each(['warm','evicted'] as const)('a duplicate sees results without consuming wakes or controlling work until explicit takeover (%s runtime)',async retention=>{
+ const turns=await start(retention),owner=await attach(launch('owner','origin'),'shared')
  const {worker_id}=await delegate(owner,'Prepare result')
+ const original=broker!.runtimes.get(worker_id)!
  await finish(turns.get(worker_id)![0],'Ready for the original controller')
  const [wake]:ScopedWake[]=(await snapshot(windowPath(owner.windowKey))).wakes
  const view=await attach(launch('viewer','destination'),'shared')
@@ -236,6 +239,7 @@ test('a duplicate sees results without consuming wakes or controlling work until
  expect((await snapshot(windowPath(owner.windowKey))).wakes).toEqual([])
  await ack(moved)
  expect((await snapshot(windowPath(view.windowKey))).wakes).toEqual([])
+ expect(broker!.runtimes.get(worker_id)===original).toBe(retention==='warm')
  expect(await tool(current,'send_to_worker',{worker_id,task:'Authorized follow-up'})).toMatchObject({delivery:'started'})
  expect(turns.get(worker_id)?.map(turn=>turn.dispatch.task)).toEqual(['Prepare result','Authorized follow-up'])
 })

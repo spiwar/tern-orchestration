@@ -27,6 +27,12 @@ function request(path:string,body?:unknown,headers:HeadersInit={}){
 function api(b:Broker,path:string,body?:unknown){
  return b.fetch(request('/api/coordinators/'+path,body,{authorization:`Bearer ${b.token}`,'content-type':'application/json'}))
 }
+function adoption({pane,id,generation,windowKey}:CoordinatorBinding,destination=duplicate.windowKey){
+ return {kind:'pane_adopted',windowKey:destination,ev:{pane,coordinatorId:id,generation,previousWindowKey:windowKey}}
+}
+function windowEvent(b:Broker,event:unknown,token:string=b.hostToken){
+ return b.fetch(request('/window/event',event,{authorization:`Bearer ${token}`}))
+}
 function actor(binding:CoordinatorBinding,stamp=true){
  const headers:Record<string,string>={'x-tern-pane':binding.pane,'x-tern-connection':binding.connection}
  if(stamp)headers['x-tern-generation']=String(binding.generation)
@@ -209,19 +215,117 @@ test('pane switch cancels pending mail and redrives only pending messages to a v
  expect(windowEvents.filter(e=>e.type==='wake_coordinator')).toEqual(redriven)
 })
 
-test('moving the same pane to a different window revokes the prior window delivery route',async()=>{
- const b=setup(),s=b.sessions,oldWindow=record(b.winSubs,launch.windowKey),newWindow=record(b.winSubs,duplicate.windowKey)
- const old=s.attach(launch),worker=b.store.createWorker({...launch,task:'moving',coordinatorId:old.id})
+test.each([[launch.windowKey,duplicate.windowKey],['',duplicate.windowKey],[launch.windowKey,'']])('moving a pane from "%s" to "%s" revokes the prior window delivery route',async(from,to)=>{
+ const b=setup(),s=b.sessions,oldWindow=record(b.winSubs,from),newWindow=record(b.winSubs,to)
+ const origin={...launch,windowKey:from}
+ const old=s.attach(origin),worker=b.store.createWorker({...origin,task:'moving',coordinatorId:old.id})
  const wake=b.queueWake(old.pane,'wake_coordinator','moving with worker',worker.id)
- const moved=s.attach({...launch,windowKey:duplicate.windowKey})
+ const dispatch=b.store.createDispatch({workerId:worker.id,task:worker.task})
+ const question=b.store.question({workerId:worker.id,dispatchId:dispatch.id,kind:'question',question:'Where?'})
+ newWindow.length=0
+ const event=adoption(old,to)
+ expect(await (await windowEvent(b,event)).json()).toEqual({ok:true})
+ const moved=b.coordinators.current(old.pane)!
+ expect(moved).toEqual({...old,windowKey:to})
+ expect(await (await windowEvent(b,event)).json()).toEqual({ok:false})
+ expect(await (await windowEvent(b,adoption(moved,to))).json()).toEqual({ok:true})
+ expect(await (await api(b,'attach',origin)).json()).toMatchObject(moved)
+ s.wake(wake)
  expect(oldWindow.filter(e=>e.type==='cancel_wake')).toMatchObject([{wake:{id:wake.id,generation:old.generation}}])
- expect(newWindow.filter(e=>e.type==='wake_coordinator')).toMatchObject([{wake:{id:wake.id,windowKey:moved.windowKey,generation:moved.generation}}])
+ expect(newWindow.filter(e=>e.type==='wake_coordinator')).toMatchObject([
+  {wake:{id:wake.id,windowKey:moved.windowKey,generation:moved.generation}},
+  {wake:{questionId:question.id,windowKey:moved.windowKey,generation:moved.generation}},
+ ])
+ expect(newWindow.find(e=>e.type==='status_snapshot')).toMatchObject({
+  workers:[{id:worker.id,pane:moved.pane,windowKey:moved.windowKey,waiting:true}],
+  bindings:[{id:moved.id,windowKey:moved.windowKey}],
+ })
  const lookup={pane:moved.pane,coordinatorId:moved.id,generation:moved.generation}
  expect(await (await api(b,'validate',{...lookup,windowKey:old.windowKey})).json()).toEqual({ok:false})
  expect(await (await api(b,'validate',{...lookup,windowKey:moved.windowKey})).json()).toEqual({ok:true})
+ const ack=(windowKey?:string)=>windowEvent(b,{kind:'wake_delivered',windowKey,ev:{...lookup,wake_ids:[wake.id]}})
+ expect(await (await ack(old.windowKey)).json()).toEqual({ok:false})
+ expect(await (await ack()).json()).toEqual({ok:false})
+ expect(await (await ack(moved.windowKey)).json()).toEqual({ok:true})
+ const inspect=(windowKey:string)=>b.fetch(request('/api/widget/action',{action:'inspect',workerId:worker.id,...lookup,windowKey},{authorization:`Bearer ${b.hostToken}`}))
+ expect((await inspect(old.windowKey)).status).toBe(409)
+ expect(await (await inspect(moved.windowKey)).json()).toMatchObject({ok:true,windowKey:moved.windowKey})
+ const fork=s.attach({...origin,sessionId:'fork'})
+ expect(fork.windowKey).toBe(moved.windowKey)
+ expect(b.store.workersForCoordinator(fork.id)).toEqual([])
+ expect(b.store.worker(worker.id)?.coordinatorId).toBe(old.id)
 })
 
-test('native mail waits for its direct stream and does not also go to the window',()=>{
+test('only a host with the live pane stamp can change window ownership',async()=>{
+ const b=setup(),owner=b.sessions.attach(launch),event=adoption(owner)
+ const events=record(b.winSubs,launch.windowKey)
+ expect((await windowEvent(b,event,b.token)).status).toBe(403)
+ expect((await b.fetch(request('/window/event',event,{authorization:`Bearer ${b.hostToken}`,'x-tern-connection':owner.connection}))).status).toBe(403)
+ for(const change of [{pane:'other'},{coordinatorId:'other'},{generation:owner.generation+1},{previousWindowKey:'other'}]){
+  expect(await (await windowEvent(b,{...event,ev:{...event.ev,...change}})).json()).toEqual({ok:false})
+ }
+ for(const windowKey of [undefined,null,1,' ','@coordinator:other']){
+  expect((await windowEvent(b,{...event,windowKey})).status).toBe(400)
+  expect((await windowEvent(b,{...event,ev:{...event.ev,previousWindowKey:windowKey}})).status).toBe(400)
+ }
+ expect((await windowEvent(b,{...event,ev:{...event.ev,generation:String(owner.generation)}})).status).toBe(400)
+ await windowEvent(b,{kind:'pane_closed',ev:{pane:owner.pane},windowKey:owner.windowKey})
+ expect(await (await api(b,'register',{...launch,windowKey:event.windowKey})).json()).toMatchObject(owner)
+ expect(events).toEqual([])
+ expect(b.coordinators.current(owner.pane)).toEqual(owner)
+})
+
+test('adoption updates a live tray stream and fences stale window subscriptions',async()=>{
+ const b=setup(),owner=b.sessions.attach(launch)
+ const subscribe=(windowKey:string)=>b.fetch(request(`/tray/stream?windowKey=${windowKey}`,undefined,{
+  authorization:`Bearer ${b.token}`,'x-tern-pane':owner.pane,'x-tern-connection':owner.connection,'x-tern-generation':String(owner.generation),
+ }))
+ const reader=(await subscribe(owner.windowKey)).body!.getReader()
+ const next=async()=>JSON.parse(new TextDecoder().decode((await reader.read()).value))
+ try{
+  expect(await next()).toMatchObject({type:'snapshot',binding:{windowKey:owner.windowKey}})
+  await windowEvent(b,adoption(owner))
+  expect(await next()).toMatchObject({type:'update',binding:{windowKey:duplicate.windowKey,generation:owner.generation}})
+  expect((await subscribe(owner.windowKey)).status).toBe(409)
+  const fresh=await subscribe(duplicate.windowKey)
+  expect(fresh.status).toBe(200)
+  await fresh.body?.cancel()
+ }finally{await reader.cancel()}
+})
+
+test('managed ACP tray reconnects from the launch window and switches sessions in the adopted window',async()=>{
+ const b=await setup().start(),owner=b.sessions.attach(launch)
+ const move=adoption(owner)
+ expect(await (await windowEvent(b,move)).json()).toEqual({ok:true})
+ let snapshot=Promise.withResolvers<CoordinatorBinding>()
+ const tray=new TraySession({...launch},async()=>({url:b.url,token:b.token}),()=>launch.cwd,()=>{},message=>{
+  if(message.type==='snapshot'&&message.binding)snapshot.resolve(message.binding)
+ },error=>snapshot.reject(error))
+ const writable=async(binding:CoordinatorBinding)=>{
+  expect(tray.readOnly).toBe(false)
+  const lookup={pane:launch.pane,coordinatorId:binding.id,generation:binding.generation}
+  expect(await (await api(b,'validate',{...lookup,windowKey:launch.windowKey})).json()).toEqual({ok:false})
+  expect(await (await api(b,'validate',{...lookup,windowKey:move.windowKey})).json()).toEqual({ok:true})
+  expect((await tray.request(`/api/panes/${launch.pane}/mode`,{mode:'auto'}))?.ok).toBe(true)
+  expect(b.coordinators.modeOf(binding.id)).toBe('auto')
+ }
+ try{
+  tray.switchTo(launch.sessionId)
+  tray.start()
+  const resumed=await snapshot.promise
+  expect(resumed).toEqual({...owner,windowKey:move.windowKey})
+  await writable(resumed)
+
+  snapshot=Promise.withResolvers<CoordinatorBinding>()
+  tray.switchTo('B')
+  const switched=await snapshot.promise
+  expect(switched).toMatchObject({pane:launch.pane,connection:launch.connection,sessionId:'B',windowKey:move.windowKey})
+  expect(switched.id).not.toBe(owner.id)
+  await writable(switched)
+ }finally{await tray.close(true)}
+})
+
+test('native mail waits for its direct stream and is not duplicated on adoption',async()=>{
  const b=setup(),s=b.sessions,windowEvents=record(b.winSubs,launch.windowKey),direct=record(b.ompSubs,launch.pane)
  const binding=s.attach({...launch,provider:'omp'})
  const worker=b.store.createWorker({...launch,task:'native worker',coordinatorId:binding.id})
@@ -231,10 +335,50 @@ test('native mail waits for its direct stream and does not also go to the window
  expect(s.stamped(initial).generation).toBe(binding.generation)
  s.wake(initial)
  const live=b.queueWake(binding.pane,'wake_coordinator','direct only',worker.id)
+ const headers=actor(binding).headers
+ headers.set('authorization',`Bearer ${b.token}`)
+ const native=await b.fetch(request(`/api/panes/${binding.pane}/native-agents`,{agents:[{id:'job',name:'Job',status:'running'}]},headers))
+ expect(native.status).toBe(200)
+ const destination=record(b.winSubs,duplicate.windowKey)
+ expect(await (await windowEvent(b,adoption(binding))).json()).toEqual({ok:true})
+ s.wake(live)
+ expect(direct.filter(e=>e.type==='cancel_wake')).toEqual([])
+ expect(destination.filter(e=>e.wake)).toEqual([])
+ expect(destination.find(e=>e.type==='status_snapshot')).toMatchObject({
+  workers:[{id:worker.id,windowKey:duplicate.windowKey},{native:true,name:'Job',windowKey:duplicate.windowKey}],
+ })
+ const ack=await b.fetch(request('/window/event',{kind:'wake_delivered',ev:{
+  wake_ids:[live.id],pane:binding.pane,coordinatorId:binding.id,generation:binding.generation,
+ }},headers))
+ expect(await ack.json()).toEqual({ok:true})
  expect(direct.filter(e=>e.type==='wake_coordinator')).toMatchObject([{wake:{id:live.id,generation:binding.generation},worker:{id:worker.id}}])
  expect(windowEvents.filter(e=>e.type==='wake_coordinator')).toEqual([])
  disconnect()
- expect(s.current(actor(binding),true)).toEqual(binding)
+ expect(s.current(actor(binding),true)).toEqual({...binding,windowKey:duplicate.windowKey})
+})
+
+test.each([duplicate.windowKey,''])('managed handoff launches in adopted window "%s" despite the launch environment',async destination=>{
+ const b=setup(),source=b.sessions.attach({...launch,cwd:dir})
+ b.opts.agentOverrides=[{id:'target',name:'Target',command:process.execPath,args:[],source:'custom',ready:true}]
+ await windowEvent(b,adoption(source,destination))
+ const launches:string[]=[]
+ for(const windowKey of [source.windowKey,destination]){
+  b.winSubs.set(windowKey,new Set([event=>{
+   if(event.type!=='launch_handoff')return
+   launches.push(windowKey)
+   const target=b.sessions.attach({...duplicate,windowKey,provider:'target',sessionId:'next',cwd:dir})
+   void b.fetch(request(`/api/handoffs/${event.requestId}/launched`,{
+    request_id:event.requestId,ok:true,target_pane:target.pane,window_key:windowKey,target_connection:target.connection,
+   },{authorization:`Bearer ${b.hostToken}`}))
+  }]))
+ }
+ const headers=actor(source).headers
+ headers.set('authorization',`Bearer ${b.token}`)
+ const response=await b.fetch(request('/api/handoff',{
+  pane:source.pane,window_key:source.windowKey,agent:'target',transcript:[{role:'user',text:'Continue'}],
+ },headers))
+ expect(await response.json()).toMatchObject({launched:true,target_pane:duplicate.pane})
+ expect(launches).toEqual([destination])
 })
 
 test('handoff waits on the launched pane, rejects unrelated launches, and cancels on shutdown',async()=>{

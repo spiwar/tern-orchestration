@@ -42,7 +42,7 @@ export class SessionRouter{
   }
   const binding=coordinators.attach(input)
   if(incumbent?.connection&&incumbent.pane!==binding.pane)this.changed(incumbent,coordinators.current(incumbent.pane))
-  const routeChanged=previous?.generation!==binding.generation||previous.windowKey!==binding.windowKey
+  const routeChanged=previous?.generation!==binding.generation
   if(routeChanged)this.changed(previous,binding)
   else if(previous?.cwd!==binding.cwd)this.b.emitTray(binding.pane)
   if(!binding.readOnly){
@@ -63,6 +63,22 @@ export class SessionRouter{
   if(routeChanged&&!binding.readOnly)this.redrive(binding)
   this.targets.get(binding.pane)?.(binding)
   return binding
+ }
+
+ adopt(ev:Record<string,unknown>,destination:unknown):boolean{
+  if(this.closed)throw new RouteError('broker stopped',409)
+  const windowKey=field(destination,'windowKey',true)
+  const previous=this.b.coordinators.adopt({
+   pane:field(ev.pane,'pane'),coordinatorId:field(ev.coordinatorId,'coordinatorId'),
+   generation:generation(ev.generation),previousWindowKey:field(ev.previousWindowKey,'previousWindowKey',true),
+  },windowKey)
+  if(!previous)return false
+  if(previous.windowKey===windowKey)return true
+  const windowMail=!previous.readOnly&&previous.provider!=='omp'
+  if(windowMail)this.cancelPending(previous)
+  this.b.emitTray(previous.pane)
+  if(windowMail)this.redrive({...previous,windowKey})
+  return true
  }
 
  transfer(sourceId:string,targetId:string,brief:boolean,workerIds?:readonly string[]):string[]{
@@ -270,12 +286,14 @@ export class SessionRouter{
   return true
  }
 
+ private cancelPending(previous:CoordinatorBinding){
+  for(const wake of this.b.store.pendingWakesForCoordinator(previous.id))this.cancel(previous,wake.id)
+  this.sent.delete(previous.generation)
+ }
+
  private changed(previous:CoordinatorBinding|undefined,next:CoordinatorBinding|undefined){
   const pane=(next??previous)!.pane
-  if(previous&&!previous.readOnly){
-   for(const wake of this.b.store.pendingWakesForCoordinator(previous.id))this.cancel(previous,wake.id)
-   this.sent.delete(previous.generation)
-  }
+  if(previous&&!previous.readOnly)this.cancelPending(previous)
   const stream=this.streams.get(pane)
   clearTimeout(stream?.timer)
   if(next){
