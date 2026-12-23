@@ -414,10 +414,22 @@ test('captures chronological TSP text and tools and substitutes a collapsed hand
  const frame=(s:number,ops:any[])=>JSON.parse(p.output(Buffer.from(apc('f',{sf:'acp',s,ops}))).toString().slice(8,-2)).ops
  const md=(id:string,text:string)=>({id,k:'md',p:{text}})
  const ops=frame(1,[
+  ['add','news','main',null,{id:'news',k:'card',p:{role:'omp.changelog'},c:[
+   {id:'group',k:'section',c:[md('items',packet.prompt)]}
+  ]}],
   ['add','answer','main',null,{...md('answer','Continuing now'),p:{text:'Continuing now',chatPart:'reply'}}],
   ['add','root','main','answer',{id:'root',k:'card',p:{chatPart:'prompt'},c:[md('prompt',packet.prompt)]}],
   ['add','tool','main',null,{id:'tool',k:'tool',p:{title:'Read',target:'example.ts',status:'failed'},c:[md('tool-output','Read failed')]}],
  ])
+ expect(ops).not.toContainEqual(['set','news',expect.objectContaining({hidden:true})])
+ const updates=frame(2,[
+  ['text','items','replace','Worker w_abc done: release notes'],
+  ['add','nested','answer',null,{id:'nested',k:'card',p:{role:'omp.changelog'},c:[md('body','Changes')]}],
+  ['add','late','main',null,{id:'late',k:'card',c:[md('late.body',packet.prompt)]}],
+  ['set','late',{role:'omp.changelog'}],
+ ])
+ expect(updates.some((op:any[])=>op[0]==='add'&&op[1].startsWith('orch.receipt.'))).toBe(false)
+ expect(updates).not.toContainEqual(['set','late',expect.objectContaining({hidden:true})])
  expect(ops).toContainEqual(['set','root',{hidden:true,chatPart:'notice'}])
  const card=ops.find((op:any[])=>op[0]==='add'&&op[1]==='orch.handoff.root')?.[4]
  expect(card.c[0].p.text).toBe('Implement the follow-up')

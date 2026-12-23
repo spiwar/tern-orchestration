@@ -408,6 +408,75 @@ test('standard background inventory pins listed work but ignores ordinary foregr
  }finally{await runtime.stop()}
 })
 
+test('Claude detached commands survive the turn and idle inventory until a terminal exit without a code',async()=>{
+ const {runtime,start,update}=protocolRuntime('claude')
+ try{
+  await start([
+   {sessionUpdate:'tool_call',toolCallId:'s',title:'Bash',kind:'execute',status:'in_progress',rawInput:{command:'bun dev'},
+    _meta:{claudeCode:{toolName:'Bash'},terminal_info:{terminal_id:'s'}}},
+   {sessionUpdate:'tool_call_update',toolCallId:'s',status:'completed',_meta:{terminal_output:{terminal_id:'s',data:'started\n'}}},
+  ])
+  await update('root','state_update',{state:'idle',background:[]})
+  expect(runtime.hasBackgroundWork).toBe(true)
+  expect(runtime.activeTools()).toEqual([])
+  await update('root','tool_call_update',{toolCallId:'s',_meta:{terminal_output:{data:'ready'}}})
+  expect(runtime.jobs).toMatchObject([{id:'s',command:'bun dev',status:'running',output:'started\nready'}])
+  await update('root','tool_call_update',{toolCallId:'s',_meta:{terminal_exit:{terminal_id:'s',exit_code:null,signal:null}}})
+  await update('root','tool_call_update',{toolCallId:'s',status:'completed',_meta:{terminal_output:{data:'\nclosed'}}})
+  expect(runtime.hasBackgroundWork).toBe(false)
+  expect(runtime.jobs[0]).toMatchObject({status:'done',output:'started\nready\nclosed'})
+  expect(runtime.jobs[0].exitCode).toBeUndefined()
+  expect(runtime.jobs[0].endedAt).toBeDefined()
+ }finally{await runtime.stop()}
+})
+
+test('Claude preserves an open terminal across foreground tool churn until exit',async()=>{
+ const {runtime,start,update}=protocolRuntime('claude')
+ try{
+  await start([
+   {sessionUpdate:'tool_call',toolCallId:'server',kind:'execute',status:'in_progress',startedAt:1000,
+    rawInput:{command:'bun dev',cwd:'/app'},_meta:{claudeCode:{toolName:'Bash'},terminal_info:{terminal_id:'server'}}},
+   {sessionUpdate:'tool_call_update',toolCallId:'server',_meta:{terminal_output:{terminal_id:'server',data:'ready\n'}}},
+   ...Array.from({length:65},(_,i)=>({sessionUpdate:'tool_call',toolCallId:`read-${i}`,kind:'read',status:'completed'})),
+  ])
+  expect(runtime.jobs).toEqual([])
+  await update('root','tool_call_update',{toolCallId:'server',status:'completed'})
+  expect(runtime.hasBackgroundWork).toBe(true)
+  expect(runtime.jobs).toMatchObject([{id:'server',status:'running',command:'bun dev',cwd:'/app',startedAt:1000,output:'ready\n'}])
+  await update('root','tool_call_update',{toolCallId:'server',endedAt:4500,_meta:{terminal_exit:{terminal_id:'server',exit_code:0}}})
+  expect(runtime.hasBackgroundWork).toBe(false)
+  expect(runtime.jobs).toMatchObject([{status:'done',exitCode:0,startedAt:1000,endedAt:4500,command:'bun dev',output:'ready\n'}])
+ }finally{await runtime.stop()}
+})
+
+test('Claude recognizes detached shell aliases but not read and search commands',async()=>{
+ const {runtime,start}=protocolRuntime('claude')
+ const names=['PowerShell','Shell','local_shell','run_shell_command','run_command','exec_command']
+ try{
+  await start([...names,'read','search'].map(id=>({
+   sessionUpdate:'tool_call',toolCallId:id,kind:names.includes(id)?'execute':id,status:'completed',
+   _meta:{tool_name:names.includes(id)?id:'exec_command',terminal_info:{terminal_id:id}},
+  })))
+  expect(runtime.jobs.map(job=>job.id).sort()).toEqual([...names].sort())
+ }finally{await runtime.stop()}
+})
+test('Claude Monitor can acquire a terminal after completion and exit with a failure',async()=>{
+ const {runtime,start,update}=protocolRuntime('claude')
+ try{
+  await start([{sessionUpdate:'tool_call',toolCallId:'m',title:'Monitor',kind:'other',status:'completed',
+   rawInput:{command:'tail -f build.log'},_meta:{claudeCode:{toolName:'Monitor'}}}])
+  expect(runtime.hasBackgroundWork).toBe(false)
+  expect(runtime.jobs).toEqual([])
+  await update('root','tool_call_update',{toolCallId:'m',_meta:{terminal_info:{terminal_id:'m'}}})
+  expect(runtime.hasBackgroundWork).toBe(true)
+  expect(runtime.jobs).toMatchObject([{id:'m',status:'running',command:'tail -f build.log'}])
+  await update('root','state_update',{background:[{type:'tool_call',toolCallId:'m'}]})
+  await update('root','tool_call_update',{toolCallId:'m',_meta:{terminal_exit:{exit_code:2}}})
+  expect(runtime.hasBackgroundWork).toBe(false)
+  expect(runtime.jobs).toMatchObject([{status:'failed',exitCode:2}])
+ }finally{await runtime.stop()}
+})
+
 test('Codex child states and AIR task lifecycle clear independently of tool results and progress patches',async()=>{
  const {runtime,start,update}=protocolRuntime()
  const collab=(status:string)=>({senderThreadId:'root',receiverThreadIds:['child'],agentsStates:{child:{status}}})

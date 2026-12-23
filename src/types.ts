@@ -1,3 +1,5 @@
+import type {BackgroundJob} from './background-jobs'
+
 export type WidgetKind = 'html' | 'chart' | 'table' | 'stats' | 'carousel' | 'doc' | 'media' | 'view'
 export type WidgetPlacement = 'inline' | 'side' | 'auto'
 export interface WidgetRecord {
@@ -45,6 +47,7 @@ export interface WorkerRecord{supportsImages?:boolean;id:string;name:string;wind
 export type DispatchUsage={tokens?:number;inputTokens?:number;outputTokens?:number;cost?:number;currency?:string}
 export interface DispatchRecord{images?:WorkerImage[];id:string;workerId:string;task:string;status:'running'|'done'|'failed'|'stopped';createdAt:number;finishedAt?:number;followUpOf?:string;clientRequestId?:string;reported:boolean;usage?:DispatchUsage}
 export type ToolDetails={
+ changes?:{added:number;removed:number}
  truncated?:boolean
  totalChars?:number
  rawOutput?:unknown
@@ -71,7 +74,7 @@ export interface WorkerView{planRequest?:PlanRequest;worker:WorkerRecord&{pendin
 export interface WakeRecord{id:string;windowKey:string;pane:string;workerId?:string;coordinatorId?:string;kind:string;text:string;status:'pending'|'delivered'|'cancelled';createdAt:number;deliveredAt?:number}
 export interface ReportDoneInput{outcome:WorkerOutcome;subject:string;summary:string;files_modified?:string[];report_path?:string;annotations?:import('./annotations').AnnotationInput[]}
 export interface DelegateInput{task:string;pane?:string;cwd?:string;agent?:string;model?:string;effort?:string;mode?:PermissionMode;isolation?:'worktree'|'current';client_request_id?:string;name?:string;window_key?:string;quiet_grace_ms?:number}
-export interface TrayWorkerSnapshot{pendingSteer?:PendingSteer;supportsImages?:boolean;jobs?:import('./background-jobs').BackgroundJob[];waiting?:boolean;retryDispatchId?:string|null;id:string;name:string;agent:string;status:WorkerStatus;elapsedMs:number;createdAt?:number;activityAt?:number;toolCount:number;doing?:string;model?:string;effort?:string;mode?:string;tokens?:number;contextPct?:number;stats?:string;error?:string;task:string;summary?:string;output?:string;filesModified:string[];events:ToolEvent[];planDone?:number;queuedCount?:number}
+export interface TrayWorkerSnapshot{pendingSteer?:PendingSteer;supportsImages?:boolean;jobs?:BackgroundJob[];waiting?:boolean;retryDispatchId?:string|null;dispatchId?:string;id:string;name:string;agent:string;status:WorkerStatus;elapsedMs:number;createdAt?:number;startedAt?:number;activityAt?:number;toolCount:number;doing?:string;model?:string;effort?:string;mode?:string;tokens?:number;contextPct?:number;cost?:number;stats?:string;error?:string;task:string;summary?:string;output?:string;filesModified:string[];events:ToolEvent[];planDone?:number;queuedCount?:number}
 export interface HandoffToolSummary{label:string;state?:'run'|'ok'|'err';target?:string;output?:string}
 export interface HandoffTurn{role:'user'|'assistant';text:string;tools?:HandoffToolSummary[]}
 export interface HandoffInput{agent:string;model?:string;effort?:string;mode?:PermissionMode;placement?:'tab'|'split';brief?:string;next_step?:string;transfer_workers?:boolean;pane?:string;window_key?:string;cwd?:string;source_agent?:string;transcript?:HandoffTurn[];client_request_id?:string}

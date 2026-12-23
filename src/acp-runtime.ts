@@ -107,13 +107,15 @@ export class AcpWorkerRuntime{
  private readonly children=new Set<string>()
  private readonly activeChildren=new Set<string>()
  private readonly asyncTasks=new Map<string,Set<string>>()
- private readonly jobTracker=new BackgroundJobs()
+ private readonly jobTracker:BackgroundJobs
  get jobs(){return this.jobTracker.snapshot()}
  private readonly backgroundInventory=new Map<string,Set<string>>()
  private readonly codexChildren=new Set<string>()
  private readonly agyCommands=new Set<string>()
  private readonly agyBackground=new Set<string>()
- constructor(public worker:WorkerRecord,private hooks:RuntimeHooks,private opts:RuntimeStartOptions){}
+ constructor(public worker:WorkerRecord,private hooks:RuntimeHooks,private opts:RuntimeStartOptions){
+  this.jobTracker=new BackgroundJobs(this.profile.backgroundDialect==='claude')
+ }
  private get profile(){return providerProfile(this.worker.agent||'codex')}
  private get strictOptions(){return this.profile.strictOptions}
  private get prompting(){return this.promptsInFlight>0}
@@ -124,7 +126,7 @@ export class AcpWorkerRuntime{
  }
  get hasBackgroundWork(){
   return !!this.client&&!this.client.closed&&(this.activeChildren.size>0||this.asyncTasks.size>0||this.backgroundInventory.size>0
-   ||this.codexChildren.size>0||this.agyBackground.size>0)
+   ||this.codexChildren.size>0||this.agyBackground.size>0||this.jobTracker.hasDetached)
  }
  activeTools(){return Array.from(this.runningTools,([id,label])=>({id,label}))}
  waitForToolBoundary(toolIds:Iterable<string>,signal?:AbortSignal):Promise<'settled'|'aborted'>{
@@ -482,7 +484,8 @@ export class AcpWorkerRuntime{
   }else if(typ==='terminal_update'&&workId(u.terminalId)&&u.exitStatus!=null){
    this.removeBackground(this.backgroundInventory,session,`terminal:${u.terminalId}`)
   }else if(typ==='tool_call'||typ==='tool_call_update'){
-   if(workId(u.toolCallId)&&workEnded(u.status))this.removeBackground(this.backgroundInventory,session,`tool_call:${u.toolCallId}`)
+   if(workId(u.toolCallId)&&(workEnded(u.status)||u._meta?.terminal_exit!==undefined&&this.jobTracker.terminalExited(session,u.toolCallId)))
+    this.removeBackground(this.backgroundInventory,session,`tool_call:${u.toolCallId}`)
    const input=u.rawInput
    const agents=this.profile.backgroundDialect==='codex'&&(u._meta?.codex?.collaboration
     ||(workId(input?.senderThreadId)&&Array.isArray(input.receiverThreadIds)))?input?.agentsStates:undefined

@@ -1,4 +1,5 @@
-import type {DispatchUsage,ToolDetails,ToolEvent,ToolUpdate} from './types'
+import type {DispatchUsage,ToolDetails,ToolDiff,ToolEvent,ToolUpdate} from './types'
+import {workerDiff} from './worker-diff'
 
 const separator='\n… output truncated …\n'
 export function boundedOutput(text:string,totalChars=text.length,limit=8000){
@@ -18,19 +19,50 @@ export function structured(value:unknown){
  if(JSON.stringify(data).length<=8000)return data
 }
 
-export function toolDetails(update:ToolUpdate,old?:ToolEvent){
+function counts(diff:ToolDiff):[number,number]{
+ const {added,removed}=workerDiff(diff)
+ return [added,removed]
+}
+
+export function toolDetails(update:ToolUpdate,old?:ToolEvent,fileCounts?:[number,number][]){
  const append=update.outputMode==='delta'
  const prefix=append?old?.output??'':''
  const size=(append?old?.totalChars??prefix.length:0)+(update.totalChars??update.output?.length??0)
  const {output,totalChars,truncated}=update.output?boundedOutput(prefix+update.output,size):old??{}
  const details:ToolDetails={
+  changes:old?.changes,
   truncated,totalChars,
   locations:update.locations?.length?update.locations.slice(0,100):old?.locations,
   startLine:update.startLine??old?.startLine,
   rawOutput:structured(update.rawOutput)??(update.output?undefined:old?.rawOutput),
   content:structured(update.content)??(update.output?undefined:old?.content),
  }
- return {output,details}
+ let diffs=old?.diffs
+ if(update.diffs?.length){
+  diffs??=[]
+  const indices=new Map<string,number>()
+  for(let i=0;i<diffs.length;i++)indices.set(diffs[i].path,i)
+  let added=old?.changes?.added??0,removed=old?.changes?.removed??0
+  if(!fileCounts){
+   fileCounts=diffs.map(counts)
+   if(!old?.changes)for(const [a,r] of fileCounts){added+=a;removed+=r}
+  }
+  for(const diff of update.diffs){
+   const i=indices.get(diff.path)??diffs.length
+   const prior=diffs[i]
+   if(prior){
+    if(prior.oldText===diff.oldText&&prior.newText===diff.newText)continue
+    added-=fileCounts[i][0]
+    removed-=fileCounts[i][1]
+   }else indices.set(diff.path,i)
+   diffs[i]=diff
+   fileCounts[i]=counts(diff)
+   added+=fileCounts[i][0]
+   removed+=fileCounts[i][1]
+  }
+  details.changes={added,removed}
+ }
+ return {output,details,diffs,fileCounts}
 }
 
 function amount(value:unknown){
@@ -41,14 +73,16 @@ export type WorkerUsage=DispatchUsage&{contextPct?:number;used?:number}
 
 export function providerUsage(value:any):WorkerUsage{
  const u=value.usage??value
- const used=amount(value.used),size=amount(value.size)
- const currency=u.cost?.currency??u.currency
+ const used=amount(value.used??u.used),size=amount(value.size??u.size)
+ const cost=u.cost??u.totalCost??u.total_cost??value.cost
+ const reportedCost=amount(cost?.amount??cost)
+ const currency=cost?.currency??u.currency??value.currency
  return {
-  used,contextPct:used!=null&&size?used/size*100:amount(value.contextPct??value.context_percent),
+  used,contextPct:used!=null&&size?used/size*100:amount(value.contextPct??value.context_percent??u.contextPct??u.context_percent),
   tokens:amount(u.totalTokens??u.total_tokens??u.tokens),
   inputTokens:amount(u.inputTokens??u.input_tokens??u.prompt_tokens),
   outputTokens:amount(u.outputTokens??u.output_tokens??u.completion_tokens),
-  cost:amount(u.cost?.amount??u.cost??u.totalCost??u.total_cost),
-  currency:typeof currency==='string'&&/^[A-Za-z]{3}$/.test(currency)?currency:undefined,
+  cost:reportedCost,
+  currency:reportedCost!=null&&typeof currency==='string'&&/^[A-Za-z]{3}$/.test(currency)?currency:undefined,
  }
 }

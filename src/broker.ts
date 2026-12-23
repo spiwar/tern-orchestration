@@ -867,8 +867,17 @@ export class Broker implements RuntimeHooks{
   const ready=new Set(this.agentSpecs().filter(spec=>spec.ready).map(spec=>spec.id.toLowerCase()))
   return matches.find(match=>ready.has(match.agentId))??matches[0]
  }
- traySnapshot(pane:string,coordinatorId?:string):TrayWorkerSnapshot[]{return (coordinatorId?this.store.workersForCoordinator(coordinatorId):this.store.legacyWorkers(pane)).map(w=>{const events=this.store.trayEvents(w.id)
-   return{pendingSteer:this.steerSnapshot(w.id),supportsImages:w.supportsImages,jobs:this.runtimes.get(w.id)?.jobs,waiting:this.store.hasPendingQuestion(w.id),retryDispatchId:coordinatorId?this.retrySource(w)?.id??null:null,id:w.id,name:w.name,agent:w.agent,status:w.status,createdAt:w.createdAt,elapsedMs:(w.settledAt??now())-(w.startedAt??w.createdAt),activityAt:w.settledAt??w.startedAt??w.createdAt,toolCount:w.toolCount,doing:w.currentDoing,model:w.executedModel??w.model,effort:w.executedEffort??w.effort,mode:w.currentMode??w.mode,tokens:w.tokens,contextPct:w.contextPct,stats:w.contextPct!=null?`${Math.round(w.contextPct)}%`:w.tokens!=null?`${Math.round(w.tokens/1000)}k tok`:undefined,error:w.error,task:w.task,summary:w.summary,output:w.output,filesModified:w.filesModified,events,planDone:w.plan?.length?w.plan.filter(step=>step.status==='completed').length/w.plan.length:undefined,queuedCount:this.store.queuedWorkerMessages(w.id,false).length||undefined}})}
+ traySnapshot(pane:string,coordinatorId?:string):TrayWorkerSnapshot[]{
+  return this.store.trayWorkers(pane,coordinatorId).map(({worker:w,dispatchId,usage,activityAt})=>{
+   const startedAt=w.startedAt??w.createdAt,tokens=usage?.tokens
+   const cost=usage?.currency?.toUpperCase()==='USD'?usage.cost:undefined
+   const stats=[w.contextPct!=null?`${Math.round(w.contextPct)}%`:'',tokens!=null?`${tokens} tok`:'',cost!=null?`$${cost.toFixed(2)}`:''].filter(Boolean).join(' · ')||undefined
+   return{pendingSteer:this.steerSnapshot(w.id),supportsImages:w.supportsImages,jobs:this.runtimes.get(w.id)?.jobs,waiting:this.store.hasPendingQuestion(w.id),retryDispatchId:coordinatorId?this.retrySource(w)?.id??null:null,
+    id:w.id,dispatchId,name:w.name,agent:w.agent,status:w.status,createdAt:w.createdAt,startedAt,elapsedMs:(w.settledAt??now())-startedAt,activityAt,
+    toolCount:w.toolCount,doing:w.currentDoing,model:w.executedModel??w.model,effort:w.executedEffort??w.effort,mode:w.currentMode??w.mode,tokens,contextPct:w.contextPct,cost,stats,
+    error:w.error,task:w.task,summary:w.summary,output:w.output,filesModified:w.filesModified,events:this.store.trayEvents(w.id),planDone:w.plan?.length?w.plan.filter(step=>step.status==='completed').length/w.plan.length:undefined,queuedCount:this.store.queuedWorkerMessages(w.id,false).length||undefined}
+  })
+ }
  workerView(id:string):WorkerView|undefined{
   const worker=this.store.worker(id)
   if(!worker)return
@@ -1103,8 +1112,7 @@ export class Broker implements RuntimeHooks{
   if(!w)return
   const {inserted,event}=this.store.upsertTool({...e,workerId})
   const target=event.target&&!event.label.includes(event.target)?event.target:undefined
-  const currentDoing=[event.label,target].filter(Boolean).join(' ')||w.currentDoing
-  this.store.updateWorker(workerId,{toolCount:w.toolCount+(inserted?1:0),currentDoing})
+  this.store.recordToolActivity(workerId,event.dispatchId,inserted,[event.label,target].filter(Boolean).join(' '))
   this.scheduleTray(workerId)
   this.workerDirty(workerId)
  }
@@ -1126,10 +1134,14 @@ export class Broker implements RuntimeHooks{
  }
  usage(workerId:string,{contextPct,used,...usage}:WorkerUsage,dispatchId?:string){
   if(this.closed)return
-  const tokens=usage.tokens??(contextPct!=null?used:undefined)
-  this.store.updateWorker(workerId,{...(tokens!=null?{tokens}:{}),...(contextPct!=null?{contextPct}:{})})
-  if(dispatchId&&Object.values(usage).some(value=>value!=null))this.store.updateUsage(workerId,dispatchId,usage)
+  const workerTokens=usage.tokens??(contextPct!=null?used:undefined)
+  if(workerTokens!=null||contextPct!=null)this.store.updateWorker(workerId,{...(workerTokens!=null?{tokens:workerTokens}:{}),...(contextPct!=null?{contextPct}:{})})
+  if(Object.values(usage).some(value=>value!=null)){
+   const id=dispatchId??this.store.activeDispatchFor(workerId)?.id
+   if(id)this.store.updateUsage(workerId,id,usage)
+  }else if(contextPct==null)return
   this.workerDirty(workerId)
+  this.scheduleTray(workerId)
  }
  sessionReady(workerId:string,x:Parameters<NonNullable<RuntimeHooks['sessionReady']>>[1]){
   if(this.closed||!Object.keys(x).length)return
@@ -1419,7 +1431,7 @@ export class Broker implements RuntimeHooks{
   const prev=this.store.dispatchesFor(workerId).at(-1)
   const d=this.store.createDispatch({workerId,task:instruction,followUpOf:prev?.id,token:this.nextDispatchToken(workerId)})
   this.store.claimQueuedWorkerMessages(workerId,d.id,false)
-  this.store.updateWorker(workerId,{status:'running',dismissed:false,settledAt:undefined,output:undefined,error:undefined,reportPath:undefined,filesModified:[]})
+  this.store.updateWorker(workerId,{status:'running',dismissed:false,settledAt:undefined,currentDoing:undefined,output:undefined,error:undefined,reportPath:undefined,filesModified:[]})
   return d
  }
  private launchFollowUp(workerId:string,dispatch:DispatchRecord){

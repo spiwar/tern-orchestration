@@ -136,6 +136,16 @@ test('history retains authored messages, scratch, multiline boundaries and incre
  expect(c.matches.at(-1)).toBe('5')
 })
 
+test('tmux modified keys edit only the worker draft and retain their wire encoding for the child',async()=>{
+ const sent:string[]=[]
+ const {p}=proxy({sendWorker:(_,task)=>sent.push(task)})
+ const keys='one two\x1b[27;3;127~\x1b[27;5;122~\x1b[27;6;122~\x1b[27;2;97~\x1b[27;2;13~next\x1b[27;1;13~'
+ expect(Buffer.from(key(p,keys))).toEqual(Buffer.from(keys))
+ await p.openWorkerChat('a')
+ for(const byte of Buffer.from(keys))expect(p.input(Uint8Array.of(byte),true)).toHaveLength(0)
+ expect(sent).toEqual(['one A\nnext'])
+})
+
 test('word movement and deletion, line kills and both redo bindings work through TSP',async()=>{
  const sent:string[]=[]
  const {p}=proxy({sendWorker:(_,task)=>{sent.push(task);return {delivery:'started'}}})

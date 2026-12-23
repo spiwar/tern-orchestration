@@ -417,7 +417,7 @@ test('worker view retains tool metadata and returns chronological dispatches, to
  b.tool(w.id,{dispatchId:followUp.id,toolCallId:'tool-1',label:'Check',state:'ok',t0:24})
  b.tool(w.id,{dispatchId:first.id,toolCallId:'tool-1',label:'Get-Content',target:'workspace-overview.txt',state:'run',t0:5})
  b.tool(w.id,{dispatchId:first.id,toolCallId:'tool-1',label:'',target:'',state:'ok',t0:9,output:'Overview'})
- expect(b.traySnapshot(w.pane)[0].doing).toBe('Get-Content workspace-overview.txt')
+ expect(b.traySnapshot(w.pane)[0].doing).toBe('Check')
  expect(b.store.worker(w.id)?.toolCount).toBe(2)
  for(const [dispatchId,kind,text,createdAt] of [
   [followUp.id,'message','Verified.',25],

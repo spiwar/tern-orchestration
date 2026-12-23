@@ -119,6 +119,35 @@ test('Gateway and worker track scoped background jobs, discard replay, bound out
  expect(facts.session('s')?.jobs).toBeUndefined()
 })
 
+test('Only Claude workers publish detached terminal streams, leaving foreground jobs to the native dock',()=>{
+ const facts=new AcpStateFacts()
+ facts.observeResponse({method:'session/new',id:1,cancelled:false,message:{},sessionId:'s'},{result:{sessionId:'s'}})
+ const runtimes=['claude','codex'].map(agent=>{
+  const rt=new AcpWorkerRuntime({id:agent,agent} as WorkerRecord,{tool(){}} as unknown as RuntimeHooks,{brokerJsonPath:'',cliPath:'',bunExe:process.execPath})
+  rt.sessionId='s'
+  return rt
+ })
+ const feed=(toolCallId:string,fields:object,sessionUpdate='tool_call_update')=>{
+  const msg={method:'session/update',params:{sessionId:'s',update:{sessionUpdate,toolCallId,...fields}}}
+  facts.observeNotification(msg)
+  for(const rt of runtimes)rt['notification'](msg)
+ }
+ for(const id of ['foreground','failed','other','detached']){
+  feed(id,{name:id==='other'?'Read':'Bash',kind:'execute',status:'in_progress',_meta:{terminal_output:{data:'before'}}},'tool_call')
+ }
+ feed('foreground',{_meta:{terminal_exit:{}}})
+ feed('foreground',{status:'completed'})
+ feed('failed',{status:'failed'})
+ feed('other',{status:'completed'})
+ expect(runtimes[0].jobs).toEqual([])
+ feed('detached',{status:'completed',rawOutput:{exit_code:0,stdout:'launch result'}})
+ expect(runtimes[0].jobs).toMatchObject([{id:'detached',status:'running',output:'before'}])
+ feed('detached',{_meta:{terminal_output:{data:'x'.repeat(outputLimit)+'tail'}}})
+ expect(runtimes[0].jobs[0].output).toBe('x'.repeat(outputLimit-4)+'tail')
+ expect(runtimes[1].jobs).toEqual([])
+ expect(facts.session('s')?.jobs).toBeUndefined()
+})
+
 test('Foreground jobs flow across the gateway boundary only for the selected ACP session',async()=>{
  const env:NodeJS.ProcessEnv={}
  let refresh=0
@@ -254,7 +283,7 @@ test('Tray shows oldest failures, newest live workers and pending questions befo
   {...worker('stop','stopped'),waiting:true},{...worker('answer','done'),waiting:true},
   {...worker('a','done'),createdAt:1},{...worker('c','done'),createdAt:3},{...worker('b','stopped'),createdAt:2}
  ],doneRef)
- expect(tray.c.slice(0,-1).map(c=>c.p.ref)).toEqual(['first','later','new','old','answer','stop',doneRef])
+ expect(tray.c.slice(0,-1).map(c=>c.id)).toEqual(['first','later','new','old','answer','stop',doneRef].map(id=>'orch.tray.'+id))
  expect(tray.c.at(-2).p).toMatchObject({item:'done',count:3})
  const list=tray.c.at(-1).c[1]
  expect(list.p.role).toBe('omp.tray.done')

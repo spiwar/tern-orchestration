@@ -16,7 +16,21 @@ export type ViewNode={id:string;k:string;p?:Record<string,any>;c?:ViewNode[]}
 export function updateView(ops:any[],before:ViewNode,after:ViewNode){
  const props:Record<string,any>={}
  const oldProps=before.p??{},newProps=after.p??{}
- if(after.k==='elapsed'&&oldProps.startedAt===newProps.startedAt&&oldProps.age!=null&&newProps.age!=null)newProps.age=oldProps.age
+ if(after.k==='elapsed'&&oldProps.age!=null&&newProps.age!=null){
+  if(oldProps.startedAt===newProps.startedAt&&oldProps.queued===newProps.queued)newProps.age=oldProps.age
+  else props.age=newProps.age
+ }
+ if(after.k==='agent'){
+  const newRun=oldProps.status!==newProps.status||oldProps.stats?.startedAt!==newProps.stats?.startedAt
+  let clear:Record<string,null>|undefined
+  for(const key of ['stats','tool']){
+   const next=newProps[key],previous=oldProps[key]
+   if(typeof next?.age!=='number'||next.age!==previous?.age||!newRun&&next.startedAt===previous.startedAt)continue
+   ;(clear??={})[key]=null
+   props[key]=next
+  }
+  if(clear)ops.push(['set',after.id,clear])
+ }
  for(const key of new Set([...Object.keys(oldProps),...Object.keys(newProps)])){
   if(JSON.stringify(oldProps[key])===JSON.stringify(newProps[key]))continue
   if(key==='text'&&after.k==='md'&&typeof oldProps.text==='string'&&newProps.text?.startsWith(oldProps.text)){

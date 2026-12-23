@@ -118,6 +118,27 @@ test('omp worker change totals include lines beyond the diff preview',()=>{
  expect(write.c?.find(n=>n.k==='diff')?.p?.truncated).toBe(true)
 })
 
+test('tray edits retain compact counts across replacement, additional files and completion',()=>{
+ const {b,send,view}=setup()
+ const event=()=>b.traySnapshot('p')[0].events[0]
+ const toolCallId='edit'
+ send('tool_call',{toolCallId,kind:'edit',title:'Edit',content:[{type:'diff',path:'first',oldText:'a',newText:'b'}]})
+ expect(event().changes).toEqual({added:1,removed:1})
+ send('tool_call_update',{toolCallId,content:[{type:'diff',path:'first',oldText:'a',newText:'a\nb\nc'}]})
+ expect(event().changes).toEqual({added:2,removed:0})
+ send('tool_call_update',{toolCallId,content:[{type:'diff',path:'second',oldText:'z',newText:''}]})
+ expect(event().changes).toEqual({added:2,removed:1})
+ send('tool_call_update',{toolCallId,content:[{type:'diff',path:'first',oldText:'a\nb',newText:'c'}]})
+ send('tool_call_update',{toolCallId,status:'completed',rawOutput:'private output'})
+ expect(event()).toMatchObject({state:'ok',changes:{added:1,removed:3}})
+ expect(view().tools[0].diffs).toEqual([{path:'first',oldText:'a\nb',newText:'c'},{path:'second',oldText:'z',newText:''}])
+ expect(view().tools[0]).not.toHaveProperty('fileCounts')
+ expect(event()).not.toHaveProperty('fileCounts')
+ expect(event().diffs).toBeUndefined()
+ expect(event().output).toBeUndefined()
+ expect(event().rawOutput).toBeUndefined()
+})
+
 test('multiple files, replay and edit badges survive partial updates',()=>{
  const {send,blocks}=setup()
  const toolCallId='edit'
@@ -268,6 +289,83 @@ test('compaction snapshots and chunks group by ID without losing whitespace or l
  const groups=blocks().filter(n=>n.p?.role==='omp.compaction')
  expect(groups.map(n=>n.c?.[0].p?.text)).toEqual([long+'end','next'])
  expect(groups.every(n=>n.p?.collapsible&&n.p?.collapsed)).toBe(true)
+})
+
+test('tray refresh separates context occupancy, provider totals and known USD costs',async()=>{
+ const {b,send,view}=setup()
+ const tray=()=>b.traySnapshot('p')[0]
+ const refreshed=Promise.withResolvers<void>()
+ b.traySubs.set('p',new Set([event=>{if(event.type==='update')refreshed.resolve()}]))
+ expect(tray().contextPct).toBeUndefined()
+ send('usage_update',{used:400,size:500})
+ await refreshed.promise
+ expect(tray().contextPct).toBe(80)
+ expect(tray().stats).toBe('80%')
+ expect(tray().tokens).toBeUndefined()
+ expect(tray().cost).toBeUndefined()
+ send('usage_update',{usage:{total_tokens:0},cost:{amount:0,currency:'USD'}})
+ expect(tray()).toMatchObject({contextPct:80,tokens:0,cost:0})
+ send('usage_update',{totalTokens:1234,cost:{amount:1.25,currency:'usd'}})
+ send('usage_update',{used:0,size:500})
+ expect(tray()).toMatchObject({tokens:1234,contextPct:0,cost:1.25})
+ expect(tray().stats).toBe('0% · 1234 tok · $1.25')
+ send('usage_update',{cost:2})
+ expect(tray().cost).toBeUndefined()
+ send('usage_update',{cost:{amount:3,currency:'EUR'}})
+ send('usage_update',{cost:{currency:'USD'}})
+ expect(tray().cost).toBeUndefined()
+ expect(view().dispatches[0].usage).toMatchObject({cost:3,currency:'EUR',tokens:1234})
+})
+
+test('a follow-up keeps failed edits in history without carrying over their activity',()=>{
+ const {b,store,worker,dispatch,view}=setup()
+ const tray=()=>b.traySnapshot('p')[0]
+ const edit={dispatchId:dispatch.id,toolCallId:'edit',label:'Edit',target:'first',state:'err' as const,t0:10,t1:20,diffs:[{path:'first',newText:'a'}]}
+ b.tool(worker.id,edit)
+ expect(tray().doing).toBe('Edit first')
+ store.finishDispatch(dispatch.id,'failed')
+ const next=b['claimFollowUp'](worker.id,'Try again')!
+ expect(tray().dispatchId).toBe(next.id)
+ expect(tray().doing).toBeUndefined()
+ expect(tray().events[0]).toMatchObject({dispatchId:dispatch.id,state:'err',changes:{added:1,removed:0}})
+ b.tool(worker.id,{dispatchId:next.id,label:'Read',t0:30})
+ b.tool(worker.id,{...edit,output:'late failure'})
+ expect(tray().doing).toBe('Read')
+ expect(view().tools[0].output).toBe('late failure')
+})
+
+test('follow-ups project only their own totals and cost, even after late prior usage',()=>{
+ const {b,send,store,worker,dispatch,view}=setup()
+ const tray=()=>b.traySnapshot('p')[0]
+ send('usage_update',{totalTokens:42,cost:{amount:1,currency:'USD'}})
+ store.finishDispatch(dispatch.id,'done')
+ expect(tray()).toMatchObject({tokens:42,cost:1})
+ const next=store.createDispatch({workerId:worker.id,task:'More',followUpOf:dispatch.id})
+ expect(tray().tokens).toBeUndefined()
+ expect(tray().cost).toBeUndefined()
+ expect(tray().activityAt).toBe(next.createdAt)
+ b.usage(worker.id,{tokens:9},next.id)
+ send('usage_update',{totalTokens:45})
+ expect(tray().tokens).toBe(9)
+ expect(tray().cost).toBeUndefined()
+ expect(view().dispatches[0].usage).toMatchObject({tokens:45,cost:1})
+})
+
+test('tray clock follows run start and activity includes tools finishing outside the visible tail',()=>{
+ const {b,store,worker,ids}=setup()
+ const tray=()=>b.traySnapshot('p')[0]
+ store.updateWorker(worker.id,{status:'queued',createdAt:10})
+ expect(tray()).toMatchObject({startedAt:10,activityAt:10})
+ store.updateWorker(worker.id,{status:'running',startedAt:20})
+ expect(tray()).toMatchObject({startedAt:20,activityAt:20})
+ const first={...ids,toolCallId:'first',label:'Read',t0:30}
+ store.upsertTool(first)
+ for(let t0=31;t0<=38;t0++)store.upsertTool({...first,t0,toolCallId:String(t0)})
+ expect(tray().activityAt).toBe(38)
+ store.upsertTool({...first,state:'ok',t1:40})
+ expect(tray().activityAt).toBe(40)
+ store.updateWorker(worker.id,{status:'done',settledAt:50})
+ expect(tray()).toMatchObject({startedAt:20,activityAt:50,elapsedMs:30})
 })
 
 test('zero context is preserved and only provider counts and costs enter their own settled dispatch',()=>{

@@ -1,5 +1,6 @@
 import {FleetChrome,btn,col,doneGroup,donePageOps,doneRef,isLive,modelLine,oneLine,row,txt,updateChildren,updateView,workerActions,type FleetJob,type ProviderDone,type ViewNode} from './fleet-chrome'
 import {foregroundJobs,type BackgroundJob} from './background-jobs'
+import {InspectorIdentity} from './inspector-identity'
 import {jobWidgetNode,parseJobProgress} from './job-progress'
 export {tapeNode} from './fleet-chrome'
 import {WorkerReview,type PlanDecision} from './plan-review'
@@ -44,15 +45,17 @@ const win32Navigation:Record<number,string>={35:'\x1b[F',36:'\x1b[H',37:'\x1b[D'
 function workerKeyText(key:string){
  const win32=key.match(/^\x1b\[(\d+);\d+;(\d+);([01]);(\d+);\d+_$/)
  const kitty=key.match(/^\x1b\[(\d+)(?:;(\d+))?u$/)
- if(!win32&&!kitty)return key
+ const tmux=key.match(/^\x1b\[27;(\d+);(\d+)~$/)
+ if(!win32&&!kitty&&!tmux)return key
  if(win32?.[3]==='0')return ''
- const code=Number(win32?.[2]??kitty?.[1])
- const mod=win32?Number(win32[4]):Number(kitty?.[2]??1)-1
+ const code=Number(win32?.[2]??kitty?.[1]??tmux?.[2])
+ const mod=win32?Number(win32[4]):tmux?Math.max(1,Number(tmux[1]))-1:Number(kitty?.[2]??1)-1
+ if(tmux&&(mod&40||code<32&&![8,9,13,27].includes(code)||code>=128&&code<160||code>=0xd800&&code<=0xf8ff))return ''
  const controlled=win32?!!(mod&12):!!(mod&4)
  const modified=win32?!!(mod&31):!!(mod&7)
  const textModifiers=win32?!(mod&15):!(mod&6)
  if(code===13||win32?.[1]==='13')return modified?'\n':'\r'
- const alt=win32?!!(mod&3):!!(mod&2),shift=win32?!!(mod&16):!!(mod&1)
+ const alt=win32?!!(mod&3):!!(mod&2),shift=win32?!!(mod&16):!!(mod&1)||!!tmux&&code>=65&&code<=90
  const vk=Number(win32?.[1])
  if(alt&&vk===38)return '\x1b[1;3A'
  if(controlled&&(vk===37||vk===39))return vk===37?'\x1b[1;5D':'\x1b[1;5C'
@@ -62,7 +65,10 @@ function workerKeyText(key:string){
  if(controlled&&shift&&(letter===90||code===26))return '\x19'
  if(controlled&&[67,75,82,85,87,89,90].includes(letter))return String.fromCharCode(letter-64)
  if(win32&&!code)return win32Navigation[Number(win32[1])]??''
- if(code&&code<=0x10ffff&&(textModifiers||code<32))return String.fromCodePoint(code)
+ if(code&&code<=0x10ffff&&(textModifiers||code<32)){
+  const text=String.fromCodePoint(code)
+  return tmux&&shift?text.toUpperCase():text
+ }
  return ''
 }
 export function apc(verb:string,body:any){return `\x1b_tsp;${verb};${JSON.stringify(body)}${ST}`}
@@ -179,7 +185,7 @@ function splitToolVerb(text:string){
  return{verb,rest:words.join(' ')}
 }
 function trayTime(id:string,w:TrayWorkerSnapshot){
- return{id,k:'elapsed',p:{role:'omp.tray.time',format:'short',...(isLive(w.status)?{age:w.elapsedMs}:{stopped:w.elapsedMs})}}
+ return{id,k:'elapsed',p:{role:'omp.tray.time',format:'short',...(isLive(w.status)?{age:w.elapsedMs,startedAt:w.startedAt??(w.status==='queued'?w.createdAt??null:undefined),queued:w.status==='queued'||undefined}:{stopped:w.elapsedMs})}}
 }
 const trayName=(id:string,name:string)=>txt(id,'omp.tray.name',oneLine(name),{wrap:'none'})
 function eventRows(w:TrayWorkerSnapshot){
@@ -188,7 +194,7 @@ function eventRows(w:TrayWorkerSnapshot){
   ...(e.target?[txt(`orch.tray.peek.ev.${w.id}.${i}.text`,'omp.tray.ev.text',oneLine(e.target),{wrap:'none'})]:[]),
  ],{state:e.state}))
 }
-function peekNode(w:TrayWorkerSnapshot,readOnly:boolean){
+function peekNode(w:TrayWorkerSnapshot,ref:string,readOnly:boolean){
  const activeJob=w.jobs?.find(j=>j.endedAt==null)??w.jobs?.at(-1)
  const progress=parseJobProgress(activeJob?.output??'')??parseJobProgress(w.output??'')
  return col('orch.tray.peek','omp.tray.peek',[
@@ -207,17 +213,42 @@ function peekNode(w:TrayWorkerSnapshot,readOnly:boolean){
   txt('orch.tray.peek.task','omp.tray.peek.task',w.task),
   col('orch.tray.peek.tail','omp.tray.tail',eventRows(w)),
   txt('orch.tray.peek.out','omp.tray.out',w.summary??w.output??'')
- ],{ref:w.id})
+ ],{ref})
 }
-function card(w:TrayWorkerSnapshot,readOnly:boolean){
+function currentTool(w:TrayWorkerSnapshot){
+ if(!w.doing)return
+ for(let i=w.events.length-1;i>=0;i--){
+  const e=w.events[i]
+  if(w.dispatchId&&e.dispatchId!==w.dispatchId)continue
+  if(w.doing===e.label||e.target&&w.doing===`${e.label} ${e.target}`)return e
+ }
+}
+function trayDoing(w:TrayWorkerSnapshot){
+ const {verb,rest}=splitToolVerb(w.doing??'')
+ const spans=verb?[{t:verb,s:'strong'},...(rest?[{t:` ${rest}`}]:[])]:[{t:oneLine(w.summary??w.task)}]
+ const call={id:w.id+'.call',k:'text',p:{role:'omp.tray.call',spans,wrap:'none',truncate:'end',grow:1,shrink:1}}
+ const event=currentTool(w)
+ const outcome:{t:string;s:string}[]=[]
+ if(event?.state==='err')outcome.push({t:'failed',s:'error'})
+ else if(event?.changes){
+  const {added,removed}=event.changes
+  if(added)outcome.push({t:`+${added}`,s:'success'})
+  if(removed)outcome.push({t:`${added?' ':''}−${removed}`,s:'error'})
+ }
+ return row(w.id+'.doing','omp.tray.doing',[call,...(outcome.length?[{id:w.id+'.outcome',k:'text',p:{role:'omp.tray.outcome',spans:outcome,wrap:'none'}}]:[])],{gap:'sm',align:'center'})
+}
+function card(w:TrayWorkerSnapshot,ref:string,readOnly:boolean){
  const head:ViewNode[]=[providerAvatar(`${w.id}.av`,w.agent,w.name,w.status),trayName(`${w.id}.name`,w.name),trayTime(`${w.id}.time`,w)]
  if(w.waiting)head.push(txt(w.id+'.waiting','omp.tray.name','Question',{wrap:'none'}))
  if(w.toolCount)head.push(row(`${w.id}.tools`,'omp.tray.tools',[txt(`${w.id}.tc`,'',`/${w.toolCount}`),{id:`${w.id}.gear`,k:'icon',p:{name:'gear'}}]))
- const {verb,rest}=splitToolVerb(w.doing??'')
- const spans=verb?[{t:rest?`${verb} `:verb,s:'strong'},...(rest?[{t:rest}]:[])]:undefined
- const c=[row(`${w.id}.head`,'omp.tray.head',head),txt(`${w.id}.doing`,'omp.tray.doing',oneLine(w.summary??w.task),{spans,wrap:'none'}),row(`${w.id}.meta`,'omp.tray.meta',[txt(`${w.id}.model`,'omp.tray.model',modelLine(w),{wrap:'none'}),txt(`${w.id}.stats`,'omp.tray.stats',w.stats??'',{wrap:'none'})])]
+ const actions=!readOnly&&isLive(w.status)?{menu:[
+  {id:`agent.steer=${ref}`,label:'Steer…',danger:false},
+  {id:`tray.stop=${ref}`,label:'Stop turn',danger:false},
+  {id:`tray.kill=${ref}`,label:'Kill',danger:true}
+ ]}:undefined
+ const c:ViewNode[]=[row(`${w.id}.head`,'omp.tray.head',head),trayDoing(w),row(`${w.id}.meta`,'omp.tray.meta',[txt(`${w.id}.model`,'omp.tray.model',modelLine(w),{wrap:'none'}),txt(`${w.id}.stats`,'omp.tray.stats',w.stats??'',{wrap:'none'})])]
  if(w.status==='failed')c.push(txt(`${w.id}.why`,'omp.tray.why',w.error??'failed'),row(`${w.id}.acts`,'omp.tray.acts',[btn(`${w.id}.result`,'Result',`tray.thread=${w.id}`),...(!readOnly&&w.retryDispatchId?[btn(w.id+'.retry','Retry','tray.retry='+w.id)]:[])]))
- return{id:`orch.tray.${w.id}`,k:'col',p:{role:'omp.tray.card',item:'agent',ref:w.id,status:w.status,waiting:!!w.waiting,look:true},c}
+ return{id:`orch.tray.${w.id}`,k:'col',p:{role:'omp.tray.card',item:'agent',ref,status:w.status,waiting:!!w.waiting,look:true,acted:w.activityAt,actions},c}
 }
 function activeCard(props:{status?:string|null;waiting?:boolean|null}){
  return !!props.waiting||props.status==='running'||props.status==='queued'||props.status==='waiting'
@@ -234,14 +265,21 @@ function trayAccess(readOnly=false,batch=true){
 export function trayNode(workers:TrayWorkerSnapshot[],peekRef:string|null=null,viewingWorker=false,focus=0,readOnly=false,quietSlots=quietLimit){
  return projectedTray(workers,peekRef,viewingWorker,focus,readOnly,quietSlots).tray
 }
-function projectedTray(workers:TrayWorkerSnapshot[],peekRef:string|null,viewingWorker:boolean,focus:number,readOnly:boolean,quietSlots:number,providers?:ProviderDone[]){
- const group=doneGroup(workers,peekRef,quietSlots,providers)
+function projectedTray(workers:TrayWorkerSnapshot[],peekRef:string|null,viewingWorker:boolean,focus:number,readOnly:boolean,quietSlots:number,providers?:ProviderDone[],identity=new InspectorIdentity()){
+ for(const worker of workers)identity.assign(worker)
+ if(peekRef)peekRef=identity.worker(peekRef)??peekRef
+ const group=doneGroup(workers.some(w=>opaqueWorkerName.test(w.name))?workers.map(displayWorker):workers,peekRef,quietSlots,providers)
  const peek=peekRef?group.individual.find(w=>w.id===peekRef):undefined
- const node=col('orch.tray','omp.tray',[...group.individual.map(w=>card(w,readOnly)),...(group.card?[group.card]:[])],{...trayAccess(readOnly),quiet:!viewingWorker&&quietWorkers(group.individual),hidden:!group.individual.length&&!group.card,peek:group.detail?doneRef:peek?.id,focus})
+ const node=col('orch.tray','omp.tray',[...group.individual.map(w=>card(w,identity.ref(w.id),readOnly)),...(group.card?[group.card]:[])],{...trayAccess(readOnly),quiet:!viewingWorker&&quietWorkers(group.individual),hidden:!group.individual.length&&!group.card,peek:group.detail?doneRef:undefined,focus})
  if(group.detail)node.c.push(group.detail)
- if(peek)node.c.push(peekNode(peek,readOnly))
+ if(peek){
+  const ref=identity.ref(peek.id)
+  node.p.peek=ref
+  node.c.push(peekNode(peek,ref,readOnly))
+ }
  const list=group.detail?.c.find((child:ViewNode)=>child.p?.role==='omp.tray.done')
- return {tray:node,groupedProviders:group.groupedProviders,list}
+ for(const row of list?.c??[])if(row.p?.ref)row.p.ref=identity.ref(row.p.ref)
+ return {tray:node,groupedProviders:group.groupedProviders,list,peek:group.detail?doneRef:peek?.id}
 }
 function textNode(id:string,k:'md'|'code',text:string,cwd?:string){return{id,k,p:{text,...(k==='md'&&cwd?{cwd}:{})}}}
 function md(id:string,text:string,cwd?:string){return textNode(id,'md',text,cwd)}
@@ -328,11 +366,28 @@ function workerHudNode(plan:PlanStep[]|undefined):ViewNode|undefined{
 }
 const agentStatus:Record<WorkerStatus,string>={queued:'pending',running:'running',done:'done',failed:'failed',stopped:'aborted'}
 const thinking:Record<string,string>={xhigh:'thinkingXhigh',high:'thinkingHigh',medium:'thinkingMedium',low:'thinkingLow',minimal:'thinkingMinimal'}
-export function inlineAgentNode(w:TrayWorkerSnapshot,age:number|undefined,hidden:boolean):ViewNode{
+function inlineTail(id:string,events:TrayWorkerSnapshot['events']){
+ return col(`${id}.tail`,'omp.agent.tail',events.slice(-3).map((e,i)=>{
+  const key=`${id}.ev.${i}`
+  return row(key,'omp.agent.ev',[
+   txt(key+'.tool','omp.agent.ev.tool',e.label),
+   ...(e.target?[txt(key+'.target','omp.agent.ev.text',oneLine(e.target))]:[])
+  ],{state:e.state})
+ }),{hidden:true})
+}
+export function inlineAgentNode(w:TrayWorkerSnapshot,previous:number|ViewNode|undefined,hidden:boolean):ViewNode{
  const id=`orch.agent.${w.id}`,task=oneLine(w.task)
+ const mounted=typeof previous==='number'?undefined:previous?.p
+ const sameRun=mounted?.status===agentStatus[w.status]&&mounted?.stats?.startedAt===w.startedAt
+ const age=typeof previous==='number'?previous:sameRun?mounted?.stats?.age:undefined
  const {verb,rest}=splitToolVerb(w.doing??'')
- const runningTool=w.status==='running'?[...w.events].reverse().find(e=>e.state==='run'&&e.t1==null):undefined
- const toolAge=runningTool&&Number.isFinite(runningTool.t0)?Math.max(0,Date.now()-runningTool.t0):undefined
+ const event=w.status==='running'?currentTool(w):undefined
+ const toolStart=event?.state==='run'&&event.t1==null&&Number.isFinite(event.t0)?event.t0:undefined
+ const toolAge=toolStart==null?undefined:sameRun&&mounted?.tool?.startedAt===toolStart?mounted.tool.age:Math.max(0,Date.now()-toolStart)
+ const summary=w.status!=='running'&&w.summary
+ const body=md(`${id}.body`,summary||w.task)
+ const assignment=summary?md(`${id}.assignment`,w.task):body
+ Object.assign(assignment.p,{role:'omp.task.assignment',...(summary?{hidden:true}:{})})
  const nativeAgent:ViewNode={id,k:'agent',p:{
   name:w.name,agent:w.agent||'codex',badges:[...(w.mode?[{text:w.mode}]:[]),{text:'background'},...(w.queuedCount?[{text:`${w.queuedCount} queued`,tone:'info'}]:[])],
   task:task.length<=120?task:`${task.slice(0,119).replace(/[\uD800-\uDBFF]$/,'')}…`,
@@ -342,13 +397,13 @@ export function inlineAgentNode(w:TrayWorkerSnapshot,age:number|undefined,hidden
    done:w.status==='running'?w.planDone:undefined,
    tools:w.toolCount>0?w.toolCount:undefined,
    context:w.contextPct!=null?Math.min(1,Math.max(0,w.contextPct/100)):undefined,
-   tokens:w.contextPct==null?w.tokens:undefined,
-   ...(isLive(w.status)?{age:age??w.elapsedMs}:{took:w.elapsedMs})
+   tokens:w.tokens,cost:w.cost,
+   ...(isLive(w.status)?{age:age??w.elapsedMs,startedAt:w.startedAt}:{took:w.elapsedMs})
   },
-  tool:w.status==='running'&&verb?{name:verb,intent:rest,...(toolAge!=null?{age:toolAge}:{})}:undefined,
+  tool:w.status==='running'&&verb?{name:verb,intent:rest,...(toolAge!=null?{age:toolAge,startedAt:toolStart}:{})}:undefined,
   collapsible:true,collapsed:true,hidden:false
- },c:[md(`${id}.body`,w.summary&&w.status!=='running'?w.summary:w.task),
-  row(`${id}.acts`,'omp.agent.acts',[btn(`${id}.open`,'Open chat',`tray.open=${w.id}`)])]}
+ },c:[body,row(`${id}.acts`,'omp.agent.acts',[btn(`${id}.open`,'Open chat',`tray.open=${w.id}`)]),
+  ...(summary?[assignment]:[]),...(w.events.length?[inlineTail(id,w.events)]:[])]}
  return row(`orch.agent.wrap.${w.id}`,'orch.agent.wrap',[
   providerAvatar(`${id}.av`,w.agent,w.name,w.status,'sm'),nativeAgent
  ],{align:'start',gap:'xs',hidden})
@@ -356,6 +411,10 @@ export function inlineAgentNode(w:TrayWorkerSnapshot,age:number|undefined,hidden
 const workerInputId=(id:string)=>`orch.worker.input.${id}`
 function followupMode(w:TrayWorkerSnapshot){
  return w.status==='running'&&providerProfile(w.agent).steering!=='none'?'steer':'queue'
+}
+const opaqueWorkerName=/^w_[a-f0-9]{8,}$/i
+function displayWorker(w:TrayWorkerSnapshot){
+ return opaqueWorkerName.test(w.name)?{...w,name:workerName(w)}:w
 }
 function workerName(w:Pick<TrayWorkerSnapshot,'name'|'agent'>){
  const name=oneLine(w.name)
@@ -518,9 +577,10 @@ export interface TspEvents extends ComposerEvents{
  writeChild?(data:string):void
 }
 function actionTarget(act:string,j:any){
- const [name,value]=act.split('=')
- const ref=value??j.ref??(j.item==='agent'||j.item==='job'||j.item==='done'?j.value:undefined)??j.item??j.value??j.id??''
- return {name,value,ref:String(ref).replace(/^orch\.tray\./,'')}
+ const split=act.indexOf('=')
+ const name=split<0?act:act.slice(0,split),value=split<0?undefined:act.slice(split+1)
+ const ref=value??j.ref??(j.item==='agent'||j.item==='job'||j.item==='done'?j.value:undefined)??j.item??j.value
+ return {name,value,ref:ref==null?String(j.id??'').replace(/^orch\.tray\./,''):String(ref)}
 }
 function batchRefs(encoded:unknown){
  if(typeof encoded!=='string')return
@@ -539,9 +599,12 @@ function isRenderWidgetProps(p:Record<string,unknown>){
 type WakePrompt={texts:Map<string,string>;receipts:ViewNode[];hidden:boolean}
 type TrackedNode={blob?:string;path?:string;href?:string;spans?:unknown;id:string;parentId:string;k:string;role?:string;chatPart?:string;title?:string;intent?:string;target?:string;targetKind?:string;name?:string;status?:string;text:string;children:string[]}
 const providerPrefix='orch.acp.'
-type DockProps={role?:string|null;item?:string;createdAt?:number;age?:number;kind?:string;blob?:string;hidden?:boolean|null;quiet?:boolean|null;main?:boolean|null;peek?:string|null;focus?:number|null;hub?:boolean|null;text?:string|null;label?:string|null;spans?:unknown;status?:string|null;waiting?:boolean|null;ref?:string;readonly?:boolean;batch?:boolean;count?:number;aria?:string}
+type DockProps={role?:string|null;composerPart?:string|null;item?:string;createdAt?:number;age?:number;kind?:string;blob?:string;hidden?:boolean|null;quiet?:boolean|null;main?:boolean|null;peek?:string|null;focus?:number|null;hub?:boolean|null;text?:string|null;label?:string|null;spans?:unknown;status?:string|null;waiting?:boolean|null;ref?:string;readonly?:boolean;batch?:boolean;count?:number;aria?:string}
+function focusComposer(props?:DockProps){
+ return props?.composerPart!=null?props.composerPart==='composer':props?.role?.startsWith('omp.editor')
+}
 const groupedCard={role:null,hidden:true}
-type DoneOverlay={props:Map<string,DockProps>;list?:ViewNode;parent?:string}
+type DoneOverlay={props:Map<string,DockProps>;list?:ViewNode[];parent?:string;before?:string}
 type DockNode={parent:string;k:string;props:DockProps;children:string[];observedAt?:number}
 type WorkerScreen={
  id:string;workerId:string;sequence:number;acked:number
@@ -601,6 +664,12 @@ export class TspProxy{
  private modelUi=createModelDecorationState()
  private toolCandidates=new Map<string,ToolCandidate>()
  private inlineAgents=new Map<string,InlineAgent>()
+ private identity=new InspectorIdentity()
+ private reserveIdentity(name:string|null|undefined){
+  if(typeof name!=='string'||!this.identity.reserve(name))return
+  this.dirty=this.nativeTrayOrderDirty=true
+  if(this.screen)this.screen.dirty=true
+ }
  private helloKinds?:Set<string>
  private widgets=new Map<string,WidgetSpec>()
  private liveWidgets=new Set<string>()
@@ -630,7 +699,6 @@ export class TspProxy{
   cwd:()=>this.currentCwd,
  })
  private wakePrompts=new Map<string,WakePrompt>()
- private userToolRows=new Set<string>()
  private composerControls=new Map<string,boolean>()
  private dockNodes=new Map<string,DockNode>()
  private dockChildOrder:string[]=[]
@@ -674,7 +742,6 @@ export class TspProxy{
  private screenSerial=0
  private screen?:WorkerScreen
  private donePage?:DonePage
- private doneEscape?:ReturnType<typeof setTimeout>
  private get activeWorkerId(){return this.screen?.workerId??this.viewingWorkerId}
  private trayFocus=0
  private tray?:ViewNode
@@ -703,7 +770,8 @@ export class TspProxy{
  private workerImages=new WorkerImages()
  private workerRequest?:{id:string;fetching:boolean;dirty:boolean;cwd?:string;view?:WorkerView}
  private drainingClipboard=false
- private clipboardEscape=false
+ private discardClipboard=false
+ private inputTimer?:NodeJS.Timeout
  private pendingView?:WorkerView
  private pendingExit=false
  private inputDecoder=new TextDecoder('utf-8',{ignoreBOM:true})
@@ -713,9 +781,10 @@ export class TspProxy{
  private discardMediaFrame=false
  private localInputPending=false
  private discardLocalInput=false
+ private discardPasteStart=0
  private discardPasteEnd:number|undefined
  private fetchedAt:number|undefined
- constructor(private events:TspEvents,private writeInjected:(s:string)=>void,private identity?:SessionIdentityTracker,private sourceAgent?:string){this.fleet=new FleetChrome(events,()=>this.refreshTray())}
+ constructor(private events:TspEvents,private writeInjected:(s:string)=>void,private sessionIdentity?:SessionIdentityTracker,private sourceAgent?:string){this.fleet=new FleetChrome(events,()=>this.refreshTray())}
  output(chunk:Uint8Array):Uint8Array{
   this.outBuf=this.outBuf.length?Buffer.concat([this.outBuf,chunk]):Buffer.from(chunk)
   const output=this.drainChildOutput()
@@ -728,9 +797,9 @@ export class TspProxy{
    if(bytes.length){
     this.trackOsc7(bytes)
     out.push(bytes.includes(DA1)?Buffer.from(bytes.toString('latin1').replaceAll(DA1,''),'latin1'):bytes)
-    if(this.identity){
+    if(this.sessionIdentity){
      this.rawOutput=out
-     try{this.identity.feed(bytes)}finally{this.rawOutput=undefined}
+     try{this.sessionIdentity.feed(bytes)}finally{this.rawOutput=undefined}
     }
    }
   }
@@ -769,7 +838,7 @@ export class TspProxy{
    const end=this.outBuf.indexOf(ST,INPUT_APC.length)
    if(end<0)break
    const frame=this.outBuf.subarray(0,end+2);this.outBuf=this.outBuf.subarray(end+2)
-   this.identity?.feed(frame)
+   this.sessionIdentity?.feed(frame)
    this.rewriteOutputFrame(frame,out)
   }
   this.inApc=!!this.activeChunk||!this.blockedChild&&this.outBuf.length>0
@@ -838,6 +907,7 @@ export class TspProxy{
      if(!j.adopt||this.surfaceId!==j.id)this.donePage=undefined
      if(this.screen){this.screen=undefined;void this.refreshWorkerChat()}
      if(!j.adopt||this.surfaceId!==j.id){
+      this.cancelSessionInput()
       this.composerImages.reset();this.resetMediaDrop()
       this.review.reset();this.review.unmount();this.workerImages.reset()
       this.surfaceId=j.id;this.surfaceKind=kind
@@ -852,6 +922,7 @@ export class TspProxy{
       this.setCoordinatorMode()
      }else if(this.mainChildIds.size||this.mountedWidgets.size)this.mainSeen=true
     }else if(verb==='x'&&j.id===this.surfaceId){
+     this.cancelSessionInput()
      if(this.donePage)out.push(Buffer.from(apc('x',{id:this.donePage.id})))
      this.donePage=undefined
      this.readPreviews.reset()
@@ -868,9 +939,13 @@ export class TspProxy{
       this.viewingWorkerId=null;this.workerChat=[];this.workerViewIds=[]
      }
      if(this.localInputPending||this.discardLocalInput||this.discardPasteEnd!==undefined){
-      this.inputBuf='';this.inputFragments=[];this.inputDecoder.decode()
+      this.inputDecoder.decode()
+      if(this.discardPasteEnd===undefined&&!PASTE_START.startsWith(this.inputBuf)&&!this.inputBuf.startsWith(PASTE_START)){
+       if(!this.discardClipboard){this.inputBuf='';this.inputFragments=[]}
+       this.localInputPending=false
+      }
+      this.discardLocalInput=this.localInputPending
      }
-     this.discardLocalInput=false;this.localInputPending=false;this.discardPasteEnd=undefined
      this.pendingInjectedOps.length=0;this.pendingTeardownOps.length=0
      this.fleet.reset([]);this.resetDock();this.mainSeen=false
      this.publishNativeAgents()
@@ -900,20 +975,26 @@ export class TspProxy{
    out.push(Buffer.from(tspOutput('f',j,`orch${assigned}`,this.apcLimit)))
   }catch{out.push(...frames)}
  }
- private insidePrompt(id:string){
+ private excludesToolDetection(id:string,tracking=false){
+  let news=false
   for(let node:string|undefined=id;node&&node!=='main';node=this.nodeParent.get(node)){
    const tracked=this.mainNodes.get(node)
-   if(tracked?.role==='omp.user'||tracked?.chatPart==='prompt'||this.wakePrompts.has(node))return true
+   if(tracked?.role==='omp.changelog'){
+    if(!tracking)return true
+    news=true
+   }
+   if(tracked?.role==='omp.user'||tracked?.chatPart==='prompt'||!news&&this.wakePrompts.has(node))return true
   }
   return false
  }
  private enclosingTool(id:string){
-  if(!this.toolCandidates.size||this.insidePrompt(id))return
+  if(!this.toolCandidates.size||this.excludesToolDetection(id,true))return
   let card:ToolCandidate|undefined
   for(let node:string|undefined=id;node&&node!=='main';node=this.nodeParent.get(node)){
    const tool=this.toolCandidates.get(node)
    if(tool?.kind==='tool'||tool?.delegate||tool?.renderWidget)return tool
    card??=tool
+   if(this.mainNodes.get(node)?.role==='omp.changelog')break
   }
   return card
  }
@@ -931,6 +1012,14 @@ export class TspProxy{
   const widget=input.match(/\bwidget_id["\\]*\s*[:=]\s*["\\\s]*(a_[a-f0-9]+)\b/)?.[1]
   tool.widgetId=widget??tool.widgetId??input.match(/\ba_[a-f0-9]{16}\b/)?.[0]
  }
+ private replayToolResult(node:TrackedNode){
+  if(node.role==='omp.changelog'||node.role==='omp.user'||node.chatPart==='prompt')return
+  if(node.text)this.trackToolText(node.id,node.text,'replace')
+  for(const id of node.children){
+   const child=this.mainNodes.get(id)
+   if(child)this.replayToolResult(child)
+  }
+ }
  private trackToolProps(id:string,{text,...props}:Record<string,unknown>){
   if(Object.keys(props).length)this.trackToolText(id,JSON.stringify(props))
   if(typeof text==='string')this.trackToolText(id,text,'replace')
@@ -941,7 +1030,8 @@ export class TspProxy{
  }
  private wakeRoot(id:string){
   for(let node:string|undefined=id;node&&node!=='main';node=this.nodeParent.get(node)){
-   if(this.userToolRows.has(node))return
+   const role=this.mainNodes.get(node)?.role
+   if(role==='omp.user.tools'||role==='omp.changelog')return
    if(this.wakePrompts.has(node))return node
   }
  }
@@ -954,9 +1044,15 @@ export class TspProxy{
   changed.add(root)
  }
  private wakeCandidate(role:unknown,chatPart:unknown,kind?:string){
+  if(role==='omp.changelog')return false
   if(this.surfaceKind==='omp'&&role==='omp.custom')return true
   if(typeof chatPart==='string')return chatPart==='prompt'
   return role==='omp.user'||this.surfaceKind!=='omp'&&role!=='omp.assistant'&&kind!=='tool'
+ }
+ private dismissToolWake(root:string,id:string){
+  const turn=this.mainNodes.get(root)
+  const toolTurn=root===id||turn?.k==='col'&&!turn.role
+  if(toolTurn&&turn?.role!=='omp.user'&&turn?.chatPart!=='prompt'&&!this.wakePrompts.get(root)?.texts.size)this.wakePrompts.delete(root)
  }
  private rebuildWake(root:string,changed:Set<string>){
   const prompt=this.wakePrompts.get(root)
@@ -964,7 +1060,11 @@ export class TspProxy{
   prompt.texts.clear()
   const collect=(id:string)=>{
    const node=this.mainNodes.get(id)
-   if(!node||this.userToolRows.has(id))return
+   if(!node||node.role==='omp.changelog'||node.role==='omp.user.tools')return
+   if(this.surfaceKind==='acp'&&!prompt.texts.size&&!prompt.receipts.length){
+    const tool=this.toolCandidates.get(id)
+    if(tool&&(tool.kind==='tool'||tool.delegate||tool.renderWidget))this.dismissToolWake(root,id)
+   }
    if(node.text)prompt.texts.set(id,node.text)
    for(const child of node.children)collect(child)
   }
@@ -994,7 +1094,7 @@ export class TspProxy{
      const wake=block.match(wakePattern)
      if(wake){
       const worker=this.events.workers().find(w=>w.id===wake[1])
-      receipts.push(receiptNode('orch.receipt.'+root+'.'+i,wake,worker,hidden,this.surfaceKind==='omp',this.events.readOnly?.()))
+      receipts.push(receiptNode('orch.receipt.'+root+'.'+i,wake,worker,hidden,this.surfaceKind==='omp',this.trayPermissions().readonly))
       continue
      }
      const peer=parsePeerMessageWake(block)
@@ -1040,7 +1140,7 @@ export class TspProxy{
  }
  private nodeText(id:string,skipTools=true):string{
   const node=this.mainNodes.get(id)
-  if(!node||node.role==='omp.thinking'||node.chatPart==='thought'||node.role==='omp.user.tools')return ''
+  if(!node||node.role==='omp.changelog'||node.role==='omp.thinking'||node.chatPart==='thought'||node.role==='omp.user.tools')return ''
   if(skipTools&&node.k==='tool')return ''
   const parts:string[]=[]
   if(node.text)parts.push(node.text)
@@ -1052,7 +1152,7 @@ export class TspProxy{
  }
  private collectTools(id:string,out:HandoffToolSummary[]){
   const node=this.mainNodes.get(id)
-  if(!node||node.role==='omp.thinking'||node.chatPart==='thought')return
+  if(!node||node.role==='omp.changelog'||node.role==='omp.thinking'||node.chatPart==='thought')return
   if(node.k==='tool'){
    const output=node.children.map(c=>this.nodeText(c,false)).filter(Boolean).join('\n').trim()
    const state:HandoffToolSummary['state']=node.status==='error'||node.status==='failed'||node.status==='err'?'err':node.status==='running'||node.status==='run'?'run':'ok'
@@ -1065,7 +1165,7 @@ export class TspProxy{
   const turns:HandoffTurn[]=[]
   for(const rootId of this.mainChildIds){
    const root=this.mainNodes.get(rootId)
-   if(!root||root.role==='omp.thinking'||root.role==='omp.welcome.block'||root.role==='omp.status-block'||(root.chatPart&&!['prompt','reply'].includes(root.chatPart)))continue
+   if(!root||root.role==='omp.changelog'||root.role==='omp.thinking'||root.role==='omp.welcome.block'||root.role==='omp.status-block'||(root.chatPart&&!['prompt','reply'].includes(root.chatPart)))continue
    const isUser=root.role==='omp.user'||root.chatPart==='prompt'||(this.surfaceKind==='acp'&&this.wakePrompts.has(rootId)&&root.role!=='omp.assistant'&&root.k!=='tool')
    const raw=this.nodeText(rootId,true).trim()
    const text=root.role==='omp.custom'&&raw.startsWith(ompReceiptMarker)?raw.slice(ompReceiptMarker.length):raw
@@ -1086,6 +1186,7 @@ export class TspProxy{
   this.readPreviews.invalidate()
   this.nodeParent.set(node.id,parentId)
   const p=node.p??{}
+  if(node.k==='agent')this.reserveIdentity(p.name)
   this.mainNodes.set(node.id,{
    id:node.id,parentId,k:node.k,blob:p.blob,path:p.path,
    href:typeof p.href==='string'?p.href:undefined,
@@ -1102,21 +1203,16 @@ export class TspProxy{
    children:[],
   })
   this.linkChild(parentId,node.id,before)
-  if(node.p?.role==='omp.user.tools')this.userToolRows.add(node.id)
   const delegate=p.name==='delegate_task'||p.role==='omp.tool.delegate_task'||p.title==='delegate_task'
   const renderWidget=isRenderWidgetProps(p)
   const tool=node.k==='tool'||p.role?.startsWith?.('omp.tool.')||p.title==='call_mcp_tool'||delegate||renderWidget
   if(tool&&this.surfaceKind==='acp'){
    const root=this.wakeRoot(node.id)
-   if(root){
-    const turn=this.mainNodes.get(root)
-    const toolTurn=root===node.id||turn?.k==='col'&&!turn.role
-    if(toolTurn&&turn?.role!=='omp.user'&&turn?.chatPart!=='prompt'&&!this.wakePrompts.get(root)?.texts.size)this.wakePrompts.delete(root)
-   }
+   if(root)this.dismissToolWake(root,node.id)
   }
   const content=nodeContent(p)
   if(content)this.trackWakeText(node.id,content,changedWakes)
-  if((node.k==='card'||tool)&&!this.insidePrompt(node.id)){
+  if((node.k==='card'||tool)&&!this.excludesToolDetection(node.id,true)){
    this.toolCandidates.set(node.id,{id:node.id,parentId,kind:node.k,text:'',delegate,renderWidget})
   }
   if(node.p)this.trackToolProps(node.id,node.p)
@@ -1137,7 +1233,7 @@ export class TspProxy{
   if(!evicted&&this.surfaceKind==='omp'&&id!=='main'){
    for(const node of removed){
     const tool=this.toolCandidates.get(node)
-    if(tool?.delegate&&tool.workerId&&!tool.hidden)this.rememberOmpAgent(tool,tool.workerId)
+    if(tool?.delegate&&tool.workerId&&!tool.hidden&&!this.excludesToolDetection(node))this.rememberOmpAgent(tool,tool.workerId)
    }
   }
   for(const [widgetId,mounted] of this.mountedWidgets){
@@ -1166,11 +1262,12 @@ export class TspProxy{
   }
   this.readPreviews.forget(removed)
   for(const node of removed){
-   this.nodeParent.delete(node);this.mainNodes.delete(node);this.toolCandidates.delete(node);this.userToolRows.delete(node);this.toolDisplayHeads.delete(node)
+   this.nodeParent.delete(node);this.mainNodes.delete(node);this.toolCandidates.delete(node);this.toolDisplayHeads.delete(node)
   }
  }
  private ompTurnBoundary(id:string){
   const node=this.mainNodes.get(id)
+  if(node?.role==='omp.changelog')return false
   return node?.chatPart==='prompt'||node?.chatPart===undefined&&node?.role==='omp.user'
    ||node?.role==='omp.custom'&&[...(this.wakePrompts.get(id)?.texts.values()??[])].join('').startsWith(ompReceiptMarker)
  }
@@ -1192,7 +1289,7 @@ export class TspProxy{
   const ops:any[]=[],byId=new Map(workers.map(w=>[w.id,w]))
   for(const tool of this.toolCandidates.values()){
    const workerId=tool.workerId
-   if(tool.hidden||!tool.delegate||!workerId)continue
+   if(tool.hidden||!tool.delegate||!workerId||this.excludesToolDetection(tool.id))continue
    if(this.surfaceKind==='omp')this.rememberOmpAgent(tool,workerId)
    if(!byId.has(workerId))continue
    tool.hidden=true
@@ -1219,8 +1316,9 @@ export class TspProxy{
   if(omp)agents.reverse()
   for(const [id,agent] of agents){
    const worker=byId.get(id),mounted=agent.mounted,hidden=!!this.viewingWorkerId
-   const node=worker?inlineAgentNode(worker,mounted?.c?.[1]?.p?.stats?.age,hidden):mounted&&{...mounted,p:{...mounted.p,hidden}}
+   const node=worker?inlineAgentNode(displayWorker(worker),mounted?.c?.[1],hidden):mounted&&{...mounted,p:{...mounted.p,hidden}}
    if(!node)continue
+   if(worker)node.c![1].p!.name=this.identity.assign(worker)
    let before=agent.toolNodeId
    if(omp){
     const turn=agent.ompTurnId
@@ -1301,6 +1399,8 @@ export class TspProxy{
    if(this.surfaceKind==='acp'&&dock.props.role==='omp.tray.card'){
     dock.observedAt=this.lastProviderAt=Math.max(Date.now(),this.lastProviderAt+0.001)
    }
+   this.reserveIdentity(dock.props.ref)
+   if(dock.props.role==='omp.tray.name')this.reserveIdentity(nodeContent(dock.props))
    this.dockNodes.set(node.id,dock)
    if(this.surfaceKind==='acp')this.composerImages.addedNode(node)
    if(parent===this.nativeTrayId)this.nativeTrayOrderDirty=true
@@ -1328,7 +1428,12 @@ export class TspProxy{
   const findRole=(role:string)=>nodes.find(([,node])=>node.props.role===role)?.[0]
   const composer=findRole('omp.composer')??(this.dockNodes.has('dock.composer')?'dock.composer':undefined)
    ??nodes.find(([,node])=>node.props.role==='omp.editor'&&this.dockNodes.get(node.parent)?.parent==='dock')?.[1].parent
+   ??nodes.find(([,node])=>node.props.role==='omp.editor'&&node.parent==='dock')?.[0]
   if(composer!==this.composerId){
+   if(this.workerComposer){
+    this.removeWorkerComposer(ops)
+    for(const [id,hidden] of this.composerControls)if(this.dockNodes.has(id))ops.push(['set',id,{hidden}])
+   }
    this.composerId=composer;this.composerSeen=!!composer;this.dirty=true
   }
   const hud=findRole('omp.hud.activity')
@@ -1568,6 +1673,7 @@ export class TspProxy{
     const role=op==='add'?node?.p?.role:this.dockNodes.get(id)?.props.role
     if(this.surfaceKind==='acp'&&(role==='omp.tray.name'||role==='omp.tray.doing'||role==='omp.tray.model'))providerContentChanged=true
     if(this.doneOverlay.props.has(id)||role==='omp.tray.peek'||
+     op==='set'&&'role'in parent&&(role?.startsWith('omp.tray.done')||parent.role?.startsWith('omp.tray.done'))||
      (op==='add'||op==='del'||op==='move')&&role?.startsWith('omp.tray.'))this.nativeTrayOrderDirty=true
    }
    if(this.screen&&(this.nativeTrayId||node?.p?.role==='omp.tray')&&(id==='dock'||parent==='dock'||this.dockNodes.has(id)||this.dockNodes.has(parent)))this.screen.dirty=true
@@ -1665,6 +1771,8 @@ export class TspProxy{
      }
      if(dockNode.parent===this.nativeTrayId&&['role','status','waiting','ref','count','item','createdAt'].some(key=>key in parent&&parent[key]!==dockNode.props[key as keyof DockProps]))this.nativeTrayOrderDirty=true
      Object.assign(dockNode.props,parent)
+     if('ref'in parent)this.reserveIdentity(dockNode.props.ref)
+     if(dockNode.props.role==='omp.tray.name')this.reserveIdentity(nodeContent(dockNode.props))
      if(this.doneOverlay?.props.get(id)===groupedCard){
       if('role'in parent)parent.role=null
       if('hidden'in parent)parent.hidden=true
@@ -1696,8 +1804,11 @@ export class TspProxy{
      if('target'in parent)tracked.target=typeof parent.target==='string'?parent.target:undefined
      if('targetKind'in parent)tracked.targetKind=typeof parent.targetKind==='string'?parent.targetKind:undefined
      if('name'in parent)tracked.name=typeof parent.name==='string'?parent.name:undefined
+     if(tracked.k==='agent'&&'name'in parent)this.reserveIdentity(tracked.name)
      if(typeof parent.status==='string')tracked.status=parent.status
+     const changelogChanged='role'in parent&&(tracked.role==='omp.changelog')!==(parent.role==='omp.changelog')
      if('role'in parent)tracked.role=typeof parent.role==='string'?parent.role:undefined
+     if(changelogChanged&&tracked.role==='omp.changelog')this.removeNewsAnchors(id,ops)
      if('chatPart'in parent)tracked.chatPart=typeof parent.chatPart==='string'?parent.chatPart:undefined
      if(('role'in parent||'chatPart'in parent)&&this.mainChildIds.has(id)){
       if(this.wakePrompts.has(id))changedWakes.add(id)
@@ -1705,6 +1816,10 @@ export class TspProxy{
        this.wakePrompts.set(id,{texts:new Map(),receipts:[],hidden:this.hiddenMainIds.has(id)})
        this.rebuildWake(id,changedWakes)
       }
+     }else if(changelogChanged){
+      const root=this.wakeRoot(tracked.parentId)
+      if(root)this.rebuildWake(root,changedWakes)
+      if(tracked.role!=='omp.changelog'&&this.enclosingTool(tracked.parentId))this.replayToolResult(tracked)
      }
      this.observeMainTodoProps(id,parent)
      if('title'in parent||'target'in parent||'name'in parent||'href'in parent||'path'in parent||'text'in parent||'lines'in parent||'spans'in parent||'role'in parent)markRead(id)
@@ -1719,6 +1834,7 @@ export class TspProxy{
    }else if(op==='text'&&typeof value==='string'){
     const dockNode=this.dockNodes.get(id)
     if(dockNode)dockNode.props.text=parent==='append'?(dockNode.props.text??(spanText(dockNode.props.spans)||dockNode.props.label||''))+value:value
+    if(dockNode?.props.role==='omp.tray.name')this.reserveIdentity(dockNode.props.text)
     const tracked=this.mainNodes.get(id)
     if(tracked){
      tracked.text=parent==='append'?tracked.text+value:value
@@ -1731,6 +1847,7 @@ export class TspProxy{
     const splice=(text:string)=>text.slice(0,parent)+node+text.slice(parent+value)
     const dock=this.dockNodes.get(id)?.props
     if(dock)dock.text=splice(dock.text??(spanText(dock.spans)||dock.label||''))
+    if(dock?.role==='omp.tray.name')this.reserveIdentity(dock.text)
     const tracked=this.mainNodes.get(id)
     if(tracked){
      tracked.text=splice(tracked.text)
@@ -1805,7 +1922,7 @@ export class TspProxy{
   let activeTool:TrackedNode|undefined
   for(const node of this.mainNodes.values()){
    if(node.k!=='tool'||(node.status!=='running'&&node.status!=='pending'))continue
-   if(runningWorkers.length&&this.toolCandidates.get(node.id)?.delegate)continue
+   if(runningWorkers.length&&this.toolCandidates.get(node.id)?.delegate&&!this.excludesToolDetection(node.id))continue
    activeTool=node
   }
   const clip=(text:string)=>text.length<=80?text:`${text.slice(0,79).replace(/[\uD800-\uDBFF]$/,'')}…`
@@ -1840,7 +1957,7 @@ export class TspProxy{
   let activeTool:TrackedNode|undefined
   for(const node of this.mainNodes.values()){
    if(node.k!=='tool'||(node.status!=='running'&&node.status!=='pending'))continue
-   if(runningWorkers.length&&this.toolCandidates.get(node.id)?.delegate)continue
+   if(runningWorkers.length&&this.toolCandidates.get(node.id)?.delegate&&!this.excludesToolDetection(node.id))continue
    activeTool=node
   }
   if(activeTool){
@@ -1947,9 +2064,29 @@ export class TspProxy{
   for(const id of this.liveWidgets)if(!this.widgets.has(id))this.liveWidgets.delete(id)
   this.flushWidgets()
  }
+ private removeNewsAnchors(id:string,ops:any[]){
+  const tool=this.toolCandidates.get(id)
+  if(tool){
+   const agent=tool.workerId&&this.inlineAgents.get(tool.workerId)
+   if(agent&&agent.toolNodeId===id){
+    if(agent.mounted)ops.push(['del',agent.mounted.id])
+    this.inlineAgents.delete(tool.workerId!)
+   }
+   if(tool.hidden){
+    tool.hidden=false
+    this.hiddenMainIds.delete(id)
+    if(!this.viewingWorkerId||!this.mainChildIds.has(id))ops.push(['set',id,{hidden:false}])
+   }
+   if(tool.widgetId&&this.mountedWidgets.get(tool.widgetId)?.toolNodeId===id){
+    ops.push(['del','orch.widget.'+tool.widgetId])
+    this.mountedWidgets.delete(tool.widgetId)
+   }
+  }
+  for(const child of this.mainNodes.get(id)?.children??[])this.removeNewsAnchors(child,ops)
+ }
  private widgetAnchorFor(widgetId:string,preferredToolId?:string|null):MountedWidget|undefined{
   const match=(tool:ToolCandidate|undefined):MountedWidget|undefined=>{
-   if(!tool||!tool.renderWidget||tool.widgetId!==widgetId||!this.mainNodes.has(tool.id))return
+   if(!tool||!tool.renderWidget||tool.widgetId!==widgetId||!this.mainNodes.has(tool.id)||this.excludesToolDetection(tool.id))return
    const parentId=tool.parentId
    const siblings=parentId==='main'?[...this.mainChildIds]:this.mainNodes.get(parentId)?.children??[]
    const index=siblings.indexOf(tool.id)
@@ -2020,7 +2157,8 @@ export class TspProxy{
   this.injectOps(ops)
  }
  resetMediaDrop(){
-  if(this.mediaDrop.pending&&this.inputBuf&&!this.localInputPending)this.discardMediaFrame=true
+  this.discardPendingClipboard()
+  if(this.mediaDrop.pending&&this.inputBuf&&!this.localInputPending&&!this.drainingClipboard)this.discardMediaFrame=true
   this.mediaDrop.reset()
   this.childWrites.length=0
   this.mediaToastId=undefined
@@ -2073,15 +2211,16 @@ export class TspProxy{
   }
   if(restore)ops.push(...this.receiptVisibilityOps(false))
   if(!retained.size){
-   this.nodeParent.clear();this.mainNodes.clear();this.userToolRows.clear()
+   this.nodeParent.clear();this.mainNodes.clear()
    return
   }
   for(const id of retained)for(const child of this.mainNodes.get(id)?.children??[])retained.add(child)
   for(const id of this.nodeParent.keys())if(!retained.has(id)){
-   this.nodeParent.delete(id);this.mainNodes.delete(id);this.userToolRows.delete(id)
+   this.nodeParent.delete(id);this.mainNodes.delete(id)
   }
  }
  resetSession(transcript=true){
+  this.cancelSessionInput()
   this.composerChipOrder=[]
   if(transcript&&this.lastNativeAgents?.length)this.lastNativeAgents=undefined
   if(transcript&&this.surfaceKind!=='omp'){
@@ -2136,6 +2275,12 @@ export class TspProxy{
    this.mainTodoSource=undefined;this.mainTodoPhases=undefined
    // Tern can replay main before emitting the session marker. Only document ops retire its mounted roots.
    this.resetTranscriptNodes(ops,restoreReceipts)
+   this.identity=new InspectorIdentity()
+   for(const node of this.mainNodes.values())if(node.k==='agent')this.reserveIdentity(node.name)
+   for(const {props} of this.dockNodes.values()){
+    this.reserveIdentity(props.ref)
+    if(props.role==='omp.tray.name')this.reserveIdentity(nodeContent(props))
+   }
   }
   if(this.composerSeen||this.nativeTrayId)ops.push(...this.trayOps([]))
   if(!ops.length)return
@@ -2203,7 +2348,7 @@ export class TspProxy{
    if(role!=='omp.tray.card'||item!=='agent'||!ref||(status!=='running'&&status!=='queued'))continue
    const agent:NativeAgent={id:ref,name:this.trayText(id,'omp.tray.name','omp.tray.head')||ref,status}
    const model=this.trayText(id,'omp.tray.model','omp.tray.meta')?.split(' · ',1)[0]
-   const doing=this.trayText(id,'omp.tray.doing')
+   const doing=this.trayText(id,'omp.tray.call','omp.tray.doing')||this.trayText(id,'omp.tray.doing')
    if(model)agent.model=model
    if(doing)agent.doing=doing
    const time=this.trayPart(id,'omp.tray.time','omp.tray.head')
@@ -2270,7 +2415,7 @@ export class TspProxy{
   const nativeDone=done&&nativePeek&&!nativePeek.props.hidden&&
    (native?.props.peek===undefined||native.props.peek===doneRef)&&(nativePeek.props.ref??native?.props.peek)===doneRef
   const focus=screen?0:this.trayFocus
-  const project=(ref:string|null)=>projectedTray(workers,ref,false,focus,access.readonly,slots,providers)
+  const project=(ref:string|null)=>projectedTray(workers,ref,false,focus,access.readonly,slots,providers,this.identity)
   let projection=project(peek??(nativeDone?doneRef:null))
   const shared=nativeDone&&(!peek||!projection.tray.p.peek)
   if(shared&&peek)projection=project(doneRef)
@@ -2288,8 +2433,8 @@ export class TspProxy{
     const label=this.trayPart(done,'omp.tray.name','omp.tray.head')
     const peekLabel=shared&&this.nativePeekId?this.trayPart(this.nativePeekId,'omp.tray.name','omp.tray.peek.head'):undefined
     let rows=0,more:string|undefined
+    const nativeList=shared?nativePeek.children.find(id=>this.dockNodes.get(id)?.props.role==='omp.tray.done'):undefined
     if(shared){
-     const nativeList=nativePeek.children.find(id=>this.dockNodes.get(id)?.props.role==='omp.tray.done')
      for(const id of nativeList?this.dockNodes.get(nativeList)!.children:[]){
       const role=this.dockNodes.get(id)?.props.role
       if(role==='omp.tray.done.item')rows++
@@ -2308,14 +2453,15 @@ export class TspProxy{
     if(label)overlay.props.set(label,{text:name})
     if(peekLabel)overlay.props.set(peekLabel,{text:name})
     if(shared){
-     overlay.parent=this.nativePeekId
+     overlay.parent=nativeList??this.nativePeekId
+     overlay.before=more
      tray.c.pop()
      const visible=Math.min(group.p.count,Math.max(0,50-rows))
      list.c.length=visible
      const earlier=Math.max(0,count-rows-visible)
      if(more)overlay.props.set(more,{text:`+${earlier} earlier`})
      else if(earlier>0)list.c.push(txt('orch.tray.done.more','omp.tray.done.more',`+${earlier} earlier`))
-     if(list.c.length)overlay.list=list
+     if(list.c.length)overlay.list=nativeList?list.c:[list]
     }
    }
   }
@@ -2337,7 +2483,7 @@ export class TspProxy{
    }
    cards.length=visible
   }
-  return {tray,native,cards,split,overlay,peek:shared?null:tray.p.peek??null}
+  return {tray,native,cards,split,overlay,peek:shared?null:projection.peek??null}
  }
  private syncDoneOverlay(ops:any[],next?:DoneOverlay){
   const old=this.doneOverlay
@@ -2351,10 +2497,11 @@ export class TspProxy{
    if(previous===props)continue
    if(this.nativeTrayOrderDirty||JSON.stringify(props)!==JSON.stringify(previous))ops.push(['set',id,props])
   }
-  if(old?.list&&(!next?.list||old.parent!==next.parent))ops.push(['del',old.list.id])
+  const previous=next?.list&&old?.parent===next.parent?old?.list:undefined
+  if(old?.list&&!previous)for(const child of old.list)ops.push(['del',child.id])
   if(next?.list){
-   if(old?.list&&old.parent===next.parent)updateView(ops,old.list,next.list)
-   else ops.push(['add',next.list.id,next.parent,null,next.list])
+   const reorder=this.nativeTrayOrderDirty||next.list.some((child,i)=>child.id!==previous?.[i]?.id)
+   updateChildren(ops,next.parent!,previous??[],next.list,next.before,reorder)
   }
   this.doneOverlay=next
  }
@@ -2363,7 +2510,7 @@ export class TspProxy{
    ...this.trayPermissions(native),
    hidden:!!native.hidden&&workers.length===0,
    quiet:!this.viewingWorkerId&&quiet,
-   peek:this.peekRef??native.peek??null,
+   peek:this.peekRef?this.identity.ref(this.peekRef):native.peek??null,
    focus:this.trayFocus>0?Math.max(native.focus??0,this.trayFocus):native.focus??null,
   }
  }
@@ -2449,7 +2596,7 @@ export class TspProxy{
    if(this.supportsWorkerScreen||!this.composerId)this.refreshTray()
   }
   if(this.workerRequest?.id!==id){
-   if(this.localInputPending)this.discardLocalInput=true
+   this.leaveWorkerInput()
    if(this.workerRequest)this.composers.get(this.workerRequest.id)?.flush()
    this.review.reset()
    this.workerImages.reset()
@@ -2488,7 +2635,11 @@ export class TspProxy{
    if(request.dirty&&this.workerRequest===request){request.dirty=false;void this.refreshWorkerChat()}
   }
  }
+ private leaveWorkerInput(){
+  if((this.localInputPending||this.drainingClipboard)&&!this.discardPendingClipboard())this.discardLocalInput=true
+ }
  exitWorkerChat(){
+  this.leaveWorkerInput()
   if(this.workerRequest)this.composers.get(this.workerRequest.id)?.flush()
   this.review.reset()
   this.workerImages.reset()
@@ -2509,7 +2660,7 @@ export class TspProxy{
   const {settled}=doneGroup(this.events.workers(),null,slots,providers)
   const entries:DoneEntry[]=settled.map(w=>{
    const source='task' in w?undefined:this.dockNodes.get(w.id)
-   return {ref:source?.props.ref??w.id,label:w.name,detail:w.summary||('task' in w?w.task:w.model),source,
+   return {ref:source?.props.ref??w.id,label:'task' in w?displayWorker(w).name:w.name,detail:w.summary||('task' in w?w.task:w.model),source,
     item:source?.props.item,createdAt:source?source.props.createdAt:w.createdAt}
   })
   if(done&&entries.length){
@@ -2601,7 +2752,7 @@ export class TspProxy{
   const copy=(id:string):ViewNode=>{
    const {k,props,children}=this.dockNodes.get(id)!
    const c=children.map(copy)
-   if(id===overlay?.parent&&overlay.list)c.push(overlay.list)
+   if(id===overlay?.parent&&overlay.list)c.splice(overlay.before?children.indexOf(overlay.before):c.length,0,...overlay.list)
    return {id,k,p:{...props,...overlay?.props.get(id)},c:c.length?c:undefined}
   }
   tray.c.splice(activeCardCount(tray.c),0,...cards.slice(split).map(copy))
@@ -2845,30 +2996,104 @@ export class TspProxy{
   }
   this.renderDraft(id)
  }
+ private discardPendingClipboard(){
+  if(this.coordinatorPaste||this.discardPasteEnd!==undefined)return false
+  if(this.drainingClipboard||this.inputBuf.startsWith(CLIPBOARD_OSC)){
+   this.drainingClipboard=true
+   this.inputBuf=this.inputBuf.endsWith('\x1b')?'\x1b':''
+   this.inputFragments.length=0
+  }else if(!this.inputBuf||!CLIPBOARD_OSC.startsWith(this.inputBuf))return false
+  this.discardClipboard=true
+  if(this.localInputPending&&!this.drainingClipboard&&this.inputBuf==='\x1b')this.discardLocalInput=true
+  else this.localInputPending=this.discardLocalInput=false
+  if(!this.inputTimer)this.scheduleInputTimeout(this.inputBuf!=='\x1b'||this.drainingClipboard)
+  return true
+ }
+ private cancelSessionInput(){
+  if(this.discardPendingClipboard())return
+  if(this.localInputPending&&this.discardPasteEnd===undefined&&PASTE_START.startsWith(this.inputBuf)){
+   this.discardPasteStart=this.inputBuf.length
+   this.inputBuf=''
+   this.localInputPending=this.discardLocalInput=false
+  }
+  this.cancelPendingInput()
+ }
+ cancelPendingInput(){
+  if(!this.inputTimer)return
+  clearTimeout(this.inputTimer)
+  this.inputTimer=undefined
+  this.inputBuf=''
+  this.inputFragments.length=0
+  this.localInputPending=this.discardLocalInput=this.drainingClipboard=this.discardClipboard=this.discardMediaFrame=false
+ }
+ private scheduleInputTimeout(clipboard:boolean){
+  const request=this.workerRequest,address=this.fleet.address,page=this.donePage
+  this.inputTimer=setTimeout(()=>{
+   const escape=this.inputBuf.endsWith('\x1b')&&!this.inputFragments.length
+   const local=this.localInputPending||this.drainingClipboard
+   const discard=this.discardLocalInput||this.discardPasteEnd!==undefined||this.discardMediaFrame||this.discardClipboard
+   this.cancelPendingInput()
+   if(escape&&!discard){
+    if(!local){
+     const key=this.mediaDrop.keys('\x1b')
+     if(key)this.events.writeChild?.(key)
+    }else if(page===this.donePage){
+     if(page)this.closeDonePage()
+     else if(request===this.workerRequest&&address===this.fleet.address)this.workerKey('\x1b')
+    }
+   }
+  },clipboard?2000:30)
+ }
  input(chunk:Uint8Array,streaming=false):Uint8Array{
-  if(this.doneEscape){clearTimeout(this.doneEscape);this.doneEscape=undefined}
-  const incoming=Buffer.from(chunk).toString('latin1')
-  if(this.surfaceKind==='acp'&&this.inputBuf.length>=1024&&
-   (this.inputBuf.startsWith(INPUT_OSC)||this.inputBuf.startsWith(INPUT_APC)||this.inputBuf.startsWith(CLIPBOARD_OSC))&&
-   !incoming.includes('\x07')&&!incoming.includes('\x1b')&&!incoming.includes('\\')){
-   this.inputFragments.push(incoming)
-   return Buffer.alloc(0)
+  if(this.inputTimer){clearTimeout(this.inputTimer);this.inputTimer=undefined}
+  let incoming=Buffer.from(chunk).toString('latin1')
+  if(this.discardPasteStart){
+   const suffix=PASTE_START.slice(this.discardPasteStart)
+   incoming=this.inputBuf+incoming
+   if(incoming.startsWith(suffix)){
+    this.discardPasteEnd=0
+    incoming=incoming.slice(suffix.length)
+   }else if(suffix.startsWith(incoming)){
+    this.inputBuf=incoming
+    return Buffer.alloc(0)
+   }
+   this.inputBuf=''
+   this.discardPasteStart=0
+  }
+  if(this.discardClipboard&&!this.drainingClipboard){
+   const prefix=this.inputBuf+incoming.slice(0,INPUT_OSC.length)
+   if(!prefix.startsWith(CLIPBOARD_OSC)&&!CLIPBOARD_OSC.startsWith(prefix)){
+    this.discardClipboard=false
+    if(!this.discardMediaFrame&&!prefix.startsWith(INPUT_OSC)&&!INPUT_OSC.startsWith(prefix)&&
+     !prefix.startsWith(INPUT_APC)&&!INPUT_APC.startsWith(prefix)&&
+     !(this.discardLocalInput&&/^\x1b(?:\[|O|\r|\n)/.test(prefix))){
+     this.inputBuf=''
+     this.localInputPending=this.discardLocalInput=false
+    }
+   }
+  }
+  if(this.discardMediaFrame&&this.inputBuf==='\x1b'&&incoming&&
+   !'\r\n\x11[]_'.includes(incoming[0])&&incoming!=='O'&&!incoming.startsWith('OM')){
+   this.inputBuf=''
+   this.discardMediaFrame=false
+  }
+  if(this.inputBuf.length>=1024&&!this.inputBuf.endsWith('\x1b')&&!/[\x00-\x1f\x7f]/.test(incoming)){
+   const clipboard=this.inputBuf.startsWith(CLIPBOARD_OSC)
+   if(clipboard||this.surfaceKind==='acp'&&(this.inputBuf.startsWith(INPUT_OSC)||this.inputBuf.startsWith(INPUT_APC))){
+    this.inputFragments.push(incoming)
+    if(clipboard)this.scheduleInputTimeout(true)
+    return Buffer.alloc(0)
+   }
   }
   const s=this.inputBuf+(this.inputFragments.length?this.inputFragments.splice(0).join(''):'')+incoming
   const workerInput=()=>!this.nativeScreens.size&&!!(this.donePage||this.viewingWorkerId||this.workerRequest||this.fleet.address)
   const mainClipboard=this.inputBuf.length>0&&!this.localInputPending&&(CLIPBOARD_OSC.startsWith(s)||s.startsWith(CLIPBOARD_OSC))
+  this.inputBuf=''
   let out='',i=0,local=!mainClipboard&&(this.localInputPending||workerInput())
   while(i<s.length){
    const rest=s.slice(i),osc=rest.startsWith(INPUT_OSC),pasteEnd=this.discardPasteEnd
    if(i)this.discardMediaFrame=false
-   if(this.drainingClipboard){
-    const end=this.clipboardEscape&&rest.startsWith('\\')?0:rest.search(/\x07|\x1b\\/)
-    if(end<0){this.clipboardEscape=rest.endsWith('\x1b');i=s.length;break}
-    i+=end+(rest[end]==='\x1b'?2:1)
-    this.drainingClipboard=false
-    this.discardLocalInput=false
-    local=workerInput()
-   }else if(this.coordinatorPaste){
+   if(this.coordinatorPaste){
     const end=rest.indexOf(PASTE_END)
     if(end<0){
      const esc=rest.lastIndexOf('\x1b')
@@ -2881,16 +3106,8 @@ export class TspProxy{
     this.coordinatorPaste=false
     if(this.childWrites.length)out+=this.childWrites.splice(0).join('')
     local=workerInput()
-   }else if(streaming&&rest==='\x1b'){
-    const page=this.donePage
-    if(page&&pasteEnd===undefined)this.doneEscape=setTimeout(()=>{
-     this.doneEscape=undefined
-     if(this.inputBuf!=='\x1b')return
-     this.inputBuf='';this.localInputPending=false
-     if(this.donePage===page)this.closeDonePage()
-    },50)
-    break
-   }else if(!local&&pasteEnd===undefined&&rest.startsWith(PASTE_START)){
+   }else if(streaming&&rest==='\x1b')break
+   else if(!this.drainingClipboard&&!local&&pasteEnd===undefined&&rest.startsWith(PASTE_START)){
     if(this.surfaceKind==='acp'&&this.events.writeChild){
      const end=rest.indexOf(PASTE_END,PASTE_START.length)
      if(end<0&&rest.length<MEDIA_PASTE_PROBE)break
@@ -2906,34 +3123,37 @@ export class TspProxy{
     const start=this.mediaDrop.ordered(PASTE_START)
     this.coordinatorPaste=start?'live':'queued'
     out+=start;i+=PASTE_START.length
-   }else if(!local&&rest.length>1&&PASTE_START.startsWith(rest)&&pasteEnd===undefined)break
-   else if((local||pasteEnd!==undefined)&&rest.startsWith(CLIPBOARD_OSC)){
+   }else if(!this.drainingClipboard&&!local&&rest.length>1&&PASTE_START.startsWith(rest)&&pasteEnd===undefined)break
+   else if(this.drainingClipboard||rest.startsWith(CLIPBOARD_OSC)){
     const worker=this.activeWorkerId
-    const canCapture=local&&pasteEnd===undefined&&!this.donePage&&!this.review.open&&!this.fleet.address&&!!worker&&this.workerRequest?.id===worker&&
-     !this.discardLocalInput&&!this.events.readOnly?.()&&this.events.workers().find(w=>w.id===worker)?.supportsImages===true
-    if(canCapture){
-     const body=rest.slice(CLIPBOARD_OSC.length)
-     const end=body.search(/\x07|\x1b\\/)
-     if(end<0)break
-     const length=CLIPBOARD_OSC.length+end+(body[end]==='\x07'?1:2)
-     if(this.workerImages.capture(worker,body.slice(0,end),blob=>this.publishBlob(blob,false)))this.refreshWorkerImages()
-     i+=length
-    }else{
-     this.drainingClipboard=true
-     this.clipboardEscape=false
-     i+=CLIPBOARD_OSC.length
-     if(worker&&!this.donePage&&!this.discardLocalInput)this.state(worker).unsupportedPaste()
+    const start=this.drainingClipboard?0:CLIPBOARD_OSC.length
+    if(this.discardClipboard)this.drainingClipboard=true
+    else if(!this.drainingClipboard&&(local||pasteEnd!==undefined)){
+     this.drainingClipboard=pasteEnd!==undefined||!!this.donePage||this.review.open||!!this.fleet.address||!worker||this.workerRequest?.id!==worker||
+      this.discardLocalInput||!!this.events.readOnly?.()||!this.events.workers().find(w=>w.id===worker)?.supportsImages
+     if(this.drainingClipboard&&worker&&!this.donePage&&!this.discardLocalInput)this.state(worker).unsupportedPaste()
     }
-   }else if(rest.startsWith(CLIPBOARD_OSC)){
-    const body=rest.slice(CLIPBOARD_OSC.length)
-    const end=body.search(/\x07|\x1b\\/)
-    if(end<0)break
-    const length=CLIPBOARD_OSC.length+end+(body[end]==='\x07'?1:2)
-    if(this.surfaceKind==='acp')this.composerImages.capture(body.slice(0,end))
-    const frame=rest.slice(0,length)
-    out+=this.surfaceKind==='acp'&&this.events.writeChild?this.mediaDrop.host5522(body.slice(0,end),frame):frame
-    local=workerInput()
+    const body=rest.slice(start)
+    const end=body.search(/[\x00-\x1f\x7f]/)
+    if(end<0||end===body.length-1&&body[end]==='\x1b'){
+     if(this.drainingClipboard)i=s.length-(end<0?0:1)
+     break
+    }
+    const terminator=body[end]==='\x07'?1:body.startsWith(ST,end)?2:0
+    const length=start+end+terminator
+    if(terminator&&!this.drainingClipboard){
+     if(local&&worker){
+      if(this.workerImages.capture(worker,body.slice(0,end),blob=>this.publishBlob(blob,false)))this.refreshWorkerImages()
+     }else{
+      if(this.surfaceKind==='acp')this.composerImages.capture(body.slice(0,end))
+      const frame=rest.slice(0,length)
+      out+=this.surfaceKind==='acp'&&this.events.writeChild?this.mediaDrop.host5522(body.slice(0,end),frame):frame
+     }
+    }
     i+=length
+    this.drainingClipboard=this.discardClipboard=false
+    this.discardLocalInput=false
+    local=workerInput()
    }else if(osc||rest.startsWith(INPUT_APC)){
     const end=rest.indexOf(ST,2),bel=osc?rest.indexOf('\x07',2):-1
     const finish=end>=0&&(bel<0||end<bel)?end:bel
@@ -2953,8 +3173,8 @@ export class TspProxy{
      if(handled!==true)out+=Buffer.from(handled||frame).toString('latin1')
     }
     if(pasteEnd===undefined){
+     if(this.discardLocalInput||!local)local=workerInput()
      this.discardLocalInput=false
-     local||=workerInput()
     }
     i+=length
    }else if((rest.length>1||pasteEnd!==undefined)&&(INPUT_OSC.startsWith(rest)||INPUT_APC.startsWith(rest)||CLIPBOARD_OSC.startsWith(rest)))break
@@ -3010,7 +3230,7 @@ export class TspProxy{
       const frame=this.doneKey(this.donePage,workerKeyText(key??rest[0]))
       if(frame)out+=Buffer.from(frame).toString('latin1')
      }else this.workerKey(this.inputDecoder.decode(Buffer.from(key??rest[0],'latin1'),{stream:true}))
-    }
+    }else local=workerInput()
     this.discardLocalInput=false
     i+=key?.length??1
    }
@@ -3019,6 +3239,8 @@ export class TspProxy{
   this.localInputPending=local&&!this.coordinatorPaste&&!!this.inputBuf
   if(!this.localInputPending)this.discardLocalInput=false
   if(i)this.discardMediaFrame=false
+  if(this.drainingClipboard||this.inputBuf.startsWith(CLIPBOARD_OSC)||this.discardClipboard&&this.inputBuf!=='\x1b')this.scheduleInputTimeout(true)
+  else if(streaming&&this.inputBuf==='\x1b'&&!this.coordinatorPaste&&this.discardPasteEnd===undefined)this.scheduleInputTimeout(false)
   return Buffer.from(out,'latin1')
  }
  private rewriteAckFrame(frame:string,osc:boolean){
@@ -3153,11 +3375,14 @@ export class TspProxy{
   const refs=batchRefs(encoded)
   if(!refs)return
   const workers=new Set(this.events.workers().map(w=>w.id))
-  const remaining:string[]=[]
+  const remaining:string[]=[],selected=new Set<string>()
   for(const ref of refs){
-   if(workers.has(ref))this.events.action(action,ref)
-   else if(ref!==doneRef)remaining.push(ref)
+   const alias=this.identity.worker(ref)
+   const id=alias??ref
+   if(!this.identity.native(ref)&&workers.has(id))selected.add(id)
+   else if(!alias&&ref!==doneRef)remaining.push(ref)
   }
+  for(const id of selected)this.events.action(action,id)
   if(remaining.length&&(this.nativeTrayId||this.surfaceKind==='omp'))return JSON.stringify(remaining)
  }
  private handleInputFrame(frame:string,osc:boolean){
@@ -3229,6 +3454,20 @@ export class TspProxy{
    const active=this.activeWorkerId
    if(this.screen&&!screen&&(id.startsWith('orch.worker.')||id.startsWith('orch.composer.')||act.startsWith('orch.worker_')))return true
    if(j.ev==='action'||j.ev==='act'){
+    if(act.startsWith('focus:')&&j.item==null){
+     const local=id===(screen?.composer??this.workerComposer)?.id
+     if(!local&&!focusComposer(this.dockNodes.get(id)?.props))return !!screen||id.startsWith('orch.')
+     const target=j.value==null&&this.identity.worker(act.slice(6))
+     if(target){void this.openWorkerChat(target);return true}
+     if(local){
+      const composer=[...this.dockNodes].find(([,node])=>focusComposer(node.props))
+      if(!composer)return true
+      j.id=composer[0]
+      j.sf=this.surfaceId
+     }
+     if(this.workerRequest)this.exitWorkerChat()
+     return local?prefix+JSON.stringify(j)+suffix:false
+    }
     const name=act.split('=',1)[0]
     if(name==='tray.batch.stop'||name==='tray.batch.kill'){
      const value=this.routeBatch(name==='tray.batch.kill'?'tray.kill':'tray.stop',act===name?j.value:act.slice(name.length+1))
@@ -3243,7 +3482,14 @@ export class TspProxy{
      else j.action=name+'='+value
      return prefix+JSON.stringify(j)+suffix
     }
-    if(this.trayPermissions().readonly&&/^tray\.(stop|kill|dismiss|dismiss_all|retry)$/.test(name))return true
+    if(this.trayPermissions().readonly&&/^(tray\.(stop|kill|dismiss|dismiss_all|retry)|agent\.steer)$/.test(name))return true
+    if(/^(tray\.(open|thread|peek|stop|kill|dismiss|retry|model)|agent\.steer)$/.test(name)){
+     const {ref}=actionTarget(act,j)
+     if(this.identity.worker(ref)){
+      this.dispatch(act,j)
+      return true
+     }
+    }
     if(name==='tray.open'&&this.surfaceKind==='acp'){
      const ref=act===name?actionTarget(act,j).ref:act.slice(name.length+1)
      if(ref.startsWith(providerPrefix)){
@@ -3296,8 +3542,8 @@ export class TspProxy{
      }
      return true
     }
-    if(this.nativeTrayId&&(this.dockNodes.has(id)||id==='orch.tray'&&name.startsWith('tray.')&&
-     (ref?!this.events.workers().some(w=>w.id===ref):!screen.peek))){
+    if(this.nativeTrayId&&(this.dockNodes.has(id)||id==='orch.tray'&&(name.startsWith('tray.')||name==='agent.steer')&&
+     (ref?this.identity.native(ref)||!this.events.workers().some(w=>w.id===ref):!screen.peek))){
      if(id==='orch.tray')j.id=this.nativeTrayId
      if(name==='tray.open'||name==='tray.thread'||name==='agent.steer')this.exitWorkerChat()
      else if(screen.peek){screen.peek=null;screen.dirty=true;this.flushWorkerChat()}
@@ -3349,7 +3595,7 @@ export class TspProxy{
      this.dismissAllSettled()
      return !this.nativeTrayId&&this.surfaceKind!=='omp'
     }
-    const worker=ref===this.viewingWorkerId||ref===this.peekRef||this.events.workers().some(w=>w.id===ref)
+    const worker=(ours||!this.identity.native(ref))&&(ref===this.viewingWorkerId||ref===this.peekRef||this.events.workers().some(w=>w.id===ref))
     const job=this.fleet.hasJob(ref)
     if(ref&&!worker&&!job&&(name==='tray.peek'||name==='tray.open')&&!ours){
      if(this.peekRef!==null){this.peekRef=null;this.refreshTray()}
@@ -3360,7 +3606,7 @@ export class TspProxy{
     }else if(name==='fleet.tape'){
      if(this.surfaceKind==='omp'&&!ours&&!(this.fleet.tapeOpen&&(value??j.value)==='off'))return false
     }else if(/^(tray\.(open|thread|stop|kill|dismiss|retry)|agent\.steer)$/.test(name)){
-     if(!ours&&!worker&&!job&&!ref.startsWith('w_'))return false
+     if(!ours&&!worker&&!job)return false
     }else if(!ours&&this.surfaceKind==='omp'){
      return !!this.viewingWorkerId&&name==='submit'&&this.dockNodes.has(id)
     }
@@ -3406,8 +3652,12 @@ export class TspProxy{
   }
  }
  dispatch(act:string,j:any){
-  const{name,value:val,ref:id}=actionTarget(act,j)
-  if(this.events.readOnly?.()&&/^(tray\.(stop|kill|dismiss|dismiss_all|retry)|agent\.steer|orch\.worker_(send|interrupt|steer_tool))$/.test(name))return
+  const{name,value:val,ref}=actionTarget(act,j)
+  const target=name.startsWith('tray.')||name==='agent.steer'?this.identity.worker(ref):undefined
+  const id=target??ref
+  if(name==='tray.model'||target&&!this.events.workers().some(w=>w.id===target))return
+  if(/^(tray\.(stop|kill|dismiss|dismiss_all|retry)|agent\.steer)$/.test(name)&&this.trayPermissions().readonly)return
+  if(this.events.readOnly?.()&&/^orch\.worker_(send|interrupt|steer_tool)$/.test(name))return
   if(name==='tray.dismiss_all'){this.dismissAllSettled(this.screen);return}
   if(name==='orch.attach_image'){
    const request=this.workerRequest
@@ -3437,7 +3687,7 @@ export class TspProxy{
    return
   }
   if(name)this.events.traceAction?.(name,id)
-  const nativeAgent=name==='agent.steer'&&j.item==='agent'&&!val&&j.id?.startsWith('dock.')&&!j.id.includes('tray')
+  const nativeAgent=!target&&name==='agent.steer'&&j.item==='agent'&&!val&&j.id?.startsWith('dock.')&&!j.id.includes('tray')
   if(name==='agent.steer'&&!nativeAgent){
    if(this.workerRequest)this.exitWorkerChat()
    this.peekRef=null
@@ -3690,7 +3940,12 @@ export async function runTspWrap(argv:string[]){
   bridge.reset,bridge.event,
   error=>debug({event:'broker-loop-error',error:String(error)}))
  const closeTray=async()=>{await proxy.flushWorkerDrafts();await tray.close(p.exitCode!==null)}
- const interrupt=()=>{restoreRaw();void closeTray().finally(()=>process.exit(130))}
+ const stopInput=()=>{
+  process.stdin.off('data',forwardInput)
+  proxy.cancelPendingInput()
+  restoreRaw()
+ }
+ const interrupt=()=>{stopInput();void closeTray().finally(()=>process.exit(130))}
  process.once('SIGINT',interrupt)
  tray.start()
  const output=(async()=>{for await(const c of p.stdout){writer.beginChild();const out=proxy.output(c);const os=out.toString();if(os.includes('_tsp;'))debug({event:'child-tsp',kinds:['_tsp;q','_tsp;o','_tsp;f','_tsp;s'].filter(x=>os.includes(x)),bytes:c.length});process.stdout.write(out);writer.endChild()}})()
@@ -3706,16 +3961,13 @@ export async function runTspWrap(argv:string[]){
   const [code]=await Promise.all([p.exited,output])
   process.exitCode=code
  }finally{
-  if(!fastStdin){
-   process.stdin.off('data',forwardInput)
-   process.stdin.pause()
-  }
+  stopInput()
+  if(!fastStdin)process.stdin.pause()
   clearInterval(ticker)
   void foreground?.close()
   udp.close()
   cleanupCustomBridge?.()
   if(cleanupCustomBridge)process.off('exit',cleanupCustomBridge)
-  restoreRaw()
   process.off('exit',restoreRaw)
   process.off('SIGINT',interrupt)
   await closeTray()

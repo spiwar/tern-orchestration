@@ -54,11 +54,56 @@ const time=(value:unknown)=>typeof value==='number'&&Number.isFinite(value)?valu
 const keyOf=(session:string,kind:string,id:string)=>JSON.stringify([session,kind,id])
 const terminalStates=new Set(['completed','complete','done','succeeded','failed','error','stopped','cancelled','canceled','finished','aborted'])
 
+class ClaudeTool{
+ private name?:string
+ private kind?:string
+ private status?:string
+ pending?:BackgroundJob
+ output?:string
+ exited=false
+ exitCode?:number
+ signal?:string
+ update(u:any){
+  const meta=u._meta
+  this.name=str(meta?.tool_name,meta?.claudeCode?.toolName,u.name)??this.name
+  this.kind=u.kind??this.kind
+  this.status=u.status??this.status
+  if(meta?.terminal_info!=null||meta?.terminal_output!=null)this.output??=''
+  const data=meta?.terminal_output?.data
+  if(typeof data==='string')this.output=((this.output??'')+data).slice(-outputLimit)
+  if(meta?.terminal_exit!==undefined){
+   this.exited=true
+   const exit=meta.terminal_exit
+   if(Number.isInteger(exit?.exit_code))this.exitCode=exit.exit_code
+   this.signal=str(exit?.signal)
+  }
+ }
+ get shell(){
+  if(!this.name)return this.kind==='execute'
+  if(/^exec_command$/i.test(this.name))return this.kind!=='read'&&this.kind!=='search'
+  return this.name==='Monitor'||/^(bash|powershell|shell|local_shell|run_shell_command|run_command)$/i.test(this.name)
+ }
+ get openTerminal(){return this.output!==undefined&&!this.exited&&this.shell}
+ get detached(){return this.status==='completed'&&this.openTerminal}
+}
+
 export class BackgroundJobs{
  private jobs=new Map<string,BackgroundJob>()
  private candidates=new Map<string,BackgroundJob>()
+ private readonly claudeTools?:Map<string,ClaudeTool>
+ constructor(claudeWorker=false){
+  if(claudeWorker)this.claudeTools=new Map()
+ }
+ get hasDetached(){
+  if(this.claudeTools)for(const tool of this.claudeTools.values())if(tool.detached)return true
+  return false
+ }
+ terminalExited(session:string,id:string){
+  const tool=this.claudeTools?.get(keyOf(session,'tool_call',id))
+  return tool?.shell&&tool.exited
+ }
  snapshot(){return [...this.jobs.values()]}
- clear(){this.jobs.clear();this.candidates.clear()}
+ clear(){this.jobs.clear();this.candidates.clear();this.claudeTools?.clear()}
  observe(session:string,u:any,typ=u.sessionUpdate??u.type,now=Date.now()){
   if(typ==='state_update'){
    const seen=new Set<string>()
@@ -71,7 +116,7 @@ export class BackgroundJobs{
    }
    let changed=seen.size>0
    for(const [key,job] of this.jobs){
-    if(job.sessionId!==session||job.kind==='async_task'||seen.has(key)||job.endedAt!=null)continue
+    if(job.sessionId!==session||job.kind==='async_task'||seen.has(key)||job.endedAt!=null||this.claudeTools?.get(key)?.detached)continue
     this.jobs.set(key,{...job,endedAt:now,status:'unlisted',cancellable:false})
     changed=true
    }
@@ -90,17 +135,29 @@ export class BackgroundJobs{
  }
  private record(session:string,kind:BackgroundJob['kind'],id:string,u:any,listed:boolean,now:number){
   if(!str(id))return false
-  const key=keyOf(session,kind,id),visible=this.jobs.has(key)||listed
-  const old=this.jobs.get(key)??this.candidates.get(key)
+  const key=keyOf(session,kind,id)
+  let tool=this.claudeTools?.get(key)
+  if(this.claudeTools&&kind==='tool_call'){
+   if(!tool){
+    tool=new ClaudeTool()
+    this.claudeTools.set(key,tool)
+   }
+   tool.update(u)
+  }
+  const detached=tool?.detached
+  const visible=this.jobs.has(key)||listed||!!detached
+  const old=this.jobs.get(key)??this.candidates.get(key)??tool?.pending
+  if(tool)tool.pending=undefined
   const raw=u.command??u.rawInput?.command??u.rawInput?.cmd??u.rawInput?.CommandLine
   const source=Array.isArray(raw)?raw.join(' '):str(raw)
   const command=(source&&Array.isArray(u.args)?[source,...u.args].join(' '):source)?.slice(0,2048)??old?.command
   const code=u.exitStatus?.exitCode??u.exitCode??u.rawOutput?.exitCode??u.rawOutput?.exit_code
-  const exitCode=Number.isInteger(code)?code:old?.exitCode
+  const exit=tool?.shell&&tool.exited?tool:undefined
+  const exitCode=detached?undefined:exit?exit.exitCode:Number.isInteger(code)?code:old?.exitCode
   const state=u.state?.state??u.state??u.status
-  const ended=u.exitStatus!=null||exitCode!=null||terminalStates.has(state)||time(u.endedAt)!=null
-  const status:BackgroundJob['status']=ended
-   ?exitCode||state==='failed'||state==='error'?'failed':u.exitStatus?.signal||['stopped','cancelled','canceled','aborted'].includes(state)?'stopped':'done'
+  const ended=exit||u.exitStatus!=null||exitCode!=null||terminalStates.has(state)||time(u.endedAt)!=null
+  const status:BackgroundJob['status']=detached?'running':ended
+   ?exitCode||state==='failed'||state==='error'?'failed':u.exitStatus?.signal||exit?.signal||['stopped','cancelled','canceled','aborted'].includes(state)?'stopped':'done'
    :old?.endedAt!=null&&!(old.status==='unlisted'&&listed)?old.status
    :state==='paused'||((!state||state==='progress')&&old?.status==='paused')?'paused':'running'
   const content=Array.isArray(u.content)?u.content.map((part:any)=>str(part?.content?.text,part?.text)??'').join(''):u.content?.text
@@ -110,13 +167,18 @@ export class BackgroundJobs{
    label:(str(u.label,u.title,u.name,u.description)??(old?.label!==id?old?.label:undefined)??command??id).slice(0,200),
    cwd:str(u.cwd,u.rawInput?.cwd)??old?.cwd,startedAt:time(u.startedAt)??old?.startedAt??now,
    endedAt:status==='running'||status==='paused'?undefined:time(u.endedAt)??old?.endedAt??now,
-   output:output.slice(-outputLimit)}
+   output:tool?.shell&&tool.output!==undefined?tool.output:output.slice(-outputLimit)}
   const dest=visible?this.jobs:this.candidates
   this.candidates.delete(key)
   dest.set(key,job)
   if(dest.size>64){
    const oldest=[...dest].find(([,j])=>!visible||j.endedAt!=null)
-   if(oldest)dest.delete(oldest[0])
+   if(oldest){
+    dest.delete(oldest[0])
+    const evicted=this.claudeTools?.get(oldest[0])
+    if(evicted?.openTerminal)evicted.pending=oldest[1]
+    else this.claudeTools?.delete(oldest[0])
+   }
   }
   return visible
  }
