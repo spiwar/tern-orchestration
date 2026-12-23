@@ -1,5 +1,5 @@
 import {afterEach,expect,spyOn,test} from 'bun:test'
-import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
+import {mkdtempSync,readFileSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {fileURLToPath} from 'node:url'
@@ -23,10 +23,11 @@ afterEach(async()=>{
 async function setup(agents:Record<string,Record<string,string>>={codex:{},agy:{},copilot:{}}){
  const dataDir=dir=mkdtempSync(join(tmpdir(),'orch-parity-'))
  const settingsPath=join(dataDir,'settings.json')
- writeFileSync(settingsPath,JSON.stringify({agents:{custom:Object.entries(agents).map(([id,env])=>({
-  id,command:process.execPath,args:[fixture],env:{PARITY_AGENT:id,PARITY_RECEIPT:join(dataDir,id+'.jsonl'),...env},
- }))}}))
- const b=broker=new Broker({dataDir,settingsPath,quietGraceMs:15})
+ const agentOverrides=Object.entries(agents).map(([id,env])=>({
+  id,name:id,source:'custom' as const,ready:true,command:process.execPath,args:[fixture],
+  env:{PARITY_AGENT:id,PARITY_RECEIPT:join(dataDir,id+'.jsonl'),...env},
+ }))
+ const b=broker=new Broker({dataDir,settingsPath,agentOverrides,quietGraceMs:15})
  await b.start()
  return {b,env:{TERN_ORCH_BROKER:join(dataDir,'broker.json')},calls:(agent:string)=>readFileSync(join(dataDir,agent+'.jsonl'),'utf8').trim().split('\n').map(line=>JSON.parse(line))}
 }
@@ -144,6 +145,7 @@ test('MCP probes only requested agents, caches discoveries, pins recent models, 
  expect(calls('agy').find(call=>call.params?.configId==='engine')?.params.value).toBe('gemini-3-pro')
  expect(calls('agy').find(call=>call.params?.configId==='reasoning_depth')?.params.value).toBe('Low')
  const options=await (await b.fetch(new Request(`${b.url}/api/handoff/options?agent=agy`,{headers:{authorization:`Bearer ${b.token}`}}))).json()
+ expect(options.agents).toContainEqual(expect.objectContaining({id:'agy',source:'custom',ready:true}))
  expect(options.efforts).toEqual(['Low','High'])
  expect(options.recent_models).toEqual([{agent:'agy',model:'gemini-3-pro',name:'Gemini 3 Pro',effort:'Low'},{agent:'agy',model:'default-model'},{agent:'agy',model:'gemini-3-pro-low',name:'Gemini 3 Pro (Low)'}])
 })

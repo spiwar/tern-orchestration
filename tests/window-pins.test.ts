@@ -244,6 +244,21 @@ events.agent_state({pane = 4, new = "idle"}, cx)
 assert(probes == 1 and string.find(sheets["pane-icons"], "omp.svg", 1, true))
 `))
 
+test('Vibe commands and ACP surface titles use the Mistral icon',()=>run(paneHarness+`
+panes[3] = {pane = 3, program = "tern", args = {"acp", "vibe"}}
+snapshot()
+assert(probes == 0 and string.find(sheets["pane-icons"], "mistral.svg", 1, true))
+events.pane_closed({pane = 3}, cx)
+panes[3] = {pane = 3, kind = "agent", program = "agent"}
+for _, title in ipairs({"Mistral Vibe", "Vibe"}) do
+	surfaces[3] = {surface = {id = "acp", title = title}}
+	focus(3)
+	assert(string.find(sheets["pane-icons"], "mistral.svg", 1, true))
+	events.pane_closed({pane = 3}, cx)
+	assert(not string.find(sheets["pane-icons"], "mistral.svg", 1, true))
+end
+`))
+
 test('new unknown ACP panes probe once, invalidate changed metadata and forget closed ids',()=>run(paneHarness+`
 snapshot()
 panes[3] = {pane = 3, kind = "agent", program = "agent"}

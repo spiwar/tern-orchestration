@@ -16,7 +16,7 @@ import type {AgentCatalogEntry,Compaction,CoordinatorBinding,DelegateInput,Dispa
 import {normalizePermissionMode,now,rid} from './types'
 import {fileURLToPath} from 'node:url'
 import {AcpWorkerRuntime,commandInput,isAllowOption,permissionOptions,permissionResult,type RuntimeHooks,type RuntimeStartOptions,type SteerResult} from './acp-runtime'
-import {discoverAgents,effortsForAgent,handoffAgents} from './agent-registry'
+import {discoverAgents,effortsForAgent,handoffAgents,type AgentSpec} from './agent-registry'
 import {isTextOnlyMode} from './provider-profiles'
 import {CatalogProbeError,matchCatalogModel,ModelUnavailableError,probeAgentCatalog,unavailableModel} from './agent-catalog'
 import {buildHandoffPacket,captureGitSnapshot} from './handoff'
@@ -35,7 +35,7 @@ export interface RuntimeLike{
  waitForToolBoundary?(toolIds:Iterable<string>,signal?:AbortSignal):Promise<'settled'|'aborted'>
  readonly jobs?:TrayWorkerSnapshot['jobs'];start(d:DispatchRecord,prompt:string):Promise<void>;stop():Promise<void>;cancel?():Promise<void>;steer?(prompt:string):Promise<SteerResult>;supportsSteer?:boolean;sessionId?:string;readonly hasBackgroundWork?:boolean}
 export type RuntimeFactory=(w:WorkerRecord,h:RuntimeHooks,o:RuntimeStartOptions)=>RuntimeLike
-export interface BrokerOpts{dataDir:string;port?:number;token?:string;quietGraceMs?:number;idleRuntimeMs?:number;catalogProbeTimeoutMs?:number;catalogWaitMs?:number;runtimeFactory?:RuntimeFactory;cliPath?:string;bunExe?:string;settingsPath?:string;onShutdown?:()=>void}
+export interface BrokerOpts{dataDir:string;port?:number;token?:string;quietGraceMs?:number;idleRuntimeMs?:number;catalogProbeTimeoutMs?:number;catalogWaitMs?:number;runtimeFactory?:RuntimeFactory;cliPath?:string;bunExe?:string;settingsPath?:string;agentOverrides?:AgentSpec[];onShutdown?:()=>void}
 const defaultCliPath=fileURLToPath(new URL('./cli.ts',import.meta.url))
 const defaultFactory:RuntimeFactory=(w,h,o)=>new AcpWorkerRuntime(w,h,o)
 const workerCompletion='Completion will wake this chat automatically — do not poll; continue other work or end your turn.'
@@ -339,7 +339,7 @@ export class Broker implements RuntimeHooks{
     }
    }
    return json({
-    agents:handoffAgents({settingsPath:this.opts.settingsPath}),recent_models,
+    agents:handoffAgents(this.opts),recent_models,
     ...(u.searchParams.has('defaults')?{models:cached?.models??[]}:{}),
     efforts:cached?.efforts??(agent?effortsForAgent(agent):undefined),
    })
@@ -500,7 +500,7 @@ export class Broker implements RuntimeHooks{
    const binding=this.sessions.current(req,false)
    return json({
     workers:binding?this.store.workersForCoordinator(binding.id,true):this.store.legacyWorkers(undefined,true),
-    available_agents:discoverAgents({settingsPath:this.opts.settingsPath}).map(({env,...agent})=>agent),
+    available_agents:discoverAgents(this.opts).map(({env,...agent})=>agent),
     windowSubscribers:[...this.winSubs.values()].reduce((total,subs)=>total+subs.size,0),
     traySubscribers:[...this.traySubs.values()].reduce((total,subs)=>total+subs.size,0),
    })
@@ -713,7 +713,7 @@ export class Broker implements RuntimeHooks{
  }
  emitMap(map:Map<string,Set<(x:any)=>void>>,key:string,x:any){for(const f of map.get(key)??[])f(x)}
  broadcastWin(x:any){for(const subs of this.winSubs.values())for(const f of subs)f(x)}
- private agentSpecs(agent?:string){return discoverAgents({settingsPath:this.opts.settingsPath}).filter(spec=>!agent||spec.id.toLowerCase()===agent.toLowerCase())}
+ private agentSpecs(agent?:string){return discoverAgents(this.opts).filter(spec=>!agent||spec.id.toLowerCase()===agent.toLowerCase())}
  async warmCatalog(agent?:string){
   await Promise.all(this.agentSpecs(agent).filter(spec=>spec.ready).map(spec=>{
    const id=spec.id.toLowerCase(),pending=this.catalogProbes.get(id)
@@ -961,7 +961,8 @@ export class Broker implements RuntimeHooks{
    let rt=this.runtimes.get(w.id)
    if(!rt){
     const priorContext=d.followUpOf?this.followUpContext(w,d):undefined
-    const ro={brokerJsonPath:join(this.opts.dataDir,'broker.json'),cliPath:cliPath(this.opts),bunExe:this.opts.bunExe??process.execPath,settingsPath:this.opts.settingsPath,catalog:this.store.agentCatalog(w.agent)[0],priorContext,
+    const ro={brokerJsonPath:join(this.opts.dataDir,'broker.json'),cliPath:cliPath(this.opts),bunExe:this.opts.bunExe??process.execPath,
+     settingsPath:this.opts.settingsPath,agentOverrides:this.opts.agentOverrides,catalog:this.store.agentCatalog(w.agent)[0],priorContext,
      dispatchToken:this.dispatchTokens.get(w.id),brokerUrl:this.url}
     rt=this.opts.runtimeFactory?.(w,this,ro)??defaultFactory(w,this,ro)
     this.runtimes.set(w.id,rt)
@@ -1569,7 +1570,7 @@ export class Broker implements RuntimeHooks{
  private async handoffInner(input:HandoffInput,sourcePane:string,sourceWindowKey:string,source?:CoordinatorBinding,signal?:AbortSignal,key?:string):Promise<HandoffReceipt>{
   const requested=(input.agent??'').trim()
   if(!requested)throw new Error('agent is required')
-  const available=handoffAgents({settingsPath:this.opts.settingsPath})
+  const available=handoffAgents(this.opts)
   const target=available.find(a=>a.id.toLowerCase()===requested.toLowerCase())
   if(!target)throw new Error(`Unknown handoff agent "${requested}". Available: ${available.filter(a=>a.ready).map(a=>a.id).join(', ')||'(none)'}`)
   if(!target.ready)throw new Error(`Unavailable handoff agent "${target.id}": ${target.detail}`)

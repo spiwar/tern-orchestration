@@ -15,7 +15,7 @@ export interface AgentSpec {
  detail?: string
 }
 
-interface DiscoveryOptions {settingsPath?: string; localAppData?: string; path?: string}
+interface DiscoveryOptions {settingsPath?: string; localAppData?: string; path?: string; agentOverrides?: AgentSpec[]}
 
 const windows = process.platform === 'win32'
 const shimDir = fileURLToPath(new URL('../shims', import.meta.url))
@@ -97,6 +97,7 @@ export function discoverAgents(opts: DiscoveryOptions = {}): AgentSpec[] {
  const omp = process.env.TERN_OMP_BIN || executable('omp', opts.path)
   || join(ternData, 'omp', 'bin', windows ? 'omp.exe' : 'omp')
  const ompReady = !!executable(omp, opts.path)
+ const vibe = executable('vibe-acp', opts.path)
  const builtins: AgentSpec[] = [
   codex,
   claude,
@@ -106,9 +107,15 @@ export function discoverAgents(opts: DiscoveryOptions = {}): AgentSpec[] {
    detail: agyReady ? undefined : `Executable not found: ${agy}`},
   {id: 'omp', name: 'omp', source: 'builtin', command: omp, args: ['acp'], ready: ompReady,
    detail: ompReady ? undefined : `Executable not found: ${omp}`},
+  {id: 'vibe', name: 'Mistral Vibe', source: 'builtin', command: vibe ?? 'vibe-acp', args: [], ready: !!vibe,
+   detail: vibe ? undefined : 'Executable not found: vibe-acp'},
  ]
  const agents = new Map(builtins.map(agent => [agent.id, agent]))
- for (const agent of customAgents(opts.settingsPath ?? defaultSettingsPath())) agents.set(agent.id.toLowerCase(), agent)
+ for (const agent of customAgents(opts.settingsPath ?? defaultSettingsPath())) {
+  const id = agent.id.toLowerCase()
+  if (agents.get(id)?.source !== 'builtin') agents.set(id, agent)
+ }
+ for (const agent of opts.agentOverrides ?? []) agents.set(agent.id.toLowerCase(), agent)
  return [...agents.values()]
 }
 

@@ -129,6 +129,7 @@ local function acp_agent(args, session)
 	end
 	return session
 end
+local reserved_shims = words_set(". .. tern tern.cmd codex claude copilot agy omp vibe")
 local function sync_custom_shims()
 	local home = tern.getenv(windows and "USERPROFILE" or "HOME")
 	local config = windows and tern.getenv("APPDATA") or (not windows and tern.getenv("XDG_CONFIG_HOME"))
@@ -147,7 +148,7 @@ local function sync_custom_shims()
 			and type(agent.id) == "string" and string.match(agent.id, "^[A-Za-z0-9._-]+$") then
 			local id = string.lower(agent.id)
 			local path = shims .. "/" .. agent.id .. extension
-			if id ~= "." and id ~= ".." and id ~= "tern" and id ~= "tern.cmd" and not tern.fs.exists(path) then
+			if not reserved_shims[id] and not tern.fs.exists(path) then
 				local written, err = pcall(tern.fs.write, path, template)
 				if not written then tern.log.warn("custom agent shim", id, tostring(err)) end
 				if written and not windows then tern.process.run({"chmod", "+x", path}, function() end) end

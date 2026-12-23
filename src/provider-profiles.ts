@@ -67,6 +67,7 @@ export const providerProfiles:readonly ProviderProfile[]=[
   modeCandidates:modes(['auto','full-access','default'],['auto','accept-edits','default'],['default'],['plan','read-only']),
   steering:'session-prompt',backgroundDialect:'agy',handoffModes:assistedHandoff,
  }),
+ define({id:'vibe',name:'Mistral Vibe',aliases:['mistral','vibe-acp','mistral vibe'],icon:'provider:mistral'}),
  define({id:'devin',name:'Devin',aliases:['devin-acp'],icon:'provider:devin',
   modeCandidates:modes(['bypass'],['smart'],['ask'],['plan'],['accept-edits']),
   strictOptions:true,textOnlyModes:['ask','read-only'],

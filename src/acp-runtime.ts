@@ -4,7 +4,7 @@ import {planPermission} from './plan-review'
 import {AcpClient} from './acp-client'
 import {questionFields,elicitationValue} from './worker-questions'
 import {acpInitialize,configOptions,matchCatalogModel,mergeSessionConfig,modeName,parseAgentCatalog,selectChoices,unavailableModel,type AcpSessionConfig,type ModelSuggestion} from './agent-catalog'
-import {resolveAgent} from './agent-registry'
+import {resolveAgent,type AgentSpec} from './agent-registry'
 import {modeCandidates,providerProfile} from './provider-profiles'
 import {isOrchestrationMcpCall,RecentToolCalls,selectLeastPrivilegedAllow} from './orch-mcp-approve'
 import type {AgentCatalogEntry,Compaction,DispatchRecord,PermissionMode,PlanStep,QuestionRecord,ToolDiff,ToolUpdate,WorkerRecord} from './types'
@@ -23,7 +23,7 @@ export interface RuntimeHooks{
  error(worker:WorkerRecord,dispatch:DispatchRecord,error:string):void
  permission(worker:WorkerRecord,dispatch:DispatchRecord,request:any,signal?:AbortSignal):Promise<any>
 }
-export interface RuntimeStartOptions{brokerJsonPath:string;cliPath:string;bunExe:string;settingsPath?:string;codexAcpPath?:string;command?:string[];catalog?:AgentCatalogEntry;priorContext?:string;dispatchToken?:string;brokerUrl?:string}
+export interface RuntimeStartOptions{brokerJsonPath:string;cliPath:string;bunExe:string;settingsPath?:string;agentOverrides?:AgentSpec[];codexAcpPath?:string;command?:string[];catalog?:AgentCatalogEntry;priorContext?:string;dispatchToken?:string;brokerUrl?:string}
 export function mapMode(mode:PermissionMode='ask',agent='codex'){return modeCandidates(agent,mode)[0]}
 
 export function permissionOptions(request:any){
@@ -244,7 +244,7 @@ export class AcpWorkerRuntime{
   const profile=this.profile
   const override=this.opts.command??(profile.id==='codex'&&this.opts.codexAcpPath
    ?[Bun.which('node')??process.execPath,this.opts.codexAcpPath]:undefined)
-  const spec=override?undefined:resolveAgent(agent,{settingsPath:this.opts.settingsPath})
+  const spec=override?undefined:resolveAgent(agent,this.opts)
   const normalizedMode=normalizePermissionMode(this.worker.mode)??'ask'
   const args=spec?(profile.prepareArgs?.(spec.args,{mode:normalizedMode})??spec.args):undefined
   const cmd=spec?[spec.command,...args!]:override!

@@ -3,6 +3,7 @@ import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:
 import {tmpdir} from 'node:os'
 import {delimiter, dirname, join, resolve} from 'node:path'
 import {discoverAgents, providerIcon, resolveAgent} from '../src/agent-registry'
+import {providerProfile} from '../src/provider-profiles'
 import {probeAgentCatalog} from '../src/agent-catalog'
 import {createBroker} from '../src/broker'
 import {Store} from '../src/db'
@@ -19,6 +20,7 @@ test('provider icons resolve aliases and normalize custom agent IDs',()=>{
   [['claude','ANTHROPIC'],'provider:anthropic'],
   [['copilot','github-copilot'],'provider:github-copilot'],
   [['agy','antigravity'],'provider:google-antigravity'],
+  [['vibe','vibe-acp','mistral','Mistral Vibe'],'provider:mistral'],
   [['devin','devin-acp'],'provider:devin'],
   [['zcode','zcode-acp'],'provider:zai'],
   [['omp'],'app-omp'],
@@ -31,7 +33,7 @@ test('provider icons resolve aliases and normalize custom agent IDs',()=>{
  }
 })
 
-test('discovers built-in and custom agents with case-insensitive overrides',()=>{
+test('discovers built-in and custom agents with case-insensitive lookup',()=>{
  const dir = tempDir()
  const settingsPath = join(dir, 'settings.json')
  const options = {settingsPath, localAppData: dir}
@@ -55,7 +57,7 @@ test('discovers built-in and custom agents with case-insensitive overrides',()=>
   ]
   writeFileSync(settingsPath,JSON.stringify({agents:{custom}}))
   const agents = discoverAgents(options)
-  expect(agents.map(agent=>agent.id)).toEqual(['codex','claude','copilot','agy','omp','custom-agent','unavailable'])
+  expect(agents.map(agent=>agent.id)).toEqual(['codex','claude','copilot','agy','omp','vibe','custom-agent','unavailable'])
   expect(agents.slice(0,5).every(agent=>agent.source==='builtin'&&agent.ready)).toBe(true)
   expect(resolveAgent('CoPiLoT',options).args).toEqual(['--acp'])
   expect(resolveAgent('AGY',options).args).toEqual(['acp'])
@@ -63,15 +65,36 @@ test('discovers built-in and custom agents with case-insensitive overrides',()=>
   expect(resolveAgent('CUSTOM-AGENT',options)).toMatchObject({...custom[0],source:'custom',ready:true})
   expect(()=>resolveAgent('disabled',options)).toThrow(/Unknown Tern ACP agent.*Available agent IDs:.*custom-agent/)
   expect(()=>resolveAgent('unavailable',options)).toThrow(/Unavailable Tern ACP agent.*Available agent IDs:.*custom-agent/)
-  writeFileSync(settingsPath,JSON.stringify({agents:{custom:[...custom,{id:'CODEX',command:process.execPath}]}}))
-  expect(discoverAgents(options).filter(agent=>agent.id.toLowerCase()==='codex')).toHaveLength(1)
-  expect(resolveAgent('codex',options)).toMatchObject({source:'custom',id:'CODEX',name:'CODEX',args:[],env:{}})
  } finally {
   for(const key of ['TERN_CODEX_ACP','TERN_CLAUDE_ACP','TERN_COPILOT_BIN','TERN_AGY_BIN','TERN_OMP_BIN']){
    if(prior[key]===undefined)delete process.env[key]
    else process.env[key]=prior[key]
   }
  }
+})
+
+test('custom settings cannot replace built-in agents even when unavailable or differently cased',()=>{
+ const dir = tempDir()
+ const options = {settingsPath:join(dir,'settings.json'),localAppData:dir,path:dir}
+ const builtins = discoverAgents(options)
+ const custom = ['CODEX','claude','CoPilot','AGY','omp','vIbE'].map(id=>({id,command:process.execPath}))
+ writeFileSync(options.settingsPath,JSON.stringify({agents:{custom}}))
+ expect(discoverAgents(options)).toEqual(builtins)
+})
+
+test('Mistral Vibe requires vibe-acp on PATH and uses standard ACP with queued steering',()=>{
+ const dir = tempDir()
+ const options = {settingsPath:join(dir,'settings.json'),localAppData:dir,path:dir}
+ const exe = process.platform==='win32'?'.exe':''
+ writeFileSync(join(dir,'vibe'+exe),'',{mode:0o755})
+ expect(()=>resolveAgent('vibe',options)).toThrow('Executable not found: vibe-acp')
+ const command = join(dir,'vibe-acp'+exe)
+ writeFileSync(command,'',{mode:0o755})
+ const vibe = resolveAgent('VIBE',options)
+ expect(vibe).toMatchObject({id:'vibe',name:'Mistral Vibe',source:'builtin',command,args:[],ready:true})
+ expect(vibe.env).toBeUndefined()
+ expect(providerProfile('mistral')).toBe(providerProfile(vibe.id))
+ expect(providerProfile(vibe.id)).toMatchObject({backgroundDialect:'standard',steering:'none'})
 })
 
 test('built-in omp prefers TERN_OMP_BIN, then PATH outside shims, then Tern bundled omp',()=>{
@@ -142,7 +165,7 @@ test('built-in Claude skips batch files and shims, prefers an explicit CLI and o
   expect(cli()).toBe(process.execPath)
   const override=join(dir,'custom')
   writeFileSync(settingsPath,JSON.stringify({agents:{custom:[{id:'claude',command:process.execPath,env:{CLAUDE_CODE_EXECUTABLE:override}}]}}))
-  expect(cli()).toBe(override)
+  expect(cli()).toBe(process.execPath)
  }finally{
   if(prior===undefined)delete process.env.CLAUDE_CODE_EXECUTABLE
   else process.env.CLAUDE_CODE_EXECUTABLE=prior
