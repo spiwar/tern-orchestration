@@ -2,116 +2,122 @@
 name: tern-visuals
 metadata:
   managed-by: tern-orchestration
-description: Use rich Markdown (SVG, Mermaid, TikZ, math) and interactive render_widget visuals (native charts, tables, docs, media and HTML/JS artifacts) in Tern ACP and native omp chats with tern-orchestration.
+description: Use rich Markdown, SVG, Mermaid, TikZ and render_widget for charts, media previews and interactive HTML in Tern ACP and omp chats.
 ---
 
 # Visuals in Tern
 
-Respect the user's format. Skip this guidance in headless worker reports, outside Tern or when `TERN_ORCH_VISUALS=0`. If `render_widget` is unavailable, use the closest static format. Never run a shell command just to draw a mockup.
+Skip outside Tern, in headless worker reports or when `TERN_ORCH_VISUALS=0`. Follow the requested format. Use prose for simple answers, Markdown for structure, widgets for interaction. Fall back to static output without `render_widget`.
 
-## When to Surprise the User Proactively (and When Not To)
+Skip decorative dashboards, single-number charts and controls with no meaningful choice. Label sample data and assumptions. Don't repeat visuals in prose, run shell commands just to draw mockups or substitute a prototype for requested code.
 
-Offer a visual when it saves the reader work. Draw a retry loop if the branches are hard to follow. If the question is how retries affect cost, give the reader a slider and show the total as it changes. Label sample data and assumptions. State the takeaway once and let the visual carry the detail.
+## Markdown
 
-Skip decorative dashboards, single-number charts and controls with no meaningful choice. A requested code change still needs an implementation.
+- Tag inferred claims `[INFERENCE]` or `[INFERENCE: note]`. Put units in table headers. Exact `high`, `medium`, `low` cells become severity pills (case-insensitive).
+- Swatches: `#abc`, `#336699`, `#33669980`. Backtick numeric shorthand (`#123`) and commit hashes (7–40 lowercase hex, letters and digits, outside links).
+- File chips need a directory or line: `dir/file.ext:line`, `[name](path:line)`, `@path`. Images: `![alt](path)`. Footnotes: `[^1]` (1–3 digits); supply the source separately.
 
-## Representation Ladder
+Open and close blocks on separate lines. Nest Markdown inside; close each child with `:::` before its parent.
 
-Pick the lightest tier that materially improves comprehension.
+| Block | Contents |
+| --- | --- |
+| `:::note Title` or `> [!NOTE] Title` | Optional title. Continue quotes with `>`. Both forms support `:::note`, `:::tip`, `:::important`, `:::warning`, `:::caution`, `:::insight`. |
+| `:::details Summary` / `:::fold` | Collapsible Markdown or use `<details><summary>More</summary>…</details>`. |
+| `:::tabs` | `:::tab Title` children, first open. |
+| `:::columns` | Equal `:::column Title` children stack on narrow screens. |
+| `:::cards` / `:::grid` | Wrapping `:::card Title` children. |
+| `:::tree` | Nested bullets. First paragraph labels each node; first sublist gives its children. |
+| `:::steps` / `:::timeline` | Numbered or bulleted list. Prefix items with `✓ ` done, `✗ ` failed, `○ ` pending or `[x] `, `[!] `, `[ ] `. |
+| `:::stats` / `:::metrics` | First list: `- value · label` or `- 80 ms → 60 ms · Latency`. Space separators. Matching units and nonzero baseline give rounded % change; zero deltas hide. |
 
-### 1. Plain prose
+### Math and fences
 
-Use a direct answer for quick questions, simple code edits and short explanations.
+- LaTeX: `$…$`, `\(…\)` inline; `$$…$$`, `\[…\]`, `math` or math-only `tex`/`latex` fences for display. Emphasis: `\textcolor{teal}{x}`, `{\color{teal}x+y}`, `\colorbox{yellow}{$x$}`, `\fcolorbox{teal}{white}{$x$}`, `\boxed`, `\cancel`, `\bcancel`, `\xcancel`, `\underbrace`, `\overbrace`.
+- `mermaid`: short labels, one statement per line. Flowcharts, sequence, state, class, ER, C4, architecture, block, requirement, Git graphs, Gantt, timelines, journeys, Kanban, mindmaps, pie, quadrant, XY, Sankey, radar, treemap, packet. Use `tikz` for precise geometry.
+- `diff`: unified patch, side by side when space allows.
+- Text 3D models: `obj`, `ply`, `stl`, `gltf`, `usd`, `usda`, `wrl`, `vrml`, `x3dv`. Use `media` for binary or existing files.
 
-### 2. Static rich Markdown
+### Static `svg` layouts and mockups
 
-- Draw mockups, layouts and spatial diagrams directly in a fenced `svg` block.
-- Use fenced `mermaid` for flows, sequences and state machines. Keep labels short and put each statement on its own line.
-- Use fenced `tikz` for precise geometry and mathematical diagrams, and fenced `math` for LaTeX equations.
-- Compare a few values in a Markdown table with units in the headings (exact `high`, `medium` or `low` cells draw severity pills).
-- Structure rich replies with Tern's native Markdown directives: callouts (`> [!NOTE]`/`[!TIP]`/`[!WARNING]`/`[!CAUTION]`/`[!INSIGHT]` or `:::insight Title … :::`), folds (`:::details Summary … :::` or `<details><summary>More</summary>…</details>`), tabs (`:::tabs` with `:::tab Title … :::`), equal-width columns (`:::columns` with `:::column Title … :::`), `[INFERENCE]` pills for inferred claims, and fenced `diff` blocks (which render side-by-side where wide).
-- Embed existing pictures with `![alt](path)` and write clickable file paths with a directory or line (`dir/file.ext`, `[name](path:line)` — bare filenames like `clip.mp4` do not auto-link).
-
-#### Design the SVG for the chat column
-
-1. Give the root a `viewBox`. Start around 360–480 units wide for a single panel, 640–800 for a split view. Stack panels if the labels would become unreadable. Avoid wide fixed dimensions.
-2. Leave the canvas transparent. Use `currentColor` or `var(--fg)` for primary text, `var(--muted)` for secondary text, and `var(--border)` and `var(--surface)` for dividers and control surfaces. Use a light accent tint behind `currentColor` labels instead of guessing the foreground of a solid accent button.
-3. Align related controls on a grid. Leave about 16 units of padding, 8 between controls, and 20–24 between baselines for 14-unit type. Use `text-anchor="end"` for right-aligned values. Split long labels with `tspan` or add height; SVG text doesn't wrap automatically.
-4. Use `var(--accent)` for selection and `var(--success)`, `var(--warning)` or `var(--error)` for status. Include a text label as well as a color. For chart series use `var(--c1)` through `var(--c6)`. Never assume a light or dark theme.
-5. Use static, self-contained shapes and text. No scripts, event handlers, external resources, animation or `foreignObject`. Escape XML characters. Check every edge, text width, and button label against the viewBox before closing the fence.
+- Transparent canvas, `viewBox` width 360–480 for one panel or 640–800 for two. Stack rather than shrink. Grid: 16 padding, 8 gaps, 14px type, 20–24 baseline spacing. Right-align with `text-anchor="end"`. Wrap manually with `tspan`; check bounds and labels.
+- Primary text: `currentColor` or `var(--fg)`. Secondary: `var(--muted)`. For selected controls, tint `var(--surface)` lightly with `var(--accent)` behind `currentColor` labels rather than guessing text contrast on solid accent fills.
+- Use `var(--border)` for outlines, `var(--success)`, `var(--warning)`, `var(--error)` with status text, and `var(--c1)` to `var(--c6)` for series. No fixed colors.
+- Escape XML. No scripts, event handlers, animation, external resources or `foreignObject`.
 
 ```svg
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 96" font-family="system-ui" font-size="14" fill="currentColor">
-  <rect x="1" y="1" width="382" height="94" rx="12" fill="none" stroke="var(--border)"/>
-  <text x="18" y="31" font-weight="600">Built-in display</text>
-  <circle cx="281" cy="26" r="4" fill="var(--success)"/>
-  <text x="365" y="31" text-anchor="end">Connected</text>
-  <text x="18" y="65" fill="var(--muted)">Brightness</text>
-  <path d="M112 60H302" stroke="var(--border)" stroke-width="5" stroke-linecap="round"/>
-  <path d="M112 60H245" stroke="var(--accent)" stroke-width="5" stroke-linecap="round"/>
-  <circle cx="245" cy="60" r="7" fill="var(--surface)" stroke="var(--accent)" stroke-width="2"/>
-  <text x="365" y="65" text-anchor="end">70%</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 56" font-family="system-ui" font-size="14" fill="currentColor">
+  <rect x="1" y="1" width="382" height="54" rx="10" fill="var(--surface)" stroke="var(--border)"/>
+  <text x="16" y="33">Built-in display</text>
+  <circle cx="276" cy="28" r="4" fill="var(--success)"/>
+  <text x="368" y="33" text-anchor="end">Connected</text>
 </svg>
 ```
 
-### 3. Native interactive widgets
+## Native `render_widget`
 
-Prefer native `render_widget` kinds whenever they fit. They render razor-sharp directly inline in chat in Tern's GPU theme without a WebView and support two-way events such as selections and comments. For standalone scatter plots, Pareto trade-offs, line/area trends, bar comparisons, donuts or heatmaps without custom simulation sliders, always pick native `kind: "chart"` over HTML. If your host's `render_widget` schema types `spec` as a string (such as `omp`), pass the same `spec` object as a JSON-encoded string.
+Pass `kind`, short `title` and object `spec`. JSON-encode `spec` once if the host expects a string. Native widgets inherit the theme and emit events. Use `placement: "side"` for full height.
 
-- `kind: "chart"` — `bars`/`spark`/`line`/`area`/`donut` take `series` (`[{value, label?, title?}]` or multi-series `[{label, values}]` with category `labels`; add `stacked: true` on `bars`, or `yLog: true` on `bars`/`line`/`area` for positive log scales), `scatter` takes `points` (`[{x, y, label?, group?, tag?, size?}]`), and `heatmap` takes `cells` (rows of `0–1`). Set `size: "lg"` for detailed plots.
-- `kind: "table"` — let readers sort or select rows. Add sparklines for history, meters for progress, badges for status or buttons for row actions.
-- `kind: "stats"` — group related headline KPIs in a strip.
-- `kind: "carousel"` — let readers swipe through slides or mockups. Use `peek`, `arrows` or `strip` for navigation.
-- `kind: "doc"` — review a Markdown plan or RFC in place with `edit: true` and inline line comments via `comment: true`.
-- `kind: "media"` — show a video, audio, image, SVG, 3D model or PDF by path (`spec: {path}`, optional git `rev`). Proactively render newly produced or compared video/audio/PDF/3D outputs inline instead of only listing their filenames.
+- `kind: "table"`: `cols`, `rows`, optional `selectable: true`. Cells can include sparklines, meters, badges or buttons. `sortable: true` on a column moves the indicator and emits `sort` with `{col, dir}`. The host must reorder and resend rows with updated `sort`. Pre-sort one-off tables.
+- `kind: "stats"`: `items: [{label: "Requests", value: "240"}]`.
+- `kind: "carousel"`: native nodes in `slides`; `variant` is `peek`, `arrows` or `strip`.
+- `kind: "doc"`: Markdown `text`. Double-click to edit, select passages to comment when enabled:
 
-#### Compare price and score
-
-Pass the following example arguments to `render_widget`. With lower prices and higher scores preferred, `frontier: "up-left"` traces the Pareto curve. In this sample, B beats C on both axes. For latency versus cost, minimize both with `"down-left"`.
 ```json
-{
-  "kind": "chart", "title": "Model price vs score",
-  "spec": {
-    "kind": "scatter", "frontier": "up-left",
-    "xLabel": "USD per million tokens", "yLabel": "Score",
-    "points": [
-      {"label": "A", "x": 1, "y": 75},
-      {"label": "B", "x": 2, "y": 86},
-      {"label": "C", "x": 3, "y": 82},
-      {"label": "D", "x": 4, "y": 90}
-    ]
-  }
-}
+{"kind":"doc","title":"Migration plan","placement":"side",
+ "spec":{"text":"# Cutover\n1. Mirror reads.\n2. Compare results before switching.","edit":true,"comment":true,"comments":[]}}
 ```
 
-#### Review a plan
+### Native views and media
 
-Double-click to edit or select text to comment on a specific passage.
+`kind: "view"` takes one root node `{k,p,c}`: kind, optional props, optional child array. IDs are assigned automatically. Limit: 32 levels, 2,000 nodes.
+
+The table lists allowed kinds, not their props. Check unfamiliar `p` fields and events in the [Tern SDK Elements reference](https://docs.stencil.so/tern/elements/index.html). If unavailable, use a documented example or Markdown rather than guessing.
+
+| Group | Allowed kinds |
+| --- | --- |
+| Layout | `col`, `row`, `card`, `section`, `rule`, `spacer`, `split`, `scroll`, `empty` |
+| Content | `text`, `md`, `doc`, `code`, `diff`, `math` |
+| Data | `kv`, `stats`, `table`, `tree`, `json`, `badge`, `kbd`, `icon`, `avatar`, `avatars`, `media`, `carousel` |
+| Navigation | `list`, `item`, `tabs`, `menu`, `menubar`, `nav`, `breadcrumb`, `pager` |
+| Motion | `spinner`, `shimmer`, `skeleton`, `elapsed`, `rate`, `progress`, `meter`, `chart` |
+| Controls | `button`, `buttons`, `select`, `switch`, `slider`, `calendar`, `date`, `field`, `checklist` |
+
+Clickable `diff`: put the unified patch in `p.text` and an action name in `p.actions.line`. Events include `side` (`old` or `new`) and applicable 1-based `old`/`new` line numbers.
+
+Preview newly produced or compared video, audio, PDF and 3D files inline with `kind: "media"` rather than just listing paths. Pass file `path` and optional Git `rev`. Images and SVG work too. Share `link` on one surface to sync pan and zoom:
 
 ```json
-{
-  "kind": "doc", "title": "Migration plan", "placement": "side",
-  "spec": {
-    "text": "# Cutover\n1. Mirror reads.\n2. Compare results for 24 hours.\n3. Switch only if all results match.",
-    "edit": true, "comment": true, "comments": []
-  }
-}
+{"kind":"view","title":"Header before and after","spec":{"k":"row","c":[
+  {"k":"media","p":{"path":"assets/header.png","rev":"HEAD","link":"header","grow":1}},
+  {"k":"media","p":{"path":"assets/header.png","link":"header","grow":1}}
+]}}
 ```
 
-### 4. Full interactive HTML/CSS/JS artifacts
+### Charts
 
-Use `render_widget` with `kind: "html"` when the user benefits from live controls, scenario presets, a clickable UI prototype, state/pipeline simulator, custom Canvas or SVG animation, or multi-step explorer.
+Use native `kind: "chart"` over HTML for standalone plots, including Pareto comparisons. Reserve HTML for custom behavior such as simulation sliders. Set `spec.kind` to the plot type, `summary` to the takeaway, `size: "lg"` for detail. In a view use the same props in `p`.
 
-- Use `placement: "auto"` (default) so Tern picks the sharpest surface (automatically opening beside chat in a Tern Browser split on Windows), or `"side"` for a full-height workspace beside chat.
-- Use injected theme tokens via CSS `var()` (`--bg`, `--surface`, `--surface-2`, `--fg`, `--muted`, `--border`, `--border-strong`, `--accent`, `--accent-soft`, `--success`, `--warning`, `--error`, `--c1`–`--c6`). Range sliders, buttons, selects and tabular numbers are pre-styled automatically.
-- Let the subject dictate the layout: bespoke `<canvas>` or `<svg>` scenes, spatial diagrams, playable simulations, split inspectors or interactive prototypes — with clear hierarchy, breathing room and direct pointer feedback (live hover readouts, drag handles or crisp state transitions).
-- Optional pre-styled utilities are available when you want a structured frame: `.shell`, `.header`/`.subtitle`, `.card`, `.kpis`/`.kpi`, `.controls`/`.control`, `.pills`/`.pill.active` and `.tooltip.show`.
-- Strict CSP requires self-contained markup with inline `<style>` and `<script>` (no external URLs or CDN scripts).
-- Keep exploration local; call `window.ternWidget.send(event, data)` only when the user clicks an explicit action (such as Apply or Confirm) to return a compact choice to chat.
+- `bars`, `spark`, `line`, `area`, `donut`: `series: [3,5,8]` or objects with `value`, optional `label` and tooltip `title`. Use `unit` except on sparks. Donut `total` overrides the center sum; `caption` goes below.
+- `bars`, `line`, `area`: multiple series share `labels` by index, e.g. `series: [{label:"A",values:[3,5]},{label:"B",values:[4,7]}]`. Bars group unless `stacked: true`. `yLog: true` plots positive values only.
+- Those three and `spark` accept dashed targets: `marks: [{value:80,tone:"warning",title:"Budget"}]`.
+- `heatmap`: `cells` matrix of 0–1 intensities and matching tooltip strings in `tips`.
+- `scatter`: `points` with `x`, `y`, optional `label`, `group`, `tag`, `size`, `title`. Set `xLabel`/`yLabel`, `xUnit`/`yUnit`, `xLog: true` for positive x. Pareto `frontier` dims dominated points: `up-left` favors lower cost and higher score, `down-left` minimizes both; also `up-right`, `down-right`.
 
 ```json
-{
-  "kind": "html", "title": "Interactive widget", "placement": "auto",
-  "html": "<style>main{display:grid;gap:12px;color:var(--fg)}</style><main><canvas id=\"scene\" width=\"640\" height=\"320\"></canvas><button class=\"primary\" id=\"apply\">Apply</button></main><script>document.querySelector('#apply').onclick=()=>window.ternWidget?.send('apply',{selected:true})</script>"
-}
+{"kind":"chart","title":"Price vs score","spec":{"kind":"scatter","frontier":"up-left",
+ "xLabel":"USD per million tokens","yLabel":"Score","points":[
+  {"label":"A","x":1,"y":75},{"label":"B","x":2,"y":86},{"label":"C","x":3,"y":82}]}}
+```
+
+## Interactive HTML/CSS/JS
+
+Use `kind: "html"` for prototypes, scenario controls, simulations, Canvas, SVG animation or multi-step explorers. Default `placement: "auto"` opens a Browser split on Windows; `"side"` requests full height.
+
+- Self-contained inline `<style>` and `<script>` only. CSP blocks external URLs and CDNs.
+- Use CSS `var()` with the SVG tokens plus `--bg`, `--surface-2`, `--border-strong`, `--accent-soft`. Sliders, buttons, selects and tabular numbers are pre-styled.
+- Helpers: `.shell`, `.header`/`.subtitle`, `.card`, `.kpis`/`.kpi`, `.controls`/`.control`, `.pills`/`.pill.active`, `.tooltip.show`.
+- Give direct hover, drag or state feedback. Keep exploration local. Only send compact choices to chat on explicit Apply or Confirm via `window.ternWidget.send(event, data)`.
+
+```json
+{"kind":"html","title":"Choose a limit","html":"<input id='limit' type='range' aria-label='Limit'><button id='apply'>Apply</button><script>document.querySelector('#apply').onclick=()=>window.ternWidget?.send('apply',{limit:document.querySelector('#limit').valueAsNumber})</script>"}
 ```
