@@ -577,12 +577,12 @@ export class AcpWorkerRuntime{
    const path=u.rawInput?.file_path??u.rawInput?.path??u.path
    const cwd=u.rawInput?.cwd??u.rawInput?.Cwd??u.rawInput?.WorkingDirectory??u.rawInput?.working_dir??u._meta?.terminal_info?.cwd
    const diffs=toolDiffs(u.content)
-   if(workId(u.toolCallId)){
-    if(u.kind==='execute')this.executeTools.add(u.toolCallId)
-    else if(typ==='tool_call')this.executeTools.delete(u.toolCallId)
-   }
-   const execute=u.kind==='execute'||this.executeTools.has(u.toolCallId)
    const command=commandInput(u.rawInput)
+   if(workId(u.toolCallId)){
+    if(u.kind==='execute'||command!=null&&!u.kind)this.executeTools.add(u.toolCallId)
+    else if(u.kind||typ==='tool_call')this.executeTools.delete(u.toolCallId)
+   }
+   const execute=u.kind==='execute'||!u.kind&&this.executeTools.has(u.toolCallId)
    const source=command??(execute?u.target:path??u.target??u.locations?.[0]?.path??diffs[0]?.path)
    const text=(Array.isArray(source)?source.join(' '):typeof source==='string'?source:'').trim()
    const target=execute||command!=null?text.slice(0,16_384):text.replace(/\s+/g,' ').slice(0,4096)

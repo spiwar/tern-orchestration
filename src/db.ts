@@ -420,9 +420,10 @@ INSERT OR IGNORE INTO coordinators(id,provider)
    const generic=/^(?:exec_command|shell_command|shell|bash|tool|run_command|mcp)$/i
    const keepLabel=!label||generic.test(label)&&old.label.trim()&&!generic.test(old.label.trim())
    const target=e.target?.trim()
+   const flattened=old.target?.replace(/\s+/g,' ')
    const keepCommand=old.kind==='execute'&&target&&(
     e.locations?.some(l=>l.path===target)||e.diffs?.some(d=>d.path===target)||
-    old.target&&(target.length<old.target.length||target===old.target.replace(/\s+/g,' '))
+    flattened&&(target===flattened||flattened.startsWith(target))
    )
    const kind=old.kind==='mcp'&&e.kind==='execute'?old.kind:e.kind??old.kind
    const event:ToolEvent={...old,label:keepLabel?old.label:label,target:keepCommand?old.target:target||old.target,

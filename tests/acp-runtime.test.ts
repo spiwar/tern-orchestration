@@ -445,8 +445,23 @@ test('location and diff updates preserve an execute command while adding file de
   expect(store.tools(runtime.worker.id)[0]).toMatchObject({target:command,locations:[{path:'src/db.ts',line:42}],files:['src/db.ts','src/acp-runtime.ts']})
   expect(store.upsertTool({...tools[1],target:'src/db.ts'}).event.target).toBe(command)
   expect(store.upsertTool({...tools[1],target:'bun test'}).event.target).toBe(command)
+  expect(store.upsertTool({...tools[1],target:'git status'}).event.target).toBe('git status')
   expect(store.upsertTool({...tools[1],target:command+' --bail'}).event.target).toBe(command+' --bail')
  }finally{store.close();await runtime.stop()}
+})
+
+test('untyped rawInput commands stay protected on location updates and yield when kind changes to read',async()=>{
+ const {runtime,start,tools}=protocolRuntime()
+ try{
+  await start([
+   {sessionUpdate:'tool_call',toolCallId:'untyped',name:'exec_command',rawInput:{command:'git status'}},
+   {sessionUpdate:'tool_call_update',toolCallId:'untyped',locations:[{path:'src/db.ts'}]},
+   {sessionUpdate:'tool_call_update',toolCallId:'untyped',kind:'read',locations:[{path:'src/db.ts'}]},
+  ])
+  expect(tools[0].target).toBe('git status')
+  expect(tools[1].target).toBeUndefined()
+  expect(tools[2].target).toBe('src/db.ts')
+ }finally{await runtime.stop()}
 })
 
 test('explicit MCP names override the execute kind on tool calls and updates',async()=>{
