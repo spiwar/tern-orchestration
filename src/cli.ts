@@ -1,14 +1,6 @@
 #!/usr/bin/env bun
-import {createBroker} from './broker'
-import {BrokerAlreadyRunningError,ensureBroker,stopBroker} from './broker-lock'
-import {serveMcp} from './mcp-server'
-import {runTspWrap} from './tsp-proxy'
-import {runCopilotAcpBridge} from './copilot-acp-bridge'
-import {runVisualBridge} from './visual-bridge'
-import {gatewayEnabled,isVisualAdapter} from './visual-guidance'
-import {restoreTernConfigDir} from './steering-bridge'
-import {defaultSettingsPath,resolveAgent} from './agent-registry'
-import {syncShellHook,removeShellHook,type ShellHookOptions} from './shell-hook'
+import {defaultSettingsPath} from './agent-registry'
+import type {ShellHookOptions} from './shell-hook'
 import {existsSync,mkdirSync,copyFileSync,readFileSync,writeFileSync,renameSync,rmSync} from 'node:fs'
 import {join,dirname} from 'node:path'
 import {homedir} from 'node:os'
@@ -60,6 +52,7 @@ export async function install(settingsPath=defaultSettingsPath(),skipLink=false,
   mkdirSync(dirname(path),{recursive:true})
   copyFileSync(join(root,'omp-extension','tern-orchestration.ts'),path)
  }
+ const {syncShellHook}=await import('./shell-hook')
  syncShellHook(shellHookOptions)
  if(!skipLink)await runTern(['plugin','link',root])
  return{settingsPath,installed:true}
@@ -78,12 +71,15 @@ export async function uninstall(settingsPath=defaultSettingsPath(),skipLink=fals
   }
  }
  rmSync(ompExtensionPath(ompDir),{force:true})
+ const {removeShellHook}=await import('./shell-hook')
  removeShellHook(shellHookOptions)
  return{settingsPath,installed:false}
 }
 
 async function main(){
  if(cmd==='broker'){
+  const {createBroker}=await import('./broker')
+  const {BrokerAlreadyRunningError}=await import('./broker-lock')
   const dataDir=dataDirOpt()
   try{
    const b=await createBroker({dataDir,settingsPath:opt('settings',defaultSettingsPath()),port:Number(opt('port','0')),onShutdown:()=>process.exit(0)})
@@ -96,8 +92,14 @@ async function main(){
    process.exitCode=1
   }
  }
- else if(cmd==='ensure-broker')console.log(JSON.stringify(await ensureBroker({dataDir:dataDirOpt(),cliPath:fileURLToPath(import.meta.url),settingsPath:opt('settings')||undefined})))
- else if(cmd==='broker-stop')console.log(JSON.stringify(await stopBroker(dataDirOpt())))
+ else if(cmd==='ensure-broker'){
+  const {ensureBroker}=await import('./broker-lock')
+  console.log(JSON.stringify(await ensureBroker({dataDir:dataDirOpt(),cliPath:fileURLToPath(import.meta.url),settingsPath:opt('settings')||undefined})))
+ }
+ else if(cmd==='broker-stop'){
+  const {stopBroker}=await import('./broker-lock')
+  console.log(JSON.stringify(await stopBroker(dataDirOpt())))
+ }
  else if(cmd==='tsp-wrap'){
   const i=args.indexOf('--')
   const options=args.slice(1,i)
@@ -115,6 +117,7 @@ async function main(){
   const effortIndex=options.indexOf('--orch-effort')
   const effort=effortIndex>=0?options[effortIndex+1]:undefined
   if(effort)process.env.TERN_ORCH_EFFORT=effort
+  const {runTspWrap}=await import('./tsp-proxy')
   await runTspWrap(command)
  }
  else if(cmd==='visual-launch'||cmd==='visual-bridge'){
@@ -131,20 +134,34 @@ async function main(){
   delete process.env.TERN_ORCH_VISUAL_AGENT
   delete process.env.TERN_ORCH_VISUAL_PATH
   delete process.env.TERN_ORCH_VISUAL_EXE
+  const {restoreTernConfigDir}=await import('./steering-bridge')
+  const {gatewayEnabled,isVisualAdapter}=await import('./visual-guidance')
   restoreTernConfigDir()
   if(!process.env.TERN_ORCH_CONNECTION||!gatewayEnabled(process.env,agent)||automatic&&!isVisualAdapter(agent,command.slice(1))){
    if(agent.toLowerCase()==='copilot'&&process.env.TERN_ORCH_COPILOT_BRIDGED!=='1'&&command.slice(1).includes('--acp')){
+    const {runCopilotAcpBridge}=await import('./copilot-acp-bridge')
     process.exitCode=await runCopilotAcpBridge(command,{visuals:false})
-   }else process.exitCode=await Bun.spawn(command,{stdin:'inherit',stdout:'inherit',stderr:'inherit'}).exited
-  }else process.exitCode=await runVisualBridge(agent,command)
+   }else{
+    const {TERN_ORCH_MCP_URL,TERN_ORCH_MCP_TOKEN,...env}=process.env
+    process.exitCode=await Bun.spawn(command,{stdin:'inherit',stdout:'inherit',stderr:'inherit',env}).exited
+   }
+  }else{
+   const {runVisualBridge}=await import('./visual-bridge')
+   process.exitCode=await runVisualBridge(agent,command)
+  }
  }
  else if(cmd==='copilot-acp-bridge'){
   if(args[1]!=='--'||!args[2])throw new Error('Usage: copilot-acp-bridge -- <real-copilot> [args]')
   const visuals=process.env.TERN_ORCH_VISUALS!=='0'&&(!!process.env.TERN_ORCH_CONNECTION||process.env.TERN_ORCH_VISUALS==='1')
+  const {runCopilotAcpBridge}=await import('./copilot-acp-bridge')
   process.exitCode=await runCopilotAcpBridge(args.slice(2),{visuals})
  }
- else if(cmd==='mcp')await serveMcp()
+ else if(cmd==='mcp'){
+  const {serveMcp}=await import('./mcp-server')
+  await serveMcp()
+ }
  else if(cmd==='agent-cli'){
+  const {resolveAgent}=await import('./agent-registry')
   const agent=resolveAgent(args[1])
   if(agent.source!=='custom')throw new Error(`The ${agent.id} CLI executable was not found on PATH`)
   process.exitCode=await Bun.spawn([agent.command,...agent.args,...args.slice(2)],{stdin:'inherit',stdout:'inherit',stderr:'inherit',env:{...process.env,...agent.env,TERN_ORCH_TSP_WRAPPED:'1'}}).exited
@@ -154,8 +171,14 @@ async function main(){
   const shellHookOptions=args.includes('--skip-shell-hook')?{profilePaths:[]}:undefined
   console.log(JSON.stringify(await operation(opt('settings',defaultSettingsPath()),args.includes('--skip-link'),args.includes('--skip-skill'),opt('omp-dir',defaultOmpDir()),shellHookOptions)))
  }
- else if(cmd==='sync-shell-hook')syncShellHook()
- else if(cmd==='remove-shell-hook')removeShellHook()
+ else if(cmd==='sync-shell-hook'){
+  const {syncShellHook}=await import('./shell-hook')
+  syncShellHook()
+ }
+ else if(cmd==='remove-shell-hook'){
+  const {removeShellHook}=await import('./shell-hook')
+  removeShellHook()
+ }
  else if(cmd==='status'||cmd==='doctor'){const broker=process.env.TERN_ORCH_BROKER;console.log(JSON.stringify({ok:true,broker:broker&&existsSync(broker)?{...JSON.parse(readFileSync(broker,'utf8')),hostToken:undefined,token:undefined}:null,bun:Bun.version,platform:process.platform}))}
  else if(['list','delegate','send','read','reply','stop','handoff','read-handoff'].includes(cmd)){
   const {callTool}=await import('./mcp-server');const map:any={list:'list_agents',delegate:'delegate_task',send:'send_to_worker',read:'read_worker',reply:'reply_to_worker',stop:'stop_worker',handoff:'handoff_session','read-handoff':'read_handoff'};const payload=args[1]?JSON.parse(args[1]):{};console.log(JSON.stringify(await callTool(map[cmd],payload),null,2))

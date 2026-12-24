@@ -4,6 +4,7 @@ import {steeringBridgeMiddleware} from './steering-bridge'
 import {modePersistenceMiddleware} from './mode-persistence'
 import {orchMcpAutoApproveMiddleware} from './orch-mcp-approve'
 import {mediaAttachmentMiddleware} from './media-attachments'
+import {providerProfile} from './provider-profiles'
 
 type Fields=Record<string,unknown>
 function fields(value:unknown):value is Fields{return typeof value==='object'&&value!==null&&!Array.isArray(value)}
@@ -26,6 +27,26 @@ function appendAntigravity(params:Fields,text:string):Fields|undefined{
  const previous=prompt.append??''
  if(typeof previous!=='string'||previous.includes(text))return
  return {...params,_meta:{...meta,antigravity:{...agy,systemPrompt:{...prompt,append:previous?previous+'\n\n'+text:text}}}}
+}
+
+export function mcpMiddleware(agent:string,env:NodeJS.ProcessEnv=process.env):AcpMiddleware{
+ const {TERN_ORCH_MCP_URL:url,TERN_ORCH_MCP_TOKEN:token}=env
+ if(!url||!token||providerProfile(agent).id==='devin')return {}
+ let http=false
+ return {
+  onInitializeResult(result){http=result.agentCapabilities?.mcpCapabilities?.http===true},
+  onClientRequest(message){
+   if(message.method==='initialize')http=false
+   if(!http||!/^session\/(new|load|resume|fork)$/.test(message.method))return
+   const servers=message.params?.mcpServers
+   if(!Array.isArray(servers))return
+   const name='tern-orchestration',index=servers.findIndex(server=>server?.name===name)
+   if(index<0)return
+   const mcpServers=servers.filter((server,i)=>i===index||server?.name!==name)
+   mcpServers[index]={type:'http',name,url,headers:[{name:'Authorization',value:'Bearer '+token}]}
+   return {...message,params:{...message.params,mcpServers}}
+  },
+ }
 }
 
 export function visualMiddleware(agent:string,guidance=visualGuidance()):AcpMiddleware{
@@ -63,7 +84,7 @@ export class VisualRelay{
  private readonly gateway:AcpGateway
  constructor(agent:string,guidance:string,send:(line:string)=>void,receive:(line:string)=>void){
   this.gateway=new AcpGateway({
-   middleware:[visualMiddleware(agent,guidance)],
+   middleware:[mcpMiddleware(agent),visualMiddleware(agent,guidance)],
    sendToAgent:value=>send(serialize(value)),
    sendToClient:value=>receive(serialize(value)),
   })
@@ -81,6 +102,7 @@ export async function runVisualBridge(agent:string,command:string[],opts:AcpGate
  const env={...process.env,...opts.env}
  const guidance=visualGuidance(env)
  return runAcpGateway(command,{...opts,provider:agent,middleware:[
+  mcpMiddleware(agent,env),
   ...(guidance?[visualMiddleware(agent,guidance)]:[]),
   mediaAttachmentMiddleware(),
   orchMcpAutoApproveMiddleware(agent,{enabled:env.TERN_ORCH_AUTO_APPROVE_MCP!=='0'}),

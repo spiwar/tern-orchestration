@@ -4,7 +4,7 @@ import {modes,sessionModes} from './copilot-modes'
 import {mediaAttachmentMiddleware} from './media-attachments'
 import {modePersistenceMiddleware} from './mode-persistence'
 import {orchMcpAutoApproveMiddleware} from './orch-mcp-approve'
-import {visualMiddleware} from './visual-bridge'
+import {mcpMiddleware,visualMiddleware} from './visual-bridge'
 import {steeringBridgeMiddleware} from './steering-bridge'
 import {visualGuidance} from './visual-guidance'
 
@@ -157,6 +157,7 @@ export async function runCopilotAcpBridge(command:string[],opts:CopilotBridgeOpt
  }
  const persistence=modePersistenceMiddleware('copilot',{env})
  const middleware:AcpMiddleware[]=[
+  mcpMiddleware('copilot',env),
   ...(guidance?[visualMiddleware('copilot',guidance)]:[]),
   mediaAttachmentMiddleware(),
   orchMcpAutoApproveMiddleware('copilot',{enabled:env.TERN_ORCH_AUTO_APPROVE_MCP!=='0'}),

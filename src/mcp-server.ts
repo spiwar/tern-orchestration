@@ -4,7 +4,13 @@ import {homedir} from 'node:os'
 import {visualGuidance} from './visual-guidance'
 import {WIDGET_KINDS} from './artifacts'
 import {pinIdPattern,pinLooks,pinTones} from './annotations'
-export interface McpEnv{TERN_ORCH_BROKER?:string;TERN_ORCH_URL?:string;TERN_ORCH_DISPATCH_TOKEN?:string;TERN_ORCH_WORKER_ID?:string;TERN_ORCH_DISPATCH_ID?:string;TERN_ORCH_CONNECTION?:string;TERN_ORCH_GENERATION?:string;TERN_PANE?:string;TERN_WINDOW_PANE?:string;TERN_WINDOW_KEY?:string;[k:string]:any}
+export interface McpEnv{
+ TERN_ORCH_BROKER?:string;TERN_ORCH_URL?:string;TERN_ORCH_DISPATCH_TOKEN?:string;TERN_ORCH_WORKER_ID?:string;TERN_ORCH_DISPATCH_ID?:string
+ TERN_ORCH_CONNECTION?:string;TERN_ORCH_GENERATION?:string;TERN_PANE?:string;TERN_WINDOW_PANE?:string;TERN_WINDOW_KEY?:string
+ mcpBroker?:{url:string;token:string;signal:AbortSignal;cwd?:string;activeDispatchId?:string}
+ [k:string]:any
+}
+export const mcpProtocolVersions:readonly string[]=['2025-11-25','2025-06-18','2025-03-26','2024-11-05']
 const workerTools=['report_done','ask_coordinator','report_progress']
 const coordTools=['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','answer_worker','stop_worker','handoff_session','read_handoff','render_widget','message_session','annotate_chat']
 export function roleFor(env:McpEnv=process.env){return env.TERN_ORCH_WORKER_ID?'worker':'coordinator'}
@@ -71,7 +77,7 @@ export function toolsFor(role:string){
 export function defaultBrokerPath(){return process.platform==='win32'?join(process.env.LOCALAPPDATA??join(homedir(),'AppData','Local'),'Tern','plugin-data','tern-orchestration','broker.json'):join(homedir(),'.local','share','tern','plugin-data','tern-orchestration','broker.json')}
 export function brokerInfo(env:McpEnv=process.env){const p=env.TERN_ORCH_BROKER??defaultBrokerPath();if(!existsSync(p))throw new Error(`broker info not found at ${p}`);return JSON.parse(readFileSync(p,'utf8'))}
 async function api(env:McpEnv,path:string,body:any={},method='POST',signal?:AbortSignal){
- const b=roleFor(env)==='worker'&&env.TERN_ORCH_URL&&env.TERN_ORCH_DISPATCH_TOKEN?{url:env.TERN_ORCH_URL,token:env.TERN_ORCH_DISPATCH_TOKEN}:brokerInfo(env)
+ const b=env.mcpBroker??(roleFor(env)==='worker'&&env.TERN_ORCH_URL&&env.TERN_ORCH_DISPATCH_TOKEN?{url:env.TERN_ORCH_URL,token:env.TERN_ORCH_DISPATCH_TOKEN}:brokerInfo(env))
  const headers:Record<string,string>={'content-type':'application/json',authorization:`Bearer ${b.token}`}
  if(roleFor(env)==='coordinator'&&env.TERN_ORCH_CONNECTION){
   const pane=env.TERN_PANE||env.TERN_WINDOW_PANE
@@ -80,7 +86,8 @@ async function api(env:McpEnv,path:string,body:any={},method='POST',signal?:Abor
   headers['x-tern-connection']=env.TERN_ORCH_CONNECTION
   if(env.TERN_ORCH_GENERATION!==undefined)headers['x-tern-generation']=env.TERN_ORCH_GENERATION
  }
- const r=await fetch(b.url+path,{method,headers,body:method==='GET'?undefined:JSON.stringify(body),signal})
+ if(env.mcpBroker)signal=signal?AbortSignal.any([signal,env.mcpBroker.signal]):env.mcpBroker.signal
+ const r=await fetch(b.url+path,{method,headers,body:method==='GET'?undefined:JSON.stringify(body),signal,redirect:'error'})
  if(!r.ok){
   const raw=await r.text()
   let message=raw
@@ -92,10 +99,11 @@ async function api(env:McpEnv,path:string,body:any={},method='POST',signal?:Abor
 export async function callTool(name:string,args:any,env:McpEnv=process.env){
  const role=roleFor(env),allowed=role==='worker'?workerTools:coordTools;if(!allowed.includes(name))throw new Error(`tool ${name} is not available in ${role} role`)
  if(role==='worker'){
-  const worker_id=env.TERN_ORCH_WORKER_ID,dispatch_id=args.dispatch_id
+  const worker_id=env.TERN_ORCH_WORKER_ID,dispatch_id=args.dispatch_id??env.mcpBroker?.activeDispatchId
+  if(args.worker_id!==undefined&&args.worker_id!==worker_id)throw new Error('worker_id does not match the worker capability')
   if(name==='report_done')return api(env,'/api/worker/report',{worker_id,dispatch_id,report:args})
-  if(name==='report_progress')return api(env,'/api/worker/progress',{worker_id,dispatch_id,...args})
-  return api(env,'/api/worker/ask',{worker_id,dispatch_id,...args})
+  if(name==='report_progress')return api(env,'/api/worker/progress',{...args,worker_id,dispatch_id})
+  return api(env,'/api/worker/ask',{...args,worker_id,dispatch_id})
  }
  const pane=env.TERN_PANE||env.TERN_WINDOW_PANE||'pane'
  if(env.TERN_ORCH_CONNECTION&&args.pane!==undefined&&args.pane!==pane)throw new Error('tool pane does not match the coordinator pane')
@@ -118,7 +126,7 @@ export async function callTool(name:string,args:any,env:McpEnv=process.env){
  }
  if(name==='render_widget')return api(env,'/api/widgets',{...args,pane,window_key:env.TERN_WINDOW_KEY??''})
  if(name==='delegate_task'){
-  const r=await api(env,'/api/delegate',{...args,mode:undefined,wait:undefined,timeout_ms:undefined,pane:args.pane??pane,window_key:env.TERN_WINDOW_KEY??'',cwd:args.cwd??process.cwd()})
+  const r=await api(env,'/api/delegate',{...args,mode:undefined,wait:undefined,timeout_ms:undefined,pane:args.pane??pane,window_key:env.TERN_WINDOW_KEY??'',cwd:args.cwd??env.mcpBroker?.cwd??process.cwd()})
   return {...r,next:'Worker spawned as a live agent card in your Tern tray. End your turn so the user can keep chatting. Completion will wake this chat automatically.'}
  }
  if(name==='send_to_worker')return api(env,`/api/workers/${args.worker_id}/followup`,args)
@@ -129,7 +137,7 @@ export async function callTool(name:string,args:any,env:McpEnv=process.env){
   return api(env,`/api/workers/${args.worker_id}/read?${query}`,{},'GET')
  }
  if(name==='stop_worker')return api(env,`/api/workers/${args.worker_id}/stop`,{close:args.close})
- if(name==='handoff_session')return api(env,'/api/handoff',{...args,mode:undefined,pane:env.TERN_ORCH_CONNECTION?pane:env.TERN_PANE??env.TERN_WINDOW_PANE,window_key:env.TERN_WINDOW_KEY??'',cwd:process.cwd()})
+ if(name==='handoff_session')return api(env,'/api/handoff',{...args,mode:undefined,pane:env.TERN_ORCH_CONNECTION?pane:env.TERN_PANE??env.TERN_WINDOW_PANE,window_key:env.TERN_WINDOW_KEY??'',cwd:env.mcpBroker?.cwd??process.cwd()})
  if(name==='read_handoff'){
   const query=new URLSearchParams({offset:String(args.offset??0)})
   return api(env,`/api/handoffs/${encodeURIComponent(args.handoff_id)}/read?${query}`,{},'GET')
@@ -138,25 +146,38 @@ export async function callTool(name:string,args:any,env:McpEnv=process.env){
  if(name==='annotate_chat')return api(env,'/api/annotations',args)
 }
 function result(x:any,compact=false){return{content:[{type:'text',text:typeof x==='string'?x:JSON.stringify(x,null,compact?0:2)}]}}
+export function mcpError(code:number,message:string,id:string|number|null=null){
+ return {jsonrpc:'2.0',id,error:{code,message}}
+}
+export async function handleMcpMessage(m:any,env:McpEnv=process.env){
+ if(m?.method===undefined&&(m?.result!==undefined||m?.error!==undefined))return
+ if(typeof m?.method!=='string'||(m.jsonrpc!==undefined&&m.jsonrpc!=='2.0'))return mcpError(-32600,'Invalid Request')
+ if(m.id===undefined)return
+ try{
+  let res={}
+  if(m.method==='initialize'){
+   const instructions=env.TERN_ORCH_VISUAL_HINT==='1'&&env.TERN_ORCH_CONNECTION&&roleFor(env)==='coordinator'?visualGuidance(env):''
+   const requested=m.params?.protocolVersion
+   const protocolVersion=mcpProtocolVersions.includes(requested)?requested:mcpProtocolVersions[0]
+   res={protocolVersion,capabilities:{tools:{}},serverInfo:{name:'tern-orchestration',version:'0.1.0'},...(instructions?{instructions}:{})}
+  }
+  else if(m.method==='tools/list')res={tools:toolsFor(roleFor(env))}
+  else if(m.method==='tools/call'){
+   const {name,arguments:args}=m.params??{}
+   try{
+    res=result(await callTool(name,args??{},env),name==='read_worker'||name==='list_agents'||name==='read_handoff')
+   }catch(e){
+    res={content:[{type:'text',text:e instanceof Error?e.message:String(e)}],isError:true}
+   }
+  }
+  else if(m.method!=='ping'&&m.method!=='notifications/initialized')return mcpError(-32601,'Method not found',m.id)
+  return {jsonrpc:'2.0',id:m.id,result:res}
+ }catch(e){return mcpError(-32000,e instanceof Error?e.message:String(e),m.id)}
+}
 export async function serveMcp(env:McpEnv=process.env){
  async function respond(m:any){
-  try{
-   let res={}
-   if(m.method==='initialize'){
-    const instructions=env.TERN_ORCH_VISUAL_HINT==='1'&&env.TERN_ORCH_CONNECTION&&roleFor(env)==='coordinator'?visualGuidance():''
-    res={protocolVersion:m.params?.protocolVersion??'2024-11-05',capabilities:{tools:{}},serverInfo:{name:'tern-orchestration',version:'0.1.0'},...(instructions?{instructions}:{})}
-   }
-   else if(m.method==='tools/list')res={tools:toolsFor(roleFor(env))}
-   else if(m.method==='tools/call'){
-    const {name,arguments:args}=m.params??{}
-    try{
-     res=result(await callTool(name,args??{},env),name==='read_worker'||name==='list_agents'||name==='read_handoff')
-    }catch(e){
-     res={content:[{type:'text',text:e instanceof Error?e.message:String(e)}],isError:true}
-    }
-   }
-   process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result:res})+'\n')
-  }catch(e){process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,error:{code:-32000,message:e instanceof Error?e.message:String(e)}})+'\n')}
+  const reply=await handleMcpMessage(m,env)
+  if(reply)process.stdout.write(JSON.stringify(reply)+'\n')
  }
  let buf=''
  process.stdin.on('data',d=>{
@@ -168,7 +189,7 @@ export async function serveMcp(env:McpEnv=process.env){
    if(!line)continue
    let m:any
    try{m=JSON.parse(line)}catch{continue}
-   if(m?.id!==undefined)void respond(m)
+   void respond(m)
   }
  })
 }

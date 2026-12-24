@@ -1,0 +1,390 @@
+import {afterEach,expect,test} from 'bun:test'
+import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {createInterface} from 'node:readline'
+import {PassThrough} from 'node:stream'
+import {AcpWorkerRuntime} from '../src/acp-runtime'
+import {foregroundJobs,jobPublisher,type BackgroundJob} from '../src/background-jobs'
+import {Broker,type RuntimeFactory} from '../src/broker'
+import {runCopilotAcpBridge} from '../src/copilot-acp-bridge'
+import {runVisualBridge} from '../src/visual-bridge'
+
+let dir:string|undefined,broker:Broker|undefined
+afterEach(async()=>{
+ try{await broker?.stop()}finally{
+  if(dir)rmSync(dir,{recursive:true,force:true})
+  dir=undefined
+  broker=undefined
+ }
+})
+async function start(runtimeFactory:RuntimeFactory=()=>({async start(){},async stop(){}})){
+ dir??=mkdtempSync(join(tmpdir(),'orch-http-mcp-'))
+ broker=new Broker({dataDir:dir,quietGraceMs:30000,runtimeFactory})
+ return broker.start()
+}
+const bearer=(token:string)=>({authorization:'Bearer '+token})
+const rpc=(method:string,params:object={},id:number|string=1)=>({jsonrpc:'2.0',id,method,params})
+const call=(name:string,args:object={})=>rpc('tools/call',{name,arguments:args})
+const initialized={jsonrpc:'2.0',method:'notifications/initialized'}
+const post=(url:string,headers:Record<string,string>,body:unknown)=>fetch(url,{
+ method:'POST',headers:{'content-type':'application/json',...headers},body:typeof body==='string'?body:JSON.stringify(body),
+})
+function client(url:string,headers:Record<string,string>){
+ return async(message:object)=>{
+  const r=await post(url,headers,message)
+  expect(r.status).toBe(200)
+  expect(r.headers.get('content-type')).toContain('application/json')
+  const reply=await r.json()
+  expect(reply).toMatchObject({jsonrpc:'2.0',id:1})
+  return reply.result
+ }
+}
+const data=(result:any)=>{
+ expect(result.isError).toBeUndefined()
+ return JSON.parse(result.content[0].text)
+}
+
+test('HTTP MCP accepts only bearer credentials and returns JSON-RPC responses or empty notifications',async()=>{
+ const b=await start(),url=b.url+'/mcp',auth=bearer(b.token)
+ for(const method of ['GET','DELETE']){
+  const r=await fetch(url,{method})
+  expect(r.status).toBe(405)
+  expect(r.headers.get('allow')).toBe('POST')
+ }
+ for(const headers of [{},bearer('bad'),bearer(b.hostToken)]){
+  expect((await post(url,headers,rpc('ping'))).status).toBe(401)
+ }
+ expect((await post(url+'?token='+b.token,{},rpc('ping'))).status).toBe(401)
+ expect((await post(url,{...auth,origin:'https://example.org'},rpc('ping'))).status).toBe(403)
+ const bad=await post(url,auth,'{')
+ expect(bad.status).toBe(400)
+ expect(await bad.json()).toMatchObject({jsonrpc:'2.0',id:null,error:{code:-32700}})
+ const mixed=await post(url,auth,[initialized,rpc('ping',{},0),rpc('unknown',{},'q')])
+ expect(await mixed.json()).toMatchObject([{id:0,result:{}},{id:'q',error:{code:-32601}}])
+ expect((await post(url,auth,[initialized])).status).toBe(202)
+})
+
+async function withTab(run:(env:NodeJS.ProcessEnv,url:string,auth:Record<string,string>,b:Broker)=>Promise<void>){
+ const b=await start()
+ const env:NodeJS.ProcessEnv={TERN_ORCH_BROKER:join(dir!,'broker.json'),TERN_ORCH_CONNECTION:'tab',TERN_ORCH_VISUAL_HINT:'1'}
+ const relay=foregroundJobs(env,()=>{})
+ try{await run(env,env.TERN_ORCH_MCP_URL!,bearer(env.TERN_ORCH_MCP_TOKEN!),b)}
+ finally{await relay.close()}
+}
+
+test('disabling the MCP relay clears inherited credentials and preserves job publishing',async()=>{
+ const env:NodeJS.ProcessEnv={...relayEnv}
+ let refreshes=0
+ const jobs=foregroundJobs(env,()=>refreshes++,{mcpRelay:false})
+ try{
+  expect(env).not.toHaveProperty('TERN_ORCH_MCP_URL')
+  expect(env).not.toHaveProperty('TERN_ORCH_MCP_TOKEN')
+  const {origin}=new URL(env.TERN_ORCH_JOB_SINK!)
+  for(const path of ['/mcp',new URL(relayEnv.TERN_ORCH_MCP_URL).pathname]){
+   expect((await post(origin+path,bearer(relayEnv.TERN_ORCH_MCP_TOKEN),rpc('ping'))).status).toBe(404)
+  }
+  const job:BackgroundJob={id:'job',sessionId:'s',kind:'terminal',label:'build',startedAt:1,status:'running',output:'',cancellable:false}
+  jobs.select('s')
+  const publish=jobPublisher(env.TERN_ORCH_JOB_SINK)!
+  await publish('s',[job])
+  expect(refreshes).toBe(1)
+  expect(jobs.jobs()).toEqual([job])
+ }finally{await jobs.close()}
+})
+
+test('relay validates Host and Origin independently against its bound loopback port',()=>withTab(async(_,url,auth)=>{
+ const {port}=new URL(url)
+ const status=async(headers:Record<string,string>)=>(await post(url,{...auth,...headers},rpc('ping'))).status
+ const foreign='outside.example:'+port
+ expect(await status({host:foreign,origin:'http://'+foreign})).toBe(403)
+ expect(await status({host:foreign})).toBe(403)
+ expect(await status({host:'localhost:0'})).toBe(403)
+ for(const origin of ['http://'+foreign,'http://localhost:0','https://localhost:'+port,'null']){
+  expect(await status({origin})).toBe(403)
+ }
+ for(const alias of ['127.0.0.1','localhost','[::1]']){
+  expect(await status({host:alias+':'+port})).toBe(200)
+  expect(await status({origin:'http://'+alias+':'+port})).toBe(200)
+ }
+}))
+
+test('HTTP initialization uses tab guidance even with different broker visuals and emoji settings',()=>withTab(async(env,url,auth)=>{
+ const previous={TERN_EMOJI_PACK:process.env.TERN_EMOJI_PACK,TERN_ORCH_VISUALS:process.env.TERN_ORCH_VISUALS}
+ const pack=join(dir!,'tab % 雪')
+ mkdirSync(pack)
+ writeFileSync(join(pack,'tabwave.png'),'')
+ writeFileSync(join(dir!,'brokerwave.png'),'')
+ const initialize=()=>client(url,auth)(rpc('initialize'))
+ try{
+  process.env.TERN_EMOJI_PACK=dir!
+  process.env.TERN_ORCH_VISUALS='1'
+  env.TERN_ORCH_VISUALS='0'
+  expect(await initialize()).not.toHaveProperty('instructions')
+  env.TERN_EMOJI_PACK=pack
+  const emojiOnly=(await initialize()).instructions
+  expect(emojiOnly).toContain(':tabwave:')
+  expect(emojiOnly).not.toContain(':brokerwave:')
+  expect(emojiOnly).not.toContain('var(--accent)')
+  env.TERN_ORCH_VISUALS='1'
+  env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS=join(process.cwd(),'skill','visuals')
+  expect((await initialize()).instructions).toBe(emojiOnly)
+  process.env.TERN_ORCH_VISUALS='0'
+  delete env.TERN_ORCH_VISUALS
+  delete env.TERN_EMOJI_PACK
+  const defaults=(await initialize()).instructions
+  expect(defaults).toContain('var(--accent)')
+  expect(defaults).not.toContain(':brokerwave:')
+  env.TERN_ORCH_VISUAL_HINT='0'
+  expect(await initialize()).not.toHaveProperty('instructions')
+ }finally{
+  for(const [key,value] of Object.entries(previous)){
+   if(value===undefined)delete process.env[key]
+   else process.env[key]=value
+  }
+ }
+}))
+
+test('initialize negotiates a supported version for subsequent HTTP requests',async()=>{
+ const b=await start(),url=b.url+'/mcp',auth=bearer(b.token)
+ const requested='2099-01-01'
+ const {protocolVersion}=await client(url,auth)(rpc('initialize',{protocolVersion:requested}))
+ expect(protocolVersion).toBe('2025-11-25')
+ const ping=(version:string)=>post(url,{...auth,'MCP-Protocol-Version':version},rpc('ping'))
+ expect((await ping(protocolVersion)).status).toBe(200)
+ expect((await ping(requested)).status).toBe(400)
+})
+
+test('broker and relay reject malformed and unsupported MCP protocol versions',()=>withTab(async(_,url,auth,b)=>{
+ for(const [endpoint,credentials] of [[b.url+'/mcp',bearer(b.token)],[url,auth]] as const){
+  const ping=async(version:string)=>(await post(endpoint,{...credentials,'MCP-Protocol-Version':version},rpc('ping'))).status
+  for(const version of ['invalid','2099-01-01','2025-03-26, 2025-06-18'])expect(await ping(version)).toBe(400)
+  for(const version of ['2025-03-26','2025-06-18','2025-11-25'])expect(await ping(version)).toBe(200)
+ }
+}))
+
+test('JSON-RPC responses receive empty acknowledgments and are omitted from batch replies',async()=>{
+ const b=await start(),url=b.url+'/mcp',auth=bearer(b.token)
+ const responses=[{jsonrpc:'2.0',id:1,result:null},{jsonrpc:'2.0',id:2,error:{code:-32601,message:'Missing'}}]
+ for(const body of [...responses,responses]){
+  const r=await post(url,auth,body)
+  expect(r.status).toBe(202)
+  expect(await r.text()).toBe('')
+ }
+ const mixed=await post(url,auth,[...responses,rpc('ping',{},3)])
+ expect(await mixed.json()).toEqual([{jsonrpc:'2.0',id:3,result:{}}])
+})
+
+test('worker and coordinator MCP tools are scoped to the authenticated role and active worker',async()=>{
+ const tokens=new Map<string,string>()
+ const b=await start((w,_,opts)=>{
+  tokens.set(w.id,opts.dispatchToken!)
+  return {async start(){},async stop(){}}
+ })
+ const first=await b.delegate({task:'First'}),second=await b.delegate({task:'Second'})
+ const url=b.url+'/mcp',token=tokens.get(first.worker_id)!
+ const worker={...bearer(token),'x-tern-worker-id':first.worker_id}
+ const coord=bearer(b.token)
+ for(const headers of [coord,worker]){
+  const send=client(url,headers)
+  const result=await send(rpc('initialize',{protocolVersion:'2025-03-26'}))
+  expect(result).toMatchObject({protocolVersion:'2025-03-26',serverInfo:{name:'tern-orchestration'},capabilities:{tools:{}}})
+  const ack=await post(url,headers,initialized)
+  expect(ack.status).toBe(202)
+  expect(await ack.text()).toBe('')
+  expect(await send(rpc('ping'))).toEqual({})
+  const tools=(await send(rpc('tools/list'))).tools.map((tool:any)=>tool.name)
+  if(headers===coord){
+   expect(tools).toHaveLength(12)
+   expect(tools).toContain('list_agents')
+   expect(data(await send(call('list_agents')))).toHaveProperty('workers')
+   expect((await send(call('report_done'))).isError).toBe(true)
+  }else{
+   expect(tools).toEqual(['report_done','ask_coordinator','report_progress'])
+   expect((await send(call('delegate_task',{task:'Forbidden'}))).isError).toBe(true)
+   expect((await send(call('list_agents'))).isError).toBe(true)
+  }
+ }
+ const send=client(url,worker)
+ for(const headers of [bearer(token),{...worker,'x-tern-worker-id':second.worker_id},{...worker,'x-tern-dispatch-id':second.dispatch_id}]){
+  expect((await post(url,headers,rpc('tools/list'))).status).toBe(403)
+ }
+ for(const spoof of [{worker_id:second.worker_id},{dispatch_id:second.dispatch_id}]){
+  expect((await send(call('report_progress',{...spoof,text:'Wrong worker'}))).isError).toBe(true)
+ }
+ expect(data(await send(call('report_progress',{text:'Working'})))).toEqual({ok:true,dispatch_id:first.dispatch_id})
+ const ask=send(call('ask_coordinator',{question:'Ready?',dispatch_id:first.dispatch_id}))
+ for(let i=0;i<200&&!b.store.hasPendingQuestion(first.worker_id);i++)await Bun.sleep(10)
+ const [question]=b.store.pendingQuestionsForWorker(first.worker_id)
+ b.replyToWorker(question.id,'yes')
+ expect(data(await ask)).toEqual({answer:'yes'})
+ expect(data(await send(call('report_done',{outcome:'done',subject:'Complete',summary:'Finished'})))).toEqual({ok:true,dispatch_id:first.dispatch_id})
+ expect((await post(url,worker,rpc('tools/list'))).status).toBe(401)
+ expect(b.store.worker(second.worker_id)?.status).toBe('running')
+})
+
+test('a tab relay authenticates locally and follows a restarted broker with a new token and port',async()=>{
+ const first=await start()
+ const binding={pane:'pane-1',windowKey:'window',connection:'tab-1',sessionId:'session',provider:'codex',cwd:dir}
+ const env:NodeJS.ProcessEnv={TERN_ORCH_BROKER:join(dir!,'broker.json'),TERN_WINDOW_PANE:binding.pane,
+  TERN_WINDOW_KEY:binding.windowKey,TERN_ORCH_CONNECTION:binding.connection,TERN_ORCH_VISUAL_HINT:'1'}
+ const relay=foregroundJobs(env,()=>{})
+ try{
+  const url=env.TERN_ORCH_MCP_URL!,auth=bearer(env.TERN_ORCH_MCP_TOKEN!),send=client(url,auth)
+  expect((await post(url,{},rpc('ping'))).status).toBe(401)
+  expect((await post(url,bearer(first.token),rpc('ping'))).status).toBe(401)
+  expect((await fetch(url)).status).toBe(405)
+  expect((await post(url,auth,initialized)).status).toBe(202)
+  expect((await post(url,auth,'[')).status).toBe(400)
+  const ready=first.attachCoordinator(binding)
+  expect((await send(rpc('initialize'))).instructions).toBeTruthy()
+  env.TERN_ORCH_GENERATION=String(ready.generation+1)
+  expect((await send(call('list_agents'))).isError).toBe(true)
+  env.TERN_ORCH_GENERATION=String(ready.generation)
+  expect(data(await send(call('list_agents')))).toHaveProperty('workers')
+  await first.stop()
+  const down=await post(url,auth,rpc('ping'))
+  expect(down.status).toBe(503)
+  expect(await down.json()).toMatchObject({id:1,error:{code:-32000}})
+  const second=await start()
+  expect(second.url).not.toBe(first.url)
+  expect(second.token).not.toBe(first.token)
+  delete env.TERN_ORCH_GENERATION
+  const attached=second.attachCoordinator(binding)
+  const receipt=data(await send(call('delegate_task',{task:'After restart'})))
+  expect(second.store.worker(receipt.worker_id)).toMatchObject({pane:binding.pane,windowKey:binding.windowKey,coordinatorId:attached.id,cwd:dir})
+ }finally{await relay.close()}
+})
+
+function adapter(http?:boolean){
+ return [process.execPath,'-e',`
+  import {createInterface} from 'node:readline'
+  const agentCapabilities=${JSON.stringify({loadSession:true,mcpCapabilities:http===undefined?undefined:{http}})}
+  const opens=[],prompts=[]
+  const relay=[process.env.TERN_ORCH_MCP_URL,process.env.TERN_ORCH_MCP_TOKEN]
+  for await(const line of createInterface({input:process.stdin})){
+   const {id,method,params}=JSON.parse(line)
+   let result={}
+   if(method==='initialize')result={protocolVersion:1,agentCapabilities}
+   if(['session/new','session/load','session/resume','session/fork'].includes(method)){
+    opens.push({method,params})
+    result={sessionId:'s1',servers:params.mcpServers,modes:{currentModeId:'ask',availableModes:[{id:'ask'}]}}
+   }
+   if(method==='session/prompt'){prompts.push(params.sessionId);result={stopReason:'end_turn'}}
+   if(method==='test/state')result={opens,prompts,relay}
+   if(id!==undefined)console.log(JSON.stringify({jsonrpc:'2.0',id,result}))
+  }
+ `]
+}
+
+const relayEnv={TERN_ORCH_MCP_URL:'http://127.0.0.1:4111/mcp/tab',TERN_ORCH_MCP_TOKEN:'tab-token'}
+test('direct visual bridge passthrough strips relay credentials',()=>{
+ const inspect='console.log(JSON.stringify([process.env.TERN_ORCH_MCP_URL,process.env.TERN_ORCH_MCP_TOKEN]))'
+ const child=Bun.spawnSync([process.execPath,join(process.cwd(),'src','cli.ts'),'visual-bridge','devin','--',process.execPath,'-e',inspect],{
+  env:{...process.env,...relayEnv,TERN_ORCH_CONNECTION:undefined},stdout:'pipe',stderr:'pipe',windowsHide:true,
+ })
+ expect(child.exitCode).toBe(0)
+ expect(JSON.parse(child.stdout.toString())).toEqual([null,null])
+})
+
+async function workerSession(agent:string,http?:boolean,load=false){
+ const b=await start((worker,hooks,opts)=>new AcpWorkerRuntime(
+  load?{...worker,acpSessionId:'s1'}:worker,hooks,{...opts,command:adapter(http)},
+ ))
+ const previous={TERN_ORCH_MCP_URL:process.env.TERN_ORCH_MCP_URL,TERN_ORCH_MCP_TOKEN:process.env.TERN_ORCH_MCP_TOKEN}
+ Object.assign(process.env,relayEnv)
+ try{
+  const receipt=await b.delegate({task:'Run',agent,mode:'ask'})
+  const runtime=b.runtimes.get(receipt.worker_id) as AcpWorkerRuntime
+  const state=async()=>{
+   for(let i=0;i<300&&runtime.executing;i++)await Bun.sleep(10)
+   expect(runtime.executing).toBe(false)
+   expect(b.store.worker(receipt.worker_id)?.error).toBeFalsy()
+   return runtime.client!.request('test/state')
+  }
+  const {opens,prompts,relay}=await state()
+  expect(relay).toEqual([null,null])
+  expect(opens).toHaveLength(1)
+  expect(opens[0].method).toBe(load?'session/load':'session/new')
+  expect(prompts).toEqual(['s1'])
+  expect(opens[0].params.mcpServers).toHaveLength(1)
+  return {b,receipt,state,server:opens[0].params.mcpServers[0]}
+ }finally{
+  for(const [key,value] of Object.entries(previous)){
+   if(value===undefined)delete process.env[key]
+   else process.env[key]=value
+  }
+ }
+}
+
+test.each(['new','load'])('headless HTTP session/%s keeps its scoped token across follow-up dispatches',async method=>{
+ const {b,receipt,state,server}=await workerSession('codex',true,method==='load')
+ const {worker_id,dispatch_id}=receipt
+ expect(server).toEqual({type:'http',name:'tern-orchestration',url:b.url+'/mcp',headers:[
+  {name:'Authorization',value:expect.stringMatching(/^Bearer .+/)},
+  {name:'x-tern-worker-id',value:worker_id},{name:'x-tern-dispatch-id',value:dispatch_id},
+ ]})
+ const send=client(server.url,Object.fromEntries(server.headers.map(({name,value}:any)=>[name,value])))
+ const report={outcome:'done',subject:'Complete',summary:'Finished'}
+ expect(data(await send(call('report_done',{...report,dispatch_id})))).toEqual({ok:true,dispatch_id})
+ const next=await b.sendToWorker(worker_id,'Again')
+ if(next.delivery!=='started')throw new Error('Follow-up did not start')
+ expect(next.dispatch_id).not.toBe(dispatch_id)
+ const {opens,prompts}=await state()
+ expect(opens).toHaveLength(1)
+ expect(prompts).toEqual(['s1','s1'])
+ expect((await send(call('report_done',{...report,dispatch_id}))).isError).toBe(true)
+ expect(data(await send(call('report_progress',{text:'Again',dispatch_id:next.dispatch_id})))).toEqual({ok:true,dispatch_id:next.dispatch_id})
+ expect(data(await send(call('report_done',{...report,dispatch_id:next.dispatch_id})))).toEqual({ok:true,dispatch_id:next.dispatch_id})
+})
+
+for(const [agent,http] of [['devin',true],['codex',false],['codex',undefined]] as const){
+ test(`headless ${agent} with http=${http} retains the stdio launch`,async()=>{
+  const {b,receipt,server}=await workerSession(agent,http)
+  expect(server).toEqual({name:'tern-orchestration',command:process.execPath,args:['run',join(process.cwd(),'src','cli.ts'),'mcp'],env:[
+   {name:'TERN_ORCH_URL',value:b.url},{name:'TERN_ORCH_DISPATCH_TOKEN',value:expect.any(String)},
+   {name:'TERN_ORCH_WORKER_ID',value:receipt.worker_id},{name:'TERN_ORCH_DISPATCH_ID',value:receipt.dispatch_id},
+  ]})
+ })
+}
+
+for(const [agent,http,missing] of [
+ ['codex',true],['copilot',true],['devin',true],['copilot',false],['codex',undefined],
+ ['codex',true,'TERN_ORCH_MCP_URL'],['copilot',true,'TERN_ORCH_MCP_TOKEN'],
+] as const){
+ test(`interactive ${agent} with http=${http}${missing?' without '+missing:''} negotiates only the orchestration entry`,async()=>{
+  const input=new PassThrough(),output=new PassThrough()
+  const lines=createInterface({input:output})[Symbol.asyncIterator]()
+  const env:NodeJS.ProcessEnv={...process.env,...relayEnv,TERN_ORCH_BROKER:'',TERN_ORCH_VISUALS:'0',TERN_ORCH_REMEMBER_MODE:'0'}
+  if(missing)env[missing]=undefined
+  const opts={env,input,output}
+  const running=agent==='copilot'?runCopilotAcpBridge(adapter(http),opts):runVisualBridge(agent,adapter(http),opts)
+  let id=0
+  const request=async(method:string,params:object={})=>{
+   input.write(JSON.stringify(rpc(method,params,++id))+'\n')
+   const reply=JSON.parse((await lines.next()).value!)
+   expect(reply.id).toBe(id)
+   return reply.result
+  }
+  try{
+   const stdio={name:'tern-orchestration',command:'bun',args:['run','cli.ts','mcp'],env:[]}
+   const other={name:'other',command:'custom',args:['unchanged'],env:[]}
+   const useHttp=http&&agent!=='devin'&&!missing
+   const expected=useHttp?{type:'http',name:stdio.name,url:relayEnv.TERN_ORCH_MCP_URL,
+    headers:[{name:'Authorization',value:'Bearer '+relayEnv.TERN_ORCH_MCP_TOKEN}]}:stdio
+   await request('initialize')
+   expect((await request('test/state')).relay).toEqual([null,null])
+   for(const method of ['session/new','session/load','session/resume','session/fork']){
+    const reply=await request(method,{sessionId:'s1',mcpServers:[other,stdio]})
+    expect(reply.servers).toEqual([other,expected])
+   }
+   expect((await request('session/new',{mcpServers:[other,expected]})).servers).toEqual([other,expected])
+   if(useHttp)expect((await request('session/new',{mcpServers:[stdio,other,stdio]})).servers).toEqual([expected,other])
+   expect((await request('session/new',{mcpServers:[other]})).servers).toEqual([other])
+  }finally{
+   input.end()
+   expect(await running).toBe(0)
+   output.end()
+  }
+ })
+}

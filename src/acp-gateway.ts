@@ -486,7 +486,7 @@ export async function runAcpGateway(command:string[],opts:AcpGatewayRunOptions={
  if(!command[0])throw new Error('ACP gateway requires an agent command')
  const {input=process.stdin,output=process.stdout,stderr=process.stderr}=opts
  const windows=process.platform==='win32'
- const {TERN_ORCH_JOB_SINK,...env}=opts.env??process.env
+ const {TERN_ORCH_JOB_SINK,TERN_ORCH_MCP_URL,TERN_ORCH_MCP_TOKEN,...env}=opts.env??process.env
  const child=spawn(command[0],command.slice(1),{cwd:opts.cwd,env,stdio:'pipe',detached:!windows,windowsHide:true})
  const {stdin:agentIn,stdout:agentOut,stderr:agentErr}=child
  let finished=false

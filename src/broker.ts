@@ -30,6 +30,7 @@ import {runtimeRetention} from './runtime-retention'
 import {workspaceDirectory} from './workspace'
 import {listPeerSessions,sendPeerMessage} from './peer-messaging'
 import {annotationId,sanitizeAnnotations} from './annotations'
+import {handleMcpMessage,mcpError,mcpProtocolVersions,type McpEnv} from './mcp-server'
 
 type BoundarySteer=PendingSteer&{abort:AbortController;turn:Promise<void>;messages:Set<string>}
 export interface RuntimeLike{
@@ -194,8 +195,8 @@ export class Broker implements RuntimeHooks{
   this.storeHandle?.close()
   if(this.lockHeld)releaseBrokerLock(this.opts.dataDir,this.epoch)
  }
- private caller(req:Request,u:URL):Caller|undefined{
-  const header=req.headers.get('authorization'),query=u.searchParams.get('token')
+ private caller(req:Request,u?:URL):Caller|undefined{
+  const header=req.headers.get('authorization'),query=u?.searchParams.get('token')
   const presented=(token:string)=>header===`Bearer ${token}`||query===token
   if(presented(this.hostToken))return{role:'host'}
   if(presented(this.token))return{role:'coordinator'}
@@ -203,9 +204,47 @@ export class Broker implements RuntimeHooks{
   const dispatch=bearer?this.storeHandle?.dispatchForToken(bearer):undefined
   if(dispatch)return{role:'worker',dispatch}
  }
+ private async mcp(req:Request,server?:Bun.Server<unknown>){
+  if(req.method!=='POST')return new Response(null,{status:405,headers:{Allow:'POST'}})
+  const headers=req.headers,caller=this.caller(req)
+  if(!caller||caller.role==='host')return json({error:'unauthorized'},{status:401})
+  const origin=headers.get('origin')
+  if(origin!==null&&origin!==this.url)return json({error:'forbidden origin'},{status:403})
+  const version=headers.get('mcp-protocol-version')
+  if(version!==null&&!mcpProtocolVersions.includes(version))return json(mcpError(-32600,'Unsupported MCP-Protocol-Version'),{status:400})
+  const env:McpEnv={}
+  if(caller.role==='worker'){
+   const {dispatch}=caller
+   if(dispatch.tokenRevokedAt!==null||dispatch.status!=='running')return json({error:'unauthorized'},{status:401})
+   const worker=headers.get('x-tern-worker-id'),initial=headers.get('x-tern-dispatch-id')
+   if(!worker||worker!==dispatch.workerId||initial&&initial!==dispatch.id&&this.store.dispatch(initial)?.workerId!==worker)
+    return json({error:'worker capability does not match the requested worker'},{status:403})
+   env.TERN_ORCH_WORKER_ID=worker
+   env.mcpBroker={url:this.url,token:headers.get('authorization')!.slice(7),signal:req.signal,activeDispatchId:dispatch.id}
+  }else{
+   env.TERN_PANE=headers.get('x-tern-pane')??undefined
+   env.TERN_WINDOW_KEY=headers.get('x-tern-window-key')??undefined
+   env.TERN_ORCH_CONNECTION=headers.get('x-tern-connection')??undefined
+   env.TERN_ORCH_GENERATION=headers.get('x-tern-generation')??undefined
+   env.TERN_ORCH_VISUAL_HINT=headers.get('x-tern-visual-hint')??undefined
+   env.TERN_ORCH_VISUALS=headers.get('x-tern-visuals')??undefined
+   env.TERN_EMOJI_PACK=decodeURIComponent(headers.get('x-tern-emoji-pack')??'')
+   env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS=decodeURIComponent(headers.get('x-tern-copilot-instructions-dirs')??'')
+   const cwd=env.TERN_PANE&&env.TERN_ORCH_CONNECTION?this.coordinators.current(env.TERN_PANE)?.cwd:undefined
+   env.mcpBroker={url:this.url,token:this.token,signal:req.signal,cwd}
+  }
+  let input:unknown
+  try{input=await req.json()}catch{return json(mcpError(-32700,'Parse error'),{status:400})}
+  server?.timeout(req,0)
+  const messages=Array.isArray(input)?input:[input]
+  if(!messages.length)return json(mcpError(-32600,'Invalid Request'),{status:400})
+  const replies=(await Promise.all(messages.map(message=>handleMcpMessage(message,env)))).filter(Boolean)
+  return replies.length?json(Array.isArray(input)?replies:replies[0]):new Response(null,{status:202})
+ }
  async fetch(req:Request,server?:Bun.Server<unknown>){
   const u=new URL(req.url)
   try{
+   if(u.pathname==='/mcp')return await this.mcp(req,server)
    if(req.method==='GET'&&u.pathname.startsWith('/artifacts/'))return this.artifact(u.pathname.slice('/artifacts/'.length))
    const event=u.pathname.match(/^\/api\/widgets\/([^/]+)\/event$/)
    if(req.method==='POST'&&event)return await this.widgetEvent(req,u,event[1])

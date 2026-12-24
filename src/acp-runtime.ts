@@ -263,6 +263,8 @@ export class AcpWorkerRuntime{
   const client=this.client=new AcpClient(cmd,this.worker.cwd,{
    ...env,
    TERN_ORCH_BROKER:undefined,
+   TERN_ORCH_MCP_URL:undefined,
+   TERN_ORCH_MCP_TOKEN:undefined,
    TERN_ORCH_CONNECTION:undefined,
    TERN_ORCH_GENERATION:undefined,
    TERN_PANE:undefined,
@@ -277,7 +279,13 @@ export class AcpWorkerRuntime{
   this.hooks.sessionReady?.(this.worker.id,{supportsImages:this.init?.agentCapabilities?.promptCapabilities?.image===true})
   const {dispatchToken,brokerUrl}=this.opts
   const brokerEnv=dispatchToken?[{name:'TERN_ORCH_URL',value:brokerUrl??''},{name:'TERN_ORCH_DISPATCH_TOKEN',value:dispatchToken}]:[{name:'TERN_ORCH_BROKER',value:this.opts.brokerJsonPath}]
-  const mcp={name:'tern-orchestration',command:this.opts.bunExe,args:['run',this.opts.cliPath,'mcp'],env:[...brokerEnv,{name:'TERN_ORCH_WORKER_ID',value:this.worker.id},{name:'TERN_ORCH_DISPATCH_ID',value:this.currentDispatch||''}]}
+  const mcp=profile.id!=='devin'&&this.init?.agentCapabilities?.mcpCapabilities?.http===true&&dispatchToken&&brokerUrl
+   ?{type:'http',name:'tern-orchestration',url:brokerUrl+'/mcp',headers:[
+    {name:'Authorization',value:'Bearer '+dispatchToken},
+    {name:'x-tern-worker-id',value:this.worker.id},
+    ...(this.currentDispatch?[{name:'x-tern-dispatch-id',value:this.currentDispatch}]:[]),
+   ]}
+   :{name:'tern-orchestration',command:this.opts.bunExe,args:['run',this.opts.cliPath,'mcp'],env:[...brokerEnv,{name:'TERN_ORCH_WORKER_ID',value:this.worker.id},{name:'TERN_ORCH_DISPATCH_ID',value:this.currentDispatch||''}]}
   const params={cwd:this.worker.cwd,mcpServers:[mcp]}
   let res:any
   const canLoad=this.init?.agentCapabilities?.loadSession??this.opts.catalog?.capabilities.loadSession

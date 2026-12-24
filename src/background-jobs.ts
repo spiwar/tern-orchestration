@@ -30,12 +30,54 @@ export function jobPublisher(endpoint?:string){
  }
 }
 
-export function foregroundJobs(env:NodeJS.ProcessEnv,refresh:()=>void){
+async function relayMcp(request:Request,env:NodeJS.ProcessEnv){
+ const {brokerInfo,mcpError}=await import('./mcp-server')
+ const body=await request.text()
+ try{
+  const {url,token}=brokerInfo(env)
+  if(!/^http:\/\/127\.0\.0\.1:\d+$/.test(url)||!token)throw new Error('invalid broker')
+  const headers:Record<string,string>={
+   authorization:'Bearer '+token,'content-type':'application/json',
+   'x-tern-pane':env.TERN_PANE||env.TERN_WINDOW_PANE||'',
+   'x-tern-window-key':env.TERN_WINDOW_KEY??'',
+   'x-tern-connection':env.TERN_ORCH_CONNECTION??'',
+  }
+  if(env.TERN_ORCH_GENERATION!==undefined)headers['x-tern-generation']=env.TERN_ORCH_GENERATION
+  if(env.TERN_ORCH_VISUAL_HINT!==undefined)headers['x-tern-visual-hint']=env.TERN_ORCH_VISUAL_HINT
+  if(env.TERN_ORCH_VISUALS!==undefined)headers['x-tern-visuals']=env.TERN_ORCH_VISUALS
+  if(env.TERN_EMOJI_PACK)headers['x-tern-emoji-pack']=encodeURIComponent(env.TERN_EMOJI_PACK)
+  if(env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS)headers['x-tern-copilot-instructions-dirs']=encodeURIComponent(env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS)
+  const version=request.headers.get('mcp-protocol-version')
+  if(version!==null)headers['mcp-protocol-version']=version
+  return await fetch(url+'/mcp',{method:'POST',headers,body,signal:request.signal,redirect:'error'})
+ }catch{
+  let id
+  try{id=JSON.parse(body)?.id}catch{}
+  return Response.json(mcpError(-32000,'Orchestration broker unavailable',id),{status:503})
+ }
+}
+
+function createMcpRelay(port:number){
+ const hosts=new Set(['127.0.0.1','localhost','[::1]'].map(name=>name+':'+port))
+ const origins=new Set([...hosts].map(host=>'http://'+host))
+ return {path:'/mcp/'+crypto.randomUUID(),token:crypto.randomUUID(),hosts,origins}
+}
+
+export function foregroundJobs(env:NodeJS.ProcessEnv,refresh:()=>void,options?:{mcpRelay?:boolean}){
  let session:string|undefined
  const snapshots=new Map<string,BackgroundJob[]>()
  const path='/'+crypto.randomUUID()
- const server=Bun.serve({hostname:'127.0.0.1',port:0,maxRequestBodySize:4*1024*1024,async fetch(request){
-  if(request.method!=='POST'||new URL(request.url).pathname!==path)return new Response(null,{status:404})
+ const server=Bun.serve({hostname:'127.0.0.1',port:0,maxRequestBodySize:4*1024*1024,async fetch(request,server){
+  const url=new URL(request.url)
+  if(relay&&url.pathname===relay.path){
+   const host=request.headers.get('host')?.toLowerCase(),origin=request.headers.get('origin')?.toLowerCase()
+   if(!host||!relay.hosts.has(host)||origin!==undefined&&!relay.origins.has(origin))return new Response(null,{status:403})
+   if(request.method!=='POST')return new Response(null,{status:405,headers:{Allow:'POST'}})
+   if(request.headers.get('authorization')!=='Bearer '+relay.token)return new Response(null,{status:401})
+   server.timeout(request,0)
+   return relayMcp(request,env)
+  }
+  if(request.method!=='POST'||url.pathname!==path)return new Response(null,{status:404})
   const data=await request.json() as {sessionId:string;jobs:BackgroundJob[]}
   if(!data||!str(data.sessionId)||!Array.isArray(data.jobs))return new Response(null,{status:400})
   snapshots.delete(data.sessionId)
@@ -44,7 +86,15 @@ export function foregroundJobs(env:NodeJS.ProcessEnv,refresh:()=>void){
   if(data.sessionId===session)refresh()
   return new Response(null,{status:204})
  }})
+ const relay=options?.mcpRelay===false?undefined:createMcpRelay(server.port!)
  env.TERN_ORCH_JOB_SINK='http://127.0.0.1:'+server.port+path
+ if(relay){
+  env.TERN_ORCH_MCP_URL='http://127.0.0.1:'+server.port+relay.path
+  env.TERN_ORCH_MCP_TOKEN=relay.token
+ }else{
+  delete env.TERN_ORCH_MCP_URL
+  delete env.TERN_ORCH_MCP_TOKEN
+ }
  return {select(id?:string){session=id},jobs:()=>session?snapshots.get(session)??[]:[],close:()=>server.stop(true)}
 }
 
