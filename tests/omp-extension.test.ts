@@ -413,6 +413,13 @@ test('render_widget exposes the coordinator schema and creates widgets for the a
  expect(broker.store.getWidget(html.details.widget_id)).toMatchObject({height:240,placement:'auto'})
 })
 
+function expectWrappedReceipt(lines:string[],content:string,width:number){
+ expect(lines[0]).toBe('[tern-orch-b64]')
+ expect(lines.at(-1)).toBe('[/tern-orch-b64]')
+ expect(lines.every(line=>line.length<=width)).toBe(true)
+ expect(lines.slice(1,-1).join('')).toBe(Buffer.from(content,'utf8').toString('base64url'))
+}
+
 test('wrapped omp sends direct wakes and exposes worker controls without a widget',async()=>{
  const {broker,dir}=await setup()
  env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'pane',TERN_WINDOW_KEY:'window',TERN_ORCH_TSP_WRAPPED:'1'})
@@ -429,7 +436,7 @@ test('wrapped omp sends direct wakes and exposes worker controls without a widge
  expect(message.content).toStartWith(`Worker ${worker_id} done`)
  expect(message.content).toContain('Review complete')
  expect(options).toEqual({triggerTurn:true,deliverAs:'followUp'})
- expect(mock.renderers.get('tern-orch-receipt')!(message).render(100)[0]).toStartWith(`[tern-orch-receipt] Worker ${worker_id} done`)
+ expectWrappedReceipt(mock.renderers.get('tern-orch-receipt')!(message).render(100),message.content,100)
  mock.commands.get('workers')?.('',mock.context)
  expect(mock.notices[0]).toContain('Review complete')
  expect(compactLine(mock.tools.get('stop_worker').renderCall({worker_id}))).toBe('Stop '+delegated.details.worker.name)
@@ -482,7 +489,8 @@ test('attachment briefs keep their text even when accompanied by a running worke
   expect(render({content,details}).render(120)).toEqual([content.replaceAll('\n',' ')])
   const question='Worker w_123 asks: Which branch? Use reply_to_worker("q", answer).'
   const receipt=render({content:question,details:{worker,wake:{text:question,workerId:'w_123'}}})
-  expect(receipt.render(120)[0]).toContain(wrapped?'[tern-orch-receipt] Worker w_123 asks:':'Review asked · codex · 1s · 0 tools — Which branch?')
+  if(wrapped)expectWrappedReceipt(receipt.render(120),question,120)
+  else expect(receipt.render(120)[0]).toContain('Review asked · codex · 1s · 0 tools — Which branch?')
  }
 })
 
@@ -668,7 +676,7 @@ test('managed wrapped receipts remain compact and acknowledge replay without ano
  expect(options).toEqual({triggerTurn:true,deliverAs:'followUp'})
  const rendered=mock.renderers.get('tern-orch-receipt')!(message)
  expect(rendered.isTranscriptBlockCompact()).toBe(true)
- expect(rendered.render(100)[0]).toStartWith(`[tern-orch-receipt] Worker ${worker_id} done`)
+ expectWrappedReceipt(rendered.render(100),message.content,100)
  await eventually(()=>broker.store.pendingWakesForCoordinator(binding.id).length===0)
 
  const {wake,worker}=message.details
@@ -692,17 +700,26 @@ test('render_widget uses strict-mode-safe JSON string spec and accepts native ch
  expect(broker.store.getWidget(details.widget_id)?.spec).toEqual({kind:'scatter',points:[{label:'A',x:1,y:2}]})
 })
 
-test('peer receipts preserve marked multiline content when wrapped and omit machine footers otherwise',async()=>{
+test('narrow wrapped omp receipts preserve full peer and worker text while standalone receipts stay readable',async()=>{
  const {dir}=await setup()
- const header='Peer message msg_abc (thread thr_def, 1/6) from Project (codex):'
- const reply='Reply with message_session({ to: "coord", reply_to: "msg_abc", message: "..." }) only if a substantive answer is needed — do not send courtesy acknowledgments.'
+ const header='Peer message msg_0123456789abcdef (thread thr_def, 1/6) from Project (codex):'
+ const reply='Reply with message_session({ to: "coord", reply_to: "msg_0123456789abcdef", message: "..." }) only if a substantive answer is needed — do not send courtesy acknowledgments.'
  const final='Final message in this thread (exchange limit reached); do not reply.'
  env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'pane',TERN_ORCH_TSP_WRAPPED:'1'})
  const wrapped=mockPi(dir).renderers.get('tern-orch-receipt')!
- const content=[header,'A'.repeat(1300),'**End**',reply].join('\n\n')
- expect(wrapped({content}).render(100).join('\n')).toBe('[tern-orch-receipt] '+content)
+ const body=['```ts','  const check = "検証 🧪"','```','A'.repeat(1300),'**End**'].join('\r\n')
+ const peer=[header,body,reply].join('\r\n\r\n')
+ const wake='Worker w_0123456789abcdef done: '+body
+ const peerReceipt=wrapped({content:peer}),workerReceipt=wrapped({content:wake})
  env({TERN_ORCH_TSP_WRAPPED:undefined})
  const native=mockPi(dir).renderers.get('tern-orch-receipt')!
+ for(const width of [46,24,16]){
+  expectWrappedReceipt(peerReceipt.render(width),peer,width)
+  expectWrappedReceipt(workerReceipt.render(width),wake,width)
+  const line=body.replace(/\s+/g,' ')
+  expect(native({content:peer}).render(width)).toEqual([Array.from(header+' '+line).slice(0,1199).join('')+'…'])
+  expect(native({content:wake}).render(width)).toEqual([Array.from(wake.replace(/\s+/g,' ')).slice(0,139).join('')+'…'])
+ }
  for(const footer of [reply,final]){
   expect(native({content:[header,'Hello',footer].join('\r\n\r\n')}).render(100)).toEqual([header+' Hello'])
  }

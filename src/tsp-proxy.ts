@@ -120,15 +120,17 @@ const acpWelcomeCss=`[data-role="omp.welcome"] [data-role="omp.welcome.logo"] { 
 function providerAvatar(id:string,agent:string,name:string,status:WorkerStatus,size:'xs'|'sm'|'md'='xs'):ViewNode{
  return{id,k:'avatar',p:{role:'orch.avatar',icon:providerProfile(agent).icon,text:name,seed:agent,size,status:avatarStatus[status],title:name}}
 }
-function receiptNode(id:string,match:RegExpMatchArray,worker:TrayWorkerSnapshot|undefined,hidden:boolean,showSummary=false,readOnly=false):ViewNode{
+function receiptNode(id:string,match:RegExpMatchArray,worker:TrayWorkerSnapshot|undefined,hidden:boolean,format:'acp'|'legacy'|'omp',readOnly=false):ViewNode{
  const [,workerId,outcome,body]=match
  const status=outcome==='failed'||outcome==='stopped'?outcome:'done'
  const verb=outcome==='asks'?'asked':status==='done'?'finished':status
  const glyph={done:'✓',failed:'▲',stopped:'■'}[status]
  const meta=worker?[formatModelLabel(worker.model,worker.effort)||worker.model,`${(worker.elapsedMs/1000).toFixed(1)}s`,`${worker.toolCount} ${worker.toolCount===1?'tool':'tools'}`].filter(Boolean).join(' · '):''
- const details=body.split(/\s+(?:Only call read_worker|Use (?:read_worker|reply_to_worker))\(/,1)[0]
+ const details=body.replace(/\s(?:Only call read_worker\("w_[a-f0-9]+"\)[^\r\n]*|Use read_worker\("w_[a-f0-9]+"\)[^\r\n]*|Use reply_to_worker\("q_[\w-]+",\s*answer\)\.?)\s*$/,'')
  const subject=details.match(/^:\s*(.+?)(?:\.(?:\s|$)|$)/s)?.[1]
- const parsedLine=details.replace(/^ dispatch \S+ without report_done\.\s*|^[.:]\s*/,'')
+ const parsedLine=details.replace(/^(?: dispatch \S+ without report_done\.|[.:]) ?/,'')
+ const line=format==='omp'&&/[\r\n]/.test(parsedLine)?parsedLine
+  :oneLine(outcome==='asks'?parsedLine:(format!=='acp'&&worker?.summary)||subject||worker?.summary||parsedLine)
  return col(id,'omp.fleet.receipt',[
   row(id+'.head','omp.fleet.receipt.head',[
    worker?providerAvatar(id+'.av',worker.agent,worker.name,status):txt(id+'.glyph','omp.fleet.receipt.glyph',glyph),
@@ -136,7 +138,7 @@ function receiptNode(id:string,match:RegExpMatchArray,worker:TrayWorkerSnapshot|
    txt(id+'.verb','omp.fleet.receipt.verb',verb),
    ...(meta?[txt(id+'.meta','omp.fleet.receipt.meta',meta)]:[]),
   ]),
-  txt(id+'.line','omp.fleet.receipt.line',oneLine(outcome==='asks'?parsedLine:(showSummary&&worker?.summary)||subject||worker?.summary||parsedLine)),
+  txt(id+'.line','omp.fleet.receipt.line',line),
   row(id+'.acts','omp.fleet.receipt.acts',worker?workerActions(id,worker,readOnly):[btn(id+'.open','Open','tray.open='+workerId)]),
  ],{ref:workerId,status,hidden})
 }
@@ -605,7 +607,7 @@ function isRenderWidgetProps(p:Record<string,unknown>){
  return p.name==='render_widget'||p.role==='omp.tool.render_widget'||p.title==='render_widget'||p.title==='Render widget'
 }
 
-type WakePrompt={texts:Map<string,string>;receipts:ViewNode[];hidden:boolean}
+type WakePrompt={texts:Map<string,string>;receipts:ViewNode[];hidden:boolean;ompReceipt?:boolean}
 type TrackedNode={blob?:string;path?:string;href?:string;spans?:unknown;id:string;parentId:string;k:string;role?:string;chatPart?:string;title?:string;intent?:string;target?:string;targetKind?:string;name?:string;status?:string;text:string;children:string[]}
 const providerPrefix='orch.acp.'
 type DockProps={role?:string|null;composerPart?:string|null;item?:string;createdAt?:number;age?:number;kind?:string;blob?:string;hidden?:boolean|null;quiet?:boolean|null;main?:boolean|null;peek?:string|null;focus?:number|null;hub?:boolean|null;text?:string|null;label?:string|null;spans?:unknown;status?:string|null;waiting?:boolean|null;ref?:string;readonly?:boolean;batch?:boolean;count?:number;aria?:string}
@@ -626,6 +628,18 @@ type DoneEntry={ref:string;label:string;detail?:string;source?:DockNode;item?:st
 type DonePage={id:string;entries:DoneEntry[];index:number;drawn:number;sequence:number;acked:number}
 const wakePattern=/^Worker (w_[a-f0-9]+) (done|failed|stopped|finished|asks)\b([\s\S]*)$/
 const ompReceiptMarker='[tern-orch-receipt] '
+const ompEncodedMarker='[tern-orch-b64]'
+const ompEncodedEnd='[/tern-orch-b64]'
+function decodeOmpReceipt(raw:string){
+ if(raw.startsWith(ompReceiptMarker))return {text:raw.slice(ompReceiptMarker.length),encoded:false}
+ if(!raw.startsWith(ompEncodedMarker)||!raw.endsWith(ompEncodedEnd))return
+ const payload=raw.slice(ompEncodedMarker.length,-ompEncodedEnd.length).replace(/\s+/g,'')
+ if(!payload||!/^[A-Za-z0-9_-]+$/.test(payload))return
+ const text=Buffer.from(payload,'base64url').toString('utf8')
+ if(Buffer.from(text,'utf8').toString('base64url')!==payload)return
+ if(!wakePattern.test(text)&&!parsePeerMessageWake(text))return
+ return {text,encoded:true}
+}
 function nodeContent(props:Record<string,unknown>){
  if(typeof props.text==='string')return props.text
  if(Array.isArray(props.lines))return props.lines.filter(line=>typeof line==='string').join('\n')
@@ -1165,22 +1179,24 @@ export class TspProxy{
    if(!prompt)continue
    const source=this.mainNodes.get(root)
    const eligible=this.wakeCandidate(source?.role,source?.chatPart,source?.k)
-   let fullText=eligible?[...prompt.texts.values()].join('').trim():''
-   const handoff=parseHandoffHeader(fullText)
-   const marked=fullText.startsWith(ompReceiptMarker)&&this.mainNodes.get(root)?.role==='omp.custom'
-   if(marked)fullText=fullText.slice(ompReceiptMarker.length)
+   const raw=eligible?[...prompt.texts.values()].join('').trim():''
+   const handoff=parseHandoffHeader(raw)
+   const receipt=source?.role==='omp.custom'?decodeOmpReceipt(raw):undefined
+   prompt.ompReceipt=!!receipt
+   const fullText=receipt?.text??raw
    const receipts:ViewNode[]=[]
    const hidden=!!this.viewingWorkerId
    if(handoff)receipts.push(handoffCardNode('orch.handoff.'+root,handoff,fullText,hidden))
-   else if(this.surfaceKind!=='omp'||marked){
-    const blocks=fullText.split(/\r?\n\r?\n---\r?\n\r?\n/).filter(block=>block.trim())
+   else if(this.surfaceKind!=='omp'||receipt){
+    const blocks=receipt?.encoded||receipt&&fullText.startsWith('Peer message ')?[fullText]:fullText.split(/\r?\n\r?\n---\r?\n\r?\n/).filter(block=>block.trim())
     for(const [i,block] of blocks.entries()){
      const wake=block.match(wakePattern)
      if(wake){
       const question=wake[2]==='asks'&&wake[3].match(/ Use reply_to_worker\("(q_[\w-]+)", answer\)\.\s*$/)
       if(question)this.questionWorkers.set(question[1],wake[1])
       const worker=this.events.workers().find(w=>w.id===wake[1])
-      receipts.push(receiptNode('orch.receipt.'+root+'.'+i,wake,worker,hidden,this.surfaceKind==='omp',this.trayPermissions().readonly))
+      const format=this.surfaceKind!=='omp'?'acp':receipt?.encoded?'omp':'legacy'
+      receipts.push(receiptNode('orch.receipt.'+root+'.'+i,wake,worker,hidden,format,this.trayPermissions().readonly))
       continue
      }
      const peer=parsePeerMessageWake(block)
@@ -1254,7 +1270,7 @@ export class TspProxy{
    if(!root||root.role==='omp.changelog'||root.role==='omp.thinking'||root.role==='omp.welcome.block'||root.role==='omp.status-block'||(root.chatPart&&!['prompt','reply'].includes(root.chatPart)))continue
    const isUser=root.role==='omp.user'||root.chatPart==='prompt'||(this.surfaceKind==='acp'&&this.wakePrompts.has(rootId)&&root.role!=='omp.assistant'&&root.k!=='tool')
    const raw=this.nodeText(rootId,true).trim()
-   const text=root.role==='omp.custom'&&raw.startsWith(ompReceiptMarker)?raw.slice(ompReceiptMarker.length):raw
+   const text=root.role==='omp.custom'?decodeOmpReceipt(raw)?.text??raw:raw
    const tools:HandoffToolSummary[]=[]
    if(!isUser)this.collectTools(rootId,tools)
    if(!text&&!tools.length)continue
@@ -1358,7 +1374,7 @@ export class TspProxy{
   const node=this.mainNodes.get(id)
   if(node?.role==='omp.changelog')return false
   return node?.chatPart==='prompt'||node?.chatPart===undefined&&node?.role==='omp.user'
-   ||node?.role==='omp.custom'&&[...(this.wakePrompts.get(id)?.texts.values()??[])].join('').startsWith(ompReceiptMarker)
+   ||node?.role==='omp.custom'&&!!this.wakePrompts.get(id)?.ompReceipt
  }
  private ompTurnAt(id?:string){
   const roots=[...this.mainChildIds]

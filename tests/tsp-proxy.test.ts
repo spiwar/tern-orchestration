@@ -1,4 +1,5 @@
 import {test,expect,vi,spyOn} from 'bun:test'
+import {wrappedReceipt} from '../omp-extension/tern-orchestration'
 import {TspProxy,acpArgvAgent,acpChildEnv,apc,createInjectionWriter,createTrayBridge,inlineAgentNode,parseOsc7Path,stripShimsFromPath,tapeNode,trayFrame,trayNode,workerChatBlocks} from '../src/tsp-proxy'
 import {providerProfile} from '../src/provider-profiles'
 import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
@@ -1711,14 +1712,78 @@ test('ACP peer wakes replace the prompt with a provider card and clean Markdown'
  ]})
 })
 
-test('wrapped omp upgrades only marked peer rows and strips the marker from transcript text',()=>{
+const customReceipt=(lines:string[])=>['add','custom','main',null,{id:'custom',k:'col',p:{role:'omp.custom'},c:[
+ {id:'custom.rows',k:'rows',p:{lines}},
+]}]
+
+for(const kind of ['peer','worker'])test('narrow omp rows preserve the full '+kind+' receipt and turn boundary',()=>{
+ const {p}=setup([w(workerId,'done')])
+ ompOpen(p)
+ const body=['  Review complete.','```ts','  const result = "検証 🧪"','','---','','```','x'.repeat(1300),'End.',''].join('\n')
+ const text=kind==='peer'?peerWake(body).replaceAll('msg_abc','msg_0123456789abcdef')
+  :`Worker ${workerId} done: ${body} Only call read_worker("${workerId}") for more details.`
+ const lines=wrappedReceipt(text).render(46)
+ const ops=ompOps(p,1,[...ompMount,customReceipt(lines)])
+ expect(ops).toContainEqual(['set','custom',{hidden:true}])
+ const id=kind==='peer'?'orch.peer.custom.0':'orch.receipt.custom.0'
+ const card=ops.find(op=>op[0]==='add'&&op[1]===id)![4]
+ if(kind==='peer')expect(card.c[2].c[0].p.text).toBe(body)
+ else{
+  expect(card.p.ref).toBe(workerId)
+  expect(card.c[1].p.text).toBe(body)
+ }
+ expect(p.captureTranscript()).toMatchObject([{role:'assistant',text}])
+ expect(p['ompTurnBoundary']('custom')).toBe(true)
+ const padded=wrappedReceipt(text).render(24).map(line=>'  '+line+' \t')
+ const resized=ompOps(p,2,[['set','custom.rows',{lines:padded}]])
+ expect(resized).not.toContainEqual(['set','custom',{hidden:false}])
+ expect(p.captureTranscript()[0].text).toBe(text)
+ expect(p['ompTurnBoundary']('custom')).toBe(true)
+})
+
+test('invalid, truncated, and non-receipt encoded omp rows leave custom rows untouched',()=>{
+ const {p}=setup()
+ ompOpen(p)
+ const lines=wrappedReceipt(peerWake('Check this')).render(16)
+ ompOps(p,1,[...ompMount,customReceipt(lines)])
+ const cases=[
+  [lines[0],'','[/tern-orch-b64]'],
+  [lines[0],lines.slice(1,-1).join('')+'!','[/tern-orch-b64]'],
+  [lines[0],'A','[/tern-orch-b64]'],
+  [lines[0],'_w','[/tern-orch-b64]'],
+  lines.slice(0,-1),
+  lines.slice(0,-2),
+  [lines[0],Buffer.from('Hello','utf8').toString('base64url'),'[/tern-orch-b64]'],
+ ]
+ for(const [index,invalid] of cases.entries()){
+  const ops=ompOps(p,index+2,[['set','custom.rows',{lines:invalid}]])
+  if(!index)expect(ops).toContainEqual(['set','custom',{hidden:false}])
+  expect(p['ompTurnBoundary']('custom')).toBe(false)
+  expect(p.captureTranscript()[0].text).toBe(invalid.join('\n').trim())
+ }
+})
+
+test('multiline worker questions quoting read_worker stay intact and legacy peers keep Markdown rules',()=>{
+ const {p}=setup([{...w(workerId,'running'),waiting:true}])
+ ompOpen(p)
+ const question='Should I run Use read_worker("w_other") first?\nSecond line still needed.'
+ const ask=`Worker ${workerId} asks: ${question} Use reply_to_worker("q_1", answer).`
+ const askOps=ompOps(p,1,[...ompMount,customReceipt(wrappedReceipt(ask).render(46))])
+ const askCard=askOps.find(op=>op[0]==='add'&&op[1]==='orch.receipt.custom.0')![4]
+ expect(askCard.c[1].p.text).toBe(question)
+ const legacyBody='Section one\n\n---\n\nSection two'
+ const legacyText=peerWake(legacyBody,2)
+ const legacyOps=ompOps(p,2,[['set','custom.rows',{lines:('[tern-orch-receipt] '+legacyText).split('\n')}]])
+ const peerCard=legacyOps.find(op=>op[0]==='add'&&op[1]==='orch.peer.custom.0')![4]
+ expect(peerCard.c[1].p.text).toBe(legacyBody)
+})
+
+test('wrapped omp upgrades only marked legacy peer rows and strips the marker from transcript text',()=>{
  const {p}=setup()
  ompOpen(p)
  const text=peerWake('First line\n\nSecond line',2)
  const lines=('[tern-orch-receipt] '+text).split('\n')
- const receipt=['add','custom','main',null,{id:'custom',k:'col',p:{role:'omp.custom'},c:[
-  {id:'custom.rows',k:'rows',p:{lines}},
- ]}]
+ const receipt=customReceipt(lines)
  const ops=ompOps(p,1,[...ompMount,userPrompt('human',text),receipt])
  expect(ops).not.toContainEqual(['set','human',{hidden:true}])
  expect(ops).toContainEqual(['set','custom',{hidden:true}])
@@ -1730,6 +1795,7 @@ test('wrapped omp upgrades only marked peer rows and strips the marker from tran
  ]})
  expect(card.c[1].p.text).toBe('First line\n\nSecond line')
  expect(p.captureTranscript().at(-1)).toMatchObject({role:'assistant',text})
+ expect(p['ompTurnBoundary']('custom')).toBe(true)
 })
 
 for(const body of ['a'.repeat(421),Array(9).fill('line').join('\n'),'## **Long** `orch.peer` [notes](src/index.ts)\n'+'\n'.repeat(8)+'Body']){

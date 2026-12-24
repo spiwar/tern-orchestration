@@ -96,9 +96,24 @@ function emojiGuidance(dir=process.env.TERN_EMOJI_PACK){
  }catch{}
 }
 
-function component(text:string|string[],limit=140){
- const lines=typeof text==='string'?[oneLine(text,limit)]:text
+function component(text:string,limit=140){
+ const lines=[oneLine(text,limit)]
  return {render:()=>lines,invalidate(){},isTranscriptBlockCompact:()=>true}
+}
+
+export function wrappedReceipt(content:string){
+ const payload=Buffer.from(content,'utf8').toString('base64url')
+ return {
+  render(width:number){
+   const size=Math.max(16,Math.floor(Number.isFinite(width)&&width>0?width:80))
+   const lines=['[tern-orch-b64]']
+   for(let i=0;i<payload.length;i+=size)lines.push(payload.slice(i,i+size))
+   lines.push('[/tern-orch-b64]')
+   return lines
+  },
+  invalidate(){},
+  isTranscriptBlockCompact:()=>true,
+ }
 }
 
 function workerLabel(worker:Pick<Worker,'name'|'agent'|'model'|'status'>){
@@ -412,8 +427,7 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
  pi.registerMessageRenderer(receiptType,(message:{content:string;details?:Receipt})=>{
   const {content}=message
   if(wrapped&&/^(?:Worker w_[a-f0-9]+ |Peer message msg_[a-f0-9]+ )/.test(content)){
-   const marked='[tern-orch-receipt] '+content
-   return content.startsWith('Peer message ')?component(marked.split(/\r?\n/)):component(marked,1200)
+   return wrappedReceipt(content)
   }
   if(!wrapped&&content.startsWith('Peer message msg_')){
    return component(content.replace(/\r?\n\r?\n(?:Reply with message_session\(\{[\s\S]*?\}\) only if a substantive answer is needed — do not send courtesy acknowledgments|Final message in this thread \(exchange limit reached\); do not reply)\.$/,''),1200)
