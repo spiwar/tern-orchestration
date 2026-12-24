@@ -1862,6 +1862,122 @@ test('coalesced attachment briefs keep the whole prompt visible, including strea
  expect(updated).toContainEqual(['del','orch.receipt.stream.0'])
 })
 
+function withEmojiProxy(check:(proxy:TspProxy,tag:string)=>void){
+ const dir=mkdtempSync(join(tmpdir(),'tern-proxy-emoji-'))
+ const previous=process.env.TERN_EMOJI_PACK
+ try{
+  const file=join(dir,'gigachad.webp')
+  writeFileSync(file,'')
+  process.env.TERN_EMOJI_PACK=dir
+  const tag='<img src="'+file.replaceAll('\\','/')+'" width="20" height="20" alt=":gigachad:">'
+  check(setup([]).p,tag)
+ }finally{
+  if(previous===undefined)delete process.env.TERN_EMOJI_PACK
+  else process.env.TERN_EMOJI_PACK=previous
+  rmSync(dir,{recursive:true,force:true})
+ }
+}
+
+test('assistant Markdown streams and splices use raw UTF-16 offsets and keep handoffs raw',()=>withEmojiProxy((p,tag)=>{
+ const reply={id:'reply',k:'col',p:{role:'omp.assistant'},c:[resultNode('body','💡 ')]}
+ acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col',c:[reply]}]])
+ const partial=['text','body','append',':giga']
+ expect(acpOps(p,2,[partial])).toEqual([partial])
+ expect(acpOps(p,3,[['text','body','append','chad:']])).toEqual([['text','body','replace','💡 '+tag]])
+ const raw='💡 :gigachad:'
+ expect(acpOps(p,4,[['text','body','append',' ok'],['splice','body',raw.length+1,2,'done']])).toEqual([
+  ['text','body','replace','💡 '+tag+' ok'],['text','body','replace','💡 '+tag+' done'],
+ ])
+ expect(p.captureTranscript()).toMatchObject([{role:'assistant',text:raw+' done'}])
+ expect(acpOps(p,5,[['splice','body',3,10,'fixed']])).toEqual([['text','body','replace','💡 fixed done']])
+ expect(acpOps(p,6,[['set','body',{text:':gigachad:',stream:true}],['text','body','append','x']])).toEqual([
+  ['set','body',{text:tag,stream:true}],['text','body','replace',':gigachad:x'],
+ ])
+ expect(acpOps(p,7,[['text','body','replace',raw]])).toEqual([['text','body','replace','💡 '+tag]])
+ expect(p.captureTranscript()[0].text).toBe(raw)
+}))
+
+test('removing the last emoji restores raw text once and resumes incremental edits',()=>withEmojiProxy((p,tag)=>{
+ const raw=':gigachad:'
+ const node={...resultNode('body',raw),p:{role:'omp.assistant',text:raw}}
+ const added=acpOps(p,1,[['add','body','main',null,node]])
+ expect(added[0][4].p.text).toBe(tag)
+ const append=['text','body','append','!']
+ const restore=['text','body','replace',raw]
+ expect(acpOps(p,2,[
+  ['set','body',{text:'',stream:true}],append,restore,
+  ['text','body','replace','done'],append,restore,
+  ['splice','body',0,raw.length,''],append,
+ ])).toEqual([
+  ['set','body',{text:'',stream:true}],append,['text','body','replace',tag],
+  ['text','body','replace','done'],append,['text','body','replace',tag],
+  ['text','body','replace',''],append,
+ ])
+ expect(p.captureTranscript()[0].text).toBe('!')
+}))
+
+test('assistant tool cards keep raw Markdown through edits, moves and title transitions',()=>withEmojiProxy((p,tag)=>{
+ const raw=':gigachad:'
+ const reply={id:'reply',k:'col',p:{role:'omp.assistant'},c:[
+  {id:'call',k:'card',p:{title:'call_mcp_tool'},c:[resultNode('result',raw)]},
+  {id:'candidate',k:'card',p:{title:'Read'},c:[resultNode('output',raw)]},
+  {id:'group',k:'col',c:[resultNode('prose',raw)]},
+ ]}
+ const added=acpOps(p,1,[['add','reply','main',null,reply]])
+ expect(added[0][4].c.map((child:any)=>child.c[0].p.text)).toEqual([raw,raw,tag])
+ const edits=[['text','result','append',' ok'],['set','output',{text:raw+' '+raw}]]
+ expect(acpOps(p,2,edits)).toEqual(edits)
+ expect(acpOps(p,3,[['move','result','reply',null]])).toContainEqual(['text','result','replace',tag+' ok'])
+ expect(acpOps(p,4,[['move','result','candidate',null]])).toContainEqual(['text','result','replace',raw+' ok'])
+ expect(acpOps(p,5,[['set','group',{title:'call_mcp_tool'}]])).toContainEqual(['text','prose','replace',raw])
+ expect(acpOps(p,6,[['set','group',{title:null}]])).toContainEqual(['text','prose','replace',tag])
+ acpOps(p,7,[
+  ['add','prompt','main',null,{id:'prompt',k:'col',p:{chatPart:'prompt'},c:[{id:'movedRead',k:'card',p:{title:'Read'},c:[resultNode('movedOut',raw)]}]}],
+  ['move','movedRead','reply',null],
+ ])
+ expect(acpOps(p,8,[['text','movedOut','append','!']])).toEqual([['text','movedOut','append','!']])
+}))
+
+test('native emoji display leaves prompts, thoughts, news and tool subtrees alone',()=>withEmojiProxy((p,tag)=>{
+ ompOpen(p)
+ const raw='ok :gigachad:'
+ const reply={id:'reply',k:'col',p:{chatPart:'reply'},c:[
+  resultNode('body',raw),
+  {id:'tool',k:'tool',p:{title:'Read'},c:[{id:'output',k:'col',c:[resultNode('result',raw)]}]},
+  {id:'thought',k:'col',p:{role:'omp.thinking'},c:[resultNode('reason',raw)]},
+  {id:'news',k:'col',p:{role:'omp.changelog'},c:[resultNode('story',raw)]},
+  {id:'plain',k:'text',p:{text:raw}},
+ ]}
+ const added=ompOps(p,1,[...ompMount,userPrompt('user',raw),userPrompt('prompt',raw,{chatPart:'prompt'}),['add','reply','main',null,reply]])
+ const shown=added.find(op=>op[1]==='reply')![4]
+ expect(shown.c[0].p.text).toBe('ok '+tag)
+ expect(shown.c.slice(1)).toEqual(reply.c.slice(1))
+ expect(JSON.stringify(added).match(/<img /g)).toHaveLength(1)
+ const changes=['user.text','prompt.text','result','reason','story','plain'].map(id=>['text',id,'append',' '+raw])
+ expect(ompOps(p,2,changes)).toEqual(changes)
+ expect(p.captureTranscript().at(-1)).toMatchObject({role:'assistant',text:raw+'\n'+raw+' '+raw,tools:[{output:raw+' '+raw}]})
+ expect(ompOps(p,3,[['move','body','tool',null]])).toContainEqual(['text','body','replace',raw])
+ expect(ompOps(p,4,[['move','body','reply',null]])).toContainEqual(['text','body','replace','ok '+tag])
+ expect(ompOps(p,5,[['set','reply',{chatPart:'prompt'}]])).toContainEqual(['text','body','replace',raw])
+}))
+
+test('without an emoji pack assistant Markdown operations pass through unchanged',()=>{
+ const previous=process.env.TERN_EMOJI_PACK
+ try{
+  const ops=[
+   ['add','body','main',null,{id:'body',k:'md',p:{role:'omp.assistant',text:':gigachad:'}}],
+   ['set','body',{text:':giga'}],['text','body','append','chad:'],['splice','body',0,10,'done'],
+  ]
+  delete process.env.TERN_EMOJI_PACK
+  expect(acpOps(setup([]).p,1,ops)).toEqual(ops)
+  process.env.TERN_EMOJI_PACK=''
+  expect(acpOps(setup([]).p,1,ops)).toEqual(ops)
+ }finally{
+  if(previous===undefined)delete process.env.TERN_EMOJI_PACK
+  else process.env.TERN_EMOJI_PACK=previous
+ }
+})
+
 test('UTF-16 splices followed by appends update transcripts, receipts, tools and mode pills',()=>{
  const {p}=setup([w(workerId,'done')])
  acpOps(p,1,[

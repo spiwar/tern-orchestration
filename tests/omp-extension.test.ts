@@ -1,5 +1,5 @@
 import {afterEach,expect,test} from 'bun:test'
-import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync} from 'node:fs'
+import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,symlinkSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {setTimeout as delay} from 'node:timers/promises'
@@ -169,6 +169,34 @@ test('omp stream snapshots, routes, cancels and falls back pane by pane',async()
  await eventually(()=>!broker.ompSubs.get('omp-pane')?.size)
  const fallback=broker.queueWake('omp-pane','wake_coordinator','Window fallback',worker_id)
  expect(windowEvents.at(-1)).toEqual({type:'wake_coordinator',wake:fallback})
+})
+
+test('standalone omp extension appends one emoji paragraph to the existing policy array only for a usable pack',()=>{
+ const dir=tempDir(),pack=tempDir()
+ const path=join(dir,'broker.json')
+ writeFileSync(path,JSON.stringify({url:'http://localhost',token:'test'}))
+ const hook=(value?:string)=>{
+  env({TERN_ORCH_BROKER:path,TERN_PANE:'emoji-pane',TERN_EMOJI_PACK:value})
+  return mockPi(dir).handlers.get('before_agent_start')
+ }
+ expect(hook()).toBeUndefined()
+ expect(hook('')).toBeUndefined()
+ const outside=join(dir,'outside')
+ mkdirSync(outside)
+ writeFileSync(join(outside,'escape.png'),'')
+ symlinkSync(outside,join(pack,'redirect'),process.platform==='win32'?'junction':'dir')
+ writeFileSync(join(pack,'emojis.json'),JSON.stringify({
+  gigachad:{file:'winner.webp',meaning:'confident\nwin'},missing:{file:'missing.png'},escape:{file:'../no.png'},
+  linked:{file:'redirect/escape.png'},
+ }))
+ expect(hook(pack)).toBeUndefined()
+ writeFileSync(join(pack,'winner.webp'),'')
+ writeFileSync(join(pack,'Wave.gif'),'')
+ const systemPrompt=['base','other extension']
+ const result=hook(pack)!({type:'before_agent_start',prompt:'Hello',systemPrompt})
+ expect(result).toEqual({systemPrompt:['base','other extension','Custom chat emojis (use sparingly in prose when the vibe fits): :gigachad: (confident win), :wave:']})
+ expect(systemPrompt).toEqual(['base','other extension'])
+ expect(hook()).toBeUndefined()
 })
 
 test('extension stays dormant without a pane or broker file',async()=>{

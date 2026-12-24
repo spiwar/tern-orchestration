@@ -21,6 +21,7 @@ import {SessionIdentityTracker} from './session-identity'
 import {TraySession} from './tray-session'
 import {workspaceDirectory} from './workspace'
 import {configureVisuals} from './visual-guidance'
+import {expandEmojiMarkdown,loadEmojiPack,type EmojiPack} from './emoji-pack'
 import {configureCustomSteeringBridge} from './steering-bridge'
 import {widgetNode,type WidgetSpec} from './widget-nodes'
 import {formatWorkerToolRow} from './tool-display'
@@ -643,6 +644,70 @@ function isIgnoredModelChild(k:string|undefined,props:Record<string,any>|undefin
  const role=props?.role
  return k==='icon'||k==='effort'||k==='deco'||role==='orch.composer.model.icon'||role==='omp.composer.effort'||role==='omp.composer.model.effort'||props?.composerPart==='effort'
 }
+class EmojiDisplay{
+ private expanded=new WeakSet<TrackedNode>()
+ constructor(private pack:EmojiPack,private nodes:ReadonlyMap<string,TrackedNode>,private tools:ReadonlyMap<string,ToolCandidate>){}
+
+ private assistantProse(node:TrackedNode){
+  let reply=false
+  for(let cur:TrackedNode|undefined=node;cur;cur=this.nodes.get(cur.parentId)){
+   const {k,role,chatPart}=cur
+   if(k==='tool'||role==='omp.user'||role==='omp.changelog'||role?.startsWith('omp.tool.'))return false
+   if(k==='card'&&role!=='omp.assistant'&&chatPart!=='reply')return false
+   const tool=this.tools.get(cur.id)
+   if(tool?.kind==='card'||tool?.delegate||tool?.renderWidget||cur.title==='call_mcp_tool'||cur.name==='call_mcp_tool')return false
+   if(role?.startsWith('omp.thinking')||chatPart&&chatPart!=='reply')return false
+   if(role==='omp.assistant'||chatPart==='reply')reply=true
+  }
+  return reply
+ }
+
+ private render(node:TrackedNode,edited:boolean){
+  const text=this.assistantProse(node)?expandEmojiMarkdown(node.text,this.pack):node.text
+  if(text===node.text){
+   if(!this.expanded.has(node))return
+   this.expanded.delete(node)
+   return node.text
+  }
+  if(!edited&&this.expanded.has(node))return
+  this.expanded.add(node)
+  return text
+ }
+
+ added(node:ViewNode){
+  if(node.k!=='md'||typeof node.p?.text!=='string')return
+  const tracked=this.nodes.get(node.id)
+  if(tracked)node.p.text=this.render(tracked,true)??tracked.text
+ }
+
+ private refresh(id:string,ops:any[][]){
+  const node=this.nodes.get(id)
+  if(!node)return
+  if(node.k==='md'){
+   const text=this.render(node,false)
+   if(text!==undefined)ops.push(['text',id,'replace',text])
+  }
+  for(const child of node.children)this.refresh(child,ops)
+ }
+
+ update(operation:any[],ops:any[][]){
+  const [op,id,patch]=operation
+  if(op==='move')return this.refresh(id,ops)
+  if(op!=='set'&&op!=='text'&&op!=='splice')return
+  const node=this.nodes.get(id)
+  if(!node)return
+  if(op==='set'&&patch&&('role'in patch||'chatPart'in patch||'title'in patch||'name'in patch||'target'in patch)){
+   if(typeof patch.text!=='string')return this.refresh(id,ops)
+   for(const child of node.children)this.refresh(child,ops)
+  }
+  if(node.k!=='md'||op==='set'&&typeof patch?.text!=='string')return
+  const text=this.render(node,true)
+  if(text===undefined)return
+  if(op==='set')patch.text=text
+  else operation.splice(0,operation.length,'text',id,'replace',text)
+ }
+}
+
 export class TspProxy{
  inApc=false;composerSeen=false;outS=0;outToChildS=new Map<number,number>();trayActive=false;dirty=false;peekRef:string|null=null
  surfaceId='acp'
@@ -669,6 +734,7 @@ export class TspProxy{
  private hiddenMainIds=new Set<string>()
  private nodeParent=new Map<string,string>()
  private mainNodes=new Map<string,TrackedNode>()
+ private emojiDisplay?:EmojiDisplay
  private modelUi=createModelDecorationState()
  private toolCandidates=new Map<string,ToolCandidate>()
  private inlineAgents=new Map<string,InlineAgent>()
@@ -799,7 +865,10 @@ export class TspProxy{
  private discardPasteStart=0
  private discardPasteEnd:number|undefined
  private fetchedAt:number|undefined
- constructor(private events:TspEvents,private writeInjected:(s:string)=>void,private sessionIdentity?:SessionIdentityTracker,private sourceAgent?:string){this.fleet=new FleetChrome(events,()=>this.refreshTray())}
+ constructor(private events:TspEvents,private writeInjected:(s:string)=>void,private sessionIdentity?:SessionIdentityTracker,private sourceAgent?:string,emojiPack=loadEmojiPack()){
+  this.fleet=new FleetChrome(events,()=>this.refreshTray())
+  if(emojiPack?.size)this.emojiDisplay=new EmojiDisplay(emojiPack,this.mainNodes,this.toolCandidates)
+ }
  output(chunk:Uint8Array):Uint8Array{
   this.outBuf=this.outBuf.length?Buffer.concat([this.outBuf,chunk]):Buffer.from(chunk)
   const output=this.drainChildOutput()
@@ -1236,6 +1305,7 @@ export class TspProxy{
   }
   if(node.p)this.trackToolProps(node.id,node.p)
   this.observeMainTodoNode(node)
+  this.emojiDisplay?.added(node)
   if(node.k==='tool'&&this.surfaceKind==='acp')changedReads.add(node.id)
   for(const child of node.c??[])this.trackMainTree(child,node.id,changedWakes,changedReads)
  }
@@ -1886,6 +1956,7 @@ export class TspProxy{
     }
    }
    if(this.surfaceKind==='acp')this.toolDisplayHeads.normalize(operation,ops,previousParent)
+   this.emojiDisplay?.update(operation,ops)
    if(this.mainChildIds.has(id)&&this.toolCandidates.get(id)?.hidden)this.hiddenMainIds.add(id)
   }
   for(const id of changedReads)this.observeReadImageTool(id)

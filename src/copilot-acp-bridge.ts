@@ -149,7 +149,12 @@ export interface CopilotBridgeOptions extends AcpGatewayRunOptions{
 
 export async function runCopilotAcpBridge(command:string[],opts:CopilotBridgeOptions={}){
  const env:NodeJS.ProcessEnv={...process.env,...opts.env,TERN_ORCH_COPILOT_BRIDGED:'1'}
- const guidance=opts.visuals===false||env.TERN_ORCH_VISUALS==='0'?'':(opts.visualGuidance??visualGuidance())
+ const viaMcp=env.TERN_ORCH_VISUAL_HINT==='1'&&env.TERN_EMOJI_PACK
+ let guidance=''
+ if(!viaMcp){
+  if(opts.visuals!==false&&env.TERN_ORCH_VISUALS!=='0')guidance=opts.visualGuidance??visualGuidance(env)
+  else if(env.TERN_ORCH_CONNECTION&&env.TERN_EMOJI_PACK)guidance=visualGuidance({...env,TERN_ORCH_VISUALS:'0'})
+ }
  const persistence=modePersistenceMiddleware('copilot',{env})
  const middleware:AcpMiddleware[]=[
   ...(guidance?[visualMiddleware('copilot',guidance)]:[]),

@@ -1,7 +1,7 @@
 import {randomUUID} from 'node:crypto'
-import {readFileSync} from 'node:fs'
+import {readFileSync,readdirSync,realpathSync,statSync} from 'node:fs'
 import {homedir} from 'node:os'
-import {isAbsolute,join} from 'node:path'
+import {extname,isAbsolute,join,relative,sep,win32} from 'node:path'
 import {setTimeout as delay} from 'node:timers/promises'
 
 interface BrokerInfo {url:string; token:string}
@@ -62,6 +62,38 @@ function oneLine(text:string,limit=140){
  const line=text.replace(/\s+/g,' ').replace(/\p{Cc}/gu,'').trim()
  const characters=Array.from(line)
  return characters.length>limit?characters.slice(0,limit-1).join('')+'…':line
+}
+
+function emojiGuidance(dir=process.env.TERN_EMOJI_PACK){
+ if(!dir||!isAbsolute(dir))return
+ try{
+  const root=realpathSync.native(dir)
+  const image=/\.(?:webp|png|svg|jpe?g|gif)$/i
+  const entries=new Map<string,string>(),claimed=new Set<string>()
+  function local(file:string){
+   if(win32.isAbsolute(file)||file.includes(':')||file.split(/[\\/]/).includes('..'))return
+   try{
+    const path=realpathSync.native(join(root,file)),key=relative(root,path)
+    if(sep==='/'&&path.includes('\\'))return
+    if(key&&key!=='..'&&!key.startsWith('..'+sep)&&!isAbsolute(key)&&statSync(path).isFile())return path
+   }catch{}
+  }
+  function add(name:string,file:unknown,meaning?:unknown,fallback=false){
+   if(entries.size>=32||entries.has(name)||!/^[a-z0-9][a-z0-9_-]{1,31}$/.test(name)||typeof file!=='string'||!image.test(file))return
+   const path=local(file)
+   if(!path||!image.test(path)||fallback&&claimed.has(path))return
+   const hint=typeof meaning==='string'?oneLine(meaning,80):''
+   entries.set(name,':'+name+':'+(hint?' ('+hint+')':''))
+   claimed.add(path)
+  }
+  const manifest=local('emojis.json')
+  if(manifest)try{
+   const data=JSON.parse(readFileSync(manifest,'utf8'))
+   if(data&&typeof data==='object'&&!Array.isArray(data))for(const name of Object.keys(data))add(name,data[name]?.file,data[name]?.meaning)
+  }catch{}
+  for(const file of readdirSync(root).sort())if(image.test(file))add(file.slice(0,-extname(file).length).toLowerCase(),file,undefined,true)
+  if(entries.size)return 'Custom chat emojis (use sparingly in prose when the vibe fits): '+[...entries.values()].join(', ')
+ }catch{}
 }
 
 function component(text:string|string[],limit=140){
@@ -634,6 +666,8 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
   }
   void connect()
  }
+ const emojis=emojiGuidance()
+ if(emojis)pi.on('before_agent_start',({systemPrompt}:{systemPrompt:string[]})=>({systemPrompt:[...systemPrompt,emojis]}))
  pi.on('session_start',startSession)
  pi.on('session_switch',startSession)
  pi.on('session_fork',startSession)

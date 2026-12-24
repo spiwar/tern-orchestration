@@ -306,7 +306,7 @@ createInterface({input:process.stdin}).on('line',line=>{
  expect(enabled.opened.modes.availableModes.map((m:{id:string})=>m.id)).toEqual(['copilot:ask','copilot:auto','copilot:full-access'])
  expect(enabled.switched.modes.currentModeId).toBe('copilot:auto')
 
- const disabled=await runCheck(['copilot-acp-bridge'],{TERN_ORCH_CONNECTION:'conn-1',TERN_ORCH_VISUALS:'0',TERN_ORCH_COPILOT_BRIDGED:''})
+ const disabled=await runCheck(['copilot-acp-bridge'],{TERN_ORCH_CONNECTION:'conn-1',TERN_ORCH_VISUALS:'0',TERN_ORCH_COPILOT_BRIDGED:'',TERN_EMOJI_PACK:''})
  expect(disabled.info.bridged).toBe('1')
  expect(disabled.info.receivedPrompt).toBeUndefined()
  expect(disabled.opened.modes.availableModes.map((m:{id:string})=>m.id)).toEqual(['copilot:ask','copilot:auto','copilot:full-access'])

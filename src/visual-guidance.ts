@@ -2,24 +2,38 @@ import {existsSync,readFileSync} from 'node:fs'
 import {delimiter,join,resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {providerProfile} from './provider-profiles'
+import {emojiGuidance,loadEmojiPack} from './emoji-pack'
 
 const root=fileURLToPath(new URL('../',import.meta.url))
 const copilotRoot=join(root,'skill','visuals')
 const instructionFile=join(copilotRoot,'.github','instructions','tern.instructions.md')
 let cachedGuidance:string|undefined
 
-export function visualGuidance(){
- if(process.env.TERN_ORCH_VISUALS==='0')return ''
- if(cachedGuidance!==undefined)return cachedGuidance
- try{cachedGuidance=readFileSync(instructionFile,'utf8').replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/,'').trim()}
+function visualInstructions(){
+ if(cachedGuidance===undefined)try{cachedGuidance=readFileSync(instructionFile,'utf8').replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/,'').trim()}
  catch{cachedGuidance=''}
  return cachedGuidance
+}
+
+function hasCopilotRoot(dirs:string){
+ const same=(a:string,b:string)=>process.platform==='win32'?resolve(a).toLowerCase()===resolve(b).toLowerCase():resolve(a)===resolve(b)
+ return dirs.split(',').some(path=>path.trim()&&same(path.trim(),copilotRoot))
+}
+
+export function visualGuidance(env:NodeJS.ProcessEnv=process.env){
+ const visuals=env.TERN_ORCH_VISUALS==='0'?'':visualInstructions()
+ if(!env.TERN_EMOJI_PACK)return visuals
+ const emojis=emojiGuidance(loadEmojiPack(env.TERN_EMOJI_PACK))
+ if(!emojis)return visuals
+ if(!visuals||env.TERN_ORCH_VISUAL_HINT==='1'&&hasCopilotRoot(env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS??''))return emojis
+ return visuals+'\n\n'+emojis
 }
 
 export function gatewayEnabled(env:NodeJS.ProcessEnv,agent?:string){
  const steering=(!agent||providerProfile(agent).steering==='none')&&env.TERN_ORCH_STEERING_BRIDGE!=='0'
  return env.TERN_ORCH_VISUALS!=='0'||steering
   ||env.TERN_ORCH_AUTO_APPROVE_MCP!=='0'||env.TERN_ORCH_REMEMBER_MODE!=='0'
+  ||!!env.TERN_EMOJI_PACK&&!!loadEmojiPack(env.TERN_EMOJI_PACK)
 }
 
 export function configureVisuals(env:NodeJS.ProcessEnv,source:string|undefined,shimsDir:string){
@@ -27,17 +41,16 @@ export function configureVisuals(env:NodeJS.ProcessEnv,source:string|undefined,s
  if(!agent||agent==='omp')return
  env.TERN_ORCH_VISUAL_HINT='0'
  if(!gatewayEnabled(env,agent))return
- const visuals=env.TERN_ORCH_VISUALS!=='0'&&!!visualGuidance()
  if(agent==='copilot'){
-  if(!visuals)return
+  if(env.TERN_EMOJI_PACK&&loadEmojiPack(env.TERN_EMOJI_PACK))env.TERN_ORCH_VISUAL_HINT='1'
+  if(env.TERN_ORCH_VISUALS==='0'||!visualInstructions())return
   const previous=env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS??''
-  const same=(a:string,b:string)=>process.platform==='win32'?resolve(a).toLowerCase()===resolve(b).toLowerCase():resolve(a)===resolve(b)
-  if(!copilotRoot.includes(',')&&!previous.split(',').some(path=>path.trim()&&same(path.trim(),copilotRoot)))
+  if(!copilotRoot.includes(',')&&!hasCopilotRoot(previous))
    env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS=previous?`${previous},${copilotRoot}`:copilotRoot
   return
  }
  if(agent!=='codex'&&agent!=='claude'&&agent!=='agy'){
-  if(visuals)env.TERN_ORCH_VISUAL_HINT='1'
+  if(visualGuidance(env))env.TERN_ORCH_VISUAL_HINT='1'
   return
  }
  const pathKey=process.platform==='win32'?'Path':'PATH'
@@ -46,7 +59,7 @@ export function configureVisuals(env:NodeJS.ProcessEnv,source:string|undefined,s
  const dir=join(shimsDir,'visual-'+bin)
  const real=Bun.which(process.platform==='win32'?bin+'.exe':bin,{PATH:path})
  if(!real||!existsSync(join(dir,process.platform==='win32'?bin+'.cmd':bin))){
-  if(visuals)env.TERN_ORCH_VISUAL_HINT='1'
+  if(visualGuidance(env))env.TERN_ORCH_VISUAL_HINT='1'
   return
  }
  env.TERN_ORCH_VISUAL_PATH=path

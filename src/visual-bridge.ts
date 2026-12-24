@@ -79,8 +79,9 @@ export async function runVisualBridge(agent:string,command:string[],opts:AcpGate
   return runCopilotAcpBridge(command,{...opts,visuals:true})
  }
  const env={...process.env,...opts.env}
+ const guidance=visualGuidance(env)
  return runAcpGateway(command,{...opts,provider:agent,middleware:[
-  ...(env.TERN_ORCH_VISUALS==='0'?[]:[visualMiddleware(agent)]),
+  ...(guidance?[visualMiddleware(agent,guidance)]:[]),
   mediaAttachmentMiddleware(),
   orchMcpAutoApproveMiddleware(agent,{enabled:env.TERN_ORCH_AUTO_APPROVE_MCP!=='0'}),
   modePersistenceMiddleware(agent,{env}),
