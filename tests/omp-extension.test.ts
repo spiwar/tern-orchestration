@@ -247,6 +247,99 @@ test('native tools, receipts, wake acknowledgement, and widget work with a live 
  await eventually(()=>mock.widgets.at(-1)===undefined)
 })
 
+async function workerTools(){
+ const {broker,dir}=await setup()
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'native-pane',TERN_WINDOW_KEY:'native-window'})
+ const mock=mockPi(dir)
+ mock.start()
+ await eventually(()=>mock.widgets.length>0)
+ const {worker_id,dispatch_id}=(await mock.call('delegate_task',{task:'Review changes',name:'Review'})).details
+ await eventually(()=>mock.widgets.at(-1)?.[0]?.startsWith('Review · '))
+ return {broker,mock,worker_id,dispatch_id}
+}
+
+function compactLine(component:any){
+ expect(component.isTranscriptBlockCompact()).toBe(true)
+ const lines=component.render(140)
+ expect(lines).toHaveLength(1)
+ expect(lines[0]).not.toMatch(/[\r\n]/)
+ return lines[0]
+}
+
+test('send_to_worker distinguishes the requested mode from the actual delivery',async()=>{
+ const {mock,worker_id}=await workerTools()
+ const send=mock.tools.get('send_to_worker')
+ const task='Check\n  the diff'
+ for(const mode of ['queue','steer','steer_after_tool','interrupt']){
+  expect(compactLine(send.renderCall({worker_id,mode,task}))).toBe(`Send to Review · ${mode} · Check the diff`)
+ }
+ const queued=await mock.call('send_to_worker',{worker_id,mode:'steer',task})
+ expect(compactLine(send.renderResult(queued))).toBe('Review · queued · steer fallback')
+ expect(compactLine(send.renderResult({content:queued.content}))).toBe('Review · queued · steer fallback')
+ for(const delivery of ['steered','started','queued','waiting_for_tool','interrupted','adapter_started']){
+  expect(compactLine(send.renderResult({details:{worker_id,delivery}}))).toBe(`Review · ${delivery}`)
+ }
+ expect(compactLine(send.renderCall({worker_id:'w_unknown',task:'x'.repeat(120)}))).toBe('Send to w_unknown · '+'x'.repeat(79)+'…')
+ expect(compactLine(send.renderCall())).toBe('Send to Worker')
+ expect(compactLine(send.renderResult({details:{worker:{name:'Tests'},delivery:'started'}}))).toBe('Tests · started')
+ expect(compactLine(send.renderResult({details:{error:'follow-up cancelled'}}))).toBe('Worker · follow-up cancelled')
+})
+
+for(const [tool,call,result] of [
+ ['reply_to_worker','Reply to','Replied to'],['answer_worker','Answer','Answered'],
+])test(`${tool} resolves question wakes without exposing question IDs`,async()=>{
+ const {broker,mock,worker_id,dispatch_id}=await workerTools()
+ const reply=mock.tools.get(tool)
+ const answer='Use\n the default'
+ expect(compactLine(reply.renderCall({worker_id,answer}))).toBe(call+' Review · Use the default')
+ expect(compactLine(reply.renderCall({question_id:'q_unknown',answer}))).toBe(call+' Worker · Use the default')
+ expect(compactLine(reply.renderCall({worker_id:'w_unknown',question_id:'q_unknown'}))).toBe(call+' w_unknown')
+ const pending=broker.askCoordinator(worker_id,dispatch_id,'Which option?',undefined,'question')
+ const question_id=await eventually(()=>mock.messages[0]?.message.details.wake.questionId)
+ expect(compactLine(reply.renderCall({question_id,answer}))).toBe(call+' Review · Use the default')
+ const confirmation=await mock.call(tool,{question_id,answer})
+ expect(await pending).toBe(answer)
+ expect(JSON.parse(confirmation.content[0].text)).toEqual({ok:true})
+ expect(compactLine(reply.renderResult(confirmation))).toBe(result+' Review')
+ expect(compactLine(reply.renderCall({question_id,answer}))).toBe(call+' Review · Use the default')
+ expect(compactLine(reply.renderResult({details:{ok:true}}))).toBe(result+' Worker')
+ expect(compactLine(reply.renderResult({details:{worker_id,status:'accepted',answer}}))).toBe(result+' Review · accepted · Use the default')
+ expect(compactLine(reply.renderResult({details:{worker_id,ok:false,error:'invalid answer'}}))).toBe('Review · invalid answer')
+})
+
+test('read_worker renders summary, transcript and tools without dumping page contents',async()=>{
+ const {mock,worker_id}=await workerTools()
+ const read=mock.tools.get('read_worker')
+ expect(compactLine(read.renderCall({worker_id,offset:0}))).toBe('Read Review · summary')
+ expect(compactLine(read.renderResult(await mock.call('read_worker',{worker_id})))).toBe('Review · summary · running · 0 tools')
+ for(const view of ['transcript','tools']){
+  expect(compactLine(read.renderCall({worker_id,view,offset:20}))).toBe(`Read Review · ${view} · offset 20`)
+ }
+ expect(compactLine(read.renderCall({worker_id:'w_unknown'}))).toBe('Read w_unknown · summary')
+ const summary={name:'Saved',worker:{id:'w_unknown'},status:'done',tool_count:1,summary:'All\n clear'}
+ expect(compactLine(read.renderResult({details:summary}))).toBe('Saved · summary · done · 1 tool · All clear')
+ const transcript={worker_id,view:'transcript',text:'page text',total_chars:7000,has_more:true}
+ expect(compactLine(read.renderResult({details:transcript}))).toBe('Review · transcript · 7000 chars · more available')
+ const tools={worker_id:'w_unknown',view:'tools',tools:[{name:'shell'}],total:3,has_more:false}
+ expect(compactLine(read.renderResult({details:tools}))).toBe('w_unknown · tools · 3 tools')
+})
+
+test('stop_worker keeps stop and close distinct even when the broker returns only ok',async()=>{
+ const {mock,worker_id}=await workerTools()
+ const stop=mock.tools.get('stop_worker')
+ expect(compactLine(stop.renderCall({worker_id:'w_unknown'}))).toBe('Stop w_unknown')
+ expect(compactLine(stop.renderCall({worker_id}))).toBe('Stop Review')
+ expect(compactLine(stop.renderCall({worker_id,close:true}))).toBe('Close Review')
+ const stopped=await mock.call('stop_worker',{worker_id})
+ const closed=await mock.call('stop_worker',{worker_id,close:true})
+ expect(closed.content).toEqual(stopped.content)
+ expect(JSON.parse(closed.content[0].text)).toEqual({ok:true})
+ expect(compactLine(stop.renderResult(closed))).toBe('Review · closed')
+ expect(compactLine(stop.renderResult(stopped))).toBe('Review · stopped')
+ expect(compactLine(stop.renderResult({details:{worker_id,close:true,status:'stopped'}}))).toBe('Review · stopped')
+ expect(compactLine(stop.renderResult({details:{ok:false}}))).toBe('Worker · failed')
+})
+
 test('annotate_chat adds and clears pins for the active omp session',async()=>{
  const {broker,dir}=await setup()
  const pane='review-pane'
@@ -311,6 +404,7 @@ test('wrapped omp sends direct wakes and exposes worker controls without a widge
  expect(mock.renderers.get('tern-orch-receipt')!(message).render(100)[0]).toStartWith(`[tern-orch-receipt] Worker ${worker_id} done`)
  mock.commands.get('workers')?.('',mock.context)
  expect(mock.notices[0]).toContain('Review complete')
+ expect(compactLine(mock.tools.get('stop_worker').renderCall({worker_id}))).toBe('Stop '+delegated.details.worker.name)
  mock.handlers.get('session_shutdown')?.()
  expect(mock.widgets).toEqual([])
 })

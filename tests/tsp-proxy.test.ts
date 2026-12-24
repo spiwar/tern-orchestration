@@ -1495,6 +1495,54 @@ const userPrompt=(id:string,text:string,p:Record<string,string>={role:'omp.user'
   {id:id+'.bubble',k:'card',c:[resultNode(id+'.text',text)]}
  ]
 }]
+test('ACP worker controls resolve question wakes and late worker snapshots on existing tools',()=>{
+ const {p,workers,injected}=setup([])
+ const ops=acpOps(p,1,[
+  userPrompt('wake','Worker '+workerId+' asks: Ready? Use reply_to_worker("q_1", answer).'),
+  ['add','reply','main',null,{id:'reply',k:'tool',p:{title:'Called reply_to_worker from tern-orchestration',target:'question_id="q_1", answer="Yes"'}}],
+ ])
+ expect(ops.find(op=>op[1]==='reply')?.[4].p).toMatchObject({title:'Reply to worker',target:'q_1 · Yes'})
+ workers.push({...w(workerId,'running'),name:' InspectorNaming  '})
+ p.workersUpdated(false)
+ expect(injected.flatMap(frameOps)).toContainEqual(['set','reply',{target:'InspectorNaming · Yes'}])
+ const [answer,read,stop]=acpOps(p,2,[
+  ['add','answer','main',null,{id:'answer',k:'tool',p:{title:'mcp__tern-orchestration__answer_worker',target:'answer="Run it", question_id=q_1'}}],
+  ['add','read','main',null,{id:'read',k:'tool',p:{title:'tern-orchestration: read_worker',target:'view="transcript", worker_id='+workerId+', offset=32'}}],
+  ['add','stop','main',null,{id:'stop',k:'tool',p:{title:'tern-orchestration/stop_worker',target:'worker_id='+workerId+', close=true'}}],
+ ])
+ expect(answer[4].p).toMatchObject({title:'Answer worker',target:'InspectorNaming · Run it'})
+ expect(read[4].p).toMatchObject({title:'Read worker',target:'InspectorNaming · transcript · offset 32'})
+ expect(stop[4].p).toMatchObject({title:'Close worker',target:'InspectorNaming'})
+})
+
+test('ACP tool headings replace an opaque worker fallback when the real name arrives',()=>{
+ const {p,workers,injected}=setup([w(workerId,'running')])
+ const [read]=acpOps(p,1,[['add','read','main',null,{id:'read',k:'tool',p:{title:'tern-orchestration/read_worker',target:'worker_id='+workerId}}]])
+ expect(read[4].p.target).toBe('codex worker · summary')
+ p.workersUpdated(false)
+ workers[0].name='InspectorNaming'
+ p.workersUpdated(false)
+ expect(injected.flatMap(frameOps).filter(op=>op[1]==='read')).toEqual([['set','read',{target:'InspectorNaming · summary'}]])
+})
+
+test('ACP send headings use structured delivery receipts and complete streamed JSON only',()=>{
+ const {p}=setup([{...w(workerId,'running'),name:'InspectorNaming'}])
+ const wrapper='Arguments={3 keys}, ServerName="tern-orchestration", ToolName="send_to_worker"'
+ const [legacy,send]=acpOps(p,1,[
+  ['add','legacy','main',null,{id:'legacy',k:'tool',p:{title:'call_mcp_tool',target:wrapper},c:[
+   {id:'receipt',k:'json',p:{value:{worker_id:workerId,delivery:'queued',steer_fallback:true}}},
+  ]}],
+  ['add','send','main',null,{id:'send',k:'tool',p:{title:'tern-orchestration/send_to_worker',target:'worker_id='+workerId+', mode=steer, task="Verify"'}}],
+ ])
+ expect(legacy[4].p).toEqual({title:'Send to worker',target:'InspectorNaming',name:'mcp',meta:['tern-orchestration','Queued after steer fallback']})
+ expect(send[4].p).toEqual({title:'Steer worker',target:'InspectorNaming · Verify',name:'mcp',meta:['tern-orchestration']})
+ expect(acpOps(p,2,[['set','receipt',{value:{worker_id:workerId,delivery:'started'}}]])).toContainEqual(['set','legacy',{meta:['tern-orchestration','Started']}])
+ expect(acpOps(p,3,[['add','out','send',null,resultNode('out','{"worker_id":"'+workerId+'","delivery":"steer')]])).toHaveLength(1)
+ expect(acpOps(p,4,[['text','out','append','ed"}']])).toContainEqual(['set','send',{meta:['tern-orchestration','Steered']}])
+ expect(acpOps(p,5,[['set','send',{meta:['cached']}]])).toContainEqual(['set','send',{meta:['cached','tern-orchestration','Steered']}])
+ expect(acpOps(p,6,[['del','out']])).toContainEqual(['set','send',{meta:['cached','tern-orchestration']}])
+})
+
 test('a handoff prompt quoting a transferred delegate mounts only the handoff card',()=>{
  const {p,injected}=setup([{...w(workerId,'done'),activityAt:1}])
  const text=`[Tern Handoff h_abc | from=codex | to=claude | turns=1/1 | omitted=0 | workers=1]\ndelegate_task worker_id="${workerId}"`
@@ -2071,6 +2119,29 @@ for(const kind of ['append','replace','add','set'])test(`delegate worker id arri
  expect(acpOps(p,3,[unrelated])).toEqual([unrelated])
 })
 
+for(const late of [false,true])test('a read_worker result cannot delegate before its target arrives '+(late?'in another frame':'in the same frame'),()=>{
+ const {p,injected}=setup([{...w(workerId,'running'),name:'InspectorNaming'}])
+ const result=resultNode('out',JSON.stringify({worker_id:workerId,summary:'Review delegate_task'}))
+ const add=['add','read','main',null,{id:'read',k:'tool',p:{title:'call_mcp_tool'},c:[result]}]
+ const identify=['set','read',{target:'ServerName="tern-orchestration", ToolName="read_worker", worker_id='+workerId}]
+ const ops=late?[...acpOps(p,1,[add]),...acpOps(p,2,[identify])]:acpOps(p,1,[add,identify])
+ expect(ops).toContainEqual(['set','read',expect.objectContaining({title:'Read worker',target:'InspectorNaming · summary'})])
+ expect(ops.some(([op,id,props])=>op==='set'&&id==='read'&&props.hidden)).toBe(false)
+ expect([...ops,...injected.flatMap(frameOps)].some(([,id])=>id==='orch.agent.wrap.'+workerId)).toBe(false)
+})
+
+test('a corrected MCP target releases the old delegation anchor and restores the tool',()=>{
+ const {p}=setup([w(workerId,'running')])
+ const tool={id:'tool',k:'tool',p:{title:'call_mcp_tool'},c:[resultNode('out','worker_id='+workerId)]}
+ expect(acpOps(p,1,[['add','tool','main',null,tool]])).toHaveLength(1)
+ const initial=acpOps(p,2,[['set','tool',{target:delegation('tool').p.target}]])
+ expect(initial).toContainEqual(['set','tool',{hidden:true}])
+ expect(initial).toContainEqual(['add','orch.agent.wrap.'+workerId,'main','tool',expect.anything()])
+ const corrected=acpOps(p,3,[['set','tool',{target:'ServerName="tern-orchestration", ToolName="read_worker", worker_id='+workerId}]])
+ expect(corrected).toContainEqual(['del','orch.agent.wrap.'+workerId])
+ expect(corrected).toContainEqual(['set','tool',{hidden:false}])
+})
+
 test('a Read result mentioning delegate_task and an unknown worker stays visible',()=>{
  const {p,injected}=setup([])
  const read={id:'read',k:'tool',p:{title:'Read'},c:[resultNode('read.out','delegate_task w_0123456789abcdef')]}
@@ -2363,6 +2434,18 @@ const screenDetail=(id:string):WorkerView=>({
  dispatches:[{id:'d',workerId:id,task:`Task for ${id}`,status:'running',createdAt:1,reported:false}],
  tools:[],transcript:[{id:1,workerId:id,dispatchId:'d',kind:'message',text:`Reply from ${id}`,createdAt:2}],
 })
+test('worker views resolve existing question-only ACP answers without a wake',async()=>{
+ const {p,injected}=setup([{...w(workerId,'running'),name:'InspectorNaming'}],async id=>({
+  ...screenDetail(id),questions:[{id:'q_view',workerId:id,dispatchId:'d',question:'Ready?',status:'pending',createdAt:2}],
+ }))
+ const [tool]=acpOps(p,1,[['add','answer','main',null,{id:'answer',k:'tool',p:{
+  title:'tern-orchestration/answer_worker',target:'question_id=q_view, answer="Ready"',
+ }}]])
+ expect(tool[4].p.target).toBe('q_view · Ready')
+ await p.openWorkerChat(workerId)
+ expect(injected.flatMap(frameOps)).toContainEqual(['set','answer',{target:'InspectorNaming · Ready'}])
+})
+
 test('closing a fallback worker releases the keyboard and restores a kept surface before adoption',async()=>{
  for(const keep of [undefined,true,false]){
   const {p,injected}=setup([w('a','running')],async id=>screenDetail(id))
@@ -4214,6 +4297,22 @@ test('reports coordinator model changes on ACP and native omp surfaces while ign
 const testWidget=(id:string,extra:Partial<WidgetSpec>={}):WidgetSpec=>({
  id,pane:'1',windowKey:'win',kind:'html',title:'Theme Mockup',summary:'Interactive preview',
  placement:'auto',url:`http://127.0.0.1/artifacts/${id}`,createdAt:1,...extra,
+})
+
+test('worker control previews mentioning other tools leave real delegation and widget anchors intact',()=>{
+ const {p,injected}=setup([{...w(workerId,'running'),name:'InspectorNaming'}])
+ const widget=testWidget('a_1111222233334444')
+ const send={id:'send',k:'tool',p:{title:'call_mcp_tool',target:'ServerName="tern-orchestration", ToolName="send_to_worker", worker_id='+workerId+', task="Check delegate_task and render_widget '+widget.id+'"'}}
+ const ops=acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col',c:[
+  send,delegation('delegate',[resultNode('result','worker_id='+workerId)]),
+  {id:'render',k:'tool',p:{title:'call_mcp_tool',target:'ServerName="tern-orchestration", ToolName="render_widget"'},c:[resultNode('out','widget_id='+widget.id)]},
+  resultNode('tail','Done'),
+ ]}]])
+ expect(ops).not.toContainEqual(['set','send',{hidden:true}])
+ expect(ops).toContainEqual(['set','delegate',{hidden:true}])
+ expect(ops).toContainEqual(['add','orch.agent.wrap.'+workerId,'main','delegate',expect.anything()])
+ p.setWidgets([widget])
+ expect(injected.flatMap(frameOps)).toContainEqual(['add','orch.widget.'+widget.id,'main','tail',widgetNode(widget)])
 })
 
 test('a late changelog role disqualifies cached delegation and widget anchors',()=>{

@@ -30,7 +30,7 @@ import {ComposerMediaDrop} from './composer-media-drop'
 import {WorkerComposer,type ComposerEvents} from './worker-composer'
 import {WorkerQuestion} from './worker-questions'
 import {startFastWinStdin} from './win-stdin'
-import {ToolDisplay} from './tool-display'
+import {acpToolIdentity,ToolDisplay} from './tool-display'
 import {parsePeerMessageWake,type ParsedPeerMessage} from './peer-messaging'
 import {createModelDecorationState,decorateModelPickerOps,formatModelLabel,modelProviderIcon,resetModelDecorationState} from './model-icons'
 import {decorateWelcomeLockups} from './welcome-logo'
@@ -597,7 +597,7 @@ function batchRefs(encoded:unknown){
   if(Array.isArray(refs)&&refs.every(ref=>typeof ref==='string'&&ref.trim().length>0))return new Set<string>(refs)
  }catch{}
 }
-type ToolCandidate={id:string;parentId:string;kind:string;text:string;textId?:string;delegate?:boolean;workerId?:string;renderWidget?:boolean;widgetId?:string;hidden?:boolean}
+type ToolCandidate={id:string;parentId:string;kind:string;text:string;textId?:string;workerControl?:boolean;delegate?:boolean;workerId?:string;renderWidget?:boolean;widgetId?:string;hidden?:boolean}
 type InlineAgent={toolNodeId:string|null;parentId:string;mounted?:ViewNode;ompTurnId?:string;before?:string|null;tail?:string}
 type MountedWidget={toolNodeId:string|null;parentId:string;before:string|null}
 function isRenderWidgetProps(p:Record<string,unknown>){
@@ -730,7 +730,14 @@ export class TspProxy{
  private mainTodoSource:string|undefined
  private mainTodoPhases:ChecklistPhase[]|undefined
  private workerHudPlan:PlanStep[]|undefined
- private toolDisplayHeads=new ToolDisplay(this.mainNodes)
+ private questionWorkers=new Map<string,string>()
+ private toolDisplayHeads=new ToolDisplay(this.mainNodes,ref=>{
+  const id=this.questionWorkers.get(ref)??ref
+  const worker=this.events.workers().find(w=>w.id===id)
+  if(!worker)return
+  const name=workerName(worker)
+  return name===worker.agent+' worker'||name===worker.id?{fallback:name}:name
+ })
  private nativeTrayId:string|undefined
  private lastNativeAgents:NativeAgent[]|undefined=[]
  private nativePeekId:string|undefined
@@ -922,6 +929,7 @@ export class TspProxy{
       this.avatarStylesInstalled=false;this.mainSeen=false;this.welcomeBlobs.clear()
       this.outToChildS.clear();this.outstandingMain.clear()
       this.pendingInjectedOps.length=0;this.pendingTeardownOps.length=0
+      this.questionWorkers.clear()
       this.wakePrompts.clear();this.forgetMainTree('main',[],new Set())
       this.mainChildIds.clear();this.hiddenMainIds.clear();this.rewoundWorkers.clear()
       this.nativeScreens.clear();this.peekRef=null;this.fleet.reset([])
@@ -1008,11 +1016,10 @@ export class TspProxy{
  }
  private trackToolText(id:string,text:string,mode?:'append'|'replace'){
   const tool=this.enclosingTool(id)
-  if(!tool||tool.hidden)return
+  if(!tool||tool.hidden||tool.workerControl)return
   const input=mode==='append'&&tool.textId===id?tool.text+text:text
   if(mode){tool.text=input.slice(-128);tool.textId=id}
   if(this.surfaceKind==='acp'){
-   tool.delegate||=/\bdelegate_task\b/.test(input)
    tool.renderWidget||=/(?:^|[\W_])render_widget\b/.test(input)
   }
   const worker=input.match(/\bworker_id["\\]*\s*[:=]\s*["\\\s]*(w_[a-f0-9]+)\b/)?.[1]
@@ -1101,6 +1108,8 @@ export class TspProxy{
     for(const [i,block] of blocks.entries()){
      const wake=block.match(wakePattern)
      if(wake){
+      const question=wake[2]==='asks'&&wake[3].match(/ Use reply_to_worker\("(q_[\w-]+)", answer\)\.\s*$/)
+      if(question)this.questionWorkers.set(question[1],wake[1])
       const worker=this.events.workers().find(w=>w.id===wake[1])
       receipts.push(receiptNode('orch.receipt.'+root+'.'+i,wake,worker,hidden,this.surfaceKind==='omp',this.trayPermissions().readonly))
       continue
@@ -1211,7 +1220,9 @@ export class TspProxy{
    children:[],
   })
   this.linkChild(parentId,node.id,before)
-  const delegate=p.name==='delegate_task'||p.role==='omp.tool.delegate_task'||p.title==='delegate_task'
+  const {delegate,workerControl}=this.surfaceKind==='acp'?acpToolIdentity(p):{
+   delegate:p.name==='delegate_task'||p.role==='omp.tool.delegate_task'||p.title==='delegate_task',workerControl:false,
+  }
   const renderWidget=isRenderWidgetProps(p)
   const tool=node.k==='tool'||p.role?.startsWith?.('omp.tool.')||p.title==='call_mcp_tool'||delegate||renderWidget
   if(tool&&this.surfaceKind==='acp'){
@@ -1221,7 +1232,7 @@ export class TspProxy{
   const content=nodeContent(p)
   if(content)this.trackWakeText(node.id,content,changedWakes)
   if((node.k==='card'||tool)&&!this.excludesToolDetection(node.id,true)){
-   this.toolCandidates.set(node.id,{id:node.id,parentId,kind:node.k,text:'',delegate,renderWidget})
+   this.toolCandidates.set(node.id,{id:node.id,parentId,kind:node.k,text:'',delegate,renderWidget,workerControl})
   }
   if(node.p)this.trackToolProps(node.id,node.p)
   this.observeMainTodoNode(node)
@@ -1840,6 +1851,10 @@ export class TspProxy{
     const candidate=this.toolCandidates.get(id)
     if(candidate){
      if(this.surfaceKind==='omp')candidate.delegate||=parent.name==='delegate_task'||parent.role==='omp.tool.delegate_task'||parent.title==='delegate_task'
+     else if(tracked&&('title'in parent||'target'in parent||'name'in parent||'role'in parent)){
+      Object.assign(candidate,acpToolIdentity(tracked))
+      if(candidate.hidden&&!candidate.delegate)this.releaseDelegation(candidate,ops)
+     }
      candidate.renderWidget||=isRenderWidgetProps(parent)
     }
     this.trackToolProps(id,parent)
@@ -1878,6 +1893,7 @@ export class TspProxy{
   if(this.surfaceKind==='omp'&&this.events.nativeAgents&&(agentsChanged||nativeTray!==this.nativeTrayId))this.publishNativeAgents()
   for(const id of hide)if(this.viewingWorkerId||this.wakePrompts.get(id)?.receipts.length)ops.push(['set',id,{hidden:true}])
   this.wakeReceiptOps(ops,changedWakes)
+  if(changedWakes.size)this.toolDisplayHeads.refreshWorkers(ops)
   ops.push(...this.inlineAgentOps(),...this.readPreviewOps())
   this.syncWorkingLabel(ops)
   if(!this.nativeTrayId)return
@@ -2077,19 +2093,25 @@ export class TspProxy{
   for(const id of this.liveWidgets)if(!this.widgets.has(id))this.liveWidgets.delete(id)
   this.flushWidgets()
  }
+ private releaseDelegation(tool:ToolCandidate,ops:any[]){
+  const {id,workerId}=tool
+  if(workerId){
+   const agent=this.inlineAgents.get(workerId)
+   if(agent?.toolNodeId===id){
+    if(agent.mounted)ops.push(['del',agent.mounted.id])
+    this.inlineAgents.delete(workerId)
+   }
+  }
+  if(tool.hidden){
+   tool.hidden=false
+   this.hiddenMainIds.delete(id)
+   if(!this.viewingWorkerId||!this.mainChildIds.has(id))ops.push(['set',id,{hidden:false}])
+  }
+ }
  private removeNewsAnchors(id:string,ops:any[]){
   const tool=this.toolCandidates.get(id)
   if(tool){
-   const agent=tool.workerId&&this.inlineAgents.get(tool.workerId)
-   if(agent&&agent.toolNodeId===id){
-    if(agent.mounted)ops.push(['del',agent.mounted.id])
-    this.inlineAgents.delete(tool.workerId!)
-   }
-   if(tool.hidden){
-    tool.hidden=false
-    this.hiddenMainIds.delete(id)
-    if(!this.viewingWorkerId||!this.mainChildIds.has(id))ops.push(['set',id,{hidden:false}])
-   }
+   this.releaseDelegation(tool,ops)
    if(tool.widgetId&&this.mountedWidgets.get(tool.widgetId)?.toolNodeId===id){
     ops.push(['del','orch.widget.'+tool.widgetId])
     this.mountedWidgets.delete(tool.widgetId)
@@ -2099,7 +2121,7 @@ export class TspProxy{
  }
  private widgetAnchorFor(widgetId:string,preferredToolId?:string|null):MountedWidget|undefined{
   const match=(tool:ToolCandidate|undefined):MountedWidget|undefined=>{
-   if(!tool||!tool.renderWidget||tool.widgetId!==widgetId||!this.mainNodes.has(tool.id)||this.excludesToolDetection(tool.id))return
+   if(!tool||!tool.renderWidget||tool.workerControl||tool.widgetId!==widgetId||!this.mainNodes.has(tool.id)||this.excludesToolDetection(tool.id))return
    const parentId=tool.parentId
    const siblings=parentId==='main'?[...this.mainChildIds]:this.mainNodes.get(parentId)?.children??[]
    const index=siblings.indexOf(tool.id)
@@ -2285,6 +2307,7 @@ export class TspProxy{
   if(transcript){
    this.currentCwd=undefined;this.osc7Pending=''
    this.inlineAgents.clear();this.toolCandidates.clear();this.toolDisplayHeads.clear()
+   this.questionWorkers.clear()
    this.mainTodoSource=undefined;this.mainTodoPhases=undefined
    // Tern can replay main before emitting the session marker. Only document ops retire its mounted roots.
    this.resetTranscriptNodes(ops,restoreReceipts)
@@ -2330,6 +2353,7 @@ export class TspProxy{
  }
  private appendTrayOps(ops:any[],dockReady:boolean){
   this.dirty=false
+  this.toolDisplayHeads.refreshWorkers(ops)
   this.wakeReceiptOps(ops,new Set([...this.wakePrompts].filter(([,prompt])=>
    prompt.receipts.some(receipt=>receipt.p?.role==='omp.fleet.receipt')
   ).map(([id])=>id)))
@@ -2634,6 +2658,8 @@ export class TspProxy{
     if(this.screen&&request.cwd!==view.worker.cwd)this.screen.dirty=true
     request.cwd=view.worker.cwd
     request.view=view
+    for(const question of view.questions??[])this.questionWorkers.set(question.id,question.workerId)
+    if(view.questions?.length)this.dirty=true
     this.state(request.id).sync(view)
     this.review.sync(view)
     for(const entry of [...view.dispatches,...view.queuedMessages??[]]){

@@ -22,7 +22,7 @@ interface Worker {
  summary?:string
  error?:string
 }
-interface Wake {id:string; kind:string; text:string; workerId?:string; coordinatorId?:string; generation?:number}
+interface Wake {id:string; kind:string; text:string; workerId?:string; questionId?:string; coordinatorId?:string; generation?:number}
 interface Receipt {wake:Wake; worker?:Worker}
 type StreamEvent=
  | {type:'snapshot'; workers:Worker[]; wakes:Wake[]; binding?:Binding}
@@ -74,6 +74,14 @@ function workerLabel(worker:Pick<Worker,'name'|'agent'|'model'|'status'>){
 }
 
 function toolCount(count:number){return count===1?'1 tool':count+' tools'}
+
+function workerLine(...parts:(string|undefined)[]){
+ return component(parts.filter(Boolean).join(' · '))
+}
+
+function preview(text?:string){
+ return typeof text==='string'?oneLine(text,80):undefined
+}
 
 function elapsed(ms:number){
  const seconds=Math.max(0,Math.round(ms/1000))
@@ -199,8 +207,36 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
  const offset=optional(Type.Integer({minimum:0,description:'Use next_offset to read the next page.'}))
  const target=(args:Record<string,any>,action:string)=>'/api/workers/'+encodeURIComponent(args.worker_id??'x')+'/'+action
  const scope={pane,window_key:windowKey}
+ let workers:Worker[]=[]
+ const questionWorkers=new Map<string,{id:string;name?:string}>()
+ type Fields=Record<string,any>
+ type WorkerRenderer=(name:string,fields:Fields)=>ReturnType<typeof component>
+ function workerName({worker_id,question_id,worker,name}:Fields):string{
+  const source=worker??(worker_id?undefined:questionWorkers.get(question_id))
+  const id=worker_id||source?.id
+  return name||source?.name||(id&&workers.find(w=>w.id===id)?.name)||id||'Worker'
+ }
+
+ function confirmation(args:Fields,details:Fields){
+  return {name:workerName(args),close:args.close,...details}
+ }
+
+ function workerRenderers(call:WorkerRenderer,result:WorkerRenderer){
+  return {
+   renderCall:(args:Fields={})=>call(workerName(args),args),
+   renderResult:({details,content,isError}:{details?:Fields;content?:{text?:string}[];isError?:boolean})=>{
+    const text=content?.[0]?.text
+    if(!details&&text?.trimStart().startsWith('{'))try{details=JSON.parse(text)}catch{}
+    if(!details)return component(text??'Worker · failed')
+    const name=workerName(details)
+    if(isError||details.ok===false||details.error&&!details.status)return workerLine(name,details.error??'failed')
+    return result(name,details)
+   },
+  }
+ }
+
  type Execute=(args:Record<string,any>,ctx:Context,request:Request,signal?:AbortSignal)=>Promise<any>
- function register(name:string,label:string,description:string,parameters:unknown,execute:Execute,renderers={}){
+ function register(name:string,label:string,description:string,parameters:unknown,execute:Execute,renderers={},describe?:(args:Fields,details:Fields)=>Fields){
   pi.registerTool({
    name,label,description,parameters,loadMode:'essential',...renderers,
    async execute(_id:string,args:Record<string,any>,signal:AbortSignal|undefined,_onUpdate:unknown,ctx:Context){
@@ -215,7 +251,7 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
     if(ctx.sessionManager&&session?.sessionId!==sessionIdentity(ctx))throw new Error('Tern orchestration session changed')
     const details=await execute(args,ctx,(path,payload,signal)=>api(path,payload,signal,access),cancellation)
     cancellation?.throwIfAborted()
-    return {content:[{type:'text',text:JSON.stringify(details)}],details}
+    return {content:[{type:'text',text:JSON.stringify(details)}],details:describe?describe(args,details):details}
    },
   })
  }
@@ -260,22 +296,39 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
 
  register('send_to_worker','Send to worker','Continue or iterate on an existing worker in any state (running, done, or closed), reusing its session and context instead of spawning a new worker. Prefer this for follow-ups, review fixes, or debug iterations on the same files or topic.',object({
   worker_id:workerId,task,mode:optional(choice(['queue','steer','steer_after_tool','interrupt'],'Queue a follow-up, steer mid-turn, steer after running tools finish, or interrupt immediately.')),
- }), (args,_ctx,request,signal)=>request(target(args,'followup'),args,signal))
+ }), (args,_ctx,request,signal)=>request(target(args,'followup'),args,signal),workerRenderers(
+  (name,args)=>workerLine('Send to '+name,args.mode,preview(args.task)),
+  (name,d)=>workerLine(name,d.delivery??d.status,d.steer_fallback?'steer fallback':undefined),
+ ))
 
  const reply:Execute=(args,_ctx,request,signal)=>request(target(args,'reply'),args,signal)
- register('reply_to_worker','Reply to worker','Answer a question from a worker.',object(question),reply)
+ const replyRenderers=(call:string,result:string)=>workerRenderers(
+  (name,args)=>workerLine(call+' '+name,preview(args.answer)),
+  (name,d)=>workerLine(result+' '+name,d.status,preview(d.answer)),
+ )
+ register('reply_to_worker','Reply to worker','Answer a question from a worker.',object(question),reply,replyRenderers('Reply to','Replied to'),confirmation)
 
  register('read_worker','Read worker','Read the summary, transcript, or tool history of a worker.',object({
   worker_id:workerId,view:optional(choice(['summary','transcript','tools'],'Worker output to read.')),offset,
  }), (args,_ctx,request,signal)=>request(target(args,'read')+'?'+query({
   view:args.view??'summary',offset:String(args.offset??0),
- }),undefined,signal))
+ }),undefined,signal),workerRenderers(
+  (name,args)=>workerLine('Read '+name,args.view??'summary',args.offset>0?'offset '+args.offset:undefined),
+  (name,d)=>{
+   const count=d.tool_count??(d.view==='tools'?d.total??d.tools?.length:undefined)
+   return workerLine(name,d.view??'summary',d.status,count!=null?toolCount(count):undefined,
+    d.total_chars!=null?d.total_chars+' chars':undefined,d.has_more?'more available':undefined,preview(d.summary??d.error))
+  },
+ ))
 
- register('answer_worker','Answer worker','Answer a question from a worker.',object(question),reply)
+ register('answer_worker','Answer worker','Answer a question from a worker.',object(question),reply,replyRenderers('Answer','Answered'),confirmation)
 
  register('stop_worker','Stop worker','Cancel the active turn or close the worker process.',object({
   worker_id:workerId,close:optional(Type.Boolean({description:'Close the worker process.'})),
- }), (args,_ctx,request,signal)=>request(target(args,'stop'),{close:args.close},signal))
+ }), (args,_ctx,request,signal)=>request(target(args,'stop'),{close:args.close},signal),workerRenderers(
+  (name,args)=>workerLine((args.close?'Close ':'Stop ')+name),
+  (name,d)=>workerLine(name,d.status??(d.close?'closed':'stopped')),
+ ),confirmation)
 
  register('handoff_session','Hand off session','Open a new Tern agent session with this chat’s context and optionally transfer workers.',object({
   agent:text('Target Tern agent, including omp'),
@@ -323,7 +376,6 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
  }), (args,_ctx,request,signal)=>request('/api/annotations',args,signal))
 
  const delivered=new Set<string>()
- let workers:Worker[]=[]
 
  pi.registerMessageRenderer(receiptType,(message:{content:string;details?:Receipt})=>{
   const {content}=message
@@ -464,8 +516,9 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
   }
 
   function queue(receipt:Receipt){
-   const {id,coordinatorId}=receipt.wake
+   const {id,coordinatorId,questionId,workerId}=receipt.wake
    if(!canReceive(receipt.wake))return
+   if(questionId&&workerId)questionWorkers.set(questionId,{id:workerId,name:receipt.worker?.name})
    if(delivered.has((coordinatorId??'')+':'+id)){acknowledge(receipt.wake);return}
    if(!pending.has(id))pending.set(id,receipt)
    scheduleFlush()
@@ -573,6 +626,7 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
    stop(){
     controller.abort()
     clearTimeout(flushTimer)
+    questionWorkers.clear()
     pending.clear()
     unacknowledged.clear()
     setWorkers([])

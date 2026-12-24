@@ -117,24 +117,103 @@ export function mcpCall(title:string,props:Props={}){
  const pair=/^([a-z0-9][a-z0-9_.-]*):\s+([\w.-]+)$/.exec(title)
  if(pair&&!icon(pair[1]))return {server:pair[1],tool:pair[2]}
  const slash=/^([a-z0-9][\w.-]*)\/([\w-]+)$/i.exec(title)
- if(!slash||props.command||props.targetKind==='command'||props.targetKind==='path')return
+ if(!slash||props.command||props.targetKind==='path')return
  if(props.name!=='mcp'&&!/[-_]/.test(slash[1]))return
  const target=typeof props.target==='string'?props.target.trim():''
  const args=/^(?:[\w.-]+\s*=|\{)/.test(target)
+ if(props.targetKind==='command'&&!(args&&slash[1]==='tern-orchestration'&&workerTools.has(slash[2])))return
  if(target&&!args&&(target===title||target.startsWith(title+' ')||accessFor(icon(props.name))==='execute'||shellWrapper(target)||shellHeading(target)))return
  return {server:slash[1],tool:slash[2]}
 }
-function mcpTarget(target:string){
- const values:string[]=[]
- const field=/\s*([\w.-]+)\s*=\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[\w.-]+)\s*(,|$)/y
- while(field.lastIndex<target.length){
-  const match=field.exec(target)
-  if(!match)return target
+function mcpFields(target:string,worker=false){
+ const values:[string,string][]=[]
+ const field=/\s*([\w.-]+)\s*=\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[\w.-]+)\s*(?:,|$)/y
+ const wrapped=/\s*(Arguments)\s*=\s*(\{(?:[^"{}]|"(?:[^"\\]|\\.)*")*\})\s*(?:,|$)/y
+ const text=/\s*(task|answer)\s*=\s*([\s\S]*?)(?:,(?=\s*[\w.-]+\s*=)|$)/y
+ for(let at=0;at<target.length;){
+  field.lastIndex=wrapped.lastIndex=text.lastIndex=at
+  const match=field.exec(target)??(worker&&(wrapped.exec(target)??text.exec(target)))
+  if(!match)return
+  at+=match[0].length
   const [,key,raw]=match
-  const value=/^["']/.test(raw)?raw.slice(1,-1).replace(/\\(["'\\])/g,'$1'):raw
-  values.push(value&&/^(worker_id|view|dispatch_id|handoff_id)$/.test(key)?value:key+'='+value)
+  const value=/^["']/.test(raw)&&raw.endsWith(raw[0])?raw.slice(1,-1).replace(/\\(["'\\])/g,'$1'):raw
+  values.push([key,value])
  }
- return values.join(' · ')
+ return values
+}
+function mcpTarget(target:string){
+ return mcpFields(target)?.map(([key,value])=>value&&/^(worker_id|view|dispatch_id|handoff_id)$/.test(key)?value:key+'='+value).join(' · ')??target
+}
+type WorkerResolver=(id:string)=>string|undefined
+const workerTools=new Set(['send_to_worker','reply_to_worker','answer_worker','read_worker','stop_worker'])
+function jsonObject(value:unknown):Props|undefined{
+ if(typeof value==='string'&&value.trimStart().startsWith('{')){
+  try{value=JSON.parse(value)}catch{return}
+ }
+ if(value&&typeof value==='object'&&!Array.isArray(value))return value
+}
+function workerArgs(target:string){
+ const object=jsonObject(target)
+ if(object)return object
+ const fields=mcpFields(target.replace(/,\s*(?:…|\.\.\.)\s*$/,''),true)
+ if(fields)return Object.fromEntries(fields)
+}
+type McpCall={server:string;tool:string;wrapper?:Props}
+function toolCall(props:Props):McpCall|undefined{
+ const title=typeof props.title==='string'?props.title.trim():''
+ const name=String(props.name??'')
+ const call=mcpCall(title,props)??mcpCall(name,props)
+ if(call)return call
+ if(typeof props.target!=='string'||title!=='call_mcp_tool'&&name!=='call_mcp_tool')return
+ const wrapper=workerArgs(props.target)
+ if(wrapper?.ServerName!=='tern-orchestration'||typeof wrapper.ToolName!=='string')return
+ return {server:wrapper.ServerName,tool:wrapper.ToolName,wrapper}
+}
+function isWorkerCall(call?:McpCall){
+ return call?.server==='tern-orchestration'&&workerTools.has(call.tool)
+}
+export function acpToolIdentity(props:Props){
+ const call=props.name||props.title?toolCall(props):undefined
+ const delegate=call?call.server==='tern-orchestration'&&call.tool==='delegate_task'
+  :props.name==='delegate_task'||props.role==='omp.tool.delegate_task'||props.title==='delegate_task'
+ return {delegate,workerControl:isWorkerCall(call)}
+}
+function preview(value:unknown){
+ if(typeof value!=='string')return
+ const line=value.replace(/(?:\\[nrt]|\s)+/g,' ').trim()
+ const chars=Array.from(line)
+ return chars.length>80?chars.slice(0,79).join('').trimEnd()+'…':line
+}
+function deliveryLabel(result?:Props){
+ if(!result)return
+ switch(result.delivery){
+  case 'started':return 'Started'
+  case 'steered':return 'Steered'
+  case 'queued':return result.steer_fallback===true?'Queued after steer fallback':'Queued'
+  case 'steer_fallback':return 'Queued after steer fallback'
+  case 'interrupted':return 'Interrupted'
+  case 'adapter_started':return 'Separate turn started'
+  case 'waiting_for_tool':return 'Waiting for tool'
+ }
+}
+function workerHeading(tool:string,args:Props,resolve?:WorkerResolver,result?:Props){
+ const id=args.worker_id??args.question_id??result?.worker_id
+ const worker=typeof id==='string'?resolve?.(id)??id:undefined
+ let title=toolTitles[tool],detail:string|undefined
+ if(tool==='send_to_worker'){
+  if(args.mode==='steer')title='Steer worker'
+  if(args.mode==='steer_after_tool')title='Steer worker after tool'
+  if(args.mode==='interrupt')title='Interrupt worker'
+  detail=preview(args.task)
+ }else if(tool==='read_worker'){
+  const view=args.view??result?.view??(worker?'summary':undefined)
+  const raw=args.offset??result?.offset
+  const offset=typeof raw==='string'?Number(raw):raw
+  if(['summary','transcript','tools'].includes(view))detail=view+(Number.isSafeInteger(offset)&&offset>0?' · offset '+offset:'')
+ }else if(tool==='stop_worker'){
+  if(args.close===true||args.close==='true')title='Close worker'
+ }else detail=preview(args.answer)
+ return {title,target:[worker,detail].filter(Boolean).join(' · ')}
 }
 type Counts={added:number;removed:number}
 function addCounts(total:Counts,part:Counts){
@@ -183,18 +262,25 @@ function displayShellTarget(props:Props,source:Props){
  if(!props.intent&&(source.target||source.command||source.title===raw||display.wrapped))props.title=display.title
  else if(props.title===raw||typeof props.title==='string'&&shellWrapper(props.title))props.title=display.shell
 }
-export function normalizeToolProps(source:Props,counts:Counts={added:0,removed:0},origin:'acp'|'worker'='acp'):Props{
+export function normalizeToolProps(source:Props,counts:Counts={added:0,removed:0},origin:'acp'|'worker'='acp',resolve?:WorkerResolver,receipt?:Props|Props[]):Props{
  const props={...source}
  const title=typeof props.title==='string'?props.title.trim():''
  const target=typeof props.target==='string'?props.target:undefined
- const call=mcpCall(title,props)??mcpCall(String(props.name??''),props)
+ const call=toolCall(props)
  if(typeof props.description==='string'&&props.description.trim())props.intent??=props.description
  let meta=Array.isArray(props.meta)?props.meta:undefined
- if(call){
+ if(call&&(!call.wrapper||isWorkerCall(call))){
   props.title=Object.hasOwn(toolTitles,call.tool)?toolTitles[call.tool]:call.tool
   props.name='mcp'
-  if(target&&(!props.targetKind||props.targetKind==='text'))props.target=mcpTarget(target)
   if(!meta?.includes(call.server)&&call.server!==call.tool)meta=[...(meta??[]),call.server]
+  if(isWorkerCall(call)){
+   const args=call.wrapper?jsonObject(call.wrapper.Arguments)??call.wrapper:workerArgs(target??'')
+   const result=workerResult(receipt,args?.worker_id)
+   if(args&&(target||result))Object.assign(props,workerHeading(call.tool,args,resolve,result))
+   if(props.targetKind==='command')props.targetKind='text'
+   const delivery=call.tool==='send_to_worker'&&deliveryLabel(result)
+   if(delivery&&!meta?.includes(delivery))meta=[...(meta??[]),delivery]
+  }else if(target&&(!props.targetKind||props.targetKind==='text'))props.target=mcpTarget(target)
  }else{
   const verb=title.split(/\s+/,1)[0]
   const inferred=icon(props.name)??icon(title)??icon(verb)
@@ -275,17 +361,51 @@ export function formatWorkerToolRow(event:ToolEvent){
 
 const displayKeys=['title','target','targetKind','name','intent','description','command','access','meta']
 type Head={source:Props;display:Props}
+function workerResult(value:unknown,workerId?:string):Props|undefined{
+ if(Array.isArray(value)){
+  for(const item of value){const match=workerResult(item,workerId);if(match)return match}
+  return
+ }
+ const result=jsonObject(value)
+ if(!result||result.ok===false||result.error)return
+ const {worker_id,view,offset,delivery,steer_fallback}=result
+ if(typeof worker_id!=='string'||!/^w_[\w-]+$/.test(worker_id)||workerId&&worker_id!==workerId)return
+ return {worker_id,view,offset,delivery,steer_fallback}
+}
 export class ToolDisplay{
  private heads=new Map<string,Head>()
+ private unresolved=new Map<string,{ref:string;name?:string}>()
+ private results=new Map<string,Props>()
  private diffs=new Map<string,Counts&{structured:boolean}>()
- constructor(private nodes:ReadonlyMap<string,Tracked>){}
+ constructor(private nodes:ReadonlyMap<string,Tracked>,private resolve?:(id:string)=>string|{fallback:string}|undefined){}
  delete(id:string){
   this.heads.delete(id)
+  this.unresolved.delete(id)
+  this.results.delete(id)
   this.diffs.delete(id)
  }
  clear(){
   this.heads.clear()
+  this.unresolved.clear()
+  this.results.clear()
   this.diffs.clear()
+ }
+ private display(id:string,source:Props,counts?:Counts){
+  this.unresolved.delete(id)
+  const receipts=this.results.size?this.nodes.get(id)?.children.map(key=>this.results.get(key)).filter((value):value is Props=>!!value):undefined
+  return normalizeToolProps(source,counts,'acp',ref=>{
+   const resolved=this.resolve?.(ref)
+   if(typeof resolved==='string'&&resolved!==ref)return resolved
+   const name=typeof resolved==='string'?resolved:resolved?.fallback
+   if(this.resolve&&this.nodes.has(id))this.unresolved.set(id,{ref,name})
+   return name
+  },receipts?.length?receipts:undefined)
+ }
+ refreshWorkers(ops:any[]){
+  for(const [id,{ref,name}] of [...this.unresolved]){
+   const resolved=this.resolve?.(ref)
+   if(resolved&&(typeof resolved==='string'?resolved:resolved.fallback)!==name)this.refreshHead(id,ops)
+  }
  }
  private counts(id:string){
   const total={added:0,removed:0}
@@ -314,42 +434,71 @@ export class ToolDisplay{
   if(node.k!=='tool')return counts
   const source:Props={}
   for(const key of displayKeys)if(node.p&&key in node.p)source[key]=node.p[key]
-  const display=normalizeToolProps(source,counts)
+  if(node.c?.length){
+   const control=isWorkerCall(toolCall(source))
+   for(const child of node.c){
+    if(!control&&child.k!=='json')continue
+    if(this.nodes.has(child.id))this.trackResult(child.id,child.k==='json'?child.p?.value:child.p?.text)
+   }
+  }
+  const display=this.display(node.id,source,counts)
   if(this.nodes.has(node.id))this.heads.set(node.id,{source,display})
   if(Object.keys(display).length)node.p={...node.p,...display}
  }
  private normalizeToolSetDisplay(id:string,head:Head,props:Props){
-  if(!displayKeys.some(key=>key in props))return
   for(const key of displayKeys)if(key in props)head.source[key]=props[key]
-  const next=normalizeToolProps(head.source,this.counts(id))
+  if(('title'in props||'name'in props||'target'in props)&&isWorkerCall(toolCall(head.source))){
+   for(const child of this.nodes.get(id)?.children??[]){
+    const node=this.nodes.get(child)
+    if(node&&node.k!=='json')this.trackResult(child,node.text)
+   }
+  }
+  const next=this.display(id,head.source,this.counts(id))
   for(const key of displayKeys){
    if(key in props||JSON.stringify(next[key])!==JSON.stringify(head.display[key]))props[key]=next[key]??null
   }
   head.display=next
  }
+ private refreshHead(id:string,ops:any[]){
+  const head=this.heads.get(id)
+  if(!head)return
+  const patch:Props={}
+  this.normalizeToolSetDisplay(id,head,patch)
+  if(Object.keys(patch).length)ops.push(['set',id,patch])
+ }
+ private trackResult(id:string,value:unknown){
+  const result=workerResult(value)
+  if(!result)return this.results.delete(id)
+  this.results.set(id,result)
+  return true
+ }
+ private updateResult(id:string,props:Props|undefined,ops:any[]){
+  const node=this.nodes.get(id)
+  if(!node)return
+  const head=this.heads.get(node.parentId)
+  if(!head)return
+  const control=head.display.name==='mcp'&&isWorkerCall(toolCall(head.source))
+  if(!control&&node.k!=='json')return
+  if(node.k==='json'&&(!props||!('value'in props)))return
+  if(this.trackResult(id,node.k==='json'?props?.value:node.text)&&control)this.refreshHead(node.parentId,ops)
+ }
  private refreshStats(parent:string|undefined,ops:any[]){
   while(parent){
-   const head=this.heads.get(parent)
-   if(head){
-    const {meta}=normalizeToolProps(head.source,this.counts(parent))
-    if(JSON.stringify(meta)!==JSON.stringify(head.display.meta)){
-     head.display.meta=meta
-     ops.push(['set',parent,{meta:meta??null}])
-    }
-    break
-   }
+   if(this.heads.has(parent))return this.refreshHead(parent,ops)
    parent=this.nodes.get(parent)?.parentId
   }
  }
  normalize([op,id,parent,,node]:any[],ops:any[],previousParent?:string){
   if(op==='add'&&node){
    if(this.normalizeAddedToolTree(node))this.refreshStats(parent,ops)
+   else this.updateResult(id,node.p,ops)
   }else if(op==='del'||op==='move'){
    this.refreshStats(previousParent,ops)
    if(op==='move')this.refreshStats(parent,ops)
   }else if(op==='set'||op==='text'||op==='splice'){
    const head=this.heads.get(id)
-   if(op==='set'&&parent&&head)this.normalizeToolSetDisplay(id,head,parent)
+   if(op==='set'&&parent&&head&&displayKeys.some(key=>key in parent))this.normalizeToolSetDisplay(id,head,parent)
+   if(!head)this.updateResult(id,op==='set'?parent:undefined,ops)
    const diff=this.diffs.get(id),tracked=this.nodes.get(id)
    if(!diff||!tracked)return
    const props=op==='set'?parent:{}

@@ -1,10 +1,10 @@
 import {expect,test} from 'bun:test'
 import {formatWorkerToolRow,mcpCall,normalizeToolHead,normalizeToolProps,summarizeShellCommand,unwrapShellCommand} from '../src/tool-display'
 import {apc,TspProxy,workerChatBlocks} from '../src/tsp-proxy'
-import type {ToolEvent,WorkerView} from '../src/types'
+import type {ToolEvent,TrayWorkerSnapshot,WorkerView} from '../src/types'
 
-function frames(sf='acp'){
- const proxy=new TspProxy({workers:()=>[],action(){}},()=>{})
+function frames(sf='acp',workers:TrayWorkerSnapshot[]=[]){
+ const proxy=new TspProxy({workers:()=>workers,action(){}},()=>{})
  proxy.output(Buffer.from(apc('o',{id:sf,mode:'inline',role:sf==='acp'?'acp':'omp.session'})))
  let s=0
  return (...ops:any[])=>{
@@ -55,6 +55,89 @@ test('MCP heads keep their server and values, including quoted commas and unfami
  for(const path of ['src/broker.ts','./foo','../foo','C:/foo','docs/file.md','a/file.js','src/main.rs','pkg/meta.json','a/b/c','/usr/bin']){
   expect(mcpCall(path)).toBeUndefined()
  }
+})
+
+const resolveWorker=(id:string)=>id==='w_1'||id==='q_2'?'InspectorNaming':undefined
+test('ACP worker controls present the same name, preview and MCP metadata across providers',()=>{
+ for(const [tool,args,title,target] of [
+  ['send_to_worker','mode="steer", task="Review, then\\nverify", worker_id="w_1"','Steer worker','InspectorNaming · Review, then verify'],
+  ['reply_to_worker','question_id="q_2", answer="Use \\"safe\\" defaults"','Reply to worker','InspectorNaming · Use "safe" defaults'],
+  ['answer_worker','worker_id=w_1, question_id=q_missing, answer="Yes"','Answer worker','InspectorNaming · Yes'],
+  ['read_worker','worker_id=w_1, offset=10, view="tools"','Read worker','InspectorNaming · tools · offset 10'],
+  ['stop_worker','close=true, worker_id=w_1','Close worker','InspectorNaming'],
+ ]){
+  for(const source of [
+   {title:'tern-orchestration: '+tool,target:args},
+   {title:'mcp__tern-orchestration__'+tool,target:args},
+   {title:'Called '+tool+' from tern-orchestration',target:args},
+   {title:'call_mcp_tool',target:'ServerName="tern-orchestration", ToolName="'+tool+'", '+args},
+   {title:'tern-orchestration/'+tool,name:'mcp__tern-orchestration__'+tool,target:args},
+  ]){
+   expect(normalizeToolProps(source,undefined,'acp',resolveWorker)).toEqual({name:'mcp',title,target,meta:['tern-orchestration']})
+  }
+ }
+})
+
+test('worker headings retain unknown IDs, bound previews and distinguish requested modes',()=>{
+ const head=(tool:string,target:string)=>normalizeToolProps({title:'tern-orchestration/'+tool,target},undefined,'acp',resolveWorker)
+ expect(head('read_worker','worker_id=w_missing')).toMatchObject({target:'w_missing · summary'})
+ expect(head('read_worker','view=transcript, offset=0, worker_id=w_1')).toMatchObject({target:'InspectorNaming · transcript'})
+ expect(head('reply_to_worker','question_id=q_missing, answer="Proceed"').target).toBe('q_missing · Proceed')
+ expect(head('stop_worker','worker_id=w_missing, close=false')).toMatchObject({title:'Stop worker',target:'w_missing'})
+ expect(head('send_to_worker','worker_id=w_1, mode=queue')).toMatchObject({title:'Send to worker',target:'InspectorNaming'})
+ expect(head('send_to_worker','task="Verify "run" output", worker_id=w_1').target).toBe('InspectorNaming · Verify "run" output')
+ expect(head('send_to_worker','worker_id=w_1, task=Check the queue').target).toBe('InspectorNaming · Check the queue')
+ expect(head('send_to_worker','worker_id=w_1, mode=steer_after_tool, …')).toMatchObject({title:'Steer worker after tool',target:'InspectorNaming'})
+ const task='Check\n  '+'🧪'.repeat(90)
+ expect(head('send_to_worker',JSON.stringify({worker_id:'w_1',task,mode:'interrupt'})))
+  .toMatchObject({title:'Interrupt worker',target:'InspectorNaming · Check '+'🧪'.repeat(73)+'…'})
+})
+
+test('delivery labels require a successful receipt for the addressed worker',()=>{
+ const send=frames()
+ const source={title:'tern-orchestration/send_to_worker',target:'worker_id=w_1, mode=steer'}
+ const receipt={worker_id:'w_1',delivery:'steered',dispatch_id:'d_1'}
+ for(const [index,value] of [
+  {...receipt,ok:false},{...receipt,error:'Rejected'},{...receipt,worker_id:'w_2'},
+  {delivery:'steered',description:'example'},{delivery:'steered'},{worker_id:'unrelated',delivery:'steered'},
+ ].entries()){
+  const [tool]=send(add('send'+index,'tool',source,'main',[{id:'result'+index,k:'json',p:{value}}]))
+  expect(tool[4].p.meta).toEqual(['tern-orchestration'])
+ }
+ const [valid]=send(add('valid','tool',source,'main',[{id:'receipt',k:'json',p:{value:receipt}}]))
+ expect(valid[4].p.meta).toEqual(['tern-orchestration','Steered'])
+ expect(send(['set','valid',{target:'worker_id=w_2'}])[0][2]).toMatchObject({target:'w_2',meta:['tern-orchestration']})
+ expect(send(['set','valid',{target:source.target}])[0][2].meta).toEqual(['tern-orchestration','Steered'])
+ expect(send(['set','receipt',{value:{...receipt,ok:false}}])).toContainEqual(['set','valid',{meta:['tern-orchestration']}])
+})
+
+test('a late worker tool identity uses receipt text and structured results already on the node',()=>{
+ const send=frames('acp',[{id:'w_1',agent:'codex',name:'InspectorNaming',status:'running',task:'Check',elapsedMs:0,toolCount:0,filesModified:[],events:[]}])
+ const value={worker_id:'w_1',delivery:'steered',dispatch_id:'d_1'}
+ send(add('send','tool',{title:'call_mcp_tool'}),add('out','md',{text:''},'send'))
+ send(['text','out','replace',JSON.stringify(value)])
+ expect(send(['set','send',{target:'Arguments={2 keys}, ServerName="tern-orchestration", ToolName="send_to_worker"'}])[0][2])
+  .toMatchObject({title:'Send to worker',target:'InspectorNaming',meta:['tern-orchestration','Steered']})
+ send(add('read','tool',{title:'Tool'},'main',[{id:'json',k:'json',p:{value:{worker_id:'w_1',view:'tools',offset:4}}}]))
+ expect(send(['set','read',{title:'tern-orchestration/read_worker'}])[0][2])
+  .toMatchObject({title:'Read worker',target:'InspectorNaming · tools · offset 4'})
+})
+
+test('legacy Antigravity wrappers require matching server and tool fields and never invent commands',()=>{
+ const title='call_mcp_tool'
+ const args={worker_id:'w_1',task:'Check the queue'}
+ const wrapper='ServerName="tern-orchestration", ToolName="send_to_worker"'
+ for(const target of [wrapper+', Arguments='+JSON.stringify(args),JSON.stringify({ServerName:'tern-orchestration',ToolName:'send_to_worker',Arguments:args})]){
+  expect(normalizeToolProps({title,target,targetKind:'command'},undefined,'acp',resolveWorker))
+   .toEqual({name:'mcp',title:'Send to worker',target:'InspectorNaming · Check the queue',targetKind:'text',meta:['tern-orchestration']})
+ }
+ for(const target of [wrapper.replace('tern-orchestration','other'),wrapper.replace('send_to_worker','delegate_task'),wrapper.replace('send_to_worker','render_widget'),'ToolName="send_to_worker"']){
+  expect(normalizeToolProps({title,target})).toEqual({title,target})
+ }
+ expect(normalizeToolHead('other-server/send_to_worker','worker_id=w_1, mode=steer').target).toBe('w_1 · mode=steer')
+ expect(normalizeToolHead('tern-orchestration/send_to_worker','worker_id=w_1','command')).toEqual({
+  name:'mcp',title:'Send to worker',meta:['tern-orchestration'],target:'w_1',targetKind:'text',
+ })
 })
 
 test('shell wrappers are removed only for a recognized executable and command switch',()=>{
