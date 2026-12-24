@@ -18,16 +18,21 @@ fi
 
 interactive_typed() {
     positional=
-    for arg do
-        [ "$arg" = -- ] && break
-        case ${arg%%=*} in
+    while [ "$#" -gt 0 ]; do
+        typed_arg=$1
+        shift
+        [ "$typed_arg" = -- ] && break
+        case ${typed_arg%%=*} in
             -p|--print|-h|--help|-v|-V|--version|--acp|--output-format|--input-format|--sdk-url) return 1 ;;
         esac
-        case $arg in
+        case $typed_arg in
+            -m|--model|--effort|--mode|-C|--cwd|-r|--resume|-c|--config|--add-dir|--permission-mode|--system-prompt|--append-system-prompt)
+                case ${1-} in -*) continue ;; esac
+                [ "$#" -eq 0 ] || shift ;;
             -*) ;;
             *)
                 if [ -z "$positional" ]; then
-                    case $(printf '%s' "$arg" | tr '[:upper:]' '[:lower:]') in
+                    case $(printf '%s' "$typed_arg" | tr '[:upper:]' '[:lower:]') in
                         exec|e|acp|mcp|auth|login|logout|config|doctor|update|upgrade|install|uninstall|plugin|plugins|completion|completions|setup-token|app-server|apply|review|cloud|sandbox|debug|features|init|help|version) return 1 ;;
                     esac
                     positional=1
@@ -52,7 +57,7 @@ acp_agent() {
                 ;;
             --resume=*|--restore=*|--fork=*) session=${arg#*=} ;;
             --resume|--restore|--fork) session=${1:-}; [ "$#" -eq 0 ] || shift ;;
-            --model|--mode|--prompt|--add-dir|--handoff|--effort) [ "$#" -eq 0 ] || shift ;;
+            --model|--mode|--prompt|--add-dir|--handoff|--effort|--orch-effort) [ "$#" -eq 0 ] || shift ;;
             -*) ;;
             *) printf '%s' "$arg"; return 0 ;;
         esac
@@ -60,17 +65,21 @@ acp_agent() {
     printf '%s' "$session"
 }
 
-if [ "${TERN_ORCH_TSP_WRAPPED:-}" != 1 ] && [ "${TERN_TSP:-}" != 0 ] && [ "${1:-}" = acp ]; then
+if [ "${TERN_ORCH_TSP_WRAPPED:-}" != 1 ] && [ "${TERN_EMOJI_WRAPPED:-}" != 1 ] &&
+   [ -z "${TMUX:-}${STY:-}${ZELLIJ:-}" ] && [ "${TERN_TSP:-}" != 0 ] && [ "${1:-}" = acp ]; then
     if agent=$(acp_agent "$@"); then
         agent=$(printf '%s' "${agent%%:*}" | tr '[:upper:]' '[:lower:]')
+        case $agent in ''|-*) exec "$real_tern" "$@" ;; esac
         excluded=$(printf '%s' "${TERN_ORCH_NO_WRAP_AGENTS:-}" | tr '[:upper:][:space:]' '[:lower:],')
         case ",$excluded," in
-            *,"$agent",*) ;;
-            *) case $agent in
-                ''|-*) ;;
-                *) shim_dir=$(dirname -- "$0")
-                   exec "${TERN_ORCH_BUN:-bun}" run "${TERN_ORCH_CLI:-$shim_dir/../src/cli.ts}" tsp-wrap -- "$real_tern" "$@" ;;
-            esac ;;
+            *,"$agent",*)
+                if [ -n "${TERN_EMOJI_BUN:-}" ] &&
+                   [ -n "${TERN_EMOJI_PACK:-}" ] && [ -f "${TERN_EMOJI_LAUNCHER:-}" ]; then
+                    exec "$TERN_EMOJI_BUN" run "$TERN_EMOJI_LAUNCHER" -- "$real_tern" "$@"
+                fi ;;
+            *)
+                shim_dir=$(dirname -- "$0")
+                exec "${TERN_ORCH_BUN:-bun}" run "${TERN_ORCH_CLI:-$shim_dir/../src/cli.ts}" tsp-wrap -- "$real_tern" "$@" ;;
         esac
     fi
 fi

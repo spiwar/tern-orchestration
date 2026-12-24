@@ -1928,14 +1928,15 @@ test('coalesced attachment briefs keep the whole prompt visible, including strea
  expect(updated).toContainEqual(['del','orch.receipt.stream.0'])
 })
 
-function withEmojiProxy(check:(proxy:TspProxy,tag:string)=>void){
+const pixelWebp=Buffer.from('UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==','base64')
+function withEmojiProxy(check:(proxy:TspProxy,tag:string)=>void,image:Buffer=pixelWebp){
  const dir=mkdtempSync(join(tmpdir(),'tern-proxy-emoji-'))
  const previous=process.env.TERN_EMOJI_PACK
  try{
   const file=join(dir,'gigachad.webp')
-  writeFileSync(file,'')
+  writeFileSync(file,image)
   process.env.TERN_EMOJI_PACK=dir
-  const tag='<img src="'+file.replaceAll('\\','/')+'" width="20" height="20" alt=":gigachad:">'
+  const tag=`<img src="data:image/webp;base64,${image.toString('base64')}" width="20" height="20" alt=":gigachad:">`
   check(setup([]).p,tag)
  }finally{
   if(previous===undefined)delete process.env.TERN_EMOJI_PACK
@@ -1962,6 +1963,27 @@ test('assistant Markdown streams and splices use raw UTF-16 offsets and keep han
  expect(acpOps(p,7,[['text','body','replace',raw]])).toEqual([['text','body','replace','💡 '+tag]])
  expect(p.captureTranscript()[0].text).toBe(raw)
 }))
+
+test('large assistant emoji preserve base64 padding across TSP chunks without exposing local paths or changing handoffs',()=>{
+ const junk=Buffer.alloc(8+65_536,0xfb)
+ junk.write('JUNK')
+ junk.writeUInt32LE(junk.length-8,4)
+ const image=Buffer.concat([pixelWebp,junk])
+ image.writeUInt32LE(image.length-8,4)
+ withEmojiProxy((p,tag)=>{
+  const raw='ok :gigachad:'
+  const node={id:'body',k:'md',p:{role:'omp.assistant',text:raw}}
+  const frames=Buffer.from(p.output(Buffer.from(apc('f',{sf:'acp',s:1,ops:[['add','body','main',null,node]]})))).toString()
+  const chunks=frames.split('\x1b\\').filter(Boolean)
+  expect(chunks.length).toBeGreaterThan(1)
+  expect(chunks.every(chunk=>Buffer.byteLength(chunk)+2<=65_536)).toBe(true)
+  expect(frames).not.toContain('tern-proxy-emoji-')
+  const shown=tspFrameBody(frames).ops[0][4].p.text
+  expect(shown).toContain('==" width="20"')
+  expect(shown).toBe('ok '+tag)
+  expect(p.captureTranscript()).toMatchObject([{role:'assistant',text:raw}])
+ },image)
+})
 
 test('removing the last emoji restores raw text once and resumes incremental edits',()=>withEmojiProxy((p,tag)=>{
  const raw=':gigachad:'
@@ -3996,6 +4018,47 @@ test('TspProxy tracks currentMode and re-posts /api/panes/:pane/mode across brok
   await tray.close(true)
   server.stop(true)
  }
+})
+
+test('acpChildEnv strips both orchestration and emoji shims from PATH and TERN_PATH_PREPEND and restores shimmed TERN_ACP',()=>{
+ const orchShims='C:\\Plugins\\tern-orchestration\\shims'
+ const emojiShims='C:\\Plugins\\tern-emojis\\shims'
+ const emojiLauncher='C:\\Plugins\\tern-emojis\\src\\launch.ts'
+ const realTern='C:\\Program Files\\Tern\\tern.com'
+ const winChild=acpChildEnv({
+  Path:`${emojiShims};${orchShims};C:\\Tools`,
+  TERN_PATH_PREPEND:`${emojiShims};${orchShims};C:\\Other`,
+  TERN_EMOJI_LAUNCHER:emojiLauncher,
+  TERN_ACP:`${emojiShims}\\tern.cmd`,
+  TERN_EMOJI_REAL_TERN:realTern,
+ },orchShims,'win32','codex')
+ expect(winChild.Path).toBe('C:\\Tools')
+ expect(winChild.TERN_PATH_PREPEND).toBe('C:\\Other')
+ expect(winChild.TERN_ACP).toBe(realTern)
+ const orchShimmedAcp=acpChildEnv({
+  PATH:`/plugins/tern-emojis/shims:/plugins/tern-orchestration/shims:/usr/bin`,
+  TERN_PATH_PREPEND:`/plugins/tern-emojis/shims:/plugins/tern-orchestration/shims:/opt/bin`,
+  TERN_EMOJI_LAUNCHER:'/plugins/tern-emojis/src/launch.ts',
+  TERN_ACP:'/plugins/tern-orchestration/shims/tern',
+  TERN_ORCH_REAL_TERN:'/usr/local/bin/tern',
+ },'/plugins/tern-orchestration/shims','linux','agy')
+ expect(orchShimmedAcp.PATH).toBe('/usr/bin')
+ expect(orchShimmedAcp.TERN_PATH_PREPEND).toBe('/opt/bin')
+ expect(orchShimmedAcp.TERN_ACP).toBe('/usr/local/bin/tern')
+ const fallbackAcp=acpChildEnv({
+  PATH:'/plugins/tern-emojis/shims:/usr/bin',
+  TERN_EMOJI_LAUNCHER:'/plugins/tern-emojis/src/launch.ts',
+  TERN_ACP:'/plugins/tern-emojis/shims/tern',
+  TERN_ORCH_MCP_URL:'http://127.0.0.1:4111/mcp/stale',
+  TERN_ORCH_MCP_TOKEN:'stale-token',
+  TERN_ORCH_VISUAL_AGENT:'codex',
+  TERN_ORCH_REAL_COPILOT:'/usr/bin/copilot',
+ },'/plugins/tern-orchestration/shims','linux','agy')
+ expect(fallbackAcp.TERN_ACP).toBe('tern')
+ expect(fallbackAcp.TERN_ORCH_MCP_URL).toBeUndefined()
+ expect(fallbackAcp.TERN_ORCH_MCP_TOKEN).toBeUndefined()
+ expect(fallbackAcp.TERN_ORCH_VISUAL_AGENT).toBeUndefined()
+ expect(fallbackAcp.TERN_ORCH_REAL_COPILOT).toBeUndefined()
 })
 
 test('acpChildEnv marks explicit ACP mode flags only before the argument separator and clears inherited flags',()=>{

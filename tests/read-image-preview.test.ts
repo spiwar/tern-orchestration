@@ -211,6 +211,228 @@ describe('TspProxy Read image previews',()=>{
   })
  }
 
+ function repeatedReads(cachedInBlobDir:boolean){
+  const bytes=new Uint8Array(1024*1024)
+  bytes.set(pngBytes(1600,900))
+  const blob=imageBlob(bytes,'image/png')!
+  const injected:string[]=[]
+  let loads=0
+  const proxy=new TspProxy({workers:()=>[],action:()=>{},loadReadImage:async path=>{
+   loads++
+   return {kind:'blob',...blob,bytes:bytes.slice(),cachedInBlobDir,path,name:basename(path)}
+  }},frame=>injected.push(frame))
+  proxy.output(Buffer.from(apc('o',{id:'acp',role:'acp'})))
+  let s=0
+  const add=(parent:string,node:{id:string;k:string;p?:object;c?:object[]})=>
+   proxy.output(Buffer.from(apc('f',{sf:'acp',s:++s,ops:[['add',node.id,parent,null,node]]})))
+  add('acp',{id:'main',k:'col',c:[{id:'turn',k:'col',p:{role:'omp.turn'}}]})
+  const read=async (id:string)=>{
+   add('turn',{id,k:'tool',p:{title:'Read',target:'banner.png',status:'done'}})
+   await Bun.sleep(0)
+  }
+  const gallery=proxy['readPreviews']
+  const retainedBytes=()=>{
+   let total=0
+   for(const group of gallery['entries'].values())for(const {loaded} of group.values()){
+    if(loaded&&'bytes'in loaded)total+=loaded.bytes?.byteLength??0
+   }
+   return total
+  }
+  const reply=(have:string[])=>proxy.input(Buffer.from(apc('r',{r:'blobs',have})))
+  return {proxy,read,reply,blob,injected,gallery,retainedBytes,loads:()=>loads}
+ }
+
+ for(const mode of ['uncached','hit','miss']){
+  test(`12 sequential 1 MiB reads keep one intact preview and zero published bytes (cache ${mode})`,async()=>{
+   const {proxy,read,reply,blob,injected,gallery,retainedBytes,loads}=repeatedReads(mode!=='uncached')
+   await read('r0')
+   const frames=parseFrames(injected)
+   const mounted=frames.filter(f=>f.verb==='f').flatMap(f=>JSON.parse(f.rest).ops)
+    .find(op=>op[0]==='add'&&op[1]==='orch.read.img.r0.gallery')[4]
+   expect(mounted.c[0].c[0].p).toMatchObject({role:'omp.reads.image',blob:blob.id,w:1600,h:900,alt:'banner.png'})
+   if(mode!=='uncached'){
+    expect(gallery.blob(blob.id)?.bytes.byteLength).toBe(1024*1024)
+    expect(frames.some(f=>f.verb==='b')).toBe(false)
+    expect(reply(mode==='hit'?[blob.id]:[])).toHaveLength(0)
+   }
+   for(let i=0;i<12;i++){
+    if(i)await read('r'+i)
+    expect(retainedBytes()).toBe(0)
+    expect(gallery.blob(blob.id)).toBeUndefined()
+   }
+   expect(loads()).toBe(12)
+   expect(gallery['entries'].size).toBe(12)
+   gallery.invalidate()
+   expect(proxy['readPreviewOps']()).toEqual([])
+   expect([...gallery['mounted'].values()].map(g=>g.node)).toEqual([mounted])
+   expect(injected.filter(f=>f.startsWith('\x1b_tsp;q;'))).toEqual(mode==='uncached'?[]:[apc('q',{q:'blobs',ids:[blob.id]})])
+   const sent=injected.filter(f=>f.startsWith('\x1b_tsp;b;')).join('')
+   expect(sent).toBe(mode==='hit'?'':tspBlob(blob.bytes,blob.mime))
+   expect(proxy['pendingControlFrames']).toHaveLength(0)
+  })
+ }
+
+ test('a single cache miss publishes and releases all matching pending reads',async()=>{
+  const {read,reply,blob,gallery,retainedBytes,injected}=repeatedReads(true)
+  await read('first')
+  await read('second')
+  expect(reply([])).toHaveLength(0)
+  expect(injected.filter(f=>f.startsWith('\x1b_tsp;b;')).join('')).toBe(tspBlob(blob.bytes,blob.mime))
+  expect(retainedBytes()).toBe(0)
+  expect(gallery.blob(blob.id)).toBeUndefined()
+ })
+
+ test('gone drops pending bytes when the last matching read disappears',async()=>{
+  const {proxy,read,reply,blob,gallery,retainedBytes,injected}=repeatedReads(true)
+  await read('first')
+  await read('second')
+  const gone=(id:string)=>proxy.input(Buffer.from(apc('e',{sf:'acp',ev:'gone',ids:[id]})))
+  gone('first')
+  expect(gallery.blob(blob.id)?.bytes.byteLength).toBe(1024*1024)
+  gone('second')
+  expect(retainedBytes()).toBe(0)
+  expect(gallery.blob(blob.id)).toBeUndefined()
+  expect(reply([])).toHaveLength(0)
+  expect(parseFrames(injected).some(f=>f.verb==='b')).toBe(false)
+ })
+
+ test('reset and surface close drop pending queries and their bytes',async()=>{
+  for(const reset of [true,false]){
+   const {proxy,read,reply,blob,gallery}=repeatedReads(true)
+   await read('first')
+   expect(gallery.blob(blob.id)).toBeDefined()
+   if(reset)proxy.resetSession()
+   else proxy.output(Buffer.from(apc('x',{id:'acp'})))
+   expect(gallery.blob(blob.id)).toBeUndefined()
+   expect(reply([])).toHaveLength(0)
+   expect(Buffer.from(reply([])).toString()).toBe(apc('r',{r:'blobs',have:[]}))
+  }
+ })
+
+ function cacheQueries(){
+  const a=imageBlob(pngBytes(800,600),'image/png')!
+  const b=imageBlob(pngBytes(640,480),'image/png')!
+  const injected:string[]=[]
+  const proxy=new TspProxy({workers:()=>[],action:()=>{},loadReadImage:async path=>{
+   const name=basename(path)
+   return {kind:'blob',...(name==='a.png'?a:b),path,name,cachedInBlobDir:true}
+  }},frame=>injected.push(frame))
+  proxy.output(Buffer.from(apc('o',{id:'acp',role:'acp'})))
+  let s=0
+  const read=async (target:string)=>{
+   const tool={id:'read'+s,k:'tool',p:{title:'Read',target,status:'done'}}
+   const ops=[['add','main','acp',null,{id:'main',k:'col',c:[tool]}]]
+   proxy.output(Buffer.from(apc('f',{sf:'acp',s:++s,ops})))
+   await Bun.sleep(0)
+  }
+  const reply=(have:string[])=>proxy.input(Buffer.from(apc('r',{r:'blobs',have})))
+  const queries=()=>parseFrames(injected).filter(f=>f.verb==='q').flatMap(f=>JSON.parse(f.rest).ids)
+  const sent=()=>injected.filter(f=>f.startsWith('\x1b_tsp;b;')).join('')
+  return {proxy,gallery:proxy['readPreviews'],a,b,read,reply,queries,sent}
+ }
+
+ for(const chunked of [false,true]){
+  test(`a ${chunked?'chunked':'plain'} child blob query precedes stale and active proxy queries in wire order`,async()=>{
+   const {proxy,gallery,a,b,read,reply,queries,sent}=cacheQueries()
+   const child={q:'blobs',ids:['first','second']}
+   if(chunked){
+    const json=JSON.stringify(child)
+    const first='\x1b_tsp;q;c=child;m=1;'+json.slice(0,8)+'\x1b\\'
+    const last='\x1b_tsp;q;c=child;'+json.slice(8)+'\x1b\\'
+    const loading=read('a.png')
+    expect(proxy.output(Buffer.from(first))).toHaveLength(0)
+    await loading
+    expect(queries()).toEqual([])
+    expect(Buffer.from(proxy.output(Buffer.from(last))).toString()).toBe(first+last)
+   }else{
+    const frame=apc('q',child)
+    expect(Buffer.from(proxy.output(Buffer.from(frame))).toString()).toBe(frame)
+    await read('a.png')
+   }
+   proxy.resetSession()
+   await read('b.png')
+   expect(queries()).toEqual([a.id,b.id])
+   const childReply=Buffer.from('\x1b]877;tsp;r;{ "r": "blobs", "have": ["second"] }\x1b\\')
+   expect(Buffer.from(proxy.input(childReply,true))).toEqual(childReply)
+   expect(reply([a.id])).toHaveLength(0)
+   expect(sent()).toBe('')
+   expect(gallery.blob(b.id)?.bytes).toEqual(b.bytes)
+   expect(reply([])).toHaveLength(0)
+   expect(sent()).toBe(tspBlob(b.bytes,b.mime))
+   expect(gallery.blob(b.id)).toBeUndefined()
+  })
+ }
+
+ test('a child query between two proxy queries passes through after the first preview is evicted',async()=>{
+  const {proxy,gallery,a,read,reply,queries,sent}=cacheQueries()
+  await read('a.png')
+  proxy.output(Buffer.from(apc('q',{q:'blobs',ids:['child']})))
+  proxy.input(Buffer.from(apc('e',{ev:'gone',sf:'acp',ids:['main']})))
+  await read('a.png')
+  expect(queries()).toEqual([a.id,a.id])
+  expect(reply([])).toHaveLength(0)
+  expect(Buffer.from(reply([])).toString()).toBe(apc('r',{r:'blobs',have:[]}))
+  expect(gallery.blob(a.id)?.bytes).toEqual(a.bytes)
+  expect(reply([a.id])).toHaveLength(0)
+  expect(gallery.blob(a.id)).toBeUndefined()
+  expect(sent()).toBe('')
+ })
+
+ for(const event of ['reset','gone']){
+  test(`a late cache hit after ${event} cannot settle the next image before its own miss`,async()=>{
+   const {proxy,gallery,a,b,read,reply,queries,sent}=cacheQueries()
+   await read('a.png')
+   if(event==='reset')proxy.resetSession()
+   else proxy.input(Buffer.from(apc('e',{sf:'acp',ev:'gone',ids:['main']})))
+   expect(gallery.blob(a.id)).toBeUndefined()
+   await read('b.png')
+   expect(queries()).toEqual([a.id,b.id])
+   expect(reply([a.id])).toHaveLength(0)
+   expect(sent()).toBe('')
+   expect(gallery.blob(b.id)?.bytes).toEqual(b.bytes)
+   expect(reply([])).toHaveLength(0)
+   expect(sent()).toBe(tspBlob(b.bytes,b.mime))
+   expect(gallery.blob(b.id)).toBeUndefined()
+   expect(Buffer.from(reply([])).toString()).toBe(apc('r',{r:'blobs',have:[]}))
+  })
+ }
+
+ test('stale misses across consecutive resets preserve a fresh query for the same image',async()=>{
+  const {proxy,gallery,a,b,read,reply,queries,sent}=cacheQueries()
+  await read('a.png')
+  proxy.resetSession()
+  await read('b.png')
+  proxy.resetSession()
+  await read('b.png')
+  expect(queries()).toEqual([a.id,b.id,b.id])
+  expect(reply([])).toHaveLength(0)
+  expect(reply([])).toHaveLength(0)
+  expect(gallery.blob(b.id)?.bytes).toEqual(b.bytes)
+  expect(reply([b.id])).toHaveLength(0)
+  expect(gallery.blob(b.id)).toBeUndefined()
+  expect(sent()).toBe('')
+ })
+
+ for(const event of ['reset','gone']){
+  test(`${event} drops a query held behind a partial APC without waiting for a reply`,async()=>{
+   const {proxy,gallery,b,read,reply,queries,sent}=cacheQueries()
+   const loading=read('a.png')
+   const partial=apc('s',{})
+   proxy.output(Buffer.from(partial.slice(0,-2)))
+   await loading
+   expect(queries()).toEqual([])
+   expect(proxy['pendingControlFrames']).toHaveLength(1)
+   if(event==='reset')proxy.resetSession()
+   else proxy.input(Buffer.from(apc('e',{sf:'acp',ev:'gone',ids:['main']})))
+   proxy.output(Buffer.from(partial.slice(-2)))
+   await read('b.png')
+   expect(queries()).toEqual([b.id])
+   expect(reply([])).toHaveLength(0)
+   expect(sent()).toBe(tspBlob(b.bytes,b.mime))
+   expect(gallery.blob(b.id)).toBeUndefined()
+  })
+ }
+
  test('mounts omp.reads.image after ACP Read tool, queries blob cache, falls back to b on cache miss, and cleans up on del',async()=>{
   const dir=tmpDir(),blobDir=tmpDir()
   const imgPath=join(dir,'banner.png')
@@ -454,6 +676,7 @@ describe('TspProxy Read image previews',()=>{
   if(loaded?.kind==='svg'){
    proxy.input(Buffer.from(`\x1b]877;tsp;r;${JSON.stringify({r:'blobs',have:[]})}\x1b\\`),true)
    expect(injected.join('')).toContain('mime=image/svg+xml;')
+   expect(proxy['readPreviews'].blob(loaded.id)).toBeUndefined()
   }
  })
 

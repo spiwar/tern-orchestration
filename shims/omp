@@ -1,11 +1,15 @@
 #!/bin/sh
 real_omp=${TERN_OMP_BIN:-}
 if [ -z "$real_omp" ]; then
+    emoji_shim=
+    if [ -n "${TERN_EMOJI_LAUNCHER:-}" ]; then
+        emoji_shim=${TERN_EMOJI_LAUNCHER%/*}/../shims/omp
+    fi
     remaining=${PATH-}
     while :; do
         directory=${remaining%%:*}
         candidate=${directory:-.}/omp
-        if [ -x "$candidate" ] && [ ! -d "$candidate" ] && [ ! "$candidate" -ef "$0" ]; then
+        if [ -x "$candidate" ] && [ ! -d "$candidate" ] && [ ! "$candidate" -ef "$0" ] && [ ! "$candidate" -ef "$emoji_shim" ]; then
             real_omp=$candidate
             break
         fi
@@ -30,15 +34,16 @@ interactive_omp() {
     positional=
     skip_value=
     for arg do
+        [ "$arg" = -- ] && break
         case ${arg%%=*} in
-            -p|--print|-h|--help|-v|--version|--export|--alias|--mode|--output-schema|--output-schema-mode) return 1 ;;
+            -p|--print|-h|--help|-v|-V|--version|--export|--alias|--mode|--output-schema|--output-schema-mode) return 1 ;;
         esac
         if [ -n "$skip_value" ]; then
             skip_value=
             case $arg in -*) ;; *) continue ;; esac
         fi
         case $arg in
-            --model|--smol|--slow|--plan|--preset|--goal|--prewalk-into|--plan-yolo-into|--provider|--api-key|--system-prompt|--system-prompt-template|--append-system-prompt|--agent-name|--profile|--cwd|--config|--add-dir|--resume|-r|--restore|--session-dir|--session-id|--models|--tools|--thinking|--service-tier|--hook|--extension|-e|--skills|--skill|--only-mcp|--spinner-interval|--max-fps|--motion|--prepaint|--max-time|--warn-cost|--max-cost|--approval-mode|--plugin-dir) skip_value=1 ;;
+            --model|--smol|--slow|--plan|--preset|--goal|--prewalk-into|--plan-yolo-into|--provider|--api-key|--system-prompt|--system-prompt-template|--append-system-prompt|--agent-name|--profile|--cwd|--config|--add-dir|--resume|-r|--restore|--fork|--session-dir|--session-id|--models|--tools|--thinking|--service-tier|--hook|--extension|-e|--skills|--skill|--only-mcp|--spinner-interval|--max-fps|--motion|--prepaint|--max-time|--warn-cost|--max-cost|--approval-mode|--plugin-dir|--effort) skip_value=1 ;;
             -*) ;;
             *)
                 if [ -z "$positional" ]; then
@@ -54,14 +59,20 @@ interactive_omp() {
 }
 
 excluded=$(printf '%s' "${TERN_ORCH_NO_WRAP_AGENTS:-}" | tr '[:upper:][:space:]' '[:lower:],')
-case ",$excluded," in
-    *,omp,*) ;;
-    *)
-        if [ "${TERN_ORCH_TSP_WRAPPED:-}" != 1 ] && [ "${TERN_TSP:-}" != 0 ] && [ "${PI_TUI_NATIVE:-}" != 0 ] && [ -n "${TERN_PANE:-}" ] && interactive_omp "$@"; then
+if [ "${TERN_ORCH_TSP_WRAPPED:-}" != 1 ] && [ "${TERN_EMOJI_WRAPPED:-}" != 1 ] &&
+   [ -z "${TMUX:-}${STY:-}${ZELLIJ:-}" ] && [ "${TERN_TSP:-}" != 0 ] &&
+   [ "${PI_TUI_NATIVE:-}" != 0 ] && [ -n "${TERN_PANE:-}" ] && interactive_omp "$@"; then
+    case ",$excluded," in
+        *,omp,*)
+            if [ -n "${TERN_EMOJI_BUN:-}" ] && [ -n "${TERN_EMOJI_PACK:-}" ] && [ -f "${TERN_EMOJI_LAUNCHER:-}" ]; then
+                exec "$TERN_EMOJI_BUN" run "$TERN_EMOJI_LAUNCHER" -- "$real_omp" "$@"
+            fi
+            ;;
+        *)
             shim_dir=$(dirname -- "$0")
             exec "${TERN_ORCH_BUN:-bun}" run "${TERN_ORCH_CLI:-$shim_dir/../src/cli.ts}" tsp-wrap -- "$real_omp" "$@"
-        fi
-        ;;
-esac
+            ;;
+    esac
+fi
 
 exec "$real_omp" "$@"

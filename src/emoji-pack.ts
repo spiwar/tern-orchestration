@@ -1,11 +1,14 @@
-import {readFileSync,readdirSync,realpathSync,statSync} from 'node:fs'
+import {closeSync,constants,fstatSync,openSync,readFileSync,readSync,readdirSync,realpathSync,statSync} from 'node:fs'
 import {extname,isAbsolute,join,relative,sep,win32} from 'node:path'
 
 type Emoji={name:string;path:string;meaning?:string}
 export type EmojiPack=ReadonlyMap<string,Emoji>
 
 const shortcode=/^[a-z0-9][a-z0-9_-]{1,31}$/
-const image=/\.(?:webp|png|svg|jpe?g|gif)$/i
+const image=/\.(?:webp|png|svg|jpe?g|gif|avif|heif|heic)$/i
+const maxImageBytes=512*1024
+const maxTagBytes=1024*1024
+const images=new WeakMap<Emoji,{root:string;src?:string|null}>()
 
 function packFile(root:string,file:string){
  if(win32.isAbsolute(file)||file.split(/[\\/]/).includes('..')||file.includes(':'))return
@@ -42,6 +45,7 @@ export function loadEmojiPack(dir=process.env.TERN_EMOJI_PACK):EmojiPack|undefin
   if(!path||!image.test(path))continue
   const meaning=typeof item.meaning==='string'?item.meaning:undefined
   const emoji={name,path,meaning}
+  images.set(emoji,{root})
   pack.set(name,emoji)
   claimed.add(path)
   if(Array.isArray(item.aliases))for(const alias of item.aliases){
@@ -53,7 +57,10 @@ export function loadEmojiPack(dir=process.env.TERN_EMOJI_PACK):EmojiPack|undefin
   const name=file.slice(0,-extname(file).length).toLowerCase()
   if(!shortcode.test(name)||pack.has(name))continue
   const path=packFile(root,file)
-  if(path&&image.test(path)&&!claimed.has(path))pack.set(name,{name,path})
+  if(!path||!image.test(path)||claimed.has(path))continue
+  const emoji={name,path}
+  images.set(emoji,{root})
+  pack.set(name,emoji)
  }
  for(const [alias,emoji] of aliases)if(!pack.has(alias))pack.set(alias,emoji)
  return pack.size?pack:undefined
@@ -73,9 +80,61 @@ export function emojiGuidance(pack?:EmojiPack){
  return 'Custom chat emojis (use sparingly in prose when the vibe fits): '+entries.join(', ')
 }
 
-function imageTag(path:string,token:string){
- const src=path.replaceAll('\\','/').replaceAll('%','%25').replaceAll('#','%23').replaceAll('?','%3F')
-  .replaceAll('&','&amp;').replaceAll('"','&quot;').replaceAll("'",'&#39;').replaceAll('<','&lt;').replaceAll('>','&gt;')
+function imageFormat(bytes:Buffer){
+ const header=bytes.toString('latin1',0,12)
+ if(header.startsWith('\x89PNG\r\n\x1a\n'))return 'png'
+ if(header.startsWith('\xff\xd8\xff'))return 'jpeg'
+ if(header.startsWith('GIF87a')||header.startsWith('GIF89a'))return 'gif'
+ if(header.startsWith('RIFF')&&header.slice(8)==='WEBP')return 'webp'
+ if(header.slice(4,8)==='ftyp'){
+  const size=bytes.readUInt32BE(0)
+  if(size<16||size>bytes.length||size%4!==0)return
+  let format
+  for(let offset=8;offset<size;offset+=4){
+   if(offset===12)continue
+   const brand=bytes.toString('latin1',offset,offset+4)
+   if(brand==='avif'||brand==='avis')return 'avif'
+   if(/^(heic|heix|hevc|hevx)$/.test(brand))format='heic'
+   if(brand==='mif1'||brand==='msf1')format??='heif'
+  }
+  return format
+ }
+ let text=bytes.toString('utf8').trimStart()
+ const preamble=/^(?:<\?xml\s[\s\S]*?\?>|<!--[\s\S]*?-->|<!DOCTYPE\s(?:[^>"'\[]|"[^"]*"|'[^']*'|\[[^\]]*\])*>)/i
+ for(let match;match=preamble.exec(text);)text=text.slice(match[0].length).trimStart()
+ if(/^<svg[\s/>]/i.test(text))return 'svg+xml'
+}
+
+function readImage(root:string,path:string){
+ try{
+  if(packFile(root,relative(root,path))!==path)return null
+  const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK)
+  try{
+   const file=fstatSync(fd,{bigint:true})
+   if(!file.isFile()||file.size<=0n||file.size>BigInt(maxImageBytes))return null
+   const current=statSync(path,{bigint:true})
+   if(current.dev!==file.dev||current.ino!==file.ino||realpathSync.native(path)!==path)return null
+   const bytes=Buffer.allocUnsafe(Number(file.size))
+   let offset=0
+   while(offset<bytes.length){
+    const count=readSync(fd,bytes,offset,bytes.length-offset,null)
+    if(!count)return null
+    offset+=count
+   }
+   if(fstatSync(fd).size!==bytes.length)return null
+   const mime=imageFormat(bytes)
+   if(!mime)return null
+   return `data:image/${mime};base64,${bytes.toString('base64')}`
+  }finally{closeSync(fd)}
+ }catch{return null}
+}
+
+function imageTag(emoji:Emoji,token:string){
+ const entry=images.get(emoji)
+ if(!entry)return
+ if(entry.src===undefined)entry.src=readImage(entry.root,emoji.path)
+ const src=entry.src
+ if(!src)return
  return `<img src="${src}" width="20" height="20" alt="${token}">`
 }
 
@@ -108,7 +167,7 @@ const markdownParts=[
 export function expandEmojiMarkdown(text:string,pack?:EmojiPack){
  if(!pack?.size||!text.includes(':'))return text
  const parts=new RegExp(markdownParts,'gmu')
- let output='',cursor=0
+ let output='',cursor=0,remaining=maxTagBytes
  for(let match;match=parts.exec(text);){
   const [token,quotes,list,indent,fence,ticks,name]=match
   if(fence||ticks){
@@ -132,7 +191,11 @@ export function expandEmojiMarkdown(text:string,pack?:EmojiPack){
   else if(name){
    const emoji=pack.get(name)
    if(!emoji)continue
-   output+=text.slice(cursor,match.index)+imageTag(emoji.path,token)
+   const tag=imageTag(emoji,token)
+   if(!tag)continue
+   if(tag.length>remaining)break
+   remaining-=tag.length
+   output+=text.slice(cursor,match.index)+tag
    cursor=parts.lastIndex
   }
  }

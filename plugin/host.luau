@@ -54,26 +54,54 @@ local function is_omp(program)
 	local b = basename(program)
 	return b == "omp" or b == "omp.exe" or b == "omp.cmd"
 end
-local function real_omp(program, env)
-	local normalized = string.lower(string.gsub(program, "\\", "/"))
-	local shim = string.lower(string.gsub(shims, "\\", "/")) .. "/omp"
-	if string.find(program, "[/\\]") and normalized ~= shim and normalized ~= shim .. ".cmd" then return program end
-	local configured = (env and env.TERN_OMP_BIN) or tern.getenv("TERN_OMP_BIN")
-	if configured and configured ~= "" then return configured end
-	return windows and "omp.exe" or "omp"
-end
-local function real_tern(program)
-	if program and string.find(program, "[/\\]") then return program end
-	if windows then
-		local localappdata = tern.getenv("LOCALAPPDATA")
-		if localappdata then return localappdata .. "/Programs/Tern/tern.com" end
+local function path_key(path)
+	if windows then path = string.lower(string.gsub(path, "\\", "/")) end
+	local root = windows and (string.match(path, "^%a:/") or string.match(path, "^//[^/]+/[^/]+/"))
+	root = root or string.match(path, "^/") or ""
+	local parts = {}
+	for part in string.gmatch(string.sub(path, #root + 1), "[^/]+") do
+		if part == ".." then
+			if #parts > 0 and parts[#parts] ~= ".." then
+				table.remove(parts)
+			elseif root == "" then
+				table.insert(parts, part)
+			end
+		elseif part ~= "." then
+			table.insert(parts, part)
+		end
 	end
-	return "tern"
+	return root .. table.concat(parts, "/")
+end
+local function directory_key(path)
+	path = string.gsub(path, '^"(.*)"$', "%1")
+	return path_key(path)
+end
+local function emoji_shims(env)
+	local base = string.match(path_key(env.TERN_EMOJI_LAUNCHER or ""), "^(.+)/[^/]+/[^/]+$")
+	return base and base .. "/shims"
+end
+local function is_shim(program, env)
+	local dir = string.match(path_key(program), "^(.+)/[^/]+$")
+	return dir and (dir == path_key(shims) or dir == emoji_shims(env))
+end
+local function real_omp(program, env)
+	if string.find(program, "[/\\]") and not is_shim(program, env) then return program end
+	local configured = env.TERN_OMP_BIN or tern.getenv("TERN_OMP_BIN")
+	if configured and configured ~= "" and not is_shim(configured, env) then return configured end
+	return windows and "omp.exe" or "omp"
 end
 local function console_tern(program, fallback)
 	if not string.find(program, "[/\\]") then program = fallback end
 	if windows and basename(program) == "tern.exe" then return string.sub(program, 1, -5) .. ".com" end
 	return program
+end
+local function configured_tern(env)
+	for _, key in ipairs({"TERN_EMOJI_REAL_TERN", "TERN_ORCH_REAL_TERN", "TERN_EXE"}) do
+		local file = env[key] or tern.getenv(key)
+		if file and string.find(file, "[/\\]") and not is_shim(file, env) then return console_tern(file, file) end
+	end
+	local localappdata = windows and tern.getenv("LOCALAPPDATA")
+	return localappdata and localappdata .. "/Programs/Tern/tern.com" or "tern"
 end
 local function wraps_agent(arg, excluded)
 	local agent = string.match(arg or "", "^([^:]+)")
@@ -89,44 +117,67 @@ local function words_set(words)
 	return set
 end
 local omp_commands = words_set("acp agents anonymize auth auth-broker auth-gateway bash bench browser-relay cleanse clip collab commit completions compress config debug dry-balance find gallery gc git grep grievances if-bench images install join login models mv play plugin predict ps read render render-system say search secrets session setup sh share shell size-bench skill spot ssh stats stream tiny-models token toks ttsr update usage wm-bench worktree zsh")
-local omp_value_flags = words_set("--model --smol --slow --plan --preset --goal --prewalk-into --plan-yolo-into --provider --api-key --system-prompt --system-prompt-template --append-system-prompt --agent-name --profile --cwd --config --add-dir --resume -r --restore --session-dir --session-id --models --tools --thinking --service-tier --hook --extension -e --skills --skill --only-mcp --spinner-interval --max-fps --motion --prepaint --max-time --warn-cost --max-cost --approval-mode --plugin-dir")
-local omp_noninteractive_flags = words_set("-p --print -h --help -v --version --export --alias --mode --output-schema --output-schema-mode")
-local function interactive_omp(args)
+local omp_value_flags = words_set("--model --smol --slow --plan --preset --goal --prewalk-into --plan-yolo-into --provider --api-key --system-prompt --system-prompt-template --append-system-prompt --agent-name --profile --cwd --config --add-dir --resume -r --restore --fork --session-dir --session-id --models --tools --thinking --service-tier --hook --extension -e --skills --skill --only-mcp --spinner-interval --max-fps --motion --prepaint --max-time --warn-cost --max-cost --approval-mode --plugin-dir --effort")
+local omp_noninteractive_flags = words_set("-p --print -h --help -v -V --version --export --alias --mode --output-schema --output-schema-mode")
+local typed_commands = words_set("exec e acp mcp auth login logout config doctor update upgrade install uninstall plugin plugins completion completions setup-token app-server apply review cloud sandbox debug features init help version")
+local typed_value_flags = words_set("--model -m --effort --mode --add-dir --cwd -C --resume -r --config -c --permission-mode --system-prompt --append-system-prompt")
+local typed_noninteractive_flags = words_set("-p --print -h --help -v -V --version --acp --output-format --input-format --sdk-url")
+local function interactive(args, typed)
+	local commands = typed and typed_commands or omp_commands
+	local values = typed and typed_value_flags or omp_value_flags
+	local batch = typed and typed_noninteractive_flags or omp_noninteractive_flags
 	local positional = false
-	local i = 1
+	local i = typed and 3 or 1
 	while i <= #args do
 		local arg = args[i]
+		if arg == "--" then break end
 		local option = string.match(arg, "^([^=]+)=") or arg
-		if omp_noninteractive_flags[option] then return false end
+		if batch[option] then return false end
 		if string.sub(arg, 1, 1) == "-" then
-			if omp_value_flags[arg] and args[i + 1] and string.sub(args[i + 1], 1, 1) ~= "-" then i += 1 end
+			if values[arg] and args[i + 1] and string.sub(args[i + 1], 1, 1) ~= "-" then i += 1 end
 		elseif not positional then
-			if omp_commands[arg] then return false end
+			if commands[string.lower(arg)] then return false end
 			positional = true
 		end
 		i += 1
 	end
 	return true
 end
-local function acp_agent(args, session)
+local function session_flag(arg)
+	return arg == "--resume" or arg == "--restore" or arg == "--fork"
+end
+local acp_values = words_set("--model --mode --prompt --add-dir --handoff --effort --orch-effort")
+local function acp_agent(args, session, emoji)
 	if args[1] ~= "acp" then return nil end
+	local agent
 	local i = 2
 	while i <= #args do
 		local arg = args[i]
+		if arg == "--" then break end
 		local typed = string.match(arg, "^%-%-typed=(.+)$")
-		if typed then return typed end
-		if string.sub(arg, 1, 1) ~= "-" then return arg end
-		local inline_session = string.match(arg, "^%-%-resume=(.+)$") or string.match(arg, "^%-%-restore=(.+)$") or string.match(arg, "^%-%-fork=(.+)$")
-		if inline_session then
-			session = inline_session
-		elseif arg == "--resume" or arg == "--restore" or arg == "--fork" then
-			session = args[i + 1] or session
-			i += 1
-		elseif arg == "--model" or arg == "--mode" or arg == "--prompt" or arg == "--add-dir" or arg == "--handoff" or arg == "--effort" or arg == "--orch-effort" then
-			i += 1
+		if typed then
+			if emoji and (i ~= 2 or not interactive(args, true)) then return nil end
+			return typed
+		end
+		local flag, value = string.match(arg, "^([^=]+)=(.*)$")
+		flag = flag or arg
+		if string.sub(arg, 1, 1) ~= "-" then
+			if not emoji then return arg end
+			agent = agent or arg
+		elseif session_flag(flag) or acp_values[flag] then
+			if not value then
+				i += 1
+				value = args[i]
+				if emoji and (not value or value == "--") then return nil end
+			end
+			if session_flag(flag) then session = value or session end
+		elseif emoji and flag ~= "--continue" and flag ~= "--sessions" then
+			return nil
 		end
 		i += 1
 	end
+	if agent then return agent end
+	if emoji and not string.match(session or "", "^[^:]+:.+$") then return nil end
 	return session
 end
 local reserved_shims = words_set(". .. tern tern.cmd codex claude copilot agy omp vibe")
@@ -207,16 +258,13 @@ if not skill_synced then tern.log.warn("skill", tostring(skill_sync_error)) end
 local visuals_synced, visuals_error = pcall(sync_skill, "tern-visuals", "/skill/visuals/SKILL.md")
 if not visuals_synced then tern.log.warn("visuals skill", tostring(visuals_error)) end
 tern.process.run({find_bun(), "run", cli, "sync-shell-hook"}, function() end)
-local function prepend_shims(path)
+local function prepend_shims(path, emoji_dir)
 	local separator = windows and ";" or ":"
-	local function path_key(p)
-		p = string.gsub(p, "[/\\]+$", "")
-		return windows and string.lower(string.gsub(p, "\\", "/")) or p
-	end
 	local entries = {shims}
-	local key = path_key(shims)
+	local key = directory_key(shims)
 	for entry in string.gmatch(path or "", "[^" .. separator .. "]+") do
-		if path_key(entry) ~= key then table.insert(entries, entry) end
+		local dir = directory_key(entry)
+		if dir ~= key and dir ~= emoji_dir then table.insert(entries, entry) end
 	end
 	return table.concat(entries, separator)
 end
@@ -224,9 +272,10 @@ local function shell_kind(shell)
 	shell = string.gsub(basename(shell), "%.exe$", "")
 	if shell == "powershell" or shell == "pwsh" then return "powershell" end
 	if shell == "cmd" then return "cmd" end
-	if shell == "sh" or shell == "bash" or shell == "zsh" or shell == "dash" then return "sh" end
+	if shell == "sh" or shell == "bash" or shell == "zsh" or shell == "dash" or shell == "ksh" or shell == "fish" then return "sh" end
 end
 local function command_words(command, shell)
+	if string.find(command, "[\r\n]") then return nil end
 	if shell == "cmd" and string.sub(command, 1, 2) == '""' and string.sub(command, -1) == '"' then command = string.sub(command, 2, -2) end
 	if shell == "cmd" and string.find(command, "[%%!]") then return nil end
 	local words = {}
@@ -257,7 +306,7 @@ local function command_words(command, shell)
 				table.insert(parts, string.sub(command, pos + 1, pos + 1))
 				pos += 2
 			else
-				if string.find(char, "[|;<>`$()]") or (char == "&" and not (shell == "powershell" and #words == 0 and #parts == 0 and string.match(string.sub(command, pos + 1), "^%s"))) then return nil end
+				if string.find(char, "[|;<>`$()#*?%[%]{}~^]") or (char == "&" and not (shell == "powershell" and #words == 0 and #parts == 0 and string.match(string.sub(command, pos + 1), "^%s"))) then return nil end
 				table.insert(parts, char)
 				pos += 1
 			end
@@ -271,18 +320,60 @@ local function command_words(command, shell)
 end
 local function shell_agent(program, args)
 	local shell = shell_kind(program)
-	if not shell then return nil end
+	if not shell then return program, args end
 	for i = 1, #args - 1 do
 		local opt = string.lower(args[i])
 		if opt == "-c" or opt == "-lc" or opt == "-cl" or opt == "-command" or opt == "/c" then
-			local child, words = command_words(args[i + 1], shell)
+			local command = args[i + 1]
+			local suffix = {}
+			if shell == "sh" and #args > i + 1 then
+				if #args ~= i + 3 or args[i + 2] ~= "tern" then return nil end
+				local param = basename(program) == "fish" and "%$argv%[2%]" or "%$1"
+				local prefix, flag, tail = string.match(command, '^(.*) (%-%-%a+) "' .. param .. '"(.*)$')
+				if not session_flag(flag) then return nil end
+				command, suffix = prefix, {flag, args[i + 3]}
+				if tail ~= "" then
+					local token = string.match(tail, "^ %-%-handoff '([a-z0-9%-]+)'$")
+					if not token then return nil end
+					table.insert(suffix, "--handoff")
+					table.insert(suffix, token)
+				end
+			else
+				for j = i + 2, #args do table.insert(suffix, args[j]) end
+			end
+			local child, words = command_words(command, shell)
 			if not child or not words then return nil end
-			for j = i + 2, #args do table.insert(words, args[j]) end
-			if is_tern(child) or is_omp(child) then return child, words end
+			for _, arg in ipairs(suffix) do table.insert(words, arg) end
 			return shell_agent(child, words)
 		end
 	end
 	return nil
+end
+local function emoji_launcher(env)
+	return env.TERN_EMOJI_BUN and env.TERN_EMOJI_BUN ~= "" and env.TERN_EMOJI_LAUNCHER and env.TERN_EMOJI_LAUNCHER ~= ""
+end
+local function agent_command(program, args, env)
+	if not program then return nil end
+	local emoji = emoji_launcher(env) and path_key(program) == path_key(env.TERN_EMOJI_BUN)
+		and args[1] == "run" and args[2] and path_key(args[2]) == path_key(env.TERN_EMOJI_LAUNCHER)
+		and args[3] == "--" and args[4] ~= nil
+	if emoji then
+		program, args = args[4], table.move(args, 5, #args, 1, {})
+	end
+	if is_omp(program) then return program, args, emoji end
+	local shim = is_shim(program, env)
+	if is_tern(program) or (shim and basename(program) == "tern.cmd") then
+		return shim and "tern" or program, args, emoji
+	end
+	return nil
+end
+local function bypass(env)
+	local function get(key) return env[key] or tern.getenv(key) end
+	if get("TERN_ORCH_TSP_WRAPPED") == "1" or get("TERN_EMOJI_WRAPPED") == "1" or get("TERN_TSP") == "0" then return true end
+	for _, key in ipairs({"TMUX", "STY", "ZELLIJ"}) do
+		if (get(key) or "") ~= "" then return true end
+	end
+	return false
 end
 local function extract_effort(args)
 	local effort
@@ -322,6 +413,14 @@ local function extract_effort(args)
 	end
 	return effort, had_legacy
 end
+local known_emoji = {}
+local function mark_wrapped(env, emoji, acp)
+	env.TERN_ORCH_TSP_WRAPPED = "1"
+	if emoji then
+		env.TERN_EMOJI_WRAPPED = "1"
+		if acp then env.TERN_ACP = is_shim(acp, env) and env.TERN_ORCH_REAL_TERN or acp end
+	end
+end
 tern.on("spawn", function(spec)
 	local env = spec.env or {}
 	spec.env = env
@@ -329,66 +428,77 @@ tern.on("spawn", function(spec)
 	env.TERN_ORCH_BUN = find_bun()
 	env.TERN_ORCH_CLI = cli
 	env.TERN_ORCH_PYTHON = find_python()
-	local tern_program = real_tern(env.TERN_EXE)
-	env.TERN_ORCH_REAL_TERN = console_tern(tern_program, tern_program)
-	env.TERN_PATH_PREPEND = prepend_shims(env.TERN_PATH_PREPEND or tern.getenv("TERN_PATH_PREPEND"))
-	if (env.TERN_ORCH_TSP_WRAPPED or tern.getenv("TERN_ORCH_TSP_WRAPPED")) == "1" then return spec end
-	if (env.TERN_TSP or tern.getenv("TERN_TSP")) == "0" then return spec end
-	if env.TERN_ACP and env.TERN_ACP ~= "" then env.TERN_ACP = shims .. (windows and "\\tern.cmd" or "/tern") end
+	env.TERN_ORCH_REAL_TERN = configured_tern(env)
+	env.TERN_PATH_PREPEND = prepend_shims(env.TERN_PATH_PREPEND or tern.getenv("TERN_PATH_PREPEND"), emoji_shims(env))
+	if bypass(env) then return spec end
+	local acp = env.TERN_ACP
+	if acp and acp ~= "" then env.TERN_ACP = shims .. (windows and "\\tern.cmd" or "/tern") end
 
-	local program, args = spec.program, spec.args or {}
-	if not is_tern(program) and not is_omp(program) then program, args = shell_agent(program, args) end
+	local child, words = shell_agent(spec.program, spec.args or {})
+	if emoji_launcher(env) then
+		known_emoji = {TERN_EMOJI_BUN = env.TERN_EMOJI_BUN, TERN_EMOJI_LAUNCHER = env.TERN_EMOJI_LAUNCHER}
+		if child and path_key(child) == path_key(env.TERN_ORCH_BUN) and words[1] == "run"
+			and words[2] and path_key(words[2]) == path_key(cli) and words[3] == "tsp-wrap" then
+			mark_wrapped(env, true, acp)
+			return spec
+		end
+	end
+	local program, args, emoji = agent_command(child, words, env)
 	if not program then return spec end
 	local excluded = env.TERN_ORCH_NO_WRAP_AGENTS or tern.getenv("TERN_ORCH_NO_WRAP_AGENTS") or ""
 	if is_omp(program) then
-		if (env.PI_TUI_NATIVE or tern.getenv("PI_TUI_NATIVE")) ~= "0" and interactive_omp(args) and wraps_agent("omp", excluded) then
-			spec.program = env.TERN_ORCH_BUN
-			spec.args = {"run", cli, "tsp-wrap", "--", real_omp(program, env)}
-			for _, arg in ipairs(args) do table.insert(spec.args, arg) end
-			env.TERN_ORCH_TSP_WRAPPED = "1"
+		if (env.PI_TUI_NATIVE or tern.getenv("PI_TUI_NATIVE")) == "0" or not interactive(args) or not wraps_agent("omp", excluded) then return spec end
+		program = real_omp(program, env)
+	else
+		if args[1] ~= "acp" then return spec end
+		local agent = acp_agent(args, nil, emoji)
+		local wrap = wraps_agent(agent, excluded)
+		if emoji and not wrap then return spec end
+		local effort, had_legacy = extract_effort(args)
+		if effort and effort ~= "" then
+			env.TERN_ORCH_EFFORT = effort
+			if not wrap and string.lower(string.match(agent or "", "^([^:]+)") or "") == "codex" then
+				local ok, config = pcall(tern.json.decode, env.CODEX_CONFIG or tern.getenv("CODEX_CONFIG") or "{}")
+				if not ok or type(config) ~= "table" then config = {} end
+				config.model_reasoning_effort = effort
+				env.CODEX_CONFIG = tern.json.encode(config)
+			end
 		end
-		return spec
-	end
-	if args[1] ~= "acp" then return spec end
-	local agent = acp_agent(args)
-	local effort, had_legacy = extract_effort(args)
-	local wrap = wraps_agent(agent, excluded)
-	if effort and effort ~= "" then
-		env.TERN_ORCH_EFFORT = effort
-		if not wrap and string.lower(string.match(agent or "", "^([^:]+)") or "") == "codex" then
-			local ok, config = pcall(tern.json.decode, env.CODEX_CONFIG or tern.getenv("CODEX_CONFIG") or "{}")
-			if not ok or type(config) ~= "table" then config = {} end
-			config.model_reasoning_effort = effort
-			env.CODEX_CONFIG = tern.json.encode(config)
+		program = console_tern(program, env.TERN_ORCH_REAL_TERN)
+		if not wrap then
+			if had_legacy then spec.program, spec.args = program, args end
+			return spec
 		end
 	end
-	if wrap then
-		local wrapped = {"run", cli, "tsp-wrap", "--", console_tern(program, env.TERN_ORCH_REAL_TERN)}
-		for _, arg in ipairs(args) do table.insert(wrapped, arg) end
-		spec.program = env.TERN_ORCH_BUN
-		spec.args = wrapped
-		env.TERN_ORCH_TSP_WRAPPED = "1"
-	elseif had_legacy then
-		spec.program = console_tern(program, env.TERN_ORCH_REAL_TERN)
-		spec.args = args
-	end
+	spec.program = env.TERN_ORCH_BUN
+	spec.args = table.move(args, 1, #args, 6, {"run", cli, "tsp-wrap", "--", program})
+	mark_wrapped(env, emoji, acp)
 	return spec
 end)
 tern.on("reopen", function(ev)
-	if tern.getenv("TERN_ORCH_TSP_WRAPPED") == "1" or tern.getenv("TERN_TSP") == "0" then return nil end
+	if bypass({}) then return nil end
 	if string.find(ev.command, "tsp-wrap", 1, true) then return nil end
 	local shell = shell_kind(ev.shell) or (windows and "powershell" or "sh")
 	local program, args = command_words(ev.command, shell)
 	if not program then return nil end
-	if not is_tern(program) and not is_omp(program) then program, args = shell_agent(program, args) end
+	local env = {
+		TERN_EMOJI_BUN = tern.getenv("TERN_EMOJI_BUN"),
+		TERN_EMOJI_LAUNCHER = tern.getenv("TERN_EMOJI_LAUNCHER"),
+	}
+	if not emoji_launcher(env) then
+		env.TERN_EMOJI_BUN, env.TERN_EMOJI_LAUNCHER = known_emoji.TERN_EMOJI_BUN, known_emoji.TERN_EMOJI_LAUNCHER
+	end
+	program, args = shell_agent(program, args)
+	local emoji
+	program, args, emoji = agent_command(program, args, env)
 	if not program then return nil end
 	local omp = is_omp(program)
 	local agent, effort
 	if omp then
-		if tern.getenv("PI_TUI_NATIVE") == "0" or not interactive_omp(args) then return nil end
+		if tern.getenv("PI_TUI_NATIVE") == "0" or not interactive(args) then return nil end
 		agent = "omp"
 	elseif args[1] == "acp" then
-		agent = acp_agent(args, ev.agent == "acp" and ev.session or nil)
+		agent = acp_agent(args, ev.agent == "acp" and ev.session or nil, emoji)
 		effort = extract_effort(args)
 	else return nil end
 	if not wraps_agent(agent, tern.getenv("TERN_ORCH_NO_WRAP_AGENTS") or "") then return nil end
@@ -404,7 +514,7 @@ tern.on("reopen", function(ev)
 		table.insert(parts, effort)
 	end
 	table.insert(parts, "--")
-	table.insert(parts, omp and real_omp(program) or console_tern(program, real_tern(tern.getenv("TERN_EXE"))))
+	table.insert(parts, omp and real_omp(program, env) or console_tern(program, configured_tern(env)))
 	for _, arg in ipairs(args) do table.insert(parts, arg) end
 	for i, arg in ipairs(parts) do parts[i] = quote(arg) end
 	return (shell == "powershell" and "& " or "") .. table.concat(parts, " ")

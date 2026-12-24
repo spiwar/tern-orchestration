@@ -765,8 +765,8 @@ export class TspProxy{
  private widgetsHidden=false
  private readPreviews=new ReadGallery()
  private sentBlobs=new Set<string>()
- private pendingControlFrames:string[]=[]
- private pendingBlobQueryIds:string[]=[]
+ private pendingControlFrames:Array<string|{id:string}>=[]
+ private blobQueries:Array<'child'|'stale'|{id:string}>=[]
  private composerImages=new ComposerImageBridge((blob,cached)=>{
   this.publishBlob(blob,cached)
   this.flushDecorations()
@@ -944,7 +944,13 @@ export class TspProxy{
  }
  private flushDecorations(){
   if(this.inApc)return
-  for(const frame of this.pendingControlFrames.splice(0))this.writeInjected(frame)
+  for(const frame of this.pendingControlFrames.splice(0)){
+   if(typeof frame==='string')this.writeInjected(frame)
+   else{
+    this.blobQueries.push(frame)
+    this.writeInjected(apc('q',{q:'blobs',ids:[frame.id]}))
+   }
+  }
   if(!this.mainFull&&(this.pendingTeardownOps.length||this.pendingInjectedOps.length)){
    this.injectOps([...this.pendingTeardownOps.splice(0),...this.pendingInjectedOps.splice(0)].flat())
   }
@@ -986,9 +992,14 @@ export class TspProxy{
    this.activeChunk=undefined
    frames=chunk.frames;payload=Buffer.concat(chunk.bodies);sessionEnded=!!chunk.sessionEnded
   }
-  if(verb!=='f'&&verb!=='o'&&verb!=='x'){out.push(...frames);return}
+  if(verb!=='f'&&verb!=='o'&&verb!=='x'&&verb!=='q'){out.push(...frames);return}
   let message
   try{message=JSON.parse(payload.toString('utf8'))}catch{out.push(...frames);return}
+  if(verb==='q'){
+   if(message?.q==='blobs')this.blobQueries.push('child')
+   out.push(...frames)
+   return
+  }
   this.forwardChildFrame(verb,message,frames,sessionEnded,out)
  }
  private forwardChildFrame(verb:string,j:any,frames:Buffer[],sessionEnded:boolean,out:Buffer[]){
@@ -1006,6 +1017,7 @@ export class TspProxy{
      if(this.screen){this.screen=undefined;void this.refreshWorkerChat()}
      if(!j.adopt||this.surfaceId!==j.id){
       this.cancelSessionInput()
+      this.resetBlobs()
       this.composerImages.reset();this.resetMediaDrop()
       this.review.reset();this.review.unmount();this.workerImages.reset()
       this.surfaceId=j.id;this.surfaceKind=kind
@@ -1024,7 +1036,7 @@ export class TspProxy{
      this.cancelSessionInput()
      if(this.donePage)out.push(Buffer.from(apc('x',{id:this.donePage.id})))
      this.donePage=undefined
-     this.readPreviews.reset()
+     this.resetBlobs()
      this.review.reset();this.review.unmount();this.workerImages.reset()
      this.composerImages.reset();this.resetMediaDrop()
      if(this.screen)out.push(Buffer.from(apc('x',{id:this.screen.id})))
@@ -2285,14 +2297,31 @@ export class TspProxy{
   this.childWrites.length=0
   this.mediaToastId=undefined
  }
+ private retireBlobQueries(all:boolean){
+  for(const [i,query] of this.blobQueries.entries()){
+   if(typeof query!=='string'&&(all||!this.liveBlob(query.id)))this.blobQueries[i]='stale'
+  }
+  if(all)this.pendingControlFrames.length=0
+  else this.pendingControlFrames=this.pendingControlFrames.filter(frame=>typeof frame==='string'||this.liveBlob(frame.id))
+ }
+ private resetBlobs(){
+  this.retireBlobQueries(true)
+  this.sentBlobs.clear()
+  return this.readPreviews.reset()
+ }
+ private markBlobSent(id:string){
+  this.sentBlobs.add(id)
+  this.readPreviews.releaseBlob(id)
+ }
  private publishBlob({id,bytes,mime}:StagedBlob,cached:boolean){
-  if(this.sentBlobs.has(id)||this.pendingBlobQueryIds.includes(id))return
+  if(this.sentBlobs.has(id))return this.readPreviews.releaseBlob(id)
+  const matches=(query:string|{id:string})=>typeof query!=='string'&&query.id===id
+  if(this.blobQueries.some(matches)||this.pendingControlFrames.some(matches))return
   if(cached){
-   this.pendingBlobQueryIds.push(id)
-   this.pendingControlFrames.push(apc('q',{q:'blobs',ids:[id]}))
+   this.pendingControlFrames.push({id})
   }else{
-   this.sentBlobs.add(id)
    this.pendingControlFrames.push(tspBlob(bytes,mime,this.apcLimit))
+   this.markBlobSent(id)
   }
  }
  private liveBlob(id:string){
@@ -2377,10 +2406,7 @@ export class TspProxy{
    this.composerImages.reset(ops);this.resetMediaDrop()
    this.widgets.clear()
    this.liveWidgets.clear()
-   ops.push(...this.readPreviews.reset())
-   this.pendingControlFrames.length=0
-   this.sentBlobs.clear()
-   this.pendingBlobQueryIds.length=0
+   ops.push(...this.resetBlobs())
   }
   ops.push(...this.widgetOps(),...this.readPreviewOps())
   this.fleet.reset(ops,transcript)
@@ -3388,12 +3414,15 @@ export class TspProxy{
     if(Number.isSafeInteger(j.apc)&&j.apc>=128)this.apcLimit=Math.min(j.apc,65_536)
     this.credits=Number.isSafeInteger(j.credits)&&j.credits>0?j.credits:2
    }
-   if(other&&j.r==='blobs'&&this.pendingBlobQueryIds.length){
-    const id=this.pendingBlobQueryIds.shift()!
+   if(other&&j.r==='blobs'){
+    const query=this.blobQueries.shift()
+    if(query===undefined||query==='child')return other
+    if(query==='stale')return ''
+    const {id}=query
     const pending=this.liveBlob(id)
     if(pending){
-     this.sentBlobs.add(id)
      if(!Array.isArray(j.have)||!j.have.includes(id))this.pendingControlFrames.push(tspBlob(pending.bytes,pending.mime,this.apcLimit))
+     this.markBlobSent(id)
     }
     if(this.pendingControlFrames.length)this.flushDecorations()
     return ''
@@ -3477,7 +3506,7 @@ export class TspProxy{
    return false
   }
   if(j.sf!==undefined&&j.sf!==this.surfaceId)return false
-  const ids=new Set<string>(Array.isArray(j.ids)?j.ids:[j.id])
+  const ids=new Set<string>(Array.isArray(j.ids)?j.ids:[j.id??j.sf])
   const ops:any[]=[],changedWakes=new Set<string>()
   for(const id of ids){
    if(typeof id!=='string')continue
@@ -3492,6 +3521,8 @@ export class TspProxy{
    this.mainChildIds.delete(id);this.hiddenMainIds.delete(id)
    if(id==='main'){this.mainSeen=false;this.mainChildIds.clear();this.hiddenMainIds.clear();this.wakePrompts.clear()}
   }
+  if(ids.has(this.surfaceId))this.resetBlobs()
+  else this.retireBlobQueries(false)
   this.wakeReceiptOps(ops,changedWakes)
   ops.push(...this.readPreviewOps())
   this.injectOps(ops.filter(([,id])=>!ids.has(id)))
@@ -3861,11 +3892,22 @@ export function acpChildEnv(env:NodeJS.ProcessEnv,shimsDir:string,platform=proce
  profile?.prepareEnv?.(child,{effort:env.TERN_ORCH_EFFORT})
  const pane=env.TERN_PANE||env.TERN_WINDOW_PANE
  if(pane)child.TERN_PANE=pane
- for(const key of ['TERN_WINDOW_PANE','TERN_WINDOW_SOCKET','TERN_PROMPT_FILE'])delete child[key]
+ for(const key of ['TERN_WINDOW_PANE','TERN_WINDOW_SOCKET','TERN_PROMPT_FILE','TERN_ORCH_MCP_URL','TERN_ORCH_MCP_TOKEN','TERN_ORCH_VISUAL_AGENT','TERN_ORCH_REAL_COPILOT'])delete child[key]
  const windows=platform==='win32',pathApi=windows?win32:posix,separator=windows?';':':'
+ const normalize=(path:string)=>windows
+  ?win32.normalize(path.replace(/^"(.*)"$/,'$1')).replace(/\\+$/,'').toLowerCase()
+  :posix.normalize(path).replace(/\/+$/,'')
  const copilotShim=pathApi.join(shimsDir,'copilot-acp')
- const preparePath=(path:string|undefined)=>stripShimsFromPath(stripShimsFromPath(path,shimsDir,platform),copilotShim,platform)
+ const emojiLauncher=env.TERN_EMOJI_LAUNCHER?.trim()
+ const emojiShims=emojiLauncher&&pathApi.isAbsolute(emojiLauncher)?pathApi.join(pathApi.dirname(pathApi.dirname(emojiLauncher)),'shims'):undefined
+ const shimDirs=[shimsDir,copilotShim,...(emojiShims?[emojiShims]:[])]
+ const preparePath=(path:string|undefined)=>shimDirs.reduce((current,dir)=>stripShimsFromPath(current,dir,platform),path)
  child.TERN_PATH_PREPEND=preparePath(env.TERN_PATH_PREPEND)
+ const isShim=(file:string|undefined)=>!!file&&shimDirs.some(dir=>normalize(pathApi.dirname(file))===normalize(dir))
+ if(isShim(child.TERN_ACP)){
+  const real=[env.TERN_ORCH_REAL_TERN,env.TERN_EMOJI_REAL_TERN,env.TERN_EXE].find(file=>file&&!isShim(file))
+  child.TERN_ACP=real||'tern'
+ }
  const copilotPath=(path:string|undefined)=>{
   if(profile?.id!=='copilot')return path
   const command=resolveAgent('copilot',{path}).command
@@ -3995,7 +4037,8 @@ export async function runTspWrap(argv:string[]){
  const cleanupCustomBridge=configureCustomSteeringBridge(childEnv,sourceAgent)
  if(cleanupCustomBridge)process.once('exit',cleanupCustomBridge)
  childEnv.TERN_ORCH_CONNECTION=connection
- const foreground=sourceAgent&&!isOmp?foregroundJobs(childEnv,()=>proxy.refreshTray()):undefined
+ const mcpRelay=!!(childEnv.TERN_ORCH_VISUAL_AGENT||childEnv.TERN_ORCH_REAL_COPILOT||cleanupCustomBridge)&&providerProfile(sourceAgent??'').id!=='devin'
+ const foreground=sourceAgent&&!isOmp?foregroundJobs(childEnv,()=>proxy.refreshTray(),{mcpRelay}):undefined
  if(isOmp&&!/[/\\]/.test(argv[0])){
   const exe=process.platform==='win32'?'omp.exe':'omp'
   const bundled=process.platform==='win32'&&childEnv.LOCALAPPDATA&&join(childEnv.LOCALAPPDATA,'Tern','omp','bin',exe)

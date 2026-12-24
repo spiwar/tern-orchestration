@@ -1,0 +1,236 @@
+import {test} from 'bun:test'
+import {readFileSync} from 'node:fs'
+import {LuauState} from 'luau-web'
+
+const plugin=readFileSync(new URL('../plugin/host.luau',import.meta.url),'utf8')
+const harness=String.raw`
+local events, inherited = {}, {TERN_ORCH_BUN = "orch-bun", TERN_EXE = "/real/tern"}
+local function noop() end
+local tern = {
+	runtime = {os = "linux"}, plugin = {dir = "/plugins/orch", data = "/data"},
+	on = function(name, fn) events[name] = fn end,
+	getenv = function(name) return inherited[name] end,
+	fs = {exists = function() return true end}, process = {run = noop},
+	log = {warn = error}, block = {define = noop},
+}
+local bun, launcher = "/Bun Tools/bun", "/Plugins Here/tern-emojis/src/launch.ts"
+local cli, real = "/plugins/orch/src/cli.ts", "/real/tern"
+local function environment()
+	return {TERN_EMOJI_BUN = bun, TERN_EMOJI_LAUNCHER = launcher, TERN_EMOJI_PACK = "/packs/active", TERN_EMOJI_REAL_TERN = real}
+end
+local function launch(...)
+	return {"run", launcher, "--", ...}
+end
+local function same(actual, expected)
+	assert(#actual == #expected, table.concat(actual, " | "))
+	for i, arg in ipairs(expected) do assert(actual[i] == arg, tostring(actual[i]) .. " ~= " .. arg) end
+end
+local function wrapped(program, args, env, ...)
+	local spec = events.spawn({program = program, args = args, env = env})
+	assert(spec.program == inherited.TERN_ORCH_BUN, spec.program)
+	same(spec.args, {"run", cli, "tsp-wrap", "--", ...})
+	assert(spec.env.TERN_ORCH_TSP_WRAPPED == "1" and spec.env.TERN_EMOJI_WRAPPED == "1")
+	assert(spec.env.TERN_EMOJI_PACK == "/packs/active")
+	return spec.env
+end
+local function untouched(program, args, env)
+	local before = table.clone(args)
+	local orch, emoji = env.TERN_ORCH_TSP_WRAPPED, env.TERN_EMOJI_WRAPPED
+	local spec = events.spawn({program = program, args = args, env = env})
+	assert(spec.program == program and spec.args == args, table.concat(before, " | "))
+	same(args, before)
+	assert(spec.env.TERN_ORCH_TSP_WRAPPED == orch and spec.env.TERN_EMOJI_WRAPPED == emoji)
+end
+local prefix = [['/Bun Tools/bun' 'run' '/Plugins Here/tern-emojis/src/launch.ts' '--' ]]
+`
+const windows=String.raw`
+tern.runtime.os = "windows"
+tern.plugin.dir = "C:/Plugins/Orch"
+cli = [[C:\Plugins\Orch\src\cli.ts]]
+bun, launcher = [[C:\Bun Tools\bun.exe]], [[C:\Plugins\Emoji\src\launch.ts]]
+real = [[C:\Tern App\tern.com]]
+inherited.TERN_EXE = real
+`
+async function run(checks:string,setup=''){
+ const state=await LuauState.createAsync()
+ try{
+  await state.loadstring([harness,setup,'do',plugin,'end',checks].join('\n'),'host-emoji-unwrap',true)()
+ }finally{state.destroy()}
+}
+
+test('spawn goes straight to tsp-wrap and preserves effort, prompt values and argv boundaries',()=>run(String.raw`
+wrapped(bun, launch("tern", "acp", "agy"), environment(), real, "acp", "agy")
+for _, flag in ipairs({"--effort", "--orch-effort"}) do
+	local args = launch("tern", "acp", "--resume", "agy:one", "--prompt", "--orch-effort=fake", flag, "high", "--", "--orch-effort", "low", "")
+	local env = wrapped(bun, args, environment(), real, "acp", "--resume", "agy:one", "--prompt", "--orch-effort=fake", "--effort", "high", "--", "--orch-effort", "low", "")
+	assert(env.TERN_ORCH_EFFORT == "high" and env.TERN_EMOJI_REAL_TERN == real)
+end
+local env = wrapped(bun, launch("tern", "acp", "--orch-effort=low", "--restore=agy:id"), environment(), real, "acp", "--effort=low", "--restore=agy:id")
+assert(env.TERN_ORCH_EFFORT == "low")
+`))
+
+test('native omp honors its binary override and passes arguments after -- literally',()=>run(String.raw`
+local env = environment()
+env.TERN_OMP_BIN = "/other tools/omp"
+wrapped(bun, launch("omp", "--resume", "/some file", "--", "--print"), env, env.TERN_OMP_BIN, "--resume", "/some file", "--", "--print")
+wrapped(bun, launch("/plugins/orch/shims/omp"), environment(), "omp")
+wrapped(bun, launch("/custom/omp", "--restore", "session"), environment(), "/custom/omp", "--restore", "session")
+`))
+
+test('excluded, disabled, noninteractive and ambiguous launches stay byte-for-byte intact',()=>run(String.raw`
+for _, key in ipairs({"TMUX", "STY", "ZELLIJ", "TERN_ORCH_TSP_WRAPPED", "TERN_EMOJI_WRAPPED", "TERN_TSP"}) do
+	local env = environment()
+	env[key] = key == "TERN_TSP" and "0" or "1"
+	untouched(bun, launch("tern", "acp", "agy"), env)
+	untouched(bun, launch("omp"), env)
+end
+local env = environment()
+env.PI_TUI_NATIVE = "0"
+untouched(bun, launch("omp", "--resume", "some file"), env)
+env = environment()
+env.TERN_ORCH_NO_WRAP_AGENTS = "other, CoDeX OMP"
+for _, args in ipairs({
+	launch("tern", "acp", "--orch-effort", "high", "codex"), launch("tern", "acp", "--restore=codex:id"),
+	launch("tern", "acp", "--typed=codex"), launch("omp", "--resume", "some file"),
+}) do untouched(bun, args, env) end
+for _, args in ipairs({
+	launch("omp", "acp"), launch("omp", "--print"), launch("tern", "acp", "--", "agy"),
+	launch("tern", "plugin", "list"), launch("tern", "acp"), launch("other", "acp", "agy"),
+	launch("tern", "acp", "--resume", "unknown"), launch("tern", "acp", "agy", "--help"),
+	launch("tern", "acp", "--typed=codex", "-m", "model", "exec"), launch("tern", "acp", "--typed=claude", "--print"),
+	launch("tern", "acp", "--unknown", "value", "agy"), launch("tern", "acp", "--model", "--", "agy"),
+}) do untouched(bun, args, environment()) end
+inherited.TMUX = "inside"
+untouched(bun, launch("tern", "acp", "agy"), environment())
+`))
+
+test('only the entire declared Bun run launcher -- prefix is accepted',()=>run(String.raw`
+for _, args in ipairs({
+	{"run", launcher, "--shim", "omp"}, {"run", launcher, "--omp-args", "--", "omp"},
+	{"run", "other.ts", "--", "omp"}, {"run", string.lower(launcher), "--", "omp"},
+	{"RUN", launcher, "--", "omp"}, {"run", launcher, "omp"}, {"run", launcher, "--"},
+}) do untouched(bun, args, environment()) end
+untouched("/other/bun", launch("omp"), environment())
+for _, key in ipairs({"TERN_EMOJI_LAUNCHER", "TERN_EMOJI_BUN"}) do
+	local env = environment()
+	env[key] = nil
+	untouched(bun, launch("omp"), env)
+	env[key] = ""
+	untouched(bun, launch("omp"), env)
+end
+for _, tail in ipairs({"omp | cat", "omp && echo hi", "omp $HOME", "omp *.txt", "omp\nother", "omp 'unterminated"}) do
+	untouched("sh", {"-c", prefix .. tail}, environment())
+end
+`))
+
+test('POSIX dot segments cannot turn a shim into a real executable',()=>run(String.raw`
+for _, shim in ipairs({"/plugins/orch/shims/./tern", "/plugins/orch/shims/../shims/tern", "/Plugins Here/tern-emojis/src/../shims/tern"}) do
+	local env = environment()
+	env.TERN_EMOJI_REAL_TERN, env.TERN_ACP = shim, shim
+	env.TERN_PATH_PREPEND = "/plugins/orch/./shims:/Plugins Here/tern-emojis/src/../shims:/tools"
+	wrapped(bun, launch(shim, "acp", "agy"), env, real, "acp", "agy")
+	assert(env.TERN_ACP == real and env.TERN_ORCH_REAL_TERN == real)
+	assert(env.TERN_PATH_PREPEND == "/plugins/orch/shims:/tools")
+end
+wrapped(bun, launch("/plugins/orch/shims/../shims/omp"), environment(), "omp")
+`))
+
+test('POSIX shell positionals remain with the shell when the command does not consume them',()=>run(String.raw`
+for _, flag in ipairs({"-c", "-lc", "-cl"}) do
+	for _, line in ipairs({"tern acp agy", prefix .. "tern acp agy", "omp", prefix .. "omp"}) do
+		untouched("sh", {flag, line, "arg0"}, environment())
+		untouched("bash", {flag, line, "arg0", "arg1"}, environment())
+		untouched("zsh", {flag, line, "tern", "agy:id"}, environment())
+	end
+end
+`))
+
+test('Windows normalizes launcher paths, removes duplicate shims and uses a real console binary',()=>run(String.raw`
+for _, shim in ipairs({"c:/plugins/EMOJI/shims/tern.cmd", [[C:\Plugins\Orch\shims\tern.cmd]], [[C:\Plugins\Orch\shims\.\tern.cmd]], "C:/Plugins/Emoji/shims/../shims/tern.cmd"}) do
+	local env = environment()
+	env.TERN_ACP = shim
+	env.TERN_EMOJI_REAL_TERN = [[C:\Tern App\tern.exe]]
+	env.TERN_PATH_PREPEND = [[c:/PLUGINS/emoji/shims/;C:/Tools;"C:\Plugins\Emoji\shims";C:/Plugins/Orch/shims]]
+	local args = {"run", "C:/PLUGINS/EMOJI/src/launch.ts", "--", shim, "acp", "agy"}
+	wrapped("c:/bun tools/BUN.EXE", args, env, real, "acp", "agy")
+	assert(env.TERN_EMOJI_REAL_TERN == [[C:\Tern App\tern.exe]])
+	assert(env.TERN_ACP == real and env.TERN_ORCH_REAL_TERN == real)
+	assert(env.TERN_PATH_PREPEND == [[C:\Plugins\Orch\shims;C:/Tools]], env.TERN_PATH_PREPEND)
+end
+local env = environment()
+env.TERN_EMOJI_REAL_TERN, env.TERN_ORCH_REAL_TERN = "c:/plugins/emoji/shims/tern.cmd", real
+wrapped(bun, launch("tern", "acp", "agy"), env, real, "acp", "agy")
+wrapped(bun, launch("c:/plugins/emoji/shims/omp.cmd"), environment(), "omp.exe")
+wrapped(bun, launch([[C:\Plugins\Orch\shims\..\shims\omp.cmd]]), environment(), "omp.exe")
+`,windows))
+
+test('cold reopen defers to the spawn environment and resolves only Tern session placeholders',()=>run(String.raw`
+local line = prefix .. "'tern' 'acp'"
+local ev = {command = line, shell = "bash", agent = "acp", session = "agy:one"}
+assert(events.reopen(ev) == nil)
+for _, shell in ipairs({"bash", "fish"}) do
+	local placeholder = shell == "fish" and '"$argv[2]"' or '"$1"'
+	local session = "agy:don't expand $HOME"
+	wrapped(shell, {"-l", "-c", line .. " --resume " .. placeholder, "tern", session}, environment(), real, "acp", "--resume", session)
+end
+wrapped("sh", {"-c", line .. [[ --fork "$1" --handoff 't-1']], "tern", "agy:one"}, environment(), real, "acp", "--fork", "agy:one", "--handoff", "t-1")
+wrapped("bash", {"-c", prefix .. [[omp --restore "$1"]], "tern", "/a b"}, environment(), "omp", "--restore", "/a b")
+untouched("bash", {"-c", line .. [[ --resume "$1"]], "other", "agy:one"}, environment())
+untouched("bash", {"-c", line .. [[ --resume "$1"]], "tern", "agy:one"}, {})
+local env = environment()
+env.TERN_ORCH_NO_WRAP_AGENTS = "codex"
+untouched("bash", {"-c", line .. [[ --resume "$1"]], "tern", "codex:one"}, env)
+local rewritten = events.reopen(ev)
+assert(rewritten == [['orch-bun' 'run' '/plugins/orch/src/cli.ts' 'tsp-wrap' '--' '/real/tern' 'acp']], tostring(rewritten))
+local spec = events.spawn({program = "bash", args = {"-c", rewritten .. [[ --resume "$1"]], "tern", "agy:one"}, env = environment()})
+assert(spec.program == "bash" and spec.env.TERN_ORCH_TSP_WRAPPED == "1" and spec.env.TERN_EMOJI_WRAPPED == "1")
+`))
+
+test('reopen uses ev.session before Tern appends flags and keeps excluded or unverified commands',()=>run(String.raw`
+inherited.TERN_EMOJI_BUN, inherited.TERN_EMOJI_LAUNCHER = bun, launcher
+inherited.TERN_ORCH_NO_WRAP_AGENTS = "codex"
+local ev = {shell = "/bin/bash", agent = "acp", session = "codex:one", command = prefix .. "'tern' 'acp'"}
+assert(not events.reopen(ev))
+ev.session = "agy:two"
+ev.command = prefix .. [['tern' 'acp' '--orch-effort' 'high' '--prompt' 'what'\''s next']]
+local line = events.reopen(ev)
+assert(line == [['orch-bun' 'run' '/plugins/orch/src/cli.ts' 'tsp-wrap' '--orch-effort' 'high' '--' '/real/tern' 'acp' '--effort' 'high' '--prompt' 'what'\''s next']], tostring(line))
+for _, command in ipairs({
+	line, prefix .. "tern acp --restore codex:one", prefix .. "tern acp | cat",
+	[['/Bun Tools/bun' run '/Plugins Here/tern-emojis/src/launch.ts' --shim omp]],
+	[['/Bun Tools/bun' run '/Plugins Here/tern-emojis/src/launch.ts' --omp-args -- omp]],
+	[['/Bun Tools/bun' run other.ts -- omp]], "bun run other.ts -- tern acp",
+}) do
+	ev.command = command
+	assert(not events.reopen(ev), command)
+end
+ev.agent, ev.command = "omp", prefix .. [['omp' '--restore' 'file with spaces']]
+assert(events.reopen(ev) == [['orch-bun' 'run' '/plugins/orch/src/cli.ts' 'tsp-wrap' '--' 'omp' '--restore' 'file with spaces']])
+for _, key in ipairs({"PI_TUI_NATIVE", "TERN_TSP", "TERN_EMOJI_WRAPPED", "TERN_ORCH_TSP_WRAPPED", "STY", "TMUX", "ZELLIJ"}) do
+	inherited[key] = (key == "PI_TUI_NATIVE" or key == "TERN_TSP") and "0" or "1"
+	assert(not events.reopen(ev))
+	inherited[key] = nil
+end
+`))
+
+test('PowerShell reopen handles nested commands, doubled quotes and appended session arguments',()=>run(String.raw`
+local line = [[& 'C:\Bun Tools\bun.exe' 'run' 'C:\Plugins\Emoji\src\launch.ts' '--' 'C:\Tern App\tern.exe' 'acp']]
+local ev = {shell = "pwsh.exe", agent = "acp", session = "agy:one", command = line}
+assert(not events.reopen(ev))
+wrapped("pwsh.exe", {"-NoProfile", "-Command", line .. [[ --resume 'agy:it''s mine']]}, environment(), real, "acp", "--resume", "agy:it's mine")
+wrapped("powershell", {"-c", line, "--restore", "agy:one"}, environment(), real, "acp", "--restore", "agy:one")
+ev.command = [[pwsh -Command "]] .. line .. [[ --restore 'agy:it''s mine'"]]
+local rewritten = events.reopen(ev)
+assert(rewritten == [[& 'orch-bun' 'run' 'C:\Plugins\Orch\src\cli.ts' 'tsp-wrap' '--' 'C:\Tern App\tern.com' 'acp' '--restore' 'agy:it''s mine']], tostring(rewritten))
+`,windows))
+
+test('ordinary agents and login shells keep the orchestration launch path',()=>run(String.raw`
+local plain = events.spawn({program = "sh", args = {"-c", "tern acp agy"}, env = {TERN_EXE = real}})
+same(plain.args, {"run", cli, "tsp-wrap", "--", real, "acp", "agy"})
+assert(plain.env.TERN_ORCH_TSP_WRAPPED == "1" and not plain.env.TERN_EMOJI_WRAPPED)
+local env = environment()
+env.TERN_ACP = "/Plugins Here/tern-emojis/shims/tern"
+env.TERN_PATH_PREPEND = "/Plugins Here/tern-emojis/shims:/tools"
+untouched("bash", {"-l"}, env)
+assert(env.TERN_ACP == "/plugins/orch/shims/tern" and env.TERN_PATH_PREPEND == "/plugins/orch/shims:/tools")
+`))

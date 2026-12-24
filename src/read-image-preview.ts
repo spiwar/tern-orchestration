@@ -29,10 +29,12 @@ let tmpCounter=0
 export type ImageDimensions={width:number;height:number}
 export type StagedBlob={id:string;mime:string;bytes:Uint8Array}
 export type ImageBlob=ImageDimensions&StagedBlob
-export type LoadedReadImage=
- |(ImageBlob&{kind:'blob';name:string;path:string;cachedInBlobDir:boolean})
- |(StagedBlob&{kind:'svg';name:string;path:string;cachedInBlobDir:boolean})
- |{kind:'media';path:string;name:string}
+type ReadPicture=Omit<StagedBlob,'bytes'>&{name:string;path:string;cachedInBlobDir:boolean}&(
+ |(ImageDimensions&{kind:'blob'})
+ |{kind:'svg'}
+)
+type ReadMedia={kind:'media';path:string;name:string}
+export type LoadedReadImage=(ReadPicture&StagedBlob)|ReadMedia
 
 const isSvgPath=(path:string)=>extname(path).toLowerCase()==='.svg'
 
@@ -318,11 +320,11 @@ export function tspBlob(bytes:Uint8Array,mime:string,limit=65_536,chunkId?:strin
 
 type ReadNode=ReadProps&{id:string;parentId:string;k:string;chatPart?:string;blob?:string;path?:string;text?:string;spans?:unknown;status?:string;children:string[]}
 type PreviewNode={id:string;k:string;p?:Record<string,any>;c?:PreviewNode[]}
-type ReadEntry={loaded?:LoadedReadImage}
+type ReadEntry={loaded?:LoadedReadImage|ReadPicture}
 type Gallery={parent:string;before:string|null;node:PreviewNode}
 const pathKey=(path:string)=>process.platform==='win32'?resolve(path).toLowerCase():resolve(path)
 
-function previewItem(id:string,loaded:LoadedReadImage,kinds?:Set<string>):PreviewNode|undefined{
+function previewItem(id:string,loaded:ReadPicture|ReadMedia,kinds?:Set<string>):PreviewNode|undefined{
  if(loaded.kind==='media'){
   if(kinds&&!kinds.has('media'))return
   return {id:id+'.media',k:'media',p:{role:'orch.read.media',path:loaded.path,max:{w:'36ch',h:'12lines'}}}
@@ -389,9 +391,17 @@ export class ReadGallery{
   }
   this.entries.set(id,next)
  }
- blob(id:string){
+ blob(id:string):StagedBlob|undefined{
   for(const group of this.entries.values())for(const {loaded} of group.values()){
-   if((loaded?.kind==='blob'||loaded?.kind==='svg')&&loaded.id===id)return loaded
+   if(loaded&&'bytes'in loaded&&loaded.id===id)return loaded
+  }
+ }
+ releaseBlob(id:string){
+  for(const group of this.entries.values())for(const entry of group.values()){
+   const {loaded}=entry
+   if(!loaded||!('bytes'in loaded)||loaded.id!==id)continue
+   const {bytes,...picture}=loaded
+   entry.loaded=picture
   }
  }
  forget(removed:Set<string>){
