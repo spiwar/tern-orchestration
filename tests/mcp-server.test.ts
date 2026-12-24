@@ -42,6 +42,7 @@ test('coordinator exposes exactly twelve coordinator tools',()=>{
  })
  const delegate=tools.find(tool=>tool.name==='delegate_task')!
  expect(delegate.inputSchema.required).toEqual(['task'])
+ expect(delegate.inputSchema.properties.name.description).toMatch(/CamelCase.*32.*auto-generated if omitted/i)
  expect(delegate.inputSchema.properties.effort.type).toBe('string')
  expect(delegate.inputSchema.properties.isolation.enum).toEqual(['current','worktree'])
  expect(delegate.inputSchema.properties).not.toHaveProperty('wait')

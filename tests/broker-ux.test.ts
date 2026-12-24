@@ -314,7 +314,7 @@ test('list_agents returns compact agent metadata and the newest ten visible sett
 
 test('read_worker returns a bounded summary and paginates plain transcript text',async()=>{
  const {b,env}=await setup()
- const {worker_id,dispatch_id}=await callTool('delegate_task',{task:'Inspect',model:'requested-model',effort:'high'},env)
+ const {worker_id,dispatch_id}=await callTool('delegate_task',{name:'Inspect',task:'Inspect',model:'requested-model',effort:'high'},env)
  const text='Start here.\n'+'Result "quoted" 🧪.\n'.repeat(800)+'Final conclusion.'
  b.output(worker_id,dispatch_id,'thought','Checking the inputs.')
  const split=text.indexOf('\n',220)+1

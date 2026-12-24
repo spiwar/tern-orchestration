@@ -235,11 +235,14 @@ function trayDoing(w:TrayWorkerSnapshot){
   if(added)outcome.push({t:`+${added}`,s:'success'})
   if(removed)outcome.push({t:`${added?' ':''}−${removed}`,s:'error'})
  }
- return row(w.id+'.doing','omp.tray.doing',[call,...(outcome.length?[{id:w.id+'.outcome',k:'text',p:{role:'omp.tray.outcome',spans:outcome,wrap:'none'}}]:[])],{gap:'sm',align:'center'})
+ const activity:ViewNode[]=[]
+ if(w.waiting&&w.status!=='failed')activity.push(txt(w.id+'.waiting','orch.tray.question','Question',{wrap:'none',tone:'warning'}))
+ activity.push(call)
+ if(outcome.length)activity.push({id:w.id+'.outcome',k:'text',p:{role:'omp.tray.outcome',spans:outcome,wrap:'none'}})
+ return row(w.id+'.doing','omp.tray.doing',activity,{gap:'sm',align:'center'})
 }
 function card(w:TrayWorkerSnapshot,ref:string,readOnly:boolean){
  const head:ViewNode[]=[providerAvatar(`${w.id}.av`,w.agent,w.name,w.status),trayName(`${w.id}.name`,w.name),trayTime(`${w.id}.time`,w)]
- if(w.waiting)head.push(txt(w.id+'.waiting','omp.tray.name','Question',{wrap:'none'}))
  if(w.toolCount)head.push(row(`${w.id}.tools`,'omp.tray.tools',[txt(`${w.id}.tc`,'',`/${w.toolCount}`),{id:`${w.id}.gear`,k:'icon',p:{name:'gear'}}]))
  const actions=!readOnly&&isLive(w.status)?{menu:[
   {id:`agent.steer=${ref}`,label:'Steer…',danger:false},
@@ -247,7 +250,11 @@ function card(w:TrayWorkerSnapshot,ref:string,readOnly:boolean){
   {id:`tray.kill=${ref}`,label:'Kill',danger:true}
  ]}:undefined
  const c:ViewNode[]=[row(`${w.id}.head`,'omp.tray.head',head),trayDoing(w),row(`${w.id}.meta`,'omp.tray.meta',[txt(`${w.id}.model`,'omp.tray.model',modelLine(w),{wrap:'none'}),txt(`${w.id}.stats`,'omp.tray.stats',w.stats??'',{wrap:'none'})])]
- if(w.status==='failed')c.push(txt(`${w.id}.why`,'omp.tray.why',w.error??'failed'),row(`${w.id}.acts`,'omp.tray.acts',[btn(`${w.id}.result`,'Result',`tray.thread=${w.id}`),...(!readOnly&&w.retryDispatchId?[btn(w.id+'.retry','Retry','tray.retry='+w.id)]:[])]))
+ if(w.status==='failed'){
+  const error=w.error??'failed'
+  c.push(txt(`${w.id}.why`,'omp.tray.why',w.waiting?`Question · ${error}`:error))
+  c.push(row(`${w.id}.acts`,'omp.tray.acts',[btn(`${w.id}.result`,'Result',`tray.thread=${w.id}`),...(!readOnly&&w.retryDispatchId?[btn(w.id+'.retry','Retry','tray.retry='+w.id)]:[])]))
+ }
  return{id:`orch.tray.${w.id}`,k:'col',p:{role:'omp.tray.card',item:'agent',ref,status:w.status,waiting:!!w.waiting,look:true,acted:w.activityAt,actions},c}
 }
 function activeCard(props:{status?:string|null;waiting?:boolean|null}){
@@ -420,9 +427,9 @@ function workerName(w:Pick<TrayWorkerSnapshot,'name'|'agent'>){
  const name=oneLine(w.name)
  return !name||/^w_[a-f0-9]+$/i.test(name)?`${w.agent} worker`:name
 }
-function workerComposer(w:TrayWorkerSnapshot,state:WorkerComposer,readOnly:boolean,media:WorkerImages,cwd?:string):ViewNode{
+function workerComposer(w:TrayWorkerSnapshot,ref:string,state:WorkerComposer,readOnly:boolean,media:WorkerImages,cwd?:string):ViewNode{
  const images=media.drafts.get(w.id)
- const name=workerName(w),live=isLive(w.status),steer=!images?.length&&followupMode(w)==='steer'
+ const live=isLive(w.status),steer=!images?.length&&followupMode(w)==='steer'
  const hint=readOnly?'':w.supportsImages===true?media.notice||'Paste image':w.supportsImages===false?'Images unsupported':''
  const send=steer?'Steer (queue if unavailable)':live?'Queue follow-up':'Send'
  const menu=live?[
@@ -434,7 +441,7 @@ function workerComposer(w:TrayWorkerSnapshot,state:WorkerComposer,readOnly:boole
  const model=[w.agent,modelLine(w)].filter(Boolean).join(' · ')
  return col('orch.worker.composer','omp.editor',[
   row('orch.composer.focus','omp.composer.focus',[
-   txt('orch.composer.agent','omp.composer.agent',name,{wrap:'none'}),
+   txt('orch.composer.agent','omp.composer.agent',ref,{wrap:'none'}),
    txt('orch.worker.status','',[status,usage,hint].filter(Boolean).join(' · '),{tone:'muted',wrap:'none',grow:1}),
    {id:'orch.composer.exit',k:'button',p:{text:'Back to Main',icon:'back',size:'sm',variant:'quiet',role:'omp.composer.exit',composerPart:'exit',actions:{click:'orch.exit_worker'}}},
    ...(!readOnly&&w.supportsImages===true?[
@@ -444,7 +451,7 @@ function workerComposer(w:TrayWorkerSnapshot,state:WorkerComposer,readOnly:boole
   ],{align:'center',gap:'sm'}),
   row('orch.worker.line','omp.composer.line',[{id:workerInputId(w.id),k:'editor',p:{
    ...state.editor,key:'input',maxLines:18,readonly:readOnly,sendable:false,
-   placeholder:readOnly?'Read-only worker view':`${live&&!steer?'Queue a message for':'Message'} ${name}`
+   placeholder:readOnly?'Read-only worker view':`${live&&!steer?'Queue a message for':'Message'} ${ref}`
   }}],{align:'start',gap:'sm',key:'line',composerPart:'fold-row'}),
   row('orch.worker.bar','omp.composer.bar',[
    row('orch.worker.model','omp.composer.model',[
@@ -1318,7 +1325,12 @@ export class TspProxy{
    const worker=byId.get(id),mounted=agent.mounted,hidden=!!this.viewingWorkerId
    const node=worker?inlineAgentNode(displayWorker(worker),mounted?.c?.[1],hidden):mounted&&{...mounted,p:{...mounted.p,hidden}}
    if(!node)continue
-   if(worker)node.c![1].p!.name=this.identity.assign(worker)
+   const inline=node.c![1]
+   const name=this.identity.assign(worker??{id,name:inline.p!.name})
+   if(inline.p!.name!==name){
+    node.c=node.c!.slice()
+    node.c[1]={...inline,p:{...inline.p,name}}
+   }
    let before=agent.toolNodeId
    if(omp){
     const turn=agent.ompTurnId
@@ -2763,6 +2775,9 @@ export class TspProxy{
   }
   return tray
  }
+ private buildWorkerComposer(worker:TrayWorkerSnapshot,readOnly:boolean){
+  return workerComposer(worker,this.identity.assign(worker),this.state(worker.id),readOnly,this.workerImages,this.workerRequest?.cwd)
+ }
  private renderWorkerScreen(worker:TrayWorkerSnapshot){
   let screen=this.screen
   if(screen&&screen.workerId!==worker.id){this.closeWorkerScreen();screen=undefined}
@@ -2773,7 +2788,7 @@ export class TspProxy{
    if(this.peekRef){this.peekRef=null;this.dirty=true}
    this.review.unmount()
    const id=workerScreenPrefix+(++this.screenSerial)
-   const composer=workerComposer(worker,this.state(worker.id),readOnly,this.workerImages,this.workerRequest?.cwd)
+   const composer=this.buildWorkerComposer(worker,readOnly)
    const tray=this.screenTray(null)
    const todo=workerHudNode(this.effectiveWorkerPlan(this.pendingView))
    screen=this.screen={id,workerId:worker.id,sequence:0,acked:0,composer,tray,chat:[],peek:null,fleet:new FleetChrome(this.events,()=>{if(this.screen){this.screen.dirty=true;this.flushWorkerChat()}}),dirty:false,draftDirty:false,todo}
@@ -2785,7 +2800,7 @@ export class TspProxy{
     ['add','dock',id,null,col('dock','',[row('orch.hud.activity','omp.hud.activity',todo?[todo]:[]),tray,composer])],
     ['add','layer',id,null,col('layer','',[])],['focus',workerInputId(worker.id)])
   }else if(screen.dirty){
-   const composer=workerComposer(worker,this.state(worker.id),readOnly,this.workerImages,this.workerRequest?.cwd)
+   const composer=this.buildWorkerComposer(worker,readOnly)
    updateView(ops,screen.composer,composer)
    screen.composer=composer
    const tray=this.screenTray(screen.peek)
@@ -2855,7 +2870,7 @@ export class TspProxy{
   if(!this.workerRequest)return
   const worker=this.events.workers().find(w=>w.id===this.workerRequest?.id)
   if(!worker)return
-  const ops:any[]=[],composer=workerComposer(worker,this.state(worker.id),this.events.readOnly?.()??false,this.workerImages,this.workerRequest.cwd)
+  const ops:any[]=[],composer=this.buildWorkerComposer(worker,this.events.readOnly?.()??false)
   if(this.viewingWorkerId!==worker.id||!this.workerComposer){
    if(this.workerComposer){
     this.clearWorkerChat(ops)

@@ -7,6 +7,7 @@ import {delimiter,join,resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {encodePng,pasteReply} from '../src/composer-media-drop'
 import {SessionIdentityTracker} from '../src/session-identity'
+import {InspectorIdentity} from '../src/inspector-identity'
 import {TraySession} from '../src/tray-session'
 import type {CoordinatorBinding,NativeAgent,TrayWorkerSnapshot,WorkerView} from '../src/types'
 import {widgetNode,type WidgetSpec} from '../src/widget-nodes'
@@ -357,7 +358,6 @@ const tspFrameBody=(frames:string)=>JSON.parse(frames.split('\x1b\\').filter(Boo
  .map(frame=>frame.replace(/^\x1b_tsp;f;(?:c=[^;]+;(?:m=1;)?)?/,'')).join(''))
 const composerMount=['add','dock.composer','dock',null,{id:'dock.composer',c:[{id:'dock.composer.line'},{id:'dock.composer.bar'}]}]
 const workerId='w_0123456789abcdef'
-const workerRef=(id:string)=>trayNode([w(id,'running')]).c[0].p.ref as string
 const delegation=(id:string,c:any[]=[],k='tool')=>({id,k,p:{title:'call_mcp_tool',target:'ServerName="tern-orchestration", ToolName="delegate_task"'},c})
 const resultNode=(id:string,text:string)=>({id,k:'md',p:{text}})
 const ompSurface='s:9'
@@ -534,12 +534,12 @@ function ompTray(workers:TrayWorkerSnapshot[]){
 }
 
 test('native omp represents all 87 settled workers in 48 cards plus Done on every tray and dock remount with one credit',()=>{
- const {p,injected,workers}=setup(Array.from({length:85},(_,i)=>({...w(`w_${i}`,i<71?'done':'stopped'),createdAt:i+1,activityAt:100-i})))
+ const {p,injected,workers}=setup(Array.from({length:85},(_,i)=>({...w(`w_${i}`,i<71?'done':'stopped'),name:'Task '+i,createdAt:i+1,activityAt:100-i})))
  const ui=wireTree(),tray='dock/3~1'
  const native=['native-a','native-b'].map(id=>nativeCardNode(id,'done'))
  const mount=['add',tray,'dock',ompComposer,{id:tray,k:'col',p:{role:'omp.tray',hidden:false,quiet:true},c:native}]
  const dock=[...ompMount.slice(1,3),mount,ompMount[4]]
- const expected=[...native.map(n=>[n.p.ref,n.p.status]),...workers.slice(-46).map(w=>[workerRef(w.id),w.status])].sort()
+ const expected=[...native.map(n=>[n.p.ref,n.p.status]),...workers.slice(-46).map(w=>[w.name,w.status])].sort()
  const present=(frame:string)=>{
   const {s,ops}=tspFrameBody(frame)
   ui.apply(ops)
@@ -612,7 +612,7 @@ test('native activity and same-frame replacement keep history grouped until quie
  expect(p.input(ompAction('tray.peek=done'))).toHaveLength(0);flush()
  expect(ui.props(tray)?.peek).toBe('done')
  expect(ui.props('orch.tray.peek')?.ref).toBe('done')
- expect(ui.doneRows().sort()).toEqual(['w_new','w_old'].map(workerRef).sort())
+ expect(ui.doneRows().sort()).toEqual(['Worker','Worker-2'])
  send([['set','native',{status:'done'}],['set',tray,{quiet:true}]])
  expect(ui.props(tray)).toMatchObject({quiet:true,peek:null})
  expect(ui.children(tray)?.slice().sort()).toEqual(['native',...quiet])
@@ -637,10 +637,10 @@ test('native omp shares tray visibility, card order, peek and focus with externa
  for(const action of ['tray.peek','tray.open']){
   expect(p.input(ompAction('tray.peek='+workerId,externalCard))).toHaveLength(0);flush()
   expect(ui.children(nativeTray)).toEqual([nativeCard,externalCard,externalPeek,nativePeek])
-  expect(ui.props(nativeTray)?.peek).toBe(workerRef(workerId))
+  expect(ui.props(nativeTray)?.peek).toBe('Worker')
   expect(ui.props(nativePeek)?.hidden).toBe(true)
   expect(send([['set',nativePeek,{hidden:false}],['set',nativeTray,{peek:'native-ref'}]]))
-   .toEqual([['set',nativePeek,{hidden:true}],['set',nativeTray,{peek:workerRef(workerId)}]])
+   .toEqual([['set',nativePeek,{hidden:true}],['set',nativeTray,{peek:'Worker'}]])
   const nativeAction=ompAction(action+'=native-ref',nativeCard)
   expect(Buffer.from(p.input(nativeAction))).toEqual(nativeAction);flush()
   expect(p.peekRef).toBeNull()
@@ -751,7 +751,7 @@ test('a native Done card takes over standalone Done and shares its peek with ext
  }]])
  expect(ui.children('native')).toEqual(['orch.tray.w_live','native.done','native.peek'])
  expect(ui.children('native.peek')).toEqual(['native.list'])
- expect(ui.children('native.list')?.map(id=>ui.props(id)?.ref??ui.props(id)?.text)).toEqual(['sub',workerRef('w_one'),workerRef('w_two'),'+2 earlier'])
+ expect(ui.children('native.list')?.map(id=>ui.props(id)?.ref??ui.props(id)?.text)).toEqual(['sub','Worker','Worker-2','+2 earlier'])
  send(4,[['set','native.done',{count:4}]])
  expect(ui.props('native.done')?.count).toBe(6)
  expect(p.input(event('native','tray.open'))).toHaveLength(0)
@@ -787,13 +787,13 @@ test('a suppressed native Done peek regains external rows when the peeked worker
  const {p,ui,tray,workers,flush}=mountDone(1)
  p.input(ompAction('tray.peek=w_live','orch.tray.w_live'));flush()
  expect(ui.props('peek')?.hidden).toBe(true)
- expect(ui.props(tray)?.peek).toBe(workerRef('w_live'))
+ expect(ui.props(tray)?.peek).toBe('Worker-3')
  workers[2].status='done'
  p.workersUpdated();flush()
  expect(ui.props(tray)?.peek).toBe('done')
  expect(ui.props('peek')?.hidden).toBe(false)
  expect(ui.props('done')?.count).toBe(4)
- expect(ui.doneRows().sort()).toEqual(['sub0',...['w_live','w_one','w_two'].map(workerRef)].sort())
+ expect(ui.doneRows().sort()).toEqual(['Worker','Worker-2','Worker-3','sub0'])
 })
 
 test('legacy Done labels without a count preserve native history beyond the six visible rows',()=>{
@@ -803,7 +803,7 @@ test('legacy Done labels without a count preserve native history beyond the six 
  expect(ui.props('header.name')?.text).toBe('11 done')
  expect(ui.props('more')?.text).toBe('+3 earlier')
  expect(ui.children('peek')).toEqual(['header','list'])
- expect(ui.children('list')?.map(id=>ui.props(id)?.ref??id)).toEqual(['sub0','sub1','sub2','sub3','sub4','sub5',workerRef('w_one'),workerRef('w_two'),'more'])
+ expect(ui.children('list')?.map(id=>ui.props(id)?.ref??id)).toEqual(['sub0','sub1','sub2','sub3','sub4','sub5','Worker','Worker-2','more'])
 })
 
 test('native and external Done details share a 50-row limit without truncating the count',()=>{
@@ -811,7 +811,7 @@ test('native and external Done details share a 50-row limit without truncating t
  expect(ui.props('done')?.count).toBe(51)
  const rows=ui.doneRows()
  expect(rows).toHaveLength(50)
- const external=['w_one','w_two'].map(workerRef)
+ const external=['Worker','Worker-2']
  expect(rows.filter(ref=>external.includes(ref as string))).toHaveLength(1)
  send([['set','done',{count:50}],['add','item49','list',null,doneItem(49)]])
  expect(ui.props('done')?.count).toBe(52)
@@ -822,7 +822,7 @@ test('native and external Done details share a 50-row limit without truncating t
 test('shared Done follows native list replacement, appended rows and quiet transitions',()=>{
  const {p,ui,workers,send,flush,tray}=mountDone(1)
  const refs=()=>ui.children('list')?.map(id=>ui.props(id)?.ref)
- const [one,two,live]=workers.map(w=>workerRef(w.id))
+ const [one,two,live]=['Worker','Worker-2','Worker-3']
  send([['del','list'],['add','list','peek',null,{id:'list',k:'col',p:{role:'omp.tray.done'},c:[doneItem(2)]}]])
  expect(refs()).toEqual(['sub2',one,two])
  send([['add','item3','list',null,doneItem(3)],['set','done',{count:2}]])
@@ -857,7 +857,7 @@ test('worker screens insert shared Done rows before the native earlier marker',a
  const ui=wireTree()
  for(const frame of injected)if(tspFrameBody(frame).sf.startsWith('orch.worker.screen.'))ui.apply(frameOps(frame))
  expect(ui.children('peek')).toEqual(['list'])
- expect(ui.children('list')?.map(id=>ui.props(id)?.ref??ui.props(id)?.text)).toEqual(['sub0',workerRef('w_one'),'+3 earlier'])
+ expect(ui.children('list')?.map(id=>ui.props(id)?.ref??ui.props(id)?.text)).toEqual(['sub0','Worker-2','+3 earlier'])
 })
 
 test.each(['stop','kill'])('tray.batch.%s partitions and deduplicates selections before single-worker routing',action=>{
@@ -1009,7 +1009,7 @@ test('native omp worker chat keeps edits, paste, undo, send and Escape local and
  const composer=opened.find(op=>op[0]==='add'&&op[1]==='orch.worker.composer')!
  expect(composer.slice(2,4)).toEqual([ompComposer,null])
  expect(composer[4].p).toMatchObject({role:'omp.editor',composerPart:'composer',markdown:true})
- expect(composer[4].c[0].c[0].p.text).toBe('codex worker')
+ expect(composer[4].c[0].c[0].p.text).toBe('Worker')
  const input=composer[4].c[1].c[0].id
  for(const node of [ompEditor,ompLine,ompBar,'main/3'])expect(opened).toContainEqual(['set',node,{hidden:true}])
  expect(ompOps(p,2,[['focus',ompInput],['set',ompLine,{hidden:false}]])).toEqual([
@@ -1867,6 +1867,27 @@ test('a matching tool from a previous dispatch cannot supply the current tray ou
  const doing=card.c.find((node:any)=>node.p.role==='omp.tray.doing')
  expect(doing.c.map((node:any)=>node.p.role)).toEqual(['omp.tray.call'])
 })
+test('waiting tray cards keep a single worker name and show Question outside the header',()=>{
+ const worker={...w(workerId,'running'),name:'Review'}
+ const [card]=trayNode([{...worker,waiting:true}]).c
+ const ui=wireTree()
+ ui.apply([['add',card.id,'tray',null,card]])
+ expect(card.p.waiting).toBe(true)
+ expect([...ui.nodes.values()].filter(n=>n.props.role==='omp.tray.name').map(n=>n.props.text)).toEqual(['Review'])
+ expect(card.c[0]).toEqual(trayNode([worker]).c[0].c[0])
+ expect(ui.children(worker.id+'.doing')?.[0]).toBe(worker.id+'.waiting')
+ expect(ui.props(worker.id+'.waiting')?.text).toBe('Question')
+})
+
+test('failed waiting cards show Question before the error on the visible failure line',()=>{
+ const [card]=trayNode([{...w(workerId,'failed'),name:'Review',waiting:true,error:'Worker exited'}]).c
+ const ui=wireTree()
+ ui.apply([['add',card.id,'tray',null,card]])
+ expect(ui.props(workerId+'.why')).toMatchObject({role:'omp.tray.why',text:'Question · Worker exited'})
+ expect(ui.nodes.has(workerId+'.waiting')).toBe(false)
+ expect([...ui.nodes.values()].filter(n=>n.props.role==='omp.tray.name').map(n=>n.props.text)).toEqual(['Review'])
+})
+
 test('tray cards expose native metadata, tool spans, and failed-worker actions',()=>{
  const running={...w('running','running'),name:'Tern\nIntegration',doing:'Read tsp-proxy.ts',stats:'8% · 2048 tok · $0.12',activityAt:1711111180000}
  const done={...w('w_done','done'),doing:undefined,summary:'Reviewed the code'}
@@ -3020,7 +3041,7 @@ test('Escape interrupts active workers, clears a settled draft, then returns to 
 })
 
 test('native steer, editor edit and send events target the opened worker while system events still pass through',()=>{
- const{p,injected,sent}=setup([w('a','running')])
+ const{p,injected,sent}=setup([{...w('a','running'),name:'Audit'}])
  acpOps(p,1,[composerMount])
  const steer=oscEvent({ev:'action',id:'dock.agent',act:'agent.steer',item:'agent',value:'a'})
  expect(p.input(steer.subarray(0,5))).toHaveLength(0)
@@ -3871,11 +3892,11 @@ test('ACP and orchestration share one active Done group and the newest 48 quiet 
  const cards=Array.from({length:48},(_,i)=>providerCard('sub'+i,'done'))
  ui.apply(acpOps(p,1,[...providerMount(cards),['set','acp.tray',{quiet:true}]]));flush()
  const refs=()=>ui.children('acp.tray')?.filter(id=>ui.props(id)?.role==='omp.tray.card').map(id=>ui.props(id)?.ref).sort()
- expect(refs()).toEqual(['done',workerRef('w_new')].sort())
+ expect(refs()).toEqual(['Worker-2','done'])
  expect(ui.props('orch.tray.done')?.count).toBe(49)
  workers[1].status='done'
  p.workersUpdated();flush()
- expect(refs()).toEqual(['done',workerRef('w_new'),...cards.slice(1).map(c=>c.p.ref)].sort())
+ expect(refs()).toEqual(['Worker-2','done',...cards.slice(1).map(c=>c.p.ref)].sort())
  expect(ui.props('orch.tray.done')?.count).toBe(2)
 })
 
@@ -4439,6 +4460,33 @@ test('worker-chat hide and restore preserve anchored widgets and mount deferred 
  }
 })
 
+test('Inspector uses clean names and only suffixes duplicate external refs',()=>{
+ const identity=new InspectorIdentity()
+ const a={...w('w_a','running'),name:'Review'}
+ const b={...a,id:'w_b'}
+ expect(identity.assign(a)).toBe('Review')
+ expect(identity.assign(b)).toBe('Review-2')
+ expect(identity.assign(a)).toBe('Review')
+ expect(identity.worker('Review-2')).toBe(b.id)
+})
+
+test('Inspector trims long names without splitting a surrogate pair',()=>{
+ const identity=new InspectorIdentity()
+ const prefix='A'.repeat(47)
+ expect(identity.assign({...w('w_a','running'),name:prefix+'💡'})).toBe(prefix)
+ expect(identity.assign({...w('w_b','running'),name:prefix+'BC'})).toBe(prefix+'B')
+})
+
+test.each(['before','after'])('Inspector protects native names reserved %s assigning the external worker',order=>{
+ const identity=new InspectorIdentity()
+ const worker={...w(workerId,'running'),name:'Build'}
+ if(order==='after')expect(identity.assign(worker)).toBe('Build')
+ expect(identity.reserve('Build>child')).toBe(order==='after')
+ expect(identity.worker('Build')).toBeUndefined()
+ expect(identity.assign(worker)).toBe('Build-2')
+ expect(identity.worker('Build-2')).toBe(worker.id)
+})
+
 test('Inspector keeps flat distinct worker refs through reordered snapshots, native collisions, peek and Done',()=>{
  const a={...w('w_123456789001','running'),name:'Audit.UI > A=B'}
  const b={...w('w_123456789002','running'),name:a.name}
@@ -4454,7 +4502,7 @@ test('Inspector keeps flat distinct worker refs through reordered snapshots, nat
   expect(ref).not.toContain(workers[i].id)
   expect(ui.props('orch.agent.'+workers[i].id)?.name).toBe(ref)
  }
- expect(original[0]).toContain('Audit')
+ expect(original).toEqual(['Audit UI A B','Audit UI A B-2','done-2','Worker'])
  expect(ui.props(a.id+'.name')?.text).toBe(a.name)
  expect(ui.props(workerId+'.name')?.text).not.toBe(workerId)
  workers.reverse();p.workersUpdated();flush()
@@ -4462,9 +4510,12 @@ test('Inspector keeps flat distinct worker refs through reordered snapshots, nat
  send([['add','owned',tray,null,nativeCardNode('owned','running')],['set','owned',{ref:original[0]}],
   ['add','nested','main',null,{id:'nested',k:'agent',p:{name:original[1]+'>child'}}]])
  const ref=ui.props('orch.tray.'+a.id)?.ref
- expect(ref).not.toBe(original[0])
- expect(ui.props('orch.agent.'+a.id)?.name).toBe(ref)
- expect(ui.props('orch.agent.'+b.id)?.name).not.toBe(original[1])
+ expect(refs().slice(-2).sort()).toEqual(['Audit UI A B-3','Audit UI A B-4'])
+ for(const worker of [a,b]){
+  const card=ui.props('orch.tray.'+worker.id)!
+  expect(ui.props('orch.agent.'+worker.id)?.name).toBe(card.ref)
+  expect(card.actions).toMatchObject({menu:['agent.steer','tray.stop','tray.kill'].map(action=>({id:action+'='+card.ref}))})
+ }
  const action=(act:string,value:unknown)=>ompEvent({ev:'action',id:tray,act,value})
  const native=action('tray.open',original[0])
  expect(p.input(native)).toEqual(native)
@@ -4477,6 +4528,46 @@ test('Inspector keeps flat distinct worker refs through reordered snapshots, nat
  expect(ui.doneRows()).toEqual([ref])
  expect(p.input(action('tray.open',ref))).toHaveLength(0);flush()
  expect(ui.nodes.has('orch.worker.input.'+a.id)).toBe(true)
+})
+
+test('a dismissed inline worker yields its Workplane name to a later native agent',()=>{
+ const {p,ui,workers,send,flush}=ompTray([{...w(workerId,'running'),name:'Review'}])
+ const inline='orch.agent.'+workerId
+ send(ompMount)
+ p.workersUpdated();flush()
+ expect(ui.props(inline)?.name).toBe('Review')
+ workers.length=0
+ p.workersUpdated();flush()
+ expect(ui.props('orch.tray.'+workerId)).toBeUndefined()
+ expect(ui.props(inline)?.name).toBe('Review')
+ send([['add','native','main',null,{id:'native',k:'agent',p:{name:'Review'}}]])
+ expect(ui.props('native')?.name).toBe('Review')
+ expect(ui.props(inline)?.name).toBe('Review-2')
+})
+
+test.each(['dock','screen'])('phone Kill targets the duplicate worker shown by the %s composer',async mode=>{
+ const first={...w('w_first','running'),name:'Review'}
+ const second={...first,id:'w_second'}
+ const {p,injected,actions}=setup([first,second])
+ if(mode==='screen')p.input(inlineHello)
+ ompOpen(p)
+ const ui=wireTree(),tray='dock/3~1'
+ ui.apply(ompOps(p,1,ompMount))
+ expect(ui.props('orch.tray.'+first.id)?.ref).toBe('Review')
+ expect(ui.props('orch.tray.'+second.id)?.ref).toBe('Review-2')
+ injected.length=0
+ await p.openWorkerChat(second.id)
+ const frames=injected.map(tspFrameBody)
+ for(const frame of frames)ui.apply(frame.ops)
+ const agent=ui.props('orch.composer.agent')!
+ expect(agent.role).toBe('omp.composer.agent')
+ const sf=frames[0].sf
+ if(mode==='screen')expect(sf).toStartWith('orch.worker.screen.')
+ else expect(sf).toBe(ompSurface)
+ expect(p.input(oscEvent({sf,ev:'action',id:mode==='screen'?'orch.tray':tray,act:'tray.kill',value:agent.text}))).toHaveLength(0)
+ expect(actions).toEqual([['tray.kill',second.id]])
+ expect(agent.text).toBe('Review-2')
+ expect(ui.props('orch.worker.input.'+second.id)?.placeholder).toBe('Message Review-2')
 })
 
 test('Workplane focus targets the native editor, opens current aliases and ignores removed workers',()=>{

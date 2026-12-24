@@ -1,10 +1,11 @@
-import {afterEach,test,expect} from 'bun:test'
+import {afterEach,test,expect,spyOn} from 'bun:test'
 import {existsSync,mkdtempSync,readFileSync,rmSync,utimesSync,writeFileSync} from 'node:fs';import {tmpdir} from 'node:os';import {join} from 'node:path'
 import {once} from 'node:events';import {createServer,type AddressInfo} from 'node:net'
 import {Broker,type RuntimeLike} from '../src/broker'
 import {BrokerAlreadyRunningError,brokerHealth,ensureBroker,stopBroker} from '../src/broker-lock'
 import type {RuntimeStartOptions} from '../src/acp-runtime'
 import {Store} from '../src/db'
+import {generateWorkerName,sanitizeWorkerName} from '../src/worker-name'
 import type {CoordinatorBinding} from '../src/types'
 import {cleanEnv} from './helpers/clean-env'
 
@@ -32,6 +33,74 @@ async function capturingBroker(options:Map<string,CapturedOptions>,opts:{idleRun
  broker=new Broker({dataDir:dir,quietGraceMs:5,...opts,runtimeFactory:(w,_,o)=>{options.set(w.id,o);return{async start(){},async stop(){}}}})
  return broker.start()
 }
+
+test('worker names preserve identifiers and turn prose into PascalCase',()=>{
+ for(const name of ['ClipAudit','fix-media-drop','test_42'])expect(sanitizeWorkerName(name)).toBe(name)
+ expect(sanitizeWorkerName(' audit plugin apis ')).toBe('AuditPluginApis')
+ expect(sanitizeWorkerName('review: docs/ui!')).toBe('ReviewDocsUi')
+ expect(sanitizeWorkerName('123')).toBe('Agent123')
+ expect(sanitizeWorkerName('x'.repeat(60))).toBe('x'.repeat(48))
+ expect(sanitizeWorkerName('1'.repeat(60))).toBe('Agent'+'1'.repeat(43))
+})
+
+test('worker names require an alphanumeric character within the 48-character limit',()=>{
+ for(const name of ['--','__','_-','_'.repeat(48)+'a'])expect(sanitizeWorkerName(name)).toBeUndefined()
+ expect(sanitizeWorkerName('_-a')).toBe('_-a')
+})
+
+test('generated worker names use every pair before adding a suffix',()=>{
+ const workers:{name:string}[]=[]
+ for(let i=0;i<65;i++){
+  const name=generateWorkerName(workers)
+  expect(name).toMatch(i<64?/^[A-Z][a-z]+[A-Z][a-z]+$/:/^[A-Z][a-z]+[A-Z][a-z]+-2$/)
+  expect(workers.some(worker=>worker.name===name.toLowerCase())).toBe(false)
+  workers.push({name:name.toLowerCase()})
+ }
+})
+
+test('delegation avoids case-insensitive name collisions only within the same coordinator',async()=>{
+ const b=await capturingBroker(new Map())
+ const attach=(pane:string)=>b.attachCoordinator({pane,windowKey:'win',provider:'codex',connection:crypto.randomUUID(),sessionId:pane})
+ const a=attach('a'),other=attach('b')
+ const delegate=async(binding:CoordinatorBinding,name?:string)=>{
+  const receipt=await b.delegate({task:'Do not use this task as a name',name},binding)
+  return b.store.worker(receipt.worker_id)!.name
+ }
+ const random=spyOn(Math,'random').mockReturnValue(0)
+ try{
+  const first=await delegate(other)
+  expect(first).toMatch(/^[A-Z][a-z]+[A-Z][a-z]+$/)
+  expect(await delegate(a,first.toLowerCase())).toBe(first.toLowerCase())
+  const second=await delegate(a,'?!')
+  expect(second).toMatch(/^[A-Z][a-z]+[A-Z][a-z]+$/)
+  expect(second).not.toBe(first)
+  expect(await delegate(a)).not.toBe(second)
+  expect(await delegate(other)).toBe(second)
+ }finally{random.mockRestore()}
+})
+
+test('generated names respect legacy pane and window scope and avoid live native agents',async()=>{
+ const b=await capturingBroker(new Map())
+ const owner=b.attachCoordinator({pane:'omp',windowKey:'win',provider:'omp',connection:crypto.randomUUID(),sessionId:'session'})
+ const legacy=async(pane:string,window_key:string)=>{
+  const receipt=await b.delegate({task:'Legacy',pane,window_key})
+  return b.store.worker(receipt.worker_id)!.name
+ }
+ const random=spyOn(Math,'random').mockReturnValue(0)
+ try{
+  const first=await legacy('p','win')
+  expect(await legacy('p','other')).toBe(first)
+  expect(await legacy('other','win')).toBe(first)
+  expect(await legacy('p','win')).not.toBe(first)
+  const published=await b.fetch(new Request(b.url+'/api/panes/omp/native-agents',{
+   method:'POST',headers:{authorization:`Bearer ${b.token}`,'x-tern-pane':owner.pane,'x-tern-connection':owner.connection,'x-tern-generation':String(owner.generation)},
+   body:JSON.stringify({agents:[{id:'native',name:first,status:'running'}]}),
+  }))
+  expect(published.status).toBe(200)
+  const receipt=await b.delegate({task:'External'},owner)
+  expect(b.store.worker(receipt.worker_id)!.name).not.toBe(first)
+ }finally{random.mockRestore()}
+})
 
 test('report_done fences dispatch, settles correctly, and wake stays compact',async()=>{
  const b=await setup();const r=await b.delegate({task:'report',pane:'p',window_key:'p'}) as any

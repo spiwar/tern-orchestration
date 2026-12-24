@@ -198,6 +198,8 @@ test('native tools, receipts, wake acknowledgement, and widget work with a live 
  expect(agents.details.available_agents).toMatchObject([{id:'codex'}])
 
  const tool=mock.tools.get('delegate_task')
+ expect(tool.parameters.properties.name.description).toBe(toolsFor('coordinator').find(tool=>tool.name==='delegate_task')!.inputSchema.properties.name.description)
+ expect(tool.renderCall({task:'Review changes'}).render(100)).toEqual(['Worker · auto · default model · delegating'])
  expect(tool.parameters.properties).not.toHaveProperty('wait')
  expect(tool.parameters.properties).not.toHaveProperty('timeout_ms')
  expect(tool.parameters.properties).not.toHaveProperty('mode')

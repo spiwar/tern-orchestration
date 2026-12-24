@@ -239,7 +239,7 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
  })
 
  register('delegate_task','Delegate task','Delegate asynchronously to an external Tern ACP agent and return immediately so the user can keep chatting. Completions wake this chat automatically. Prefer native subagents when available, unless the user asks for a specific external agent or provider, a model not offered natively, or Tern orchestration.',object({
-  task,name:optional(text('Short worker name')),agent:optional(text('Tern ACP agent ID')),
+  task,name:optional(text('Short CamelCase worker name (<=32 characters). Auto-generated if omitted.')),agent:optional(text('Tern ACP agent ID')),
   model:optional(text('Model advertised by list_agents')),effort:optional(text('Reasoning effort advertised by list_agents')),
   isolation:optional(choice(['current','worktree'],'Run in the current directory or an isolated git worktree.')),
   client_request_id:optional(text('Idempotency key for safe retries')),
@@ -249,7 +249,7 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
   return {...result,next:'End your turn so the user can keep chatting. Completion will wake this chat automatically.'}
  },{
   renderCall:(args:Record<string,any>={})=>component(workerLabel({
-   name:oneLine(args.name??args.task??'Worker',24),agent:args.agent??'auto',model:args.model,status:'delegating',
+   name:oneLine(args.name??'Worker',48),agent:args.agent??'auto',model:args.model,status:'delegating',
   })),
   renderResult:(result:{details?:{worker_id?:string;worker?:Worker};content?:{text?:string}[]})=>{
    const {worker_id,worker}=result.details??{}

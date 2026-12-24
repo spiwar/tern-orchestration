@@ -13,6 +13,7 @@ import type {WorkerUsage} from './worker-output'
 import {lineageRoute} from './session-lineage'
 import {planPermission,type PlanDecision} from './plan-review'
 import {validateImages} from './worker-images'
+import {generateWorkerName,sanitizeWorkerName} from './worker-name'
 import type {AgentCatalogEntry,Compaction,CoordinatorBinding,DelegateInput,DispatchRecord,FollowUpMode,HandoffInput,HandoffTurn,NormalizedPermissionMode,PeerSession,PendingSteer,PermissionMode,QuestionRecord,ReportDoneInput,ToolEvent,ToolUpdate,TranscriptEntry,TrayWorkerSnapshot,WakeRecord,WorkerImage,WorkerOutcome,WorkerRecord,WorkerView} from './types'
 import {normalizePermissionMode,now,rid} from './types'
 import {fileURLToPath} from 'node:url'
@@ -49,7 +50,6 @@ type Settlement={worker:WorkerRecord;questions:QuestionRecord[];retracted:WakeRo
 class RequestError extends Error{constructor(message:string,readonly status:number){super(message)}}
 function json(x:any,init:ResponseInit={}){return new Response(JSON.stringify(x),{...init,headers:{'content-type':'application/json',...(init.headers||{})}})}
 async function body(req:Request){try{return await req.json()}catch{return{}}}
-function shortName(task:string,explicit?:string){return(explicit??task).replace(/[\r\n]+/g,' ').replace(/\s+/g,' ').trim().slice(0,24)||'worker'}
 function nativeText(value:string,limit:number){
  return value.slice(0,limit).replace(/[\uD800-\uDFFF]/gu,'')
 }
@@ -944,7 +944,8 @@ export class Broker implements RuntimeHooks{
   const paneMode=binding?this.paneModes.get(pane)??this.coordinators.modeOf(binding.id):!this.coordinators.current(pane)?this.paneModes.get(pane):undefined
   const mode=(override===requestedOverride?override:undefined)??normalizePermissionMode(input.mode)??paneMode??'ask'
   const receipt=this.store.db.transaction(()=>{
-   const w=this.store.createWorker({id:workerId,name:shortName(input.task,input.name),windowKey,task:input.task,pane,cwd,agent,model,effort:input.effort,mode,status:'queued',worktreePath,worktreeBranch,coordinatorId:binding?.id})
+   const name=sanitizeWorkerName(input.name)??generateWorkerName(this.workerNames(pane,windowKey,binding))
+   const w=this.store.createWorker({id:workerId,name,windowKey,task:input.task,pane,cwd,agent,model,effort:input.effort,mode,status:'queued',worktreePath,worktreeBranch,coordinatorId:binding?.id})
    const d=this.store.createDispatch({workerId:w.id,task:input.task,clientRequestId:input.client_request_id,token:this.nextDispatchToken(w.id)})
    const receipt={worker_id:w.id,dispatch_id:d.id,status:'running' as const}
    if(key)this.store.putIdempotent(key,receipt)
@@ -952,6 +953,13 @@ export class Broker implements RuntimeHooks{
   }).immediate()
   this.startRuntime(receipt.worker_id,receipt.dispatch_id)
   return receipt
+ }
+ private workerNames(pane:string,windowKey:string,binding?:CoordinatorBinding){
+  const workers=binding
+   ?this.store.db.query<{name:string},[string]>('SELECT name FROM workers WHERE coordinatorId=?').all(binding.id)
+   :this.store.db.query<{name:string},[string,string]>('SELECT name FROM workers WHERE coordinatorId IS NULL AND pane=? AND windowKey=?').all(pane,windowKey)
+  if(binding)workers.push(...(this.nativeAgentsFor(pane)??[]))
+  return workers
  }
  private nextDispatchToken(workerId:string){
   let token=this.runtimes.has(workerId)?this.dispatchTokens.get(workerId):undefined
