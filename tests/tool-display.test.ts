@@ -251,7 +251,7 @@ test('worker chat separates raw shell labels, command targets and tool summaries
 })
 
 test('summary-only labels have no copy command or tape command',()=>{
- for(const label of ['Run tests','Run project checks','Execute tests','CI/CD checks','Run pytest for modified files','Run git diff for review',
+ for(const label of ['Run tests','Run project checks','Execute tests','CI/CD','CI/CD checks','qa/release','Build\\Deploy','Run pytest for modified files','Run git diff for review',
   'PowerShell checks','Ran pytest for modified files','Bash checks','Shell diagnostics','Terminal setup','Ran git status for review']){
   expect(normalizeToolHead(label)).toMatchObject({title:label})
   expect(normalizeToolHead(label).command).toBeUndefined()
@@ -333,27 +333,38 @@ test('PowerShell display handles long multiline bodies and clipped closing quote
 })
 
 test('a literal ls command without a kind differs from a list tool with a path',()=>{
- const [shell,list]=workerTools([{label:'ls src',output:'a.ts'},{label:'List files src'}])
+ const [shell,list,summary]=workerTools([{label:'ls src',output:'a.ts'},{label:'List files src'},{label:'ls src',kind:'execute'}])
  const expected={title:'List',target:'ls src',targetKind:'command',command:'ls src',access:'execute'}
  expect(shell.p).toMatchObject(expected)
  expect(shell.c?.[0].k).toBe('ansi')
  expect(normalizeToolHead('ls src')).toMatchObject(expected)
  expect(list.p).toMatchObject({title:'List',target:'src',targetKind:'path',access:'read'})
  expect(list.p?.command).toBeUndefined()
+ expect(summary.p?.command).toBeUndefined()
 })
 
-test('relative executables keep copyable commands and terminal output even with two path segments',()=>{
+test('slash labels only get a copy command when the executable is supplied',()=>{
+ for(const label of ['CI/CD','CI/CD checks']){
+  const [summary,actual]=workerTools([{label,kind:'execute'},{label,kind:'execute',target:'bun test'}])
+  expect(summary.p?.command).toBeUndefined()
+  expect(actual.p).toMatchObject({title:label,intent:label,command:'bun test',targetKind:'command'})
+ }
  for(const label of ['bin/test','foo/bar','scripts/build']){
   expect(mcpCall(label)).toBeUndefined()
-  for(const target of [undefined,label,label+' --check']){
+  const [summary]=workerTools([{label,kind:'execute',output:'ok'}])
+  expect(summary.p?.command).toBeUndefined()
+  expect(summary.p?.target).toBeUndefined()
+  expect(summary.c?.[0].k).toBe('ansi')
+  for(const target of [label,label+' --check']){
    const [node]=workerTools([{label,kind:'execute',target,output:'ok'}])
-   expect(node.p).toMatchObject({name:'bash',command:target??label,targetKind:'command',access:'execute'})
+   expect(node.p).toMatchObject({name:'bash',command:target,targetKind:'command',access:'execute'})
+   expect(node.p?.intent).toBeUndefined()
    expect(node.c?.[0].k).toBe('ansi')
   }
  }
  const title='my-tools/run'
  expect(normalizeToolProps({title,command:title})).toMatchObject({name:'bash',command:title,access:'execute'})
- expect(normalizeToolProps({title,targetKind:'command'})).toMatchObject({name:'bash',command:title,access:'execute'})
+ expect(normalizeToolProps({title,targetKind:'command'}).command).toBeUndefined()
  expect(normalizeToolHead(title,title,'command')).toMatchObject({name:'bash',command:title,access:'execute'})
  for(const target of [title,title+' --check','pwsh -c "git status"']){
   const [node]=workerTools([{label:title,kind:'execute',target,output:'ok'}])

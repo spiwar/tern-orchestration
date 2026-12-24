@@ -381,6 +381,54 @@ test('worker targets preserve quoted spaces, newlines and closing quotes in long
  }finally{await runtime.stop()}
 })
 
+test('updates without a kind retain the full multiline target of an execute tool',async()=>{
+ const {runtime,start,tools}=protocolRuntime()
+ const store=new Store()
+ const command=`pwsh.exe -Command "Write-Output 'two  spaces'\n  Write-Output '${'x'.repeat(4995)}'"`
+ try{
+  expect(command).toHaveLength(5059)
+  await start([
+   {sessionUpdate:'tool_call',toolCallId:'run',kind:'execute',target:command},
+   {sessionUpdate:'tool_call_update',toolCallId:'run',target:command,status:'completed'},
+   {sessionUpdate:'tool_call_update',toolCallId:'run',target:command},
+  ])
+  expect(tools[1].target).toBe(command)
+  expect(tools[2].target).toBe(command)
+  for(const tool of tools)store.upsertTool(tool)
+  expect(store.tools(runtime.worker.id)[0]).toMatchObject({kind:'execute',target:command,state:'ok'})
+  const flattened=command.replace(/\s+/g,' ').slice(0,4096)
+  expect(store.upsertTool({...tools[1],target:flattened}).event.target).toBe(command)
+ }finally{store.close();await runtime.stop()}
+})
+
+test('execute tools report affected files without promoting them to commands',async()=>{
+ const {runtime,start,tools}=protocolRuntime()
+ try{
+  await start([
+   {sessionUpdate:'tool_call',toolCallId:'run',kind:'execute',locations:[{path:'src/app.ts'}]},
+   {sessionUpdate:'tool_call_update',toolCallId:'run',content:[{type:'diff',path:'src/db.ts',oldText:'a',newText:'b'}]},
+  ])
+  expect(tools[0].target).toBeUndefined()
+  expect(tools[0]).toMatchObject({locations:[{path:'src/app.ts'}],files:['src/app.ts']})
+  expect(tools[1].target).toBeUndefined()
+  expect(tools[1].files).toEqual(['src/db.ts'])
+ }finally{await runtime.stop()}
+})
+
+test('read and edit tools pick up paths first supplied by location and diff updates',async()=>{
+ const {runtime,start,tools}=protocolRuntime()
+ try{
+  await start([
+   {sessionUpdate:'tool_call',toolCallId:'read',kind:'read'},
+   {sessionUpdate:'tool_call',toolCallId:'edit',kind:'edit'},
+   {sessionUpdate:'tool_call_update',toolCallId:'read',locations:[{path:'src/app.ts'}]},
+   {sessionUpdate:'tool_call_update',toolCallId:'edit',content:[{type:'diff',path:'src/db.ts',oldText:'a',newText:'b'}]},
+  ])
+  expect(tools[2].target).toBe('src/app.ts')
+  expect(tools[3].target).toBe('src/db.ts')
+ }finally{await runtime.stop()}
+})
+
 test('location and diff updates preserve an execute command while adding file details',async()=>{
  const {runtime,start,tools}=protocolRuntime()
  const store=new Store()
@@ -396,7 +444,8 @@ test('location and diff updates preserve an execute command while adding file de
   for(const tool of tools)store.upsertTool(tool)
   expect(store.tools(runtime.worker.id)[0]).toMatchObject({target:command,locations:[{path:'src/db.ts',line:42}],files:['src/db.ts','src/acp-runtime.ts']})
   expect(store.upsertTool({...tools[1],target:'src/db.ts'}).event.target).toBe(command)
-  expect(store.upsertTool({...tools[1],target:'bun test'}).event.target).toBe('bun test')
+  expect(store.upsertTool({...tools[1],target:'bun test'}).event.target).toBe(command)
+  expect(store.upsertTool({...tools[1],target:command+' --bail'}).event.target).toBe(command+' --bail')
  }finally{store.close();await runtime.stop()}
 })
 

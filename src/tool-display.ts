@@ -199,16 +199,15 @@ export function normalizeToolProps(source:Props,counts:Counts={added:0,removed:0
   const verb=title.split(/\s+/,1)[0]
   const inferred=icon(props.name)??icon(title)??icon(verb)
   const wrappedTitle=shellWrapper(title)
-  const literalList=(!props.name||accessFor(inferred)==='execute')&&!props.targetKind&&/^ls\s+\S/.test(title)&&(!target||target===title)
-  const executable=(props.targetKind==='command'||accessFor(inferred)==='execute')&&!/\s/.test(title)&&/\S[\\/]\S/.test(title)
-  const commandTitle=wrappedTitle||literalList||executable
+  const literalList=!props.name&&!props.targetKind&&/^ls\s+\S/.test(title)&&(!target||target===title)
+  const commandTitle=wrappedTitle||literalList
   const command:string|undefined=typeof props.command==='string'?props.command:!target&&commandTitle?source.title:undefined
   const shellTarget=!props.targetKind&&target&&(shellWrapper(target)||!props.name&&!icon(title)&&/\S\s+\S/.test(target)&&shellHeading(target))
   const explicitCommand=props.targetKind==='command'||command||commandTitle||shellTarget
   const name=explicitCommand&&accessFor(inferred)!=='execute'?'bash':inferred
   const raw=command||(accessFor(name)==='execute'?target:undefined)
   const prose=raw&&title&&!commandTitle&&!icon(title)&&title!==raw.trim()&&title!==target?.trim()
-   &&title!==unwrapShellCommand(raw).trim()&&!title.endsWith(' '+raw)
+   &&title!==unwrapShellCommand(raw).trim()&&!title.endsWith(' '+raw)&&!raw.startsWith(title+' ')
    &&!/^(?:Run command|Tool|Command)$|^(?:Bash|Shell|Terminal|PowerShell|Exec)\s/i.test(title)
   if(prose)props.intent??=title
   if(!props.name&&name)props.name=name

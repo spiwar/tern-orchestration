@@ -87,6 +87,7 @@ export type SteerResult=boolean|'startedNewTurn'
 export class AcpWorkerRuntime{
  client?:AcpClient; sessionId?:string; output=''; executing=false
  private readonly recentTools=new RecentToolCalls()
+ private readonly executeTools=new Set<string>()
  private runningTools=new Map<string,string>()
  private anonymousTools:string[]=[]
  private toolWaiters=new Set<(id?:string)=>void>()
@@ -175,6 +176,7 @@ export class AcpWorkerRuntime{
   this.clearTools()
   this.currentDispatch=dispatch.id
   this.recentTools.clear()
+  this.executeTools.clear()
   this.lastToolTitle=''
   this.executing=true;this.cancelled=false;this.output=''
   try{
@@ -575,10 +577,15 @@ export class AcpWorkerRuntime{
    const path=u.rawInput?.file_path??u.rawInput?.path??u.path
    const cwd=u.rawInput?.cwd??u.rawInput?.Cwd??u.rawInput?.WorkingDirectory??u.rawInput?.working_dir??u._meta?.terminal_info?.cwd
    const diffs=toolDiffs(u.content)
-   const command=commandInput(u.rawInput)??(u.kind==='execute'?u.target:undefined)
-   const source=command??path??u.target??(typ==='tool_call'?u.locations?.[0]?.path??diffs[0]?.path:undefined)
+   if(workId(u.toolCallId)){
+    if(u.kind==='execute')this.executeTools.add(u.toolCallId)
+    else if(typ==='tool_call')this.executeTools.delete(u.toolCallId)
+   }
+   const execute=u.kind==='execute'||this.executeTools.has(u.toolCallId)
+   const command=commandInput(u.rawInput)
+   const source=command??(execute?u.target:path??u.target??u.locations?.[0]?.path??diffs[0]?.path)
    const text=(Array.isArray(source)?source.join(' '):typeof source==='string'?source:'').trim()
-   const target=command!=null?text.slice(0,16_384):text.replace(/\s+/g,' ').slice(0,4096)
+   const target=execute||command!=null?text.slice(0,16_384):text.replace(/\s+/g,' ').slice(0,4096)
    const chunk=u._meta?.terminal_output?.data??u._meta?.terminal_output_delta?.data
    const delta=u.outputDelta??u.output_delta??u.rawOutput?.delta??u.contentDelta??u.delta??(typeof chunk==='string'?chunk:undefined)
    const incremental=delta!=null||u.outputMode==='delta'||u.isDelta===true
