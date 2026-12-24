@@ -6,7 +6,7 @@ import {boundedOutput} from './worker-output'
 type Node={id:string;k:string;p?:Record<string,any>;c?:Node[]}
 type Item={time:number;key:string;tool?:ToolEvent;entry?:TranscriptEntry}
 const fold={collapsible:true,collapsed:true}
-const text=(id:string,value:string,role?:string):Node=>({id,k:'text',p:{text:value,role}})
+const text=(id:string,value:string,role?:string):Node=>({id,k:'text',p:{text:value,...(role?{role}:{})}})
 const md=(id:string,value:string,cwd?:string,stream=false):Node=>({id,k:'md',p:{text:value,...(cwd?{cwd}:{}),...(stream?{stream}:{})}})
 const read=(tool:ToolEvent)=>tool.kind==='read'||/^read(?:_file|\s+file)?(?:\s|$)/i.test(tool.label)
 const pathOf=(tool:ToolEvent)=>tool.locations?.[0]?.path??tool.files?.[0]??tool.target
@@ -203,7 +203,7 @@ export function workerTimeline(root:string,d:DispatchRecord,tools:ToolEvent[],en
   }else if(entry?.kind==='message'||entry?.kind==='thought'){
    const end=items[i+1]?.time??d.finishedAt
    nodes.push(assistant(key,entry,end,d.status==='running'&&!d.reported&&end==null,cwd))
-  }else if(entry&&entry.kind!=='report')nodes.push(md(key,entry.text,cwd))
+  }else if(entry&&entry.kind!=='report')nodes.push(entry.kind==='system'?text(key,entry.text):md(key,entry.text,cwd))
  }
  return nodes
 }

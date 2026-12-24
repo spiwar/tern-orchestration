@@ -393,3 +393,13 @@ test('zero context is preserved and only provider counts and costs enter their o
  expect(footers[1].c?.slice(1).map(n=>n.p?.text)).toEqual(['0 in · 8 out · 8 tokens','0 USD'])
  expect(flatten(blocks()).some(n=>n.p?.role==='omp.assistant.abort'&&n.p?.text==='Interrupted')).toBe(true)
 })
+
+test('non-compaction system entries render as plain text so PowerShell variables and paths never parse as LaTeX',()=>{
+ const {view,entry}=setup()
+ const prompt=`Permission requested: $w='src/app'; $e='C:\\Tools\\enhancer'; $g='F:\\Games\\App\\Bin' ("C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command '$w="src/app"')`
+ const transcript=[entry('system',10,prompt),entry('system',20,'Context compaction: kept **summary**')]
+ const nodes=workerChatBlocks({...view(),transcript})
+ const permission=nodes.find(n=>n.p?.text===prompt)
+ expect(permission).toMatchObject({k:'text',p:{text:prompt}})
+ expect(nodes.find(n=>n.p?.role==='omp.compaction')?.c?.[0]).toMatchObject({k:'md',p:{text:expect.stringContaining('kept **summary**')}})
+})
