@@ -3,6 +3,7 @@ import type {BackgroundJob} from './background-jobs'
 import {jobHovercardNode,jobWidgetNode,parseJobProgress} from './job-progress'
 import {providerProfile} from './provider-profiles'
 import {formatModelLabel} from './model-icons'
+import {formatWorkerToolRow,summarizeShellCommand,unwrapShellCommand} from './tool-display'
 
 export function txt(id:string,role:string,text:string,extra:any={}){return{id,k:'text',p:{role,text,...extra}}}
 export function row(id:string,role:string,c:any[],p:any={}){return{id,k:'row',p:{role,...p},c}}
@@ -160,8 +161,8 @@ export function tapeNode(workers:TrayWorkerSnapshot[],jobs=fleetJobs(workers),fo
    const file=e.files?.find(Boolean)
    const target=file?{kind:'file',value:file}:{kind:'agent',value:w.id}
    const key=e.id??Buffer.from(JSON.stringify([e.dispatchId,e.toolCallId,e.t0])).toString('base64url')
-   const command=e.exitCode!=null||/^(execute|shell|command|bash)$/.test(e.kind??'')?e.target??e.label:undefined
-   return span(id+'.'+key,e.label,e.t0,e.t1,e.state,e.kind,target,e.exitCode,command)
+   const {label,command}=formatWorkerToolRow(e)
+   return span(id+'.'+key,label,e.t0,e.t1,e.state,e.kind,target,e.exitCode,command)
   })
   const menu=workerActions(id,w,readOnly).filter(a=>a.k==='button').map(a=>({id:a.p!.actions.click,label:a.p!.text}))
   actions.push(...menu.map(entry=>({...entry,label:w.name+' · '+entry.label})))
@@ -170,8 +171,10 @@ export function tapeNode(workers:TrayWorkerSnapshot[],jobs=fleetJobs(workers),fo
  for(const j of jobs){
   const id='orch.tape.'+j.ref
   const status=j.status==='paused'?'running':j.status==='unlisted'?'stopped':j.status
+  const command=j.command&&unwrapShellCommand(j.command)
+  const label=j.command&&j.label===j.command?summarizeShellCommand(j.command):j.label
   lanes.push(col(id,'omp.tape.lane',[
-   span(id+'.run',j.label,j.startedAt,j.endedAt,status==='running'?'run':status==='done'?'ok':'err',j.kind,{kind:'job',value:j.ref},j.exitCode,j.command)
+   span(id+'.run',label,j.startedAt,j.endedAt,status==='running'?'run':status==='done'?'ok':'err',j.kind,{kind:'job',value:j.ref},j.exitCode,command)
   ],{kind:'job',ref:j.ref,status,name:j.label,meta:j.cwd,actions:{click:'tray.open='+j.ref}}))
  }
  const first=Math.min(start??now,...lanes.flatMap(l=>l.c.map(s=>s.p.t0)))

@@ -67,6 +67,22 @@ test('Tape keeps the same spans when paused and live, coalesces updates at the f
  expect(ops()).toEqual([])
 })
 
+test('Tape uses readable labels and command lines and keeps MCP calls out of terminal spans',()=>{
+ const w=worker()
+ const command='"C:\\Tools\\pwsh.exe" -NoLogo -Command "git log -1"'
+ const first=w.events[0]
+ w.events=[{...first,label:command,target:command},{...first,id:42,label:'tern-orchestration/report_done',target:'dispatch_id="d1"'}]
+ w.jobs=[job({command,label:command})]
+ const [agent,background]=tapeNode([w]).c[0].c
+ expect(agent.c[0].p.label).toBe('Git log')
+ expect(agent.c[0].c[0].p.label).toBe('git log -1')
+ expect(agent.c[1].p.label).toBe('Report done')
+ expect(agent.c[1].c).toEqual([])
+ expect(background.c[0].p.label).toBe('Git log')
+ expect(background.c[0].c[0].p.label).toBe('git log -1')
+ expect(w.events[0].target).toBe(command)
+})
+
 test('Tape uses evidence for typed targets, command exits, tool kind, job ownership and cadence',()=>{
  const w=worker()
  w.events.push({...w.events[0],id:42,kind:'edit',files:['src/a.ts'],t0:101})

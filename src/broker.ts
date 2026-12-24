@@ -14,6 +14,7 @@ import {lineageRoute} from './session-lineage'
 import {planPermission,type PlanDecision} from './plan-review'
 import {validateImages} from './worker-images'
 import {generateWorkerName,sanitizeWorkerName} from './worker-name'
+import {formatWorkerToolRow} from './tool-display'
 import type {AgentCatalogEntry,Compaction,CoordinatorBinding,DelegateInput,DispatchRecord,FollowUpMode,HandoffInput,HandoffTurn,NormalizedPermissionMode,PeerSession,PendingSteer,PermissionMode,QuestionRecord,ReportDoneInput,ToolEvent,ToolUpdate,TranscriptEntry,TrayWorkerSnapshot,WakeRecord,WorkerImage,WorkerOutcome,WorkerRecord,WorkerView} from './types'
 import {normalizePermissionMode,now,rid} from './types'
 import {fileURLToPath} from 'node:url'
@@ -93,7 +94,10 @@ function fitText(text:string,budget:number,tail=false){
  }
  return slice(min)
 }
-function toolRow(e:ToolEvent){return{label:fitText(e.label,50),state:e.state,target:e.target?fitText(e.target,80):null}}
+function toolRow(e:ToolEvent){
+ const {label,target}=formatWorkerToolRow(e)
+ return {label:fitText(label,50),state:e.state,target:target?fitText(target,80):null}
+}
 type ListedWorker=Pick<WorkerRecord,'id'|'name'|'agent'|'status'|'model'|'effort'|'mode'|'summary'>&{tool_count:number;elapsed_ms:number}
 function ompWorker(w:WorkerRecord){
  return {
@@ -1119,8 +1123,7 @@ export class Broker implements RuntimeHooks{
   const w=this.store.worker(workerId)
   if(!w)return
   const {inserted,event}=this.store.upsertTool({...e,workerId})
-  const target=event.target&&!event.label.includes(event.target)?event.target:undefined
-  this.store.recordToolActivity(workerId,event.dispatchId,inserted,[event.label,target].filter(Boolean).join(' '))
+  this.store.recordToolActivity(workerId,event.dispatchId,inserted,formatWorkerToolRow(event).activity)
   this.scheduleTray(workerId)
   this.workerDirty(workerId)
  }

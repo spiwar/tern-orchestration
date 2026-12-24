@@ -23,6 +23,7 @@ import {workspaceDirectory} from './workspace'
 import {configureVisuals} from './visual-guidance'
 import {configureCustomSteeringBridge} from './steering-bridge'
 import {widgetNode,type WidgetSpec} from './widget-nodes'
+import {formatWorkerToolRow} from './tool-display'
 import {ReadGallery,extractReadMediaPaths,loadReadImagePreview,tspBlob,type LoadedReadImage,type StagedBlob} from './read-image-preview'
 import {CLIPBOARD_OSC,ComposerImageBridge} from './composer-image-bridge'
 import {ComposerMediaDrop} from './composer-media-drop'
@@ -220,7 +221,7 @@ function currentTool(w:TrayWorkerSnapshot){
  for(let i=w.events.length-1;i>=0;i--){
   const e=w.events[i]
   if(w.dispatchId&&e.dispatchId!==w.dispatchId)continue
-  if(w.doing===e.label||e.target&&w.doing===`${e.label} ${e.target}`)return e
+  if(w.doing===e.label||e.target&&w.doing===`${e.label} ${e.target}`||w.doing===formatWorkerToolRow(e).activity)return e
  }
 }
 function trayDoing(w:TrayWorkerSnapshot){

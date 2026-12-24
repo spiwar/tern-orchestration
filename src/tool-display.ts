@@ -4,7 +4,6 @@ type Props=Record<string,any>
 type Node={id:string;k:string;p?:Props;c?:Node[]}
 type Tracked={k:string;parentId:string;children:string[];text:string}
 
-type ToolHead={title?:string;target?:string;targetKind?:string}
 const commandToolVerbs=new Set(['bash','ran','run','shell','terminal','execute','exec'])
 const patternToolVerbs=new Set(['grep','glob','rg','find'])
 const queryToolVerbs=new Set(['search','query','web search'])
@@ -23,21 +22,21 @@ function inferToolTargetKind(verb:string|undefined,target:string){
 }
 const toolVerbPattern=/^(Read|Edit|Write|Open|Delete|Move|Copy|Bash|Ran|Run|Shell|Terminal|Execute|Grep|Glob|Rg|Search|List|LS)\s+(.+)$/
 const toolVerbFillers:Record<string,RegExp>={Read:/^(?:file|at)(?:\s+|$)/,Edit:/^file(?:\s+|$)/,Write:/^(?:file|to)(?:\s+|$)/,Run:/^command(?:\s+|$)/,Execute:/^command(?:\s+|$)/,Search:/^for(?:\s+|$)/,List:/^(?:files|directory|dir)(?:\s+|$)/}
-function splitToolHead(title?:string,target?:string,kind?:string):ToolHead{
- const inferred=(verb:string|undefined,argument:string)=>{
-  const targetKind=inferToolTargetKind(verb,argument)
-  return targetKind==='text'?undefined:targetKind
- }
- if(target?.trim())return{title,target,targetKind:kind??inferred(title,target)}
- if(!title)return{title,target,targetKind:kind}
+function splitToolHead(title:string){
  const match=title.match(toolVerbPattern)??title.match(/^(PowerShell|Exec|Eval|Patch|Apply|NotebookEdit|Find|Web Search)\s+(.+)$/i)
- if(!match)return{title,target,targetKind:kind}
+ if(!match)return
  const [,verb,rest]=match
- let argument=rest.trim()
- argument=argument.replace(toolVerbFillers[verb]??/^$/,'').trim()
- if(!argument)return{title,target,targetKind:kind}
- if(pathToolVerbs.has(verb.toLowerCase())&&!pathLikeTarget(argument)&&/\s/.test(argument))return{title,target,targetKind:kind}
- return{title:verb,target:argument,targetKind:kind??inferred(verb,argument)}
+ if(/^(?:Run|Execute)$/.test(verb)&&!/^command\s+/.test(rest)&&!shellWrapper(rest))return
+ const target=rest.trim().replace(toolVerbFillers[verb]??/^$/,'').trim()
+ if(!target)return
+ if(pathToolVerbs.has(verb.toLowerCase())&&!pathLikeTarget(target)&&/\s/.test(target))return
+ return {title:verb,target}
+}
+function inlineShellCommand(verb:string,target:string){
+ if(accessFor(icon(verb))!=='execute')return false
+ if(shellWrapper(target))return true
+ if(verb==='PowerShell'&&/^[A-Z][a-z]+-[A-Z]\w*$/.test(target))return true
+ return /^(?:git (?:status|diff|log)|(?:bun|npm|cargo) test|bunx tsc|(?:rg|cat) \S+|ls|pytest|tsc)(?:\s+--?\S+)*$/.test(target)
 }
 
 const icons:Record<string,string>={
@@ -45,13 +44,57 @@ const icons:Record<string,string>={
  web:'web',websearch:'web',webfetch:'fetch',fetch:'fetch',browser:'browser',lsp:'lsp',
  edit:'edit',write:'write',delete:'edit',move:'edit',copy:'write',patch:'edit',apply:'edit',applypatch:'edit',notebookedit:'edit',
  bash:'bash',shell:'shell',terminal:'bash',run:'bash',ran:'bash',execute:'bash',exec:'bash',powershell:'bash',eval:'eval',
- runcommand:'bash',execcommand:'bash',readfile:'read',writefile:'write',editfile:'edit',
+ runcommand:'bash',execcommand:'bash',shellcommand:'bash',readfile:'read',writefile:'write',editfile:'edit',
  python:'python',proc:'proc',task:'task',todo:'todo',mcp:'mcp',
 }
 function icon(value:unknown){
  if(typeof value!=='string')return
  const key=value.trim().toLowerCase().replace(/[_-]/g,'').replace(/^web (search|fetch)$/,'web$1')
  if(Object.hasOwn(icons,key))return icons[key]
+}
+function shellWrapper(command:string){
+ const match=/^(?:"([^"]+)"|'([^']+)'|([a-z]:[\\/][\w .\\/-]*[\\/](?:pwsh|powershell|cmd)\.exe|[^\s"']+))\s+([\s\S]+)$/i.exec(command.trim())
+ if(!match)return
+ if(match[3]&&/\.(?:exe|com|bat|cmd)\s|\s\.{0,2}[\\/]/i.test(match[3]))return
+ const program=(match[1]??match[2]??match[3]).split(/[\\/]/).pop()!
+ const powershell=/^(?:pwsh|powershell)(?:\.exe)?$/i.test(program)
+ const flags=powershell?/^(?:-(?:NoLogo|NoProfile|NonInteractive|NoExit|ExecutionPolicy\s+\w+)\s+)*-(?:Command|c)\s+/i
+  :/^cmd(?:\.exe)?$/i.test(program)?/^(?:\/[dsq]\s+)*\/c\s+/i
+  :/^(?:ba|z)?sh$/.test(program)?/^-(?:lc|c)\s+/:undefined
+ const prefix=flags?.exec(match[4])
+ if(!prefix)return
+ let script=match[4].slice(prefix[0].length)
+ if(powershell&&/^["']/.test(script)){
+  const quote=script[0]
+  if(script.endsWith(quote))script=script.slice(1,-1)
+  else if(!script.includes(quote,1)||command.length>=4096)script=script.slice(1)
+ }else if(/^"(?:[^"\\]|\\[\s\S])*"$|^'[^']*'$/.test(script))script=script.slice(1,-1)
+ if(script.trim())return {script,powershell}
+}
+export function unwrapShellCommand(command:string){
+ return shellWrapper(command)?.script??command
+}
+function shellHeading(script:string){
+ const [program,action]=script.trim().toLowerCase().split(/\s+/,2)
+ switch(program.replace(/\.(?:exe|cmd)$/,'')){
+  case 'git':return ['diff','status','log'].includes(action)?'Git '+action:undefined
+  case 'bun':case 'npm':case 'cargo':return action==='test'?'Run tests':undefined
+  case 'pytest':return 'Run tests'
+  case 'bunx':return action==='tsc'?'Typecheck':undefined
+  case 'tsc':return 'Typecheck'
+  case 'rg':case 'select-string':return 'Search'
+  case 'get-content':case 'cat':return 'Read'
+  case 'get-childitem':case 'ls':return 'List'
+ }
+}
+function shellDisplay(command:string,title?:string){
+ const wrapped=shellWrapper(command)
+ const target=wrapped?.script??command
+ const shell=wrapped?.powershell||title==='PowerShell'?'PowerShell':'Bash'
+ return {target,title:shellHeading(target)??shell,shell,wrapped:!!wrapped}
+}
+export function summarizeShellCommand(command:string){
+ return shellDisplay(command).title
 }
 function accessFor(name?:string){
  switch(name){
@@ -66,13 +109,20 @@ const toolTitles:Record<string,string>={
  handoff_session:'Hand off session',read_handoff:'Read handoff',reply_to_worker:'Reply to worker',answer_worker:'Answer worker',
  message_session:'Message session',annotate_chat:'Annotate chat',
 }
-function mcpCall(title:string){
+export function mcpCall(title:string,props:Props={}){
  const called=/^Called ([\w.-]+) from ([\w.-]+)$/i.exec(title)
  if(called)return {server:called[2],tool:called[1]}
  const prefixed=/^mcp__(.+?)__([\w.-]+)$/.exec(title)
  if(prefixed)return {server:prefixed[1],tool:prefixed[2]}
  const pair=/^([a-z0-9][a-z0-9_.-]*):\s+([\w.-]+)$/.exec(title)
  if(pair&&!icon(pair[1]))return {server:pair[1],tool:pair[2]}
+ const slash=/^([a-z0-9][\w.-]*)\/([\w-]+)$/i.exec(title)
+ if(!slash||props.command||props.targetKind==='command'||props.targetKind==='path')return
+ if(props.name!=='mcp'&&!/[-_]/.test(slash[1]))return
+ const target=typeof props.target==='string'?props.target.trim():''
+ const args=/^(?:[\w.-]+\s*=|\{)/.test(target)
+ if(target&&!args&&(target===title||target.startsWith(title+' ')||accessFor(icon(props.name))==='execute'||shellWrapper(target)||shellHeading(target)))return
+ return {server:slash[1],tool:slash[2]}
 }
 function mcpTarget(target:string){
  const values:string[]=[]
@@ -124,39 +174,61 @@ function kindFor(name:string|undefined,target:string){
  const kind=inferToolTargetKind(name,target)
  return kind==='text'?undefined:kind
 }
-export function normalizeToolProps(source:Props,counts:Counts={added:0,removed:0}):Props{
+function displayShellTarget(props:Props,source:Props){
+ const raw:string=props.target
+ const display=shellDisplay(raw,props.title)
+ if(props.targetKind==='text'&&(props.intent===raw||!display.wrapped&&props.command!==raw))return
+ props.command??=raw
+ props.target=display.target
+ if(!props.intent&&(source.target||source.command||source.title===raw||display.wrapped))props.title=display.title
+ else if(props.title===raw||typeof props.title==='string'&&shellWrapper(props.title))props.title=display.shell
+}
+export function normalizeToolProps(source:Props,counts:Counts={added:0,removed:0},origin:'acp'|'worker'='acp'):Props{
  const props={...source}
  const title=typeof props.title==='string'?props.title.trim():''
  const target=typeof props.target==='string'?props.target:undefined
- const call=mcpCall(title||String(props.name??''))
+ const call=mcpCall(title,props)??mcpCall(String(props.name??''),props)
  if(typeof props.description==='string'&&props.description.trim())props.intent??=props.description
  let meta=Array.isArray(props.meta)?props.meta:undefined
  if(call){
   props.title=Object.hasOwn(toolTitles,call.tool)?toolTitles[call.tool]:call.tool
-  if(!props.name)props.name='mcp'
+  props.name='mcp'
   if(target&&(!props.targetKind||props.targetKind==='text'))props.target=mcpTarget(target)
   if(!meta?.includes(call.server)&&call.server!==call.tool)meta=[...(meta??[]),call.server]
  }else{
   const verb=title.split(/\s+/,1)[0]
   const inferred=icon(props.name)??icon(title)??icon(verb)
-  const command=typeof props.command==='string'?props.command:undefined
-  const explicitCommand=props.targetKind==='command'||!!command
+  const wrappedTitle=shellWrapper(title)
+  const literalList=(!props.name||accessFor(inferred)==='execute')&&!props.targetKind&&/^ls\s+\S/.test(title)&&(!target||target===title)
+  const executable=(props.targetKind==='command'||accessFor(inferred)==='execute')&&!/\s/.test(title)&&/\S[\\/]\S/.test(title)
+  const commandTitle=wrappedTitle||literalList||executable
+  const command:string|undefined=typeof props.command==='string'?props.command:!target&&commandTitle?source.title:undefined
+  const shellTarget=!props.targetKind&&target&&(shellWrapper(target)||!props.name&&!icon(title)&&/\S\s+\S/.test(target)&&shellHeading(target))
+  const explicitCommand=props.targetKind==='command'||command||commandTitle||shellTarget
   const name=explicitCommand&&accessFor(inferred)!=='execute'?'bash':inferred
-  const prose=(command||target&&accessFor(name)==='execute')&&title&&title!==command&&title!==target
-   &&!icon(title)&&!title.endsWith(' '+(command??target))&&!/^(?:Bash|Shell|Terminal|PowerShell|Exec)\s/i.test(title)
+  const raw=command||(accessFor(name)==='execute'?target:undefined)
+  const prose=raw&&title&&!commandTitle&&!icon(title)&&title!==raw.trim()&&title!==target?.trim()
+   &&title!==unwrapShellCommand(raw).trim()&&!title.endsWith(' '+raw)
+   &&!/^(?:Run command|Tool|Command)$|^(?:Bash|Shell|Terminal|PowerShell|Exec)\s/i.test(title)
   if(prose)props.intent??=title
   if(!props.name&&name)props.name=name
-  if((props.target==null||target?.trim()==='')&&title&&!prose&&title!==command){
-   const head=splitToolHead(title,undefined,props.targetKind)
-   if(head.target){
-    props.title=head.title
-    props.target=head.target
+  if(props.target==null||target?.trim()===''){
+   if(command&&(!props.intent||wrappedTitle)&&command!=='…'){
+    props.target=command
+    props.targetKind='command'
+   }else if(title&&!prose&&title!==command&&!wrappedTitle){
+    const head=splitToolHead(title)
+    if(head&&(accessFor(name)!=='execute'||origin==='acp'&&!props.intent&&inlineShellCommand(head.title,head.target))){
+     props.title=head.title
+     props.target=head.target
+    }
    }
   }
   if(typeof props.target==='string'&&props.target.trim()){
    const kind=props.targetKind??kindFor(name??verb,props.target)
    if(kind)props.targetKind=kind
    if(kind==='text'&&props.intent&&props.intent!==props.target&&accessFor(name)==='execute')props.command??=props.target
+   if((name==='bash'||name==='shell')&&(kind==='command'||kind==='text'))displayShellTarget(props,source)
   }
   const access=accessFor(name)??(props.targetKind==='command'?'execute':['path','pattern','query'].includes(props.targetKind)?'read':undefined)
   if(access)props.access??=access
@@ -179,14 +251,27 @@ export function normalizeToolProps(source:Props,counts:Counts={added:0,removed:0
 export function normalizeToolHead(title?:string,target?:string,targetKind?:string){
  return normalizeToolProps({title,target,targetKind})
 }
-export function workerToolProps(event:ToolEvent,counts:Counts){
+export function workerToolProps(event:ToolEvent,counts:Counts={added:0,removed:0}){
  const {label,kind,target,cwd,t0}=event
  const meta=cwd?[cwd]:undefined
- const head=splitToolHead(label||'Tool',target&&!label.includes(target)?target:undefined)
- const name=icon(kind)
- const props=normalizeToolProps({name,title:head.title,target:target||head.target,meta,at:t0},counts)
+ const name=icon(kind)??(kind==='command'||event.exitCode!=null?'bash':undefined)
+ const head=target&&label.endsWith(' '+target)?splitToolHead(label):undefined
+ const title=head&&head.target===target?head.title:label||'Tool'
+ const props=normalizeToolProps({name,title,target,meta,at:t0},counts,'worker')
  props.name??=kind
  return props
+}
+export function formatWorkerToolRow(event:ToolEvent){
+ const props=workerToolProps(event)
+ const label:string=props.title
+ const target:string|undefined=props.target
+ const command=props.targetKind==='command'?target:undefined
+ let activity=label
+ if(target&&!label.includes(target)){
+  const prefix=(target.toLowerCase()+' ').startsWith(label.toLowerCase()+' ')
+  activity+=prefix?target.slice(label.length):' '+target
+ }
+ return {label,target,command,activity:activity.replace(/\s+/g,' ').trim()}
 }
 
 const displayKeys=['title','target','targetKind','name','intent','description','command','access','meta']

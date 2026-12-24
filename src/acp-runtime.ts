@@ -45,7 +45,7 @@ function outputText(value:any):string{
  if(value==null)return ''
  if(typeof value==='string')return value
  if(Array.isArray(value))return value.map(outputText).filter(Boolean).join('\n')
- if(value.type==='diff')return ''
+ if(value.type==='diff'||value.type==='terminal')return ''
  if(typeof value.text==='string')return value.text
  if(typeof (value.combinedOutput??value.combined_output)==='string')return value.combinedOutput??value.combined_output
  if(value.content!=null)return outputText(value.content)
@@ -76,6 +76,7 @@ function toolDiffs(content:unknown):ToolDiff[]{
 }
 function cancelAnswer(answer:string){return /^(?:cancel$|error:)/i.test(answer)}
 
+function nonBlank(value:unknown):value is string{return typeof value==='string'&&value.trim()!==''}
 function workId(id:unknown):id is string{return typeof id==='string'&&id.length>0}
 function cancelled(state:unknown){return typeof state==='string'&&/^(cancelled|canceled|stopped|interrupted|aborted)$/i.test(state)}
 function workEnded(state:unknown){
@@ -268,7 +269,7 @@ export class AcpWorkerRuntime{
   client.on('notification',m=>{if(this.client===client)this.notification(m)})
   client.on('request',m=>{if(this.client===client)void this.request(client,m).catch(()=>client.respondError(m.id,-32603,'ACP client could not handle the request'))})
   const initialize=profile.asyncTasks?{...acpInitialize,clientCapabilities:{
-   ...acpInitialize.clientCapabilities,_meta:{jetbrains:{air:{version:1,capabilities:['asyncTasks']}}},
+   ...acpInitialize.clientCapabilities,_meta:{terminal_output:true,jetbrains:{air:{version:1,capabilities:['asyncTasks']}}},
   }}:acpInitialize
   this.init=await client.request('initialize',initialize)
   this.hooks.sessionReady?.(this.worker.id,{supportsImages:this.init?.agentCapabilities?.promptCapabilities?.image===true})
@@ -567,20 +568,24 @@ export class AcpWorkerRuntime{
   if(typ==='agent_message_chunk'||typ==='agent_thought_chunk'){
    const text=typeof u.content==='string'?u.content:(u.content?.text??u.text??''); if(typ==='agent_message_chunk')this.output+=text; if(text)this.hooks.output(this.worker.id,u.dispatchId??this.currentDispatch,typ==='agent_message_chunk'?'message':'thought',text)
   }else if(typ==='tool_call'||typ==='tool_call_update'){
-   const title=[u.title,u.name,u.tool].find((value):value is string=>typeof value==='string'&&value.trim()!=='')
+   const title=[u.title,u.name,u.tool].find(nonBlank)
    this.recentTools.observe(session??'',{...u,sessionUpdate:typ,title})
    if(title)this.lastToolTitle=title
+   const label=[u.rawInput?.toolSummary,u.toolSummary].find(nonBlank)?.trim()??title
    const path=u.rawInput?.file_path??u.rawInput?.path??u.path
-   const cwd=u.rawInput?.cwd??u.rawInput?.Cwd??u.rawInput?.WorkingDirectory??u.rawInput?.working_dir
+   const cwd=u.rawInput?.cwd??u.rawInput?.Cwd??u.rawInput?.WorkingDirectory??u.rawInput?.working_dir??u._meta?.terminal_info?.cwd
    const diffs=toolDiffs(u.content)
-   const source=commandInput(u.rawInput)??path??u.locations?.[0]?.path??diffs[0]?.path??u.target
-   const target=(Array.isArray(source)?source.join(' '):typeof source==='string'?source:'').replace(/\s+/g,' ').trim().slice(0,180)
-   const delta=u.outputDelta??u.output_delta??u.rawOutput?.delta??u.contentDelta??u.delta
+   const command=commandInput(u.rawInput)??(u.kind==='execute'?u.target:undefined)
+   const source=command??path??u.target??(typ==='tool_call'?u.locations?.[0]?.path??diffs[0]?.path:undefined)
+   const text=(Array.isArray(source)?source.join(' '):typeof source==='string'?source:'').trim()
+   const target=command!=null?text.slice(0,16_384):text.replace(/\s+/g,' ').slice(0,4096)
+   const chunk=u._meta?.terminal_output?.data??u._meta?.terminal_output_delta?.data
+   const delta=u.outputDelta??u.output_delta??u.rawOutput?.delta??u.contentDelta??u.delta??(typeof chunk==='string'?chunk:undefined)
    const incremental=delta!=null||u.outputMode==='delta'||u.isDelta===true
    const exitOnly=u.rawOutput&&typeof u.rawOutput==='object'&&!Array.isArray(u.rawOutput)&&Object.keys(u.rawOutput).every(key=>['exit_code','exitCode'].includes(key))
    const rawOutput=outputText(delta)||(!exitOnly&&outputText(u.rawOutput))||outputText(u.content)
    const trailer=rawOutput.match(/(?:\r?\n|^)[ \t]*<shellId:[^\r\n]*? completed with exit code (-?\d+)>\s*$/i)
-   const rawExit=u.rawOutput?.exitCode??u.rawOutput?.exit_code??u.exitCode??trailer?.[1]
+   const rawExit=u._meta?.terminal_exit?.exit_code??u.rawOutput?.exitCode??u.rawOutput?.exit_code??u.exitCode??trailer?.[1]
    const exitCode=rawExit!=null&&rawExit!==''&&Number.isInteger(Number(rawExit))?Number(rawExit):undefined
    if(this.profile.backgroundDialect==='agy'&&workId(u.toolCallId)){
     if(workEnded(u.status)||exitCode!==undefined){
@@ -598,13 +603,13 @@ export class AcpWorkerRuntime{
     .map(({path,line,endLine}:any)=>({path:path.slice(0,1024),line:Number.isInteger(line)?line:undefined,endLine:Number.isInteger(endLine)?endLine:undefined})):undefined
    const start=u.rawInput?.startLine??u.rawInput?.start_line??u.rawInput?.offset
    const files=[...(locations?.map((l:any)=>l.path)??[]),...(Array.isArray(u.files)?u.files:[]),...(path?[path]:[]),...diffs.map(diff=>diff.path)].filter(value=>typeof value==='string'&&value)
-   this.trackTool(u.toolCallId,title,state,typ==='tool_call')
+   this.trackTool(u.toolCallId,label,state,typ==='tool_call')
    this.hooks.tool(this.worker.id,{dispatchId:this.currentDispatch,toolCallId:u.toolCallId,
-    label:title??(typ==='tool_call_update'?'':'tool'),state,t0:u.t0??now(),
+    label:label??(typ==='tool_call_update'?'':'tool'),state,t0:u.t0??now(),
     t1:u.t1??(state&&state!=='run'?now():undefined),target:target||undefined,
     files:files.length?[...new Set(files)]:undefined,...output,outputMode:incremental?'delta':'snapshot',
     locations,startLine:Number.isInteger(start)?start:undefined,rawOutput:exitOnly||incremental?undefined:structured(u.rawOutput),content:incremental?undefined:structured(u.content),
-    kind:typeof u.kind==='string'?u.kind:undefined,
+    kind:u.name==='mcp'||u.tool==='mcp'?'mcp':typeof u.kind==='string'?u.kind:undefined,
     diffs:diffs.length?diffs:undefined,cwd:typeof cwd==='string'?cwd:undefined,exitCode})
   }else if(typ==='compaction_update'||typ==='compaction_summary_chunk'){
    const chunk=typ==='compaction_summary_chunk',id=u.compactionId??u.compaction_id??u.id

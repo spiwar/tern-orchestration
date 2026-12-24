@@ -2,11 +2,12 @@ import {afterEach,test,expect,spyOn} from 'bun:test'
 import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os';import {join} from 'node:path'
 import {Broker} from '../src/broker'
+import {Store} from '../src/db'
 import {AcpClient} from '../src/acp-client'
 import {AcpWorkerRuntime,mapMode,type RuntimeStartOptions} from '../src/acp-runtime'
 import {callTool} from '../src/mcp-server'
 import {SupervisedProcess} from '../src/supervised-process'
-import type {DispatchRecord,WorkerRecord} from '../src/types'
+import type {DispatchRecord,ToolUpdate,WorkerRecord} from '../src/types'
 import {settledWorker} from './helpers/settled-worker'
 
 const mock=join(process.cwd(),'tests','helpers','mock-worker-acp.ts')
@@ -47,7 +48,7 @@ test('codex runtime delegates to mock ACP, records tools/usage/report/wake',asyn
  expect(w.status).toBe('done');expect(w.summary).toContain('Finished prompt');expect(w.filesModified).toContain('src/a.ts');expect(w.toolCount).toBe(1);expect(w.tokens).toBe(3200);expect(w.contextPct).toBe(2);expect(w.executedModel).toBe('mock-model');expect(w.executedEffort).toBe('high')
  expect(w.currentDoing).toBe('Grep rg normal src/a.ts')
  const tool=b.store.tools(w.id)[0]
- expect(tool).toMatchObject({label:'Grep',target:'rg normal src/a.ts',state:'ok',files:['src/a.ts']})
+ expect(tool).toMatchObject({label:'Grep',target:'rg  normal\n src/a.ts',state:'ok',files:['src/a.ts']})
  expect(tool.output).toStartWith('match\n');expect(tool.output).toHaveLength(2000)
  expect(b.store.pendingWakes('p')).toHaveLength(1)
 },10000)
@@ -264,12 +265,16 @@ const protocolScript=`
 const {spawn}=require('node:child_process')
 const send=(value,done)=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',...value})+'\\n',done)
 const update=params=>send({method:'session/update',params})
-let finalId
+let finalId,capabilities
 function receive(line){
  const {id,method,params}=JSON.parse(line)
  if(id===undefined)return
  let result={}
- if(method==='initialize')result={protocolVersion:1,agentCapabilities:{loadSession:true}}
+ if(method==='initialize'){
+  capabilities=params.clientCapabilities
+  result={protocolVersion:1,agentCapabilities:{loadSession:true}}
+ }
+ if(method==='test/capabilities')result=capabilities
  if(method==='session/new')result={sessionId:'root',models:{currentModelId:'root-model'}}
  if(method==='session/load'){
   update({sessionId:'root',update:{sessionUpdate:'subagent_update',sessionId:'replayed',state:{state:'running'}}})
@@ -314,18 +319,132 @@ function protocolRuntime(agent='codex',acpSessionId?:string,exe=process.execPath
   status:'running',dismissed:false,createdAt:0,updatedAt:0,filesModified:[],toolCount:0,cwd:process.cwd(),acpSessionId}
  const dispatch:DispatchRecord={id:'d_test',workerId:worker.id,task:worker.task,status:'running',createdAt:0,reported:false}
  const messages:string[]=[],sessionChanges:Partial<WorkerRecord>[]=[],stops:(string|undefined)[]=[]
+ const tools:ToolUpdate[]=[]
  const runtime=new AcpWorkerRuntime(worker,{
   output:(_worker,_dispatch,_kind,text)=>{messages.push(text)},
   sessionReady:(_worker,patch)=>{sessionChanges.push(patch)},
-  tool:()=>{},usage:()=>{},promptDone:(_worker,_dispatch,_output,reason)=>{stops.push(reason)},permission:async()=>({outcome:{outcome:'cancelled'}}),
+  tool:(workerId,event)=>{tools.push({workerId,...event})},usage:()=>{},promptDone:(_worker,_dispatch,_output,reason)=>{stops.push(reason)},permission:async()=>({outcome:{outcome:'cancelled'}}),
   error:(_worker,_dispatch,message)=>{throw new Error(message)},
  },{brokerJsonPath:'',cliPath:'',bunExe:process.execPath,command:[exe,'-e',script],...extra})
  return {
-  runtime,messages,sessionChanges,stops,
+  runtime,messages,sessionChanges,stops,tools,
   start:(updates:object[]=[])=>runtime.start(dispatch,JSON.stringify(updates)),
   update:(sessionId:string,sessionUpdate:string,fields:object={})=>runtime.client!.request('test/update',{sessionId,update:{sessionUpdate,...fields}}),
  }
 }
+
+test.each(['codex','claude'])('%s AIR workers request terminal output without advertising terminal RPCs',async agent=>{
+ const {runtime,start}=protocolRuntime(agent)
+ try{
+  await start()
+  const capabilities=await runtime.client!.request('test/capabilities')
+  expect(capabilities).toMatchObject({_meta:{terminal_output:true,jetbrains:{air:{version:1,capabilities:['asyncTasks']}}}})
+  expect(capabilities.terminal).toBeUndefined()
+ }finally{await runtime.stop()}
+})
+
+test('Codex AIR appends terminal chunks without the terminal reference and records exit codes',async()=>{
+ const {runtime,start,tools}=protocolRuntime()
+ const store=new Store()
+ try{
+  await start([
+   {sessionUpdate:'tool_call',toolCallId:'cmd',title:'bun test',name:'exec_command',kind:'execute',
+    content:[{type:'terminal',terminalId:'cmd'}],_meta:{terminal_info:{terminal_id:'cmd',cwd:process.cwd()}}},
+   {sessionUpdate:'tool_call_update',toolCallId:'cmd',_meta:{terminal_output:{terminal_id:'cmd',data:'running\n'}}},
+   {sessionUpdate:'tool_call_update',toolCallId:'cmd',name:'exec_command',status:'completed',
+    _meta:{terminal_output:{terminal_id:'cmd',data:'failed\n'},terminal_exit:{terminal_id:'cmd',exit_code:2,signal:null}}},
+   {sessionUpdate:'tool_call',toolCallId:'ok',_meta:{terminal_output:{terminal_id:'ok',data:'ready'}}},
+   {sessionUpdate:'tool_call_update',toolCallId:'ok',_meta:{terminal_exit:{terminal_id:'ok',exit_code:0,signal:null}}},
+   {sessionUpdate:'tool_call_update',toolCallId:'ok',rawOutput:'ready\nfinished'},
+  ])
+  const events=tools.map(tool=>store.upsertTool(tool).event)
+  expect(events[0].output).toBeUndefined()
+  expect(events[2]).toMatchObject({label:'bun test',output:'running\nfailed\n',state:'err',exitCode:2})
+  expect(events[4]).toMatchObject({output:'ready',state:'ok',exitCode:0})
+  expect(events[5].output).toBe('ready\nfinished')
+ }finally{store.close();await runtime.stop()}
+})
+
+test('worker targets preserve quoted spaces, newlines and closing quotes in long PowerShell commands',async()=>{
+ const {runtime,start,tools}=protocolRuntime()
+ const command=`pwsh.exe -Command "Write-Output 'two  spaces'\n  Write-Output '${'pattern'.repeat(600)}'"`
+ try{
+  await start([
+   {sessionUpdate:'tool_call',toolCallId:'wrapped',name:'exec_command',rawInput:{command:`  ${command}  `}},
+   {sessionUpdate:'tool_call',toolCallId:'oversized',name:'exec_command',rawInput:{command:'x'.repeat(20_000)}},
+   {sessionUpdate:'tool_call',toolCallId:'direct',kind:'execute',target:`  ${command}  `,locations:[{path:'src/db.ts'}]},
+  ])
+  expect(command.length).toBeGreaterThan(4096)
+  expect(tools[0].target).toBe(command)
+  expect(tools[1].target).toHaveLength(16_384)
+  expect(tools[2].target).toBe(command)
+ }finally{await runtime.stop()}
+})
+
+test('location and diff updates preserve an execute command while adding file details',async()=>{
+ const {runtime,start,tools}=protocolRuntime()
+ const store=new Store()
+ const command='bun test tests/acp-runtime.test.ts'
+ try{
+  await start([
+   {sessionUpdate:'tool_call',toolCallId:'test',kind:'execute',rawInput:{command}},
+   {sessionUpdate:'tool_call_update',toolCallId:'test',locations:[{path:'src/db.ts',line:42}]},
+   {sessionUpdate:'tool_call_update',toolCallId:'test',content:[{type:'diff',path:'src/acp-runtime.ts',oldText:'a',newText:'b'}]},
+  ])
+  expect(tools[1].target).toBeUndefined()
+  expect(tools[2].target).toBeUndefined()
+  for(const tool of tools)store.upsertTool(tool)
+  expect(store.tools(runtime.worker.id)[0]).toMatchObject({target:command,locations:[{path:'src/db.ts',line:42}],files:['src/db.ts','src/acp-runtime.ts']})
+  expect(store.upsertTool({...tools[1],target:'src/db.ts'}).event.target).toBe(command)
+  expect(store.upsertTool({...tools[1],target:'bun test'}).event.target).toBe('bun test')
+ }finally{store.close();await runtime.stop()}
+})
+
+test('explicit MCP names override the execute kind on tool calls and updates',async()=>{
+ const {runtime,start,tools}=protocolRuntime()
+ const store=new Store()
+ try{
+  await start([
+   {sessionUpdate:'tool_call',toolCallId:'lookup',title:'catalog/lookup',name:'mcp',kind:'execute'},
+   {sessionUpdate:'tool_call_update',toolCallId:'lookup',tool:'mcp',kind:'execute'},
+   {sessionUpdate:'tool_call_update',toolCallId:'lookup',title:'mcp',kind:'execute',status:'completed'},
+  ])
+  expect(tools[0]).toMatchObject({label:'catalog/lookup',kind:'mcp'})
+  expect(tools[1].kind).toBe('mcp')
+  for(const tool of tools)store.upsertTool(tool)
+  expect(store.tools(runtime.worker.id)[0]).toMatchObject({label:'catalog/lookup',kind:'mcp',state:'ok'})
+ }finally{store.close();await runtime.stop()}
+})
+
+test('tool summaries take precedence over adapter names and survive sparse updates',async()=>{
+ const {runtime,start,tools}=protocolRuntime('agy')
+ const store=new Store()
+ try{
+  await start([
+   {sessionUpdate:'tool_call',toolCallId:'a',title:'run_command',toolSummary:'Fallback',rawInput:{toolSummary:'List sources',CommandLine:'ls src'}},
+   {sessionUpdate:'tool_call_update',toolCallId:'a',name:'run_command',status:'completed'},
+   {sessionUpdate:'tool_call',toolCallId:'b',name:'exec_command'},
+   {sessionUpdate:'tool_call_update',toolCallId:'b',toolSummary:'Run tests',status:'completed'},
+   {sessionUpdate:'tool_call',toolCallId:'c',title:'run_command',rawInput:{toolSummary:'   '},toolSummary:'  Check types  '},
+  ])
+  for(const tool of tools)store.upsertTool(tool)
+  expect(store.toolsForView(runtime.worker.id)).toMatchObject([{label:'List sources',target:'ls src'},{label:'Run tests'},{label:'Check types'}])
+ }finally{store.close();await runtime.stop()}
+})
+
+test('Store preserves descriptive tool titles across empty and generic labels but accepts a revised title',()=>{
+ const store=new Store()
+ try{
+  const tool={workerId:'worker',dispatchId:'dispatch',toolCallId:'read',t0:1}
+  const title="Read file 'src/broker.ts'"
+  store.upsertTool({...tool,label:title})
+  for(const label of ['','  ','exec_command','shell_command','shell','Bash','tool','run_command']){
+   expect(store.upsertTool({...tool,label}).event.label).toBe(title)
+  }
+  expect(store.tools(tool.workerId)[0].label).toBe(title)
+  expect(store.upsertTool({...tool,label:'Inspect broker'}).event.label).toBe('Inspect broker')
+ }finally{store.close()}
+})
 
 test('agy accepts repeated steers after earlier prompts end and settles only on the last reply',async()=>{
  const {runtime,start,stops}=protocolRuntime('agy')

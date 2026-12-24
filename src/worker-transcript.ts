@@ -68,11 +68,12 @@ function searchFiles(key:string,items:any[],e:ToolEvent):Node[]{
  })
 }
 
-function toolBody(key:string,e:ToolEvent,json:boolean):Node[]{
+function toolBody(key:string,e:ToolEvent,json:boolean,props?:Node['p']):Node[]{
  const data=payload(e)
  const value=e.output
- const shell=e.kind==='execute'||/^(bash|shell|terminal|run|execute|powershell)\b/i.test(e.label)
- const fallback=():Node[]=>!value?[]:shell||e.state==='run'
+ const mcp=props?.name==='mcp'
+ const shell=props?.targetKind==='command'||e.kind==='execute'||/^(bash|shell|terminal|run|execute|powershell)\b/i.test(e.label)
+ const fallback=():Node[]=>!value?[]:!mcp&&(shell||e.state==='run')
   ?[{id:key+'.ansi',k:'ansi',p:{text:value,follow:e.state==='run',preview:{lines:8}}}]
   :[{id:key+'.output',k:'code',p:{text:value}}]
  if(e.state==='err'||e.state==='cancelled'||shell||e.state==='run'&&value)return fallback()
@@ -105,14 +106,14 @@ function toolBody(key:string,e:ToolEvent,json:boolean):Node[]{
 }
 
 function toolNode(key:string,e:ToolEvent,surface:'acp'|'omp',json:boolean):Node{
- const children=toolBody(key,e,json)
+ const diffs:Node[]=[]
  const counts={added:0,removed:0}
  const badges:{text:string;tone?:string}[]=[]
  for(const [i,diff] of (e.diffs??[]).entries()){
   const p=workerDiff(diff)
   counts.added+=p.added
   counts.removed+=p.removed
-  children.push({id:key+'.diff.'+i,k:'diff',p})
+  diffs.push({id:key+'.diff.'+i,k:'diff',p})
   if(surface==='acp'){
    if(p.added)badges.push({text:'+'+p.added,tone:'success'})
    if(p.removed)badges.push({text:'-'+p.removed,tone:'error'})
@@ -121,11 +122,12 @@ function toolNode(key:string,e:ToolEvent,surface:'acp'|'omp',json:boolean):Node{
  }
  if(e.truncated)badges.push({text:'Truncated · '+e.totalChars+' chars',tone:'warning'})
  const status={run:'running',ok:'done',err:'error',cancelled:'cancelled'}[e.state]
+ const props=workerToolProps(e,counts)
  return {id:key,k:'tool',p:{
-  ...workerToolProps(e,counts),exit:e.exitCode,status,...fold,
+  ...props,exit:e.exitCode,status,...fold,
   ...(badges.length?{badges}:{}),...(e.state==='cancelled'?{tone:'warning'}:{}),
   ...(e.state==='run'?{age:Math.max(0,Date.now()-e.t0),preview:'children'}:{took:Math.max(0,(e.t1??e.t0)-e.t0)}),
- },c:children}
+ },c:[...toolBody(key,e,json,props),...diffs]}
 }
 
 function readGroup(items:Item[],json:boolean):Node{

@@ -1,5 +1,5 @@
 import {expect,test} from 'bun:test'
-import {normalizeToolHead,normalizeToolProps} from '../src/tool-display'
+import {formatWorkerToolRow,mcpCall,normalizeToolHead,normalizeToolProps,summarizeShellCommand,unwrapShellCommand} from '../src/tool-display'
 import {apc,TspProxy,workerChatBlocks} from '../src/tsp-proxy'
 import type {ToolEvent,WorkerView} from '../src/types'
 
@@ -40,7 +40,7 @@ test('access and icon inference use tool names, titles and target kinds conserva
 test('MCP heads keep their server and values, including quoted commas and unfamiliar arguments',()=>{
  const args='worker_id="w_757d3ac0fa6b4134", view="summary"'
  const clean={title:'Read worker',name:'mcp',target:'w_757d3ac0fa6b4134 · summary',meta:['tern-orchestration']}
- for(const title of ['Called read_worker from tern-orchestration','tern-orchestration: read_worker','mcp__tern-orchestration__read_worker']){
+ for(const title of ['Called read_worker from tern-orchestration','tern-orchestration: read_worker','mcp__tern-orchestration__read_worker','tern-orchestration/read_worker']){
   expect(normalizeToolProps({title,target:args})).toEqual(clean)
  }
  for(const [tool,title] of Object.entries({list_agents:'List agents',delegate_task:'Delegate task',send_to_worker:'Send to worker',stop_worker:'Stop worker',render_widget:'Render widget'})){
@@ -52,6 +52,69 @@ test('MCP heads keep their server and values, including quoted commas and unfami
  expect(normalizeToolHead('mcp__catalog__lookup',malformed).target).toBe(malformed)
  expect(normalizeToolHead('Calling report_done from tern-orchestration').title).toBe('Calling report_done from tern-orchestration')
  expect(normalizeToolHead('Error: timeout')).toEqual({title:'Error: timeout'})
+ for(const path of ['src/broker.ts','./foo','../foo','C:/foo','docs/file.md','a/file.js','src/main.rs','pkg/meta.json','a/b/c','/usr/bin']){
+  expect(mcpCall(path)).toBeUndefined()
+ }
+})
+
+test('shell wrappers are removed only for a recognized executable and command switch',()=>{
+ for(const [raw,script] of [
+  ['"C:\\Tools With Spaces\\pwsh.exe" -NoLogo -NoProfile -Command "git diff --stat"','git diff --stat'],
+  ['C:\\Tools With Spaces\\pwsh.exe -NoLogo -NoProfile -Command git status','git status'],
+  ["powershell.exe -NonInteractive -Command 'Get-Content file.ts'",'Get-Content file.ts'],
+  ['pwsh -c echo "a  b"','echo "a  b"'],
+  ['pwsh.exe -NoProfile -ExecutionPolicy Bypass -COMMAND "Get-Location"','Get-Location'],
+  ['C:\\Tools\\cmd.exe /C npm test','npm test'],
+  ['cmd /d /s /c "echo done"','echo done'],
+  ["/bin/bash -lc 'rg \"one two\" src'",'rg "one two" src'],
+  ['/bin/zsh -lc "ls src"','ls src'],
+  ["sh -c 'echo a\necho b'",'echo a\necho b'],
+ ]){
+  expect(unwrapShellCommand(raw)).toBe(script)
+  expect(normalizeToolProps({title:'Bash',target:raw,targetKind:'command'}))
+   .toMatchObject({command:raw,target:script,targetKind:'command',access:'execute'})
+ }
+ for(const raw of ['  echo "pwsh -c ls"  ','notpwsh.exe -Command "ls"','powershell -File build.ps1','pwsh -EncodedCommand ABC','cmd /k dir','bash -l file.sh','sh -c','env sh -c "ls"']){
+  expect(unwrapShellCommand(raw)).toBe(raw)
+ }
+})
+
+test('command headings summarize only the actual command and keep fallback shell names',()=>{
+ for(const [title,commands] of Object.entries({
+  'Git diff':['git diff -- src'],'Git status':['git status -sb'],'Git log':['git log -1'],
+  'Run tests':['bun test','npm.cmd test','cargo test --lib','pytest -x'],
+  Typecheck:['tsc','bunx tsc --noEmit'],Search:['rg foo','Select-String foo'],
+  Read:['Get-Content a.ts','cat a.ts'],List:['Get-ChildItem','ls -la'],
+  PowerShell:['pwsh -c Write-Host hello'],Bash:['bash -lc "echo git status"','git statusReport','list'],
+ })){
+  for(const command of commands){
+   expect(summarizeShellCommand(command)).toBe(title)
+   expect(normalizeToolProps({title:'Bash',command,targetKind:'text'}))
+    .toMatchObject({title,target:unwrapShellCommand(command),command,targetKind:'command',access:'execute'})
+  }
+ }
+})
+
+test('a launcher before PowerShell remains part of the displayed command',()=>{
+ for(const command of ['env pwsh.exe -Command "ls"','time pwsh.exe -Command "ls"','C:\\Tools\\env.exe .\\pwsh.exe -Command "ls"','C:\\Tools\\time.exe tools\\pwsh.exe -Command "ls"']){
+  expect(unwrapShellCommand(command)).toBe(command)
+  expect(normalizeToolProps({title:'Bash',command})).toMatchObject({title:'Bash',target:command,command})
+ }
+})
+
+test('ACP shows unwrapped commands without replacing provider intent or the exact copy value',()=>{
+ const send=frames()
+ const command='  "C:\\Tools\\pwsh.exe" -NoProfile -Command "git  diff --stat"  '
+ const [tool]=send(add('s','tool',{title:'Bash',command,targetKind:'text'}))
+ expect(tool[4].p).toMatchObject({title:'Git diff',target:'git  diff --stat',targetKind:'command',command})
+ expect(send(['set','s',{command:'pwsh -c "bun test"'}])[0][2])
+  .toMatchObject({title:'Run tests',target:'bun test',command:'pwsh -c "bun test"'})
+ expect(normalizeToolProps({title:'Bash',command,intent:'Check changes',target:'Check changes',targetKind:'text'}))
+  .toMatchObject({title:'Bash',command,intent:'Check changes',target:'Check changes',targetKind:'text'})
+ expect(normalizeToolProps({title:'Bash',intent:'Check changes',target:command,targetKind:'command'}))
+  .toMatchObject({title:'Bash',command,intent:'Check changes',target:'git  diff --stat'})
+ expect(normalizeToolProps({title:command})).toMatchObject({title:'Git diff',command,target:'git  diff --stat'})
+ expect(normalizeToolProps({title:'Tool',target:command})).toMatchObject({title:'Git diff',command,target:'git  diff --stat',access:'execute'})
 })
 
 test('display path cleanup leaves raw Windows roots, commands, patterns and spans untouched',()=>{
@@ -144,8 +207,8 @@ test('partial ACP updates recompute inferred props from unmodified child values'
  const [mcp]=send(add('a','tool',{title:'Called read_worker from tern-orchestration',target,meta:['one']}))
  expect(mcp[4].p).toMatchObject({name:'mcp',title:'Read worker',target:'w_1 · summary',meta:['one','tern-orchestration']})
  expect(send(['set','a',{meta:['two']}])).toEqual([['set','a',{meta:['two','tern-orchestration']}]])
- expect(send(['set','a',{title:'Bash',target:'bun test'}])).toEqual([['set','a',{title:'Bash',target:'bun test',name:'bash',access:'execute',targetKind:'command',command:'bun test',meta:['two']}]])
- expect(send(['set','a',{access:'read',command:'bun test --watch',intent:'Check changes'}])[0][2]).toEqual({access:'read',command:'bun test --watch',intent:'Check changes'})
+ expect(send(['set','a',{title:'Bash',target:'bun test'}])).toEqual([['set','a',{title:'Run tests',target:'bun test',name:'bash',access:'execute',targetKind:'command',command:'bun test',meta:['two']}]])
+ expect(send(['set','a',{access:'read',command:'bun test --watch',intent:'Check changes'}])[0][2]).toEqual({title:'Bash',access:'read',command:'bun test --watch',intent:'Check changes'})
  expect(send(['set','a',{target:'Display'}])).toEqual([['set','a',{target:'Display'}]])
  expect(send(['set','a',{took:500,status:'done'}])).toEqual([['set','a',{took:500,status:'done'}]])
 })
@@ -172,6 +235,144 @@ test('worker chat uses the same heads, raw targets, timestamps and diff stats as
  expect(run.p).toMatchObject({intent:'Check the build',name:'bash',access:'execute',command:'bun test',targetKind:'command',exit:0,at:10,took:700})
  expect(mcp.p).toMatchObject({title:'Read worker',name:'mcp',target:'w_2 · tools',meta:['tern-orchestration']})
  expect(grep.p).toMatchObject({name:'grep',target:'\\w+',targetKind:'pattern',access:'read'})
+})
+
+test('worker chat separates raw shell labels, command targets and tool summaries',()=>{
+ const command='powershell -Command "git status"'
+ for(const label of [command,'git status','exec_command','Shell','Run command','Bash '+command]){
+  const [node]=workerTools([{label,target:command,kind:'execute',output:'ok'}])
+  expect(node.p).toMatchObject({title:'Git status',name:'bash',target:'git status',command,targetKind:'command'})
+  expect(node.p?.intent).toBeUndefined()
+  expect(node.c?.[0].k).toBe('ansi')
+ }
+ const [titleOnly,summary]=workerTools([{label:command,kind:'execute'},{label:'Inspect changes',target:command,kind:'execute'}])
+ expect(titleOnly.p).toMatchObject({title:'Git status',target:'git status',command})
+ expect(summary.p).toMatchObject({title:'Inspect changes',intent:'Inspect changes',target:'git status',command})
+})
+
+test('summary-only labels have no copy command or tape command',()=>{
+ for(const label of ['Run tests','Run project checks','Execute tests','CI/CD checks','Run pytest for modified files','Run git diff for review',
+  'PowerShell checks','Ran pytest for modified files','Bash checks','Shell diagnostics','Terminal setup','Ran git status for review']){
+  expect(normalizeToolHead(label)).toMatchObject({title:label})
+  expect(normalizeToolHead(label).command).toBeUndefined()
+  expect(normalizeToolProps({name:'bash',title:label}).command).toBeUndefined()
+  expect(normalizeToolProps({title:label,targetKind:'command'}).command).toBeUndefined()
+  for(const kind of [undefined,'execute']){
+   const [node]=workerTools([{label,kind}])
+   expect(node.p?.title).toBe(label)
+   expect(node.p?.command).toBeUndefined()
+   expect(node.p?.target).toBeUndefined()
+   const row=formatWorkerToolRow({workerId:'w',dispatchId:'d',label,kind,state:'ok',t0:1})
+   expect(row.activity).toBe(label)
+   expect(row.command).toBeUndefined()
+  }
+ }
+ expect(normalizeToolProps({title:'Run tests',command:'bun test'})).toMatchObject({title:'Run tests',command:'bun test'})
+ const title='Run pytest for modified files'
+ expect(normalizeToolProps({title,command:'pytest tests'})).toMatchObject({title,intent:title,command:'pytest tests'})
+})
+
+test('ACP summary changes clear derived commands and preserve supplied command inputs',()=>{
+ const send=frames()
+ const [tool]=send(add('s','tool',{title:'Bash git status'}))
+ expect(tool[4].p.command).toBe('git status')
+ expect(send(['set','s',{title:'PowerShell checks'}])[0][2])
+  .toMatchObject({title:'PowerShell checks',target:null,targetKind:null,command:null})
+ const target='pytest tests/test_file.py'
+ const title='Ran pytest for modified files'
+ expect(send(['set','s',{title,target}])[0][2]).toMatchObject({title,target,targetKind:'command',command:target})
+ expect(send(['set','s',{target:null}])[0][2]).toMatchObject({target:null,targetKind:null,command:null})
+ const command='pwsh -c "Get-Location"'
+ expect(normalizeToolProps({title:'PowerShell checks',command}).command).toBe(command)
+})
+
+test('worker summaries need a supplied target even when they match an inline ACP command',()=>{
+ for(const kind of ['execute',undefined]){
+  const label='Ran pytest'
+  const [summary,actual]=workerTools([{label,kind},{label,kind,target:'pytest'}])
+  expect(summary.p?.title).toBe(label)
+  expect(summary.p?.command).toBeUndefined()
+  expect(summary.p?.target).toBeUndefined()
+  expect(actual.p).toMatchObject({target:'pytest',targetKind:'command',command:'pytest'})
+ }
+})
+
+test('shell summaries keep supplied commands and do not turn their verbs into paths',()=>{
+ const label='List sources',target='ls src'
+ const expected={title:label,intent:label,command:target,target,targetKind:'command',access:'execute'}
+ for(const kind of ['execute',undefined]){
+  const [node]=workerTools([{label,target,kind,output:'a.ts'}])
+  expect(node.p).toMatchObject(expected)
+  expect(node.c?.[0].k).toBe('ansi')
+ }
+ expect(normalizeToolHead(label,target)).toMatchObject(expected)
+ expect(normalizeToolHead(label,target,'path').command).toBeUndefined()
+ const [summary]=workerTools([{label,kind:'execute'}])
+ expect(summary.p?.title).toBe(label)
+ expect(summary.p?.command).toBeUndefined()
+})
+
+test('PowerShell display handles long multiline bodies and clipped closing quotes without changing the copy value',()=>{
+ const prefix='"pwsh.exe" -NoProfile -Command "'
+ const body="Write-Output 'two  spaces'\r\n  Write-Output '"+'pattern'.repeat(2400)+"'\nGet-ChildItem"
+ const full=prefix+body+'"'
+ for(const [command,script] of [
+  [full,body],
+  [full.slice(0,4096),full.slice(prefix.length,4096)],
+  [full.slice(0,16384),full.slice(prefix.length,16384)],
+  [prefix+'git diff --stat\nWrite-Output "done""','git diff --stat\nWrite-Output "done"'],
+ ]){
+  expect(unwrapShellCommand(command)).toBe(script)
+  const [worker]=workerTools([{label:'Shell',target:command,kind:'execute'}])
+  for(const props of [worker.p,normalizeToolProps({title:'Bash',command})]){
+   expect(props?.target).toBe(script)
+   expect(props?.command).toBe(command)
+   expect(props?.targetKind).toBe('command')
+  }
+ }
+})
+
+test('a literal ls command without a kind differs from a list tool with a path',()=>{
+ const [shell,list]=workerTools([{label:'ls src',output:'a.ts'},{label:'List files src'}])
+ const expected={title:'List',target:'ls src',targetKind:'command',command:'ls src',access:'execute'}
+ expect(shell.p).toMatchObject(expected)
+ expect(shell.c?.[0].k).toBe('ansi')
+ expect(normalizeToolHead('ls src')).toMatchObject(expected)
+ expect(list.p).toMatchObject({title:'List',target:'src',targetKind:'path',access:'read'})
+ expect(list.p?.command).toBeUndefined()
+})
+
+test('relative executables keep copyable commands and terminal output even with two path segments',()=>{
+ for(const label of ['bin/test','foo/bar','scripts/build']){
+  expect(mcpCall(label)).toBeUndefined()
+  for(const target of [undefined,label,label+' --check']){
+   const [node]=workerTools([{label,kind:'execute',target,output:'ok'}])
+   expect(node.p).toMatchObject({name:'bash',command:target??label,targetKind:'command',access:'execute'})
+   expect(node.c?.[0].k).toBe('ansi')
+  }
+ }
+ const title='my-tools/run'
+ expect(normalizeToolProps({title,command:title})).toMatchObject({name:'bash',command:title,access:'execute'})
+ expect(normalizeToolProps({title,targetKind:'command'})).toMatchObject({name:'bash',command:title,access:'execute'})
+ expect(normalizeToolHead(title,title,'command')).toMatchObject({name:'bash',command:title,access:'execute'})
+ for(const target of [title,title+' --check','pwsh -c "git status"']){
+  const [node]=workerTools([{label:title,kind:'execute',target,output:'ok'}])
+  expect(node.p).toMatchObject({name:'bash',command:target,access:'execute'})
+  expect(node.c?.[0].k).toBe('ansi')
+ }
+ expect(normalizeToolProps({name:'mcp',title:'catalog/lookup'})).toMatchObject({name:'mcp',title:'lookup',meta:['catalog']})
+})
+
+test('MCP workers with execute kind display code instead of a terminal while running and settled',()=>{
+ for(const label of ['tern-orchestration/report_done','tern-orchestration: report_done','mcp__tern-orchestration__report_done','Called report_done from tern-orchestration']){
+  for(const state of ['run','ok','err'] as const){
+   const target=state==='ok'?'dispatch_id="d1"':undefined
+   const [node]=workerTools([{label,kind:'execute',state,target,output:'{"ok":true}'}])
+   expect(node.p).toMatchObject({title:'Report done',name:'mcp',meta:['tern-orchestration']})
+   expect(node.p?.command).toBeUndefined()
+   expect(node.c).toMatchObject([{k:'code',p:{text:'{"ok":true}'}}])
+  }
+ }
 })
 
 test('native omp tool adds, updates and nested diffs retain their original props',()=>{

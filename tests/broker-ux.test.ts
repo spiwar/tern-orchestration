@@ -356,6 +356,23 @@ test('read_worker returns a bounded summary and paginates plain transcript text'
  expect(transcript).toBe('[thought] Checking the inputs.\n[message] '+text+'\n[report] Confirmed the result.')
 })
 
+test('tray activity and read_worker summarize commands before applying display limits',async()=>{
+ const {b,env}=await setup()
+ const {worker_id,dispatch_id}=await callTool('delegate_task',{task:'Check changes'},env)
+ const command='"C:\\Tools\\pwsh.exe" -NoProfile -NoLogo -NonInteractive -Command "git diff --stat"'
+ const event={dispatchId:dispatch_id,kind:'execute',state:'run' as const,t0:Date.now(),label:command,target:command}
+ b.tool(worker_id,event)
+ expect(b.traySnapshot('test')[0].doing).toBe('Git diff --stat')
+ expect(b.store.tools(worker_id,1)[0]).toMatchObject({label:command,target:command})
+ const row={label:'Git diff',target:'git diff --stat',state:'run'}
+ expect((await callTool('read_worker',{worker_id},env)).recent_tools).toEqual([row])
+ expect((await callTool('read_worker',{worker_id,view:'tools'},env)).tools).toEqual([row])
+ b.tool(worker_id,{...event,label:'Check project',target:'cmd /s /c "bun test"'})
+ expect(b.traySnapshot('test')[0].doing).toBe('Check project bun test')
+ b.tool(worker_id,{...event,label:'tern-orchestration/read_worker',target:'worker_id="w_2", view="tools"'})
+ expect(b.traySnapshot('test')[0].doing).toBe('Read worker w_2 · tools')
+})
+
 test('read_worker tool pages contain concise rows and advance by row offset',async()=>{
  const {b,env}=await setup()
  const {worker_id,dispatch_id}=await callTool('delegate_task',{task:'Review history'},env)

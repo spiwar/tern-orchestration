@@ -416,9 +416,15 @@ INSERT OR IGNORE INTO coordinators(id,provider)
   const {output,details,diffs,fileCounts}=toolDetails(e,old,previous?.fileCounts)
   const stored=JSON.stringify({...details,fileCounts})
   if(old){
-   const event:ToolEvent={...old,label:e.label.trim()||old.label,target:e.target?.trim()||old.target,
+   const label=e.label.trim()
+   const generic=/^(?:exec_command|shell_command|shell|bash|tool|run_command|mcp)$/i
+   const keepLabel=!label||generic.test(label)&&old.label.trim()&&!generic.test(old.label.trim())
+   const target=e.target?.trim()
+   const keepCommand=old.kind==='execute'&&old.target&&target&&(e.locations?.some(l=>l.path===target)||e.diffs?.some(d=>d.path===target))
+   const kind=old.kind==='mcp'&&e.kind==='execute'?old.kind:e.kind??old.kind
+   const event:ToolEvent={...old,label:keepLabel?old.label:label,target:keepCommand?old.target:target||old.target,
     state:old.state!=='run'&&e.state==='run'?old.state:e.state??old.state,t1:old.t1??e.t1,files:e.files?[...new Set([...(old.files??[]),...e.files])]:old.files,output,...details,
-    kind:e.kind??old.kind,diffs,cwd:e.cwd??old.cwd,exitCode:e.exitCode??old.exitCode}
+    kind,diffs,cwd:e.cwd??old.cwd,exitCode:e.exitCode??old.exitCode}
    this.db.run('UPDATE tool_events SET label=?,state=?,t1=?,target=?,files=?,output=?,kind=?,diffs=?,cwd=?,exitCode=?,details=? WHERE id=?',
     [event.label,event.state,event.t1??null,event.target??null,JSON.stringify(event.files??[]),event.output??null,event.kind??null,event.diffs?JSON.stringify(event.diffs):null,event.cwd??null,event.exitCode??null,stored,event.id!])
    return{inserted:false,event}
