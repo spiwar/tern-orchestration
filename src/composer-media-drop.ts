@@ -5,7 +5,8 @@ import {basename,extname,join,posix,win32} from 'node:path'
 import {fileURLToPath,pathToFileURL} from 'node:url'
 import {deflateSync} from 'node:zlib'
 import {CLIPBOARD_OSC,sniffImage,type MediaChip} from './composer-image-bridge'
-import {MAX_AUDIO_SECONDS,audioMime,embedManifest,formatBytes,formatDuration,mediaKind,mediaTool,pngChunk,probeMedia,runMediaTool,type MediaKind,type MediaManifest,type MediaProbe} from './media-attachments'
+import {MAX_AUDIO_SECONDS,audioMime,embedManifest,formatBytes,formatDuration,mediaKind,mediaTool,probeMedia,runMediaTool,type MediaKind,type MediaManifest,type MediaProbe} from './media-attachments'
+import {pngChunk} from './png'
 import {MAX_BLOB_BYTES,imageBlob,parseImageDimensions,type ImageBlob} from './read-image-preview'
 
 export {sniffImage}
@@ -300,12 +301,13 @@ function attributes(header:string){
 export interface MediaDropHost{
  writeChild(data:string):void
  capture?(body:string):void
- expect(image:ImageBlob,chip:MediaChip):void
+ expect(image:ImageBlob,chip?:MediaChip,wireMime?:string):void
+ pack?(image:ImageBlob):ImageBlob
  toast(text:string,sub?:string):void
  gateway():boolean
  cwd():string|undefined
 }
-type Transfer={mime:string;bytes:Uint8Array;expect?:{image:ImageBlob;chip:MediaChip};done:(ok:boolean)=>void}
+type Transfer={mime:string;bytes:Uint8Array;expect?:{image:ImageBlob;chip?:MediaChip;pack?:boolean};done:(ok:boolean)=>void}
 
 const packetBody=(frame:string)=>frame.slice(CLIPBOARD_OSC.length,frame.endsWith(ST)?-2:-1)
 const packetCost=(frame:string)=>Math.max(128,frame.length)
@@ -387,13 +389,31 @@ class ClipboardImage{
 
  get resize(){return !!this.mime}
 
- forward(host:MediaDropHost,bytes?:Buffer){
+ private bytes(){
+  return Buffer.concat(this.parts.length?this.parts:this.frames.map(frame=>Buffer.from(payload(frame),'base64')))
+ }
+
+ forward(host:MediaDropHost,fitted?:{bytes:Buffer;mime:string}){
   if(this.reason){
    host.toast(this.reason,'Clipboard image')
    return this.done
   }
+  if(host.pack){
+   const bytes=fitted?.bytes??this.bytes(),mime=fitted?(sniffImage(bytes)??fitted.mime):sniffImage(bytes)
+   const image=mime&&imageBlob(bytes,mime)
+   if(image){
+    const packed=host.pack(image)
+    host.capture?.('type=read:status=ERROR')
+    if(packed!==image){
+     host.expect(image,undefined,packed.mime)
+     return pasteData(this.header,Buffer.from(packed.bytes.buffer,packed.bytes.byteOffset,packed.bytes.byteLength))+this.done
+    }
+    host.expect(image,undefined,image.mime)
+    return (fitted?pasteData(this.header,fitted.bytes):this.frames.join(''))+this.done
+   }
+  }
   let data=''
-  if(bytes)data=pasteData(this.header,bytes,host.capture)
+  if(fitted)data=pasteData(this.header,fitted.bytes,host.capture)
   else{
    if(host.capture)for(const frame of this.frames)host.capture(packetBody(frame))
    data=this.frames.join('')
@@ -632,7 +652,7 @@ export class ComposerMediaDrop{
      try{
       const result=item.resize?await item.fit(AbortSignal.any([this.abort.signal,AbortSignal.timeout(MEDIA_TIMEOUT_MS)])):undefined
       if(generation!==this.generation)return
-      this.host.writeChild(item.forward(this.host,result?.bytes))
+      this.host.writeChild(item.forward(this.host,result))
      }catch(error){
       if(generation!==this.generation)return
       this.host.writeChild(item.done)
@@ -645,7 +665,7 @@ export class ComposerMediaDrop{
      const prepared=await prepareMedia(item.path,item.kind,{gateway:this.host.gateway(),signal:this.abort.signal})
      if(generation!==this.generation)return
      const image=imageBlob(prepared.bytes,prepared.mime)
-     if(await this.transfer(prepared.mime,prepared.bytes,image&&{image,chip:prepared.chip}))continue
+     if(await this.transfer(prepared.mime,prepared.bytes,image&&{image,chip:prepared.chip,pack:item.kind==='image'}))continue
     }catch(error){reason=error instanceof Error?error.message:String(error)}
     if(generation!==this.generation)return
     const fallback=item.kind==='image'?`[Image not attached] ${pathToFileURL(item.path).href}`:item.raw
@@ -672,8 +692,16 @@ export class ComposerMediaDrop{
   const current=this.current
   this.current=undefined
   if(!current)return
-  if(current.expect)this.host.expect(current.expect.image,current.expect.chip)
-  this.host.writeChild(pasteReply(current.mime,current.bytes,frame.match(/:id=([A-Za-z0-9_+.-]+)/)?.[1]))
+  let bytes=current.bytes,wireMime:string|undefined
+  if(current.expect){
+   const {image,chip,pack}=current.expect
+   if(pack&&this.host.pack){
+    const packed=this.host.pack(image)
+    if(packed!==image){bytes=packed.bytes;wireMime=packed.mime}
+   }
+   this.host.expect(image,chip,wireMime)
+  }
+  this.host.writeChild(pasteReply(current.mime,bytes,frame.match(/:id=([A-Za-z0-9_+.-]+)/)?.[1]))
   current.done(true)
  }
 

@@ -3,9 +3,11 @@ import {mkdirSync,mkdtempSync,readFileSync,rmSync,truncateSync,writeFileSync} fr
 import {homedir,tmpdir} from 'node:os'
 import {isAbsolute,join,relative} from 'node:path'
 import {pathToFileURL} from 'node:url'
+import type {MediaChip} from '../src/composer-image-bridge'
 import {ComposerMediaDrop,dropTargets,encodePng,pasteEvent,pasteReply,peaksOf,prepareMedia,sniffImage,uriListTargets,waveformPng} from '../src/composer-media-drop'
-import {embedManifest,extractManifest,mediaTool,pngChunk,runMediaTool,type MediaManifest} from '../src/media-attachments'
-import {MAX_BLOB_BYTES,parseImageDimensions} from '../src/read-image-preview'
+import {embedManifest,extractManifest,mediaTool,runMediaTool,type MediaManifest} from '../src/media-attachments'
+import {pngChunk} from '../src/png'
+import {MAX_BLOB_BYTES,imageBlob,parseImageDimensions,type ImageBlob} from '../src/read-image-preview'
 import {TspProxy} from '../src/tsp-proxy'
 
 let dir:string|undefined
@@ -29,19 +31,42 @@ function largePng(){
  return Buffer.concat([png.subarray(0,33),pngChunk('paDd',Buffer.alloc(22*1024*1024-png.length-12)),png.subarray(33)])
 }
 
-function clipboard(clipboardTimeoutMs?:number){
- const writes:string[]=[],warnings:string[]=[],captures:string[]=[]
+function clipboard(clipboardTimeoutMs?:number,relay?:{pack:(image:ImageBlob)=>ImageBlob}){
+ const writes:string[]=[],warnings:string[]=[],captures:string[]=[],expects:{image:ImageBlob;chip?:MediaChip;wireMime?:string}[]=[],packed:ImageBlob[]=[]
  const event=Promise.withResolvers<void>(),sent=Promise.withResolvers<void>()
  const drop=new ComposerMediaDrop({
   writeChild(data){writes.push(data);event.resolve();if(data.endsWith('\r'))sent.resolve()},
-  capture(body){captures.push(body)},expect(){},toast(text){warnings.push(text)},gateway:()=>true,cwd:()=>dir,
+  capture(body){captures.push(body)},
+  expect(image,chip,wireMime){expects.push({image,chip,wireMime})},
+  ...(relay?{pack(image){packed.push(image);return relay.pack(image)}}:{}),
+  toast(text){warnings.push(text)},gateway:()=>true,cwd:()=>dir,
  },{clipboardTimeoutMs})
  const forward=(wire:string)=>{
   let result=''
   for(const [frame,body] of wire.matchAll(/\x1b\]5522;(.+?)\x1b\\/g))result+=drop.host5522(body,frame)
   return result
  }
- return {drop,writes,warnings,captures,forward,event:event.promise,sent:sent.promise}
+ return {drop,writes,warnings,captures,expects,packed,forward,event:event.promise,sent:sent.promise}
+}
+
+function largeGif(){
+ const chunks=[Buffer.from('GIF89a','latin1'),Buffer.from([2,0,2,0,0x81,0,0]),Buffer.alloc(12,1),Buffer.from([0x21,0xfe])]
+ const block=Buffer.alloc(255,1)
+ for(let i=0;i<260;i++)chunks.push(Buffer.from([255]),block)
+ chunks.push(Buffer.from([0,0x3b]))
+ return Buffer.concat(chunks)
+}
+
+function relayPack(threshold=64*1024){
+ let serial=0
+ const carriers:ImageBlob[]=[]
+ const pack=(image:ImageBlob)=>{
+  if(image.bytes.length<threshold)return image
+  const carrier=imageBlob(encodePng(new Uint8Array([serial++%256,7,9,255]),1,1),'image/png')!
+  carriers.push(carrier)
+  return carrier
+ }
+ return {pack,carriers}
 }
 
 function replyData(wire:string){
@@ -582,4 +607,203 @@ test.skipIf(!ffmpeg)('real media: omp contact sheet, audio-only video routing, w
  const size=parseImageDimensions(fitted.bytes,fitted.mime)!
  expect(Math.max(size.width,size.height)).toBeLessThanOrEqual(4096)
  expect(fitted.chip.meta).toBe('4200×300')
+})
+test('large file images pack after manifest and forward a carrier while expecting the original image',async()=>{
+ const {media}=fixture()
+ const gif=join(media,'shot.gif')
+ writeFileSync(gif,largeGif())
+ const relay=relayPack()
+ const {drop,writes,warnings,captures,expects,packed,event,sent}=clipboard(undefined,{pack:relay.pack})
+ try{
+  expect(drop.paste(quote(gif))).toBe('')
+  expect(drop.keys('\r')).toBe('')
+  await event
+  drop.childRead(drop.localRead+':id=r9')
+  await sent
+  const prepared=await prepareMedia(gif,'image',{gateway:true})
+  const original=imageBlob(prepared.bytes,prepared.mime)!
+  expect(packed).toHaveLength(1)
+  expect(packed[0].id).toBe(original.id)
+  expect(Buffer.from(packed[0].bytes).equals(original.bytes)).toBe(true)
+  expect(packed[0].mime).toBe('image/gif')
+  expect(relay.carriers).toHaveLength(1)
+  const carrier=relay.carriers[0]
+  const data=replyData(writes[1])
+  expect(data.equals(carrier.bytes)).toBe(true)
+  expect(sniffImage(data)).toBe('image/png')
+  expect(data.length).toBeLessThan(MAX_BLOB_BYTES)
+  expect(writes[0]).toContain(';'+Buffer.from('image/gif').toString('base64'))
+  expect(writes[1]).toContain('status=DATA:id=r9:mime='+Buffer.from('image/gif').toString('base64')+';')
+  expect(expects).toHaveLength(1)
+  expect(expects[0].image.id).toBe(original.id)
+  expect(expects[0].chip).toEqual({kind:'image',name:'shot.gif',meta:'2×2'})
+  expect(expects[0].wireMime).toBe('image/png')
+  expect(extractManifest(expects[0].image.bytes,'image/gif')?.manifest).toMatchObject({kind:'image',path:gif,name:'shot.gif',width:2,height:2,mime:'image/gif'})
+  expect(captures).toEqual([])
+  expect(warnings).toEqual([])
+ }finally{drop.reset()}
+})
+
+test('small file images still transfer unchanged and expect their chip when pack declines them',async()=>{
+ const {files}=fixture()
+ const relay=relayPack()
+ const {drop,writes,expects,packed,event,sent}=clipboard(undefined,{pack:relay.pack})
+ try{
+  expect(drop.paste(quote(files.png))).toBe('')
+  expect(drop.keys('\r')).toBe('')
+  await event
+  drop.childRead(drop.localRead)
+  await sent
+  const prepared=await prepareMedia(files.png,'image',{gateway:true})
+  expect(packed).toHaveLength(1)
+  expect(relay.carriers).toEqual([])
+  expect(replyData(writes[1]).equals(prepared.bytes)).toBe(true)
+  expect(expects).toHaveLength(1)
+  expect(Buffer.from(expects[0].image.bytes).equals(prepared.bytes)).toBe(true)
+  expect(expects[0].chip).toEqual({kind:'image',name:'shot.png',meta:'3×2'})
+  expect(expects[0].wireMime).toBeUndefined()
+ }finally{drop.reset()}
+})
+
+test('file images are not packed when the child never reads and the transfer is reset',async()=>{
+ const {media}=fixture()
+ const gif=join(media,'shot.gif')
+ writeFileSync(gif,largeGif())
+ const relay=relayPack()
+ const {drop,warnings,expects,packed,event}=clipboard(undefined,{pack:relay.pack})
+ try{
+  expect(drop.paste(quote(gif))).toBe('')
+  await event
+  expect(packed).toEqual([])
+  expect(relay.carriers).toEqual([])
+  expect(expects).toEqual([])
+  drop.reset()
+  expect(packed).toEqual([])
+  expect(relay.carriers).toEqual([])
+  expect(expects).toEqual([])
+  expect(warnings).toEqual([])
+ }finally{drop.reset()}
+})
+
+test('raw non-PNG clipboard replies keep the requested wire mime for a PNG carrier and expect the full original',()=>{
+ const gif=largeGif()
+ const relay=relayPack()
+ const {drop,writes,warnings,captures,expects,packed,forward}=clipboard(undefined,{pack:relay.pack})
+ try{
+  const wire=pasteReply('image/gif',gif,'r7')
+  const reply=forward(wire)
+  expect(reply.startsWith(packet('OK:id=r7'))).toBe(true)
+  expect(reply.endsWith(packet('DONE:id=r7'))).toBe(true)
+  expect(reply).not.toBe(wire)
+  const data=replyData(reply)
+  expect(sniffImage(data)).toBe('image/png')
+  expect(data.length).toBeLessThan(MAX_BLOB_BYTES)
+  expect(relay.carriers).toHaveLength(1)
+  expect(data.equals(relay.carriers[0].bytes)).toBe(true)
+  expect(reply).toContain('status=DATA:id=r7:mime='+Buffer.from('image/gif').toString('base64')+';')
+  expect(packed).toHaveLength(1)
+  expect(packed[0].mime).toBe('image/gif')
+  expect(Buffer.from(packed[0].bytes).equals(gif)).toBe(true)
+  expect(expects).toHaveLength(1)
+  expect(expects[0].image.mime).toBe('image/gif')
+  expect(Buffer.from(expects[0].image.bytes).equals(gif)).toBe(true)
+  expect(expects[0].chip).toBeUndefined()
+  expect(expects[0].wireMime).toBe('image/png')
+  expect(captures).toEqual(['type=read:status=ERROR'])
+  expect(writes).toEqual([])
+  expect(warnings).toEqual([])
+ }finally{drop.reset()}
+})
+
+test('small raw clipboard images stay byte-identical when pack declines them',()=>{
+ const relay=relayPack()
+ const {drop,warnings,captures,expects,packed,forward}=clipboard(undefined,{pack:relay.pack})
+ try{
+  const png=encodePng(new Uint8Array(4).fill(3),1,1)
+  const wire=pasteReply('image/png',png,'r3')
+  expect(forward(wire)).toBe(wire)
+  expect(packed).toHaveLength(1)
+  expect(Buffer.from(packed[0].bytes).equals(png)).toBe(true)
+  expect(relay.carriers).toEqual([])
+  expect(expects).toHaveLength(1)
+  expect(Buffer.from(expects[0].image.bytes).equals(png)).toBe(true)
+  expect(expects[0].chip).toBeUndefined()
+  expect(expects[0].wireMime).toBe('image/png')
+  expect(captures).toEqual(['type=read:status=ERROR'])
+  expect(warnings).toEqual([])
+ }finally{drop.reset()}
+})
+
+test.skipIf(!ffmpeg)('resized raw clipboard images pack the fitted image and forward only the carrier',async()=>{
+ const relay=relayPack(1)
+ const {drop,writes,warnings,captures,expects,packed,forward,sent}=clipboard(undefined,{pack:relay.pack})
+ const wire=pasteReply('image/png',largePng(),'r2')
+ const start=packet('OK:id=r2'),done=packet('DONE:id=r2')
+ try{
+  drop.nativeMedia=true
+  expect(forward(wire)).toBe(start)
+  expect(drop.keys('draft\r')).toBe('')
+  await sent
+  expect(writes).toHaveLength(2)
+  expect(writes[1]).toBe('draft\r')
+  expect(packed).toHaveLength(1)
+  expect(packed[0].mime).toBe('image/png')
+  expect(parseImageDimensions(packed[0].bytes,'image/png')).toEqual({width:4096,height:32})
+  expect(relay.carriers).toHaveLength(1)
+  const data=replyData(writes[0])
+  expect(data.equals(relay.carriers[0].bytes)).toBe(true)
+  expect(sniffImage(data)).toBe('image/png')
+  expect(writes[0].endsWith(done)).toBe(true)
+  expect(writes[0]).toContain('status=DATA:id=r2:mime='+Buffer.from('image/png').toString('base64')+';')
+  expect(expects).toHaveLength(1)
+  expect(expects[0].image).toBe(packed[0])
+  expect(expects[0].chip).toBeUndefined()
+  expect(expects[0].wireMime).toBe('image/png')
+  expect(captures).toEqual(['type=read:status=ERROR'])
+  expect(warnings).toEqual([])
+ }finally{drop.reset()}
+},15000)
+
+test('mixed file drops pack only images and leave audio attachments untouched',async()=>{
+ const {files,media}=fixture()
+ const gif=join(media,'shot.gif')
+ writeFileSync(gif,largeGif())
+ const relay=relayPack()
+ const writes:string[]=[],expects:{image:ImageBlob;chip?:MediaChip;wireMime?:string}[]=[],packed:ImageBlob[]=[],captures:string[]=[],warnings:string[]=[]
+ const first=Promise.withResolvers<void>(),second=Promise.withResolvers<void>()
+ const drop=new ComposerMediaDrop({
+  writeChild(data){writes.push(data);if(writes.length===1)first.resolve();if(writes.length===3)second.resolve()},
+  capture(body){captures.push(body)},
+  expect(image,chip,wireMime){expects.push({image,chip,wireMime})},
+  pack(image){packed.push(image);return relay.pack(image)},
+  toast(text){warnings.push(text)},gateway:()=>true,cwd:()=>dir,
+ })
+ try{
+  expect(drop.paste(quote(gif)+' '+quote(files.mp3))).toBe('')
+  await first.promise
+  drop.childRead(drop.localRead+':id=i1')
+  await second.promise
+  drop.childRead(drop.localRead+':id=a1')
+  const image=await prepareMedia(gif,'image',{gateway:true})
+  const audio=await prepareMedia(files.mp3,'audio',{gateway:true})
+  expect(packed).toHaveLength(1)
+  expect(packed[0].mime).toBe('image/gif')
+  expect(Buffer.from(packed[0].bytes).equals(image.bytes)).toBe(true)
+  expect(relay.carriers).toHaveLength(1)
+  expect(writes[0]).toContain(';'+Buffer.from('image/gif').toString('base64'))
+  expect(writes[1]).toContain('status=DATA:id=i1:mime='+Buffer.from('image/gif').toString('base64')+';')
+  expect(replyData(writes[1]).equals(relay.carriers[0].bytes)).toBe(true)
+  expect(sniffImage(replyData(writes[1]))).toBe('image/png')
+  expect(replyData(writes[3]).equals(audio.bytes)).toBe(true)
+  expect(writes[2]).toContain(';'+Buffer.from(audio.mime).toString('base64'))
+  expect(expects).toHaveLength(2)
+  expect(Buffer.from(expects[0].image.bytes).equals(image.bytes)).toBe(true)
+  expect(expects[0].chip).toEqual({kind:'image',name:'shot.gif',meta:'2×2'})
+  expect(expects[0].wireMime).toBe('image/png')
+  expect(Buffer.from(expects[1].image.bytes).equals(audio.bytes)).toBe(true)
+  expect(expects[1].chip?.kind).toBe('audio')
+  expect(expects[1].wireMime).toBeUndefined()
+  expect(captures).toEqual([])
+  expect(warnings).toEqual([])
+ }finally{drop.reset()}
 })

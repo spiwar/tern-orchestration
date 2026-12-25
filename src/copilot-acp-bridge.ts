@@ -159,7 +159,7 @@ export async function runCopilotAcpBridge(command:string[],opts:CopilotBridgeOpt
  const middleware:AcpMiddleware[]=[
   mcpMiddleware('copilot',env),
   ...(guidance?[visualMiddleware('copilot',guidance)]:[]),
-  mediaAttachmentMiddleware(),
+  mediaAttachmentMiddleware(env.TERN_ORCH_JOB_SINK),
   orchMcpAutoApproveMiddleware('copilot',{enabled:env.TERN_ORCH_AUTO_APPROVE_MCP!=='0'}),
   persistence,
   copilotModeMiddleware(persistence.saveMode),

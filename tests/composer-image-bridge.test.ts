@@ -4,8 +4,9 @@ import {mkdtempSync,readFileSync,readdirSync,rmSync,writeFileSync} from 'node:fs
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {TspProxy,apc} from '../src/tsp-proxy'
-import {MAX_BLOB_BYTES,imageBlob,parseImageDimensions} from '../src/read-image-preview'
+import {MAX_BLOB_BYTES,imageBlob,parseImageDimensions,type ImageBlob} from '../src/read-image-preview'
 import {ComposerImageBridge} from '../src/composer-image-bridge'
+import type {ImageRelay} from '../src/image-relay'
 import {encodePng,prepareMedia} from '../src/composer-media-drop'
 import {extractManifest,mediaTool,runMediaTool} from '../src/media-attachments'
 import type {TrayWorkerSnapshot} from '../src/types'
@@ -37,18 +38,19 @@ function transfer(bytes:Buffer,mime='image/png',size=13){
  return frames+read('DONE',bel)
 }
 
-function pill(n:number,mime='image/png'){
+type TestNode={id:string;k:string;p:Record<string,any>;c:TestNode[]}
+function pill(n:number,mime='image/png'):TestNode{
  const key='a'+n
- return {id:chips+'.'+key,k:'attachment',p:{name:'Image '+(n+1),key,variant:'pill',mime,removable:true}}
+ return {id:chips+'.'+key,k:'attachment',p:{name:'Image '+(n+1),key,variant:'pill',mime,removable:true}} as unknown as TestNode
 }
 
-function nativeChip(n:number){
+function nativeChip(n:number):TestNode{
  const {id,p:{key,name}}=pill(n)
  return {id,k:'card',p:{key,role:'omp.composer.chip',kind:'image',head:'#'+(n+1),end:id+'.end'},c:[
   {id:id+'.picture',k:'image',p:{key:'picture',blob:'native',alt:name,w:2,h:2}},
   {id:id+'.size',k:'text',p:{key:'size',text:'2×2'}},
   {id:id+'.end',k:'icon',p:{key:'end',name:'x',title:'Remove image',actions:{click:'click'}}},
- ]}
+ ]} as unknown as TestNode
 }
 
 function change(id:string,bytes:Buffer){
@@ -57,6 +59,30 @@ function change(id:string,bytes:Buffer){
 
 function ops(s:string):any[]{
  return [...s.matchAll(/\x1b_tsp;f;(\{.*?\})\x1b\\/g)].flatMap(m=>JSON.parse(m[1]).ops)
+}
+
+function mount(...nodes:any[]):any{
+ return [[chips,{parent:'dock',k:'row',props:{role:'omp.composer.chips'}}],
+  ...nodes.flatMap(node=>[[node.id,{parent:chips,k:node.k,props:node.p}],...(node.c??[]).map((child:any)=>[child.id,{parent:node.id,k:child.k,props:child.p}])])]
+}
+
+function relayStub(){
+ const released:string[]=[],packed:ImageBlob[]=[],originals=new Map<string,ImageBlob>()
+ const relay={
+  released,packed,select(){},
+  pack(image:ImageBlob){
+   packed.push(image)
+   originals.set(image.id,image)
+   const bytes=Buffer.concat([png(1,1),Buffer.from(image.id)])
+   return {id:sha(bytes),mime:'image/png',bytes,width:1,height:1}
+  },
+  original(){return undefined},
+  originalById(id:string){return originals.get(id)},
+  release(id:string){released.push(id)},
+  close(){originals.clear()},
+  handle(){return new Response(null,{status:404})},
+ }
+ return relay as unknown as ImageRelay&{released:string[];packed:ImageBlob[]}
 }
 
 function setup(features=['annotate'],sf='acp',kinds=['card','image','attachment','row','text','button'],writeChild?:(s:string)=>void){
@@ -319,7 +345,6 @@ test('native media cards keep their picture and end icon while restoring dropped
  for(const [i,m] of media.entries()){
   const card=nativeChip(i)
   if(i!==0)card.p.kind=''
-  if(i===2)card.p.head=''
   const original=structuredClone(card)
   nodes.push([card.id,{parent:chips,k:card.k,props:original.p}])
   for(const child of original.c)nodes.push([child.id,{parent:card.id,k:child.k,props:child.p}])
@@ -328,14 +353,20 @@ test('native media cards keep their picture and end icon while restoring dropped
   const initial:any[]=[]
   bridge.sync(nodes,initial)
   expect(initial).toEqual([])
-  const props={...original.p,head:m.name,kind:m.kind,tone:'accent'}
+  const props=m.kind==='image'?{...original.p,kind:'image',tone:'accent',title:m.name}:{...original.p,head:m.name,kind:m.kind,tone:'accent'}
   expect(card.p).toEqual(props)
-  expect(card.c[0]).toEqual(original.c[0])
+  if(m.kind==='image')expect(card.c[0]).toEqual({...original.c[0],p:{...original.c[0].p,title:'Annotate',actions:{click:'annotate'}}})
+  else expect(card.c[0]).toEqual(original.c[0])
   expect(card.c[1].p.text).toBe(m.meta)
   expect(card.c[2]).toEqual(original.c[2])
   const update:any[]=[['set',card.id,{head:'#1'}],['set',card.c[1].id,{text:'2×2'}]]
   bridge.sync(nodes,update)
-  expect(update).toContainEqual(['set',card.id,{head:m.name,kind:m.kind,tone:'accent'}])
+  if(m.kind==='image'){
+   expect(update).toContainEqual(['set',card.id,{head:'#1'}])
+   const bad:any[]=[['set',card.id,{head:m.name}]]
+   bridge.sync(nodes,bad)
+   expect(bad).toEqual([])
+  }else expect(update).toContainEqual(['set',card.id,{head:m.name,kind:m.kind,tone:'accent'}])
   expect(update).toContainEqual(['set',card.c[1].id,{text:m.meta}])
   expect(bridge.event(card.c[0].id,'change','',{},true)).toBeUndefined()
  }
@@ -347,7 +378,7 @@ test('split ST and BEL paste frames preserve bytes and upgrade only matching pil
  const wire='abc'+transfer(bytes,'image/gif',4)+'\x1b[A'
  expect([...wire].map(input).join('')).toBe(wire)
  const card=add(0,'image/gif')
- expect(card).toMatchObject({id:chips+'.a0',k:'card',p:{role:'omp.composer.chip',head:[{s:'strong',t:'Image 1'}]}})
+ expect(card).toMatchObject({id:chips+'.a0',k:'card',p:{role:'omp.composer.chip',head:[{s:'strong',t:'#1'}],title:'Image 1'}})
  expect(card.c[0]).toMatchObject({k:'image',p:{blob:sha(bytes),w:320,h:48,max:{w:'12ch',h:'4lines'},fit:'contain'}})
  expect(card.c[0].p.actions).toBeUndefined()
  expect(card.c[1].c[0].p.text).toBe('320×48')
@@ -620,7 +651,7 @@ test('a dropped image path becomes a native composer image with a manifest and a
  const data=Buffer.concat([...child[1].matchAll(/status=DATA:mime=aW1hZ2UvcG5n;([A-Za-z0-9+/=]+)/g)].map(m=>Buffer.from(m[1],'base64')))
  expect(extractManifest(data,'image/png')?.manifest).toMatchObject({kind:'image',path:files.png,name:'shot one.png'})
  const card=add(0)
- expect(card).toMatchObject({k:'card',p:{role:'omp.composer.chip',kind:'image',head:[{s:'strong',t:'shot one.png'}]}})
+ expect(card).toMatchObject({k:'card',p:{role:'omp.composer.chip',kind:'image',head:[{s:'strong',t:'#1'}],title:'shot one.png'}})
  expect(card.c[0].p.blob).toBe(sha(data))
  expect(card.c[1].c[0].p.text).toBe('3×2')
  expect(card.c[1].c[1].p.title).toBe('Remove shot one.png')
@@ -675,4 +706,125 @@ test('a session reset cancels queued drops and ignores the stale child read',asy
  output(childRead(pwOf(child[0])!,'image/png'))
  await Bun.sleep(30)
  expect(child).toHaveLength(1)
+})
+
+test('legacy file images keep short #N headings, filename titles and renumber around non-image media',()=>{
+ const bridge=new ComposerImageBridge(()=>{},()=>{})
+ bridge.annotate=true
+ const long='a'.repeat(180)+'.png'
+ const img1=imageBlob(png(3,4),'image/png')!,video=imageBlob(png(5,6),'image/png')!,img2=imageBlob(png(7,8),'image/png')!
+ bridge.expect(img1,{kind:'image',name:long,meta:'3×4'},'image/png')
+ bridge.expect(video,{kind:'video',name:'clip.mp4',meta:'5s'},'image/png')
+ bridge.expect(img2,{kind:'image',name:'second.png',meta:'7×8'},'image/png')
+ const raw=[pill(0),pill(1),pill(2)],fresh=()=>raw.map(p=>structuredClone(p)),added=raw.map(p=>structuredClone(p))
+ for(const node of added)bridge.addedNode(node)
+ const first:any[]=[]
+ bridge.sync(mount(...fresh()),first)
+ const [image1,clip,image2]=added
+ expect(image1.p).toMatchObject({head:[{s:'strong',t:'#1'}],title:long,kind:'image'})
+ expect(image1.c[0].p.actions).toBeUndefined()
+ expect(image1.c[1].c[0].p.text).toBe('3×4')
+ expect(image1.c[1].c[1].p.title).toBe('Remove '+long)
+ expect(clip.p).toMatchObject({head:[{s:'strong',t:'clip.mp4'}],title:'clip.mp4',kind:'video'})
+ expect(clip.c[0].p.actions).toBeUndefined()
+ expect(clip.c[1].c[0].p.text).toBe('5s')
+ expect(image2.p).toMatchObject({head:[{s:'strong',t:'#2'}],title:'second.png',kind:'image'})
+ expect(image2.c[0].p.actions.click).toBe('annotate')
+ expect(image2.c[0].p.blob).toBe(img2.id)
+ expect(image2.c[1].c[0].p.text).toBe('7×8')
+ const second:any[]=[]
+ bridge.sync(mount(...fresh().slice(1)),second)
+ expect(second).toContainEqual(['set',image2.id,{head:[{s:'strong',t:'#1'}],title:'second.png'}])
+ expect(second.some(([op])=>op==='move'||op==='add'||op==='del')).toBe(false)
+})
+
+test('annotating a file image replays a packed carrier while keeping the full blob and filename',()=>{
+ const relay=relayStub(),injected:any[]=[]
+ const bridge=new ComposerImageBridge(()=>{},ops=>injected.push(ops))
+ bridge.relay=relay
+ bridge.annotate=true
+ const img={...imageBlob(png(7,8,70000),'image/png')!,mime:'image/jpeg'}
+ const chip={kind:'image',name:'scan.png',meta:'7×8'} as const
+ bridge.expect(img,chip,'image/png')
+ const original=pill(0,'image/png')
+ bridge.addedNode(original)
+ bridge.sync(mount(original),[])
+ expect(original.p).toMatchObject({head:[{s:'strong',t:'#1'}],title:'scan.png'})
+ expect(original.c[0].p.actions.click).toBe('annotate')
+ expect(original.c[0].p.blob).toBe(img.id)
+ expect(original.c[1].c[0].p.text).toBe('7×8')
+ const edited=png(9,10)
+ const wire=bridge.event(original.c[0].id,'change','',{mime:'image/png',data:edited.toString('base64'),w:9,h:10},false)
+ const editedBlob=imageBlob(edited,'image/png')!
+ const carrierBytes=Buffer.concat([png(1,1),Buffer.from(editedBlob.id)])
+ expect(relay.packed.map(image=>image.id)).toEqual([editedBlob.id])
+ expect(wire).toContain(carrierBytes.toString('base64'))
+ expect(wire).not.toContain(edited.toString('base64'))
+ expect(typeof wire==='string'&&wire.endsWith(host({sf:'acp',ev:'action',id:original.id,act:'remove'}))).toBe(true)
+ expect(injected.flat()).toContainEqual(['set',original.c[0].id,expect.objectContaining({blob:editedBlob.id,w:9,h:10})])
+ expect(injected.flat()).toContainEqual(['set',original.c[0].id+'.dims',{text:'9×10',tone:'muted',wrap:'none'}])
+ expect(relay.released).toContain(img.id)
+ expect(bridge.blob(editedBlob.id)).toBeDefined()
+ const replacement=pill(1,'image/png')
+ bridge.addedNode(replacement)
+ bridge.sync(mount(replacement),[])
+ expect(replacement.p).toMatchObject({head:[{s:'strong',t:'#1'}],title:'scan.png',kind:'image'})
+ expect(replacement.c[0].p).toMatchObject({blob:editedBlob.id,w:9,h:10,actions:{click:'annotate'}})
+ expect(replacement.c[1].c[0].p.text).toBe('9×10')
+ expect(replacement.c[1].c[1].p.title).toBe('Remove scan.png')
+ expect(bridge.blob(sha(carrierBytes))).toBeUndefined()
+ expect(relay.released).not.toContain(editedBlob.id)
+ bridge.reset()
+ expect(relay.released).toContain(editedBlob.id)
+})
+
+test('relay expect stages the full original before a chip arrives and releases pending cleanup only on reset',async()=>{
+ const published:ImageBlob[]=[]
+ const bridge=new ComposerImageBridge(blob=>published.push(blob),()=>{})
+ const relay=relayStub()
+ bridge.relay=relay
+ process.env.TERN_BLOB_DIR=dir=mkdtempSync(join(tmpdir(),'tern-relay-'))
+ const bytes=png(640,480,70000),img=imageBlob(bytes,'image/png')!
+ relay.pack(img)
+ bridge.expect(img,{kind:'image',name:'large.png',meta:'640×480'},'image/png')
+ expect(bridge.blob(img.id)).toBe(img)
+ await until(()=>published.length)
+ expect(published[0]).toBe(img)
+ expect(readdirSync(dir)).toEqual([img.id])
+ expect(readFileSync(join(dir,img.id)).equals(bytes)).toBe(true)
+ bridge.reset()
+ expect(relay.released).toContain(img.id)
+ expect(bridge.blob(img.id)).toBe(img)
+ relay.close()
+ expect(bridge.blob(img.id)).toBeUndefined()
+})
+
+test('native file images keep Tern #N headings, gain filename titles and real dimensions, and annotate with relay',()=>{
+ const relay=relayStub(),injected:any[]=[]
+ const bridge=new ComposerImageBridge(()=>{},ops=>injected.push(ops))
+ bridge.relay=relay
+ bridge.annotate=true
+ const card=nativeChip(0),picture=card.c[0].id,end=card.c[2]
+ const img=imageBlob(png(40,30),'image/png')!
+ bridge.expect(img,{kind:'image',name:'photo.jpg',meta:'40×30'},'image/png')
+ bridge.addedNode(card)
+ bridge.sync(mount(card),[])
+ expect(card.p).toMatchObject({head:'#1',title:'photo.jpg',kind:'image',tone:'accent'})
+ expect(card.c[0].p.actions.click).toBe('annotate')
+ expect(card.c[1].p.text).toBe('40×30')
+ expect(card.c[2]).toEqual(end)
+ const edited=png(41,31)
+ const wire=bridge.event(picture,'change','',{mime:'image/png',data:edited.toString('base64'),w:41,h:31},false)
+ const editedBlob=imageBlob(edited,'image/png')!
+ expect(wire).toContain(Buffer.concat([png(1,1),Buffer.from(editedBlob.id)]).toString('base64'))
+ expect(wire).not.toContain(edited.toString('base64'))
+ expect(injected.flat()).toContainEqual(['set',picture,expect.objectContaining({blob:editedBlob.id,w:41,h:31})])
+ expect(injected.flat()).toContainEqual(['set',card.c[1].id,{text:'41×31'}])
+ const replacement=nativeChip(1)
+ bridge.addedNode(replacement)
+ bridge.sync(mount(replacement),[])
+ expect(replacement.p).toMatchObject({head:'#2',title:'photo.jpg',kind:'image',tone:'accent'})
+ expect(replacement.c[0].p).toMatchObject({blob:editedBlob.id,w:41,h:31,actions:{click:'annotate'}})
+ expect(replacement.c[1].p.text).toBe('41×31')
+ expect(replacement.c[2]).toEqual(nativeChip(1).c[2])
 })

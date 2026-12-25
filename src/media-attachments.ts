@@ -3,6 +3,8 @@ import {mkdtemp,readFile,rm,stat} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {basename,delimiter,extname,join} from 'node:path'
 import type {AcpMessage,AcpMiddleware} from './acp-gateway'
+import {announceImageRelay,isRelayImage,restoreImage} from './image-relay'
+import {pngChunk} from './png'
 
 export type MediaKind='image'|'video'|'audio'
 export interface MediaManifest{
@@ -52,23 +54,6 @@ export function mediaKind(path:string):MediaKind|undefined{
 export function audioMime(path:string){
  const ext=extname(path).toLowerCase()
  return ext==='.webm'?'audio/webm':AUDIO_EXT[ext]
-}
-
-const crcTable=Array.from({length:256},(_,n)=>{
- let c=n
- for(let k=0;k<8;k++)c=c&1?0xedb88320^(c>>>1):c>>>1
- return c>>>0
-})
-export function crc32(...parts:Uint8Array[]){
- let c=0xffffffff
- for(const part of parts)for(const byte of part)c=crcTable[(c^byte)&255]^(c>>>8)
- return (c^0xffffffff)>>>0
-}
-export function pngChunk(type:string,data:Uint8Array){
- const head=Buffer.alloc(8),tail=Buffer.alloc(4),name=Buffer.from(type,'latin1')
- head.writeUInt32BE(data.length,0);name.copy(head,4)
- tail.writeUInt32BE(crc32(name,data),0)
- return Buffer.concat([head,data,tail])
 }
 
 const payload=(manifest:MediaManifest)=>Buffer.concat([MARKER,Buffer.from(Buffer.from(JSON.stringify(manifest),'utf8').toString('base64'),'latin1')])
@@ -335,22 +320,58 @@ export function transformMediaPrompt(prompt:unknown[],audio:boolean,signal?:Abor
  return parts.some(part=>part instanceof Promise)?Promise.all(parts).then(all=>all.flat()):(parts as unknown[][]).flat()
 }
 
+interface ImageLimits{maxBytes?:number;maxImages?:number}
+const imageLimit=(value:unknown)=>typeof value==='number'&&Number.isSafeInteger(value)&&value>=0?value:undefined
+
+function enforceImageLimits(prompt:unknown[],limits:ImageLimits){
+ if(limits.maxBytes===undefined&&limits.maxImages===undefined)return
+ let count=0
+ for(const block of prompt){
+  if(!block||typeof block!=='object'||(block as AcpMessage).type!=='image')continue
+  count++
+  if(limits.maxImages!==undefined&&count>limits.maxImages)throw new Error(`Prompt has ${count} images, exceeding the agent's ${limits.maxImages}-image limit`)
+  const data=(block as AcpMessage).data
+  if(limits.maxBytes!==undefined&&typeof data==='string'){
+   const bytes=Buffer.byteLength(data,'base64')
+   if(bytes>limits.maxBytes)throw new Error(`Image ${count} is ${bytes} bytes, exceeding the agent's ${limits.maxBytes}-byte limit`)
+  }
+ }
+}
+
+const isRelayBlock=(block:unknown)=>!!block&&typeof block==='object'&&(block as AcpMessage).type==='image'&&typeof (block as AcpMessage).data==='string'&&isRelayImage((block as AcpMessage).data)
+
 /** Resolves composer media carriers (images holding a {@link MediaManifest}) into the agent's native prompt blocks plus hidden source notices. */
-export function mediaAttachmentMiddleware():AcpMiddleware{
+export function mediaAttachmentMiddleware(sink?: string):AcpMiddleware{
  let audio=false
+ let limits:ImageLimits={}
  return {
   onInitializeResult(result){
    audio=result?.agentCapabilities?.promptCapabilities?.audio===true
+   const image=result?.agentCapabilities?._meta?.imageCapability
+   limits={maxBytes:imageLimit(image?.maxBytes),maxImages:imageLimit(image?.maxImagesPerTurn)}
+   if(sink)return announceImageRelay(sink).then(()=>undefined)
   },
   onClientRequest(message){
+   if(message.method==='initialize'){limits={};return}
    if(message.method!=='session/prompt'&&message.method!=='_session/steering')return
    const prompt=message.params?.prompt
    if(!Array.isArray(prompt))return
-   let next:ReturnType<typeof transformMediaPrompt>
-   try{next=transformMediaPrompt(prompt,audio)}catch{return}
-   const wrap=(blocks:unknown[])=>({...message,params:{...message.params,prompt:blocks}})
-   if(next instanceof Promise)return next.then(wrap,()=>undefined)
-   return next&&wrap(next)
+   const wrap=(blocks:unknown[])=>{
+    enforceImageLimits(blocks,limits)
+    return {...message,params:{...message.params,prompt:blocks}}
+   }
+   if(!prompt.some(isRelayBlock)){
+    const next=transformMediaPrompt(prompt,audio)
+    if(next instanceof Promise)return next.then(wrap)
+    if(next)return wrap(next)
+    enforceImageLimits(prompt,limits)
+    return
+   }
+   const sessionId=typeof message.params?.sessionId==='string'?message.params.sessionId:''
+   return Promise.all(prompt.map(block=>isRelayBlock(block)?restoreImage(block as {type:string;data:string;mimeType:string},sessionId,sink):block)).then(restored=>{
+    const next=transformMediaPrompt(restored,audio)
+    return next instanceof Promise?next.then(wrap):wrap(next??restored)
+   })
   },
  }
 }

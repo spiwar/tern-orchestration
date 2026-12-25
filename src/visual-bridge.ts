@@ -104,7 +104,7 @@ export async function runVisualBridge(agent:string,command:string[],opts:AcpGate
  return runAcpGateway(command,{...opts,provider:agent,middleware:[
   mcpMiddleware(agent,env),
   ...(guidance?[visualMiddleware(agent,guidance)]:[]),
-  mediaAttachmentMiddleware(),
+  mediaAttachmentMiddleware(env.TERN_ORCH_JOB_SINK),
   orchMcpAutoApproveMiddleware(agent,{enabled:env.TERN_ORCH_AUTO_APPROVE_MCP!=='0'}),
   modePersistenceMiddleware(agent,{env}),
   steeringBridgeMiddleware(agent),

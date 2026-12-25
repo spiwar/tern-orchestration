@@ -1,3 +1,5 @@
+import {ImageRelay} from './image-relay'
+
 export interface BackgroundJob{
  id:string
  sessionId:string
@@ -74,8 +76,10 @@ export function foregroundJobs(env:NodeJS.ProcessEnv,refresh:()=>void,options?:{
  let session:string|undefined
  const snapshots=new Map<string,BackgroundJob[]>()
  const path='/'+crypto.randomUUID()
+ const images=new ImageRelay({enabled:false})
  const server=Bun.serve({hostname:'127.0.0.1',port:0,maxRequestBodySize:4*1024*1024,async fetch(request,server){
   const url=new URL(request.url)
+  if(url.pathname===path+'/image')return images.handle(request)
   if(relay&&url.pathname===relay.path){
    const host=request.headers.get('host')?.toLowerCase(),origin=request.headers.get('origin')?.toLowerCase()
    if(!host||!relay.hosts.has(host)||origin!==undefined&&!relay.origins.has(origin))return new Response(null,{status:403})
@@ -102,7 +106,7 @@ export function foregroundJobs(env:NodeJS.ProcessEnv,refresh:()=>void,options?:{
   delete env.TERN_ORCH_MCP_URL
   delete env.TERN_ORCH_MCP_TOKEN
  }
- return {select(id?:string){session=id},jobs:()=>session?snapshots.get(session)??[]:[],close:()=>server.stop(true)}
+ return {select(id?:string){session=id;images.select(id)},jobs:()=>session?snapshots.get(session)??[]:[],images,close:()=>{images.close();server.stop(true)}}
 }
 
 export const outputLimit=8192

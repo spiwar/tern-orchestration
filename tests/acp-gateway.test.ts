@@ -1,11 +1,14 @@
 import {expect,test} from 'bun:test'
 import {PassThrough,Writable} from 'node:stream'
-import {AcpGateway,AcpStateFacts,idKey,lineSplitter,optionalTransform,runAcpGateway,zcodeSteeringShield,type AcpFrame,type AcpMessage,type AcpMiddleware} from '../src/acp-gateway'
+import {AcpGateway,AcpStateFacts,idKey,lineSplitter,optionalTransform,runAcpGateway,zcodeSteeringShield,type AcpFrame,type AcpMessage,type AcpMiddleware,type AcpMiddlewareContext} from '../src/acp-gateway'
 import {mkdtempSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {encodePng} from '../src/composer-media-drop'
 import {embedManifest,extractManifest,mediaAttachmentMiddleware,type MediaManifest} from '../src/media-attachments'
+import {foregroundJobs} from '../src/background-jobs'
+import {imageBlob} from '../src/read-image-preview'
+import {RELAY_MIN_BYTES} from '../src/image-relay'
 
 const decode=(value:AcpMessage|AcpFrame)=>{
  try{return typeof value==='string'||Buffer.isBuffer(value)?JSON.parse(String(value)):value}catch{return {raw:String(value)}}
@@ -441,4 +444,95 @@ test('audio carriers never inline files without an audio or video extension',asy
   await h.fromClient({id:1,method:'session/prompt',params:{sessionId:'s',prompt:[mediaCarrier({v:1,kind:'audio',path:secret,name:'secret.txt',mime:'audio/wav'})]}})
   expect(h.agent.at(-1)!.params.prompt).toEqual([{type:'text',text:expect.stringContaining('does not accept audio input')}])
  }finally{rmSync(dir,{recursive:true,force:true})}
+})
+
+function noisePng(width=160,height=160,seed=1){
+ const rgba=new Uint8Array(width*height*4)
+ let state=seed>>>0
+ for(let i=0;i<rgba.length;i++){state=(Math.imul(state,1664525)+1013904223)>>>0;rgba[i]=state>>>24}
+ return encodePng(rgba,width,height)
+}
+const imageBlock=(blob:{mime:string;bytes:Uint8Array})=>({type:'image',mimeType:blob.mime,data:Buffer.from(blob.bytes).toString('base64')})
+async function initializedRelay(sink:string|undefined,capabilities:object={promptCapabilities:{image:true}}){
+ const h=harness([mediaAttachmentMiddleware(sink)])
+ await h.fromClient({id:0,method:'initialize',params:{protocolVersion:1}})
+ await h.fromAgent({id:0,result:{protocolVersion:1,agentCapabilities:capabilities}})
+ return h
+}
+
+test('relay carriers restore raw and manifest images on session/prompt and _session/steering',async()=>{
+ const env:NodeJS.ProcessEnv={}
+ const fg=foregroundJobs(env,()=>{})
+ try{
+  fg.select('session')
+  const relay=fg.images
+  relay.select('session')
+  const h=await initializedRelay(env.TERN_ORCH_JOB_SINK!)
+  const raw=imageBlob(noisePng(160,160,1),'image/png')!
+  const rawCarrier=relay.pack(raw)
+  expect(rawCarrier).not.toBe(raw)
+  expect(rawCarrier.bytes.byteLength).toBeLessThan(raw.bytes.byteLength)
+  const manifest:MediaManifest={v:1,kind:'image',path:join(tmpdir(),'tern-gone-'+crypto.randomUUID()+'.png'),name:'gone.png',width:160,height:160}
+  const stripped=noisePng(160,160,2)
+  const manifestBlob=imageBlob(embedManifest(stripped,'image/png',manifest)!,'image/png')!
+  const manifestCarrier=relay.pack(manifestBlob)
+  expect(manifestCarrier).not.toBe(manifestBlob)
+  const rawCarrierBlock=imageBlock(rawCarrier)
+  await h.fromClient({id:1,method:'session/prompt',params:{sessionId:'session',prompt:[{type:'text',text:'look'},rawCarrierBlock]}})
+  const submitted=h.agent.at(-1)!.params.prompt
+  expect(submitted[1]).toEqual(imageBlock(raw))
+  expect(submitted[1].data).not.toBe(rawCarrierBlock.data)
+  await h.fromClient({id:2,method:'_session/steering',params:{sessionId:'session',prompt:[imageBlock(manifestCarrier)]}})
+  const steered=h.agent.at(-1)!.params.prompt
+  expect(steered[0]).toEqual({type:'image',mimeType:'image/png',data:Buffer.from(stripped).toString('base64')})
+  expect(steered[1].text).toContain('`[Image #1]`')
+  expect(steered[1].text).toContain(manifest.path)
+  await h.fromClient({id:3,method:'_session/steering',params:{sessionId:'session',prompt:[rawCarrierBlock]}})
+  expect(h.agent.at(-1)!.params.prompt).toEqual([imageBlock(raw)])
+  await h.fromClient({id:4,method:'session/prompt',params:{sessionId:'session',prompt:[imageBlock(manifestCarrier)]}})
+  const submittedManifest=h.agent.at(-1)!.params.prompt
+  expect(submittedManifest[0]).toEqual({type:'image',mimeType:'image/png',data:Buffer.from(stripped).toString('base64')})
+  expect(submittedManifest[1].text).toContain(manifest.path)
+ }finally{await fg.close()}
+},15000)
+
+test('unresolved relay carriers reject with a JSON-RPC error and never reach the agent',async()=>{
+ const env:NodeJS.ProcessEnv={}
+ const fg=foregroundJobs(env,()=>{})
+ try{
+  fg.select('session')
+  const relay=fg.images
+  const h=await initializedRelay(env.TERN_ORCH_JOB_SINK!)
+  const carrier=relay.pack(imageBlob(noisePng(160,160,3),'image/png')!)
+  expect(carrier.bytes.byteLength).toBeLessThan(RELAY_MIN_BYTES)
+  await h.fromClient({id:7,method:'session/prompt',params:{sessionId:'other',prompt:[imageBlock(carrier)]}})
+  expect(h.agent.filter(message=>message.id===7)).toHaveLength(0)
+  expect(h.client.at(-1)).toMatchObject({jsonrpc:'2.0',id:7,error:{code:-32603,message:'Image relay unavailable: 404'}})
+ }finally{await fg.close()}
+},15000)
+
+test('advertised image limits reject oversized and excess actual images before the agent sees them',async()=>{
+ const h=await initializedRelay(undefined,{_meta:{imageCapability:{maxBytes:100,maxImagesPerTurn:2}}})
+ const tiny={type:'image',mimeType:'image/png',data:encodePng(new Uint8Array(4),1,1).toString('base64')}
+ const big={type:'image',mimeType:'image/png',data:Buffer.alloc(101).toString('base64')}
+ await h.fromClient({id:1,method:'session/prompt',params:{sessionId:'s',prompt:[big]}})
+ expect(h.client.at(-1)).toMatchObject({id:1,error:{code:-32603,message:expect.stringContaining('100-byte limit')}})
+ expect(h.agent.filter(message=>message.id===1)).toHaveLength(0)
+ await h.fromClient({id:2,method:'session/prompt',params:{sessionId:'s',prompt:[tiny,tiny,tiny]}})
+ expect(h.client.at(-1)).toMatchObject({id:2,error:{code:-32603,message:expect.stringContaining('2-image limit')}})
+ expect(h.agent.filter(message=>message.id===2)).toHaveLength(0)
+ const manifest:MediaManifest={v:1,kind:'image',path:join(tmpdir(),'tern-limit.png'),name:'limit.png',width:1,height:1}
+ const manifestImage={type:'image',mimeType:'image/png',data:embedManifest(encodePng(new Uint8Array(4),1,1),'image/png',manifest)!.toString('base64')}
+ expect(Buffer.byteLength(manifestImage.data,'base64')).toBeGreaterThan(100)
+ await h.fromClient({id:3,method:'session/prompt',params:{sessionId:'s',prompt:[manifestImage]}})
+ expect(h.agent.at(-1)!.id).toBe(3)
+ expect(h.agent.at(-1)!.params.prompt[0]).toEqual(tiny)
+ await h.fromClient({id:4,method:'session/prompt',params:{sessionId:'s',prompt:[tiny,tiny]}})
+ expect(h.agent.filter(message=>message.id===4)).toHaveLength(1)
+})
+
+test('non-relay prompts stay synchronous and untouched frames pass through',()=>{
+ const middleware=mediaAttachmentMiddleware()
+ const message={jsonrpc:'2.0',id:1,method:'session/prompt',params:{sessionId:'s',prompt:[{type:'image',mimeType:'image/png',data:'AAAA'}]}}
+ expect(middleware.onClientRequest?.(message,{} as unknown as AcpMiddlewareContext)).toBeUndefined()
 })

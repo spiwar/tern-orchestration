@@ -28,6 +28,7 @@ import {formatWorkerToolRow} from './tool-display'
 import {ReadGallery,extractReadMediaPaths,loadReadImagePreview,tspBlob,type LoadedReadImage,type StagedBlob} from './read-image-preview'
 import {CLIPBOARD_OSC,ComposerImageBridge} from './composer-image-bridge'
 import {ComposerMediaDrop} from './composer-media-drop'
+import type {ImageRelay} from './image-relay'
 import {WorkerComposer,workerKeyText,type ComposerEvents} from './worker-composer'
 import {WorkerQuestion} from './worker-questions'
 import {startFastWinStdin} from './win-stdin'
@@ -1079,6 +1080,15 @@ export class TspProxy{
   this.flushDecorations()
  },ops=>this.injectOps(ops))
  mediaGateway=false
+ private relay?:ImageRelay
+ private relayIds=new Map<string,{id:string;width:number;height:number}>()
+ get imageRelay(){return this.relay}
+ set imageRelay(relay:ImageRelay|undefined){
+  if(this.relay===relay)return
+  this.relay=relay
+  this.composerImages.relay=relay
+  this.relayIds.clear()
+ }
  private childWrites:string[]=[]
  private appendToInput?:(data:string)=>boolean
  private mediaToastId?:string
@@ -1087,9 +1097,10 @@ export class TspProxy{
  private mediaDrop=new ComposerMediaDrop({
   writeChild:data=>this.writeChild(data),
   capture:body=>this.composerImages.capture(body),
-  expect:(image,media)=>{
-   if(media.kind!=='image')this.nonImagePreviews.add(image)
-   this.composerImages.expect(image,media)
+  pack:image=>this.relay?.pack(image)??image,
+  expect:(image,media,wireMime)=>{
+   if(media&&media.kind!=='image')this.nonImagePreviews.add(image)
+   this.composerImages.expect(image,media,wireMime)
   },
   toast:(text,sub)=>this.mediaToast(text,sub),
   gateway:()=>this.mediaGateway,
@@ -1441,6 +1452,7 @@ export class TspProxy{
    j.s=assigned
    this.outToChildS.set(assigned,childS)
    if(!sessionEnded){
+    this.rewriteRelayOps(j.ops)
     this.trackChildOps(j.ops,j.replay===true)
     if(this.surfaceKind==='acp'){
      decorateModelPickerOps(j.ops,this.modelUi)
@@ -2948,7 +2960,41 @@ export class TspProxy{
    this.markBlobSent(id)
   }
  }
+ private relayTarget(blob:string){
+  const original=this.relay?.original(blob)
+  if(!original)return this.relayIds.get(blob)
+  this.relayIds.set(blob,{id:original.id,width:original.width,height:original.height})
+  return original
+ }
+ private rewriteRelayNode(node:any){
+  const p=node?.p
+  if(!p||typeof p.blob!=='string')return
+  const target=this.relayTarget(p.blob)
+  if(!target)return
+  p.blob=target.id;p.w=target.width;p.h=target.height
+ }
+ private rewriteRelayTree(node:any){
+  this.rewriteRelayNode(node)
+  if(Array.isArray(node?.c))for(const child of node.c)this.rewriteRelayTree(child)
+ }
+ private rewriteRelayOps(ops:any[]){
+  if(this.surfaceKind!=='acp'||!this.relay&&!this.relayIds.size)return
+  for(const operation of ops){
+   const [op,,patch,,node]=operation
+   if((op==='add'||op==='move')&&node)this.rewriteRelayTree(node)
+   else if(op==='set'&&patch&&typeof patch.blob==='string'){
+    const target=this.relayTarget(patch.blob)
+    if(target){patch.blob=target.id;patch.w=target.width;patch.h=target.height}
+   }
+  }
+ }
  private liveBlob(id:string){
+  const original=this.relay?.original(id)??this.relay?.originalById(id)
+  if(original){
+   if(id!==original.id)this.relayIds.set(id,{id:original.id,width:original.width,height:original.height})
+   return original
+  }
+  if(this.relayIds.has(id))return
   const image=this.composerImages.blob(id)
   if(image)return image
   return this.readPreviews.blob(id)
@@ -5271,6 +5317,7 @@ export async function runTspWrap(argv:string[]){
  const identity=sourceAgent&&!isOmp?new SessionIdentityTracker(sourceAgent,id=>{foreground?.select(id);bridge.switchSession();tray.switchTo(id)}):undefined
  const proxy=new TspProxy(events,s=>writer.writeInjected(s),identity,sourceAgent?.toLowerCase())
  proxy.mediaGateway=!!sourceAgent&&!isOmp&&(providerProfile(sourceAgent).id==='copilot'||!!childEnv.TERN_ORCH_VISUAL_AGENT||!!cleanupCustomBridge)
+ if(proxy.mediaGateway)proxy.imageRelay=foreground?.images
  const ticker=setInterval(()=>proxy.tickTape(),1000).unref()
  const writer=createInjectionWriter(proxy,s=>process.stdout.write(Buffer.from(s)))
  const tray=new TraySession({pane,connection,windowKey:process.env.TERN_WINDOW_KEY??'',provider:sourceAgent?.toLowerCase()},
