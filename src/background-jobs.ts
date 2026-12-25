@@ -30,11 +30,14 @@ export function jobPublisher(endpoint?:string){
  }
 }
 
-async function relayMcp(request:Request,env:NodeJS.ProcessEnv){
- const {brokerInfo,mcpError}=await import('./mcp-server')
+async function relayMcp(request:Request,env:NodeJS.ProcessEnv,cwd?:()=>string|undefined){
+ const {brokerInfo,coordinatorMcpEnv,handleMcpHttp,mcpError,mcpVersionError}=await import('./mcp-server')
+ const version=request.headers.get('mcp-protocol-version')
+ const invalidVersion=mcpVersionError(version)
+ if(invalidVersion)return invalidVersion
  const body=await request.text()
  try{
-  const {url,token}=brokerInfo(env)
+  const {url,token,mcpHttp}=brokerInfo(env)
   if(!/^http:\/\/127\.0\.0\.1:\d+$/.test(url)||!token)throw new Error('invalid broker')
   const headers:Record<string,string>={
    authorization:'Bearer '+token,'content-type':'application/json',
@@ -47,9 +50,13 @@ async function relayMcp(request:Request,env:NodeJS.ProcessEnv){
   if(env.TERN_ORCH_VISUALS!==undefined)headers['x-tern-visuals']=env.TERN_ORCH_VISUALS
   if(env.TERN_EMOJI_PACK)headers['x-tern-emoji-pack']=encodeURIComponent(env.TERN_EMOJI_PACK)
   if(env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS)headers['x-tern-copilot-instructions-dirs']=encodeURIComponent(env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS)
-  const version=request.headers.get('mcp-protocol-version')
-  if(version!==null)headers['mcp-protocol-version']=version
-  return await fetch(url+'/mcp',{method:'POST',headers,body,signal:request.signal,redirect:'error'})
+  if(mcpHttp===true){
+   if(version!==null)headers['mcp-protocol-version']=version
+   const response=await fetch(url+'/mcp',{method:'POST',headers,body,signal:request.signal,redirect:'error'})
+   if(response.status!==404)return response
+   await response.body?.cancel()
+  }
+  return handleMcpHttp(body,{...coordinatorMcpEnv(new Headers(headers)),mcpBroker:{url,token,cwd:cwd?.(),signal:request.signal}})
  }catch{
   let id
   try{id=JSON.parse(body)?.id}catch{}
@@ -63,7 +70,7 @@ function createMcpRelay(port:number){
  return {path:'/mcp/'+crypto.randomUUID(),token:crypto.randomUUID(),hosts,origins}
 }
 
-export function foregroundJobs(env:NodeJS.ProcessEnv,refresh:()=>void,options?:{mcpRelay?:boolean}){
+export function foregroundJobs(env:NodeJS.ProcessEnv,refresh:()=>void,options?:{mcpRelay?:boolean;cwd?:()=>string|undefined}){
  let session:string|undefined
  const snapshots=new Map<string,BackgroundJob[]>()
  const path='/'+crypto.randomUUID()
@@ -75,7 +82,7 @@ export function foregroundJobs(env:NodeJS.ProcessEnv,refresh:()=>void,options?:{
    if(request.method!=='POST')return new Response(null,{status:405,headers:{Allow:'POST'}})
    if(request.headers.get('authorization')!=='Bearer '+relay.token)return new Response(null,{status:401})
    server.timeout(request,0)
-   return relayMcp(request,env)
+   return relayMcp(request,env,options?.cwd)
   }
   if(request.method!=='POST'||url.pathname!==path)return new Response(null,{status:404})
   const data=await request.json() as {sessionId:string;jobs:BackgroundJob[]}

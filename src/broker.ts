@@ -30,7 +30,7 @@ import {runtimeRetention} from './runtime-retention'
 import {workspaceDirectory} from './workspace'
 import {listPeerSessions,sendPeerMessage} from './peer-messaging'
 import {annotationId,sanitizeAnnotations} from './annotations'
-import {handleMcpMessage,mcpError,mcpProtocolVersions,type McpEnv} from './mcp-server'
+import {coordinatorMcpEnv,handleMcpHttp,mcpVersionError,type McpEnv} from './mcp-server'
 
 type BoundarySteer=PendingSteer&{abort:AbortController;turn:Promise<void>;messages:Set<string>}
 export interface RuntimeLike{
@@ -120,6 +120,7 @@ function mergeTranscript(entries:TranscriptEntry[],tools?:ToolEvent[]){
 
 export class Broker implements RuntimeHooks{
  server?:ReturnType<typeof Bun.serve>;token:string;url=''
+ readonly mcpHttp=true
  readonly epoch=crypto.randomUUID()
  readonly hostToken=crypto.randomUUID()
  readonly sessions:SessionRouter
@@ -173,7 +174,7 @@ export class Broker implements RuntimeHooks{
   catch(error){server.stop(true);throw error}
   this.lockHeld=true;this.server=server;this.url=url
   this.storeHandle??=new Store(join(this.opts.dataDir,'orch.sqlite'))
-  writeJsonAtomic(join(this.opts.dataDir,'broker.json'),{url,token:this.token,hostToken:this.hostToken,pid:process.pid,epoch:this.epoch})
+  writeJsonAtomic(join(this.opts.dataDir,'broker.json'),{url,token:this.token,hostToken:this.hostToken,pid:process.pid,epoch:this.epoch,mcpHttp:this.mcpHttp})
   for(const {workerId} of this.store.recoverWorkers())this.drainQueuedMessages(workerId)
   return this
  }
@@ -210,36 +211,24 @@ export class Broker implements RuntimeHooks{
   if(!caller||caller.role==='host')return json({error:'unauthorized'},{status:401})
   const origin=headers.get('origin')
   if(origin!==null&&origin!==this.url)return json({error:'forbidden origin'},{status:403})
-  const version=headers.get('mcp-protocol-version')
-  if(version!==null&&!mcpProtocolVersions.includes(version))return json(mcpError(-32600,'Unsupported MCP-Protocol-Version'),{status:400})
-  const env:McpEnv={}
+  const invalidVersion=mcpVersionError(headers.get('mcp-protocol-version'))
+  if(invalidVersion)return invalidVersion
+  let env:McpEnv
   if(caller.role==='worker'){
    const {dispatch}=caller
    if(dispatch.tokenRevokedAt!==null||dispatch.status!=='running')return json({error:'unauthorized'},{status:401})
    const worker=headers.get('x-tern-worker-id'),initial=headers.get('x-tern-dispatch-id')
    if(!worker||worker!==dispatch.workerId||initial&&initial!==dispatch.id&&this.store.dispatch(initial)?.workerId!==worker)
     return json({error:'worker capability does not match the requested worker'},{status:403})
-   env.TERN_ORCH_WORKER_ID=worker
-   env.mcpBroker={url:this.url,token:headers.get('authorization')!.slice(7),signal:req.signal,activeDispatchId:dispatch.id}
+   env={TERN_ORCH_WORKER_ID:worker,mcpBroker:{url:this.url,token:headers.get('authorization')!.slice(7),signal:req.signal,activeDispatchId:dispatch.id}}
   }else{
-   env.TERN_PANE=headers.get('x-tern-pane')??undefined
-   env.TERN_WINDOW_KEY=headers.get('x-tern-window-key')??undefined
-   env.TERN_ORCH_CONNECTION=headers.get('x-tern-connection')??undefined
-   env.TERN_ORCH_GENERATION=headers.get('x-tern-generation')??undefined
-   env.TERN_ORCH_VISUAL_HINT=headers.get('x-tern-visual-hint')??undefined
-   env.TERN_ORCH_VISUALS=headers.get('x-tern-visuals')??undefined
-   env.TERN_EMOJI_PACK=decodeURIComponent(headers.get('x-tern-emoji-pack')??'')
-   env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS=decodeURIComponent(headers.get('x-tern-copilot-instructions-dirs')??'')
+   env=coordinatorMcpEnv(headers)
    const cwd=env.TERN_PANE&&env.TERN_ORCH_CONNECTION?this.coordinators.current(env.TERN_PANE)?.cwd:undefined
    env.mcpBroker={url:this.url,token:this.token,signal:req.signal,cwd}
   }
-  let input:unknown
-  try{input=await req.json()}catch{return json(mcpError(-32700,'Parse error'),{status:400})}
+  const payload=await req.text()
   server?.timeout(req,0)
-  const messages=Array.isArray(input)?input:[input]
-  if(!messages.length)return json(mcpError(-32600,'Invalid Request'),{status:400})
-  const replies=(await Promise.all(messages.map(message=>handleMcpMessage(message,env)))).filter(Boolean)
-  return replies.length?json(Array.isArray(input)?replies:replies[0]):new Response(null,{status:202})
+  return handleMcpHttp(payload,env)
  }
  async fetch(req:Request,server?:Bun.Server<unknown>){
   const u=new URL(req.url)
@@ -278,7 +267,7 @@ export class Broker implements RuntimeHooks{
    this.requireBinding(binding)
    return json(sendPeerMessage(this,await body(req),binding))
   }
-  if(p==='/health'&&req.method==='GET')return json({ok:!this.closed,pid:process.pid,epoch:this.epoch,...this.store.activity()})
+  if(p==='/health'&&req.method==='GET')return json({ok:!this.closed,pid:process.pid,epoch:this.epoch,mcpHttp:this.mcpHttp,...this.store.activity()})
   if(p==='/api/broker/shutdown'&&req.method==='POST'){
    if(caller.role!=='host')throw new RequestError('broker shutdown requires the host token',403)
    setTimeout(()=>void this.stop().then(this.opts.onShutdown),0)
@@ -1071,7 +1060,7 @@ export class Broker implements RuntimeHooks{
     const priorContext=d.followUpOf?this.followUpContext(w,d):undefined
     const ro={brokerJsonPath:join(this.opts.dataDir,'broker.json'),cliPath:cliPath(this.opts),bunExe:this.opts.bunExe??process.execPath,
      settingsPath:this.opts.settingsPath,agentOverrides:this.opts.agentOverrides,catalog:this.store.agentCatalog(w.agent)[0],priorContext,
-     dispatchToken:this.dispatchTokens.get(w.id),brokerUrl:this.url}
+     dispatchToken:this.dispatchTokens.get(w.id),brokerUrl:this.url,mcpHttp:this.mcpHttp}
     rt=this.opts.runtimeFactory?.(w,this,ro)??defaultFactory(w,this,ro)
     this.runtimes.set(w.id,rt)
    }

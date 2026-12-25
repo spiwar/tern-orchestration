@@ -23,7 +23,7 @@ export interface RuntimeHooks{
  error(worker:WorkerRecord,dispatch:DispatchRecord,error:string):void
  permission(worker:WorkerRecord,dispatch:DispatchRecord,request:any,signal?:AbortSignal):Promise<any>
 }
-export interface RuntimeStartOptions{brokerJsonPath:string;cliPath:string;bunExe:string;settingsPath?:string;agentOverrides?:AgentSpec[];codexAcpPath?:string;command?:string[];catalog?:AgentCatalogEntry;priorContext?:string;dispatchToken?:string;brokerUrl?:string}
+export interface RuntimeStartOptions{brokerJsonPath:string;cliPath:string;bunExe:string;settingsPath?:string;agentOverrides?:AgentSpec[];codexAcpPath?:string;command?:string[];catalog?:AgentCatalogEntry;priorContext?:string;dispatchToken?:string;brokerUrl?:string;mcpHttp?:boolean}
 export function mapMode(mode:PermissionMode='ask',agent='codex'){return modeCandidates(agent,mode)[0]}
 
 export function permissionOptions(request:any){
@@ -277,9 +277,9 @@ export class AcpWorkerRuntime{
   }}:acpInitialize
   this.init=await client.request('initialize',initialize)
   this.hooks.sessionReady?.(this.worker.id,{supportsImages:this.init?.agentCapabilities?.promptCapabilities?.image===true})
-  const {dispatchToken,brokerUrl}=this.opts
+  const {dispatchToken,brokerUrl,mcpHttp}=this.opts
   const brokerEnv=dispatchToken?[{name:'TERN_ORCH_URL',value:brokerUrl??''},{name:'TERN_ORCH_DISPATCH_TOKEN',value:dispatchToken}]:[{name:'TERN_ORCH_BROKER',value:this.opts.brokerJsonPath}]
-  const mcp=profile.id!=='devin'&&this.init?.agentCapabilities?.mcpCapabilities?.http===true&&dispatchToken&&brokerUrl
+  const mcp=mcpHttp===true&&profile.id!=='devin'&&this.init?.agentCapabilities?.mcpCapabilities?.http===true&&dispatchToken&&brokerUrl
    ?{type:'http',name:'tern-orchestration',url:brokerUrl+'/mcp',headers:[
     {name:'Authorization',value:'Bearer '+dispatchToken},
     {name:'x-tern-worker-id',value:this.worker.id},

@@ -3,7 +3,7 @@ import {closeSync,mkdirSync,openSync,readFileSync,renameSync,rmSync,statSync,wri
 import {join} from 'node:path'
 
 export type BrokerLock={pid:number;epoch:string;url:string;startedAt:number}
-export type BrokerHealth={ok:true;url:string;pid:number;epoch:string;activeWorkers:number;pendingQuestions:number}
+export type BrokerHealth={ok:true;url:string;pid:number;epoch:string;mcpHttp?:boolean;activeWorkers:number;pendingQuestions:number}
 export class BrokerAlreadyRunningError extends Error{
  constructor(readonly incumbent:Partial<BrokerLock>){
   super(`tern-orchestration broker is already running${incumbent.pid?` (pid ${incumbent.pid})`:''}`)

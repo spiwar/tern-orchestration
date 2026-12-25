@@ -4038,7 +4038,7 @@ export async function runTspWrap(argv:string[]){
  if(cleanupCustomBridge)process.once('exit',cleanupCustomBridge)
  childEnv.TERN_ORCH_CONNECTION=connection
  const mcpRelay=!!(childEnv.TERN_ORCH_VISUAL_AGENT||childEnv.TERN_ORCH_REAL_COPILOT||cleanupCustomBridge)&&providerProfile(sourceAgent??'').id!=='devin'
- const foreground=sourceAgent&&!isOmp?foregroundJobs(childEnv,()=>proxy.refreshTray(),{mcpRelay}):undefined
+ const foreground=sourceAgent&&!isOmp?foregroundJobs(childEnv,()=>proxy.refreshTray(),{mcpRelay,cwd:()=>proxy.currentCwd}):undefined
  if(isOmp&&!/[/\\]/.test(argv[0])){
   const exe=process.platform==='win32'?'omp.exe':'omp'
   const bundled=process.platform==='win32'&&childEnv.LOCALAPPDATA&&join(childEnv.LOCALAPPDATA,'Tern','omp','bin',exe)

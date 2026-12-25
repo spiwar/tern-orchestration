@@ -149,6 +149,29 @@ function result(x:any,compact=false){return{content:[{type:'text',text:typeof x=
 export function mcpError(code:number,message:string,id:string|number|null=null){
  return {jsonrpc:'2.0',id,error:{code,message}}
 }
+export function mcpVersionError(version:string|null){
+ if(version!==null&&!mcpProtocolVersions.includes(version))return Response.json(mcpError(-32600,'Unsupported MCP-Protocol-Version'),{status:400})
+}
+export function coordinatorMcpEnv(headers:Headers):McpEnv{
+ return {
+  TERN_PANE:headers.get('x-tern-pane')??undefined,
+  TERN_WINDOW_KEY:headers.get('x-tern-window-key')??undefined,
+  TERN_ORCH_CONNECTION:headers.get('x-tern-connection')??undefined,
+  TERN_ORCH_GENERATION:headers.get('x-tern-generation')??undefined,
+  TERN_ORCH_VISUAL_HINT:headers.get('x-tern-visual-hint')??undefined,
+  TERN_ORCH_VISUALS:headers.get('x-tern-visuals')??undefined,
+  TERN_EMOJI_PACK:decodeURIComponent(headers.get('x-tern-emoji-pack')??''),
+  COPILOT_CUSTOM_INSTRUCTIONS_DIRS:decodeURIComponent(headers.get('x-tern-copilot-instructions-dirs')??''),
+ }
+}
+export async function handleMcpHttp(payload:string,env:McpEnv){
+ let input:unknown
+ try{input=JSON.parse(payload)}catch{return Response.json(mcpError(-32700,'Parse error'),{status:400})}
+ const messages=Array.isArray(input)?input:[input]
+ if(!messages.length)return Response.json(mcpError(-32600,'Invalid Request'),{status:400})
+ const replies=(await Promise.all(messages.map(message=>handleMcpMessage(message,env)))).filter(Boolean)
+ return replies.length?Response.json(Array.isArray(input)?replies:replies[0]):new Response(null,{status:202})
+}
 export async function handleMcpMessage(m:any,env:McpEnv=process.env){
  if(m?.method===undefined&&(m?.result!==undefined||m?.error!==undefined))return
  if(typeof m?.method!=='string'||(m.jsonrpc!==undefined&&m.jsonrpc!=='2.0'))return mcpError(-32600,'Invalid Request')

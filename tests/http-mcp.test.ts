@@ -1,5 +1,5 @@
 import {afterEach,expect,test} from 'bun:test'
-import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
+import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {createInterface} from 'node:readline'
@@ -44,6 +44,13 @@ const data=(result:any)=>{
  expect(result.isError).toBeUndefined()
  return JSON.parse(result.content[0].text)
 }
+
+test('broker advertises HTTP MCP in broker.json and health',async()=>{
+ const b=await start()
+ expect(JSON.parse(readFileSync(join(dir!,'broker.json'),'utf8'))).toMatchObject({url:b.url,mcpHttp:true})
+ const health=await fetch(b.url+'/health',{headers:bearer(b.token)})
+ expect(await health.json()).toMatchObject({ok:true,mcpHttp:true})
+})
 
 test('HTTP MCP accepts only bearer credentials and returns JSON-RPC responses or empty notifications',async()=>{
  const b=await start(),url=b.url+'/mcp',auth=bearer(b.token)
@@ -223,6 +230,67 @@ test('worker and coordinator MCP tools are scoped to the authenticated role and 
  expect(b.store.worker(second.worker_id)?.status).toBe('running')
 })
 
+test.each(['legacy','stale'])('tab relay serves MCP via REST for a %s broker advertisement',async mode=>{
+ dir=mkdtempSync(join(tmpdir(),'orch-http-legacy-'))
+ const token=crypto.randomUUID(),requests:string[]=[]
+ const legacy=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
+  const url=new URL(req.url)
+  requests.push(url.pathname)
+  if(req.headers.get('authorization')!=='Bearer '+token)return new Response(null,{status:401})
+  if(url.pathname==='/api/agents'&&req.method==='GET')return Response.json({
+   pane:url.searchParams.get('pane'),window:url.searchParams.get('window_key'),
+   boundPane:req.headers.get('x-tern-pane'),connection:req.headers.get('x-tern-connection'),generation:req.headers.get('x-tern-generation'),
+  })
+  if(url.pathname==='/api/delegate'&&req.method==='POST'){
+   const body=await req.json() as {cwd?:string;task?:string}
+   return Response.json({worker_id:'w_1111111111111111',cwd:body.cwd,task:body.task})
+  }
+  if(url.pathname==='/api/handoff'&&req.method==='POST'){
+   const body=await req.json() as {cwd?:string;agent?:string}
+   return Response.json({handoff_id:'h_1111111111111111',cwd:body.cwd,agent:body.agent})
+  }
+  return new Response('Not Found',{status:404})
+ }})
+ const env:NodeJS.ProcessEnv={TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_WINDOW_PANE:'p1',TERN_WINDOW_KEY:'win',
+  TERN_ORCH_CONNECTION:'tab',TERN_ORCH_GENERATION:'7',TERN_EMOJI_PACK:dir,TERN_ORCH_VISUALS:'0',TERN_ORCH_VISUAL_HINT:'1'}
+ let relay:ReturnType<typeof foregroundJobs>|undefined
+ try{
+  let trackedCwd=dir
+  writeFileSync(join(dir,'legacywave.png'),'')
+  writeFileSync(env.TERN_ORCH_BROKER!,JSON.stringify({url:legacy.url.origin,token,...(mode==='stale'?{mcpHttp:true}:{})}))
+  relay=foregroundJobs(env,()=>{},{cwd:()=>trackedCwd})
+  const url=env.TERN_ORCH_MCP_URL!,auth=bearer(env.TERN_ORCH_MCP_TOKEN!),send=client(url,auth)
+  expect((await post(url,{},rpc('ping'))).status).toBe(401)
+  expect((await post(url,{...auth,origin:'https://example.org'},rpc('ping'))).status).toBe(403)
+  expect((await post(url,{...auth,'mcp-protocol-version':'invalid'},rpc('ping'))).status).toBe(400)
+  expect(requests).toEqual([])
+  const init=await send(rpc('initialize',{protocolVersion:'2025-06-18'}))
+  expect(init.protocolVersion).toBe('2025-06-18')
+  expect(init.instructions).toContain(':legacywave:')
+  expect(init.instructions).not.toContain('var(--accent)')
+  expect(requests).toEqual(mode==='stale'?['/mcp']:[])
+  const ack=await post(url,auth,initialized)
+  expect(ack.status).toBe(202)
+  expect(await ack.text()).toBe('')
+  expect(await send(rpc('ping'))).toEqual({})
+  expect((await send(rpc('tools/list'))).tools).toHaveLength(12)
+  const bad=await post(url,auth,'{')
+  expect(bad.status).toBe(400)
+  expect(await bad.json()).toMatchObject({error:{code:-32700}})
+  expect(await (await post(url,auth,[initialized,rpc('ping')])).json()).toEqual([{jsonrpc:'2.0',id:1,result:{}}])
+  expect(data(await send(call('list_agents')))).toEqual({pane:'p1',window:'win',boundPane:'p1',connection:'tab',generation:'7'})
+  expect(trackedCwd).not.toBe(process.cwd())
+  expect(data(await send(call('delegate_task',{task:'Check cwd'})))).toMatchObject({worker_id:'w_1111111111111111',cwd:trackedCwd,task:'Check cwd'})
+  trackedCwd=join(dir,'nested')
+  expect(data(await send(call('handoff_session',{agent:'codex'})))).toMatchObject({handoff_id:'h_1111111111111111',cwd:trackedCwd,agent:'codex'})
+  expect(requests.filter(path=>path!=='/mcp')).toEqual(['/api/agents','/api/delegate','/api/handoff'])
+  if(mode==='legacy')expect(requests).toEqual(['/api/agents','/api/delegate','/api/handoff'])
+ }finally{
+  await relay?.close()
+  await legacy.stop(true)
+ }
+})
+
 test('a tab relay authenticates locally and follows a restarted broker with a new token and port',async()=>{
  const first=await start()
  const binding={pane:'pane-1',windowKey:'window',connection:'tab-1',sessionId:'session',provider:'codex',cwd:dir}
@@ -287,9 +355,9 @@ test('direct visual bridge passthrough strips relay credentials',()=>{
  expect(JSON.parse(child.stdout.toString())).toEqual([null,null])
 })
 
-async function workerSession(agent:string,http?:boolean,load=false){
+async function workerSession(agent:string,http?:boolean,load=false,legacy=false){
  const b=await start((worker,hooks,opts)=>new AcpWorkerRuntime(
-  load?{...worker,acpSessionId:'s1'}:worker,hooks,{...opts,command:adapter(http)},
+  load?{...worker,acpSessionId:'s1'}:worker,hooks,{...opts,...(legacy?{mcpHttp:undefined}:{}),command:adapter(http)},
  ))
  const previous={TERN_ORCH_MCP_URL:process.env.TERN_ORCH_MCP_URL,TERN_ORCH_MCP_TOKEN:process.env.TERN_ORCH_MCP_TOKEN}
  Object.assign(process.env,relayEnv)
@@ -338,9 +406,9 @@ test.each(['new','load'])('headless HTTP session/%s keeps its scoped token acros
  expect(data(await send(call('report_done',{...report,dispatch_id:next.dispatch_id})))).toEqual({ok:true,dispatch_id:next.dispatch_id})
 })
 
-for(const [agent,http] of [['devin',true],['codex',false],['codex',undefined]] as const){
- test(`headless ${agent} with http=${http} retains the stdio launch`,async()=>{
-  const {b,receipt,server}=await workerSession(agent,http)
+for(const [agent,http,legacy] of [['devin',true],['codex',false],['codex',undefined],['codex',true,true]] as const){
+ test(`headless ${agent} with http=${http}${legacy?' on a legacy broker':''} retains the stdio launch`,async()=>{
+  const {b,receipt,server}=await workerSession(agent,http,false,legacy)
   expect(server).toEqual({name:'tern-orchestration',command:process.execPath,args:['run',join(process.cwd(),'src','cli.ts'),'mcp'],env:[
    {name:'TERN_ORCH_URL',value:b.url},{name:'TERN_ORCH_DISPATCH_TOKEN',value:expect.any(String)},
    {name:'TERN_ORCH_WORKER_ID',value:receipt.worker_id},{name:'TERN_ORCH_DISPATCH_ID',value:receipt.dispatch_id},
