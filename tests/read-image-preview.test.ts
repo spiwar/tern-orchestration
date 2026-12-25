@@ -70,6 +70,17 @@ describe('read-image-preview helpers',()=>{
   const dir=tmpDir()
   expect(extractReadImagePath({title:'Read',target:'shots/banner.png'},dir)).toBe(join(dir,'shots','banner.png'))
   expect(extractReadImagePath({title:'Read "shots/my banner.webp"'},dir)).toBe(join(dir,'shots','my banner.webp'))
+  expect(extractReadImagePath({title:'Read `dir/my image.png`'},dir)).toBe(join(dir,'dir','my image.png'))
+  expect(extractReadMediaPaths({title:'Read image assets.png'},dir)).toEqual([join(dir,'image assets.png')])
+  expect(extractReadMediaPaths({title:'Read the instructions in notes.png'},dir)).toEqual([])
+  expect(extractReadMediaPaths({title:'Read the instructions in notes.png',target:'actual.png'},dir)).toEqual([join(dir,'actual.png')])
+  expect(extractReadMediaPaths({title:'Read "the instructions in notes.png"'},dir)).toEqual([join(dir,'the instructions in notes.png')])
+  expect(extractReadMediaPaths({title:'Read file assets.png'},dir)).toEqual([join(dir,'assets.png')])
+  expect(extractReadMediaPaths({title:'Read image shots/banner.png'},dir)).toEqual([join(dir,'shots','banner.png')])
+  expect(extractReadMediaPaths({title:'Read "a.png, b.png", `one.jpg, two.jpg`, tail.svg'},dir))
+   .toEqual(['a.png, b.png','one.jpg, two.jpg','tail.svg'].map(name=>join(dir,name)))
+  expect(extractReadMediaPaths({title:'Read',target:'`my image.png`, "other file.jpg", audio clip.wav'},dir))
+   .toEqual(['my image.png','other file.jpg','audio clip.wav'].map(name=>join(dir,name)))
   expect(extractReadImagePath({name:'view_image',target:'preview.jpg'},dir)).toBe(join(dir,'preview.jpg'))
   expect(extractReadImagePath({title:'Read',target:'~/AppData/Local/Temp/devin-pasted-images\\1-pasted.png'},dir))
    .toBe(join(homedir(),'AppData','Local','Temp','devin-pasted-images','1-pasted.png'))
@@ -79,6 +90,20 @@ describe('read-image-preview helpers',()=>{
    .toBe(join(dir,'~other','banner.png'))
   expect(extractReadImagePath({title:'Edit',target:'banner.png'},dir)).toBeUndefined()
   expect(extractReadImagePath({title:'Read',target:'README.md'},dir)).toBeUndefined()
+ })
+
+ test('article-led read prose is ignored while explicit filenames remain eligible',()=>{
+  const dir=tmpDir()
+  for(const title of ['Read the file notes.png','Read a file notes.png','Read an image notes.png']){
+   expect(extractReadMediaPaths({title},dir)).toEqual([])
+  }
+  for(const title of ['Read file notes.png','Read notes.png']){
+   expect(extractReadMediaPaths({title},dir)).toEqual([join(dir,'notes.png')])
+  }
+  for(const title of ['Read "the file notes.png"','Read `the file notes.png`']){
+   expect(extractReadMediaPaths({title},dir)).toEqual([join(dir,'the file notes.png')])
+  }
+  expect(extractReadMediaPaths({title:'Read the file notes.png',target:'real.png'},dir)).toEqual([join(dir,'real.png')])
  })
 
  test('combines split omp.tool.file child text, spans, and span hrefs while deduplicating shortened targets',()=>{
@@ -226,6 +251,7 @@ describe('TspProxy Read image previews',()=>{
   const add=(parent:string,node:{id:string;k:string;p?:object;c?:object[]})=>
    proxy.output(Buffer.from(apc('f',{sf:'acp',s:++s,ops:[['add',node.id,parent,null,node]]})))
   add('acp',{id:'main',k:'col',c:[{id:'turn',k:'col',p:{role:'omp.turn'}}]})
+  proxy.input(Buffer.from('show the banner\r'))
   const read=async (id:string)=>{
    add('turn',{id,k:'tool',p:{title:'Read',target:'banner.png',status:'done'}})
    await Bun.sleep(0)
@@ -320,7 +346,7 @@ describe('TspProxy Read image previews',()=>{
   proxy.output(Buffer.from(apc('o',{id:'acp',role:'acp'})))
   let s=0
   const read=async (target:string)=>{
-   const tool={id:'read'+s,k:'tool',p:{title:'Read',target,status:'done'}}
+   const tool={id:'read'+s,k:'tool',p:{title:'Read',target,status:'running'}}
    const ops=[['add','main','acp',null,{id:'main',k:'col',c:[tool]}]]
    proxy.output(Buffer.from(apc('f',{sf:'acp',s:++s,ops})))
    await Bun.sleep(0)
@@ -433,6 +459,46 @@ describe('TspProxy Read image previews',()=>{
   })
  }
 
+ test('reopening a settled read never substitutes a replaced file, and a new read yields to its native image',async()=>{
+  const dir=tmpDir(),path=join(dir,'my image.png'),blobDir=tmpDir()
+  const original=pngBytes(20,10),replacement=pngBytes(40,30)
+  const oldId=imageBlob(original,'image/png')!.id,newId=imageBlob(replacement,'image/png')!.id
+  const injected:string[]=[],loads:ReturnType<typeof loadReadImagePreview>[]=[]
+  const proxy=new TspProxy({workers:()=>[],action(){},loadReadImage:path=>{
+   const load=loadReadImagePreview(path,blobDir)
+   loads.push(load)
+   return load
+  }},frame=>injected.push(frame))
+  const open=()=>proxy.output(Buffer.from(apc('o',{id:'acp',role:'acp'})))
+  const output=(s:number,...ops:any[])=>Buffer.from(proxy.output(Buffer.from(apc('f',{sf:'acp',s,ops})))).toString()
+  const read=(id:string,status:string)=>({id,k:'tool',p:{title:'Read',target:'`'+path+'`',status}})
+  const main=(status:string)=>output(1,['add','main','acp',null,{id:'main',k:'col',c:[read('old',status)]}])
+  writeFileSync(path,original)
+  open()
+  main('running')
+  await Promise.all(loads)
+  await Bun.sleep(0)
+  expect(injected.join('')).toContain(oldId)
+  injected.length=0
+  writeFileSync(path,replacement)
+  open()
+  output(1,['add','main','acp',null,{id:'main',k:'col'}])
+  output(2,['add','old','main',null,read('old','done')])
+  output(3,['set','old',{href:pathToFileURL(path).href}])
+  expect(loads).toHaveLength(1)
+  expect(injected.join('')).not.toContain('orch.read.img.old')
+  proxy.input(Buffer.from('show the new image\r'))
+  output(4,['add','new','main',null,read('new','done')])
+  await Promise.all(loads)
+  await Bun.sleep(0)
+  expect(loads).toHaveLength(2)
+  expect(injected.join('')).toContain(newId)
+  expect(injected.join('')).toContain('orch.read.img.new')
+  const native={id:'native',k:'image',p:{role:'omp.reads.image',path,blob:'native-copy'}}
+  expect(output(5,['add','native','new',null,native])).toContain('["del","orch.read.img.new"]')
+  expect(loads).toHaveLength(2)
+ })
+
  test('mounts omp.reads.image after ACP Read tool, queries blob cache, falls back to b on cache miss, and cleans up on del',async()=>{
   const dir=tmpDir(),blobDir=tmpDir()
   const imgPath=join(dir,'banner.png')
@@ -448,7 +514,7 @@ describe('TspProxy Read image previews',()=>{
   proxy.output(Buffer.from(apc('f',{sf:'acp',s:1,ops:[
    ['add','main','acp',null,{id:'main',k:'col',c:[
     {id:'turn1',k:'col',c:[
-     {id:'t1',k:'tool',p:{title:'Read',target:imgPath,status:'done'}},
+     {id:'t1',k:'tool',p:{title:'Read',target:imgPath,status:'running'}},
      {id:'m1',k:'md',p:{text:'Done'}},
     ]},
    ]}],
@@ -527,7 +593,7 @@ describe('TspProxy Read image previews',()=>{
   const singlePath=join(dir,'solo.png')
   output(['add','main','acp',null,{id:'main',k:'col',c:[
    {id:'u1',k:'col',p:{role:'omp.user'}},
-   {id:'r1',k:'tool',p:{title:'Read',target:singlePath,status:'done'}},
+   {id:'r1',k:'tool',p:{title:'Read',target:singlePath,status:'running'}},
    {id:'u2',k:'col',p:{role:'omp.user'}},
    {id:'r2',k:'tool',p:{title:`Read ${first}, ${second}`,status:'running'}},
   ]}])
@@ -582,6 +648,49 @@ describe('TspProxy Read image previews',()=>{
   expect(added().find(n=>n.p?.role==='omp.reads.files').c[0].p.path).toBe(audio)
   expect(loaded).toEqual([join(dir,'stage.png'),join(dir,'old.mov'),clip,audio])
   expect(output(['set','read',{href:null}])).toContain('["del","orch.read.img.read"]')
+ })
+
+ test('native grouped reads never load heading abbreviations from the working directory',async()=>{
+  for(const source of ['path','alt','blob']){
+   const {dir,main,loaded,added}=groupedRead()
+   const native=['a.svg','b.svg'].map(name=>({id:name,k:'image',p:{
+    role:'omp.reads.image',blob:'native-'+name,...(source==='blob'?{}:{[source]:join(dir,'sub',name)})
+   }}))
+   main({target:'a.svg, b.svg'},[{id:'pictures',k:'row',p:{role:'omp.reads.images'},c:native}])
+   await Bun.sleep(0)
+   expect(loaded).toEqual([])
+   expect(added()).toEqual([])
+  }
+ })
+
+ test('grouped native paths match the shortest distinguishing suffix without loading cwd lookalikes',()=>{
+  const {dir,main,loaded}=groupedRead()
+  const native=['a','b'].map(id=>({id,k:'image',p:{role:'omp.reads.image',blob:id,path:join(dir,'root',id,'icon.svg')}}))
+  main({target:'a/icon.svg, b/icon.svg, other/icon.svg'},native)
+  expect(loaded).toEqual([join(dir,'other','icon.svg')])
+ })
+
+ test('a native image outside the tool suppresses abbreviated targets only in its own turn',()=>{
+  const {dir,output,loaded}=groupedRead()
+  const read=(id:string)=>({id,k:'tool',p:{title:'Read',target:'a.png',status:'running'}})
+  output(['add','main','acp',null,{id:'main',k:'col',c:[
+   {id:'one',k:'col',p:{role:'omp.user'}},read('r1'),{id:'native',k:'image',p:{path:join(dir,'sub','a.png')}},
+   {id:'two',k:'col',p:{role:'omp.user'}},read('r2'),
+  ]}])
+  expect(loaded).toEqual([join(dir,'a.png')])
+ })
+
+ test('late native read images use alt paths to suppress only their own grouped fallback',async()=>{
+  const {main,output,added}=groupedRead()
+  main({target:'`dir/my image.png`, `other/my image.png`'},[])
+  await Bun.sleep(0)
+  const gallery=added().find(n=>n.p?.role==='omp.reads')
+  expect(gallery.c[0].c).toHaveLength(2)
+  const native=(id:string,alt:string)=>['add',id,'body',null,{id,k:'image',p:{role:'omp.reads.image',alt,blob:id}}]
+  const first=output(native('n1','dir/my image.png'))
+  expect(first).toContain(JSON.stringify(['del',gallery.c[0].c[0].id]))
+  expect(first).not.toContain(JSON.stringify(['del',gallery.id]))
+  expect(output(native('n2','other/my image.png'))).toContain(JSON.stringify(['del',gallery.id]))
  })
 
  test('skips streaming media when the host only supports images',async()=>{
@@ -662,7 +771,7 @@ describe('TspProxy Read image previews',()=>{
   proxy.output(Buffer.from(apc('f',{sf:'acp',s:1,ops:[
    ['add','main','acp',null,{id:'main',k:'col',c:[
     {id:'turn1',k:'col',c:[
-     {id:'t1',k:'tool',p:{title:'Read',target:icon,status:'done'}},
+     {id:'t1',k:'tool',p:{title:'Read',target:icon,status:'running'}},
     ]},
    ]}],
   ]})))

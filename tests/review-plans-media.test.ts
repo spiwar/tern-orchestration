@@ -31,7 +31,8 @@ function view():WorkerView{
 function flatten(nodes:ReviewNode[]):ReviewNode[]{return nodes.flatMap(n=>[n,...flatten(n.c??[])])}
 const button=(node:ReviewNode,label:string)=>flatten([node]).find(n=>n.p?.text===label&&n.p?.actions)!
 const event=(node:ReviewNode)=>({id:node.id,ev:'action',act:node.p!.actions.click})
-const read=(id:string,target:string)=>({id,k:'tool',p:{title:'Read',status:'done',target}})
+const read=(id:string,target:string)=>({id,k:'tool',p:{title:'Read',status:'running',target}})
+const finishRead=(id:string)=>['set',id,{status:'done'}]
 const mount=['add','dock.composer','dock',null,{id:'dock.composer',k:'col',c:[{id:'dock.composer.line'},{id:'dock.composer.bar'}]}]
 const main=(c:object[])=>['add','main','acp',null,{id:'main',k:'col',c}]
 const frames=(values:string[])=>values.filter(s=>s.startsWith('\x1b_tsp;f;')).flatMap(s=>JSON.parse(s.slice(8,-2)).ops)
@@ -54,6 +55,7 @@ test('ACP turns own independent galleries, deduplicate paths, keep media and nev
   {id:'p1',k:'col',p:{role:'omp.user'}},read('a','test.png'),read('b','./test.png'),read('c','big.png'),
   {id:'p2',k:'col',p:{chatPart:'prompt'}},read('d','test.png'),read('e','test.png')
  ]),mount)
+ output(...['a','b','c','d','e'].map(finishRead))
  await Bun.sleep(0)
  const ops=frames(out),galleries=ops.filter(op=>op[0]==='add'&&op[4].p?.role==='omp.reads')
  expect(galleries).toHaveLength(2)
@@ -74,15 +76,20 @@ test('ACP turns own independent galleries, deduplicate paths, keep media and nev
 test('late child images by path or blob suppress proxy reads, deletion restores them and reset discards late loads',async()=>{
  const {out,output,proxy}=proxySetup()
  output(main([read('a','test.png'),{id:'own',k:'image',p:{path:'test.png'}}]))
+ output(finishRead('a'))
  await Bun.sleep(0)
  expect(out.join('')).not.toContain('orch.read.img')
  expect(output(['del','own'])).toContain('orch.read.img.a')
  expect(output(['add','native','main',null,{id:'native',k:'image',p:{blob:blob.id}}])).toContain('["del","orch.read.img.a"]')
  output(main([{...read('native-owner','test.png'),c:[{id:'provider-image',k:'image',p:{blob:'provider-thumbnail'}}]}]))
+ output(finishRead('native-owner'))
  await Bun.sleep(0)
  expect(out.join('')).not.toContain('orch.read.img.native-owner')
- expect(output(['del','provider-image'])).toContain('orch.read.img.native-owner')
+ const removed=output(['del','provider-image'])
+ await Bun.sleep(0)
+ expect(removed+out.join('')).toContain('orch.read.img.native-owner')
  output(main([read('b','late.png')]))
+ output(finishRead('b'))
  proxy.resetSession()
  await Bun.sleep(0)
  expect(out.join('')).not.toContain('orch.read.img.b')

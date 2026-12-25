@@ -4,10 +4,10 @@ import {mkdtempSync,readFileSync,readdirSync,rmSync,writeFileSync} from 'node:fs
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {TspProxy,apc} from '../src/tsp-proxy'
-import {MAX_BLOB_BYTES,imageBlob} from '../src/read-image-preview'
+import {MAX_BLOB_BYTES,imageBlob,parseImageDimensions} from '../src/read-image-preview'
 import {ComposerImageBridge} from '../src/composer-image-bridge'
-import {encodePng} from '../src/composer-media-drop'
-import {extractManifest} from '../src/media-attachments'
+import {encodePng,prepareMedia} from '../src/composer-media-drop'
+import {extractManifest,mediaTool,runMediaTool} from '../src/media-attachments'
 import type {TrayWorkerSnapshot} from '../src/types'
 
 const st='\x1b\\',bel='\x07',chips='dock.composer.chips'
@@ -542,6 +542,73 @@ function dropSetup(gateway=true,sf='acp'){
 const pwOf=(event:string)=>event.match(/type=read:status=OK:pw=([^\x1b]+)\x1b\\/)?.[1]
 const childRead=(pw:string,mime:string)=>osc('type=read:pw='+pw+':name='+b64('Paste event')+';'+b64(mime))
 
+test('small clipboard images keep the exact incoming packets and preview without asynchronous writes',()=>{
+ const {input,child,add}=dropSetup()
+ const bytes=encodePng(new Uint8Array(24),3,2)
+ const wire=transfer(bytes,'image/png',7)
+ expect(input(wire)).toBe(wire)
+ expect(input('\r')).toBe('\r')
+ expect(child).toEqual([])
+ expect(add().c[0].p.blob).toBe(sha(bytes))
+})
+
+test.each(['\r','\x1b[13;28;13;1;0;1_'])('Enter between OK and image data follows the attachment through the proxy (%p)',key=>{
+ const {input,child,add}=dropSetup()
+ const bytes=encodePng(new Uint8Array(24),3,2)
+ const wire=transfer(bytes,'image/png',7)
+ const split=wire.indexOf(read('OK'))+read('OK').length
+ expect(input(wire.slice(0,split))).toBe(wire.slice(0,split))
+ for(const c of key)expect(input(c)).toBe('')
+ expect(child).toEqual([])
+ expect(input(wire.slice(split))).toBe('')
+ expect(child).toEqual([wire.slice(split),key])
+ expect(add().c[0].p.blob).toBe(sha(bytes))
+})
+
+test.skipIf(!mediaTool('ffmpeg'))('a JPEG with late SOF after APP and COM segments is resized for the clipboard and large file drops',async()=>{
+ const {input,child,add}=dropSetup()
+ const jpeg=await runMediaTool('ffmpeg',['-f','lavfi','-i','color=size=8192x8','-frames:v','1','-c:v','mjpeg','-f','image2pipe','pipe:1'])
+ const segment=(marker:number)=>Buffer.concat([Buffer.from([0xff,marker,0x9c,0x42]),Buffer.alloc(40000)])
+ const metadata=Buffer.concat([segment(0xef),segment(0xfe)])
+ const padded=(count:number)=>Buffer.concat([jpeg.subarray(0,2),...Array(count).fill(metadata),jpeg.subarray(2)])
+ const bytes=padded(1)
+ expect(parseImageDimensions(bytes.subarray(0,65536),'image/jpeg')).toBeUndefined()
+ expect(parseImageDimensions(bytes,'image/jpeg')).toEqual({width:8192,height:8})
+ const wire=transfer(bytes,'image/jpeg',3072)
+ const split=wire.indexOf(read('OK'))+read('OK').length
+ expect(input(wire.slice(0,split))).toBe(wire.slice(0,split))
+ expect(input('\r')).toBe('')
+ expect(input(wire.slice(split))).toBe('')
+ await until(()=>child.includes('\r'))
+ expect(child).toHaveLength(2)
+ const fitted=Buffer.concat([...child[0].matchAll(/status=DATA:mime=[^;]+;([A-Za-z0-9+/=]+)/g)].map(m=>Buffer.from(m[1],'base64')))
+ expect(parseImageDimensions(fitted,'image/jpeg')).toEqual({width:4096,height:4})
+ expect(add(0,'image/jpeg').c[0].p).toMatchObject({blob:sha(fitted),w:4096,h:4})
+ const path=join(dir!,'wide.jpg')
+ const large=padded(220)
+ expect(large.length).toBeGreaterThan(MAX_BLOB_BYTES)
+ writeFileSync(path,large)
+ const file=await prepareMedia(path,'image',{gateway:true})
+ expect(parseImageDimensions(file.bytes,file.mime)).toEqual({width:4096,height:4})
+ expect(extractManifest(file.bytes,file.mime)?.manifest).toMatchObject({width:8192,height:8,size:large.length,path})
+})
+
+test.skipIf(!mediaTool('ffmpeg'))('a wide clipboard image keeps its offered MIME key while previews use the fitted format',async()=>{
+ const {input,child,add}=dropSetup()
+ const bytes=encodePng(new Uint8Array(8192*4*4),8192,4)
+ const mime='image/webp'
+ const wire=transfer(bytes,mime,9)
+ expect(input(wire+'\r')).toBe(wire.slice(0,wire.indexOf(read('OK')))+read('OK'))
+ await until(()=>child.includes('\r'))
+ expect(child).toHaveLength(2)
+ expect(child[0]).toContain('DATA:mime='+b64(mime))
+ const fitted=Buffer.concat([...child[0].matchAll(/status=DATA:mime=[^;]+;([A-Za-z0-9+/=]+)/g)].map(m=>Buffer.from(m[1],'base64')))
+ expect(add().c[0].p).toMatchObject({blob:sha(fitted),w:4096,h:2})
+ const next=png(4,5)
+ expect(input(transfer(next))).toBe(transfer(next))
+ expect(add(1).c[0].p.blob).toBe(sha(next))
+})
+
 test('a dropped image path becomes a native composer image with a manifest and a named chip',async()=>{
  const {input,output,add,child,files}=dropSetup()
  expect(input(ternPasteEvent)).toBe(ternPasteEvent)
@@ -559,12 +626,16 @@ test('a dropped image path becomes a native composer image with a manifest and a
  expect(card.c[1].c[1].p.title).toBe('Remove shot one.png')
 })
 
-test('bracketed-paste drops are intercepted too and split frames are reassembled',async()=>{
- const {input,child,files}=dropSetup()
+test('split bracketed-paste drops keep subsequent typing behind the attachment',async()=>{
+ const {input,output,child,files}=dropSetup()
  const wire='x\x1b[200~'+quoted(files.png)+' \x1b[201~y'
- expect([...wire].map(input).join('')).toBe('xy')
+ expect([...wire].map(input).join('')).toBe('x')
  await until(()=>child.length)
  expect(child[0]).toContain(b64('image/png'))
+ output(childRead(pwOf(child[0])!,'image/png'))
+ await until(()=>child.length===3)
+ expect(child[1]).toContain('status=DONE')
+ expect(child[2]).toBe('y')
 })
 
 test('non-media, mixed and native omp drops pass through untouched',async()=>{

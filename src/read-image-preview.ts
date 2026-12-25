@@ -22,7 +22,7 @@ const IMAGE_MIMES:Record<string,string>={
 }
 const STREAM_MEDIA=/\.(?:mp4|webm|mov|mkv|avi|m4v|mp3|wav|ogg|m4a|flac|aac)$/i
 const READ_VERB=/^(?:read|view|open|inspect)(?:[\s_-]+(?:file|image|media|video|audio))?$/i
-const READ_PREFIX=/^(?:read|view|open|inspect)(?:\s+(?:file|image|media|video|audio))?\s+(.+)$/i
+const READ_PREFIX=/^(?:read|view|open|inspect)(?:\s+(?:file|(?:image|media|video|audio)(?=\s+(?:[`"']|\S*[\\/]))))?\s+(.+)$/i
 
 let tmpCounter=0
 
@@ -106,10 +106,28 @@ export function parseImageDimensions(bytes:Uint8Array,mime:string):ImageDimensio
 
 function unquotePath(raw:string){
  const trimmed=raw.trim()
- if(trimmed.length>=2&&((trimmed.startsWith('"')&&trimmed.endsWith('"'))||(trimmed.startsWith("'")&&trimmed.endsWith("'")))){
+ if(trimmed.length>=2&&/^[`"']/.test(trimmed)&&trimmed.at(-1)===trimmed[0]){
   return trimmed.slice(1,-1).trim()
  }
  return trimmed
+}
+
+function readTargets(source:string){
+ const parts:string[]=[]
+ let start=0,quote=''
+ for(let i=0;i<source.length;i++){
+  const ch=source[i]
+  if(quote){
+   if(ch===quote)quote=''
+  }else if(i===start&&/\s/.test(ch))start++
+  else if(i===start&&/[`"']/.test(ch))quote=ch
+  else if(ch===','&&/\.\w{1,8}[`"']?$/.test(source.slice(Math.max(start,i-10),i))){
+   parts.push(source.slice(start,i))
+   start=i+1
+  }
+ }
+ parts.push(source.slice(start))
+ return parts
 }
 
 function normalizeCandidatePath(raw:string,cwd?:string){
@@ -152,7 +170,8 @@ function collectSpanHrefs(span:unknown,out:string[]){
 
 type ReadProps={title?:string;target?:string;name?:string;role?:string;href?:string;children?:string[]}
 
-export function extractReadMediaPaths(props:ReadProps,cwd?:string,nodes?:ReadonlyMap<string,ReadNode>){
+export function extractReadMediaPaths(props:ReadProps,cwd?:string,nodes?:ReadonlyMap<string,ReadNode>,
+ nativeNames?:()=>ReadonlySet<string>|undefined,retained?:(key:string)=>boolean){
  const title=props.title?.trim()??''
  const match=title.match(READ_PREFIX)
  if(!match&&!READ_VERB.test(title)&&!READ_VERB.test(props.name?.trim()??'')&&props.role!=='omp.tool.read')return []
@@ -180,9 +199,16 @@ export function extractReadMediaPaths(props:ReadProps,cwd?:string,nodes?:Readonl
   add(textOf(node))
  }
  add(props.href)
- for(const source of [props.target,match?.[1]??title]){
-  for(const part of source?.split(/(?<=\.\w{1,8}["']?)\s*,\s*/)??[])add(part)
+ const headingTarget=match?.[1]??title
+ const prose=!/^[`"']/.test(headingTarget)&&(
+  !/[/\\]/.test(headingTarget)&&/^(?:the|an?)\s+/i.test(headingTarget)||
+  /^[^/\\]+\s+(?:in|from|to|at|for|of|using|with|inside|into|about)\s+/i.test(headingTarget)
+ )
+ for(const source of [props.target,prose?undefined:headingTarget]){
+  if(source)for(const part of readTargets(source))add(part)
  }
+ const heading=new Set(paths.keys()),native=new Set<string>()
+ let unnamedImage=false
  const collectFileRow=(id:string,parts:string[])=>{
   const node=nodes?.get(id)
   if(!node||node.k==='tool'||node.k==='image'||node.k==='media')return
@@ -196,7 +222,13 @@ export function extractReadMediaPaths(props:ReadProps,cwd?:string,nodes?:Readonl
  }
  const visit=(id:string)=>{
   const child=nodes?.get(id)
-  if(!child||child.k==='tool'||child.k==='image'||child.k==='media')return
+  if(!child||child.k==='tool'||child.k==='media')return
+  if(child.k==='image'){
+   const key=nativePath(child,cwd)
+   if(key)native.add(key)
+   else unnamedImage=true
+   return
+  }
   if(child.role==='omp.tool.file'){
    const parts:string[]=[]
    collectFileRow(id,parts)
@@ -211,7 +243,13 @@ export function extractReadMediaPaths(props:ReadProps,cwd?:string,nodes?:Readonl
   child.children.forEach(visit)
  }
  props.children?.forEach(visit)
- return [...paths].filter(([key])=>!short.has(key)||!names.has(basename(key))).map(([,path])=>path)
+ return [...paths].filter(([key])=>{
+  if(heading.has(key)&&!STREAM_MEDIA.test(key)&&!retained?.(key)){
+   if(unnamedImage||matchesNativePath(native,key,cwd)||matchesNativePath(nativeNames?.(),key,cwd))return false
+  }
+  if(!short.has(key))return true
+  return !names.has(basename(key))
+ }).map(([,path])=>path)
 }
 
 export function extractReadImagePath(props:ReadProps,cwd?:string){
@@ -318,11 +356,29 @@ export function tspBlob(bytes:Uint8Array,mime:string,limit=65_536,chunkId?:strin
  return out
 }
 
-type ReadNode=ReadProps&{id:string;parentId:string;k:string;chatPart?:string;blob?:string;path?:string;text?:string;spans?:unknown;status?:string;children:string[]}
+type ReadNode=ReadProps&{id:string;parentId:string;k:string;chatPart?:string;blob?:string;path?:string;alt?:string;text?:string;spans?:unknown;status?:string;children:string[]}
 type PreviewNode={id:string;k:string;p?:Record<string,any>;c?:PreviewNode[]}
 type ReadEntry={loaded?:LoadedReadImage|ReadPicture}
 type Gallery={parent:string;before:string|null;node:PreviewNode}
 const pathKey=(path:string)=>process.platform==='win32'?resolve(path).toLowerCase():resolve(path)
+
+function matchesNativePath(paths:ReadonlySet<string>|undefined,key:string,cwd?:string){
+ if(!paths?.size)return false
+ if(paths.has(key))return true
+ const root=pathKey(cwd??process.cwd()).replaceAll('\\','/').replace(/\/$/,'')
+ const normalized=key.replaceAll('\\','/')
+ if(!normalized.startsWith(root+'/'))return false
+ const suffix=normalized.slice(root.length)
+ for(const path of paths)if(path.replaceAll('\\','/').endsWith(suffix))return true
+ return false
+}
+
+function nativePath(node:ReadNode,cwd?:string){
+ for(const source of [node.path,node.href,node.alt,node.title]){
+  const path=typeof source==='string'&&normalizeCandidatePath(source,cwd)
+  if(path)return pathKey(path)
+ }
+}
 
 function previewItem(id:string,loaded:ReadPicture|ReadMedia,kinds?:Set<string>):PreviewNode|undefined{
  if(loaded.kind==='media'){
@@ -352,6 +408,7 @@ export class ReadGallery{
  private generation=0
  private dirty=true
  private hidden=false
+ hasPath(id:string,key:string){return this.entries.get(id)?.has(key)??false}
  invalidate(){this.dirty=true}
  private enqueueReady(fn:()=>void){
   const gen=this.generation
@@ -418,30 +475,26 @@ export class ReadGallery{
   this.mounted.clear()
   return ops
  }
- sync(roots:Set<string>,nodes:ReadonlyMap<string,ReadNode>,cwd:string|undefined,hidden:boolean,
-  kinds:Set<string>|undefined,update:(ops:any[],before:PreviewNode,after:PreviewNode)=>void){
-  if(!this.dirty&&hidden===this.hidden||!this.entries.size&&!this.mounted.size)return []
-  this.hidden=hidden
-  this.dirty=false
-  const groups=new Map<string,{tools:ReadNode[];native:Set<string>}>()
+ private groups(roots:Set<string>,nodes:ReadonlyMap<string,ReadNode>,cwd?:string,changed?:Set<string>){
+  const groups=new Map<string,{tools:ReadNode[];native:Set<string>;aliases:Set<string>}>()
   let turn=''
   const visit=(id:string,group:string,owner?:string)=>{
    const node=nodes.get(id)
    if(!node)return
    if(node.role==='omp.turn'||node.chatPart==='turn')group=id
    let bucket=groups.get(group)
-   if(!bucket)groups.set(group,bucket={tools:[],native:new Set()})
+   if(!bucket)groups.set(group,bucket={tools:[],native:new Set(),aliases:new Set()})
    if(node.k==='image'||node.k==='media'){
     if(node.blob)bucket.native.add(node.blob)
-    let key=owner
-    for(const source of [node.path,node.href,node.title]){
-     const path=typeof source==='string'&&normalizeCandidatePath(source,cwd)
-     if(path){key=pathKey(path);break}
+    const key=nativePath(node,cwd)
+    if(key){
+     bucket.native.add(key)
+     if(node.k==='image'&&key!==pathKey(resolve(cwd??process.cwd(),basename(key))))bucket.aliases.add(key)
     }
-    if(key)bucket.native.add(key)
+    if(owner&&!key)bucket.native.add(owner)
    }
    const entries=this.entries.get(id)
-   if(entries&&!['error','failed','cancelled'].includes(node.status??''))bucket.tools.push(node)
+   if(changed?changed.has(id):entries&&!['error','failed','cancelled'].includes(node.status??''))bucket.tools.push(node)
    const source=entries?.size===1?entries.keys().next().value:node.k==='tool'?undefined:owner
    for(const child of node.children)visit(child,group,source)
   }
@@ -450,8 +503,23 @@ export class ReadGallery{
    if(node?.role==='omp.user'||node?.chatPart==='prompt')turn=id
    visit(id,turn||((node?.k==='col'&&!node.role)?id:''))
   }
+  return groups
+ }
+ nativeNames(roots:Set<string>,nodes:ReadonlyMap<string,ReadNode>,cwd:string|undefined,changed:Set<string>){
+  const names=new Map<string,Set<string>>()
+  for(const {aliases,tools} of this.groups(roots,nodes,cwd,changed).values()){
+   if(aliases.size)for(const tool of tools)names.set(tool.id,aliases)
+  }
+  return names
+ }
+ sync(roots:Set<string>,nodes:ReadonlyMap<string,ReadNode>,cwd:string|undefined,hidden:boolean,
+  kinds:Set<string>|undefined,update:(ops:any[],before:PreviewNode,after:PreviewNode)=>void){
+  if(!this.dirty&&hidden===this.hidden||!this.entries.size&&!this.mounted.size)return []
+  this.hidden=hidden
+  this.dirty=false
+  const groups=this.groups(roots,nodes,cwd)
   const next=new Map<string,Gallery>()
-  for(const [scope,{tools,native}] of groups){
+  for(const [scope,{tools,native,aliases}] of groups){
    const images:PreviewNode[]=[],files:PreviewNode[]=[],seen=new Set<string>()
    for(const tool of tools){
     let index=0
@@ -459,7 +527,7 @@ export class ReadGallery{
      const id=index?'orch.read.item.'+index+'.'+tool.id:'orch.read.img.'+tool.id
      index++
      const isImage=image?.kind==='blob'||image?.kind==='svg'
-     if(!image||native.has(key)||seen.has(key)||isImage&&native.has(image.id))continue
+     if(!image||native.has(key)||seen.has(key)||isImage&&(native.has(image.id)||matchesNativePath(aliases,key,cwd)))continue
      const item=previewItem(id,image,kinds)
      if(!item)continue
      seen.add(key)

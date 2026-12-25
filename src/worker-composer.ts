@@ -12,6 +12,62 @@ export type ComposerEvents={
  saveDraft?(id:string,text:string):Promise<boolean>
 }
 const empty=():Draft=>({text:'',cursor:0,pastes:[]})
+const win32Navigation:Record<number,string>={35:'\x1b[F',36:'\x1b[H',37:'\x1b[D',38:'\x1b[A',40:'\x1b[B',39:'\x1b[C',46:'\x1b[3~'}
+const keypadKeys:Record<number,string>={
+ 57409:'.',57410:'/',57411:'*',57412:'-',57413:'+',57415:'=',57416:',',
+ 57417:'\x1b[D',57418:'\x1b[C',57419:'\x1b[A',57420:'\x1b[B',57423:'\x1b[H',57424:'\x1b[F',57426:'\x1b[3~'
+}
+function associatedText(value:string){
+ let text=''
+ for(const part of value.split(':')){
+  const point=Number(part)
+  if(point<32||point>=127&&point<160||point>=0xd800&&point<=0xe06e||point>0x10ffff)return ''
+  text+=String.fromCodePoint(point)
+ }
+ return text
+}
+export function workerKeyText(key:string){
+ if(!key.startsWith('\x1b'))return key
+ if(key==='\x1bOM')return '\r'
+ if(key==='\x1b\x1b[A')return '\x1b[1;3A'
+ if(key==='\x1b\r'||key==='\x1b\n')return '\n'
+ if(key.startsWith('\x1b\x1b'))return ''
+ const win32=key.match(/^\x1b\[(\d+);\d+;(\d+);([01]);(\d+);\d+_$/)
+ const kitty=key.match(/^\x1b\[(\d+)(?::\d*){0,2}(?:;(\d*)(?::(\d+))?)?(?:;([\d:]*))?u$/)
+ const tmux=key.match(/^\x1b\[27;(\d+);(\d+)~$/)
+ if(!win32&&!kitty&&!tmux)return key
+ if(win32?.[3]==='0'||Number(kitty?.[3])===3)return ''
+ const vk=Number(win32?.[1])
+ const code=Number(win32?.[2]??kitty?.[1]??tmux?.[2])
+ const mod=win32?Number(win32[4]):Math.max(1,Number(tmux?.[1]??kitty?.[2]??1))-1
+ if(!win32&&(mod&(8|16|32)||code>=0xd800&&code<=0xdfff||code<32&&![8,9,13,27].includes(code)||code>=128&&code<160))return ''
+ const controlled=win32?!!(mod&12):!!(mod&4)
+ const alt=win32?!!(mod&3):!!(mod&2)
+ const shift=win32?!!(mod&16):!!(mod&1)||!!tmux&&code>=65&&code<=90
+ const modified=controlled||alt||shift
+ if(code===13||vk===13||kitty&&code===57414)return modified?'\n':'\r'
+ if(code===27||vk===27)return modified?'':'\x1b'
+ if(code===127||code===8||vk===8)return alt?'\x1b\x7f':'\x7f'
+ if(!win32&&code>=57344&&code<=57454){
+  if(!kitty||controlled||alt)return ''
+  if(kitty[4]&&code>=57399&&code<=57416)return associatedText(kitty[4])
+  if(code>=57399&&code<=57408)return String(code-57399)
+  return keypadKeys[code]??''
+ }
+ if(alt&&vk===38)return '\x1b[1;3A'
+ if(controlled&&(vk===37||vk===39))return vk===37?'\x1b[1;5D':'\x1b[1;5C'
+ const letter=win32?vk:code>=97&&code<=122?code-32:code
+ if(alt&&(letter===66||letter===70))return letter===66?'\x1bb':'\x1bf'
+ if(controlled&&shift&&(letter===90||code===26))return '\x19'
+ if(controlled&&[67,75,82,85,87,89,90].includes(letter))return String.fromCharCode(letter-64)
+ if(win32&&!code)return win32Navigation[vk]??''
+ if(code&&code<=0x10ffff&&(!controlled&&!alt||win32&&code<32)){
+  if(kitty?.[4]&&code>=32)return associatedText(kitty[4])
+  const text=String.fromCodePoint(code)
+  return !win32&&shift?text.toUpperCase():text
+ }
+ return ''
+}
 const lineCount=(text:string)=>(text.match(/\r\n?|\n/g)?.length??0)+1
 function expanded({text,pastes}:Draft){
  let result='',start=0
@@ -238,6 +294,10 @@ export class WorkerComposer{
   if(text!==undefined)this.update({text,cursor:text.length,pastes:[]})
  }
  key(key:string){
+  return this.decodedKey(workerKeyText(key))
+ }
+ decodedKey(key:string){
+  if(!key)return
   const {text,cursor}=this.draft
   if(this.search){
    const s=this.search

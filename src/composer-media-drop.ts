@@ -1,15 +1,18 @@
 import {statSync} from 'node:fs'
-import {mkdtemp,readFile,rm,stat} from 'node:fs/promises'
+import {mkdtemp,readFile,rm,stat,writeFile} from 'node:fs/promises'
 import {homedir,tmpdir} from 'node:os'
 import {basename,extname,join,posix,win32} from 'node:path'
 import {fileURLToPath,pathToFileURL} from 'node:url'
 import {deflateSync} from 'node:zlib'
-import {CLIPBOARD_OSC,type MediaChip} from './composer-image-bridge'
+import {CLIPBOARD_OSC,sniffImage,type MediaChip} from './composer-image-bridge'
 import {MAX_AUDIO_SECONDS,audioMime,embedManifest,formatBytes,formatDuration,mediaKind,mediaTool,pngChunk,probeMedia,runMediaTool,type MediaKind,type MediaManifest,type MediaProbe} from './media-attachments'
 import {MAX_BLOB_BYTES,imageBlob,parseImageDimensions,type ImageBlob} from './read-image-preview'
 
+export {sniffImage}
+
 const ST='\x1b\\'
-const MAX_IMAGE_BYTES=20*1024*1024
+const MAX_SOURCE_BYTES=64*1024*1024
+const HEADER_BYTES=64*1024
 const CARRIER_LIMIT=MAX_BLOB_BYTES-64*1024
 const MAX_SIDE=4096
 const SHEET_FRAMES=6
@@ -20,6 +23,8 @@ const DEFAULT_PEAKS=[0.18,0.34,0.56,0.42,0.78,0.94,0.62,0.38,0.72,0.88,0.54,0.32
 const VIDEO_MIMES:Record<string,string>={'.mp4':'video/mp4','.mov':'video/quicktime','.mkv':'video/x-matroska','.webm':'video/webm','.m4v':'video/x-m4v','.avi':'video/x-msvideo','.wmv':'video/x-ms-wmv'}
 const TEXT_MIMES=new Set(['text/plain','text/uri-list'])
 const MAX_DROP_TEXT=64*1024
+const MAX_PACKET_HEADER=4096
+const MAX_FRAMING_BYTES=64*1024
 const READ_TIMEOUT_MS=5000
 const MEDIA_TIMEOUT_MS=60_000
 
@@ -98,14 +103,6 @@ export function uriListTargets(text:string,opts:DropOptions={}){
  return targets.every(Boolean)?targets as FileTarget[]:undefined
 }
 
-export function sniffImage(bytes:Uint8Array){
- const b=Buffer.from(bytes.buffer,bytes.byteOffset,bytes.byteLength)
- if(b.length>=8&&b.subarray(0,8).equals(Buffer.from('89504e470d0a1a0a','hex')))return 'image/png'
- if(b.length>=3&&b[0]===0xff&&b[1]===0xd8&&b[2]===0xff)return 'image/jpeg'
- if(b.length>=6&&/^GIF8[79]a$/.test(b.toString('latin1',0,6)))return 'image/gif'
- if(b.length>=12&&b.toString('latin1',0,4)==='RIFF'&&b.toString('latin1',8,12)==='WEBP')return 'image/webp'
-}
-
 export function encodePng(rgba:Uint8Array,width:number,height:number){
  const raw=Buffer.alloc((width*4+1)*height)
  for(let y=0;y<height;y++)Buffer.from(rgba.buffer,rgba.byteOffset+y*width*4,width*4).copy(raw,y*(width*4+1)+1)
@@ -154,8 +151,11 @@ async function withTempDir<T>(prefix:string,run:(dir:string)=>Promise<T>){
  try{return await run(dir)}finally{await rm(dir,{recursive:true,force:true}).catch(()=>{})}
 }
 
-async function fitImage(path:string,name:string,bytes:Buffer,mime:string,dims:{width:number;height:number},signal:AbortSignal){
- if(bytes.length<=CARRIER_LIMIT&&dims.width<=MAX_SIDE&&dims.height<=MAX_SIDE)return {bytes,mime,dims}
+function fitsImage(size:number,{width,height}:{width:number;height:number}){
+ return size<=CARRIER_LIMIT&&width<=MAX_SIDE&&height<=MAX_SIDE
+}
+
+async function fitImage(path:string,name:string,mime:string,signal:AbortSignal){
  if(!mediaTool('ffmpeg'))throw new MediaDropError(`${name} is over Tern's 16 MiB / 4096 px image limit and ffmpeg is needed to downscale it`)
  return withTempDir('tern-orch-image-',async dir=>{
   const scale=`scale='min(${MAX_SIDE},iw)':'min(${MAX_SIDE},ih)':force_original_aspect_ratio=decrease`
@@ -163,8 +163,9 @@ async function fitImage(path:string,name:string,bytes:Buffer,mime:string,dims:{w
   for(const [i,[ext,extra]] of attempts.entries()){
    const out=join(dir,`fit-${i}.${ext}`)
    await runMediaTool('ffmpeg',['-i',path,'-frames:v','1','-vf',scale,...extra,out],signal)
+   if((await stat(out)).size>CARRIER_LIMIT)continue
    const fitted=await readFile(out),fittedMime=ext==='png'?'image/png':'image/jpeg',fittedDims=parseImageDimensions(fitted,fittedMime)
-   if(fittedDims&&fitted.length<=CARRIER_LIMIT)return {bytes:fitted,mime:fittedMime,dims:fittedDims}
+   if(fittedDims&&fitsImage(fitted.length,fittedDims))return {bytes:fitted,mime:fittedMime}
   }
   throw new MediaDropError(`${name} could not be downscaled under Tern's 16 MiB image limit`)
  })
@@ -193,11 +194,37 @@ const dims=(w?:number,h?:number)=>w&&h?`${w}×${h}`:undefined
 const meta=(...parts:(string|undefined)[])=>parts.filter(Boolean).join(' · ')
 const label=(mime:string|undefined,path:string)=>mime?.split('/')[1]?.replace(/^mpeg$/,'mp3').replace(/^x-/,'').toUpperCase()??extname(path).slice(1).toUpperCase()
 
+async function jpegFileDimensions(path:string,size:number,head:Buffer,signal:AbortSignal){
+ let start=0,offset=2
+ while(offset+9<=size){
+  if(offset+9>start+head.length){
+   signal.throwIfAborted()
+   start=offset
+   head=Buffer.from(await Bun.file(path).slice(start,start+HEADER_BYTES).arrayBuffer())
+   if(head.length<9)return
+  }
+  const at=offset-start
+  if(head[at]!==0xff)return
+  const marker=head[at+1]
+  if(marker===0xff){offset++;continue}
+  if(marker===0xda||marker===0xd9)return
+  const length=head.readUInt16BE(at+2)
+  if(length<2||offset+2+length>size)return
+  if(marker>=0xc0&&marker<=0xcf&&![0xc4,0xc8,0xcc].includes(marker)&&length>=7){
+   const width=head.readUInt16BE(at+7),height=head.readUInt16BE(at+5)
+   return width&&height?{width,height}:undefined
+  }
+  offset+=2+length
+ }
+}
+
 async function prepareImage(path:string,name:string,size:number,gateway:boolean,signal:AbortSignal):Promise<PreparedMedia>{
- if(size>MAX_IMAGE_BYTES)throw new MediaDropError(`${name} is ${formatBytes(size)}, over the 20 MiB image limit`)
- const original=await readFile(path),mime=sniffImage(original),size0=mime&&parseImageDimensions(original,mime)
+ if(size>MAX_SOURCE_BYTES)throw new MediaDropError(`${name} is ${formatBytes(size)}, over the 64 MiB image source limit`)
+ const original=Buffer.from(await Bun.file(path).slice(0,size>CARRIER_LIMIT?HEADER_BYTES:size).arrayBuffer())
+ const mime=sniffImage(original)
+ const size0=mime==='image/jpeg'&&size>original.length?await jpegFileDimensions(path,size,original,signal):mime&&parseImageDimensions(original,mime)
  if(!mime||!size0)throw new MediaDropError(`${name} is not a supported image`)
- const fitted=await fitImage(path,name,original,mime,size0,signal)
+ const fitted=fitsImage(size,size0)?{bytes:original,mime}:await fitImage(path,name,mime,signal)
  const manifest:MediaManifest={v:1,kind:'image',path,name,size,mime,width:size0.width,height:size0.height}
  return {bytes:gateway?embedManifest(fitted.bytes,fitted.mime,manifest)??fitted.bytes:fitted.bytes,mime:fitted.mime,
   chip:{kind:'image',name,meta:dims(size0.width,size0.height)??''}}
@@ -242,14 +269,20 @@ export function pasteEvent(pw:string,mime:string){
  return read+'OK:pw='+pw+ST+read+'DATA:mime=Lg==:pw='+pw+';'+b64(mime)+ST+read+'DONE:pw='+pw+ST
 }
 
-function pasteData(header:string,buf:Buffer){
+function pasteData(header:string,buf:Buffer,capture?:(body:string)=>void){
  let frames=''
- for(let i=0;i<buf.length;i+=3072)frames+=header+buf.toString('base64',i,i+3072)+ST
+ for(let i=0;i<buf.length;i+=3072){
+  const data=header+buf.toString('base64',i,i+3072)
+  capture?.(data.slice(CLIPBOARD_OSC.length))
+  frames+=data+ST
+ }
  return frames
 }
 
+const clipboardId=(id?:string)=>id&&id.length<=512?':id='+id:''
+
 export function pasteReply(mime:string,bytes:Uint8Array,id?:string){
- const read=CLIPBOARD_OSC+'type=read:status=',tail=id?':id='+id:''
+ const read=CLIPBOARD_OSC+'type=read:status=',tail=clipboardId(id)
  const data=read+'DATA'+tail+':mime='+b64(mime)+';'
  const buf=Buffer.from(bytes.buffer,bytes.byteOffset,bytes.byteLength)
  return read+'OK'+tail+ST+pasteData(data,buf)+read+'DONE'+tail+ST
@@ -266,6 +299,7 @@ function attributes(header:string){
 
 export interface MediaDropHost{
  writeChild(data:string):void
+ capture?(body:string):void
  expect(image:ImageBlob,chip:MediaChip):void
  toast(text:string,sub?:string):void
  gateway():boolean
@@ -273,8 +307,115 @@ export interface MediaDropHost{
 }
 type Transfer={mime:string;bytes:Uint8Array;expect?:{image:ImageBlob;chip:MediaChip};done:(ok:boolean)=>void}
 
+const packetBody=(frame:string)=>frame.slice(CLIPBOARD_OSC.length,frame.endsWith(ST)?-2:-1)
+const packetCost=(frame:string)=>Math.max(128,frame.length)
+const excessiveFraming=(headerBytes:number,wireBytes:number,payloadBytes:number)=>headerBytes>MAX_PACKET_HEADER||wireBytes>MAX_FRAMING_BYTES+2*payloadBytes
+const payload=(frame:string)=>frame.slice(frame.indexOf(';',CLIPBOARD_OSC.length)+1,frame.endsWith(ST)?-2:-1)
+const clipboardMime=(encoded?:string)=>Buffer.from(encoded??'','base64').toString().split(';')[0].trim().toLowerCase()
+
+class ClipboardImage{
+ private frames:string[]=[]
+ private parts:Buffer[]=[]
+ private size=0
+ private wireBytes=0
+ private reason?:string
+ private mime?:string
+ private header=''
+ done:string
+
+ constructor(id?:string){
+  this.done=CLIPBOARD_OSC+'type=read:status=DONE'+clipboardId(id)+ST
+ }
+
+ get started(){return this.wireBytes>0}
+ get rejected(){return !!this.reason}
+
+ add(frame:string){
+  const headerEnd=frame.indexOf(';',CLIPBOARD_OSC.length)+1
+  const data=payload(frame)
+  this.size+=Buffer.byteLength(data,'base64')
+  this.wireBytes+=packetCost(frame)
+  if(this.size>MAX_SOURCE_BYTES)this.reason='Clipboard image exceeds the 64 MiB source limit'
+  else if(this.frames.length+this.parts.length>=65536)this.reason='Too many clipboard image packets'
+  else if(excessiveFraming(headerEnd,this.wireBytes,this.size))this.reason='Clipboard image packet overhead exceeds the limit'
+  if(this.reason){
+   this.frames=[];this.parts=[];this.header=''
+   return
+  }
+  if(!this.header)this.header=frame.slice(0,headerEnd)
+  if(this.size<=CARRIER_LIMIT)this.frames.push(frame)
+  else{
+   if(this.frames.length)this.decode()
+   this.parts.push(Buffer.from(data,'base64'))
+  }
+ }
+
+ private decode(){
+  for(const frame of this.frames)this.parts.push(Buffer.from(payload(frame),'base64'))
+  this.frames=[]
+ }
+
+ private head(limit:number){
+  const chunks:Buffer[]=[]
+  let remaining=limit
+  for(let i=0;remaining>0&&i<this.parts.length+this.frames.length;i++){
+   const part=this.parts[i]??Buffer.from(payload(this.frames[i]).slice(0,4*Math.ceil(remaining/3)),'base64')
+   if(!i&&part.length>=limit)return part.subarray(0,limit)
+   chunks.push(part)
+   remaining-=part.length
+  }
+  return Buffer.concat(chunks,Math.min(limit,limit-remaining))
+ }
+
+ finish(done:string){
+  this.done=done
+  if(this.reason||!this.started)return
+  let head=this.head(32)
+  if(head[0]===0xff)head=this.head(HEADER_BYTES)
+  const mime=sniffImage(head)
+  if(!mime){
+   this.reason='Clipboard image has an unsupported or invalid header'
+   return
+  }
+  if(this.size<=CARRIER_LIMIT){
+   let dims=parseImageDimensions(head,mime)
+   if(!dims&&mime==='image/jpeg'&&this.size>head.length)dims=parseImageDimensions(this.head(this.size),mime)
+   if(dims&&fitsImage(this.size,dims))return
+  }
+  this.mime=mime
+ }
+
+ get resize(){return !!this.mime}
+
+ forward(host:MediaDropHost,bytes?:Buffer){
+  if(this.reason){
+   host.toast(this.reason,'Clipboard image')
+   return this.done
+  }
+  let data=''
+  if(bytes)data=pasteData(this.header,bytes,host.capture)
+  else{
+   if(host.capture)for(const frame of this.frames)host.capture(packetBody(frame))
+   data=this.frames.join('')
+  }
+  host.capture?.(packetBody(this.done))
+  return data+this.done
+ }
+
+ async fit(signal:AbortSignal){
+  const mime=this.mime!
+  this.decode()
+  return withTempDir('tern-orch-clipboard-',async dir=>{
+   const path=join(dir,'clipboard.'+mime.split('/')[1])
+   await writeFile(path,this.parts,{signal})
+   this.parts=[]
+   return fitImage(path,'Clipboard image',mime,signal)
+  })
+ }
+}
+
 function submissionKey(data:string){
- const keys=/\x1b?[\r\n\x11]|\x1bOM|\x1b\[(?:0*(13|57414|81|113)(?::[\d:]*)?(?:;([\d:]*)(?:;[\d:;]*)?)?u|27;(\d+);(13|81|113)~)/g
+ const keys=/\x1b?[\r\n\x11]|\x1bOM|\x1b\[(?:13;\d+;\d+;1;\d+;\d+_|0*(13|57414|81|113)(?::[\d:]*)?(?:;([\d:]*)(?:;[\d:;]*)?)?u|27;(\d+);(13|81|113)~)/g
  for(const match of data.matchAll(keys)){
   const [,kitty,params,xterm,code]=match
   if(!kitty&&!code)return match
@@ -295,44 +436,134 @@ export class ComposerMediaDrop{
  private held:string[]=[]
  private text:Record<string,Buffer[]>={}
  private size=0
+ private wireBytes=0
  private passthrough=false
- private queue:(DropTarget|string)[]=[]
- private submitting=false
+ private clipboard?:ClipboardImage
+ private clipboardTimer?:ReturnType<typeof setTimeout>
+ private discardClipboard:false|'all'|'data'=false
+ private resizing=false
+ private queue:(DropTarget|ClipboardImage|string)[]=[]
  private current?:Transfer
  private running=false
  private generation=0
  private abort=new AbortController()
 
- constructor(private host:MediaDropHost){}
+ constructor(private host:MediaDropHost,private options:{clipboardTimeoutMs?:number}={}){}
+
+ private beginClipboard(id?:string){
+  const image=new ClipboardImage(id)
+  this.queue.push(image)
+  this.clipboard=image
+  this.clipboardTimer=setTimeout(()=>{
+   if(this.clipboard!==image)return
+   this.cancelClipboard()
+   this.host.toast('Clipboard image transfer timed out','Clipboard image')
+  },this.options.clipboardTimeoutMs??READ_TIMEOUT_MS)
+  this.clipboardTimer.unref()
+  return image
+ }
+
+ private clearClipboard(){
+  clearTimeout(this.clipboardTimer)
+  this.clipboardTimer=undefined
+  this.clipboard=undefined
+ }
+
+ cancelClipboard(){
+  const image=this.clipboard
+  if(!image)return
+  this.clearClipboard()
+  this.discardClipboard='all'
+  this.queue[this.queue.indexOf(image)]=image.done
+  void this.run()
+ }
 
  private release(){
   const held=this.held.join('')
-  this.held=[];this.text={};this.size=0
+  this.held=[];this.text={};this.size=this.wireBytes=0
   return held
  }
 
+ private clipboardReply(data:string){
+  if(!data)return ''
+  return this.resizing||this.queue.some(item=>typeof item==='string')?this.ordered(data):data
+ }
+
  host5522(body:string,frame:string):string{
-  const end=body.indexOf(';'),header=end<0?body:body.slice(0,end)
-  if(!header.startsWith('type=read:'))return frame
-  const attrs=attributes(header)
-  if(attrs.pw!==undefined)return this.ordered(frame)
+  if(!body.startsWith('type=read:'))return frame
+  const end=body.indexOf(';'),attrs=attributes(end<0?body:body.slice(0,end))
+  if(attrs.status==='OK'){
+   this.cancelClipboard()
+   this.discardClipboard=this.passthrough=false
+   const reply=this.clipboardReply(this.release()+frame)
+   if(attrs.pw===undefined&&(!attrs.mime||clipboardMime(attrs.mime).startsWith('image/')))this.beginClipboard(attrs.id)
+   return reply
+  }
+  return this.clipboardReply(this.readReply(attrs,body,end,frame))
+ }
+
+ private readReply(attrs:Record<string,string>,body:string,end:number,frame:string){
+  if(this.discardClipboard){
+   if(attrs.status==='DATA')return ''
+   const reply=this.discardClipboard==='data'?frame:''
+   this.discardClipboard=false
+   return reply
+  }
+  if(attrs.pw!==undefined)return frame
+  if(this.clipboard&&attrs.status!=='DATA'){
+   const image=this.clipboard
+   this.clearClipboard()
+   if(attrs.status!=='DONE'){
+    if(!this.running&&this.queue.length===1){
+     this.queue.shift()
+     return frame
+    }
+    this.queue[this.queue.indexOf(image)]=frame
+    void this.run()
+    return ''
+   }
+   image.finish(frame)
+   if(!this.running&&this.queue.length===1&&!image.resize){
+    this.queue.shift()
+    return image.forward(this.host)
+   }
+   void this.run()
+   return ''
+  }
   if(attrs.status==='DATA'){
+   if(this.clipboard?.rejected)return ''
    if(this.passthrough)return frame
-   let mime=''
-   try{mime=Buffer.from(attrs.mime??'','base64').toString().split(';')[0].trim().toLowerCase()}catch{}
+   const mime=clipboardMime(attrs.mime)
+   if(!this.held.length&&mime.startsWith('image/')&&end>=0&&end<body.length-1){
+    const image=this.clipboard??this.beginClipboard(attrs.id)
+    image.add(frame)
+    this.clipboardTimer?.refresh()
+    return ''
+   }
+   if(this.clipboard?.started)return ''
+   if(this.clipboard){
+    this.queue.splice(this.queue.indexOf(this.clipboard),1)
+    this.clearClipboard()
+    if(this.queue.length)void this.run()
+   }
    const text=TEXT_MIMES.has(mime)
    if(this.nativeMedia&&(!text||end<0||this.held.length>0&&!this.text[mime])){
     this.passthrough=true
     return this.release()+frame
    }
    if(!this.held.length&&!text)return frame
-   this.held.push(frame)
-   if(text&&end>=0){
-    const part=Buffer.from(body.slice(end+1),'base64')
-    this.size+=part.length
-    ;(this.text[mime]??=[]).push(part)
+   const data=text&&end>=0?body.slice(end+1):undefined
+   if(data)this.size+=Buffer.byteLength(data,'base64')
+   this.wireBytes+=packetCost(frame)
+   if(excessiveFraming(CLIPBOARD_OSC.length+(end<0?body.length:end+1),this.wireBytes,this.size)){
+    this.release()
+    this.discardClipboard='data'
+    this.host.toast('Clipboard text packet overhead exceeds the limit')
+    return ''
    }
-   if(this.size>MAX_DROP_TEXT){this.passthrough=true;return this.release()}
+   if(this.size>MAX_DROP_TEXT){this.passthrough=true;return this.release()+frame}
+   this.held.push(frame)
+   if(data)(this.text[mime]??=[]).push(Buffer.from(data,'base64'))
    return ''
   }
   if(attrs.status==='DONE'){
@@ -366,11 +597,10 @@ export class ComposerMediaDrop{
   return replacement
  }
 
- get pending(){return this.running}
+ get pending(){return this.running||!!this.clipboard}
 
- ordered(data:string,submit=false){
-  if(!this.running||!submit&&!this.submitting)return data
-  this.submitting=true
+ ordered(data:string,_submit=false){
+  if(!this.pending||!data)return data
   this.queue.push(data)
   return ''
  }
@@ -380,14 +610,9 @@ export class ComposerMediaDrop{
    const key=submissionKey(data)
    return key?.index===0?data.slice(key[0].length):data
   }
-  if(!this.running)return data
-  if(this.submitting){
-   const replies=data.match(/^(?:\x1b\[[?>=][0-9;:]*c)+/)?.[0]??''
-   return replies+this.ordered(data.slice(replies.length))
-  }
-  const at=submissionKey(data)?.index
-  if(at===undefined)return data
-  return data.slice(0,at)+this.ordered(data.slice(at),true)
+  if(!this.pending)return data
+  const replies=data.match(/^(?:\x1b\[[?>=][0-9;:]*c)+/)?.[0]??''
+  return replies+this.ordered(data.slice(replies.length))
  }
 
  private async run(){
@@ -396,9 +621,23 @@ export class ComposerMediaDrop{
   const generation=this.generation
   try{
    while(this.queue.length&&generation===this.generation){
+    if(this.queue[0]===this.clipboard)return
     const item=this.queue.shift()!
     if(typeof item==='string'){
      this.host.writeChild(item)
+     continue
+    }
+    if(item instanceof ClipboardImage){
+     this.resizing=item.resize
+     try{
+      const result=item.resize?await item.fit(AbortSignal.any([this.abort.signal,AbortSignal.timeout(MEDIA_TIMEOUT_MS)])):undefined
+      if(generation!==this.generation)return
+      this.host.writeChild(item.forward(this.host,result?.bytes))
+     }catch(error){
+      if(generation!==this.generation)return
+      this.host.writeChild(item.done)
+      this.host.toast(error instanceof Error?error.message:String(error),'Clipboard image')
+     }finally{if(generation===this.generation)this.resizing=false}
      continue
     }
     let reason='The composer did not accept the attachment'
@@ -409,11 +648,12 @@ export class ComposerMediaDrop{
      if(await this.transfer(prepared.mime,prepared.bytes,image&&{image,chip:prepared.chip}))continue
     }catch(error){reason=error instanceof Error?error.message:String(error)}
     if(generation!==this.generation)return
-    await this.transfer('text/plain',Buffer.from(item.raw+' ','utf8'))
+    const fallback=item.kind==='image'?`[Image not attached] ${pathToFileURL(item.path).href}`:item.raw
+    await this.transfer('text/plain',Buffer.from(fallback+' ','utf8'))
     if(generation!==this.generation)return
     this.host.toast(reason,item.name)
    }
-  }finally{if(generation===this.generation)this.running=this.submitting=false}
+  }finally{if(generation===this.generation)this.running=false}
  }
 
  private transfer(mime:string,bytes:Uint8Array,expect?:Transfer['expect']){
@@ -441,7 +681,9 @@ export class ComposerMediaDrop{
   this.generation++
   this.abort.abort()
   this.abort=new AbortController()
-  this.queue=[];this.running=this.submitting=false
+  this.queue=[];this.running=this.resizing=false
+  if(this.clipboard)this.discardClipboard='all'
+  this.clearClipboard()
   this.release();this.passthrough=false
   const current=this.current
   this.current=undefined

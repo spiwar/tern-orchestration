@@ -7,6 +7,7 @@ import {tmpdir} from 'node:os'
 import {delimiter,join,resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {encodePng,pasteReply} from '../src/composer-media-drop'
+import {imageBlob} from '../src/read-image-preview'
 import {SessionIdentityTracker} from '../src/session-identity'
 import {InspectorIdentity} from '../src/inspector-identity'
 import {TraySession} from '../src/tray-session'
@@ -1212,6 +1213,11 @@ function composerDraft(...chips:ReturnType<typeof composerChip>[]){
  ]}]])
  return p
 }
+function capturedChip(p:TspProxy,index:number,value:number){
+ const bytes=encodePng(new Uint8Array([value,0,0,255]),1,1)
+ p.input(Buffer.from(pasteReply('image/png',bytes)))
+ return composerChip(index,imageBlob(bytes,'image/png')!.id)
+}
 function imageTurn(count:number,id='main.e1'){
  return ['add',id,'main',null,{id,k:'card',p:{role:'omp.user',tone:'user'},c:[
   {id:id+'.tools',k:'row',p:{role:'omp.user.tools'}},
@@ -1220,14 +1226,16 @@ function imageTurn(count:number,id='main.e1'){
  ]}] as const
 }
 test('live ACP submit promotes the image badge in place using the outgoing chip blob',()=>{
- const chip=composerChip(0,'pasted'),turn=imageTurn(1),p=composerDraft(chip)
+ const p=composerDraft(),chip=capturedChip(p,0,12),turn=imageTurn(1)
+ acpOps(p,2,[['add',chip.id,chipsId,null,chip]])
+ p.input(Buffer.from('\r'))
  const clear=[['set',chipsId,{hidden:true}],['del',chip.id]]
- const [added,...rest]=acpOps(p,2,[turn,...clear])
+ const [added,...rest]=acpOps(p,3,[turn,...clear])
  expect(rest).toEqual(clear)
  expect(added[4].c.slice(0,2)).toEqual(turn[4].c.slice(0,2))
  expect(added[4].c[2]).toEqual({
   id:'main.e1.images',k:'row',p:{key:'images',role:'omp.user.images',gap:'xs',wrap:true},
-  c:[{id:'main.e1.images.i0',k:'image',p:{key:'i0',role:'omp.user.image',blob:'pasted'}}],
+  c:[{id:'main.e1.images.i0',k:'image',p:{key:'i0',role:'omp.user.image',blob:chip.c[0].p.blob}}],
  })
  expect(JSON.stringify(added)).not.toContain('1 image')
 })
@@ -1269,6 +1277,7 @@ test('Tern 1.0.2 receives only native paths and one image attachment per mixed d
    expect(writes).toHaveLength(1)
    expect(writes[0]).toContain(Buffer.from('image/png').toString('base64'))
    p['mediaDrop'].childRead(p['mediaDrop'].localRead)
+   await Promise.resolve()
    expect(writes[1]).toBe(pasteReply('image/png',encodePng(new Uint8Array(4),1,1)))
    writes.length=0
    started=Promise.withResolvers<void>()
@@ -1287,6 +1296,26 @@ test('Tern 1.0.2 receives only native paths and one image attachment per mixed d
  }finally{
   p.resetSession()
   rmSync(dir,{recursive:true,force:true})
+ }
+})
+
+test('clipboard replies precede interactive text and edits submitted with DONE in the same chunk',()=>{
+ const paste=pasteReply('image/png',encodePng(new Uint8Array(4),1,1))
+ const data=paste.indexOf('\x1b]5522;',1),done=paste.lastIndexOf('\x1b]5522;')
+ const id='dock.composer.line.input',text='new text'
+ const edit=oscEvent({ev:'edit',id,text,from:0,to:0,cursor:text.length})
+ const send=oscEvent({ev:'send',id,text})
+ for(const split of [0,data,done])for(const typed of ['new text\r',Buffer.concat([edit,send]).toString('latin1')]){
+  const writes:string[]=[]
+  const p=new TspProxy({workers:()=>[],action(){},writeChild:data=>writes.push(data)},()=>{})
+  acpOps(p,1,[composerMount])
+  const input=(chunk:string)=>Buffer.from(p.input(Buffer.from(chunk,'latin1'),true)).toString('latin1')
+  const prefix=split?input(paste.slice(0,split)):''
+  expect(prefix).toBe(split?paste.slice(0,data):'')
+  const result=input(paste.slice(split,done)+typed+paste.slice(done)+'tail')
+  expect(writes.join('')).toBe(split?paste.slice(data)+typed:'')
+  expect(result).toBe(split?'tail':paste+typed+'tail')
+  expect(p['mediaDrop'].pending).toBe(false)
  }
 })
 
@@ -1410,26 +1439,29 @@ test('fragmented alternate submits follow image reads and reset discards only th
 })
 
 test('live ACP thumbnails follow chip order and current blobs, ignoring other media previews',()=>{
- const first=composerChip(0,'original'),video=composerChip(1,'poster','video'),last=composerChip(2,'second')
  const p=composerDraft()
+ const edited=capturedChip(p,0,1).c[0].p.blob,first=composerChip(0,'original'),video=composerChip(1,'poster','video'),last=capturedChip(p,2,2)
  acpOps(p,2,[['add',last.id,chipsId,null,last],['add',first.id,chipsId,last.id,first],['add',video.id,chipsId,last.id,video]])
- acpOps(p,3,[['set',first.c[0].id,{blob:'edited'}]])
+ acpOps(p,3,[['set',first.c[0].id,{blob:edited}]])
+ p.input(oscEvent({ev:'send',id:'dock.composer.line.input',text:'Look at this'}))
  const ops=acpOps(p,4,[['del',last.id],['del',video.id],['del',first.id],imageTurn(2)])
  const images=ops.at(-1)[4].c[2]
  expect(images.p.role).toBe('omp.user.images')
- expect(images.c.map((n:any)=>n.p.blob)).toEqual(['edited','second'])
+ expect(images.c.map((n:any)=>n.p.blob)).toEqual([edited,last.c[0].p.blob])
  expect(JSON.stringify(ops)).not.toContain('2 images')
 })
 
 test('ACP honors chip moves and only reuses blobs from the current draft',()=>{
- const a=composerChip(0,'one'),b=composerChip(1,'two'),p=composerDraft(a,b)
- acpOps(p,2,[['move',b.id,chipsId,a.id]])
+ const p=composerDraft(),a=capturedChip(p,0,1),b=capturedChip(p,1,2)
+ acpOps(p,2,[['add',a.id,chipsId,null,a],['add',b.id,chipsId,null,b],['move',b.id,chipsId,a.id]])
+ p.input(Buffer.from('\r'))
  const [first]=acpOps(p,3,[imageTurn(2),['set',chipsId,{hidden:true}],['del',a.id],['del',b.id]])
- expect(first[4].c[2].c.map((n:any)=>n.p.blob)).toEqual(['two','one'])
- const fresh=composerChip(0,'new')
+ expect(first[4].c[2].c.map((n:any)=>n.p.blob)).toEqual([b.c[0].p.blob,a.c[0].p.blob])
+ const fresh=capturedChip(p,0,3)
  acpOps(p,4,[['set',chipsId,{hidden:false}],['add',fresh.id,chipsId,null,fresh]])
+ p.input(Buffer.from('\r'))
  const [second]=acpOps(p,5,[imageTurn(1,'main.e2'),['del',fresh.id]])
- expect(second[4].c[2].c.map((n:any)=>n.p.blob)).toEqual(['new'])
+ expect(second[4].c[2].c.map((n:any)=>n.p.blob)).toEqual([fresh.c[0].p.blob])
  const unrelated=imageTurn(1,'main.e3')
  expect(acpOps(p,6,[unrelated,['set',chipsId,{hidden:true}]])[0]).toEqual(unrelated)
 })
@@ -1456,6 +1488,138 @@ test('live ACP keeps native badges for ambiguous, incomplete and mismatched imag
   [composerDraft(a,composerChip(1)),[turn,clear]],
   [composerDraft(a),[['set',a.c[0].id,{blob:'unknown'}],turn,clear]],
  ] as const)expect(acpOps(p,2,[...ops])).toEqual([...ops])
+})
+
+test('replayed reads stay off disk through row updates until a live read starts',async()=>{
+ const paths:string[]=[],frames:string[]=[]
+ const p=new TspProxy({workers:()=>[],action(){},loadReadImage:async path=>{
+  paths.push(path)
+  return {kind:'svg',path,name:'my icon.svg',id:'local',mime:'image/svg+xml',bytes:new Uint8Array([1]),cachedInBlobDir:false}
+ }},frame=>frames.push(frame))
+ const title='Read `dir/my icon.svg`'
+ acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col'}],['add','old','main',null,{id:'old',k:'tool',p:{title,status:'done'}}]])
+ p.output(Buffer.from(apc('f',{sf:'acp',s:2,replay:true,ops:[
+  ['add','history','main',null,{id:'history',k:'tool',p:{title,status:'done'}}],
+ ]})))
+ acpOps(p,3,[['set','old',{target:'dir/my icon.svg'}],['add','file','history',null,{id:'file',k:'text',p:{text:'dir/my icon.svg'}}]])
+ expect(paths).toEqual([])
+ acpOps(p,4,[['set','history',{status:'running'}]])
+ await Bun.sleep(0)
+ expect(paths).toEqual([resolve('dir/my icon.svg')])
+ expect(frames.join('')).toContain('orch.read.img.history')
+ const ops=acpOps(p,5,[['set','history',{status:'done'}],['add','native','history',null,
+  {id:'native',k:'image',p:{role:'omp.reads.image',alt:'dir/my icon.svg',blob:'original'}}]])
+ expect(ops).toContainEqual(['del','orch.read.img.history'])
+ expect(paths).toHaveLength(1)
+})
+
+test('unmarked history stays offline until the session has live turn activity',()=>{
+ for(const trigger of ['busy','running','pending','in_progress','enter']){
+  const loads:string[]=[]
+  const p=new TspProxy({workers:()=>[],action(){},loadReadImage:async path=>{loads.push(path);return undefined}},()=>{})
+  const read=(id:string,status='done')=>['add',id,'main',null,{id,k:'tool',p:{title:'Read',target:id+'.png',status}}]
+  acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col'}],composerMount])
+  acpOps(p,2,[read('old')])
+  acpOps(p,3,[read('history')])
+  expect(loads).toEqual([])
+  if(trigger==='enter')p.input(Buffer.from('run\r'))
+  else if(trigger==='busy')acpOps(p,4,[['set','dock.composer',{busy:true}]])
+  else{
+   acpOps(p,4,[read('active',trigger)])
+   acpOps(p,5,[['set','active',{status:'done'}]])
+   expect(loads.splice(0)).toEqual([resolve('active.png')])
+  }
+  acpOps(p,6,[['set','old',{target:'changed.png'}],read('live')])
+  expect(loads).toEqual([resolve('live.png')])
+  p.resetSession()
+  acpOps(p,7,[read('reopened')])
+  expect(loads).toHaveLength(1)
+ }
+})
+
+test('main replacement starts a fresh replay before the next ACP session marker arrives',()=>{
+ for(const remove of [false,true]){
+  const loads:string[]=[]
+  const tracker=new SessionIdentityTracker('codex',()=>p.resetSession())
+  const p=new TspProxy({workers:()=>[],action(){},loadReadImage:async path=>{loads.push(path);return undefined}},()=>{},tracker)
+  const session=(id:string)=>p.output(Buffer.from('\x1b]1337;SetUserVar=tern_acp_session='+Buffer.from('codex:'+id).toString('base64')+'\x07'))
+  const read=(id:string,status='done')=>({id,k:'tool',p:{title:'Read',target:id+'.png',status}})
+  const main=(...c:object[])=>['add','main','acp',null,{id:'main',k:'col',c}]
+  session('previous')
+  acpOps(p,1,[main(),composerMount])
+  p.input(Buffer.from('show previous\r'))
+  acpOps(p,2,[['add','previous','main',null,read('previous')]])
+  expect(loads.splice(0)).toEqual([resolve('previous.png')])
+  p.input(Buffer.from('\x1b[574'),true)
+  if(remove)acpOps(p,3,[['del','main']])
+  acpOps(p,4,[main(read('historical'))])
+  p.input(Buffer.from('14u'),true)
+  acpOps(p,5,[['add','later','main',null,read('later')]])
+  expect(loads).toEqual([])
+  session('next')
+  acpOps(p,6,[['add','current','main',null,read('current','running')]])
+  expect(loads).toEqual([resolve('current.png')])
+ }
+})
+
+test('a fresh welcome under persistent main prevents historical reads before the session marker',()=>{
+ const loads:string[]=[]
+ const tracker=new SessionIdentityTracker('codex',()=>p.resetSession())
+ const p=new TspProxy({workers:()=>[],action(){},loadReadImage:async path=>{loads.push(path);return undefined}},()=>{},tracker)
+ const session=(id:string)=>p.output(Buffer.from('\x1b]1337;SetUserVar=tern_acp_session='+Buffer.from('codex:'+id).toString('base64')+'\x07'))
+ const welcome=(id:string)=>['add',id,'main',null,{id,k:'card',p:{role:'omp.welcome'}}]
+ const read=(id:string)=>['add',id,'main',null,{id,k:'tool',p:{title:'Read',target:id+'.png',status:'done'}}]
+ session('previous')
+ acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col'}],welcome('old'),composerMount])
+ p.input(Buffer.from('show previous\r'))
+ acpOps(p,2,[read('previous')])
+ expect(loads.splice(0)).toEqual([resolve('previous.png')])
+ acpOps(p,3,[['del','old'],['del','previous'],welcome('fresh'),read('history')])
+ acpOps(p,4,[read('later')])
+ expect(loads).toEqual([])
+ session('next')
+ p.input(Buffer.from('show current\r'))
+ acpOps(p,5,[read('current')])
+ expect(loads).toEqual([resolve('current.png')])
+})
+
+test('fragmented and coalesced coordinator Enter sequences mark subsequent reads live without changing wire bytes',()=>{
+ const enters=['\x1b[13u','\x1b[13;1u','\x1b[57414u','\x1bOM','\x1b[13;28;13;1;256;1_','\x1b[13;28;0;1;256;1_']
+ const ignored=['\x1b[13;1:3u','\x1b[57414;9u','\x1b[13;28;13;0;256;1_','\x1b[49;2;33u']
+ for(const key of [...enters,...ignored])for(const fragmented of [false,true]){
+  const loads:string[]=[]
+  const p=new TspProxy({workers:()=>[],action(){},loadReadImage:async path=>{loads.push(path);return undefined}},()=>{})
+  acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col'}]])
+  const wire='prompt'+key+'tail'
+  const chunks=fragmented?[...wire]:[wire]
+  expect(Buffer.concat(chunks.map(chunk=>p.input(Buffer.from(chunk),true))).toString()).toBe(wire)
+  acpOps(p,2,[['add','read','main',null,{id:'read',k:'tool',p:{title:'Read',target:'preview.png',status:'done'}}]])
+  expect(loads).toEqual(enters.includes(key)?[resolve('preview.png')]:[])
+ }
+})
+
+test('a live submission can add a settled read without an intervening busy composer frame',()=>{
+ const paths:string[]=[]
+ const p=new TspProxy({workers:()=>[],action(){},loadReadImage:async path=>{paths.push(path);return undefined}},()=>{})
+ const read=(id:string)=>['add',id,'main',null,{id,k:'tool',p:{role:'omp.tool.read',target:id+'.png',status:'done'}}]
+ acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col'}],read('old'),['add','send','dock',null,{id:'send',k:'kbd',p:{role:'omp.composer.send'}}]])
+ expect(paths).toEqual([])
+ const prompt=oscEvent({ev:'send',id:'dock.composer.line.input',text:'Show the new image'})
+ expect(Buffer.from(p.input(prompt))).toEqual(prompt)
+ acpOps(p,2,[['set','old',{title:'Read old.png'}],read('new')])
+ expect(paths).toEqual([resolve('new.png')])
+})
+
+test('historical badges require a submitted, captured image from this session to be promoted',()=>{
+ for(const mode of ['replay','unsubmitted','uncaptured','reset']){
+  const p=composerDraft(),chip=mode==='uncaptured'?composerChip(0,'unknown'):capturedChip(p,0,7)
+  acpOps(p,2,[['add',chip.id,chipsId,null,chip]])
+  if(mode!=='unsubmitted')p.input(Buffer.from('\r'))
+  if(mode==='reset')p.resetSession()
+  const ops=[imageTurn(1),['del',chip.id]]
+  const frame=apc('f',{sf:'acp',s:3,...(mode==='replay'?{replay:true}:{}),ops})
+  expect(frameOps(p.output(Buffer.from(frame)))).toEqual(ops)
+ }
 })
 
 test('ACP replay thumbnails and partial image badges are left untouched',()=>{
@@ -3853,6 +4017,51 @@ test('worker switches isolate delayed sends, menu actions and split paste; inter
  expect(sent).toEqual([['a','first','steer'],['b','second','steer'],['b','urgent','interrupt'],['c','third','queue']])
 })
 
+test('reset and exit discard fragmented local sends and keypad sequences without leaking their tails',()=>{
+ for(const reset of [true,false])for(const [frame,split] of [
+  [oscEvent({ev:'send',sf:'acp',id:'dock.composer.line.input',text:'private draft'}).toString(),2],
+  ['\x1b[57414u',2],['\x1b\x1b[13u',1],['\x1b\x1b[13u',2],
+ ] as const){
+  const {p,sent,actions}=setup([w('a','running')])
+  acpOps(p,1,[composerMount])
+  p.openWorkerChat('a')
+  const input=(s:string)=>Buffer.from(p.input(Buffer.from(s),true)).toString()
+  expect(input(frame.slice(0,split))).toBe('')
+  if(reset)p.resetSession()
+  else p.exitWorkerChat()
+  for(const ch of frame.slice(split))expect(input(ch)).toBe('')
+  expect(input('coordinator\r')).toBe('coordinator\r')
+  expect(sent).toEqual([])
+  expect(actions).toEqual([])
+ }
+})
+
+test('discarded worker escape and OSC continuations stay private beyond both timeouts',()=>{
+ vi.useFakeTimers()
+ try{
+  for(const reset of [true,false])for(const [frame,split] of [
+   [oscEvent({ev:'send',id:'dock.composer.line.input',text:'private draft'}).toString(),2],
+   [oscEvent({ev:'send',id:'dock.composer.line.input',text:'private draft'}).toString().slice(0,-2)+'\x07',1],
+   ['\x1b]0;private draft\x07',2],['\x1b]5522;type=read:status=DATA;YWJj\x1b\\',15],
+   ['\x1b[57414u',1],['\x1bOM',1],['\x1b\x1b[13u',2],
+  ] as const){
+   const {p,sent,actions}=setup([w('a','running')])
+   acpOps(p,1,[composerMount])
+   p.openWorkerChat('a')
+   const input=(s:string)=>Buffer.from(p.input(Buffer.from(s),true)).toString()
+   expect(input(frame.slice(0,split))).toBe('')
+   if(reset)p.resetSession()
+   else p.exitWorkerChat()
+   vi.advanceTimersByTime(2060)
+   expect(input(frame.slice(split,-1))).toBe('')
+   vi.advanceTimersByTime(2060)
+   expect(input(frame.slice(-1)+'main\r')).toBe('main\r')
+   expect(sent).toEqual([])
+   expect(actions).toEqual([])
+  }
+ }finally{vi.useRealTimers()}
+})
+
 test('worker paste prefixes stay local through a switch, exit or reset until the end marker',()=>{
  const start='\x1b[200~'
  for(const split of [1,4])for(const target of ['worker','main','reset','close']){
@@ -3930,6 +4139,68 @@ test('main Escape flushes to the child, but not inside paste or after a surface 
   vi.advanceTimersByTime(30)
   expect(writes).toEqual(['\x1b'])
  }finally{vi.useRealTimers()}
+})
+
+test('session reset abandons an oversized unterminated clipboard packet even with a partial ST',()=>{
+ for(const suffix of ['','\x1b']){
+  const {p}=setup([])
+  const packet='\x1b]5522;'+'X'.repeat(256*1024)+suffix
+  expect(p.input(Buffer.from(packet),true)).toHaveLength(0)
+  expect(p['oversizedClipboard']).toBe(true)
+  p.resetSession()
+  expect(Buffer.from(p.input(Buffer.from('\rnext\r'),true)).toString()).toBe('\rnext\r')
+  expect(p['oversizedClipboard']).toBe(false)
+ }
+})
+
+test('OSC 5522 wire cap includes BEL and both bytes of a fragmented ST',()=>{
+ const limit=256*1024
+ for(const terminator of ['\x07','\x1b\\'])for(const extra of [0,1])for(const fragmented of [false,true]){
+  const {p}=setup([])
+  const body='\x1b]5522;'.padEnd(limit+extra-terminator.length,'x')
+  const wire=body+terminator
+  const parts=fragmented?[body.slice(0,1024),body.slice(1024),...terminator]:[wire]
+  const output=Buffer.concat([...parts,'next'].map(chunk=>p.input(Buffer.from(chunk),true)))
+  expect(output.length).toBe((extra?0:limit)+4)
+  expect(output.equals(Buffer.from((extra?'':wire)+'next'))).toBe(true)
+ }
+})
+
+test('oversized OSC 5522 packets release fragments and drain through BEL or split ST',()=>{
+ for(const fragmented of [false,true]){
+  const p=new TspProxy({workers:()=>[],action(){},writeChild(){}},()=>{})
+  const input=(s:string)=>Buffer.from(p.input(Buffer.from(s),true)).toString()
+  const packet='\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;'
+  input(packet+'YQ==\x07')
+  expect(p['mediaDrop'].pending).toBe(true)
+  const part='x'.repeat(64*1024)
+  if(fragmented){
+   input(packet+part)
+   for(let i=0;i<5;i++)expect(input(part)).toBe('')
+  }else expect(input(packet+part.repeat(5))).toBe('')
+  expect(p['inputBuf']).toBe('')
+  expect(p['inputFragments']).toHaveLength(0)
+  expect(p['mediaDrop'].pending).toBe(false)
+  expect(input('discard\r\x1b[57414u')).toBe('')
+  if(fragmented)expect(input('\x1b')).toBe('')
+  expect(input((fragmented?'\\':'\x07')+'fresh\r')).toBe('fresh\r')
+ }
+})
+
+test('entering a worker between clipboard DATA and DONE releases the coordinator submit queue',async()=>{
+ const writes:string[]=[]
+ const p=new TspProxy({workers:()=>[w('a','running')],action(){},writeChild:data=>writes.push(data)},()=>{})
+ acpOps(p,1,[composerMount])
+ const paste=pasteReply('image/png',encodePng(new Uint8Array(4),1,1))
+ const split=paste.lastIndexOf('\x1b]5522;')
+ p.input(Buffer.from(paste.slice(0,split)),true)
+ expect(p['mediaDrop'].pending).toBe(true)
+ await p.openWorkerChat('a')
+ expect(p.input(Buffer.from(paste.slice(split)),true)).toHaveLength(0)
+ p.exitWorkerChat()
+ expect(p['mediaDrop'].pending).toBe(false)
+ expect(Buffer.from(p.input(Buffer.from('main\r'),true)).toString()).toBe('main\r')
+ expect(writes.join('')).not.toContain('status=DATA')
 })
 
 test('clipboard idle restarts on fragments, preserves split ST and abandons only the broken packet',()=>{
@@ -4043,6 +4314,51 @@ for(const supportsImages of [true,false])test('worker clipboard recovery while '
   vi.advanceTimersByTime(2000)
   expect(actions).toEqual([['tray.stop','a']])
   expect(Buffer.from(p.input(Buffer.from('child'),true)).toString()).toBe('child')
+ }finally{vi.useRealTimers()}
+})
+
+test('fragmented worker keypad, Meta and functional reports never leak, submit or interrupt on unsupported keys',()=>{
+ const {p,actions,sent,workers}=setup([w('a','running')])
+ acpOps(p,1,[composerMount])
+ p.openWorkerChat('a')
+ const feed=(keys:string)=>{
+  for(const byte of Buffer.from(keys))expect(p.input(Uint8Array.of(byte),true)).toHaveLength(0)
+ }
+ const ignored=['\x1b[13;33u','\x1b[13;9u','\x1b[97;33u','\x1b[57414;33u','\x1b[57414;1:3u','\x1b[13;1:3u',
+  '\x1b[27;3u','\x1b[27;3;27~','\x1b[27;1:3u','\x1b[57454u','\x1b\x1b[13u',...Array.from({length:8},(_,i)=>'\x1b['+(57376+i)+'u')].join('')
+ vi.useFakeTimers()
+ try{
+  for(const status of ['running','done'] as const){
+   workers[0].status=status
+   p.workersUpdated()
+   feed('\x1b\x1b')
+   vi.advanceTimersByTime(31)
+   feed(ignored)
+   expect(actions).toEqual([])
+   expect(sent).toEqual([])
+   expect(p['activeWorkerId']).toBe('a')
+  }
+  feed('draft'+ignored+'xx\x1b[8u\x1b[127u\x1b[57414;2uend\x1b[27;1;57455~')
+  expect(sent).toEqual([])
+  feed('\x1bOMnext\x1b[57414u')
+  expect(sent).toEqual([['a','draft\nend\ue06f','queue'],['a','next','queue']])
+  expect(actions).toEqual([])
+ }finally{vi.useRealTimers()}
+})
+
+test('Alt+Escape timeout keeps only literal introducers and drops partial parameters',()=>{
+ const {p,sent,actions}=setup([w('a','running')])
+ acpOps(p,1,[composerMount])
+ p.openWorkerChat('a')
+ vi.useFakeTimers()
+ try{
+  for(const tail of ['[','O','[1;5']){
+   for(const ch of '\x1b\x1b'+tail)expect(p.input(Buffer.from(ch),true)).toHaveLength(0)
+   vi.advanceTimersByTime(31)
+  }
+  p.input(Buffer.from('x\r'))
+  expect(sent).toEqual([['a','[Ox','steer']])
+  expect(actions).toEqual([])
  }finally{vi.useRealTimers()}
 })
 
@@ -4192,6 +4508,68 @@ test('worker chat routes coordinator sends and restores focus to the native nest
  expect(sent).toEqual([])
  p.exitWorkerChat()
  expect(injected.flatMap(frameOps)).toContainEqual(['focus',id])
+})
+
+test('split coordinator wakes survive discarding a worker frame during reset or exit',async()=>{
+ const coordinator='dock.composer.line.input'
+ const messages=[peerWake('Review requested'),'Worker '+workerId+' done: Updated',
+  '[Tern Handoff h_abc | from=codex | to=claude | turns=1/1 | omitted=0 | workers=1]\nContinue']
+ for(const reset of [true,false])for(const text of [...messages,'local draft']){
+  const {p,injected,sent}=setup([w(workerId,'done')])
+  if(!reset)p.input(inlineHello)
+  acpOps(p,1,[composerMount])
+  await p.openWorkerChat(workerId)
+  const sf=reset?'acp':tspFrameBody(injected.at(-1)!).sf
+  const event={sf,ev:'send',id:reset?coordinator:'orch.worker.input.'+workerId,text}
+  const frame=oscEvent(event)
+  expect(p.input(frame.subarray(0,16),true)).toHaveLength(0)
+  if(reset)p.resetSession(false)
+  else p.exitWorkerChat()
+  expect(p['discardLocalInput']).toBe(true)
+  const forwarded=Buffer.from(p.input(frame.subarray(16),true))
+  expect(forwarded).toEqual(text==='local draft'?Buffer.alloc(0):oscEvent({...event,sf:'acp',id:coordinator}))
+  expect(sent).toEqual([])
+  expect(Buffer.from(p.input(Buffer.from('next'))).toString()).toBe('next')
+ }
+})
+
+test('broker wakes reach main through an addressed draft and discarded paste while similar worker prose stays local',()=>{
+ const {p,sent}=setup([w(workerId,'done')])
+ acpOps(p,1,[composerMount])
+ p.dispatch('agent.steer='+workerId,{})
+ const id='dock.composer.line.input',ev='send',text='Worker w_bad done: finished'
+ const wake=oscEvent({ev,id,text})
+ expect(Buffer.from(p.input(oscEvent({ev,id:'orch.to.input.'+workerId,text})))).toEqual(wake)
+ p.openWorkerChat(workerId)
+ const prose='Worker w_bad done with my draft'
+ expect(p.input(oscEvent({ev,id:'orch.worker.input.'+workerId,text:prose}))).toHaveLength(0)
+ expect(sent).toEqual([[workerId,prose,'queue']])
+ p.input(Buffer.from('\x1b[200~private'),true)
+ p.exitWorkerChat()
+ const other=oscEvent({ev,id,text:'private'})
+ expect(p.input(Buffer.concat([Buffer.from('more'),other,wake.subarray(0,8)]),true)).toHaveLength(0)
+ expect(Buffer.from(p.input(Buffer.concat([wake.subarray(8),Buffer.from('end\x1b[201~next')]),true))).toEqual(Buffer.concat([wake,Buffer.from('next')]))
+ expect(sent).toHaveLength(1)
+})
+
+test('subjectless and fallback broker wakes bypass worker drafts and discarded bracketed pastes',()=>{
+ const {p,sent}=setup([w(workerId,'done')])
+ acpOps(p,1,[composerMount])
+ p.openWorkerChat(workerId)
+ const messages=['done.','failed. Lost connection.','stopped. Cancelled.','asks: Ready?',
+  'finished dispatch d_123abc without report_done. Saved excerpt.'].map(s=>'Worker '+workerId+' '+s)
+ const main=(text:string)=>oscEvent({ev:'send',id:'dock.composer.line.input',text})
+ for(const text of messages){
+  const event=oscEvent({ev:'send',id:'orch.worker.input.'+workerId,text})
+  expect(Buffer.from(p.input(event))).toEqual(main(text))
+ }
+ p.input(Buffer.from('\x1b[200~hidden'),true)
+ p.exitWorkerChat()
+ for(const text of messages)expect(Buffer.from(p.input(main(text),true))).toEqual(main(text))
+ for(const text of ['Worker w_bad done with my draft','Worker w_bad done.md','Worker w_bad finished dispatch d_123 yesterday',
+  'Worker w_bad finished dispatch no_id without report_done.'])expect(p.input(main(text),true)).toHaveLength(0)
+ expect(Buffer.from(p.input(Buffer.from('\x1b[201~next'),true)).toString()).toBe('next')
+ expect(sent).toEqual([])
 })
 
 test('coordinator sends pass through while a worker chat is open',()=>{

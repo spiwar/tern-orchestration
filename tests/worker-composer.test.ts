@@ -136,6 +136,51 @@ test('history retains authored messages, scratch, multiline boundaries and incre
  expect(c.matches.at(-1)).toBe('5')
 })
 
+test('worker composer accepts keypad Enter and edits while ignoring functional keys, Meta chords and releases',()=>{
+ const c=new WorkerComposer('a')
+ c.key('draft')
+ for(const code of [57344,57358,...Array.from({length:23},(_,i)=>57376+i),57427,57454]){
+  expect(c.key('\x1b['+code+'u')).toBeUndefined()
+ }
+ for(const code of [48,57,57399,57408,13,57414,27,127]){
+  for(const event of ['3','03','003'])expect(c.key('\x1b['+code+';1:'+event+'u')).toBeUndefined()
+ }
+ for(const key of ['\x1b[13;33u','\x1b[13;9u','\x1b[57414;9u','\x1b[97;33u','\x1b[97;9u','\x1b[27;3u','\x1b\x1b',
+  '\x1b[27;3;27~','\x1b[27;1;57414~','\x1b[27;1;57454~','\x1b[13;1:3u','\x1b[57414;1:3u','\x1b[127;1:3u',
+  '\x1b[97:65;1:3;97u','\x1b[13;28;13;0;256;1_','\x1b[8;14;8;0;256;1_'])expect(c.key(key)).toBeUndefined()
+ expect(c.editor).toEqual({text:'draft',cursor:5})
+ for(const key of ['\x1bOM','\x1b[57414u','\x1b[57414;1:1u','\x1b[13;28;0;1;256;1_'])expect(c.key(key)).toBe('send')
+ for(const key of ['\x1b[57414;2u','\x1b[57414;3u','\x1b[57414;5u'])expect(c.key(key)).toBeUndefined()
+ expect(c.text).toBe('draft\n\n\n')
+ for(const key of ['\x1b[8u','\x1b[127u','\x1b[8;14;0;1;256;1_'])c.key(key)
+ c.key('\x1b[57417u')
+ c.key('\x1b[57399u')
+ c.key('\x1b[57424u')
+ c.key('\x1b[27;1;57455~')
+ c.key('\x1b[27;1;63743~')
+ c.key('\x1b[57504u')
+ c.key('\ue000')
+ expect(c.text).toBe('draf0t\ue06f\uf8ff\ue0a0\ue000')
+})
+
+test('Kitty associated text overrides shifted keys without turning text into actions',async()=>{
+ const c=new WorkerComposer('a')
+ c.key('\x1b[49;2;33u')
+ c.key('\x1b[97;;233u')
+ c.key('\x1b[101:69;2:1;101:769u')
+ c.key('\x1b[57409;1;44u')
+ expect(c.text).toBe('!\u00e9e\u0301,')
+ for(const report of ['49;2:3;33','49;33;33','49;3;33','49;5;33','57376;1;33','49;1;13','49;1;27','49;1;55296','49;1;1114112']){
+  expect(c.key('\x1b['+report+'u')).toBeUndefined()
+ }
+ expect(c.text).toBe('!\u00e9e\u0301,')
+ const sent:string[]=[]
+ const {p}=proxy({sendWorker:(_,text)=>sent.push(text)})
+ await p.openWorkerChat('a')
+ for(const byte of Buffer.from('one\x1b[49;2;33u\r'))expect(p.input(Uint8Array.of(byte),true)).toHaveLength(0)
+ expect(sent).toEqual(['one!'])
+})
+
 test('tmux modified keys edit only the worker draft and retain their wire encoding for the child',async()=>{
  const sent:string[]=[]
  const {p}=proxy({sendWorker:(_,task)=>sent.push(task)})
@@ -330,7 +375,10 @@ test('controller queue edit and Alt+Up take once, reject stale edits and block r
  expect(taken).toEqual([])
  readOnly=false
  p.workersUpdated()
- key(p,'draft\x1b[1;3A\x1b[1;3A')
+ key(p,'draft')
+ for(const byte of Buffer.from('\x1b\x1b[A'))expect(p.input(Uint8Array.of(byte),true)).toHaveLength(0)
+ expect(taken).toEqual([second.id])
+ key(p,'\x1b[1;3A')
  await Bun.sleep(10)
  expect(taken).toEqual([second.id])
  expect(frames.join('')).toContain('draft\\nsecond')

@@ -9,9 +9,9 @@ const commandToolVerbs=new Set(['bash','ran','run','shell','terminal','execute',
 const patternToolVerbs=new Set(['grep','glob','rg','find'])
 const queryToolVerbs=new Set(['search','query','web search'])
 const pathToolVerbs=new Set(['read','edit','write','open','delete','move','copy','list','ls','notebook'])
-function pathLikeTarget(target:string){
+function pathLikeTarget(target:string,allowSpaces=false){
  return /^(?:[A-Za-z]:[\\/]|\\\\|\/|~[\\/]|\.{1,2}[\\/]|(?:[\w. -]+[\\/])+)/.test(target)
-  ||/^[^\s]+\.[A-Za-z0-9]{1,12}(?::\d+(?:-\d+)?)?$/.test(target)
+  ||(allowSpaces||!target.includes(' '))&&/^\S+(?: +\S+)*\.[A-Za-z0-9]{1,12}(?::\d+(?:-\d+)?)?$/.test(target)
 }
 function inferToolTargetKind(verb:string|undefined,target:string){
  const name=(verb??'').toLowerCase().split(/\s+/,1)[0]
@@ -30,7 +30,13 @@ function splitToolHead(title:string){
  if(/^(?:Run|Execute)$/.test(verb)&&!/^command\s+/.test(rest)&&!shellWrapper(rest))return
  const target=rest.trim().replace(toolVerbFillers[verb]??/^$/,'').trim()
  if(!target)return
- if(pathToolVerbs.has(verb.toLowerCase())&&!pathLikeTarget(target)&&/\s/.test(target))return
+ if(pathToolVerbs.has(verb.toLowerCase())){
+  const quoted=target.match(/^([`"'])(.+)\1$/)
+  if(quoted&&!quoted[2].includes(quoted[1]))return {title:verb,target:quoted[2]}
+  if(!/[/\\]/.test(target)&&/^(?:the|an?|these|those|all|this|that)\s+/i.test(target))return
+  if(/^[^/\\]+\s+(?:in|from|to|at|for|of|using|with|inside|into|about)\s+/i.test(target))return
+  if(!pathLikeTarget(target,true)&&/\s/.test(target))return
+ }
  return {title:verb,target}
 }
 function inlineShellCommand(verb:string,target:string){
@@ -455,7 +461,7 @@ export function workerToolProps(event:ToolEvent,counts:Counts={added:0,removed:0
  const {label,kind,target,cwd,t0}=event
  const meta=cwd?[cwd]:undefined
  const name=icon(kind)??(kind==='command'||event.exitCode!=null?'bash':undefined)
- const head=target&&label.endsWith(' '+target)?splitToolHead(label):undefined
+ const head=target?splitToolHead(label):undefined
  const title=head&&head.target===target?head.title:label||'Tool'
  const props=normalizeToolProps({name,title,target,meta,at:t0},counts,'worker')
  props.name??=kind

@@ -1,11 +1,12 @@
-import {afterEach,expect,test} from 'bun:test'
-import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
+import {afterEach,expect,test,vi} from 'bun:test'
+import {mkdirSync,mkdtempSync,readFileSync,rmSync,truncateSync,writeFileSync} from 'node:fs'
 import {homedir,tmpdir} from 'node:os'
 import {isAbsolute,join,relative} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {ComposerMediaDrop,dropTargets,encodePng,pasteEvent,pasteReply,peaksOf,prepareMedia,sniffImage,uriListTargets,waveformPng} from '../src/composer-media-drop'
-import {embedManifest,extractManifest,mediaTool,runMediaTool,type MediaManifest} from '../src/media-attachments'
-import {parseImageDimensions} from '../src/read-image-preview'
+import {embedManifest,extractManifest,mediaTool,pngChunk,runMediaTool,type MediaManifest} from '../src/media-attachments'
+import {MAX_BLOB_BYTES,parseImageDimensions} from '../src/read-image-preview'
+import {TspProxy} from '../src/tsp-proxy'
 
 let dir:string|undefined
 afterEach(()=>{if(dir){rmSync(dir,{recursive:true,force:true,maxRetries:5});dir=undefined}})
@@ -22,6 +23,322 @@ function fixture(){
  return {home:dir,media,files}
 }
 const quote=(path:string)=>"'"+path.replaceAll("'","'\\''")+"'"
+
+function largePng(){
+ const png=encodePng(new Uint8Array(4608*36*4).fill(128),4608,36)
+ return Buffer.concat([png.subarray(0,33),pngChunk('paDd',Buffer.alloc(22*1024*1024-png.length-12)),png.subarray(33)])
+}
+
+function clipboard(clipboardTimeoutMs?:number){
+ const writes:string[]=[],warnings:string[]=[],captures:string[]=[]
+ const event=Promise.withResolvers<void>(),sent=Promise.withResolvers<void>()
+ const drop=new ComposerMediaDrop({
+  writeChild(data){writes.push(data);event.resolve();if(data.endsWith('\r'))sent.resolve()},
+  capture(body){captures.push(body)},expect(){},toast(text){warnings.push(text)},gateway:()=>true,cwd:()=>dir,
+ },{clipboardTimeoutMs})
+ const forward=(wire:string)=>{
+  let result=''
+  for(const [frame,body] of wire.matchAll(/\x1b\]5522;(.+?)\x1b\\/g))result+=drop.host5522(body,frame)
+  return result
+ }
+ return {drop,writes,warnings,captures,forward,event:event.promise,sent:sent.promise}
+}
+
+function replyData(wire:string){
+ return Buffer.concat([...wire.matchAll(/status=DATA[^;]*;([A-Za-z0-9+/=]+)/g)].map(m=>Buffer.from(m[1],'base64')))
+}
+
+const packet=(status:string)=>'\x1b]5522;type=read:status='+status+'\x1b\\'
+const imagePart=packet('DATA:mime=aW1hZ2UvcG5n;'+encodePng(new Uint8Array(4),1,1).toString('base64'))
+
+test.each(['image/png','text/plain'])('large headers cannot hide behind tiny %s payloads',mime=>{
+ const {drop,forward,captures,warnings,writes}=clipboard()
+ const ok=packet('OK'),done=packet('DONE')
+ const bytes=encodePng(new Uint8Array(4),1,1).subarray(0,32)
+ try{
+  for(const padding of [65536,2048]){
+   const header='DATA:mime='+Buffer.from(mime).toString('base64')+':extra='+'x'.repeat(padding)+';'
+   expect(forward(ok)).toBe(ok)
+   for(let i=0;i<bytes.length;i++)expect(forward(packet(header+bytes.toString('base64',i,i+1))).length).toBe(0)
+   expect(forward(done)).toBe(done)
+   expect(drop.pending).toBe(false)
+  }
+  expect(warnings).toEqual([expect.stringContaining('packet overhead'),expect.stringContaining('packet overhead')])
+  expect(writes).toEqual([])
+  expect(captures).toEqual([])
+  const next=ok+imagePart+done
+  expect(forward(next)).toBe(next)
+ }finally{drop.reset()}
+})
+
+test('cancelling rejected clipboard data neither retains nor echoes its 64 KiB ID',()=>{
+ const {drop,forward,writes,captures}=clipboard()
+ try{
+  const data=packet('DATA:id='+'x'.repeat(64*1024)+':mime=aW1hZ2UvcG5n;YQ==')
+  expect(forward(data)).toBe('')
+  expect(drop['clipboard']?.rejected).toBe(true)
+  expect(drop['clipboard']?.done.length).toBe(packet('DONE').length)
+  drop.cancelClipboard()
+  expect(writes).toEqual([packet('DONE')])
+  expect(captures).toEqual([])
+  expect(drop.pending).toBe(false)
+ }finally{drop.reset()}
+})
+
+test.each(['',';'])('empty text packets exhaust the wire budget and drain through DONE (suffix %p)',suffix=>{
+ const {drop,forward,warnings,writes}=clipboard()
+ const empty=packet('DATA:mime=dGV4dC9wbGFpbg=='+suffix)
+ try{
+  expect(forward(packet('OK'))).toBe(packet('OK'))
+  expect(forward(empty.repeat(600))).toBe('')
+  expect(warnings).toEqual([expect.stringContaining('packet overhead')])
+  expect(forward(packet('DATA:mime=dGV4dC9wbGFpbg==;eA==')+packet('DONE'))).toBe(packet('DONE'))
+  expect(drop.pending).toBe(false)
+  expect(writes).toEqual([])
+  const next=pasteReply('text/plain',Buffer.alloc(65537,97))
+  expect(forward(next)).toBe(next)
+  expect(warnings).toHaveLength(1)
+ }finally{drop.reset()}
+})
+
+test('empty text packets cannot start a second buffer during an image transfer',()=>{
+ const {drop,forward,warnings,writes}=clipboard()
+ try{
+  expect(forward(packet('OK')+imagePart)).toBe(packet('OK'))
+  expect(drop.keys('\r')).toBe('')
+  expect(forward(packet('DATA:mime=dGV4dC9wbGFpbg==;').repeat(600)+packet('DONE'))).toBe('')
+  expect(writes).toEqual([imagePart+packet('DONE'),'\r'])
+  expect(drop.pending).toBe(false)
+  expect(forward(packet('OK')+packet('DONE'))).toBe(packet('OK')+packet('DONE'))
+  expect(warnings).toEqual([])
+ }finally{drop.reset()}
+})
+
+test.each(['split','coalesced','before data'])('typing and Enter in the DONE chunk follow the entire clipboard reply (%s)',mode=>{
+ const delivered:string[]=[]
+ const proxy=new TspProxy({workers:()=>[],action(){},writeChild(data){delivered.push(data)}},()=>{})
+ const input=(chunk:string)=>{
+  const returned=proxy.input(Buffer.from(chunk),true)
+  if(returned.length)delivered.push(Buffer.from(returned).toString('latin1'))
+ }
+ const ok=packet('OK'),done=packet('DONE')
+ try{
+  if(mode==='split')input(ok+imagePart)
+  if(mode==='before data')input(ok+'new text\r'+imagePart+done)
+  else input((mode==='coalesced'?ok+imagePart:'')+'new text\r'+done)
+  expect(delivered.join('')).toBe(ok+imagePart+done+'new text\r')
+ }finally{proxy.resetSession()}
+})
+
+test('ordered edits, typed text and submission follow a pending clipboard image in arrival order',()=>{
+ const {drop,forward,writes}=clipboard()
+ try{
+  expect(forward(packet('OK'))).toBe(packet('OK'))
+  expect(drop.ordered('edit',false)).toBe('')
+  expect(forward(imagePart)).toBe('')
+  expect(drop.keys('new text')).toBe('')
+  expect(drop.ordered('\r',true)).toBe('')
+  expect(writes).toEqual([])
+  expect(forward(packet('DONE'))).toBe('')
+  expect(writes).toEqual([imagePart+packet('DONE'),'edit','new text','\r'])
+ }finally{drop.reset()}
+})
+
+test.each([true,false])('inactivity closes an unfinished clipboard reply and releases Enter (received data: %p)',async received=>{
+ const {drop,writes,warnings,captures,forward,sent}=clipboard(35)
+ try{
+  expect(forward(packet('OK:id=r1'))).toBe(packet('OK:id=r1'))
+  if(received)expect(forward(imagePart)).toBe('')
+  expect(drop.keys('draft\r')).toBe('')
+  expect(writes).toEqual([])
+  await sent
+  expect(writes).toEqual([packet('DONE:id=r1'),'draft\r'])
+  expect(warnings).toEqual([expect.stringContaining('timed out')])
+  expect(captures).toEqual([])
+  expect(drop.pending).toBe(false)
+  expect(forward(imagePart+packet('DONE:id=r1'))).toBe('')
+  expect(drop.keys('\r')).toBe('\r')
+  const next=packet('OK')+imagePart+packet('DONE')
+  expect(forward(next)).toBe(next)
+ }finally{drop.reset()}
+})
+
+test('clipboard data refreshes the inactivity deadline and reset discards pending input',()=>{
+ const {drop,forward,warnings,writes}=clipboard(5000)
+ vi.useFakeTimers()
+ try{
+  forward(packet('OK'))
+  expect(drop.ordered('submit',true)).toBe('')
+  vi.advanceTimersByTime(4999)
+  forward(imagePart)
+  vi.advanceTimersByTime(4999)
+  expect(writes).toEqual([])
+  vi.advanceTimersByTime(1)
+  expect(writes).toEqual([packet('DONE'),'submit'])
+  expect(warnings).toHaveLength(1)
+  forward(packet('OK')+imagePart)
+  expect(drop.keys('\r')).toBe('')
+  drop.reset()
+  vi.advanceTimersByTime(5000)
+  expect(writes).toHaveLength(2)
+  expect(warnings).toHaveLength(1)
+ }finally{drop.reset();vi.useRealTimers()}
+})
+
+test('cancelling a partial clipboard reply flushes queued keys once and disarms its timeout',async()=>{
+ const {drop,writes,warnings,captures,forward}=clipboard(30)
+ try{
+  forward(packet('OK')+imagePart)
+  expect(drop.keys('\rnext')).toBe('')
+  drop.cancelClipboard()
+  drop.cancelClipboard()
+  expect(drop.pending).toBe(false)
+  expect(writes).toEqual([packet('DONE'),'\rnext'])
+  expect(forward(packet('DONE'))).toBe('')
+  await Bun.sleep(60)
+  expect(warnings).toEqual([])
+  expect(captures).toEqual([])
+  expect(writes).toHaveLength(2)
+ }finally{drop.reset()}
+})
+
+test('empty, failed, non-image and passworded reads leave no pending clipboard image',()=>{
+ const {drop,forward,writes}=clipboard()
+ try{
+  for(const status of ['DONE','EIO']){
+   const reply=packet('OK')+packet(status)
+   expect(forward(reply)).toBe(reply)
+   expect(drop.pending).toBe(false)
+  }
+  for(const status of ['OK:mime=dGV4dC9wbGFpbg==','OK:pw=cHc=']){
+   expect(forward(packet(status))).toBe(packet(status))
+   expect(drop.keys('\r')).toBe('\r')
+  }
+  forward(packet('OK')+packet('DATA:mime=dGV4dC9wbGFpbg==;eA=='))
+  expect(drop.pending).toBe(false)
+  expect(writes).toEqual([])
+ }finally{drop.reset()}
+})
+
+test('Win32 key release, text and Enter wait for the image in order',()=>{
+ const {drop,forward,writes}=clipboard()
+ const keydown='\x1b[13;28;0;1;256;1_',keyup='\x1b[13;28;0;0;256;1_'
+ try{
+  expect(forward(packet('OK')+imagePart)).toBe(packet('OK'))
+  expect(drop.keys(keyup)).toBe('')
+  expect(drop.keys('draft'+keydown)).toBe('')
+  expect(drop.keys('next')).toBe('')
+  expect(writes).toEqual([])
+  expect(forward(packet('DONE'))).toBe('')
+  expect(writes).toEqual([imagePart+packet('DONE'),keyup,'draft'+keydown,'next'])
+  expect(drop.keys(keydown,true)).toBe('')
+ }finally{drop.reset()}
+})
+
+test('unrecognized clipboard image headers close safely without forwarding original bytes',()=>{
+ const {drop,forward,captures,warnings}=clipboard()
+ try{
+  expect(forward(pasteReply('image/jpeg',Buffer.from('invalid')))).toBe(packet('OK')+packet('DONE'))
+  expect(captures).toEqual([])
+  expect(warnings).toEqual([expect.stringContaining('invalid header')])
+ }finally{drop.reset()}
+})
+
+test.skipIf(!mediaTool('ffmpeg'))('a 22 MiB dropped PNG fits the carrier while retaining original source metadata',async()=>{
+ const {files}=fixture()
+ writeFileSync(files.png,largePng())
+ const {drop,writes,warnings,event,sent}=clipboard()
+ try{
+  expect(drop.paste(quote(files.png))).toBe('')
+  expect(drop.keys('\r')).toBe('')
+  await event
+  drop.childRead(drop.localRead)
+  await sent
+  const data=replyData(writes[1])
+  expect(data.length).toBeLessThan(MAX_BLOB_BYTES)
+  expect(parseImageDimensions(data,'image/png')).toEqual({width:4096,height:32})
+  expect(extractManifest(data,'image/png')?.manifest).toMatchObject({kind:'image',path:files.png,name:'shot.png',size:22*1024*1024,width:4608,height:36,mime:'image/png'})
+  expect(warnings).toEqual([])
+ }finally{drop.reset()}
+})
+
+test.each([22,65])('a rejected %i MiB image falls back to a URL outside the typed image path grammar',async size=>{
+ const {files}=fixture()
+ writeFileSync(files.quote,'invalid header')
+ truncateSync(files.quote,size*1024*1024)
+ const {drop,writes,warnings,event,sent}=clipboard()
+ try{
+  expect(drop.paste(quote(files.quote))).toBe('')
+  expect(drop.keys('\r')).toBe('')
+  await event
+  drop.childRead(drop.localRead)
+  await sent
+  expect(writes[1]).toContain('mime='+Buffer.from('text/plain').toString('base64'))
+  const text=replyData(writes[1]).toString()
+  expect(text).toBe('[Image not attached] '+pathToFileURL(files.quote).href+' ')
+  expect(text).not.toMatch(/(?:^|\s)(?:[\/\\'"@]|[a-z]:[\/\\])/i)
+  expect(warnings[0]).toContain(size>64?'64 MiB':'not a supported image')
+ }finally{drop.reset()}
+})
+
+test.skipIf(!mediaTool('ffmpeg'))('raw 22 MiB clipboard transfers resize before submit and reset cancels pending work',async()=>{
+ const {drop,writes,warnings,captures,forward,sent}=clipboard()
+ const wire=pasteReply('image/png',largePng(),'r1')
+ const start='\x1b]5522;type=read:status=OK:id=r1\x1b\\',done='\x1b]5522;type=read:status=DONE:id=r1\x1b\\'
+ try{
+  drop.nativeMedia=true
+  expect(forward(wire)).toBe(start)
+  expect(drop.keys('draft\r')).toBe('')
+  expect(writes).toEqual([])
+  await sent
+  expect(writes).toHaveLength(2)
+  expect(writes[1]).toBe('draft\r')
+  const fitted=replyData(writes[0])
+  expect(fitted.length).toBeLessThan(MAX_BLOB_BYTES)
+  expect(parseImageDimensions(fitted,'image/png')).toEqual({width:4096,height:32})
+  expect(start+writes[0]).toBe(pasteReply('image/png',fitted,'r1'))
+  expect(writes[0].endsWith(done)).toBe(true)
+  expect(captures.map(body=>'\x1b]5522;'+body+'\x1b\\').join('')).toBe(writes[0])
+  expect(warnings).toEqual([])
+  expect(forward(wire)).toBe(start)
+  expect(drop.keys('\r')).toBe('')
+  drop.reset()
+  await Bun.sleep(100)
+  expect(writes).toHaveLength(2)
+  expect(warnings).toEqual([])
+ }finally{drop.reset()}
+},15000)
+
+test('a clipboard image over 64 MiB closes empty, warns once and leaves the next image untouched',()=>{
+ const {drop,writes,warnings,captures,forward}=clipboard()
+ const part=packet('DATA:mime=aW1hZ2UvcG5n;'+Buffer.alloc(65536,1).toString('base64'))
+ try{
+  expect(forward(packet('OK'))).toBe(packet('OK'))
+  for(let i=0;i<1026;i++)expect(forward(part).length).toBe(0)
+  expect(forward(packet('DONE'))).toBe(packet('DONE'))
+  expect(warnings).toEqual([expect.stringContaining('64 MiB')])
+  expect(captures).toEqual([])
+  const small=pasteReply('image/png',encodePng(new Uint8Array(4),1,1))
+  expect(forward(small)).toBe(small)
+  expect(writes).toEqual([])
+ }finally{drop.reset()}
+})
+
+test('reset midway through clipboard packets discards the tail and queued submission',()=>{
+ const {drop,writes,warnings,captures,forward}=clipboard()
+ const wire=pasteReply('image/png',Buffer.alloc(7000,1))
+ const split=wire.indexOf('\x1b]5522;',wire.indexOf('status=DATA'))
+ try{
+  forward(wire.slice(0,split))
+  expect(drop.keys('\r')).toBe('')
+  drop.reset()
+  expect(forward(wire.slice(split))).toBe('')
+  expect(drop.pending).toBe(false)
+  expect(captures).toEqual([])
+  expect(writes).toEqual([])
+  expect(warnings).toEqual([])
+ }finally{drop.reset()}
+})
 
 test('only native composers split images from audio, video and PDF paths',()=>{
  const {media,files}=fixture()
@@ -84,14 +401,14 @@ test('submissions stay between their own image and fallback transfers',async()=>
  })
  try{
   drop.paste('./shot.png')
-  expect(drop.keys('one\r')).toBe('one')
+  expect(drop.keys('one\r')).toBe('')
   drop.paste('./tone.mp3')
   expect(drop.keys('\n')).toBe('')
   await first.promise
   drop.childRead(drop.localRead)
   await second.promise
   expect(writes[1]).toContain('status=DATA:mime='+Buffer.from('image/png').toString('base64'))
-  expect(writes[2]).toBe('\r')
+  expect(writes[2]).toBe('one\r')
   expect(writes[3]).toContain(Buffer.from('text/plain').toString('base64'))
   drop.childRead(drop.localRead)
   await sent.promise
@@ -99,14 +416,15 @@ test('submissions stay between their own image and fallback transfers',async()=>
  }finally{drop.reset()}
 })
 
-test('only submission keys start ordering subsequent input behind an image',()=>{
+test('interactive keys wait behind the image while terminal replies pass through',()=>{
  const {media}=fixture()
  const drop=new ComposerMediaDrop({writeChild(){},expect(){},toast(){},gateway:()=>false,cwd:()=>media})
  try{
   for(const key of ['\x11','\x1b\r','\x1b\n','\x1b\x11','\x1bOM','\x1b[57414u','\x1b[13::13;5:1;13u','\x1b[113;5u','\x1b[81;69:2u','\x1b[27;5;113~']){
    drop.paste('./shot.png')
-   for(const other of ['\x1bOP','\x1b[113u','\x1b[113;1u','\x1b[113;5:3u','\x1b[?1;2c'])expect(drop.keys(other)).toBe(other)
-   expect(drop.keys('draft'+key+'next')).toBe('draft')
+   for(const other of ['\x1bOP','\x1b[113u','\x1b[113;1u','\x1b[113;5:3u'])expect(drop.keys(other)).toBe('')
+   expect(drop.keys('draft'+key+'next')).toBe('')
+   expect(drop.keys(key+'next',true)).toBe('next')
    expect(drop.keys('more')).toBe('')
    expect(drop.keys('\x1b[?1;2c')).toBe('\x1b[?1;2c')
    drop.reset()

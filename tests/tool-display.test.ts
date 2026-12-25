@@ -314,6 +314,29 @@ test('ACP shows unwrapped commands without replacing provider intent or the exac
  expect(normalizeToolProps({title:'Tool',target:command})).toMatchObject({title:'Git diff',command,target:'git  diff --stat',access:'execute'})
 })
 
+test('file tool headings split spaced paths and quoted filenames while leaving prose intact',()=>{
+ for(const [source,title,target] of [
+  ['Read my image.png','Read','my image.png'],
+  ['Read image assets.png','Read','image assets.png'],
+  ['Read a folder/image assets.png','Read','a folder/image assets.png'],
+  ['Read "a.png, b.png"','Read','a.png, b.png'],
+  ['Read file `dir/my image.png`','Read','dir/my image.png'],
+  ['Edit "notes draft.md"','Edit','notes draft.md'],
+  ["Write to 'weekly report.txt'",'Write','weekly report.txt'],
+  ['Edit module spec.ts:2-4','Edit','module spec.ts:2-4'],
+  ['List directory "My Folder"','List','My Folder'],
+  ['List my data.csv','List','my data.csv'],
+ ])expect(normalizeToolHead(source)).toMatchObject({title,target,targetKind:'path'})
+ expect(workerTools([{label:'Read `my image.png`',target:'my image.png'}])[0].p)
+  .toMatchObject({title:'Read',target:'my image.png',targetKind:'path'})
+ for(const title of ['Read the instructions carefully','Read the instructions in notes.md','Read instructions in notes.md',
+  'Edit settings for project.json','Write results to report.md','Read the file README.md','Read guide.md carefully',
+  'Edit the working draft','Write to the team','List available files']){
+  expect(normalizeToolHead(title).title).toBe(title)
+  expect(normalizeToolHead(title).target).toBeUndefined()
+ }
+})
+
 test('display path cleanup leaves raw Windows roots, commands, patterns and spans untouched',()=>{
  const path=String.raw`~/AppData\Local\Temp\foo.md:2-8`
  const clean='~/AppData/Local/Temp/foo.md:2-8'

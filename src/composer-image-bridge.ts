@@ -16,6 +16,14 @@ type Paste={mime:string;parts:Buffer[];size:number}
 type Replay={size:number;originals:Set<string>;images:ImageBlob[];replacements:Map<string,ImageBlob>}
 const annotateProps={title:'Annotate',actions:{click:'annotate'}}
 
+export function sniffImage(bytes:Uint8Array){
+ const b=Buffer.from(bytes.buffer,bytes.byteOffset,bytes.byteLength)
+ if(b.length>=8&&b.subarray(0,8).equals(Buffer.from('89504e470d0a1a0a','hex')))return 'image/png'
+ if(b.length>=3&&b[0]===0xff&&b[1]===0xd8&&b[2]===0xff)return 'image/jpeg'
+ if(b.length>=6&&/^GIF8[79]a$/.test(b.toString('latin1',0,6)))return 'image/gif'
+ if(b.length>=12&&b.toString('latin1',0,4)==='RIFF'&&b.toString('latin1',8,12)==='WEBP')return 'image/webp'
+}
+
 function isChip(k:string,role?:string){
  return k==='attachment'||k==='card'&&role==='omp.composer.chip'
 }
@@ -135,8 +143,9 @@ export class ComposerImageBridge{
   const completed=this.transfer
   this.transfer=undefined
   if(status==='DONE'&&completed){
-   const blob=completed.parts.length?imageBlob(Buffer.concat(completed.parts),completed.mime):undefined
-   this.pending.push({mime:completed.mime,image:blob})
+   const bytes=Buffer.concat(completed.parts)
+   const mime=sniffImage(bytes)??completed.mime
+   this.pending.push({mime,image:imageBlob(bytes,mime)})
   }
  }
 
