@@ -5,20 +5,38 @@ import {tmpdir} from 'node:os'
 import {AcpClient} from '../src/acp-client'
 import {configureVisuals,gatewayEnabled,isVisualAdapter,visualGuidance} from '../src/visual-guidance'
 import {cleanEnv} from './helpers/clean-env'
+import {workerPreamble} from '../src/preamble'
 
 const shims=resolve('shims')
 
-test('base visual guidance keeps one compact paragraph for static and interactive visuals',()=>{
+test('base visual guidance fits the shared ACP instruction budget',()=>{
  const before=process.env.TERN_ORCH_VISUALS,pack=process.env.TERN_EMOJI_PACK
  try{
   process.env.TERN_ORCH_VISUALS='1'
   delete process.env.TERN_EMOJI_PACK
   const guidance=visualGuidance()
-  expect(guidance.length).toBeLessThan(1200)
-  expect(guidance).not.toMatch(/\n\s*\n/)
+  expect(guidance.length).toBeLessThanOrEqual(2500)
   for(const term of ['svg','render_widget','tern-visuals'])expect(guidance).toContain(term)
  }finally{
   if(pack!==undefined)process.env.TERN_EMOJI_PACK=pack
+  if(before===undefined)delete process.env.TERN_ORCH_VISUALS
+  else process.env.TERN_ORCH_VISUALS=before
+ }
+})
+
+test('worker dispatches include inline Tern formatting without relying on skill loading',()=>{
+ const before=process.env.TERN_ORCH_VISUALS
+ try{
+  for(const textOnly of [false,true]){
+   const task={workerId:'w_test',dispatchId:'d_test',task:'Compare both screenshots.',textOnly}
+   process.env.TERN_ORCH_VISUALS='1'
+   const prompt=workerPreamble(task)
+   expect(prompt).toContain(visualGuidance({TERN_ORCH_VISUALS:'1'}))
+   expect(prompt).toEndWith('Task:\n'+task.task)
+   process.env.TERN_ORCH_VISUALS='0'
+   expect(workerPreamble(task)).not.toContain('::::tabs')
+  }
+ }finally{
   if(before===undefined)delete process.env.TERN_ORCH_VISUALS
   else process.env.TERN_ORCH_VISUALS=before
  }

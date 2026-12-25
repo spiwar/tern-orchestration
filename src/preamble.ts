@@ -1,10 +1,13 @@
 import {isTextOnlyMode,providerProfile} from './provider-profiles'
+import {visualGuidance} from './visual-guidance'
 
 export function workerPreamble(o:{workerId:string;dispatchId:string;task:string;textOnly?:boolean;agent?:string;mode?:string}){
+ const guidance=visualGuidance({TERN_ORCH_VISUALS:process.env.TERN_ORCH_VISUALS})
+ const visuals=guidance?`For user-facing Tern chat output only, not completion reports or project files:\n${guidance}\n`:''
  if(o.textOnly??isTextOnlyMode(o.agent,o.mode))return `You are worker ${o.workerId}, dispatch ${o.dispatchId}.
 You are in a read-only${o.agent?` ${providerProfile(o.agent).name}`:''} session. Work independently without modifying files or spawning agents.
 Report directly in your final answer (up to 800 characters). Do not call coordination tools: the broker delivers that answer automatically. If blocked, begin with FAILED: and explain why.
-Task:
+${visuals}Task:
 ${o.task}`
  return `You are worker ${o.workerId}, dispatch ${o.dispatchId}.
 Use the tern-orchestration MCP tools for all coordination.
@@ -12,7 +15,7 @@ Do this task yourself; do not spawn subagents unless the task asks.
 ALWAYS call report_done exactly once when your task is complete, including read-only analysis and research. Pass dispatch_id: "${o.dispatchId}" for this dispatch, a short subject, and a summary of 3–5 concise sentences (at most 800 characters): what you did, what you found or verified, and what is left or any caveats. Use outcome: "failed" only if you could not finish the task; finished work that uncovered bugs or failing checks is still "done" — list the issues in summary. Include report_path and files_modified only for real files written or changed.
 If blocked and need a human/coordinator decision, call ask_coordinator({dispatch_id,question,options}) and use the returned answer.
 Do not dump large raw logs into MCP responses.
-Task:
+${visuals}Task:
 ${o.task}`
 }
 export function compactWake(o:{workerId:string;outcome:string;subject?:string;summary?:string;dispatchId:string}){

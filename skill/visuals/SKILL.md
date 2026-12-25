@@ -7,15 +7,15 @@ description: Use render_widget for native Tern charts, interactive tables, comme
 
 # Visuals in Tern
 
-Skip outside Tern, in headless worker reports or when `TERN_ORCH_VISUALS=0`. Follow the requested format. Use prose for simple answers, Markdown for structure, inline Markdown images (`![alt](path)`) or fenced SVG/Mermaid/TikZ for static visuals, and `render_widget` for native charts/tables/docs/media or interactive HTML. Fall back to static output without `render_widget`.
+Use for user-facing Tern chat, not headless completion reports or project files. Skip when `TERN_ORCH_VISUALS=0`. Follow the requested format. Prefer prose for simple answers. Use Markdown for structure, inline images or fenced SVG/Mermaid/TikZ for static visuals, and `render_widget` for native charts, interactive tables, documents, media or HTML. Without the tool, use Markdown.
 
 Skip decorative dashboards, single-number charts and controls with no meaningful choice. Label sample data and assumptions. Don't repeat visuals in prose, substitute a prototype for requested code, or shell out to draw diagrams that fenced SVG or Mermaid can express (compositing a PNG over an existing screenshot is fine).
 
 ## Markdown
 
-- Tag inferred claims `[INFERENCE]` or `[INFERENCE: note]`. Put units in table headers. Exact `high`, `medium`, `low` cells become severity pills (case-insensitive).
+- Tag inferred claims `[INFERENCE]` or `[INFERENCE: note]`. Tables show exact values, not automatic charts. Put units in headers and right-align numbers with `---:`. Unformatted `high`, `medium`, `low` body cells get a colored dot (case-insensitive).
 - Swatches: `#abc`, `#336699`, `#33669980`. Backtick numeric shorthand (`#123`) and commit hashes (7–40 lowercase hex, letters and digits, outside links).
-- File chips need a directory or line: `dir/file.ext:line`, `[name](path:line)`, `@path`. Images: `![alt](path)`. Footnotes: `[^1]` (1–3 digits); supply the source separately.
+- File chips need a directory or line: `src/file.ts:42`, `src/file.ts:42-48`, `src/file.ts#L42`, `[name](path:line)`, `@path`. Footnotes: `[^1]` (1–3 digits); supply the source separately.
 
 Open and close blocks on separate lines. Nest Markdown inside; close each child with `:::` before its parent.
 
@@ -30,12 +30,31 @@ Open and close blocks on separate lines. Nest Markdown inside; close each child 
 | `:::steps` / `:::timeline` | Numbered or bulleted list. Prefix items with `✓ ` done, `✗ ` failed, `○ ` pending or `[x] `, `[!] `, `[ ] `. |
 | `:::stats` / `:::metrics` | First list: `- value · label` or `- 80 ms → 60 ms · Latency`. Space separators. Matching units and nonzero baseline give rounded % change; zero deltas hide. |
 
+Use tabs for alternatives that occupy the same space. Use columns when both sides need to be visible at once. Use cards for independent options. For example:
+
+```markdown
+::::tabs
+:::tab Before
+<img src="shots/before.png" alt="Original layout" width="80%">
+:::
+:::tab After
+<img src="shots/after.png" alt="Updated layout" width="80%">
+:::
+::::
+```
+
+Use `![alt](path)` for natural size. Relative paths resolve against the Markdown node's working directory or the pane's directory. For `<img>`, use `width` or `height` in pixels (bare or `px`), `%`, `vw`, `vh`, `ch` or `em`. Percentage width refers to the column, percentage height to the window. One dimension preserves the ratio; two fit the image inside the box. To switch automatically with the theme, use `![Dark](dark.png#gh-dark-mode-only)` and `![Light](light.png#gh-light-mode-only)` on separate lines. For a manual comparison use tabs instead. Link to existing webpages; `<iframe>` in Markdown displays source, not a browser.
+
+Stats also accept `->`. Keep spaces around the arrow and `·`. Avoid thousands separators: `1200 ms → 900 ms` yields −25%, but `1,200 ms → 900 ms` doesn't. A zero baseline, changed units or a change that rounds to zero hides the percentage. Steps need a space after the status marker. Ordinary task boxes are not interactive controls.
+
 ### Math and fences
 
 - LaTeX: `$…$`, `\(…\)` inline; `$$…$$`, `\[…\]`, `math` or math-only `tex`/`latex` fences for display. Emphasis: `\textcolor{teal}{x}`, `{\color{teal}x+y}`, `\colorbox{yellow}{$x$}`, `\fcolorbox{teal}{white}{$x$}`, `\boxed`, `\cancel`, `\bcancel`, `\xcancel`, `\underbrace`, `\overbrace`.
 - `mermaid`: short labels, one statement per line. Flowcharts, sequence, state, class, ER, C4, architecture, block, requirement, Git graphs, Gantt, timelines, journeys, Kanban, mindmaps, pie, quadrant, XY, Sankey, radar, treemap, packet. Use `tikz` for precise geometry.
-- `diff`: unified patch, side by side when space allows.
-- Text 3D models: `obj`, `ply`, `stl`, `gltf`, `usd`, `usda`, `wrl`, `vrml`, `x3dv`. Use `media` for binary or existing files.
+- `diff src/file.ts` or `patch src/file.ts`: the second word names the first file. Include real `+`/`-` lines or a hunk header. Use `---`/`+++` paths for multiple files. Side by side when space allows.
+- `tikz`: use `\begin{tikzpicture}` … `\end{tikzpicture}` for precise paths, nodes and labels. Avoid package-dependent `pgfplots`, `tikz-cd` and `circuitikz`. Mermaid, TikZ and math may look like code until the closing fence arrives.
+- Use `sh`, `shell`, `bash` or `zsh` only for commands intended to run: the host can offer a Run button. Use `text` for logs and illustrative output.
+- Text 3D models: `obj`, `ply`, `stl`, `gltf`, `usd`, `usda`, `wrl`, `vrml`, `x3dv`. Keep buffers and textures self-contained, e.g. data URIs in glTF. Use `media` for binary or existing files.
 
 ### Static `svg` layouts and mockups
 
@@ -57,7 +76,24 @@ Open and close blocks on separate lines. Nest Markdown inside; close each child 
 
 Pass `kind`, short `title` and object `spec`. JSON-encode `spec` once if the host expects a string. Native widgets inherit the theme and emit events. Use `placement: "side"` for full height.
 
-- `kind: "table"`: `cols`, `rows`, optional `selectable: true`. Cells can include sparklines, meters, badges or buttons. `sortable: true` on a column moves the indicator and emits `sort` with `{col, dir}`. The host must reorder and resend rows with updated `sort`. Pre-sort one-off tables.
+### Tables
+
+Use column objects with unique `id` and `head`, and row objects with unique `id` and `cells` keyed by column ID. Flat arrays of strings or positional values can silently disappear. Give essential columns higher `priority` so they stay visible on narrow screens.
+
+```json
+{"kind":"table","title":"Build results","spec":{
+  "cols":[{"id":"job","head":"Job","priority":2},{"id":"state","head":"Status","priority":1},{"id":"time","head":"Duration (s)"}],
+  "rows":[
+    {"id":"a","cells":{"job":"Compile","state":{"badge":{"text":"Passed","tone":"success"}},"time":{"spark":{"values":[12,10,9]}}}},
+    {"id":"b","cells":{"job":"Test","state":{"badge":{"text":"Failed","tone":"error"}},"time":{"spark":{"values":[18,21,20]}}}}
+  ]
+}}
+```
+
+Use `selectable: true` for row selection. Other cell forms include `{"meter":{"value":0.75}}` and `{"button":{"text":"Review","act":"review"}}`. A `sortable: true` header moves the indicator and emits `sort` with `{col, dir}`; the host must reorder and resend the rows with updated `sort`. Pre-sort one-off tables.
+
+### Other widgets
+
 - `kind: "stats"`: `items: [{label: "Requests", value: "240"}]`.
 - `kind: "carousel"`: native nodes in `slides`; `variant` is `peek`, `arrows` or `strip`.
 - `kind: "doc"`: Markdown `text`. Double-click to edit, select passages to comment when enabled:
