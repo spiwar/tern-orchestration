@@ -205,7 +205,7 @@ test('malformed or absent manifests leave file discovery and bounded guidance in
  expect(loadEmojiPack(dir)?.size).toBe(40)
  manifest(dir,{happy:{file:'mood0.gif',meaning:'  yes\n\tplease  '},wow:{file:'mood1.gif',meaning:'x'.repeat(120)}})
  const guidance=emojiGuidance(loadEmojiPack(dir))
- expect(guidance).toStartWith('Custom chat emojis (use sparingly in prose when the vibe fits): :happy: (yes please), :wow: ('+'x'.repeat(79)+'…)')
+ expect(guidance).toStartWith('Custom chat emojis (use in prose when the vibe fits): :happy: (yes please), :wow: ('+'x'.repeat(79)+'…)')
  expect(guidance.match(/:\w+:/g)).toHaveLength(32)
  expect(guidance).not.toMatch(/[\r\n]/)
 })

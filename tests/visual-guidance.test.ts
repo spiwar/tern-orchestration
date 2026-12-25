@@ -34,9 +34,9 @@ test('cached visual guidance follows the current emoji pack and drops it when un
   process.env.TERN_EMOJI_PACK=dir
   expect(visualGuidance()).toBe(base)
   writeFileSync(join(dir,'win.png'),'')
-  expect(visualGuidance()).toBe(base+'\n\nCustom chat emojis (use sparingly in prose when the vibe fits): :win:')
+  expect(visualGuidance()).toBe(base+'\n\nCustom chat emojis (use in prose when the vibe fits): :win:')
   process.env.TERN_ORCH_VISUALS='0'
-  expect(visualGuidance()).toBe('Custom chat emojis (use sparingly in prose when the vibe fits): :win:')
+  expect(visualGuidance()).toBe('Custom chat emojis (use in prose when the vibe fits): :win:')
   process.env.TERN_ORCH_VISUALS='1'
   const second=join(dir,'second')
   mkdirSync(second)
@@ -76,7 +76,7 @@ test('Copilot MCP receives emoji guidance once with or without static visual ins
    expect(env.TERN_ORCH_VISUAL_HINT).toBe('1')
    expect(!!env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS).toBe(visuals==='1')
    const result=await initializeMcp(env)
-   expect(result.instructions).toBe('Custom chat emojis (use sparingly in prose when the vibe fits): :win:')
+   expect(result.instructions).toBe('Custom chat emojis (use in prose when the vibe fits): :win:')
   }
  }finally{rmSync(dir,{recursive:true,force:true,maxRetries:5})}
 })
@@ -153,7 +153,7 @@ test('ACP bridges append emoji guidance when every other gateway feature is disa
    try{
     await client.request('initialize',{protocolVersion:1})
     const result=await client.request('session/new',{cwd:dir,mcpServers:[]})
-    expect(result.instructions?.content).toEqual([{type:'text',text:'Custom chat emojis (use sparingly in prose when the vibe fits): :win:'}])
+    expect(result.instructions?.content).toEqual([{type:'text',text:'Custom chat emojis (use in prose when the vibe fits): :win:'}])
    }finally{await client.stop()}
   }
  }finally{rmSync(dir,{recursive:true,force:true,maxRetries:5})}

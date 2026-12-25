@@ -92,7 +92,7 @@ function emojiGuidance(dir=process.env.TERN_EMOJI_PACK){
    if(data&&typeof data==='object'&&!Array.isArray(data))for(const name of Object.keys(data))add(name,data[name]?.file,data[name]?.meaning)
   }catch{}
   for(const file of readdirSync(root).sort())if(image.test(file))add(file.slice(0,-extname(file).length).toLowerCase(),file,undefined,true)
-  if(entries.size)return 'Custom chat emojis (use sparingly in prose when the vibe fits): '+[...entries.values()].join(', ')
+  if(entries.size)return 'Custom chat emojis (use in prose when the vibe fits): '+[...entries.values()].join(', ')
  }catch{}
 }
 

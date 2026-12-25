@@ -195,7 +195,7 @@ test('standalone omp extension appends one emoji paragraph to the existing polic
  writeFileSync(join(pack,'Wave.gif'),'')
  const systemPrompt=['base','other extension']
  const result=hook(pack)!({type:'before_agent_start',prompt:'Hello',systemPrompt})
- expect(result).toEqual({systemPrompt:['base','other extension','Custom chat emojis (use sparingly in prose when the vibe fits): :gigachad: (confident win), :wave:']})
+ expect(result).toEqual({systemPrompt:['base','other extension','Custom chat emojis (use in prose when the vibe fits): :gigachad: (confident win), :wave:']})
  expect(systemPrompt).toEqual(['base','other extension'])
  expect(hook()).toBeUndefined()
 })

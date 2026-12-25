@@ -77,7 +77,7 @@ export function emojiGuidance(pack?:EmojiPack){
   entries.push(':'+name+':'+(hint?' ('+hint+')':''))
   if(entries.length===32)break
  }
- return 'Custom chat emojis (use sparingly in prose when the vibe fits): '+entries.join(', ')
+ return 'Custom chat emojis (use in prose when the vibe fits): '+entries.join(', ')
 }
 
 function imageFormat(bytes:Buffer){
