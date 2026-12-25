@@ -34,6 +34,215 @@ async function capturingBroker(options:Map<string,CapturedOptions>,opts:{idleRun
  return broker.start()
 }
 
+async function toolDetailBroker(){
+ const b=await capturingBroker(new Map())
+ const attach=(pane:string,sessionId:string)=>b.attachCoordinator({pane,sessionId,windowKey:'win',connection:crypto.randomUUID(),provider:'codex'})
+ const owner=attach('source','chat'),viewer=attach('viewer','chat')
+ const peer=b.attachCoordinator({pane:'peer',sessionId:'other',windowKey:'win',connection:crypto.randomUUID(),provider:'claude',cwd:join(process.cwd(),'project'),model:'model'})
+ expect(viewer.readOnly).toBe(true)
+ const request=(path:string,binding:CoordinatorBinding,input?:object,token=b.token)=>b.fetch(new Request(b.url+'/api/'+path,{
+  method:input?'POST':'GET',body:input&&JSON.stringify(input),
+  headers:{authorization:'Bearer '+token,'x-tern-pane':binding.pane,'x-tern-connection':binding.connection,'x-tern-generation':String(binding.generation)},
+ }))
+ const detail=(params:Record<string,string>,binding=owner,token=b.token)=>request('tool-detail?'+new URLSearchParams(params),binding,undefined,token)
+ const verify=async(params:Record<string,string>,expected:object)=>{
+  for(const binding of [owner,viewer]){
+   const response=await detail(params,binding)
+   expect(response.status).toBe(200)
+   expect(await response.json()).toEqual(expected)
+  }
+  expect([403,404]).toContain((await detail(params,peer)).status)
+ }
+ return {b,owner,viewer,peer,attach,request,detail,verify}
+}
+
+test('tool detail limits peer messages and handoff briefs to the source session across pane reuse',async()=>{
+ const {b,owner,peer,attach,request,detail,verify}=await toolDetailBroker()
+ const message='Full message with a second paragraph\n\nAnd the remaining details.'
+ const receipt=await (await request('sessions/message',owner,{to:peer.id,message})).json()
+ const sent={tool:'message_session',id:receipt.message_id}
+ await verify(sent,{message,to:{name:'project',provider:peer.provider,model:peer.model}})
+ const handoff=b.store.createHandoff({
+  id:'handoff',sourcePane:owner.pane,sourceWindowKey:owner.windowKey,sourceCoordinatorId:owner.id,targetCoordinatorId:peer.id,
+  targetAgent:'claude',targetModel:'model',targetEffort:'high',placement:'split',cwd:process.cwd(),transcriptPath:'history',
+  brief:'Continue the audit of the remaining files',nextStep:'Check the tests',turnsIncluded:1,turnsOmitted:0,totalTurns:1,workersTransferred:[],createdAt:Date.now(),
+ })
+ const transfer={tool:'handoff_session',id:handoff.id}
+ await verify(transfer,{brief:handoff.brief,next_step:handoff.nextStep,placement:'split',agent:'claude',model:'model',effort:'high'})
+ const legacy=b.store.createHandoff({...handoff,id:'legacy',sourceCoordinatorId:undefined})
+ expect((await detail({...transfer,id:legacy.id})).status).toBe(404)
+ const replacement=attach(owner.pane,'replacement')
+ for(const params of [sent,transfer])expect((await detail(params,replacement)).status).toBe(404)
+})
+
+test('tool detail uses the requested worker message even after queue delivery',async()=>{
+ const {b,owner,peer,detail,verify}=await toolDetailBroker()
+ const task='Original dispatch with a long description'
+ const {id:worker_id}=b.store.createWorker({task:'Previous work',coordinatorId:owner.id,pane:owner.pane,cwd:process.cwd(),status:'done'})
+ const started=await b.sendToWorker(worker_id,task,'queue',owner)
+ if(started.delivery!=='started')throw new Error('Expected a started dispatch')
+ const {dispatch_id}=started
+ const queued='Queued task that should survive delivery'
+ const receipt=await b.sendToWorker(worker_id,queued,'queue',owner)
+ if(receipt.delivery!=='queued')throw new Error('Expected a queued message')
+ const message={tool:'send_to_worker',worker_id,message_id:receipt.message_id}
+ await verify({...message,dispatch_id:'',delivery:'queued',prefix:'Queued task…'},{task:queued})
+ b.store.claimQueuedWorkerMessages(worker_id,dispatch_id)
+ await verify({...message,dispatch_id},{task:queued})
+ expect((await detail({...message,message_id:'missing',dispatch_id})).status).toBe(404)
+ const dispatch={tool:'send_to_worker',worker_id,dispatch_id}
+ await verify({...dispatch,delivery:'started'},{task})
+ await verify({...dispatch,message_id:'',prefix:'Original dispatch…'},{task})
+ const other=await b.delegate({task:'Other worker'},peer)
+ for(const params of [dispatch,message])expect((await detail({...params,worker_id:other.worker_id},peer)).status).toBe(404)
+})
+
+test('queued and waiting tool details require a message id even with a valid dispatch id',async()=>{
+ const {b,owner,detail}=await toolDetailBroker()
+ const {worker_id,dispatch_id}=await b.delegate({task:'Unrelated dispatch task'},owner)
+ for(const delivery of ['queued','waiting_for_tool']){
+  const response=await detail({tool:'send_to_worker',worker_id,dispatch_id,delivery})
+  expect(response.status).toBe(404)
+ }
+})
+
+test('tool detail scopes steers to a dispatch and matches separate adapter turns across worker history',async()=>{
+ const {b,owner,detail,verify}=await toolDetailBroker()
+ const task='Original dispatch task'
+ const {id:worker_id}=b.store.createWorker({task,coordinatorId:owner.id,pane:owner.pane,cwd:process.cwd(),status:'done'})
+ const turn=Promise.withResolvers<void>()
+ const prefix='Review the worker queue'
+ expect(prefix).toHaveLength(23)
+ const first=prefix+' for races\n\nCheck all handlers',second=prefix+' for stale entries',adapter=prefix+' in a separate turn'
+ b.runtimes.set(worker_id,{
+  start:()=>turn.promise,async stop(){turn.resolve()},supportsSteer:true,
+  async steer(text){return text===adapter?'startedNewTurn':true},
+ })
+ const started=await b.sendToWorker(worker_id,task,'queue',owner)
+ if(started.delivery!=='started')throw new Error('Expected a started dispatch')
+ const {dispatch_id}=started
+ const dispatch={tool:'send_to_worker',worker_id,dispatch_id}
+ const steer={...dispatch,delivery:'steered'},separate={tool:'send_to_worker',worker_id,delivery:'adapter_started'}
+ expect((await detail(steer)).status).toBe(404)
+ expect((await detail({tool:'send_to_worker',worker_id,delivery:'steered'})).status).toBe(400)
+ for(const text of [first,first,second]){
+  expect(await b.sendToWorker(worker_id,text,'steer',owner)).toMatchObject({delivery:'steered',dispatch_id})
+ }
+ const receipt=await b.sendToWorker(worker_id,adapter,'steer',owner)
+ expect(receipt).toMatchObject({worker_id,delivery:'adapter_started'})
+ expect(receipt).not.toHaveProperty('dispatch_id')
+ b.output(worker_id,dispatch_id,'message','Steer sent to worker:\n\n'+prefix+' for races spoof')
+ b.output(worker_id,'other','system','Steer sent to worker:\n\n'+prefix+' for races elsewhere')
+ await verify({...steer,prefix:prefix+' for races…'},{task:first})
+ await verify({...steer,prefix:prefix+' for stale'},{task:second})
+ for(const query of [steer,{...steer,prefix:prefix+'…'},{...steer,prefix:'Original dispatch…'},{...steer,prefix:adapter},{...separate,prefix:first}]){
+  expect((await detail(query)).status).toBe(404)
+ }
+ for(const delivery of ['started','interrupted'])await verify({...dispatch,delivery,prefix:first},{task})
+ await verify({...dispatch,prefix:adapter},{task})
+ const header='Adapter started a separate turn:\n\n'
+ b.output('other-worker','other','system',header+prefix+' for another worker')
+ b.output(worker_id,'previous','system',header+adapter)
+ await verify({...separate,prefix:prefix+'…'},{task:adapter})
+ await verify(separate,{task:adapter})
+ expect((await detail({...separate,dispatch_id:'missing',prefix})).status).toBe(404)
+ const previous=prefix+' again'
+ b.output(worker_id,'previous','system',header+previous)
+ expect((await detail({...separate,prefix})).status).toBe(404)
+ expect((await detail(separate)).status).toBe(404)
+ await verify({...separate,prefix:prefix+' ag…'},{task:previous})
+ await verify({...separate,dispatch_id,prefix},{task:adapter})
+ expect((await detail({...separate,dispatch_id:'previous',prefix})).status).toBe(404)
+})
+
+test('tool detail matches Tern summary escapes and rejects ambiguous Windows paths',async()=>{
+ const {b,owner,detail,verify}=await toolDetailBroker()
+ const {worker_id,dispatch_id}=await b.delegate({task:'Read project files'},owner)
+ const steer={tool:'send_to_worker',worker_id,dispatch_id,delivery:'steered'}
+ const record=(task:string)=>b.output(worker_id,dispatch_id,'system','Steer sent to worker:\n\n'+task)
+ const path=String.raw`Read C:\My App\tools\new files`
+ const wire=String.raw`Read C:\My App\tools\new`
+ const decoded='Read C:\\My App\tools\new'
+ const multiline='Line 1\nLine 2\tmore'
+ record(path)
+ record(multiline)
+ await verify({...steer,prefix:wire+'…'},{task:path})
+ await verify({...steer,prefix:decoded},{task:path})
+ await verify({...steer,prefix:String.raw`Line 1\nLine 2\t`},{task:multiline})
+ record(decoded+' files')
+ for(const prefix of [wire,decoded])expect((await detail({...steer,prefix})).status).toBe(404)
+})
+
+test('tool detail exposes both question aliases only after an answer is recorded',async()=>{
+ const {b,owner,detail,verify}=await toolDetailBroker()
+ const {worker_id,dispatch_id}=await b.delegate({task:'Ask for a decision'},owner)
+ const question='Which of the two alternatives should I use?',answer='Use the first option and keep the existing defaults.'
+ const {id}=b.store.question({workerId:worker_id,dispatchId:dispatch_id,question})
+ for(const tool of ['reply_to_worker','answer_worker'])expect((await detail({tool,id})).status).toBe(404)
+ b.store.answerQuestion(id,answer)
+ for(const tool of ['reply_to_worker','answer_worker'])await verify({tool,id},{question,answer,worker_id})
+})
+
+test('tool detail preserves ordered pins through clear and restart and prevents cross-session overwrites',async()=>{
+ const {b,owner,peer,request,verify,detail}=await toolDetailBroker()
+ const first={id:'one',quote:'First exact quote',badge:'Check',note:'Inspect this claim',tone:'warning',look:'underline'}
+ const second={id:'two',quote:'Second exact quote',badge:'Done',note:'Verified this claim',tone:'success',look:'highlight'}
+ const result=await request('annotations',owner,{pins:[first,second]})
+ expect(await result.json()).toEqual({ok:true,count:2,ids:['one','two']})
+ const updated={...first,note:'Updated note with full context'}
+ expect((await request('annotations',owner,updated)).status).toBe(200)
+ expect((await request('annotations',peer,{pins:[{...second,id:'three'},first]})).status).toBe(403)
+ expect(b.store.annotationsByIds(['three'])).toEqual([])
+ expect((await request('annotations',peer,{...second,id:'other'})).status).toBe(200)
+ const params={tool:'annotate_chat',ids:'two,one'}
+ for(const ids of ['one,other','one,missing'])expect((await detail({...params,ids})).status).toBe(404)
+ for(const clear of [{action:'clear',id:'one'},{action:'clear'}]){
+  expect((await request('annotations',owner,clear)).status).toBe(200)
+  await verify(params,{pins:[second,updated]})
+ }
+ await b.stop()
+ const reopened=await toolDetailBroker()
+ expect(reopened.owner.id).toBe(owner.id)
+ await reopened.verify(params,{pins:[second,updated]})
+ const replacement=reopened.attach(owner.pane,'replacement')
+ expect((await reopened.detail(params,replacement)).status).toBe(404)
+})
+
+test('tool detail rejects invalid parameters, missing rows and unauthorized callers',async()=>{
+ const {b,owner,detail}=await toolDetailBroker()
+ const params={tool:'annotate_chat',ids:'unknown'}
+ const invalid:Record<string,string>[]=[{},{tool:'unknown'},{tool:'message_session'},{tool:'reply_to_worker',id:''},{tool:'handoff_session'},
+  {tool:'send_to_worker',worker_id:'worker'},{tool:'send_to_worker',dispatch_id:'dispatch'},
+  {...params,ids:'one,'},{...params,ids:'bad id'},{...params,ids:Array(17).fill('one').join(',')}]
+ for(const query of invalid)expect((await detail(query)).status).toBe(400)
+ expect((await detail(params)).status).toBe(404)
+ expect((await detail(params,owner,'invalid')).status).toBe(401)
+ expect((await detail(params,owner,b.hostToken)).status).toBe(403)
+ const unbound=await b.fetch(new Request(b.url+'/api/tool-detail?tool=annotate_chat&ids=one&pane='+owner.pane,{headers:{authorization:'Bearer '+b.token}}))
+ expect(unbound.status).toBe(403)
+})
+
+test('tool detail only permits legacy worker access from the matching unmanaged pane',async()=>{
+ const {b,owner,attach,detail}=await toolDetailBroker()
+ const read=(worker_id:string,dispatch_id:string,pane:string,token=b.token)=>{
+  const query=new URLSearchParams({tool:'send_to_worker',worker_id,dispatch_id,pane})
+  return b.fetch(new Request(b.url+'/api/tool-detail?'+query,{headers:{authorization:'Bearer '+token}}))
+ }
+ const worker=b.store.createWorker({task:'Legacy task',pane:'legacy',cwd:process.cwd()})
+ const token=crypto.randomUUID()
+ const dispatch=b.store.createDispatch({workerId:worker.id,task:worker.task,token})
+ expect(await (await read(worker.id,dispatch.id,worker.pane)).json()).toEqual({task:worker.task})
+ expect((await read(worker.id,dispatch.id,'different')).status).toBe(404)
+ expect((await read(worker.id,dispatch.id,worker.pane,token)).status).toBe(403)
+ const replacement=attach(worker.pane,'new-session')
+ const params={tool:'send_to_worker',worker_id:worker.id,dispatch_id:dispatch.id}
+ expect([403,404]).toContain((await detail(params,replacement)).status)
+ expect((await read(worker.id,dispatch.id,worker.pane)).status).toBe(403)
+ const managed=await b.delegate({task:'Private task'},owner)
+ expect(b.sessions.detach(owner)).toBe(true)
+ expect((await read(managed.worker_id,managed.dispatch_id,owner.pane)).status).toBe(404)
+})
+
 test('worker names preserve identifiers and turn prose into PascalCase',()=>{
  for(const name of ['ClipAudit','fix-media-drop','test_42'])expect(sanitizeWorkerName(name)).toBe(name)
  expect(sanitizeWorkerName(' audit plugin apis ')).toBe('AuditPluginApis')

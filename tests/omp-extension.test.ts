@@ -8,6 +8,7 @@ import {Broker} from '../src/broker'
 import {install,uninstall} from '../src/cli'
 import {toolsFor} from '../src/mcp-server'
 import {TraySession} from '../src/tray-session'
+import {apc,TspProxy} from '../src/tsp-proxy'
 
 const directories:string[]=[]
 const brokers:Broker[]=[]
@@ -215,6 +216,10 @@ test('native tools, receipts, wake acknowledgement, and widget work with a live 
  env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'native-pane',TERN_WINDOW_PANE:'unused-pane',TERN_WINDOW_KEY:'native-window',TERN_ORCH_TSP_WRAPPED:undefined})
  const mock=mockPi(dir)
  expect(mock.tools.size).toBe(12)
+ for(const tool of mock.tools.values()){
+  expect(tool.renderCall).toBeFunction()
+  expect(tool.renderResult).toBeFunction()
+ }
  expect([...mock.tools.keys()]).toEqual(toolsFor('coordinator').map(tool=>tool.name))
  expect([...mock.tools.values()].every(tool=>tool.loadMode==='essential')).toBe(true)
  mock.start()
@@ -324,6 +329,7 @@ for(const [tool,call,result] of [
  expect(compactLine(reply.renderCall({worker_id:'w_unknown',question_id:'q_unknown'}))).toBe(call+' w_unknown')
  const pending=broker.askCoordinator(worker_id,dispatch_id,'Which option?',undefined,'question')
  const question_id=await eventually(()=>mock.messages[0]?.message.details.wake.questionId)
+ expect(compactLine(mock.renderers.get('tern-orch-receipt')!(mock.messages[0].message))).toMatch(/^\? Review asked · codex · \ds · 0 tools — Which option\?$/)
  expect(compactLine(reply.renderCall({question_id,answer}))).toBe(call+' Review · Use the default')
  const confirmation=await mock.call(tool,{question_id,answer})
  expect(await pending).toBe(answer)
@@ -366,6 +372,132 @@ test('stop_worker keeps stop and close distinct even when the broker returns onl
  expect(compactLine(stop.renderResult(stopped))).toBe('Review · stopped')
  expect(compactLine(stop.renderResult({details:{worker_id,close:true,status:'stopped'}}))).toBe('Review · stopped')
  expect(compactLine(stop.renderResult({details:{ok:false}}))).toBe('Worker · failed')
+})
+
+for(const wrapped of [false,true])test((wrapped?'wrapped':'native')+' coordinator renderers keep broker JSON intact through execution and replay',async()=>{
+ const {broker,dir}=await setup()
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'preview',TERN_ORCH_TSP_WRAPPED:wrapped?'1':undefined})
+ const mock=mockPi(dir)
+ const model='openai/gpt-6-3-astra-xhigh'
+ const cases=[
+  {
+   name:'message_session',label:'Message session',args:{to:'Project',message:'Check\n  the result',reply_to:'msg_abc'},
+   details:{ok:true,to:{name:'Project',model},message_id:'msg_def',thread_id:'thr_a',hop:2,max_hops:6,next:'instructions'},
+   call:'Replied to Project · Check the result',result:'Replied to Project · GPT-6.3 Astra · queued',
+  },
+  {
+   name:'handoff_session',label:'Hand off',args:{agent:'codex',model,placement:'split',brief:'Continue\nreview'},
+   details:{handoff_id:'h_abc',agent:'codex',model,placement:'split',turns_included:7,total_turns:12,workers_transferred:['w_a','w_b']},
+   call:'Hand off ⇄ GPT-6.3 Astra · split · Continue review',result:'Hand off ⇄ GPT-6.3 Astra · 7 turns · 2 workers · split',
+  },
+  {
+   name:'read_handoff',label:'Read handoff',args:{handoff_id:'h_abc',offset:120},
+   details:{handoff_id:'h_abc',text:'private transcript',total_chars:5400,has_more:true,next_offset:138},
+   call:'Read handoff h_abc · offset 120',result:'Read handoff h_abc · 5400 chars · more available',
+  },
+  {
+   name:'list_agents',label:'List agents',args:{agent:'codex',refresh:true},
+   details:{available_agents:[{name:'Codex',ready:true,models:[{id:model}]},{id:'omp',ready:true},{name:'Unavailable',ready:false}],
+    sessions:[{name:'Project'},{name:'Notes'}],workers:[{name:'Review'}]},
+   call:'List agents · codex · refresh',result:'List agents · 2 ready · 2 peer sessions · Codex, omp',
+  },
+  {
+   name:'render_widget',label:'Render widget',args:{kind:'chart',title:'Results',summary:'Latest\n totals',placement:'side',spec:'{"kind":"bars"}'},
+   details:{ok:true,kind:'chart',title:'Results',placement:'side',widget_id:'a_123456789abcdef0'},
+   call:'Render chart · Results · Latest totals',result:'Render chart · Results · side'+(wrapped?' · widget_id=a_123456789abcdef0':''),
+  },
+  {
+   name:'annotate_chat',label:'Annotate chat',args:{pins:[{badge:'Risk',quote:'Quoted text',note:'Details'},{badge:'Fix',quote:'Text',note:'Note'}]},
+   details:{ok:true,count:2,ids:['a','b']},
+   call:'Annotate chat · 2 pins · Risk, Fix',result:'Annotate chat · 2 pins',
+  },
+ ]
+ for(const {name,label,args,details,call,result} of cases){
+  broker.fetch=async()=>Response.json(details)
+  const tool=mock.tools.get(name)
+  expect(compactLine(tool.renderCall(args))).toBe(call)
+  const response=await mock.call(name,args)
+  expect(compactLine(tool.renderResult(response))).toBe(result)
+  expect(compactLine(tool.renderResult({content:response.content}))).toBe(result)
+  expect(response.content).toEqual([{type:'text',text:JSON.stringify(details)}])
+  expect(compactLine(tool.renderResult({details:{ok:false,error:'Access\ndenied'}}))).toBe(label+' · Access denied')
+  expect(compactLine(tool.renderResult({content:[{text:'{"error":"missing"}'}]}))).toBe(label+' · missing')
+  expect(compactLine(tool.renderResult({isError:true,content:[{text:'Unavailable'}]}))).toBe(label+' · Unavailable')
+  expect(compactLine(tool.renderResult({isError:true,details,content:response.content}))).toBe(label+' · failed')
+  expect(compactLine(tool.renderResult({content:[{text:'{"partial"'}]}))).toBe(label+' · failed')
+ }
+})
+
+test('wrapped render_widget replay anchors the saved widget at its omp tool without changing the model JSON',async()=>{
+ const {broker,dir}=await setup()
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'preview',TERN_ORCH_TSP_WRAPPED:'1'})
+ const wrapped=mockPi(dir)
+ const title='Notes'.repeat(30)
+ const response=await wrapped.call('render_widget',{kind:'doc',title,placement:'inline',spec:'{"text":"Review"}'})
+ const id=response.details.widget_id
+ const summary='Render doc · '+title.slice(0,79)+'…'
+ const replay={content:response.content}
+ const lines=wrapped.tools.get('render_widget').renderResult(replay).render(140)
+ expect(lines).toEqual([summary+' · widget_id='+id])
+ env({TERN_ORCH_TSP_WRAPPED:undefined})
+ expect(compactLine(mockPi(dir).tools.get('render_widget').renderResult(replay))).toBe(summary)
+ expect(response.content).toEqual([{type:'text',text:JSON.stringify({ok:true,widget_id:id,kind:'doc',title,placement:'inline'})}])
+
+ const ops:unknown[][]=[]
+ const proxy=new TspProxy({workers:()=>[],action(){}},frame=>{
+  if(frame.startsWith('\x1b_tsp;f;'))ops.push(...JSON.parse(frame.slice(8,-2)).ops)
+ })
+ proxy.output(Buffer.from(apc('o',{id:'omp-1',role:'omp.session'})))
+ proxy.output(Buffer.from(apc('f',{sf:'omp-1',s:1,ops:[['add','main','omp-1',null,{id:'main',k:'col',c:[
+  {id:'tool',k:'tool',p:{name:'render_widget',role:'omp.tool.render_widget'},c:[{id:'result',k:'rows',p:{lines}}]},
+  {id:'reply',k:'md',p:{text:'After widget'}},
+ ]}]]})))
+ proxy.setWidgets([broker.store.getWidget(id)!])
+ expect(ops.map(op=>op.slice(0,4))).toContainEqual(['add','orch.widget.'+id,'main','reply'])
+})
+
+test('list_agents skips malformed catalog and session entries in saved results',async()=>{
+ const {dir}=await setup()
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'preview'})
+ const tool=mockPi(dir).tools.get('list_agents')
+ const replay=(details:object)=>compactLine(tool.renderResult({content:[{type:'text',text:JSON.stringify(details)}]}))
+ expect(replay({available_agents:{ready:true},sessions:'invalid'})).toBe('List agents · 0 ready')
+ expect(replay({available_agents:'partial',sessions:{length:4}})).toBe('List agents · 0 ready')
+ expect(replay({available_agents:[null,false,42,'invalid',{}, {ready:true,name:'Codex'}],
+  sessions:[null,'invalid',{name:'Project'}]})).toBe('List agents · 1 ready · 1 peer session · Codex')
+ expect(replay({available_agents:null,sessions:null})).toBe('List agents · 0 ready')
+})
+
+test('compact coordinator previews handle defaults and avoid showing IDs, instructions and inline placement',async()=>{
+ const {dir}=await setup()
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'preview'})
+ const {tools}=mockPi(dir)
+ const call=(name:string,args:object)=>compactLine(tools.get(name).renderCall(args))
+ const result=(name:string,details:object)=>compactLine(tools.get(name).renderResult({details}))
+ expect(call('message_session',{to:'Project',message:'x'.repeat(200)})).toBe('Sent to Project · '+'x'.repeat(79)+'…')
+ expect(call('message_session',{reply_to:'msg_abc',message:'Ready'})).toBe('Replied to peer · Ready')
+ expect(result('message_session',{to:{name:'Project'},hop:1,max_hops:6})).toBe('Sent to Project · queued')
+ expect(result('message_session',{reply_to:'msg_abc',to:{name:'Notes',model:'anthropic/claude-opus-5-5-medium'}})).toBe('Replied to Notes · Claude Opus 5.5 · queued')
+ expect(call('handoff_session',{agent:'omp',next_step:'Test'})).toBe('Hand off ⇄ omp · tab · Test')
+ expect(result('handoff_session',{target_agent:'omp',total_turns:1,workers_transferred:[]})).toBe('Hand off ⇄ omp · 1 turn · tab')
+ expect(result('handoff_session',{agent:'codex',turns_included:0,workers_transferred:['w_abc']})).toBe('Hand off ⇄ codex · 0 turns · 1 worker · tab')
+ expect(call('read_handoff',{handoff_id:'h_a',offset:0})).toBe('Read handoff h_a')
+ expect(result('read_handoff',{handoff_id:'h_a',total_chars:0})).toBe('Read handoff h_a · 0 chars')
+ expect(call('list_agents',{})).toBe('List agents')
+ expect(result('list_agents',{available_agents:[],sessions:[]})).toBe('List agents · 0 ready')
+ expect(result('list_agents',{available_agents:[{ready:true,name:'Codex'}],sessions:[{}]})).toBe('List agents · 1 ready · 1 peer session · Codex')
+ expect(call('render_widget',{kind:'html',title:'Demo',html:'<p>Content</p>',placement:'inline'})).toBe('Render html · Demo')
+ for(const placement of [undefined,'inline','auto','side']){
+  expect(result('render_widget',{kind:'doc',title:'Notes',placement,inline:placement==='side'})).toBe('Render doc · Notes')
+ }
+ expect(call('annotate_chat',{badge:'Check',quote:'Private',note:'Private'})).toBe('Annotate chat · 1 pin · Check')
+ expect(call('annotate_chat',{})).toBe('Annotate chat')
+ expect(call('annotate_chat',{pins:[{badge:'Risk'},null]})).toBe('Annotate chat · 2 pins · Risk')
+ expect(result('annotate_chat',{count:2,badges:['Risk','Fix']})).toBe('Annotate chat · 2 pins · Risk, Fix')
+ expect(call('annotate_chat',{action:'clear'})).toBe('Clear annotations · all')
+ expect(call('annotate_chat',{action:'clear',id:'pin_abc'})).toBe('Clear annotations · 1 pin')
+ expect(result('annotate_chat',{ok:true,cleared:'all'})).toBe('Clear annotations · all')
+ expect(result('annotate_chat',{ok:true,cleared:'pin_abc'})).toBe('Clear annotations · 1 pin')
 })
 
 test('annotate_chat adds and clears pins for the active omp session',async()=>{
@@ -717,12 +849,32 @@ test('narrow wrapped omp receipts preserve full peer and worker text while stand
   expectWrappedReceipt(peerReceipt.render(width),peer,width)
   expectWrappedReceipt(workerReceipt.render(width),wake,width)
   const line=body.replace(/\s+/g,' ')
-  expect(native({content:peer}).render(width)).toEqual([Array.from(header+' '+line).slice(0,1199).join('')+'…'])
+  expect(native({content:peer}).render(width)).toEqual([Array.from('Project messaged — '+line).slice(0,1199).join('')+'…'])
   expect(native({content:wake}).render(width)).toEqual([Array.from(wake.replace(/\s+/g,' ')).slice(0,139).join('')+'…'])
  }
  for(const footer of [reply,final]){
-  expect(native({content:[header,'Hello',footer].join('\r\n\r\n')}).render(100)).toEqual([header+' Hello'])
+  expect(native({content:[header,'Hello',footer].join('\r\n\r\n')}).render(100)).toEqual(['Project messaged — Hello'])
  }
+ const example='Reply with message_session({ message: "test" }) in this example.'
+ expect(compactLine(native({content:[header,example,reply].join('\n\n')}))).toBe('Project messaged — '+example)
+ const response=header.replace('1/6','6/6').replace('codex)','codex · openai/gpt-5-4, '+dir+')')
+ expect(compactLine(native({content:[response,'Use 1/6 of the budget.',final].join('\n\n')}))).toBe('Project replied · GPT-5.4 — Use 1/6 of the budget.')
+})
+
+test('standalone questions keep the complete question and options with or without worker metadata',async()=>{
+ const {dir}=await setup()
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'pane'})
+ const native=mockPi(dir).renderers.get('tern-orch-receipt')!
+ const question='Should we use '+('the existing plan '.repeat(14))+'or change it?\nOptions: Keep, Change.'
+ const content='Worker w_abc asks: '+question+' Use reply_to_worker("q_123", answer).'
+ const details={wake:{text:content,workerId:'w_abc'},worker:{name:'Review',status:'done',summary:'Prior summary'}}
+ const body=question.replace('\n',' ')
+ expect(compactLine(native({content,details}))).toBe('? Review asked — '+body)
+ expect(compactLine(native({content}))).toBe('? w_abc asked — '+body)
+ expect(compactLine(native({content:'Worker w_abc asks: Use reply_to_worker(example) here?'}))).toBe('? w_abc asked — Use reply_to_worker(example) here?')
+ env({TERN_ORCH_TSP_WRAPPED:'1'})
+ const wrapped=mockPi(dir).renderers.get('tern-orch-receipt')!
+ expectWrappedReceipt(wrapped({content,details}).render(24),content,24)
 })
 
 test('message_session sends and receives peer messages in native omp sessions',async()=>{
@@ -764,7 +916,7 @@ test('message_session sends and receives peer messages in native omp sessions',a
  expect(received.message.content).toContain('Use kShaderV2')
  expect(received.options).toEqual({triggerTurn:true,deliverAs:'followUp'})
  const rendered=mock.renderers.get('tern-orch-receipt')!(received.message,{expanded:false},{}).render(100)
- expect(rendered[0]).toContain('Use kShaderV2')
+ expect(rendered).toEqual(['renodx-pr replied · GPT-5.4 — Use kShaderV2'])
  await eventually(()=>broker.store.pendingWakesForCoordinator(ompBinding.id).length===0)
 })
 

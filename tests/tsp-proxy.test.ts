@@ -1,6 +1,6 @@
 import {test,expect,vi,spyOn} from 'bun:test'
 import {wrappedReceipt} from '../omp-extension/tern-orchestration'
-import {TspProxy,acpArgvAgent,acpChildEnv,apc,createInjectionWriter,createTrayBridge,inlineAgentNode,parseOsc7Path,stripShimsFromPath,tapeNode,trayFrame,trayNode,workerChatBlocks} from '../src/tsp-proxy'
+import {TspProxy,type TspEvents,acpArgvAgent,acpChildEnv,apc,createInjectionWriter,createTrayBridge,inlineAgentNode,parseOsc7Path,stripShimsFromPath,tapeNode,trayFrame,trayNode,workerChatBlocks} from '../src/tsp-proxy'
 import {providerProfile} from '../src/provider-profiles'
 import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
@@ -47,9 +47,9 @@ test.skipIf(process.platform!=='win32')('Windows ACP child resolves the adapter�
 })
 
 const w=(id:string,status:TrayWorkerSnapshot['status']):TrayWorkerSnapshot=>({id,name:id,agent:'codex',status,elapsedMs:19700,toolCount:15,doing:'Grep shader',model:'gpt-5.4',effort:'xhigh',stats:'2%',task:'task',filesModified:[],events:[]})
-function setup(workers=[w('b','running'),w('a','failed')],workerView?:(id:string)=>Promise<WorkerView|undefined>){
+function setup(workers=[w('b','running'),w('a','failed')],workerView?:(id:string)=>Promise<WorkerView|undefined>,toolDetail?:TspEvents['toolDetail']){
  const injected:string[]=[],actions:any[]=[],sent:any[]=[]
- const p=new TspProxy({workers:()=>workers,workerView,action:(a,v)=>actions.push([a,v]),sendWorker:(id,text,mode)=>sent.push([id,text,mode])},s=>{if(s.startsWith('\x1b_tsp;f;'))injected.push(s)})
+ const p=new TspProxy({workers:()=>workers,workerView,toolDetail,action:(a,v)=>actions.push([a,v]),sendWorker:(id,text,mode)=>sent.push([id,text,mode])},s=>{if(s.startsWith('\x1b_tsp;f;'))injected.push(s)})
  return{p,injected,actions,workers,sent}
 }
 const frameOps=(frame:string|Uint8Array)=>JSON.parse(Buffer.from(frame).toString().slice(8,-2)).ops as any[]
@@ -1041,6 +1041,13 @@ test('native omp worker chat keeps edits, paste, undo, send and Escape local and
  expect(Buffer.from(p.input(nativeEdit))).toEqual(nativeEdit)
 })
 
+function toggleRow(p:TspProxy,injected:string[],id:string,sf='acp'){
+ const act=id.startsWith('orch.receipt.')?'orch.receipt.toggle='+id:'orch.row.toggle='+id.slice('orch.row.'.length)
+ const start=injected.length
+ expect(p.input(oscEvent({ev:'action',sf,id:id+'.head',act}))).toHaveLength(0)
+ return injected.slice(start).flatMap(frameOps)
+}
+
 test('native omp retains Fold work and upgrades only delegation tools and marked receipts',()=>{
  const id='w_123'
  const {p,injected,workers}=setup([])
@@ -1070,9 +1077,11 @@ test('native omp retains Fold work and upgrades only delegation tools and marked
  expect(updated).toContainEqual(['set','main/7',{hidden:true}])
  const card=updated.find(op=>op[0]==='add'&&op[1]==='orch.receipt.main/7.0')?.[4]
  expect(card.p).toMatchObject({role:'omp.fleet.receipt',ref:id})
- expect(card.c[0].c[0].p).toMatchObject({role:'orch.avatar',icon:'provider:openai'})
- expect(card.c[1].p.text).toBe('Checked the result.')
- expect(card.c[2].c[0].p.actions.click).toBe('tray.open='+id)
+ expect(card.c[0].c[1].p).toMatchObject({role:'orch.avatar',icon:'provider:openai'})
+ const opened=toggleRow(p,injected,card.id,ompSurface)
+ expect(card.c[1].c[0].p.text).toBe('Review complete. Checked the result.')
+ expect(opened).toContainEqual(['set',card.id+'.detail',{role:'orch.receipt.detail.open'}])
+ expect(card.c[0].c.at(-1).c[0].p.actions.click).toBe('tray.open='+id)
 })
 
 test('native omp keeps delegation cards after their turns when tools move into folds or disappear',()=>{
@@ -1131,32 +1140,20 @@ test('avatar stylesheet follows the first composer frame and is scoped to each A
  output(composer.slice(-1))
  expect(written[2]).toBe(composer)
  expect(written[3]).toStartWith('\x1b_tsp;s;')
- expect(JSON.parse(written[3].slice(8,-2))).toEqual({sf:'acp',name:'orch-avatars',css:
-  '[data-role="orch.agent.wrap"] { align-items: flex-start; gap: 8px; }\n'+
-  '[data-role="orch.agent.wrap"] > .sf-avatar { margin-top: 4px; flex-shrink: 0; }\n'+
-  '[data-role="orch.agent.wrap"] > .sf-agent { flex: 1; min-width: 0; }\n'+
-  '[data-role="orch.agent.wrap"] .sf-agent-g { display: none; }\n'+
-  '.sf-col[data-role="orch.peer"] { gap: 8px; padding: 10px 14px; margin: 4px 0; border-radius: 10px; background: var(--accent-tint); box-shadow: inset 3px 0 0 var(--accent), inset 0 0 0 1px var(--accent-border); }\n'+
-  '.sf-row[data-role="orch.peer.head"] { align-items: center; gap: 8px; min-width: 0; }\n'+
-  '[data-role="orch.peer.head"] > .sf-avatar { flex-shrink: 0; }\n'+
-  '[data-role="orch.peer.name"] { font: 600 13px/18px var(--sans); color: var(--t1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }\n'+
-  '[data-role="orch.peer.verb"] { font: 12.5px/18px var(--sans); color: var(--t3); white-space: nowrap; }\n'+
-  '.sf-row[data-role="orch.peer.meta"] { margin-left: auto; align-items: center; gap: 5px; color: var(--t3); flex-shrink: 0; }\n'+
-  '[data-role="orch.peer.meta.text"] { font: 11.5px/16px var(--sans); color: var(--t3); white-space: nowrap; }\n'+
-  '.sf-icon[data-role="orch.peer.model.icon"] { width: 14px; height: 14px; color: var(--t2); flex-shrink: 0; }\n'+
-  '.sf-icon[data-role="orch.peer.model.icon"] .ico { width: 13px; height: 13px; }\n'+
-  '[data-role="orch.peer.preview"] { font: 13px/19px var(--sans); color: var(--t2); }\n'+
-  '.sf-col[data-role="orch.peer"]:has(> .sf-section:not(.collapsed)) > [data-role="orch.peer.preview"] { display: none; }\n'+
-  '[data-role="orch.avatar"].logo .av-face { background: transparent; border: none; box-shadow: none; padding: 0; }\n'+
-  '[data-role="orch.avatar"].logo .av-face svg, [data-role="orch.avatar"].logo .av-face .ico { width: 100%; height: 100%; }\n'+
-  '[data-role="omp.composer.model"] > .sf-icon[data-role="orch.composer.model.icon"] { color: var(--t1); flex-shrink: 0; }\n'+
-  '[data-role="omp.composer.model"] > .sf-icon[data-role="orch.composer.model.icon"]:first-child { color: var(--t1); }\n'+
-  '[data-role="omp.composer.model"]:has(> .sf-icon[data-role="orch.composer.model.icon"]:not([hidden]):not(.sf-hidden)) > .sf-icon:not([data-role="orch.composer.model.icon"]):not(:last-child) { display: none; }\n'+
-  '[data-role="omp.composer.model"] > :is(.sf-effort, .sf-deco.sf-effort):not(.sf-cut) + .sf-icon[data-role="orch.composer.model.icon"]:not([hidden]):not(.sf-hidden) { display: inline-grid !important; }\n'+
-  '[data-role="omp.welcome"] [data-role="omp.welcome.logo"] { color: var(--t1); }\n'+
-  '[data-role="omp.welcome"] [data-role="omp.welcome.logo"]::after { display: none !important; opacity: 0 !important; }\n'+
-  '[data-role="omp.welcome"] [data-role="omp.welcome.logo"] .sf-img-svg { opacity: 1 !important; }'
- })
+ const style=JSON.parse(written[3].slice(8,-2))
+ expect(style).toMatchObject({sf:'acp',name:'orch-avatars'})
+ for(const selector of ['orch.agent.wrap','orch.avatar','orch.peer','orch.peer.out','orch.composer.model.icon','omp.welcome.logo','orch.row.open'])expect(style.css).toContain(selector)
+ expect(style.css).toContain('inset 3px 0 0 var(--accent)')
+ expect(style.css).toContain('inset 3px 0 0 var(--t3)')
+ expect(style.css).toContain('padding-left: 24px')
+ for(const ink of ['warn','ok','bad'])expect(style.css).toContain('color: var(--'+ink+'-ink)')
+ expect(style.css).toContain('.sf-col > .sf-row[data-role="orch.line"], .sf-col > .sf-row[data-role="orch.line"].sf-act { align-self: stretch; width: 100%; }')
+ expect(style.css).toContain('[data-role="omp.fleet.receipt"]:not(.sf-work-open) > [data-role="orch.receipt.detail"] { display: none; }')
+ expect(style.css).toMatch(/sf-work-open.*orch\.receipt\.detail\.open.*omp\.fleet\.receipt\.line.*display: none/)
+ expect(style.css).toMatch(/sf-agent\.open.*background: transparent; border: none; box-shadow: none/)
+ expect(style.css).toMatch(/sf-work-line.*data-status="asked".*content: "\?"/)
+ expect(style.css).toMatch(/orch\.row\.open.*background: transparent; border: none; box-shadow: none/)
+ expect(style.css).toMatch(/omp\.fleet\.receipt.*::after.*content: none/)
  expect(JSON.parse(written[4].slice(8,-2)).s).toBe(3)
  const styles=()=>written.filter(frame=>frame.startsWith('\x1b_tsp;s;'))
  output(apc('f',{sf:'acp',s:3,ops:[['add','main','acp',null,{id:'main',k:'col'}]]}))
@@ -1496,6 +1493,798 @@ const userPrompt=(id:string,text:string,p:Record<string,string>={role:'omp.user'
   {id:id+'.bubble',k:'card',c:[resultNode(id+'.text',text)]}
  ]
 }]
+function orchestrationTool(id:string,tool:string,args:object,result?:object,legacy=false){
+ const target=legacy?'ServerName="tern-orchestration", ToolName="'+tool+'", Arguments='+JSON.stringify(args):JSON.stringify(args)
+ const title=legacy?'call_mcp_tool':'mcp__tern-orchestration__'+tool
+ return {id,k:'tool',p:{title,target},c:result?[{id:id+'.json',k:'json',p:{value:result}}]:[]}
+}
+function orchestrationView(workers:TrayWorkerSnapshot[]=[],toolDetail?:TspEvents['toolDetail']){
+ const state=setup(workers,undefined,toolDetail),{p,injected}=state,ui=wireTree()
+ let s=0
+ const drain=()=>ui.apply(injected.splice(0).flatMap(frameOps))
+ const send=(...ops:any[])=>{
+  const forwarded=acpOps(p,++s,ops)
+  ui.apply(forwarded)
+  drain()
+  return forwarded
+ }
+ const mount=(...c:any[])=>send(composerMount,['add','main','acp',null,{id:'main',k:'col',c}])
+ const toggle=(id:string)=>{
+  const head=ui.props(id+'.head')
+  const act=id.startsWith('orch.receipt.')?'orch.receipt.toggle='+id:'orch.row.toggle='+id.slice('orch.row.'.length)
+  expect(head?.actions).toEqual({click:act})
+  toggleRow(p,injected,id)
+  drain()
+ }
+ const text=(id:string)=>ui.props(id)?.text
+ return {...state,ui,send,mount,toggle,text,drain}
+}
+
+function abbreviatedTool(id:string,tool:string,target:string,result?:object){
+ const node=orchestrationTool(id,tool,{},result)
+ node.p.target=target
+ return node
+}
+
+test('the tray waits for the matching snapshot before fetching tool details by GET',async()=>{
+ const {p}=setup([])
+ const requests:string[]=[]
+ const bridge=createTrayBridge({pane:'legacy + tray',proxy:()=>p,onWorkers(){},isReadOnly:()=>true,
+  request:(path,body)=>{
+   expect(body).toBeUndefined()
+   requests.push(path)
+   return Promise.resolve(Response.json({task:'A & B continued'}))
+  },
+ })
+ const query={tool:'send_to_worker',worker_id:workerId,dispatch_id:'d_1',prefix:'A & B'} as const
+ const stale=bridge.toolDetail(query)
+ bridge.reset(true)
+ const current=bridge.toolDetail(query)
+ await Promise.resolve()
+ expect(requests).toEqual([])
+ bridge.event({type:'snapshot',workers:[]})
+ expect(await stale).toBeUndefined()
+ expect(await current).toEqual({task:'A & B continued'})
+ expect(requests).toEqual(['/api/tool-detail?tool=send_to_worker&worker_id='+workerId+'&dispatch_id=d_1&prefix=A+%26+B&pane=legacy+%2B+tray'])
+})
+
+test('incoming out and outgoing 0 peer messages use disjoint IDs across the entire mounted tree',()=>{
+ const {mount,ui,text,send}=orchestrationView()
+ const ops=mount(userPrompt('out',peerWake('Incoming'))[4],orchestrationTool('0','message_session',{to:'Other',message:'Outgoing'}))
+ const ids:string[]=[]
+ function visit(node:any){
+  ids.push(node.id)
+  node.c?.forEach(visit)
+ }
+ for(const [op,,,,node] of ops)if(op==='add')visit(node)
+ expect(new Set(ids).size).toBe(ids.length)
+ expect(ui.props('orch.peer.in.out.0')?.role).toBe('orch.peer')
+ expect(ui.props('orch.peer.out.0')?.role).toBe('orch.peer.out')
+ expect(text('orch.peer.in.out.0.body')).toBe('Incoming')
+ expect(text('orch.peer.out.0.body')).toBe('Outgoing')
+ send(['del','0'])
+ expect(ui.props('orch.peer.out.0')).toBeUndefined()
+ expect(text('orch.peer.in.out.0.body')).toBe('Incoming')
+})
+
+for(const [tool,finish] of [['reply_to_worker','status'],['answer_worker','receipt']])test(tool+' waits for '+finish+' before fetching a complete answer',async()=>{
+ const calls:object[]=[]
+ const {p,mount,send,ui,drain,toggle,text}=orchestrationView([],async query=>{
+  calls.push(query)
+  return {answer:'Complete answer with more than 23 characters.'}
+ })
+ const node=abbreviatedTool('reply',tool,'answer="Complete answer with mo…", question_id="q_1"')
+ mount({...node,p:{...node.p,status:'running'}})
+ p.workersUpdated(false)
+ await Promise.resolve()
+ drain()
+ expect(calls).toEqual([])
+ expect(ui.props('orch.row.reply.chev')).toBeUndefined()
+ if(finish==='status')send(['set','reply',{status:'done'}])
+ else send(['add','result','reply',null,{id:'result',k:'json',p:{value:{ok:true}}}])
+ await Promise.resolve()
+ drain()
+ toggle('orch.row.reply')
+ expect(text('orch.row.reply.body')).toBe('Complete answer with more than 23 characters.')
+ send(['set','reply',{status:'done'}])
+ expect(calls).toEqual([{tool,id:'q_1'}])
+})
+
+for(const tool of ['reply_to_worker','answer_worker'])test(tool+' ignores pending JSON and hydrates on confirmation without a tool status update',async()=>{
+ let calls=0
+ const {mount,send,drain,text,toggle}=orchestrationView([],async()=>{
+  calls++
+  return {answer:'Full answer from the broker.'}
+ })
+ const node=orchestrationTool('reply',tool,{question_id:'q_1',answer:'Full…'},{status:'pending'})
+ mount({...node,p:{...node.p,status:'running'}})
+ await Promise.resolve()
+ expect(calls).toBe(0)
+ send(['set','reply.json',{value:{ok:true}}])
+ await Promise.resolve()
+ drain()
+ expect(calls).toBe(1)
+ toggle('orch.row.reply')
+ expect(text('orch.row.reply.body')).toBe('Full answer from the broker.')
+})
+
+test('a failed detail request retries once for a changed receipt and ignores identical payloads',async()=>{
+ let calls=0
+ const {mount,send,drain,text,toggle}=orchestrationView([],async()=>++calls===1?undefined:{answer:'Updated answer.'})
+ mount(orchestrationTool('reply','reply_to_worker',{question_id:'q_1',answer:'Updated…'},{ok:true}))
+ await Promise.resolve()
+ send(['set','reply.json',{value:{ok:true}}])
+ expect(calls).toBe(1)
+ send(['set','reply.json',{value:{ok:true,worker_id:workerId}}])
+ await Promise.resolve()
+ drain()
+ expect(calls).toBe(2)
+ toggle('orch.row.reply')
+ expect(text('orch.row.reply.body')).toBe('Updated answer.')
+})
+
+for(const inFlight of [false,true])test('a pending detail miss retries once on settlement even if the miss is '+(inFlight?'late':'early'),async()=>{
+ const pending=Promise.withResolvers<undefined>()
+ let calls=0
+ const {p,mount,send,drain,toggle,text}=orchestrationView([],()=>++calls===1?pending.promise:Promise.resolve({answer:'Ready now.'}))
+ const node=orchestrationTool('answer','answer_worker',{question_id:'q_2',answer:'Ready…'},{ok:true})
+ mount({...node,p:{...node.p,status:'running'}})
+ expect(calls).toBe(1)
+ if(!inFlight){pending.resolve(undefined);await pending.promise}
+ p.workersUpdated(false)
+ drain()
+ expect(calls).toBe(1)
+ send(['set','answer',{status:'done'}])
+ if(inFlight){pending.resolve(undefined);await pending.promise}
+ await Promise.resolve()
+ drain()
+ toggle('orch.row.answer')
+ expect(text('orch.row.answer.body')).toBe('Ready now.')
+ expect(calls).toBe(2)
+})
+
+test('an early miss retries when the same lookup ID arrives in the receipt',async()=>{
+ let calls=0
+ const {mount,send,drain,text}=orchestrationView([],async()=>++calls===1?undefined:{message:'Full peer message'})
+ const node=orchestrationTool('peer','message_session',{message_id:'msg_1',message:'Full…'})
+ mount({...node,p:{...node.p,status:'running'}})
+ await Promise.resolve()
+ send(['add','result','peer',null,{id:'result',k:'json',p:{value:{ok:true,message_id:'msg_1'}}}])
+ await Promise.resolve()
+ drain()
+ expect(text('orch.peer.out.peer.body')).toBe('Full peer message')
+ expect(calls).toBe(2)
+})
+
+for(const dispatch_id of [undefined,'d_adapter'])test('adapter_started hydrates by prefix '+(dispatch_id?'with':'without')+' a dispatch ID',async()=>{
+ const queries:object[]=[]
+ const prefix='Correct the active turn'
+ const {mount,drain,toggle,text}=orchestrationView([],async query=>{
+  queries.push(query)
+  return {task:prefix+' with the new settings.'}
+ })
+ const receipt={worker_id:workerId,delivery:'adapter_started',...(dispatch_id?{dispatch_id}:{})}
+ mount(abbreviatedTool('adapter','send_to_worker','worker_id="'+workerId+'", task="'+prefix+'…"',receipt))
+ await Promise.resolve()
+ drain()
+ expect(queries).toEqual([{tool:'send_to_worker',...receipt,prefix}])
+ toggle('orch.row.adapter')
+ expect(text('orch.row.adapter.body')).toBe(prefix+' with the new settings.')
+})
+
+test('steer hydration uses a literal Windows path as the full lookup prefix',async()=>{
+ const prefix='Check C:\\temp\\new files'
+ const {mount,drain,toggle,text}=orchestrationView([],async query=>{
+  if(query.tool==='send_to_worker'&&query.prefix===prefix)return {task:prefix+' before merging.'}
+ })
+ const receipt={worker_id:workerId,dispatch_id:'d_1',delivery:'steered'}
+ mount(abbreviatedTool('steer','send_to_worker','task="'+prefix+'…", worker_id="'+workerId+'"',receipt))
+ expect(text('orch.row.steer.preview')).toBe(prefix+'…')
+ await Promise.resolve()
+ drain()
+ toggle('orch.row.steer')
+ expect(text('orch.row.steer.body')).toBe(prefix+' before merging.')
+})
+
+for(const [wire,task] of [
+ ['Read C:\\My App\\tools\\new files','Read C:\\My App\\tools\\new files before merging.'],
+ ['Line 1\\nLine 2','Line 1\nLine 2\nLine 3'],
+ ['Keep \\"quoted\\" text','Keep \\"quoted\\" text as written.'],
+])test('steer hydration sends the exact wire prefix for '+wire,async()=>{
+ const queries:object[]=[]
+ const {mount,drain,toggle,text}=orchestrationView([],async query=>{
+  queries.push(query)
+  if(query.tool==='send_to_worker'&&query.prefix===wire)return {task}
+ })
+ const receipt={worker_id:workerId,dispatch_id:'d_1',delivery:'steered'}
+ mount(abbreviatedTool('steer','send_to_worker','task="'+wire+'…", worker_id="'+workerId+'"',receipt))
+ await Promise.resolve()
+ drain()
+ expect(queries).toEqual([{tool:'send_to_worker',...receipt,prefix:wire}])
+ toggle('orch.row.steer')
+ expect(text('orch.row.steer.body')).toBe(task)
+})
+
+test('structured stop failures keep the native tool and release a previously mounted row',()=>{
+ const {mount,send,ui}=orchestrationView()
+ const failure={ok:false,error:'Termination failed'}
+ mount(orchestrationTool('error','stop_worker',{worker_id:workerId},failure),
+  orchestrationTool('late','stop_worker',{worker_id:workerId},{status:'pending'}))
+ expect(ui.props('error')?.hidden).not.toBe(true)
+ expect(ui.props('orch.row.error')).toBeUndefined()
+ expect(ui.props('late')?.hidden).toBe(true)
+ const ops=send(['set','late.json',{value:failure}])
+ expect(ops).toContainEqual(['del','orch.row.late'])
+ expect(ops).toContainEqual(['set','late',{hidden:false}])
+ expect(ui.props('late.json')?.value).toEqual(failure)
+})
+
+test('ACP stop and coordinator failures preserve the native error node and release existing rows',()=>{
+ const {mount,ui,text,send,p}=orchestrationView()
+ const stop=orchestrationTool('stop','stop_worker',{worker_id:workerId})
+ const reason='The broker could not cancel this worker.'
+ mount(
+  {...stop,p:{...stop.p,status:'error'},c:[{id:'reason',k:'text',p:{role:'omp.tool.error',text:reason}}]},
+  {...orchestrationTool('plain','stop_worker',{worker_id:workerId}),c:[resultNode('plainError',reason)]},
+  orchestrationTool('late','stop_worker',{worker_id:workerId}),
+  orchestrationTool('agents','list_agents',{}),
+  orchestrationTool('peer','message_session',{message:'Check in.'}),
+ )
+ expect(text('reason')).toBe(reason)
+ for(const id of ['stop','plain']){
+  expect(ui.props(id)?.hidden).not.toBe(true)
+  expect(ui.props('orch.row.'+id)).toBeUndefined()
+ }
+ expect(ui.props('late')?.hidden).toBe(true)
+ send(['set','late',{status:'error'}],
+  ['add','detail','agents',null,{id:'detail',k:'code',p:{role:'omp.tool.error',text:'Try again.'}}],
+  ['add','denied','peer',null,{id:'denied',k:'ansi',p:{text:'Permission denied'}}])
+ for(const id of ['late','agents','peer'])expect(ui.props(id)?.hidden).toBe(false)
+ expect(ui.props('orch.row.late')).toBeUndefined()
+ expect(ui.props('orch.row.agents')).toBeUndefined()
+ expect(ui.props('orch.peer.out.peer')).toBeUndefined()
+ expect(p.captureTranscript()[0].tools?.[0]).toMatchObject({state:'err',output:reason})
+})
+
+test('quoted peer footers with another message ID stay in the body before quoted worker wakes',()=>{
+ const {mount,text,ui,p}=orchestrationView()
+ const quoted=peerWake('Quoted example').replaceAll('msg_abc','msg_def')
+ const body='Review this example:\n\n'+quoted+'\n\n---\n\nWorker w_abc failed: example.'
+ const wake=peerWake(body)+'\n\n---\n\nWorker w_def done: Actual report.'
+ mount(userPrompt('batch',wake)[4])
+ expect(text('orch.peer.in.batch.0.body')).toBe(body)
+ expect(text('orch.receipt.batch.1.line')).toBe('Actual report')
+ expect(ui.props('orch.receipt.batch.2')).toBeUndefined()
+ expect(p.captureTranscript()[0].text).toBe(wake)
+})
+
+test('only the actual exchange-limit footer terminates a peer message before a worker wake',()=>{
+ const {mount,text}=orchestrationView()
+ const separator='\n\n---\n\n'
+ const body='The example says do not reply.'+separator+'Worker w_abc failed: example.'
+ const finalPeer=peerWake(body,6).replace(/Reply with message_session.*$/,'Final message in this thread (exchange limit reached); do not reply.')
+ mount(userPrompt('mixed',finalPeer+separator+'Worker w_abc stopped: Real stop.')[4])
+ expect(text('orch.peer.in.mixed.0.body')).toBe(body)
+ expect(text('orch.receipt.mixed.1.line')).toBe('Real stop')
+})
+
+test('peer quotations stay inside their message until its footer across mixed wake batches',()=>{
+ const {mount,ui,text,p}=orchestrationView()
+ const separator='\n\n---\n\n'
+ const body='Quoted report'+separator+'Worker w_abc failed: example.'
+ const next='Another quotation'+separator+'Worker w_abc asks: Ready?'
+ const wake=peerWake(body)+separator+peerWake(next,2)+'\r\n\r\n---\r\n\r\nWorker w_abc done: Real report.'
+ mount(userPrompt('batch',wake)[4],userPrompt('single',peerWake(body))[4])
+ expect(text('orch.peer.in.batch.0.body')).toBe(body)
+ expect(text('orch.peer.in.batch.1.body')).toBe(next)
+ expect(text('orch.receipt.batch.2.line')).toBe('Real report')
+ expect(text('orch.peer.in.single.0.body')).toBe(body)
+ expect(ui.props('orch.receipt.single.1')).toBeUndefined()
+ expect(ui.props('orch.receipt.batch.1')).toBeUndefined()
+ expect(p.captureTranscript()[0].text).toBe(wake)
+})
+
+test('a complete earlier report keeps its body even if a later summary starts with its subject',()=>{
+ const {mount,text,toggle}=orchestrationView([{...w(workerId,'done'),summary:'Review rejected the release.'}])
+ const report='Review. Original task was approved.'
+ mount(userPrompt('history','Worker '+workerId+' done: '+report)[4])
+ toggle('orch.receipt.history.0')
+ expect(text('orch.receipt.history.0.body')).toBe(report)
+})
+
+test('subject-only done wakes cannot inherit a later success unless their summary matches',()=>{
+ const {mount,text,toggle}=orchestrationView([{...w(workerId,'done'),summary:'Later success. More details.'}])
+ const wake=['Earlier','Later success'].map(subject=>'Worker '+workerId+' done: '+subject+'.').join('\n\n---\n\n')
+ mount(userPrompt('batch',wake)[4])
+ toggle('orch.receipt.batch.0')
+ toggle('orch.receipt.batch.1')
+ expect(text('orch.receipt.batch.0.body')).toBe('Earlier.')
+ expect(text('orch.receipt.batch.1.body')).toBe('Later success. More details.')
+})
+
+test('short ACP arguments hydrate once per query and patch all six tools without replacing the original calls',async()=>{
+ const prefix='01234567890123456789012'
+ const short='"'+prefix+'…"'
+ const calls:object[]=[]
+ const message=prefix+' continued\n'+('more text '.repeat(48)).trim()
+ const pins=[{quote:'First quote',badge:'Fix',note:'First note',tone:'error'},{quote:'Second quote',badge:'Read',note:'Second note'}]
+ const {p,mount,send,toggle,drain,text,ui,injected}=orchestrationView([{...w(workerId,'running'),name:'Review'}],async query=>{
+  calls.push(query)
+  switch(query.tool){
+   case 'message_session':return {message,to:{name:'Project',provider:'claude',model:'gpt-5.4'}}
+   case 'send_to_worker':return {task:prefix+' continued task'}
+   case 'answer_worker':case 'reply_to_worker':return {answer:prefix+' continued answer',worker_id:workerId}
+   case 'handoff_session':return {brief:prefix+' continued brief',next_step:'Next action',placement:'split',agent:'codex',model:'gpt-5.4'}
+   case 'annotate_chat':return {pins}
+  }
+ })
+ mount(
+  abbreviatedTool('peer','message_session','message='+short+', to="Project"',{message_id:'msg_1'}),
+  abbreviatedTool('send','send_to_worker','worker_id="'+workerId+'", mode="steer", task='+short),
+  abbreviatedTool('reply','reply_to_worker','question_id="q_1", answer='+short,{ok:true}),
+  abbreviatedTool('answer','answer_worker','question_id="q_2"',{ok:true}),
+  abbreviatedTool('handoff','handoff_session','agent="codex", brief='+short+', …',{handoff_id:'h_1'}),
+  abbreviatedTool('pins','annotate_chat','pins=[2 items]',{ids:['one','two'],count:2}),
+ )
+ expect(text('orch.peer.out.peer.body')).toBe(prefix+'…')
+ expect(ui.props('orch.row.send.chev')).toBeUndefined()
+ expect(ui.props('orch.row.pins.chev')).toBeUndefined()
+ expect(calls).toHaveLength(5)
+ const value={worker_id:workerId,dispatch_id:'d_1',delivery:'steered'}
+ send(['add','result','send',null,{id:'result',k:'json',p:{value}}])
+ expect(calls.at(-1)).toEqual({tool:'send_to_worker',...value,prefix})
+ const transcript=p.captureTranscript()
+ await Promise.resolve()
+ expect(injected.flatMap(frameOps).some(([op,id])=>['add','del'].includes(op)&&['orch.row.send','orch.peer.out.peer','orch.row.pins'].includes(id))).toBe(false)
+ drain()
+ expect(text('orch.peer.out.peer.body')).toBe(message)
+ expect(ui.props('orch.peer.out.peer.more')?.head).toBe('Full message')
+ expect(ui.props('orch.peer.out.peer.av')?.icon).toBe('provider:anthropic')
+ expect(text('orch.peer.out.peer.meta.text')).toBe('GPT-5.4')
+ for(const key of ['send','reply','answer','handoff','pins'])toggle('orch.row.'+key)
+ expect(text('orch.row.send.body')).toBe(prefix+' continued task')
+ for(const key of ['answer','reply']){
+  expect(text('orch.row.'+key+'.body')).toBe(prefix+' continued answer')
+  expect(text('orch.row.'+key+'.target')).toBe('Review')
+ }
+ expect(text('orch.row.handoff.body')).toBe('Brief\n'+prefix+' continued brief\n\nNext step\nNext action')
+ expect(text('orch.row.handoff.meta')).toBe('· split')
+ expect(text('orch.row.handoff.target')).toBe('GPT-5.4')
+ expect(text('orch.row.pins.pin.1.note')).toBe('“Second quote” Second note')
+ expect(text('orch.row.pins.badge')).toBe('1 error')
+ send(['set','result',{value}],['set','pins',{target:'pins=[2 items]'}])
+ p.workersUpdated(false)
+ drain()
+ expect(calls).toHaveLength(6)
+ expect(p.captureTranscript()).toEqual(transcript)
+})
+
+for(const mode of ['absent','offline','failed'])test('truncated single-line previews have no dead toggles when detail is '+mode,async()=>{
+ let calls=0
+ const {p,ui,mount,drain,text,send}=orchestrationView([],mode==='absent'?undefined:async()=>{
+  calls++
+  if(mode==='failed')throw new Error('Unavailable')
+  return undefined
+ })
+ const short='"01234567890123456789012…"'
+ mount(
+  abbreviatedTool('send','send_to_worker','task='+short,{worker_id:workerId,message_id:'m_1'}),
+  abbreviatedTool('reply','reply_to_worker','question_id="q_1", answer='+short,{ok:true}),
+  abbreviatedTool('pins','annotate_chat','pins=[2 items]',{ids:['p1','p2']}),
+  abbreviatedTool('handoff','handoff_session','agent="codex", next_step='+short,{handoff_id:'h_1'}),
+ )
+ await Promise.resolve()
+ send(['set','reply',{target:'question_id="q_1", answer='+short}])
+ p.workersUpdated(false)
+ drain()
+ expect(calls).toBe(mode==='absent'?0:4)
+ expect(text('orch.row.send.preview')).toBe('01234567890123456789012…')
+ expect(text('orch.row.pins.target')).toBe('2 review pins')
+ for(const id of ['send','reply','pins','handoff']){
+  expect(ui.props('orch.row.'+id+'.chev')).toBeUndefined()
+  expect(ui.props('orch.row.'+id+'.head')?.actions).toBeUndefined()
+ }
+})
+
+for(const change of ['gone','del','reset','corrected'])test('late details cannot patch an evicted or replaced tool after '+change,async()=>{
+ const pending=Promise.withResolvers<Record<string,unknown>>()
+ let calls=0
+ const {p,mount,send,drain,text,injected}=orchestrationView([],async()=>++calls===1?pending.promise:{message:'New message'})
+ const tool=abbreviatedTool('call','message_session','message="Old…"',{message_id:'msg_1'})
+ mount(tool)
+ if(change==='corrected')send(['set','call.json',{value:{message_id:'msg_2'}}])
+ else{
+  if(change==='reset')p.resetSession()
+  if(change==='gone')p.input(oscEvent({ev:'gone',sf:'acp',ids:['call']}))
+  if(change==='del')send(['del','call'])
+  drain()
+  send(['add','call','main',null,tool])
+ }
+ await Promise.resolve()
+ drain()
+ expect(calls).toBe(2)
+ expect(text('orch.peer.out.call.body')).toBe('New message')
+ pending.resolve({message:'Stale message'})
+ await pending.promise
+ await Promise.resolve()
+ await Promise.resolve()
+ expect(injected.join('')).not.toContain('Stale message')
+ drain()
+ expect(text('orch.peer.out.call.body')).toBe('New message')
+})
+
+test('encoded orchestration IDs isolate dotted keys and literal percent escapes through toggles and eviction',()=>{
+ const {p,ui,mount,toggle,text,drain}=orchestrationView()
+ const keys=['a','a.head','a%2Ehead']
+ const ops=mount(
+  ...keys.map(id=>orchestrationTool(id,'send_to_worker',{worker_id:workerId,task:'Task '+id})),
+  ...keys.map(id=>orchestrationTool('out'+id,'message_session',{message:'Message '+id})),
+  userPrompt('question.a%2E','Worker '+workerId+' asks: Ready?')[4],
+  userPrompt('peer.a',peerWake('Body'))[4],
+ )
+ const ids:string[]=[]
+ function visit(node:any){
+  ids.push(node.id)
+  node.c?.forEach(visit)
+ }
+ for(const [op,,,,node] of ops)if(op==='add')visit(node)
+ expect(new Set(ids).size).toBe(ids.length)
+ for(const [i,key] of ['a','a%2Ehead','a%252Ehead'].entries()){
+  const row='orch.row.'+key
+  toggle(row)
+  expect(text(row+'.body')).toBe('Task '+keys[i])
+  expect(text('orch.peer.out.out'+key+'.body')).toBe('Message '+keys[i])
+ }
+ toggle('orch.receipt.question%2Ea%252E.0')
+ expect(text('orch.receipt.question%2Ea%252E.0.chev')).toBe('▾')
+ expect(text('orch.peer.in.peer%2Ea.0.body')).toBe('Body')
+ p.input(oscEvent({ev:'gone',sf:'acp',ids:['orch.row.a%2Ehead','orch.peer.out.outa%252Ehead']}))
+ drain()
+ expect(ui.props('a.head')?.hidden).toBe(false)
+ expect(ui.props('outa%2Ehead')?.hidden).toBe(false)
+ expect(ui.props('a')?.hidden).toBe(true)
+})
+
+test('native Fold can reveal receipt bodies and options before a standalone toggle without reading a later summary',()=>{
+ const {mount,ui,text,toggle}=orchestrationView([{...w(workerId,'done'),summary:'Later success.'}])
+ const wake=['failed: Error.','stopped: Cancelled.','failed. Lost connection.','done: Earlier. Other details.',
+  'asks: Continue? Options: Yes!, , Maybe?, No.. Use reply_to_worker("q_1", answer).']
+ mount(userPrompt('batch',wake.map(s=>'Worker '+workerId+' '+s).join('\n\n---\n\n'))[4])
+ for(const [i,body] of ['Error.','Cancelled.','Lost connection.','Earlier. Other details.','Continue?'].entries()){
+  const id='orch.receipt.batch.'+i
+  expect(ui.props(id)?.role).toBe('omp.fleet.receipt')
+  expect(ui.props(id+'.detail')?.role).toBe('orch.receipt.detail')
+  expect(ui.props(id+'.detail')?.hidden).toBeUndefined()
+  expect(text(id+'.body')).toBe(body)
+  expect(text(id+'.line')).not.toBe('Later success.')
+  toggle(id)
+  expect(ui.props(id+'.detail')?.role).toBe('orch.receipt.detail.open')
+  expect(text(id+'.body')).toBe(body)
+ }
+ expect(ui.children('orch.receipt.batch.4.options')?.map(text)).toEqual(['Yes!','Maybe?','No.'])
+})
+
+test('Markdown rules inside ACP peer messages and worker reports preserve both wake bodies',()=>{
+ const {mount,text,ui,p}=orchestrationView()
+ const body='First\n\n---\n\nSecond'
+ const wake=peerWake(body)+'\r\n\r\n---\r\n\r\nWorker '+workerId+' failed: '+body
+ mount(userPrompt('note',wake)[4])
+ expect(ui.props('note')?.hidden).toBe(true)
+ expect(text('orch.peer.in.note.0.body')).toBe(body)
+ expect(text('orch.peer.in.note.0.meta.text')).not.toContain('1/6')
+ expect(text('orch.receipt.note.1.body')).toBe(body)
+ expect(p.captureTranscript()[0].text).toBe(wake)
+})
+
+test('utility rows suppress redundant status, zero offsets and open previews while disclosing meaningful detail',()=>{
+ const {mount,ui,text,toggle}=orchestrationView()
+ const summary='Chart summary\nYearly totals'
+ mount(
+  orchestrationTool('read','read_worker',{worker_id:workerId}),
+  orchestrationTool('zero','read_worker',{worker_id:workerId,view:'transcript',offset:0}),
+  orchestrationTool('close','stop_worker',{worker_id:workerId,close:true},{status:'closed'}),
+  orchestrationTool('stop','stop_worker',{worker_id:workerId},{status:'stopped',message:'Active task cancelled'}),
+  orchestrationTool('chart','render_widget',{summary,kind:'chart'}),
+  orchestrationTool('side','render_widget',{placement:'side',summary:'Open report'},{url:'https://example.org/report'}),
+  orchestrationTool('handoff','handoff_session',{agent:'codex',brief:'Go'}),
+ )
+ const get=(key:string)=>text('orch.row.'+key)
+ expect(get('read.meta')).toBe('· summary')
+ expect(get('zero.meta')).toBe('· transcript')
+ expect(get('close.preview')).toBe('Worker process')
+ expect(get('close.badge')).toBe('Closed')
+ expect(get('close.chev')).toBeUndefined()
+ for(const key of ['stop','chart','side','handoff']){
+  toggle('orch.row.'+key)
+  expect(ui.props('orch.row.'+key+'.preview')).toBeUndefined()
+ }
+ expect(get('stop.body')).toBe('Active task cancelled')
+ expect(get('chart.body')).toBe(summary)
+ expect(get('side.body')).toBe('Open report\nhttps://example.org/report')
+ expect(get('handoff.meta')).toBe('· new tab')
+})
+
+for(const json of [true,false])test('correcting list_agents replays existing '+(json?'JSON':'text')+' delegation and widget receipts',()=>{
+ const {p,mount,send,ui}=orchestrationView([{...w(workerId,'done'),name:'Worker'}])
+ const widget=testWidget('a_1122334455667788')
+ const wrapper=(id:string,result:object)=>{
+  const node=orchestrationTool(id,'list_agents',{},result,true)
+  return json?node:{...node,c:[resultNode(id+'.out',JSON.stringify(result))]}
+ }
+ p.setWidgets([widget])
+ mount(wrapper('job',{worker_id:workerId}),wrapper('render',{widget_id:widget.id}))
+ expect(ui.props('orch.agent.wrap.'+workerId)).toBeUndefined()
+ expect(ui.props('orch.widget.'+widget.id)).toBeUndefined()
+ send(...['delegate_task','render_widget'].map((tool,i)=>['set',i?'render':'job',{target:orchestrationTool('x',tool,{},undefined,true).p.target}]))
+ expect(ui.props('orch.agent.wrap.'+workerId)).toBeDefined()
+ expect(ui.props('orch.widget.'+widget.id)).toBeDefined()
+ expect(ui.props('orch.row.job')).toBeUndefined()
+})
+
+for(const legacy of [false,true])test('outgoing peer cards patch late receipts in place and preserve raw transcript '+(legacy?'wrapper':'direct'),()=>{
+ const {p,ui,mount,send,text}=orchestrationView()
+ const message=legacy?'**Check** the chart.\n'+'a'.repeat(421):'Short **message**'
+ const args=legacy?{message,reply_to:'msg_1'}:{message,to:'coord'}
+ const tool=orchestrationTool('msg','message_session',args,undefined,legacy)
+ const id='orch.peer.out.msg'
+ const turn={id:'reply',k:'col',p:{chatPart:'reply'},c:[tool]}
+ mount(userPrompt('user','Send a note')[4],turn)
+ expect(ui.children('reply')).toEqual([id,'msg'])
+ expect(ui.props('msg')?.hidden).toBe(true)
+ expect(ui.props(id)?.role).toBe('orch.peer.out')
+ expect(text(id+'.verb')).toBe(legacy?'Replied to':'Sent to')
+ expect(text(id+'.name')).toBe(legacy?'peer':'coord')
+ expect(ui.props(id+'.meta')).toBeUndefined()
+ expect(text(id+'.body')).toBe(message)
+ if(legacy){
+  expect(ui.props(id+'.more')).toMatchObject({head:'Full message',collapsed:true,collapsible:true})
+  expect(text(id+'.preview')).toStartWith('Check the chart.')
+ }else expect(ui.props(id+'.more')).toBeUndefined()
+ const value={ok:true,to:{name:'PeerProject',provider:'claude',model:'gpt-5.4'},hop:2,max_hops:6,next:'Message queued for the peer session when it is idle.'}
+ const ops=send(['add','result','msg',null,{id:'result',k:'json',p:{value}}])
+ expect(ops.some(([op,key])=>key===id&&(op==='del'||op==='add'))).toBe(false)
+ expect(text(id+'.name')).toBe('PeerProject')
+ expect(ui.props(id+'.av')?.icon).toBe('provider:anthropic')
+ expect(text(id+'.meta.text')).toBe('GPT-5.4 · queued')
+ expect(ui.props(id+'.meta.icon')?.name).toBe('provider:openai')
+ expect(p.captureTranscript()).toEqual([{role:'user',text:'Send a note',tools:undefined},{role:'assistant',text:'',tools:[
+  {label:tool.p.title,target:tool.p.target,state:'ok',output:JSON.stringify(value)},
+ ]}])
+ send(['set','result',{value:{to:{name:'Destination'},delivery:'pending'}}])
+ expect(text(id+'.meta.text')).toBe('queued')
+ expect(ui.children('reply')).toEqual([id,'msg'])
+ send(['del','result'])
+ expect(ui.props(id+'.meta')).toBeUndefined()
+ send(['set','msg',{status:'error'}])
+ expect(ui.props(id)).toBeUndefined()
+ expect(ui.props('msg')?.hidden).toBe(false)
+})
+
+test('peers without models omit the right side and keep the original wake',()=>{
+ const {mount,ui,p}=orchestrationView()
+ const wake=peerWake('Hello').replace(' · gpt-5.4','')
+ mount(userPrompt('peer',wake)[4])
+ expect(ui.children('orch.peer.in.peer.0.head')).toHaveLength(3)
+ expect(ui.props('orch.peer.in.peer.0.meta')).toBeUndefined()
+ expect(p.captureTranscript()[0].text).toBe(wake)
+})
+
+test('worker messages use live avatars, keep full text when toggled and patch streaming delivery',()=>{
+ const {p,workers,ui,mount,send,toggle,text,drain}=orchestrationView()
+ const task='Check this line.\n'+'Full message. '.repeat(20)+'End.'
+ const modes=['steer','steer_after_tool','interrupt','queue']
+ mount(...modes.map((mode,i)=>orchestrationTool('m'+i,'send_to_worker',{mode,worker_id:workerId,task},i?{worker_id:workerId,delivery:i===2?'interrupted':'queued'}:undefined,i===1)),
+  orchestrationTool('reply','reply_to_worker',{worker_id:workerId,answer:task},{ok:true}),
+  orchestrationTool('answer','answer_worker',{worker_id:workerId,answer:task},{ok:true}))
+ const ids=['m0','m1','m2','m3','reply','answer'].map(key=>'orch.row.'+key)
+ expect(ids.map(id=>text(id+'.verb'))).toEqual(['Steer →','Steer after tool →','Interrupt →','Send →','Reply ↩','Answer ↩'])
+ expect(ids.map(id=>text(id+'.badge'))).toEqual([undefined,'Queued','Interrupted','Queued','Replied','Answered'])
+ expect(ui.props(ids[2]+'.badge')?.tone).toBe('warning')
+ send(['add','out','m0',null,resultNode('out','{"worker_id":"'+workerId+'","delivery":"steer')])
+ expect(ui.props(ids[0]+'.badge')).toBeUndefined()
+ send(['text','out','append','ed"}'])
+ expect(ui.props(ids[0]+'.badge')).toMatchObject({text:'Steered',tone:'success'})
+ workers.push({...w(workerId,'running'),name:'Navigator',agent:'claude'})
+ p.workersUpdated(false)
+ drain()
+ for(const id of ids){
+  expect(ui.props(id+'.av')?.icon).toBe('provider:anthropic')
+  expect(text(id+'.target')).toBe('Navigator')
+  expect(text(id+'.preview')).not.toContain('\n')
+  expect(text(id+'.chev')).toBe('▸')
+  toggle(id)
+  expect(ui.props(id)?.role).toBe('orch.row.open')
+  expect(ui.props(id+'.preview')).toBeUndefined()
+  expect(text(id+'.chev')).toBe('▾')
+  expect(text(id+'.body')).toBe(task)
+  toggle(id)
+  expect(ui.props(id)?.role).toBe('orch.row')
+  expect(ui.props(id+'.body')).toBeUndefined()
+ }
+ expect(p.captureTranscript()[0].tools).toHaveLength(6)
+})
+
+test('all worker wakes disclose the complete report or amber question and option badges',()=>{
+ const {ui,mount,toggle,text,p}=orchestrationView()
+ const summary='First sentence. Second sentence. Third sentence. Last detail.'
+ const question='Which approach?\nChoose one.'
+ const wake=['done','failed','stopped','asks'].map(state=>'Worker '+workerId+' '+state+': '+(state==='asks'
+  ?question+' Options: Fast, Safe. Use reply_to_worker("q_1", answer).'
+  :'Checked. '+summary+' Only call read_worker("'+workerId+'") if needed.')).join('\n\n---\n\n')
+ mount(userPrompt('wake',wake)[4])
+ for(const [i,verb] of ['finished','failed','stopped','asked'].entries()){
+  const id='orch.receipt.wake.'+i
+  expect(text(id+'.verb')).toBe(verb)
+  expect(text(id+'.glyph')).toBe(['✓','▲','■','?'][i])
+  expect(ui.props(id+'.detail')?.role).toBe('orch.receipt.detail')
+  expect(text(id+'.body')).toContain(i===3?question:summary)
+  toggle(id)
+  expect(text(id+'.chev')).toBe('▾')
+  expect(ui.props(id+'.detail')?.role).toBe('orch.receipt.detail.open')
+  expect(text(id+'.open')).toBe('Open')
+  if(i===3){
+   expect(ui.props(id)?.status).toBe('asked')
+   expect(ui.props(id+'.glyph')?.tone).toBe('warning')
+   expect(ui.props(id+'.av')?.status).toBeUndefined()
+   expect(text(id+'.body')).toBe(question)
+   expect(ui.children(id+'.options')?.map(text)).toEqual(['Fast','Safe'])
+  }else expect(text(id+'.body')).toContain(summary)
+  toggle(id)
+  expect(text(id+'.chev')).toBe('▸')
+ }
+ expect(p.captureTranscript()[0].text).toBe(wake)
+})
+
+test('built-in providers omit duplicate harness labels and custom providers keep them',()=>{
+ for(const agent of ['codex','openai','omp','claude','custom-adapter']){
+  const node=inlineAgentNode({...w(workerId,'running'),agent,mode:'read-only',queuedCount:2},undefined,false).c![1]
+  expect(node.p?.agent).toBe(agent==='custom-adapter'?agent:undefined)
+  expect(node.p?.badges).toEqual([{text:'read-only'},{text:'2 queued',tone:'info'}])
+ }
+})
+
+test('handoff and utility rows expose structured receipts and borderless details',()=>{
+ const {ui,mount,toggle,text}=orchestrationView([{...w(workerId,'done'),name:'WorkerA'}])
+ const pins=[{quote:'quote A',note:'note A',badge:'A',tone:'warning'},{quote:'quote B',note:'note B',badge:'B',tone:'warning'}]
+ mount(
+  orchestrationTool('handoff','handoff_session',{agent:'codex',model:'gpt-5.4',effort:'high',brief:'Brief here',next_step:'Next here',placement:'split'},{turns_included:14,workers_transferred:['a','b']},true),
+  orchestrationTool('read','read_worker',{worker_id:workerId,view:'transcript',offset:20},{worker_id:workerId,text:'Read\nfull',total_chars:4200}),
+  orchestrationTool('close','stop_worker',{worker_id:workerId,close:true},{ok:true}),
+  orchestrationTool('list','list_agents',{agent:'codex'},{available_agents:[{id:'codex',ready:true},{id:'agy',ready:false}],sessions:[{name:'Other'}]}),
+  orchestrationTool('history','read_handoff',{handoff_id:'h_1',offset:32},{text:'History excerpt',total_chars:12400}),
+  orchestrationTool('widget','render_widget',{kind:'chart',title:'Activity',summary:'Recent usage',placement:'inline'}),
+  orchestrationTool('side','render_widget',{kind:'html',title:'Side',placement:'side'}),
+  orchestrationTool('notes','annotate_chat',{pins},{count:2},true),
+  orchestrationTool('clear','annotate_chat',{action:'clear'}),
+ )
+ const get=(key:string)=>text('orch.row.'+key)
+ expect(get('handoff.verb')).toBe('Hand off ⇄')
+ expect(get('handoff.target')).toBe('GPT-5.4')
+ expect(get('handoff.preview')).toBe('Split · Next here')
+ expect(get('handoff.badge')).toBe('14 turns · 2 workers')
+ expect(get('read.target')).toBe('WorkerA')
+ expect(get('read.meta')).toBe('· transcript · offset 20')
+ expect(get('read.badge')).toBe('4.2k chars')
+ expect(get('close.glyph')).toBe('■')
+ expect(get('close.badge')).toBe('Closed')
+ expect(get('list.meta')).toBe('· 1 ready · 1 peer session')
+ expect(get('history.target')).toBe('h_1')
+ expect(get('history.badge')).toBe('12.4k chars')
+ expect(get('widget.verb')).toBe('Render chart')
+ expect(get('widget.preview')).toBe('Recent usage')
+ expect(ui.children('orch.row.widget.head')).toEqual(['orch.row.widget.icon','orch.row.widget.verb','orch.row.widget.target','orch.row.widget.preview'])
+ expect(get('side.badge')).toBe('side')
+ expect(get('notes.target')).toBe('2 review pins')
+ expect(ui.props('orch.row.notes.badge')).toMatchObject({text:'2 warnings',tone:'warning'})
+ expect(get('clear.verb')).toBe('Clear annotations')
+ for(const key of ['handoff','read','list','history','notes']){
+  const id='orch.row.'+key
+  expect(ui.props(id)?.role).toBe('orch.row')
+  toggle(id)
+  expect(ui.props(id)?.role).toBe('orch.row.open')
+  expect(ui.props(id+'.preview')).toBeUndefined()
+ }
+ expect(get('handoff.meta')).toBe('· split')
+ expect(get('handoff.body')).toBe('Brief\nBrief here\n\nNext step\nNext here')
+ expect(get('read.body')).toBe('Read\nfull')
+ expect(ui.props('orch.row.read.open')?.actions).toEqual({click:'tray.open='+workerId})
+ expect(ui.props('orch.row.list.agent.0')).toMatchObject({text:'codex',tone:'success'})
+ expect(ui.props('orch.row.list.peer.0')).toMatchObject({text:'Peer: Other',tone:'accent'})
+ expect(get('history.body')).toBe('History excerpt')
+ expect(get('notes.pin.0.badge')).toBe('A')
+ expect(get('notes.pin.1.note')).toBe('“quote B” note B')
+})
+
+for(const screen of [false,true])test('coordinator rows hide and restore across '+(screen?'native screens':'inline worker chat'),async()=>{
+ const {p,injected,mount,toggle,ui}=orchestrationView([{...w(workerId,'running'),name:'Reviewer'}])
+ if(screen)p.input(Buffer.from(apc('r',{r:'hello',features:['inline','tray','dock'],credits:100})))
+ mount(orchestrationTool('msg','message_session',{to:'Peer',message:'Hello'}),
+  orchestrationTool('send','send_to_worker',{worker_id:workerId,task:'Continue'}),
+  userPrompt('wake','Worker '+workerId+' asks: Proceed?')[4])
+ toggle('orch.row.send')
+ const mainFrames=()=>ui.apply(injected.splice(0).filter(frame=>tspFrameBody(frame).sf==='acp').flatMap(frameOps))
+ await p.openWorkerChat(workerId)
+ mainFrames()
+ const rows=['orch.row.send','orch.peer.out.msg','orch.receipt.wake.0']
+ for(const id of rows)expect(ui.props(id)?.hidden).toBe(true)
+ p.exitWorkerChat()
+ mainFrames()
+ for(const id of rows)expect(ui.props(id)?.hidden).toBe(false)
+ expect(ui.props('orch.row.send')?.role).toBe('orch.row.open')
+ for(const id of ['send','msg','wake'])expect(ui.props(id)?.hidden).toBe(true)
+})
+
+test('eviction releases synthetic rows and a lost result clears delivery without stale remounts',()=>{
+ const {p,ui,mount,drain,text,toggle}=orchestrationView()
+ mount(orchestrationTool('send','send_to_worker',{worker_id:workerId,task:'Check'},{worker_id:workerId,delivery:'steered'}),
+  userPrompt('wake','Worker '+workerId+' asks: What now?')[4])
+ const row='orch.row.send',receipt='orch.receipt.wake.0'
+ toggle(receipt)
+ expect(text(row+'.badge')).toBe('Steered')
+ const evict=(...ids:string[])=>{
+  ui.apply(ids.map(id=>['del',id]))
+  p.input(oscEvent({ev:'gone',sf:'acp',ids}))
+  p.workersUpdated(false)
+  drain()
+ }
+ evict('send.json')
+ expect(ui.props(row+'.badge')).toBeUndefined()
+ evict(row,receipt)
+ expect(ui.props('send')?.hidden).toBe(false)
+ expect(ui.props('wake')?.hidden).toBe(false)
+ expect(ui.props(row)).toBeUndefined()
+ expect(ui.props(receipt)).toBeUndefined()
+ expect(p.captureTranscript().map(turn=>turn.role)).toEqual(['assistant','user'])
+})
+
+test('raw input and late structured results survive transcript capture without changelog samples',()=>{
+ const {mount,p,ui,text,send}=orchestrationView()
+ const rawInput={arguments:{message:'Long message with\nall its contents',to:'Peer'}}
+ const tool={id:'raw',k:'tool',p:{name:'mcp__tern-orchestration__message_session',rawInput},c:[
+  {id:'sample',k:'json',p:{role:'omp.changelog',value:{to:{name:'Example'}}}},
+ ]}
+ mount(tool)
+ expect(text('orch.peer.out.raw.body')).toBe(rawInput.arguments.message)
+ expect(text('orch.peer.out.raw.name')).toBe('Peer')
+ send(['add','live','raw',null,{id:'live',k:'json',p:{value:{to:{name:'Actual'}}}}])
+ expect(ui.props('orch.peer.out.raw.name')?.text).toBe('Actual')
+ expect(p.captureTranscript()[0].tools).toEqual([
+  {label:tool.p.name,target:JSON.stringify(rawInput),state:'ok',output:'{"to":{"name":"Actual"}}'},
+ ])
+})
+
+test('mounted rows follow moves and retire on changelog, del, gone and reset',()=>{
+ const {p,mount,send,ui,drain}=orchestrationView()
+ const msg=orchestrationTool('msg','message_session',{message:'Hi',to:'Peer'})
+ const list=orchestrationTool('list','list_agents',{})
+ const id='orch.peer.out.msg'
+ mount({id:'source',k:'col',p:{role:'omp.assistant'},c:[msg]},list,
+  {id:'news',k:'col',p:{role:'omp.changelog'},c:[orchestrationTool('sample','list_agents',{})]})
+ expect(ui.props('orch.row.sample')).toBeUndefined()
+ send(['move','msg','main','list'])
+ expect(ui.children('main')?.slice(1,3)).toEqual([id,'msg'])
+ send(['move','msg','source',null])
+ expect(ui.children('source')).toEqual([id,'msg'])
+ send(['set','source',{role:'omp.changelog'}])
+ expect(ui.children('source')).toEqual(['msg'])
+ expect(ui.props('msg')?.hidden).toBe(false)
+ send(['set','source',{role:'omp.assistant'}])
+ expect(ui.children('source')).toEqual([id,'msg'])
+ send(['del','msg'])
+ expect(ui.children('source')).toEqual([])
+ p.input(oscEvent({ev:'gone',sf:'acp',ids:['list']}))
+ p.workersUpdated(false)
+ drain()
+ expect(ui.props('orch.row.list')).toBeUndefined()
+ send(['add','msg','main',null,msg])
+ expect(ui.props(id)).toBeDefined()
+ p.resetSession()
+ drain()
+ expect(ui.props(id)).toBeUndefined()
+ expect(ui.props('msg')?.hidden).toBe(false)
+ expect(p.captureTranscript()).toEqual([])
+})
+
 test('ACP worker controls resolve question wakes and late worker snapshots on existing tools',()=>{
  const {p,workers,injected}=setup([])
  const ops=acpOps(p,1,[
@@ -1696,7 +2485,7 @@ test('ACP peer wakes replace the prompt with a provider card and clean Markdown'
  const body='Review **this**.\n\n[Source](src/index.ts)'
  const ops=acpOps(p,1,[userPrompt('peer',peerWake(body))])
  expect(ops).toContainEqual(['set','peer',{hidden:true}])
- const card=ops.find(op=>op[0]==='add'&&op[1]==='orch.peer.peer.0')!
+ const card=ops.find(op=>op[0]==='add'&&op[1]==='orch.peer.in.peer.0')!
  expect(card.slice(2,4)).toEqual(['main','peer'])
  expect(card[4]).toMatchObject({k:'col',p:{role:'orch.peer',gap:'sm',hidden:false},c:[
   {k:'row',p:{role:'orch.peer.head',gap:'sm'},c:[
@@ -1705,7 +2494,7 @@ test('ACP peer wakes replace the prompt with a provider card and clean Markdown'
    {p:{role:'orch.peer.verb',text:'messaged'}},
    {k:'row',p:{role:'orch.peer.meta',gap:'xs'},c:[
     {k:'icon',p:{role:'orch.peer.model.icon',name:'provider:openai'}},
-    {p:{role:'orch.peer.meta.text',text:'GPT-5.4 · 1/6'}},
+    {p:{role:'orch.peer.meta.text',text:'GPT-5.4'}},
    ]},
   ]},
   {k:'md',p:{text:body,cwd:process.cwd()}},
@@ -1717,7 +2506,7 @@ const customReceipt=(lines:string[])=>['add','custom','main',null,{id:'custom',k
 ]}]
 
 for(const kind of ['peer','worker'])test('narrow omp rows preserve the full '+kind+' receipt and turn boundary',()=>{
- const {p}=setup([w(workerId,'done')])
+ const {p,injected}=setup([w(workerId,'done')])
  ompOpen(p)
  const body=['  Review complete.','```ts','  const result = "検証 🧪"','','---','','```','x'.repeat(1300),'End.',''].join('\n')
  const text=kind==='peer'?peerWake(body).replaceAll('msg_abc','msg_0123456789abcdef')
@@ -1725,12 +2514,13 @@ for(const kind of ['peer','worker'])test('narrow omp rows preserve the full '+ki
  const lines=wrappedReceipt(text).render(46)
  const ops=ompOps(p,1,[...ompMount,customReceipt(lines)])
  expect(ops).toContainEqual(['set','custom',{hidden:true}])
- const id=kind==='peer'?'orch.peer.custom.0':'orch.receipt.custom.0'
+ const id=kind==='peer'?'orch.peer.in.custom.0':'orch.receipt.custom.0'
  const card=ops.find(op=>op[0]==='add'&&op[1]===id)![4]
  if(kind==='peer')expect(card.c[2].c[0].p.text).toBe(body)
  else{
   expect(card.p.ref).toBe(workerId)
-  expect(card.c[1].p.text).toBe(body)
+  expect(card.c[1].c[0].p.text).toBe(body)
+  expect(toggleRow(p,injected,id,ompSurface)).toContainEqual(['set',id+'.detail',{role:'orch.receipt.detail.open'}])
  }
  expect(p.captureTranscript()).toMatchObject([{role:'assistant',text}])
  expect(p['ompTurnBoundary']('custom')).toBe(true)
@@ -1764,17 +2554,18 @@ test('invalid, truncated, and non-receipt encoded omp rows leave custom rows unt
 })
 
 test('multiline worker questions quoting read_worker stay intact and legacy peers keep Markdown rules',()=>{
- const {p}=setup([{...w(workerId,'running'),waiting:true}])
+ const {p,injected}=setup([{...w(workerId,'running'),waiting:true}])
  ompOpen(p)
  const question='Should I run Use read_worker("w_other") first?\nSecond line still needed.'
  const ask=`Worker ${workerId} asks: ${question} Use reply_to_worker("q_1", answer).`
  const askOps=ompOps(p,1,[...ompMount,customReceipt(wrappedReceipt(ask).render(46))])
  const askCard=askOps.find(op=>op[0]==='add'&&op[1]==='orch.receipt.custom.0')![4]
- expect(askCard.c[1].p.text).toBe(question)
+ expect(askCard.c[1].c[0].p.text).toBe(question)
+ expect(toggleRow(p,injected,askCard.id,ompSurface)).toContainEqual(['set',askCard.id+'.detail',{role:'orch.receipt.detail.open'}])
  const legacyBody='Section one\n\n---\n\nSection two'
  const legacyText=peerWake(legacyBody,2)
  const legacyOps=ompOps(p,2,[['set','custom.rows',{lines:('[tern-orch-receipt] '+legacyText).split('\n')}]])
- const peerCard=legacyOps.find(op=>op[0]==='add'&&op[1]==='orch.peer.custom.0')![4]
+ const peerCard=legacyOps.find(op=>op[0]==='add'&&op[1]==='orch.peer.in.custom.0')![4]
  expect(peerCard.c[1].p.text).toBe(legacyBody)
 })
 
@@ -1787,11 +2578,11 @@ test('wrapped omp upgrades only marked legacy peer rows and strips the marker fr
  const ops=ompOps(p,1,[...ompMount,userPrompt('human',text),receipt])
  expect(ops).not.toContainEqual(['set','human',{hidden:true}])
  expect(ops).toContainEqual(['set','custom',{hidden:true}])
- const card=ops.find(op=>op[1]==='orch.peer.custom.0')![4]
+ const card=ops.find(op=>op[1]==='orch.peer.in.custom.0')![4]
  expect(card.c[0].c[2].p.text).toBe('replied')
  expect(card.c[0].c[3]).toMatchObject({k:'row',p:{role:'orch.peer.meta',gap:'xs'},c:[
   {k:'icon',p:{role:'orch.peer.model.icon',name:'provider:openai'}},
-  {p:{role:'orch.peer.meta.text',text:'GPT-5.4 · 2/6'}},
+  {p:{role:'orch.peer.meta.text',text:'GPT-5.4'}},
  ]})
  expect(card.c[1].p.text).toBe('First line\n\nSecond line')
  expect(p.captureTranscript().at(-1)).toMatchObject({role:'assistant',text})
@@ -1802,7 +2593,7 @@ for(const body of ['a'.repeat(421),Array(9).fill('line').join('\n'),'## **Long**
  test('long peer messages collapse with a clean single-line preview ('+body.length+' characters)',()=>{
   const {p}=setup()
   const ops=acpOps(p,1,[userPrompt('long',peerWake(body))])
-  const [,preview,full]=ops.find(op=>op[1]==='orch.peer.long.0')![4].c
+  const [,preview,full]=ops.find(op=>op[1]==='orch.peer.in.long.0')![4].c
   const expected=body.length>420?'a'.repeat(139)+'…':body.startsWith('##')?'Long orch.peer notes Body':body.replaceAll('\n',' ')
   expect(preview.p).toEqual({role:'orch.peer.preview',text:expected})
   expect(full).toMatchObject({k:'section',p:{head:'Full message',collapsible:true,collapsed:true},c:[{k:'md',p:{text:body}}]})
@@ -1814,8 +2605,8 @@ test('coalesced worker and peer receipts mount in order only when all blocks are
  const text='Worker '+workerId+' done: Reviewed.\r\n\r\n---\r\n\r\n'+peerWake('Thanks')
  const ops=acpOps(p,1,[composerMount,userPrompt('mix',text)])
  expect(ops).toContainEqual(['set','mix',{hidden:true}])
- const peer=ops.find(op=>op[1]==='orch.peer.mix.1')!
- expect(peer.slice(0,4)).toEqual(['add','orch.peer.mix.1','main','mix'])
+ const peer=ops.find(op=>op[1]==='orch.peer.in.mix.1')!
+ expect(peer.slice(0,4)).toEqual(['add','orch.peer.in.mix.1','main','mix'])
  expect(peer[4].p.role).toBe('orch.peer')
  const worker=ops.find(op=>op[1]==='orch.receipt.mix.0')!
  expect(worker[3]).toBe(peer[1])
@@ -1837,20 +2628,18 @@ test('a coordinator wake becomes a native receipt and Open preserves the hidden 
  const ops=acpOps(p,1,[composerMount,wake])
  expect(ops).toContainEqual(wake)
  expect(ops).toContainEqual(['set','wake',{hidden:true}])
- expect(ops).toContainEqual(['add',receiptId,'main','wake',{
-  id:receiptId,k:'col',p:{role:'omp.fleet.receipt',ref:workerId,status:'done',hidden:false},c:[
-   {id:receiptId+'.head',k:'row',p:{role:'omp.fleet.receipt.head'},c:[
-    {id:receiptId+'.av',k:'avatar',p:{role:'orch.avatar',icon:'provider:openai',text:'BrokerWorkflow',seed:'codex',size:'xs',status:'success',title:'BrokerWorkflow'}},
-    {id:receiptId+'.name',k:'text',p:{role:'omp.fleet.receipt.name',text:'BrokerWorkflow'}},
-    {id:receiptId+'.verb',k:'text',p:{role:'omp.fleet.receipt.verb',text:'finished'}},
-    {id:receiptId+'.meta',k:'text',p:{role:'omp.fleet.receipt.meta',text:'GPT-5.4 · 19.7s · 15 tools'}},
-   ]},
-   {id:receiptId+'.line',k:'text',p:{role:'omp.fleet.receipt.line',text:'Broker reviewed'}},
-   {id:receiptId+'.acts',k:'row',p:{role:'omp.fleet.receipt.acts'},c:[
-    {id:receiptId+'.open',k:'button',p:{text:'Open',actions:{click:'tray.open='+workerId}}}
-   ]},
-  ]
- }])
+ const ui=wireTree()
+ ui.apply(ops)
+ expect(ui.props(receiptId)).toEqual({role:'omp.fleet.receipt',ref:workerId,status:'done',hidden:false})
+ expect(ui.props(receiptId+'.head')).toMatchObject({role:'orch.line',actions:{click:'orch.receipt.toggle='+receiptId}})
+ expect(ui.props(receiptId+'.av')).toMatchObject({icon:'provider:openai',status:'success'})
+ expect(ui.props(receiptId+'.name')).toMatchObject({role:'omp.fleet.receipt.name',text:'BrokerWorkflow'})
+ expect(ui.props(receiptId+'.meta')?.text).toBe('GPT-5.4 · 19.7s · 15 tools')
+ expect(ui.props(receiptId+'.line')?.text).toBe('Broker reviewed')
+ expect(ui.props(receiptId+'.detail')?.role).toBe('orch.receipt.detail')
+ ui.apply(toggleRow(p,injected,receiptId))
+ expect(ui.props(receiptId+'.open')?.actions).toEqual({click:'tray.open='+workerId})
+ expect(ui.props(receiptId+'.body')?.text).toBe('Verified the stream.')
  const showWake=['set','wake',{hidden:false}]
  expect(acpOps(p,2,[showWake])).toEqual([showWake,['set','wake',{hidden:true}]])
  expect(p.input(oscEvent({ev:'action',id:receiptId+'.open',act:'tray.open='+workerId})).length).toBe(0)
@@ -1882,14 +2671,15 @@ test('coalesced wakes mount in order with fallback metadata and stay hidden in t
   {role:'omp.fleet.receipt',ref:workerId,status:'done',hidden:true},
   {role:'omp.fleet.receipt',ref:missing,status:'failed',hidden:true},
   {role:'omp.fleet.receipt',ref:missing,status:'stopped',hidden:true},
-  {role:'omp.fleet.receipt',ref:missing,status:'done',hidden:true}
+  {role:'omp.fleet.receipt',ref:missing,status:'asked',hidden:true}
  ])
- expect(mounts.map(op=>op[4].c[1].p.text)).toEqual([
-  'Reviewed the renderer.','Renderer exited','Cancelled by the coordinator.','Which renderer?'
+ const ui=wireTree()
+ ui.apply(ops)
+ expect(mounts.map(op=>ui.props(op[1]+'.line')?.text)).toEqual([
+  'Saved excerpt.','Renderer exited','Cancelled by the coordinator.','Which renderer?'
  ])
- expect(mounts.slice(1).map(op=>op[4].c[0].c.map((node:any)=>node.p.text))).toEqual([
-  ['▲',missing,'failed'],['■',missing,'stopped'],['✓',missing,'asked']
- ])
+ expect(mounts.map(op=>ui.props(op[1]+'.glyph')?.text)).toEqual(['✓','▲','■','?'])
+ expect(ui.props(base+'3.verb')).toMatchObject({text:'asked',tone:'warning'})
  p.exitWorkerChat()
  const restored=frameOps(injected.at(-1)!)
  for(const mount of mounts)expect(restored).toContainEqual(['set',mount[1],{hidden:false}])
@@ -1907,11 +2697,11 @@ for(const kind of ['append','replace','add','set','spans'])test('wake text arriv
   :['text','wake.text',kind,kind==='append'?text.slice(11):text]
  const ops=acpOps(p,2,[change])
  expect(ops).toContainEqual(['set','wake',{hidden:true}])
- expect(ops.at(-1)?.[4].c[1].p.text).toBe('Review complete')
+ expect(ops.at(-1)?.[4].c[0].c.find((n:any)=>n.id.endsWith('.line')).p.text).toBe('Review complete')
  const second='Worker w_fedcba9876543210 finished dispatch d_2 without report_done. Verified.'
  const coalesced=acpOps(p,3,[['text',kind==='add'?'wake.new':'wake.text','append','\n\n---\n\n'+second]])
  expect(coalesced.filter(op=>op[0]==='add').map(op=>op[1])).toEqual(['orch.receipt.wake.1'])
- expect(coalesced.at(-1)?.[4].c[1].p.text).toBe('Verified.')
+ expect(coalesced.at(-1)?.[4].c[0].c.find((n:any)=>n.id.endsWith('.line')).p.text).toBe('Verified.')
  expect(acpOps(p,4,[['del','wake']])).toEqual([['del','wake'],['del','orch.receipt.wake.0'],['del','orch.receipt.wake.1']])
 })
 
@@ -2218,8 +3008,9 @@ test('delegate subtree becomes a live native agent while ACP retains the origina
  expect(mount[4]).toMatchObject({id:wrap,k:'row',p:{role:'orch.agent.wrap',align:'start',gap:'xs',hidden:false}})
  const [avatar,nativeAgent]=mount[4].c
  expect(avatar).toEqual({id:`${agent}.av`,k:'avatar',p:{role:'orch.avatar',icon:'provider:openai',text:'WorkerRuntime',seed:'codex',size:'sm',status:'pending',title:'WorkerRuntime'}})
- expect(nativeAgent).toMatchObject({id:agent,k:'agent',p:{name:trayNode([worker]).c[0].p.ref,agent:'codex',status:'running',model:'GPT-5.4',thinking:'thinkingXhigh',
-  badges:[{text:'read-only'},{text:'background'}],stats:{tools:15,context:0.08,age:19700},tool:{name:'Grep',intent:'shader'},collapsible:true,collapsed:true,hidden:false}})
+ expect(nativeAgent.p.agent).toBeUndefined()
+ expect(nativeAgent).toMatchObject({id:agent,k:'agent',p:{name:trayNode([worker]).c[0].p.ref,status:'running',model:'GPT-5.4',thinking:'thinkingXhigh',
+  badges:[{text:'read-only'}],stats:{tools:15,context:0.08,age:19700},tool:{name:'Grep',intent:'shader'},collapsible:true,collapsed:true,hidden:false}})
  expect(nativeAgent.p.stats.tokens).toBe(2048)
  expect(nativeAgent.p.task).toStartWith('Review TSP')
  expect(nativeAgent.p.task.length).toBeLessThanOrEqual(120)
@@ -2238,7 +3029,7 @@ test('delegate subtree becomes a live native agent while ACP retains the origina
  expect(settled).toContainEqual(['set',`${agent}.body`,{text:'Reviewed the worker runtime.',role:null}])
  expect(settled).toContainEqual(['set',`${agent}.av`,{status:'success'}])
  Object.assign(worker,{agent:'claude'});p.workersUpdated()
- expect(frameOps(injected.at(-1)!)).toContainEqual(['set',agent,{agent:'claude'}])
+ expect(frameOps(injected.at(-1)!)).not.toContainEqual(['set',agent,{agent:'claude'}])
  expect(frameOps(injected.at(-1)!)).toContainEqual(['set',`${agent}.av`,{icon:'provider:anthropic',seed:'claude'}])
  const turn='main.turn'
  expect(acpOps(p,3,[['add',turn,'main',null,{id:turn,k:'col'}],['move',tool,turn,null]])).toContainEqual(['move',wrap,turn,tool])
@@ -2330,11 +3121,12 @@ for(const late of [false,true])test('a read_worker result cannot delegate before
  const identify=['set','read',{target:'ServerName="tern-orchestration", ToolName="read_worker", worker_id='+workerId}]
  const ops=late?[...acpOps(p,1,[add]),...acpOps(p,2,[identify])]:acpOps(p,1,[add,identify])
  expect(ops).toContainEqual(['set','read',expect.objectContaining({title:'Read worker',target:'InspectorNaming · summary'})])
- expect(ops.some(([op,id,props])=>op==='set'&&id==='read'&&props.hidden)).toBe(false)
+ expect(ops).toContainEqual(['set','read',{hidden:true}])
+ expect(ops).toContainEqual(['add','orch.row.read','main','read',expect.anything()])
  expect([...ops,...injected.flatMap(frameOps)].some(([,id])=>id==='orch.agent.wrap.'+workerId)).toBe(false)
 })
 
-test('a corrected MCP target releases the old delegation anchor and restores the tool',()=>{
+test('a corrected MCP target releases the old delegation anchor and mounts the correct read row',()=>{
  const {p}=setup([w(workerId,'running')])
  const tool={id:'tool',k:'tool',p:{title:'call_mcp_tool'},c:[resultNode('out','worker_id='+workerId)]}
  expect(acpOps(p,1,[['add','tool','main',null,tool]])).toHaveLength(1)
@@ -2343,7 +3135,8 @@ test('a corrected MCP target releases the old delegation anchor and restores the
  expect(initial).toContainEqual(['add','orch.agent.wrap.'+workerId,'main','tool',expect.anything()])
  const corrected=acpOps(p,3,[['set','tool',{target:'ServerName="tern-orchestration", ToolName="read_worker", worker_id='+workerId}]])
  expect(corrected).toContainEqual(['del','orch.agent.wrap.'+workerId])
- expect(corrected).toContainEqual(['set','tool',{hidden:false}])
+ expect(corrected).toContainEqual(['add','orch.row.tool','main','tool',expect.anything()])
+ expect(corrected).toContainEqual(['set','tool',{hidden:true}])
 })
 
 test('a Read result mentioning delegate_task and an unknown worker stays visible',()=>{
@@ -3672,7 +4465,7 @@ test('Code Mode workers mount on main, move to a late delegate anchor, and follo
  p.exitWorkerChat()
  expect(frameOps(injected.at(-1)!)).toContainEqual(['set',wrap,{hidden:false}])
  const anchor=['add',tool,'main',null,delegation(tool,[resultNode(`${tool}.result`,`worker_id: ${workerId}`)])]
- expect(acpOps(p,3,[anchor])).toEqual([anchor,['set',tool,{hidden:true}],['move',wrap,'main',tool]])
+ expect(acpOps(p,3,[anchor]).slice(1)).toEqual([['set',tool,{hidden:true}],['move',wrap,'main',tool]])
  expect(acpOps(p,4,[['del','main']])).toEqual([['del','main']])
  expect(acpOps(p,5,[main]).filter(op=>op[1]===wrap).map(op=>op.slice(0,4))).toEqual([['add',wrap,'main',null]])
 })
@@ -3847,7 +4640,7 @@ test('ACP tool heads split known verbs display-only without changing transcript 
  const props=(id:string)=>forwarded.find(op=>op[1]===id)?.[4].p
  for(const [id,,verb,target,kind] of entries)expect(props(id)).toMatchObject({title:verb,target,targetKind:kind})
  expect(props('split')).toMatchObject({title:'Edit',target:'src/split.ts',targetKind:'path'})
- expect(props('delegate')).toEqual(delegation('delegate').p)
+ expect(props('delegate')).toMatchObject({title:'Delegate task',name:'mcp',meta:['tern-orchestration']})
  for(const [id,title] of prose){
   expect(props(id).title).toBe(title)
   expect(props(id).target).toBeUndefined()
@@ -4553,7 +5346,7 @@ test('worker control previews mentioning other tools leave real delegation and w
   {id:'render',k:'tool',p:{title:'call_mcp_tool',target:'ServerName="tern-orchestration", ToolName="render_widget"'},c:[resultNode('out','widget_id='+widget.id)]},
   resultNode('tail','Done'),
  ]}]])
- expect(ops).not.toContainEqual(['set','send',{hidden:true}])
+ expect(ops).toContainEqual(['set','send',{hidden:true}])
  expect(ops).toContainEqual(['set','delegate',{hidden:true}])
  expect(ops).toContainEqual(['add','orch.agent.wrap.'+workerId,'main','delegate',expect.anything()])
  p.setWidgets([widget])
@@ -4623,6 +5416,19 @@ test('clearing changelog roles binds existing results to enclosing delegation an
  expect(restored).toContainEqual(['set','task',{hidden:true}])
  expect(injected.flatMap(frameOps)).toContainEqual(['add','orch.widget.'+widget.id,'main',null,widgetNode(widget)])
 })
+test('side badge disappears when an inline widget arrives and the widget precedes the next row',()=>{
+ const widget=testWidget('a_1122334455667788',{placement:'side'})
+ const {mount,ui,p,drain}=orchestrationView()
+ mount(orchestrationTool('render','render_widget',{kind:'html',title:widget.title,placement:'side'},{widget_id:widget.id}),
+  orchestrationTool('list','list_agents',{}))
+ expect(ui.props('orch.row.render.badge')?.text).toBe('side')
+ p.mountWidget(widget)
+ drain()
+ expect(ui.props('orch.row.render.badge')).toBeUndefined()
+ expect(ui.children('main')).toEqual(['orch.row.render','render','orch.widget.'+widget.id,'orch.row.list','list'])
+ expect([...ui.nodes.values()].filter(node=>node.props.text==='Open in Browser')).toHaveLength(1)
+})
+
 test('render_widget anchors live and resumed snapshot widgets after their tool calls and skips unanchored history',()=>{
  const anchoredId='a_1111222233334444'
  const staleId='a_9999888877776666'
@@ -4659,7 +5465,11 @@ test('render_widget anchors live and resumed snapshot widgets after their tool c
   ]},
  ]}]])
  live.mountWidget(anchored)
- expect(liveInjected.flatMap(frameOps)).toEqual([
+ const updated=liveInjected.flatMap(frameOps)
+ expect(updated).toContainEqual(['set','orch.row.t1.verb',{text:'Render html'}])
+ expect(updated.find(([,id])=>id==='orch.row.t1.preview')?.[4].p.text).toBe(anchored.summary)
+ expect(updated.find(([,id])=>id==='orch.row.t1.target')?.[4].p.text).toBe(anchored.title)
+ expect(liveInjected.flatMap(frameOps).filter(([,id])=>id.startsWith('orch.widget.'))).toEqual([
   ['add',`orch.widget.${anchoredId}`,'turn1','reply1',widgetNode(anchored)],
  ])
 
@@ -4672,7 +5482,7 @@ test('render_widget anchors live and resumed snapshot widgets after their tool c
   {id:'r1',k:'md',p:{text:'After widget'}},
  ]}]]})))
  omp.setWidgets([stale,anchored])
- expect(ompInjected.flatMap(frameOps)).toEqual([
+ expect(ompInjected.flatMap(frameOps).filter(([,id])=>id.startsWith('orch.widget.'))).toEqual([
   ['add',`orch.widget.${anchoredId}`,'main','r1',widgetNode(anchored)],
  ])
 })
@@ -4745,7 +5555,7 @@ test('removing or rewinding an anchor tool removes its widget cleanly without re
  ]}]])
  p.mountWidget(w1)
  p.mountWidget(w2)
- expect(injected.flatMap(frameOps)).toEqual([
+ expect(injected.flatMap(frameOps).filter(([,id])=>id.startsWith('orch.widget.'))).toEqual([
   ['add',`orch.widget.${id1}`,'main','r1',widgetNode(w1)],
   ['add',`orch.widget.${id2}`,'turn2',null,widgetNode(w2)],
  ])
@@ -5005,14 +5815,16 @@ test('ACP receipts offer Stop and Retry only when the tray allows those actions'
  }
  mount(1,[...providerMount([]),userPrompt('wake',`Worker ${workerId} asks: Ready?\n\n---\n\nWorker ${failed} failed: Test failed.`)])
  const live='orch.receipt.wake.0',retry='orch.receipt.wake.1'
- expect(ui.children(live+'.acts')).toEqual([live+'.open'])
- expect(ui.children(retry+'.acts')).toEqual([retry+'.open'])
+ for(const id of [live,retry])ui.apply(toggleRow(p,injected,id))
+ injected.length=0
+ expect(ui.children(live+'.acts')).toEqual([live+'.open',live+'.chev'])
+ expect(ui.children(retry+'.acts')).toEqual([retry+'.open',retry+'.chev'])
  mount(2,[['set','acp.tray',{readonly:false}]])
  expect(ui.children(live+'.acts')).toContain(live+'.stop')
  expect(ui.children(retry+'.acts')).toContain(retry+'.retry')
  mount(3,[['set','acp.tray',{readonly:true}]])
- expect(ui.children(live+'.acts')).toEqual([live+'.open'])
- expect(ui.children(retry+'.acts')).toEqual([retry+'.open'])
+ expect(ui.children(live+'.acts')).toEqual([live+'.open',live+'.chev'])
+ expect(ui.children(retry+'.acts')).toEqual([retry+'.open',retry+'.chev'])
 })
 
 test('readonly ACP Inspector permits worker inspection but not steering or mutation',()=>{

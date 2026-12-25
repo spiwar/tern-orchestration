@@ -1,8 +1,9 @@
+import {formatModelLabel} from './model-icons'
 import type {ToolEvent} from './types'
 
 type Props=Record<string,any>
 type Node={id:string;k:string;p?:Props;c?:Node[]}
-type Tracked={k:string;parentId:string;children:string[];text:string}
+type Tracked={k:string;parentId:string;children:string[];text:string;value?:unknown;role?:string;status?:string;tone?:string}
 
 const commandToolVerbs=new Set(['bash','ran','run','shell','terminal','execute','exec'])
 const patternToolVerbs=new Set(['grep','glob','rg','find'])
@@ -121,21 +122,36 @@ export function mcpCall(title:string,props:Props={}){
  if(props.name!=='mcp'&&!/[-_]/.test(slash[1]))return
  const target=typeof props.target==='string'?props.target.trim():''
  const args=/^(?:[\w.-]+\s*=|\{)/.test(target)
- if(props.targetKind==='command'&&!(args&&slash[1]==='tern-orchestration'&&workerTools.has(slash[2])))return
+ if(props.targetKind==='command'&&!(args&&slash[1]==='tern-orchestration'&&coordinatorTools.has(slash[2])))return
  if(target&&!args&&(target===title||target.startsWith(title+' ')||accessFor(icon(props.name))==='execute'||shellWrapper(target)||shellHeading(target)))return
  return {server:slash[1],tool:slash[2]}
 }
-function mcpFields(target:string,worker=false){
+function summaryText(value:string,key:string){
+ return value.replace(/(?:(?<!\w)|(?<=\\[nt]))(?:[a-zA-Z]:\\|\\\\|\.{1,2}\\)[^\s"<>|]*|\\[nt"]/g,part=>{
+  if(part==='\\n')return '\n'
+  if(part==='\\t')return '\t'
+  if(part==='\\"'&&key!=='task')return '"'
+  return part
+ })
+}
+function mcpFields(target:string,coordinator=false){
  const values:[string,string][]=[]
  const field=/\s*([\w.-]+)\s*=\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[\w.-]+)\s*(?:,|$)/y
- const wrapped=/\s*(Arguments)\s*=\s*(\{(?:[^"{}]|"(?:[^"\\]|\\.)*")*\})\s*(?:,|$)/y
- const text=/\s*(task|answer)\s*=\s*([\s\S]*?)(?:,(?=\s*[\w.-]+\s*=)|$)/y
+ const wrapped=/\s*([\w.-]+)\s*=\s*(\{.*?\}|\[.*?\])\s*(?:,(?=\s*[\w.-]+\s*=)|$)/sy
+ const text=/\s*(task|answer|message|brief|next_step|summary|title|note|quote|to|badge)\s*=\s*([\s\S]*?)(?:,(?=\s*[\w.-]+\s*=)|$)/y
  for(let at=0;at<target.length;){
   field.lastIndex=wrapped.lastIndex=text.lastIndex=at
-  const match=field.exec(target)??(worker&&(wrapped.exec(target)??text.exec(target)))
+  const match=field.exec(target)??(coordinator&&(wrapped.exec(target)??text.exec(target)))
   if(!match)return
   at+=match[0].length
   const [,key,raw]=match
+  if(coordinator&&raw.startsWith('"')&&raw.endsWith('"')){
+   if(key==='Arguments'){
+    try{values.push([key,JSON.parse(raw)]);continue}catch{}
+   }
+   values.push([key,summaryText(raw.slice(1,-1),key)])
+   continue
+  }
   const value=/^["']/.test(raw)&&raw.endsWith(raw[0])?raw.slice(1,-1).replace(/\\(["'\\])/g,'$1'):raw
   values.push([key,value])
  }
@@ -146,45 +162,141 @@ function mcpTarget(target:string){
 }
 type WorkerResolver=(id:string)=>string|undefined
 const workerTools=new Set(['send_to_worker','reply_to_worker','answer_worker','read_worker','stop_worker'])
+const coordinatorTools=new Set([...workerTools,'delegate_task','message_session','handoff_session','list_agents','read_handoff','render_widget','annotate_chat'])
 function jsonObject(value:unknown):Props|undefined{
  if(typeof value==='string'&&value.trimStart().startsWith('{')){
   try{value=JSON.parse(value)}catch{return}
  }
  if(value&&typeof value==='object'&&!Array.isArray(value))return value
 }
-function workerArgs(target:string){
+function workerArgs(target:unknown){
  const object=jsonObject(target)
  if(object)return object
+ if(typeof target!=='string')return
  const fields=mcpFields(target.replace(/,\s*(?:…|\.\.\.)\s*$/,''),true)
- if(fields)return Object.fromEntries(fields)
+ if(!fields)return
+ const args=Object.fromEntries(fields)
+ if(args.pins?.startsWith('[')){
+  try{args.pins=JSON.parse(args.pins)}catch{}
+ }
+ return args
 }
 type McpCall={server:string;tool:string;wrapper?:Props}
 function toolCall(props:Props):McpCall|undefined{
  const title=typeof props.title==='string'?props.title.trim():''
  const name=String(props.name??'')
- const call=mcpCall(title,props)??mcpCall(name,props)
+ const role=typeof props.role==='string'?props.role.replace(/^omp\.tool\./,''):''
+ const call=mcpCall(title,props)??mcpCall(name,props)??(role.startsWith('mcp__')?mcpCall(role,props):undefined)
  if(call)return call
- if(typeof props.target!=='string'||title!=='call_mcp_tool'&&name!=='call_mcp_tool')return
- const wrapper=workerArgs(props.target)
+ if(![name,title,role].includes('call_mcp_tool')){
+  const tool=[name,role,title].find(key=>coordinatorTools.has(key))
+  if(tool&&!props.command&&props.targetKind!=='path'&&!(props.targetKind==='command'&&accessFor(icon(name))==='execute'))return {server:'tern-orchestration',tool}
+  return
+ }
+ const wrapper={...workerArgs(props.target),...workerArgs(props.rawInput)}
  if(wrapper?.ServerName!=='tern-orchestration'||typeof wrapper.ToolName!=='string')return
  return {server:wrapper.ServerName,tool:wrapper.ToolName,wrapper}
 }
 function isWorkerCall(call?:McpCall){
  return call?.server==='tern-orchestration'&&workerTools.has(call.tool)
 }
+export type CoordinatorCall={tool:string;args:Props;result?:Props;settled?:boolean;failed?:boolean}
+export type ToolDetailQuery=
+ |{tool:'message_session'|'handoff_session'|'reply_to_worker'|'answer_worker';id:string}
+ |{tool:'send_to_worker';worker_id:string;dispatch_id?:string;message_id?:string;delivery?:string;prefix?:string}
+ |{tool:'annotate_chat';ids:string}
+export function incompleteArgument(value:unknown){
+ return typeof value!=='string'||!value.trim()||value.trimEnd().endsWith('…')
+}
+export function toolDetailQuery({tool,args,result,settled,failed}:CoordinatorCall):ToolDetailQuery|undefined{
+ if(failed||result?.ok===false||result?.error)return
+ const field=(key:string)=>{
+  const value=result?.[key]||args[key]
+  return incompleteArgument(value)?'':String(value)
+ }
+ switch(tool){
+  case 'message_session':{
+   const id=field('message_id')
+   if(id&&incompleteArgument(args.message))return {tool,id}
+   break
+  }
+  case 'reply_to_worker':case 'answer_worker':{
+   if(result?.status==='pending'||!settled&&result?.ok!==true&&typeof result?.answer!=='string')return
+   const id=field('question_id')
+   if(id&&incompleteArgument(args.answer))return {tool,id}
+   break
+  }
+  case 'handoff_session':{
+   const id=field('handoff_id')
+   if(id&&(incompleteArgument(args.brief)||incompleteArgument(args.next_step)))return {tool,id}
+   break
+  }
+  case 'send_to_worker':{
+   const worker_id=field('worker_id'),dispatch_id=field('dispatch_id'),message_id=field('message_id'),delivery=field('delivery')
+   if(!worker_id||!incompleteArgument(args.task))return
+   const queued=delivery==='queued'||delivery==='waiting_for_tool'||!delivery&&!!message_id
+   const lookup=queued?message_id:dispatch_id
+   if(!lookup&&delivery!=='adapter_started')return
+   const prefix=typeof args.task==='string'?args.task.trimEnd().replace(/…$/,'').replace(/\n/g,'\\n').replace(/\t/g,'\\t'):''
+   return {tool,worker_id,...(lookup&&(queued?{message_id}:{dispatch_id})),...(delivery&&{delivery}),...(prefix&&{prefix})}
+  }
+  case 'annotate_chat':{
+   const ids=result?.ids??args.ids
+   if(args.action==='clear'||!Array.isArray(ids)||!ids.length||ids.some(incompleteArgument))break
+   const pins=Array.isArray(args.pins)?args.pins:args.quote?[args]:[]
+   if(pins.length!==ids.length||pins.some(pin=>[pin?.quote,pin?.badge,pin?.note].some(incompleteArgument)))return {tool,ids:ids.join(',')}
+  }
+ }
+}
+function coordinatorArgs(call:McpCall,props:Props){
+ const raw=jsonObject(props.rawInput)
+ if(call.wrapper){
+  const {ServerName,ToolName,Arguments,...args}=call.wrapper
+  return {...args,...jsonObject(Arguments)}
+ }
+ return {...workerArgs(props.target),...(jsonObject(raw?.arguments)??raw)}
+}
 export function acpToolIdentity(props:Props){
- const call=props.name||props.title?toolCall(props):undefined
- const delegate=call?call.server==='tern-orchestration'&&call.tool==='delegate_task'
-  :props.name==='delegate_task'||props.role==='omp.tool.delegate_task'||props.title==='delegate_task'
- return {delegate,workerControl:isWorkerCall(call)}
+ const call=toolCall(props)
+ const coordinator=call?.server==='tern-orchestration'&&coordinatorTools.has(call.tool)
+  ?{tool:call.tool,args:coordinatorArgs(call,props)}:undefined
+ return {delegate:coordinator?.tool==='delegate_task',workerControl:isWorkerCall(call),coordinator}
+}
+function coordinatorHeading(tool:string,args:Props,result?:Props){
+ const model=formatModelLabel(result?.model??args.model,result?.effort??args.effort)
+ let title=toolTitles[tool],target:string|undefined
+ switch(tool){
+  case 'message_session':
+   title=args.reply_to?'Replied to':'Sent to'
+   target=[result?.to?.name||args.to||'peer',preview(args.message)].filter(Boolean).join(' · ')
+   break
+  case 'handoff_session':
+   title='Hand off ⇄'
+   target=[model||args.agent||result?.target_agent||result?.agent,(args.placement??result?.placement)==='split'?'Split':'New tab',preview(args.next_step||args.brief)].filter(Boolean).join(' · ')
+   break
+  case 'delegate_task':target=[args.name,model||args.agent,preview(args.task)].filter(Boolean).join(' · ');break
+  case 'list_agents':target=args.agent;break
+  case 'read_handoff':target=[args.handoff_id??result?.handoff_id,'offset '+(args.offset??result?.offset??0)].filter(Boolean).join(' · ');break
+  case 'render_widget':
+   title='Render '+(args.kind||result?.kind||'widget')
+   target=preview(args.title||result?.title||args.summary)
+   break
+  case 'annotate_chat':{
+   const count=Array.isArray(args.pins)?args.pins.length:result?.count??(args.quote?1:0)
+   if(args.action==='clear'||result?.cleared){title='Clear annotations';target=args.id}
+   else if(count)target=count+' review pin'+(count===1?'':'s')
+   break
+  }
+ }
+ return {title,target:typeof target==='string'?target:''}
 }
 function preview(value:unknown){
  if(typeof value!=='string')return
- const line=value.replace(/(?:\\[nrt]|\s)+/g,' ').trim()
+ const line=value.replace(/\s+/g,' ').trim()
  const chars=Array.from(line)
  return chars.length>80?chars.slice(0,79).join('').trimEnd()+'…':line
 }
-function deliveryLabel(result?:Props){
+export function deliveryLabel(result?:Props){
  if(!result)return
  switch(result.delivery){
   case 'started':return 'Started'
@@ -269,17 +381,20 @@ export function normalizeToolProps(source:Props,counts:Counts={added:0,removed:0
  const call=toolCall(props)
  if(typeof props.description==='string'&&props.description.trim())props.intent??=props.description
  let meta=Array.isArray(props.meta)?props.meta:undefined
- if(call&&(!call.wrapper||isWorkerCall(call))){
+ const coordinator=call?.server==='tern-orchestration'&&coordinatorTools.has(call.tool)
+ if(call&&(!call.wrapper||coordinator)){
   props.title=Object.hasOwn(toolTitles,call.tool)?toolTitles[call.tool]:call.tool
   props.name='mcp'
   if(!meta?.includes(call.server)&&call.server!==call.tool)meta=[...(meta??[]),call.server]
-  if(isWorkerCall(call)){
-   const args=call.wrapper?jsonObject(call.wrapper.Arguments)??call.wrapper:workerArgs(target??'')
-   const result=workerResult(receipt,args?.worker_id)
-   if(args&&(target||result))Object.assign(props,workerHeading(call.tool,args,resolve,result))
+  if(coordinator){
+   const args=coordinatorArgs(call,source)
    if(props.targetKind==='command')props.targetKind='text'
-   const delivery=call.tool==='send_to_worker'&&deliveryLabel(result)
-   if(delivery&&!meta?.includes(delivery))meta=[...(meta??[]),delivery]
+   if(isWorkerCall(call)){
+    const result=workerResult(receipt,args.worker_id)
+    if(target||result||source.rawInput)Object.assign(props,workerHeading(call.tool,args,resolve,result))
+    const delivery=call.tool==='send_to_worker'&&deliveryLabel(result)
+    if(delivery&&!meta?.includes(delivery))meta=[...(meta??[]),delivery]
+   }else if(target||receipt||source.rawInput)Object.assign(props,coordinatorHeading(call.tool,args,Array.isArray(receipt)?receipt[0]:receipt))
   }else if(target&&(!props.targetKind||props.targetKind==='text'))props.target=mcpTarget(target)
  }else{
   const verb=title.split(/\s+/,1)[0]
@@ -360,6 +475,7 @@ export function formatWorkerToolRow(event:ToolEvent){
 }
 
 const displayKeys=['title','target','targetKind','name','intent','description','command','access','meta']
+const sourceKeys=[...displayKeys,'role','rawInput']
 type Head={source:Props;display:Props}
 function workerResult(value:unknown,workerId?:string):Props|undefined{
  if(Array.isArray(value)){
@@ -375,24 +491,49 @@ function workerResult(value:unknown,workerId?:string):Props|undefined{
 export class ToolDisplay{
  private heads=new Map<string,Head>()
  private unresolved=new Map<string,{ref:string;name?:string}>()
- private results=new Map<string,Props>()
  private diffs=new Map<string,Counts&{structured:boolean}>()
  constructor(private nodes:ReadonlyMap<string,Tracked>,private resolve?:(id:string)=>string|{fallback:string}|undefined){}
  delete(id:string){
   this.heads.delete(id)
   this.unresolved.delete(id)
-  this.results.delete(id)
   this.diffs.delete(id)
  }
  clear(){
   this.heads.clear()
   this.unresolved.clear()
-  this.results.clear()
   this.diffs.clear()
+ }
+ private toolOutput(id:string){
+  const receipts:Props[]=[]
+  const source=this.nodes.get(id)
+  const status=source?.status??''
+  const settled=['ok','done','completed','success'].includes(status)
+  let failed=source?.tone==='error'||['err','error','failed','cancelled','canceled'].includes(status)
+  const plain:string[]=[]
+  for(const key of source?.children??[]){
+   const child=this.nodes.get(key)
+   if(!child||child.k==='tool'||child.role==='omp.changelog')continue
+   if(child.role==='omp.tool.error'||child.tone==='error'||child.status==='error'){
+    failed=true
+    continue
+   }
+   const value=child.k==='json'?child.value:child.text
+   const result=jsonObject(value)
+   if(result){
+    if(Object.keys(result).length)receipts.push(result)
+   }else if(typeof value==='string'&&value.trim())plain.push(value.trim())
+  }
+  return {receipts:receipts.reverse(),plain,settled,failed}
+ }
+ coordinator(id:string,call:CoordinatorCall):CoordinatorCall{
+  const {receipts,plain,settled,failed}=this.toolOutput(id)
+  const result=receipts.find(value=>!value.worker_id||!call.args.worker_id||value.worker_id===call.args.worker_id)
+  const diagnostic=result?.ok!==true&&plain.some(text=>call.tool==='stop_worker'||/^(?:error\b|failed\b|failure\b|exception\b)|\b(?:denied|not found|unauthorized|forbidden|timed out|failed)\b/i.test(text))
+  return {...call,result,settled,failed:failed||diagnostic}
  }
  private display(id:string,source:Props,counts?:Counts){
   this.unresolved.delete(id)
-  const receipts=this.results.size?this.nodes.get(id)?.children.map(key=>this.results.get(key)).filter((value):value is Props=>!!value):undefined
+  const receipts=acpToolIdentity(source).coordinator?this.toolOutput(id).receipts:undefined
   return normalizeToolProps(source,counts,'acp',ref=>{
    const resolved=this.resolve?.(ref)
    if(typeof resolved==='string'&&resolved!==ref)return resolved
@@ -433,26 +574,13 @@ export class ToolDisplay{
   }
   if(node.k!=='tool')return counts
   const source:Props={}
-  for(const key of displayKeys)if(node.p&&key in node.p)source[key]=node.p[key]
-  if(node.c?.length){
-   const control=isWorkerCall(toolCall(source))
-   for(const child of node.c){
-    if(!control&&child.k!=='json')continue
-    if(this.nodes.has(child.id))this.trackResult(child.id,child.k==='json'?child.p?.value:child.p?.text)
-   }
-  }
+  for(const key of sourceKeys)if(node.p&&key in node.p)source[key]=node.p[key]
   const display=this.display(node.id,source,counts)
   if(this.nodes.has(node.id))this.heads.set(node.id,{source,display})
   if(Object.keys(display).length)node.p={...node.p,...display}
  }
  private normalizeToolSetDisplay(id:string,head:Head,props:Props){
-  for(const key of displayKeys)if(key in props)head.source[key]=props[key]
-  if(('title'in props||'name'in props||'target'in props)&&isWorkerCall(toolCall(head.source))){
-   for(const child of this.nodes.get(id)?.children??[]){
-    const node=this.nodes.get(child)
-    if(node&&node.k!=='json')this.trackResult(child,node.text)
-   }
-  }
+  for(const key of sourceKeys)if(key in props)head.source[key]=props[key]
   const next=this.display(id,head.source,this.counts(id))
   for(const key of displayKeys){
    if(key in props||JSON.stringify(next[key])!==JSON.stringify(head.display[key]))props[key]=next[key]??null
@@ -466,21 +594,10 @@ export class ToolDisplay{
   this.normalizeToolSetDisplay(id,head,patch)
   if(Object.keys(patch).length)ops.push(['set',id,patch])
  }
- private trackResult(id:string,value:unknown){
-  const result=workerResult(value)
-  if(!result)return this.results.delete(id)
-  this.results.set(id,result)
-  return true
- }
- private updateResult(id:string,props:Props|undefined,ops:any[]){
-  const node=this.nodes.get(id)
-  if(!node)return
-  const head=this.heads.get(node.parentId)
-  if(!head)return
-  const control=head.display.name==='mcp'&&isWorkerCall(toolCall(head.source))
-  if(!control&&node.k!=='json')return
-  if(node.k==='json'&&(!props||!('value'in props)))return
-  if(this.trackResult(id,node.k==='json'?props?.value:node.text)&&control)this.refreshHead(node.parentId,ops)
+ private updateResult(id:string,ops:any[]){
+  const parent=this.nodes.get(id)?.parentId
+  const head=parent&&this.heads.get(parent)
+  if(parent&&head&&acpToolIdentity(head.source).coordinator)this.refreshHead(parent,ops)
  }
  private refreshStats(parent:string|undefined,ops:any[]){
   while(parent){
@@ -491,14 +608,14 @@ export class ToolDisplay{
  normalize([op,id,parent,,node]:any[],ops:any[],previousParent?:string){
   if(op==='add'&&node){
    if(this.normalizeAddedToolTree(node))this.refreshStats(parent,ops)
-   else this.updateResult(id,node.p,ops)
+   else this.updateResult(id,ops)
   }else if(op==='del'||op==='move'){
    this.refreshStats(previousParent,ops)
    if(op==='move')this.refreshStats(parent,ops)
   }else if(op==='set'||op==='text'||op==='splice'){
    const head=this.heads.get(id)
-   if(op==='set'&&parent&&head&&displayKeys.some(key=>key in parent))this.normalizeToolSetDisplay(id,head,parent)
-   if(!head)this.updateResult(id,op==='set'?parent:undefined,ops)
+   if(op==='set'&&parent&&head&&sourceKeys.some(key=>key in parent))this.normalizeToolSetDisplay(id,head,parent)
+   if(!head)this.updateResult(id,ops)
    const diff=this.diffs.get(id),tracked=this.nodes.get(id)
    if(!diff||!tracked)return
    const props=op==='set'?parent:{}

@@ -2,11 +2,14 @@ import type {WorkerImage} from './types'
 import {Database} from 'bun:sqlite'
 import {createHash} from 'node:crypto'
 import {boundedOutput,toolDetails} from './worker-output'
+import type {AnnotationInput} from './annotations'
 import type {AgentCatalogEntry,DispatchUsage,DispatchRecord,HandoffRecord,HandoffState,PeerMessageRecord,QueuedWorkerMessage,QuestionRecord,ToolEvent,ToolUpdate,TranscriptEntry,WakeRecord,WidgetRecord,WorkerRecord} from './types'
 import {now,rid} from './types'
 
 export const coordinatorAddressPrefix='@coordinator:'
+const ternSummaryEscape=(s:string)=>s.replace(/\n/g,'\\n').replace(/\t/g,'\\t')
 export type WakeLink={questionId?:string;dispatchId?:string}
+type AnnotationRow=Required<AnnotationInput>&{coordinatorId:string;pane:string;createdAt:number}
 export type WakeRow=WakeRecord&{questionId?:string|null;dispatchId?:string|null}
 export type LiveBinding={coordinatorId:string;pane:string;windowKey:string;connection:string;generation:number;readOnly:0|1|2}
 export type ConnectionRecord={pane:string;connection:string;retired:boolean;seq:number}
@@ -142,6 +145,8 @@ CREATE INDEX IF NOT EXISTS tool_events_worker ON tool_events(workerId,id);
 CREATE INDEX IF NOT EXISTS tool_events_activity ON tool_events(workerId,MAX(t0,COALESCE(t1,t0)));
 CREATE TABLE IF NOT EXISTS questions(id TEXT PRIMARY KEY,workerId TEXT,dispatchId TEXT,question TEXT,options TEXT,status TEXT,answer TEXT,createdAt INTEGER,answeredAt INTEGER);
 CREATE TABLE IF NOT EXISTS transcript_entries(id INTEGER PRIMARY KEY AUTOINCREMENT,workerId TEXT,dispatchId TEXT,kind TEXT,text TEXT,createdAt INTEGER,report TEXT);
+CREATE INDEX IF NOT EXISTS transcript_system_dispatch ON transcript_entries(workerId,dispatchId) WHERE kind='system';
+CREATE TABLE IF NOT EXISTS chat_annotations(id TEXT PRIMARY KEY,coordinatorId TEXT NOT NULL,pane TEXT NOT NULL,quote TEXT NOT NULL,badge TEXT NOT NULL,note TEXT NOT NULL,tone TEXT NOT NULL,look TEXT NOT NULL,createdAt INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS wakes(id TEXT PRIMARY KEY,windowKey TEXT,pane TEXT,workerId TEXT,kind TEXT,text TEXT,status TEXT,createdAt INTEGER,deliveredAt INTEGER);
 CREATE TABLE IF NOT EXISTS widgets(id TEXT PRIMARY KEY,coordinatorId TEXT,pane TEXT NOT NULL,windowKey TEXT NOT NULL,kind TEXT NOT NULL,title TEXT NOT NULL,summary TEXT,placement TEXT NOT NULL,height INTEGER,url TEXT,htmlPath TEXT,specJson TEXT,actionToken TEXT,createdAt INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS widgets_owner ON widgets(coordinatorId,createdAt);
@@ -350,6 +355,9 @@ INSERT OR IGNORE INTO coordinators(id,provider)
   if(images?.length)message.images=images
   return message
  }
+ workerMessage(workerId:string,id:string){
+  return this.db.query<{task:string},[string,string]>('SELECT task FROM worker_messages WHERE workerId=? AND id=?').get(workerId,id)
+ }
  hasPendingWorkerMessages(workerId:string){
   return this.db.query("SELECT 1 FROM worker_messages WHERE workerId=? AND status='queued' LIMIT 1").get(workerId)!==null
  }
@@ -465,6 +473,17 @@ INSERT OR IGNORE INTO coordinators(id,provider)
   this.db.run(`INSERT INTO transcript_entries(workerId,dispatchId,kind,text,createdAt,report,compaction,afterToolId)
    VALUES (?,?,?,?,?,?,?,(SELECT COALESCE(MAX(id),0) FROM tool_events WHERE workerId=?))`,
    [e.workerId,e.dispatchId,e.kind,e.text,e.createdAt,e.report?JSON.stringify(e.report):null,e.compaction?JSON.stringify(e.compaction):null,e.workerId])
+ }
+ uniqueSystemEntry(workerId:string,header:string,prefix:string,dispatchId?:string){
+  const target=ternSummaryEscape(prefix),matches=new Set<string>()
+  const entries=this.db.query<{text:string},[string,string,string|null]>(`SELECT text FROM transcript_entries
+   WHERE workerId=?1 AND kind='system' AND (?3 IS NULL OR dispatchId=?3) AND instr(text,?2)=1`).all(workerId,header,dispatchId??null)
+  for(const {text} of entries){
+   const task=text.slice(header.length)
+   if(ternSummaryEscape(task).startsWith(target))matches.add(task)
+   if(matches.size>1)return undefined
+  }
+  return matches.values().next().value
  }
  transcriptFor(workerId:string){
   type Row=Omit<TranscriptEntry,'report'|'compaction'>&{report:string|null;compaction:string|null}
@@ -656,6 +675,23 @@ INSERT OR IGNORE INTO coordinators(id,provider)
   const owner=coordinatorId?'coordinatorId=?':'coordinatorId IS NULL AND pane=?'
   return this.db.query<WidgetRow,[string,number]>(`SELECT * FROM widgets WHERE ${owner}${includeSide?'':" AND placement!='side'"} ORDER BY createdAt DESC,rowid DESC LIMIT ?`)
    .all(coordinatorId||pane||'',Math.max(0,limit)).map(rowWidget)
+ }
+ saveAnnotations(coordinatorId:string,pane:string,pins:readonly Required<AnnotationInput>[]){
+  const save=this.db.query(`INSERT INTO chat_annotations(id,coordinatorId,pane,quote,badge,note,tone,look,createdAt)
+   VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET pane=excluded.pane,quote=excluded.quote,
+   badge=excluded.badge,note=excluded.note,tone=excluded.tone,look=excluded.look,createdAt=excluded.createdAt
+   WHERE chat_annotations.coordinatorId=excluded.coordinatorId`)
+  this.db.transaction(()=>{
+   const createdAt=now()
+   for(const pin of pins){
+    const result=save.run(pin.id,coordinatorId,pane,pin.quote,pin.badge,pin.note,pin.tone,pin.look,createdAt)
+    if(!result.changes)throw new Error('Annotation id belongs to another coordinator')
+   }
+  }).immediate()
+ }
+ annotationsByIds(ids:readonly string[]){
+  const lookup=this.db.query<AnnotationRow,[string]>('SELECT * FROM chat_annotations WHERE id=?')
+  return ids.flatMap(id=>lookup.get(id)??[])
  }
  createPeerMessage(row:PeerMessageRecord):PeerMessageRecord{
   this.db.run('INSERT INTO peer_messages (id,threadId,hop,fromCoordinatorId,toCoordinatorId,replyTo,body,createdAt) VALUES (?,?,?,?,?,?,?,?)',

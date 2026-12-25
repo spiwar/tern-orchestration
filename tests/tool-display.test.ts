@@ -1,5 +1,5 @@
 import {expect,test} from 'bun:test'
-import {formatWorkerToolRow,mcpCall,normalizeToolHead,normalizeToolProps,summarizeShellCommand,unwrapShellCommand} from '../src/tool-display'
+import {acpToolIdentity,toolDetailQuery,formatWorkerToolRow,mcpCall,normalizeToolHead,normalizeToolProps,summarizeShellCommand,unwrapShellCommand} from '../src/tool-display'
 import {apc,TspProxy,workerChatBlocks} from '../src/tsp-proxy'
 import type {ToolEvent,TrayWorkerSnapshot,WorkerView} from '../src/types'
 
@@ -58,6 +58,120 @@ test('MCP heads keep their server and values, including quoted commas and unfami
 })
 
 const resolveWorker=(id:string)=>id==='w_1'||id==='q_2'?'InspectorNaming':undefined
+test('all coordinator tools parse nested wrappers, native roles and direct arguments without mutating inputs',()=>{
+ const pins=[{quote:'First, second',badge:'Check',note:'Keep {braces}',tone:'warning'}]
+ for(const [tool,title,args] of [
+  ['delegate_task','Delegate task',{name:'Review',task:'Test',agent:'codex'}],
+  ['send_to_worker','Steer worker',{worker_id:'w_1',task:'Run it',mode:'steer'}],
+  ['reply_to_worker','Reply to worker',{question_id:'q_1',answer:'Go'}],
+  ['answer_worker','Answer worker',{question_id:'q_1',answer:'Go'}],
+  ['read_worker','Read worker',{worker_id:'w_1',view:'tools'}],
+  ['stop_worker','Close worker',{worker_id:'w_1',close:true}],
+  ['message_session','Replied to',{reply_to:'msg_1',message:'Hello, world'}],
+  ['handoff_session','Hand off ⇄',{agent:'codex',model:'gpt-5.4',next_step:'Go'}],
+  ['read_handoff','Read handoff',{handoff_id:'h_1',offset:5}],
+  ['render_widget','Render chart',{kind:'chart',title:'Usage'}],
+  ['list_agents','List agents',{agent:'claude'}],
+  ['annotate_chat','Annotate chat',{pins}],
+ ] as const){
+  const target=JSON.stringify(args)
+  for(const source of [
+   {title:'mcp__tern-orchestration__'+tool,target},
+   {role:'omp.tool.'+tool,target},
+   {title:'call_mcp_tool',target:'Arguments='+target+', ServerName="tern-orchestration", ToolName="'+tool+'"'},
+   {title:'call_mcp_tool',target:JSON.stringify({ServerName:'tern-orchestration',ToolName:tool,Arguments:args})},
+  ]){
+   const original=structuredClone(source)
+   expect(acpToolIdentity(source).coordinator).toMatchObject({tool,args})
+   const props=normalizeToolProps(source)
+   expect(props).toMatchObject({name:'mcp',title,meta:['tern-orchestration']})
+   expect(props.target).not.toContain('ServerName')
+   if(tool==='handoff_session')expect(props.target).toBe('GPT-5.4 · New tab · Go')
+   expect(source).toEqual(original)
+  }
+ }
+ expect(acpToolIdentity({title:'mcp__another__message_session'}).coordinator).toBeUndefined()
+ expect(normalizeToolHead('tern-orchestration/annotate_chat','action=clear').title).toBe('Clear annotations')
+ expect(acpToolIdentity({title:'tern-orchestration/message_session',target:'message="short…"',rawInput:{arguments:{message:'complete',to:'Peer'}}}).coordinator?.args.message).toBe('complete')
+})
+
+test('Tern summary prefixes preserve Windows paths and decode line breaks and tabs outside paths',()=>{
+ const title='tern-orchestration/send_to_worker'
+ const result={worker_id:'w_1',dispatch_id:'d_1',delivery:'steered'}
+ for(const [summary,prefix] of [
+  ['Check C:\\temp\\new files','Check C:\\temp\\new files'],
+  ['Check D:\\test\\notes','Check D:\\test\\notes'],
+  ['Read \\\\host\\team\\new','Read \\\\host\\team\\new'],
+  ['Line 1\\nLine 2\\tend','Line 1\nLine 2\tend'],
+  ['Steps:\\nOne.\\nTwo.','Steps:\nOne.\nTwo.'],
+  ['Check .\\temp\\notes','Check .\\temp\\notes'],
+  ['Line 1\\nC:\\temp\\new','Line 1\nC:\\temp\\new'],
+ ]){
+  const target='task="'+summary+'…", worker_id="w_1"'
+  const call=acpToolIdentity({title,target}).coordinator!
+  expect(call.args.task).toBe(prefix+'…')
+  expect(toolDetailQuery({...call,result})).toEqual({tool:'send_to_worker',...result,prefix:summary})
+  expect(normalizeToolProps({title,target}).target).toBe('w_1 · '+prefix.replace(/\s+/g,' ')+'…')
+  expect(acpToolIdentity({title,target:JSON.stringify({task:prefix})}).coordinator?.args.task).toBe(prefix)
+ }
+})
+
+test('task hydration round-trips Tern summary wire characters including literal backslashes before quotes',()=>{
+ const title='tern-orchestration/send_to_worker'
+ const result={worker_id:'w_1',dispatch_id:'d_1',delivery:'steered'}
+ for(const prefix of ['Read C:\\My App\\tools\\new files','Line 1\\nLine 2','Left\\tRight','Keep \\"quoted\\" text']){
+  const call=acpToolIdentity({title,target:'task="'+prefix+'…", worker_id="w_1"'}).coordinator!
+  expect(toolDetailQuery({...call,result})).toEqual({tool:'send_to_worker',...result,prefix})
+ }
+})
+
+test('tool detail queries use receipt IDs and ACP argument prefixes without empty query fields',()=>{
+ const prefix='01234567890123456789012'
+ const query=(tool:string,target:string,result:object)=>{
+  const identity=acpToolIdentity({title:'tern-orchestration/'+tool,target})
+  return toolDetailQuery({...identity.coordinator!,result})
+ }
+ const dispatch={worker_id:'w_1',dispatch_id:'d_1',delivery:'steered'}
+ expect(query('send_to_worker','task="'+prefix+'…", worker_id="w_1"',dispatch)).toEqual({tool:'send_to_worker',...dispatch,prefix})
+ expect(query('send_to_worker','worker_id=w_1',{message_id:'m_1'})).toEqual({tool:'send_to_worker',worker_id:'w_1',message_id:'m_1'})
+ expect(query('send_to_worker','worker_id=w_1',{})).toBeUndefined()
+ expect(query('send_to_worker','task="Complete", worker_id=w_1',dispatch)).toBeUndefined()
+ expect(query('message_session','message="'+prefix+'…"',{message_id:'msg_1'})).toEqual({tool:'message_session',id:'msg_1'})
+ expect(query('message_session','message="Hello"',{message_id:'msg_1'})).toBeUndefined()
+ for(const tool of ['reply_to_worker','answer_worker'] as const){
+  const args={question_id:'q_1',answer:prefix+'…'}
+  expect(toolDetailQuery({tool,args})).toBeUndefined()
+  expect(toolDetailQuery({tool,args,result:{}})).toBeUndefined()
+  expect(toolDetailQuery({tool,args,result:{status:'pending'}})).toBeUndefined()
+  expect(toolDetailQuery({tool,args,result:{worker_id:'w_1'}})).toBeUndefined()
+  expect(toolDetailQuery({tool,args,result:{answer:'Confirmed'}})).toEqual({tool,id:'q_1'})
+  expect(toolDetailQuery({tool,args,settled:true})).toEqual({tool,id:'q_1'})
+  expect(toolDetailQuery({tool,args,settled:true,failed:true})).toBeUndefined()
+  expect(query(tool,'answer="'+prefix+'…", question_id="q_1"',{ok:true})).toEqual({tool,id:'q_1'})
+  expect(query(tool,'answer="Done", question_id="q_1"',{ok:true})).toBeUndefined()
+ }
+ expect(query('handoff_session','agent=codex, brief="Summary", …',{handoff_id:'h_1'})).toEqual({tool:'handoff_session',id:'h_1'})
+ expect(query('annotate_chat','pins=[2 items]',{ids:['one','two']})).toEqual({tool:'annotate_chat',ids:'one,two'})
+ expect(query('annotate_chat','action=clear',{ids:['one']})).toBeUndefined()
+ expect(query('annotate_chat','quote="Test", badge="Fix", note="Detailed"',{ids:['one']})).toBeUndefined()
+ expect(query('message_session','message="short…"',{ok:false,message_id:'msg_1'})).toBeUndefined()
+})
+
+test('worker delivery queries allow dispatch-free adapter turns and use message IDs for queued tasks',()=>{
+ const prefix='Correct the active turn'
+ const tool='send_to_worker',worker_id='w_1'
+ const args={worker_id,task:prefix+'…'}
+ for(const delivery of ['adapter_started','steered','started','interrupted','queued','waiting_for_tool']){
+  const receipt={worker_id,delivery,dispatch_id:'d_1',message_id:'m_1'}
+  const id=delivery==='queued'||delivery==='waiting_for_tool'?{message_id:'m_1'}:{dispatch_id:'d_1'}
+  expect(toolDetailQuery({tool,args,result:receipt})).toEqual({tool,worker_id,delivery,prefix,...id})
+ }
+ const adapter={worker_id,delivery:'adapter_started'}
+ expect(toolDetailQuery({tool,args,result:adapter})).toEqual({tool,...adapter,prefix})
+ expect(toolDetailQuery({tool,args,result:{...adapter,dispatch_id:''}})).toEqual({tool,...adapter,prefix})
+ expect(toolDetailQuery({tool,args,result:{worker_id,delivery:'steered'}})).toBeUndefined()
+})
+
 test('ACP worker controls present the same name, preview and MCP metadata across providers',()=>{
  for(const [tool,args,title,target] of [
   ['send_to_worker','mode="steer", task="Review, then\\nverify", worker_id="w_1"','Steer worker','InspectorNaming · Review, then verify'],
@@ -131,7 +245,7 @@ test('legacy Antigravity wrappers require matching server and tool fields and ne
   expect(normalizeToolProps({title,target,targetKind:'command'},undefined,'acp',resolveWorker))
    .toEqual({name:'mcp',title:'Send to worker',target:'InspectorNaming · Check the queue',targetKind:'text',meta:['tern-orchestration']})
  }
- for(const target of [wrapper.replace('tern-orchestration','other'),wrapper.replace('send_to_worker','delegate_task'),wrapper.replace('send_to_worker','render_widget'),'ToolName="send_to_worker"']){
+ for(const target of [wrapper.replace('tern-orchestration','other'),wrapper.replace('send_to_worker','unknown'),'ToolName="send_to_worker"']){
   expect(normalizeToolProps({title,target})).toEqual({title,target})
  }
  expect(normalizeToolHead('other-server/send_to_worker','worker_id=w_1, mode=steer').target).toBe('w_1 · mode=steer')
@@ -290,7 +404,7 @@ test('partial ACP updates recompute inferred props from unmodified child values'
  const [mcp]=send(add('a','tool',{title:'Called read_worker from tern-orchestration',target,meta:['one']}))
  expect(mcp[4].p).toMatchObject({name:'mcp',title:'Read worker',target:'w_1 · summary',meta:['one','tern-orchestration']})
  expect(send(['set','a',{meta:['two']}])).toEqual([['set','a',{meta:['two','tern-orchestration']}]])
- expect(send(['set','a',{title:'Bash',target:'bun test'}])).toEqual([['set','a',{title:'Run tests',target:'bun test',name:'bash',access:'execute',targetKind:'command',command:'bun test',meta:['two']}]])
+ expect(send(['set','a',{title:'Bash',target:'bun test'}])).toEqual([['set','a',{title:'Run tests',target:'bun test',name:'bash',access:'execute',targetKind:'command',command:'bun test',meta:['two']}],['del','orch.row.a'],['set','a',{hidden:false}]])
  expect(send(['set','a',{access:'read',command:'bun test --watch',intent:'Check changes'}])[0][2]).toEqual({title:'Bash',access:'read',command:'bun test --watch',intent:'Check changes'})
  expect(send(['set','a',{target:'Display'}])).toEqual([['set','a',{target:'Display'}]])
  expect(send(['set','a',{took:500,status:'done'}])).toEqual([['set','a',{took:500,status:'done'}]])
@@ -475,7 +589,9 @@ test('native omp tool adds, updates and nested diffs retain their original props
  const ops=[add('t','tool',{title:'Edit',target,targetKind:'path'},'main',[diff('d','+one')]),
   add('m','tool',{title:'Called read_worker from tern-orchestration',target:'worker_id="w_2"'}),
   ['set','t',{title:'Bash bun test'}],add('late','diff',{hunks:[{lines:['-one']}]},'t')]
- expect(send(...ops)).toEqual(ops)
+ const rendered=send(...ops)
+ expect(rendered.slice(0,ops.length)).toEqual(ops)
+ expect(rendered).toContainEqual(['add','orch.row.m','main','m',expect.anything()])
 })
 
 test('omp worker edits and writes carry recorded changes and timing without ACP badges',()=>{

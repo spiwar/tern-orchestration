@@ -28,7 +28,7 @@ import {SessionRouter} from './session-router'
 import {widgetAction,widgetSnapshot} from './worker-widget'
 import {runtimeRetention} from './runtime-retention'
 import {workspaceDirectory} from './workspace'
-import {listPeerSessions,sendPeerMessage} from './peer-messaging'
+import {folderBasename,listPeerSessions,sendPeerMessage} from './peer-messaging'
 import {annotationId,sanitizeAnnotations} from './annotations'
 import {coordinatorMcpEnv,handleMcpHttp,mcpVersionError,type McpEnv} from './mcp-server'
 
@@ -42,6 +42,8 @@ export type RuntimeFactory=(w:WorkerRecord,h:RuntimeHooks,o:RuntimeStartOptions)
 export interface BrokerOpts{dataDir:string;port?:number;token?:string;quietGraceMs?:number;idleRuntimeMs?:number;catalogProbeTimeoutMs?:number;catalogWaitMs?:number;runtimeFactory?:RuntimeFactory;cliPath?:string;bunExe?:string;settingsPath?:string;agentOverrides?:AgentSpec[];onShutdown?:()=>void}
 const defaultCliPath=fileURLToPath(new URL('./cli.ts',import.meta.url))
 const defaultFactory:RuntimeFactory=(w,h,o)=>new AcpWorkerRuntime(w,h,o)
+const steerHeader='Steer sent to worker:\n\n'
+const adapterTurnHeader='Adapter started a separate turn:\n\n'
 const workerCompletion='Completion will wake this chat automatically — do not poll; continue other work or end your turn.'
 type HandoffLaunch={ok:boolean;targetPane?:string;targetWindowKey?:string;connection?:string;error?:string}
 type DelegateReceipt={worker_id:string;dispatch_id:string;status:'running';idempotent_replay?:true}
@@ -344,6 +346,14 @@ export class Broker implements RuntimeHooks{
    const worker=this.store.worker(worker_id)!
    return json({worker_id,dispatch_id,name:worker.name,agent:worker.agent,model:worker.model})
   }
+  if(p==='/api/tool-detail'&&req.method==='GET'){
+   if(caller.role!=='coordinator')throw new RequestError('coordinator required',403)
+   const binding=this.sessions.current(req,false)
+   const pane=req.headers.get('x-tern-pane')??u.searchParams.get('pane')
+   this.checkPane(binding,u.searchParams.get('pane')??undefined)
+   if(!pane||!binding&&this.coordinators.current(pane))throw new RequestError('coordinator connection required',403)
+   return json(this.toolDetail(u.searchParams,binding,pane),{headers:{'Cache-Control':'no-store'}})
+  }
   if(p==='/api/annotations'&&req.method==='POST'){
    if(caller.role!=='coordinator')throw new RequestError('coordinator required',403)
    const binding=this.sessions.current(req,true)
@@ -358,6 +368,7 @@ export class Broker implements RuntimeHooks{
    }
    if(action!=='add'||(batch!==undefined&&Object.keys(single).length))throw new RequestError('Expected a single annotation or pins',400)
    const pins=sanitizeAnnotations(batch===undefined?[single]:batch)
+   this.store.saveAnnotations(binding.id,pane,pins)
    this.emitMap(this.winSubs,windowKey,{type:'annotations',pane,windowKey,pins})
    return json({ok:true,count:pins.length,ids:pins.map(pin=>pin.id)})
   }
@@ -582,6 +593,73 @@ export class Broker implements RuntimeHooks{
    })
   }
   return json({error:'not found'},{status:404})
+ }
+ private toolDetail(params:URLSearchParams,binding:CoordinatorBinding|undefined,pane:string){
+  const required=(key:string)=>{
+   const value=params.get(key)
+   if(!value||/\s/.test(value))throw new RequestError(`invalid or missing ${key}`,400)
+   return value
+  }
+  const missing=new RequestError('tool detail not found',404)
+  const owns=(owner:string|undefined,sourcePane:string)=>binding?owner===binding.id:!owner&&sourcePane===pane
+  const requireWorker=(workerId:string)=>{
+   const worker=this.store.worker(workerId)
+   if(!worker||!owns(worker.coordinatorId,worker.pane))throw missing
+  }
+  switch(required('tool')){
+   case 'message_session':{
+    const row=this.store.peerMessage(required('id'))
+    if(!row||row.fromCoordinatorId!==binding?.id)throw missing
+    const target=this.coordinators.byId(row.toCoordinatorId)
+    return {message:row.body,to:target&&{name:folderBasename(target.cwd)||target.provider,provider:target.provider,model:target.model}}
+   }
+   case 'send_to_worker':{
+    const workerId=required('worker_id')
+    if(params.get('message_id')){
+     const messageId=required('message_id')
+     requireWorker(workerId)
+     const message=this.store.workerMessage(workerId,messageId)
+     if(!message)throw missing
+     return {task:message.task}
+    }
+    const delivery=params.get('delivery')
+    if(delivery==='steered'||delivery==='adapter_started'){
+     const dispatchId=delivery==='steered'||params.has('dispatch_id')?required('dispatch_id'):undefined
+     requireWorker(workerId)
+     const header=delivery==='steered'?steerHeader:adapterTurnHeader
+     const prefix=params.get('prefix')?.replace(/…$/,'')??''
+     const task=this.store.uniqueSystemEntry(workerId,header,prefix,dispatchId)
+     if(task===undefined)throw missing
+     return {task}
+    }
+    if(delivery!==null&&delivery!=='started'&&delivery!=='interrupted')throw missing
+    const dispatchId=required('dispatch_id')
+    requireWorker(workerId)
+    const dispatch=this.store.dispatch(dispatchId)
+    if(!dispatch||dispatch.workerId!==workerId)throw missing
+    return {task:dispatch.task}
+   }
+   case 'reply_to_worker':
+   case 'answer_worker':{
+    const row=this.store.getQuestion(required('id'))
+    if(row?.answer==null)throw missing
+    requireWorker(row.workerId)
+    return {answer:row.answer,worker_id:row.workerId,question:row.question}
+   }
+   case 'handoff_session':{
+    const row=this.store.handoff(required('id'))
+    if(!row||!owns(row.sourceCoordinatorId,row.sourcePane))throw missing
+    return {brief:row.brief,next_step:row.nextStep,placement:row.placement,agent:row.targetAgent,model:row.targetModel,effort:row.targetEffort}
+   }
+   case 'annotate_chat':{
+    const ids=required('ids').split(',',17)
+    if(ids.length>16)throw new RequestError('too many annotation ids',400)
+    const rows=this.store.annotationsByIds(ids.map(annotationId))
+    if(rows.length!==ids.length||rows.some(row=>!owns(row.coordinatorId,row.pane)))throw missing
+    return {pins:rows.map(({id,quote,badge,note,tone,look})=>({id,quote,badge,note,tone,look}))}
+   }
+   default:throw new RequestError('unknown tool',400)
+  }
  }
  private artifact(id:string){
   const html=readHtmlArtifact(this.opts.dataDir,id)
@@ -1331,11 +1409,11 @@ export class Broker implements RuntimeHooks{
     try{result=await rt.steer(task)}catch{}
     if(this.closed)return{error:'broker stopped'}
     if(result==='startedNewTurn'){
-     this.output(workerId,active.id,'system',`Adapter started a separate turn:\n\n${task}`)
+     this.output(workerId,active.id,'system',adapterTurnHeader+task)
      return{worker_id:workerId,delivery:'adapter_started' as const,reused_session:true,next:'The adapter started a separate turn. No broker dispatch or completion wake is available for it.'}
     }
     if(result){
-     this.output(workerId,active.id,'system',`Steer sent to worker:\n\n${task}`)
+     this.output(workerId,active.id,'system',steerHeader+task)
      return{worker_id:workerId,dispatch_id:active.id,delivery:'steered' as const,reused_session:true,next:workerCompletion}
     }
     if(this.stoppedTurns.has(turn))return{error:'follow-up cancelled'}

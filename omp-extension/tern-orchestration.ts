@@ -122,12 +122,37 @@ function workerLabel(worker:Pick<Worker,'name'|'agent'|'model'|'status'>){
 
 function toolCount(count:number){return count===1?'1 tool':count+' tools'}
 
-function workerLine(...parts:(string|undefined)[]){
+function toolLine(...parts:(string|undefined)[]){
  return component(parts.filter(Boolean).join(' · '))
 }
 
 function preview(text?:string){
  return typeof text==='string'?oneLine(text,80):undefined
+}
+
+function modelLabel(model?:string,effort?:string){
+ if(typeof model!=='string')return
+ const words=model.replace(/^.*[/\\]/,'').trim().replace(/(?<=\d)[-_](?=\d)/g,'.').split(/[-_\s]+/)
+ while(words.length>1){
+  const last=words.at(-1)!.toLowerCase()
+  if(last!==effort?.toLowerCase()&&!/^(low|medium|high|xhigh|max|minimal|auto|off)$/.test(last))break
+  words.pop()
+ }
+ return words.map(word=>/^(gpt|swe|glm)$/i.test(word)?word.toUpperCase():word.charAt(0).toUpperCase()+word.slice(1))
+  .join(' ').replace(/\b(GPT|SWE|GLM) (?=\d)/g,'$1-')
+}
+
+function quantity(count:number|undefined,noun:string){
+ if(count!=null)return count+' '+noun+(count===1?'':'s')
+}
+
+function peerLine(content:string){
+ const text=content.replace(/\r?\n\r?\n(?:Reply with message_session\(\{[^\r\n]*\}\) only if a substantive answer is needed — do not send courtesy acknowledgments|Final message in this thread \(exchange limit reached\); do not reply)\.\s*$/,'')
+ const header=text.match(/^Peer message msg_[\w-]+ \(thread thr_[\w-]+, (\d+)\/\d+\) from (.+?) \([^(),\r\n]+?(?: · (.+?))?(?:, .+)?\):\s*/)
+ if(!header)return text.replace(/^(Peer message msg_[\w-]+) \(thread thr_[\w-]+, \d+\/\d+\)/,'$1')
+ const [,hop,sender,model]=header
+ const label=[sender+(Number(hop)>1?' replied':' messaged'),modelLabel(model)].filter(Boolean).join(' · ')
+ return label+' — '+text.slice(header[0].length)
 }
 
 function elapsed(ms:number){
@@ -136,17 +161,21 @@ function elapsed(ms:number){
  return Math.floor(seconds/60)+'m '+seconds%60+'s'
 }
 
-function receiptLine(message:{content:string;details?:Receipt}){
- const {wake,worker}=message.details??{}
- if(!wake||!worker)return oneLine(message.content)
- const questionPrefix='Worker '+wake.workerId+' asks: '
- const asked=wake.text.startsWith(questionPrefix)
+function workerReceipt(content:string,worker?:Worker){
+ const metadata=worker?[worker.model??worker.agent,worker.elapsedMs!=null?elapsed(worker.elapsedMs):undefined,
+  worker.toolCount!=null?toolCount(worker.toolCount):undefined].filter(Boolean).join(' · '):''
+ const asked=content.match(/^Worker (w_[\w-]+) asks:\s*/)
+ if(asked){
+  const question=content.slice(asked[0].length).replace(/\s+Use reply_to_worker\("[\w-]+",\s*answer\)\.?\s*$/,'')
+  const label=['? '+(worker?.name||asked[1])+' asked',metadata].filter(Boolean).join(' · ')
+  return component(label+' — '+question,Infinity)
+ }
+ if(!worker)return component(content)
  const failed=worker.status==='failed'||worker.status==='stopped'
- const icon=asked?'●':failed?'▲':'✓'
- const status=asked?'asked':failed?worker.status:'finished'
- const summary=asked?wake.text.slice(questionPrefix.length).split(' Use reply_to_worker(')[0]:worker.summary??worker.error
- const metadata=[worker.model??worker.agent,elapsed(worker.elapsedMs),toolCount(worker.toolCount)].join(' · ')
- return icon+' '+worker.name+' '+status+' · '+metadata+(summary?' — '+summary:'')
+ const icon=failed?'▲':'✓'
+ const status=failed?worker.status:'finished'
+ const summary=worker.summary??worker.error
+ return component(icon+' '+worker.name+' '+status+' · '+metadata+(summary?' — '+summary:''))
 }
 
 function currentWorkers(workers:Worker[]){
@@ -257,7 +286,30 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
  let workers:Worker[]=[]
  const questionWorkers=new Map<string,{id:string;name?:string}>()
  type Fields=Record<string,any>
+ type ToolResult={details?:Fields;content?:{text?:string}[];isError?:boolean}
+ type Renderer=(fields:Fields)=>ReturnType<typeof component>
  type WorkerRenderer=(name:string,fields:Fields)=>ReturnType<typeof component>
+ function resultFields({details,content}:ToolResult){
+  if(details)return details
+  const text=content?.[0]?.text
+  if(text?.trimStart().startsWith('{'))try{return JSON.parse(text) as Fields}catch{}
+ }
+
+ function toolRenderers(label:string,call:Renderer,result:Renderer){
+  return {
+   renderCall:(args:Fields={})=>call(args),
+   renderResult:(response:ToolResult)=>{
+    const d=resultFields(response)
+    if(!d||response.isError||d.ok===false||d.error){
+     const text=response.content?.[0]?.text?.trim()
+     const reason=preview(d?.error)||(!text?.startsWith('{')&&!text?.startsWith('[')&&preview(text))
+     return toolLine(label,reason||'failed')
+    }
+    return result(d)
+   },
+  }
+ }
+
  function workerName({worker_id,question_id,worker,name}:Fields):string{
   const source=worker??(worker_id?undefined:questionWorkers.get(question_id))
   const id=worker_id||source?.id
@@ -271,12 +323,11 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
  function workerRenderers(call:WorkerRenderer,result:WorkerRenderer){
   return {
    renderCall:(args:Fields={})=>call(workerName(args),args),
-   renderResult:({details,content,isError}:{details?:Fields;content?:{text?:string}[];isError?:boolean})=>{
-    const text=content?.[0]?.text
-    if(!details&&text?.trimStart().startsWith('{'))try{details=JSON.parse(text)}catch{}
-    if(!details)return component(text??'Worker · failed')
+   renderResult:(response:ToolResult)=>{
+    const details=resultFields(response)
+    if(!details)return component(response.content?.[0]?.text??'Worker · failed')
     const name=workerName(details)
-    if(isError||details.ok===false||details.error&&!details.status)return workerLine(name,details.error??'failed')
+    if(response.isError||details.ok===false||details.error&&!details.status)return toolLine(name,details.error??'failed')
     return result(name,details)
    },
   }
@@ -303,6 +354,10 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
   })
  }
 
+ function catalogRows(value:unknown):Fields[]{
+  return Array.isArray(value)?value.filter(row=>row&&typeof row==='object'&&!Array.isArray(row)):[]
+ }
+
  register('list_agents','List agents','List external Tern ACP agents, models, efforts, this conversation’s workers, and other live peer sessions. Filter by agent for its full catalog. Continue with next_offset. If catalog_status is refreshing, read again without refresh. Not needed for native subagents.',object({
   refresh:optional(Type.Boolean({description:'Probe ready ACP agents for their current catalog.'})),
   agent:optional(text('ACP agent ID to list or probe, including model variants')),offset,
@@ -319,7 +374,15 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
    if(deadline.aborted)throw new Error(`list_agents: broker timed out after ${Math.round(performance.now()-started)}ms`)
    throw error
   }
- })
+ },toolRenderers('List agents',
+  args=>toolLine('List agents',args.agent,args.refresh?'refresh':undefined),
+  d=>{
+   const ready=catalogRows(d.available_agents).filter(agent=>agent.ready)
+   const sessions=catalogRows(d.sessions).length
+   const names=ready.map(agent=>agent.name||agent.id).filter(name=>typeof name==='string'&&name).join(', ')
+   return toolLine('List agents',ready.length+' ready',sessions?quantity(sessions,'peer session'):undefined,preview(names))
+  },
+ ))
 
  register('delegate_task','Delegate task','Delegate asynchronously to an external Tern ACP agent and return immediately so the user can keep chatting. Completions wake this chat automatically. Prefer native subagents when available, unless the user asks for a specific external agent or provider, a model not offered natively, or Tern orchestration.',object({
   task,name:optional(text('Short CamelCase worker name (<=32 characters). Auto-generated if omitted.')),agent:optional(text('Tern ACP agent ID')),
@@ -344,14 +407,14 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
  register('send_to_worker','Send to worker','Continue or iterate on an existing worker in any state (running, done, or closed), reusing its session and context instead of spawning a new worker. Prefer this for follow-ups, review fixes, or debug iterations on the same files or topic.',object({
   worker_id:workerId,task,mode:optional(choice(['queue','steer','steer_after_tool','interrupt'],'Queue a follow-up, steer mid-turn, steer after running tools finish, or interrupt immediately.')),
  }), (args,_ctx,request,signal)=>request(target(args,'followup'),args,signal),workerRenderers(
-  (name,args)=>workerLine('Send to '+name,args.mode,preview(args.task)),
-  (name,d)=>workerLine(name,d.delivery??d.status,d.steer_fallback?'steer fallback':undefined),
+  (name,args)=>toolLine('Send to '+name,args.mode,preview(args.task)),
+  (name,d)=>toolLine(name,d.delivery??d.status,d.steer_fallback?'steer fallback':undefined),
  ))
 
  const reply:Execute=(args,_ctx,request,signal)=>request(target(args,'reply'),args,signal)
  const replyRenderers=(call:string,result:string)=>workerRenderers(
-  (name,args)=>workerLine(call+' '+name,preview(args.answer)),
-  (name,d)=>workerLine(result+' '+name,d.status,preview(d.answer)),
+  (name,args)=>toolLine(call+' '+name,preview(args.answer)),
+  (name,d)=>toolLine(result+' '+name,d.status,preview(d.answer)),
  )
  register('reply_to_worker','Reply to worker','Answer a question from a worker.',object(question),reply,replyRenderers('Reply to','Replied to'),confirmation)
 
@@ -360,10 +423,10 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
  }), (args,_ctx,request,signal)=>request(target(args,'read')+'?'+query({
   view:args.view??'summary',offset:String(args.offset??0),
  }),undefined,signal),workerRenderers(
-  (name,args)=>workerLine('Read '+name,args.view??'summary',args.offset>0?'offset '+args.offset:undefined),
+  (name,args)=>toolLine('Read '+name,args.view??'summary',args.offset>0?'offset '+args.offset:undefined),
   (name,d)=>{
    const count=d.tool_count??(d.view==='tools'?d.total??d.tools?.length:undefined)
-   return workerLine(name,d.view??'summary',d.status,count!=null?toolCount(count):undefined,
+   return toolLine(name,d.view??'summary',d.status,count!=null?toolCount(count):undefined,
     d.total_chars!=null?d.total_chars+' chars':undefined,d.has_more?'more available':undefined,preview(d.summary??d.error))
   },
  ))
@@ -373,9 +436,14 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
  register('stop_worker','Stop worker','Cancel the active turn or close the worker process.',object({
   worker_id:workerId,close:optional(Type.Boolean({description:'Close the worker process.'})),
  }), (args,_ctx,request,signal)=>request(target(args,'stop'),{close:args.close},signal),workerRenderers(
-  (name,args)=>workerLine((args.close?'Close ':'Stop ')+name),
-  (name,d)=>workerLine(name,d.status??(d.close?'closed':'stopped')),
+  (name,args)=>toolLine((args.close?'Close ':'Stop ')+name),
+  (name,d)=>toolLine(name,d.status??(d.close?'closed':'stopped')),
  ),confirmation)
+
+ function handoffTitle(d:Fields){
+  const target=modelLabel(d.model,d.effort)||d.target_agent||d.agent
+  return target?'Hand off ⇄ '+target:'Hand off'
+ }
 
  register('handoff_session','Hand off session','Open a new Tern agent session with this chat’s context and optionally transfer workers.',object({
   agent:text('Target Tern agent, including omp'),
@@ -383,13 +451,24 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
   placement:optional(choice(['tab','split'],'Open the target in a tab or split.')),
   brief:optional(text('Concise notes to include before the transcript')),next_step:optional(text('What the target should do next')),
   transfer_workers:optional(Type.Boolean({description:'Move active and recent workers to the new pane. Defaults to true.'})),
- }), (args,ctx,request,signal)=>request('/api/handoff',{...args,mode:undefined,...scope,cwd:ctx.cwd||process.cwd(),source_agent:'omp'},signal))
+ }), (args,ctx,request,signal)=>request('/api/handoff',{...args,mode:undefined,...scope,cwd:ctx.cwd||process.cwd(),source_agent:'omp'},signal),toolRenderers('Hand off',
+  args=>toolLine(handoffTitle(args),args.placement??'tab',preview(args.next_step||args.brief)),
+  d=>{
+   const workers=Array.isArray(d.workers_transferred)?d.workers_transferred.length:d.workers_transferred
+   return toolLine(handoffTitle(d),quantity(d.turns_included??d.total_turns??d.turns,'turn'),
+    workers?quantity(workers,'worker'):undefined,d.placement??'tab')
+  },
+ ))
 
+ const readTitle=(d:Fields)=>d.handoff_id?'Read handoff '+d.handoff_id:'Read handoff'
  register('read_handoff','Read handoff','Read a page of a saved handoff transcript.',object({
   handoff_id:text('Handoff ID from the Tern Handoff header'),offset,
  }), (args,_ctx,request,signal)=>request('/api/handoffs/'+encodeURIComponent(args.handoff_id)+'/read?'+query({
   offset:String(args.offset??0),
- }),undefined,signal))
+ }),undefined,signal),toolRenderers('Read handoff',
+  args=>toolLine(readTitle(args),args.offset>0?'offset '+args.offset:undefined),
+  d=>toolLine(readTitle(d),quantity(d.total_chars??d.text?.length,'char'),d.has_more?'more available':undefined),
+ ))
 
  register('render_widget','Render widget','Render a native Tern widget (chart, table, stats, doc, media, carousel, view) or an interactive HTML widget. Prefer inline Markdown images and fenced SVG for static visuals; use kind="html" only when interactivity, animation, or browser-only rendering is needed. Supply JSON-encoded spec for native widgets or self-contained html for interactive HTML.',object({
   kind:choice(['html','chart','table','stats','carousel','doc','media','view'],'Widget kind'),
@@ -399,14 +478,37 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
   height:optional(Type.Integer({minimum:120,maximum:500,description:'Inline HTML height in pixels (default 360).'})),
   html:optional(text('Self-contained HTML/CSS/JS. Use window.ternWidget.send(event, data) for feedback.')),
   spec:optional(Type.String({description:'JSON-encoded spec object for native widgets: chart {"kind":"bars"|"spark"|"line"|"area"|"donut" with "series", "scatter" with "points", "heatmap" with "cells"}, table {"cols","rows"}, stats {"items"}, carousel {"slides"}, doc {"text"}, media {"path"}, or TSP view {"k","p","c"}.'})),
- }), (args,_ctx,request,signal)=>request('/api/widgets',{...args,...scope},signal))
+ }), (args,_ctx,request,signal)=>request('/api/widgets',{...args,...scope},signal),toolRenderers('Render widget',
+  args=>toolLine('Render '+(args.kind||'widget'),preview(args.title),preview(args.summary)),
+  d=>toolLine('Render '+(d.kind||'widget'),preview(d.title),d.placement==='side'&&!d.inline?'side':undefined,
+   wrapped&&d.widget_id?'widget_id='+d.widget_id:undefined),
+ ))
+
+ function messageTitle(d:Fields){
+  const target=typeof d.to==='string'?d.to:d.to?.name
+  return (d.reply_to||d.hop>1?'Replied to ':'Sent to ')+(target||'peer')
+ }
 
  register('message_session','Message session','Send an asynchronous message or reply to another live Tern orchestrator session (listed in list_agents sessions). Delivers when the target tab is idle; replies wake this chat automatically.',object({
   to:optional(text('Target peer session coordinator_id, folder name (e.g. renodx-pr), or cwd from list_agents sessions. Optional when reply_to is set.')),
   message:text('Concise question, answer, or context to send to the peer session'),
   reply_to:optional(text('Optional peer message ID (msg_...) you are replying to')),
   client_request_id:optional(text('Optional idempotency key for safe retries')),
- }), (args,_ctx,request,signal)=>request('/api/sessions/message',args,signal))
+ }), (args,_ctx,request,signal)=>request('/api/sessions/message',args,signal),toolRenderers('Message session',
+  args=>toolLine(messageTitle(args),preview(args.message)),
+  d=>toolLine(messageTitle(d),modelLabel(d.to?.model),'queued'),
+ ))
+
+ function annotationLine(d:Fields){
+  if(d.action==='clear'||d.cleared!=null){
+   const target=d.cleared??d.id??'all'
+   return toolLine('Clear annotations',target==='all'?'all':'1 pin')
+  }
+  const pins:Fields[]=Array.isArray(d.pins)?d.pins:d.badge||d.quote?[d]:[]
+  const badges=Array.isArray(d.badges)?d.badges:pins.map(pin=>pin?.badge)
+  const count=d.count??d.ids?.length??(pins.length||badges.length||undefined)
+  return toolLine('Annotate chat',quantity(count,'pin'),preview(badges.filter(Boolean).join(', ')))
+ }
 
  const pinFields={
   quote:Type.String({description:'Exact passage in the chat',minLength:1,maxLength:400}),
@@ -420,7 +522,7 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
   action:optional(choice(['add','clear'],'Add or clear pins')),
   pins:optional(Type.Array(object(pinFields),{minItems:1,maxItems:8})),
   ...pinFields,quote:optional(pinFields.quote),badge:optional(pinFields.badge),note:optional(pinFields.note),
- }), (args,_ctx,request,signal)=>request('/api/annotations',args,signal))
+ }), (args,_ctx,request,signal)=>request('/api/annotations',args,signal),toolRenderers('Annotate chat',annotationLine,annotationLine))
 
  const delivered=new Set<string>()
 
@@ -430,10 +532,10 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
    return wrappedReceipt(content)
   }
   if(!wrapped&&content.startsWith('Peer message msg_')){
-   return component(content.replace(/\r?\n\r?\n(?:Reply with message_session\(\{[\s\S]*?\}\) only if a substantive answer is needed — do not send courtesy acknowledgments|Final message in this thread \(exchange limit reached\); do not reply)\.$/,''),1200)
+   return component(peerLine(content),1200)
   }
   if(!content.startsWith('Worker w_'))return component(content,1200)
-  return component(receiptLine(message))
+  return workerReceipt(content,message.details?.worker)
  })
  pi.registerCommand('workers',{
   description:'Show current Tern workers',
