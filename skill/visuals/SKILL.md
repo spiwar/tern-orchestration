@@ -2,50 +2,39 @@
 name: tern-visuals
 metadata:
   managed-by: tern-orchestration
-description: Use render_widget for native Tern charts, interactive tables, commentable docs, media previews and interactive HTML. Full Tern Markdown/SVG reference for ACP chats.
+description: Advanced Tern Markdown and SVG syntax, renderer limits, and render_widget schemas for charts, tables, documents, media and interactive HTML.
 ---
 
 # Visuals in Tern
 
-Use for user-facing Tern chat, not headless completion reports or project files. Skip when `TERN_ORCH_VISUALS=0`. Follow the requested format. Prefer prose for simple answers. Use Markdown for structure, inline images or fenced SVG/Mermaid/TikZ for static visuals, and `render_widget` for native charts, interactive tables, documents, media or HTML. Without the tool, use Markdown.
+For user-facing Tern chat only. Skip for headless completion reports, project files or `TERN_ORCH_VISUALS=0`. Use Markdown for static output and as the fallback when `render_widget` is unavailable. Prefer native widgets over HTML for charts, interactive tables, documents and media.
 
-Skip decorative dashboards, single-number charts and controls with no meaningful choice. Label sample data and assumptions. Don't repeat visuals in prose, substitute a prototype for requested code, or shell out to draw diagrams that fenced SVG or Mermaid can express (compositing a PNG over an existing screenshot is fine).
+## Markdown edge cases
 
-## Markdown
+- Severity dots appear only on unformatted `high`, `medium` or `low` body cells, case-insensitively.
+- Swatches accept 3, 6 or 8 hex digits. Backtick numeric shorthand (`#123`) to distinguish it from an issue number. Commit chips require 7–40 lowercase hex characters, both letters and digits, in a code span outside a link.
+- File chips need a directory or line. Ranges and anchors work: `src/file.ts:42-48`, `src/file.ts#L42`, `[name](path:line)`. Citation chips take 1–3 digits and don't generate a bibliography.
 
-- Tag inferred claims `[INFERENCE]` or `[INFERENCE: note]`. Tables show exact values, not automatic charts. Put units in headers and right-align numbers with `---:`. Unformatted `high`, `medium`, `low` body cells get a colored dot (case-insensitive).
-- Swatches: `#abc`, `#336699`, `#33669980`. Backtick numeric shorthand (`#123`) and commit hashes (7–40 lowercase hex, letters and digits, outside links).
-- File chips need a directory or line: `src/file.ts:42`, `src/file.ts:42-48`, `src/file.ts#L42`, `[name](path:line)`, `@path`. Footnotes: `[^1]` (1–3 digits); supply the source separately.
+### Blocks
 
-Open and close blocks on separate lines. Nest Markdown inside; close each child with `:::` before its parent.
+Use a longer outer delimiter for nested blocks, e.g. `::::tabs` around `:::tab Title` children. Keep markers on separate lines. Four spaces of indentation turn a marker into code.
 
-| Block | Contents |
-| --- | --- |
-| `:::note Title` or `> [!NOTE] Title` | Optional title. Continue quotes with `>`. Both forms support `:::note`, `:::tip`, `:::important`, `:::warning`, `:::caution`, `:::insight`. |
-| `:::details Summary` / `:::fold` | Collapsible Markdown or use `<details><summary>More</summary>…</details>`. |
-| `:::tabs` | `:::tab Title` children, first open. |
-| `:::columns` | Equal `:::column Title` children stack on narrow screens. |
-| `:::cards` / `:::grid` | Wrapping `:::card Title` children. |
-| `:::tree` | Nested bullets. First paragraph labels each node; first sublist gives its children. |
-| `:::steps` / `:::timeline` | Numbered or bulleted list. Prefix items with `✓ ` done, `✗ ` failed, `○ ` pending or `[x] `, `[!] `, `[ ] `. |
-| `:::stats` / `:::metrics` | First list: `- value · label` or `- 80 ms → 60 ms · Latency`. Space separators. Matching units and nonzero baseline give rounded % change; zero deltas hide. |
+- `:::grid`, `:::fold`, `:::timeline` and `:::metrics` alias `:::cards`, `:::details`, `:::steps` and `:::stats` respectively. `<details><summary>More</summary>…</details>` also works.
+- Callouts accept `> [!NOTE] Title` with `>` on each following line. Aliases include `info` for `note`, `hint` for `tip`, `warn` for `warning`, and `danger` or `error` for `caution`.
+- In `:::tree`, the first paragraph labels the node and the first nested list supplies its children.
+- `:::steps` also accepts `[x]`, `[!]` and `[ ]` for done, failed and pending. Leave a space after each marker. Ordinary task boxes aren't interactive controls.
+- `:::stats` also accepts `->`. Keep spaces around the arrow and `·`. `1200 ms → 900 ms` yields −25%; `1,200 ms → 900 ms` doesn't. A zero baseline, mismatched units or a change that rounds to zero hides the percentage.
 
-Use tabs for alternatives that occupy the same space. Use columns when both sides need to be visible at once. Use cards for independent options. For example:
+### Images
+
+Relative paths resolve against the Markdown node's working directory or the pane's directory. `<img>` accepts bare pixels, `px`, `%`, `vw`, `vh`, `ch` and `em`. Percentage width refers to the column, percentage height to the window. Setting both dimensions fits the image inside the box without stretching.
+
+To show only the screenshot matching the reader's theme, put these on separate lines:
 
 ```markdown
-::::tabs
-:::tab Before
-<img src="shots/before.png" alt="Original layout" width="80%">
-:::
-:::tab After
-<img src="shots/after.png" alt="Updated layout" width="80%">
-:::
-::::
+![Dark](dark.png#gh-dark-mode-only)
+![Light](light.png#gh-light-mode-only)
 ```
-
-Use `![alt](path)` for natural size. Relative paths resolve against the Markdown node's working directory or the pane's directory. For `<img>`, use `width` or `height` in pixels (bare or `px`), `%`, `vw`, `vh`, `ch` or `em`. Percentage width refers to the column, percentage height to the window. One dimension preserves the ratio; two fit the image inside the box. To switch automatically with the theme, use `![Dark](dark.png#gh-dark-mode-only)` and `![Light](light.png#gh-light-mode-only)` on separate lines. For a manual comparison use tabs instead. Link to existing webpages; `<iframe>` in Markdown displays source, not a browser.
-
-Stats also accept `->`. Keep spaces around the arrow and `·`. Avoid thousands separators: `1200 ms → 900 ms` yields −25%, but `1,200 ms → 900 ms` doesn't. A zero baseline, changed units or a change that rounds to zero hides the percentage. Steps need a space after the status marker. Ordinary task boxes are not interactive controls.
 
 ### Math and fences
 
@@ -58,10 +47,8 @@ Stats also accept `->`. Keep spaces around the arrow and `·`. Avoid thousands s
 
 ### Static `svg` layouts and mockups
 
-- Transparent canvas, `viewBox` width 360–480 for one panel or 640–800 for two. Stack rather than shrink. Grid: 16 padding, 8 gaps, 14px type, 20–24 baseline spacing. Right-align with `text-anchor="end"`. Wrap manually with `tspan`; check bounds and labels.
-- Primary text: `currentColor` or `var(--fg)`. Secondary: `var(--muted)`. For selected controls, tint `var(--surface)` lightly with `var(--accent)` behind `currentColor` labels rather than guessing text contrast on solid accent fills.
-- Use `var(--border)` for outlines, `var(--success)`, `var(--warning)`, `var(--error)` with status text, and `var(--c1)` to `var(--c6)` for series. No fixed colors.
-- Escape XML. No scripts, event handlers, animation, external resources or `foreignObject`.
+- Aim for a `viewBox` width of 360–480 for one panel or 640–800 for two. Stack rather than shrink. Allow 16 units of padding, 8-unit gaps and 20–24 units between baselines. Right-align numbers with `text-anchor="end"` and wrap labels manually with `tspan`.
+- For selected controls, tint `var(--surface)` lightly with `var(--accent)` behind `currentColor` labels. Pair status colors with text. Escape XML and keep the drawing self-contained.
 
 ```svg
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 56" font-family="system-ui" font-size="14" fill="currentColor">
