@@ -149,6 +149,568 @@ local function focus(id)
 end
 `
 
+const wakeHarness=paneHarness+`
+local now, calls, acknowledgements, ack_status, ack_ok = 0, {}, {}, 200, true
+local ack_ids
+local agent = {pane = 1, state = "idle", alive = true}
+agents = {agent}
+tern.now = function() return now end
+tern.timer = function(delay, callback) return {cancel = noop, run = callback} end
+local function tick(delay)
+	local recheck = assert(recheck_pending["1"])
+	assert(recheck.delay == delay)
+	now += delay
+	recheck.timer.run(cx)
+end
+local fetch = tern.fetch
+tern.fetch = function(path, options, callback)
+	if path == "/window/event" and options.body.kind == "wake_delivered" then
+		local ev = options.body.ev
+		assert(ev.pane == "1" and ev.coordinatorId == bindings["1"].id and ev.generation == bindings["1"].generation)
+		table.insert(acknowledgements, table.concat(ev.wake_ids, ","))
+		callback({status = ack_status, body = {ok = ack_ok, acknowledged = ack_ids}}, cx)
+	else
+		fetch(path, options, callback)
+	end
+end
+local function wake(id)
+	return {id = id, coordinatorId = "me", generation = 7, pane = "1", text = "Wake " .. id}
+end
+local function enqueue(id)
+	handle({type = "wake_coordinator", wake = wake(id)}, cx)
+end
+local function replay(...)
+	handle({type = "snapshot", bindings = {me}, wakes = {...}}, cx)
+end
+local function change(state)
+	agent.state = state
+	events.agent_state({pane = 1, new = state}, cx)
+end
+`
+
+test('try_ask rejects busy, exited and failed admission without falling back, then admits the coalesced batch once',()=>run(wakeHarness+`
+local status, fallback = "busy", 0
+cx.agents.ask = function() fallback += 1 end
+cx.agents.try_ask = function(_, pane, text)
+	table.insert(calls, text)
+	if status == "throw" then error("delivery unsupported") end
+	return {status = status}
+end
+enqueue("a")
+enqueue("a")
+enqueue("b")
+tick(0)
+enqueue("b")
+try_flush("1", cx)
+assert(#calls == 1 and #acknowledgements == 0)
+for _, value in ipairs({"exited", "throw", "unknown"}) do
+	status = value
+	tick(1500)
+	assert(#acknowledgements == 0 and not next(sent_wakes))
+end
+status = "accepted"
+tick(1500)
+assert(fallback == 0 and #calls == 5 and calls[5] == "Wake a\\n\\n---\\n\\nWake b")
+assert(#acknowledgements == 1 and acknowledgements[1] == "a,b" and not pending_wakes["1"])
+enqueue("c")
+tick(0)
+assert(#calls == 5)
+tick(1500)
+assert(#calls == 6 and acknowledgements[2] == "c")
+`))
+
+test('queued input survives same-binding replay and waits through working until idle or turn completion',()=>run(wakeHarness+`
+cx.agents.try_ask = function(_, pane, text)
+	table.insert(calls, text)
+	agent.state = "working"
+	return {status = "queued"}
+end
+ack_status = 503
+enqueue("a")
+tick(0)
+tick(1500)
+replay(wake("a"))
+tick(0)
+assert(#calls == 1 and #acknowledgements == 0 and not next(sent_wakes))
+change("working")
+tick(0)
+tick(1500)
+assert(#calls == 1 and #acknowledgements == 0 and not next(sent_wakes))
+change("idle")
+tick(0)
+assert(#calls == 1 and #acknowledgements == 1 and pending_wakes["1"])
+tick(1500)
+assert(#calls == 1 and #acknowledgements == 2)
+ack_status = 200
+replay(wake("a"), wake("b"))
+tick(0)
+assert(#calls == 2 and calls[2] == "Wake b" and acknowledgements[3] == "a")
+assert(#pending_wakes["1"] == 1 and pending_wakes["1"][1].id == "b")
+assert(queued_wakes["1"].keys["me:b"] and not queued_wakes["1"].keys["me:a"])
+change("working")
+tick(0)
+assert(#calls == 2 and #acknowledgements == 3)
+events.agent_finished({pane = 1, result = "done"}, cx)
+tick(0)
+assert(#calls == 2 and calls[2] == "Wake b" and acknowledgements[4] == "b")
+replay(wake("b"))
+tick(0)
+assert(#calls == 2 and acknowledgements[5] == "b" and not pending_wakes["1"])
+`))
+
+test('idle polling recovers a queued turn missed by agent_state and a failed turn also counts as dispatched',()=>run(wakeHarness+`
+cx.agents.try_ask = function(_, pane, text)
+	table.insert(calls, text)
+	agent.state = "working"
+	return {status = "queued"}
+end
+enqueue("a")
+tick(0)
+agent.state = "idle"
+tick(1500)
+assert(acknowledgements[1] == "a" and not queued_wakes["1"])
+enqueue("b")
+tick(0)
+events.agent_finished({pane = 1, result = "failed"}, cx)
+tick(0)
+assert(#calls == 2 and acknowledgements[2] == "b" and not pending_wakes["1"])
+`))
+
+test('queued input is released without ACK on exit and replays on a live replacement',()=>run(wakeHarness+`
+cx.agents.try_ask = function(_, pane, text)
+	table.insert(calls, text)
+	agent.state = "working"
+	return {status = "queued"}
+end
+enqueue("a")
+tick(0)
+change("working")
+tick(0)
+agent.alive, agent.state = false, "idle"
+tick(1500)
+assert(not queued_wakes["1"] and not next(sent_wakes) and #acknowledgements == 0)
+agent.alive = true
+local function replace(generation)
+	local owner, item = table.clone(me), wake("a")
+	owner.generation, item.generation, agent.state = generation, generation, "idle"
+	handle({type = "snapshot", bindings = {owner}, wakes = {item}}, cx)
+	tick(0)
+	assert(#calls == generation - 6 and queued_wakes["1"] and #acknowledgements == 0)
+end
+replace(8)
+change("exited")
+assert(not queued_wakes["1"])
+replace(9)
+events.agent_finished({pane = 1, result = "exited"}, cx)
+assert(not queued_wakes["1"])
+replace(10)
+events.agent_finished({pane = 1, result = "closed"}, cx)
+assert(not queued_wakes["1"])
+replace(11)
+change("idle")
+tick(0)
+assert(#acknowledgements == 1 and acknowledgements[1] == "a")
+`))
+
+test('queued wakes replay on replacement after pane close or generation change without an early ACK',()=>run(wakeHarness+`
+cx.agents.try_ask = function(_, pane, text)
+	table.insert(calls, text)
+	return {status = #calls == 3 and "accepted" or "queued"}
+end
+enqueue("a")
+tick(0)
+change("working")
+tick(0)
+events.pane_closed({pane = 1}, cx)
+assert(not next(queued_wakes) and not next(sent_wakes) and #acknowledgements == 0)
+agent.state = "idle"
+for generation = 8, 9 do
+	local replacement = table.clone(me)
+	replacement.generation = generation
+	local a = wake("a")
+	a.generation = generation
+	handle({type = "snapshot", bindings = {replacement}, wakes = {a}}, cx)
+	tick(0)
+	assert(#calls == generation - 6 and calls[#calls] == "Wake a")
+	if generation == 8 then assert(#acknowledgements == 0 and not next(sent_wakes)) end
+end
+assert(#acknowledgements == 1 and acknowledgements[1] == "a" and not pending_wakes["1"])
+`))
+
+test('513 unacknowledged wakes survive failed ACK and snapshot replay independently of the acknowledged ring',()=>run(wakeHarness+`
+cx.agents.try_ask = function(_, pane, text)
+	table.insert(calls, text)
+	return {status = "accepted"}
+end
+local function many()
+	local wakes = {}
+	for i = 1, 513 do table.insert(wakes, wake(tostring(i))) end
+	handle({type = "snapshot", bindings = {me}, wakes = wakes}, cx)
+end
+ack_status = 503
+many()
+tick(0)
+assert(#calls == 1 and #acknowledgements == 1 and sent_wakes["me:1"] and not next(acknowledged_wakes))
+now += 2000
+many()
+tick(0)
+assert(#calls == 1 and acknowledgements[2] == acknowledgements[1])
+ack_status = 200
+many()
+tick(0)
+assert(#calls == 1 and acknowledgements[3] == acknowledgements[1])
+assert(not next(sent_wakes) and not pending_wakes["1"] and #ack_order == 512)
+`))
+
+test('403, 404 and 409 rejections protect all 515 dispatched wakes through snapshot replay',()=>run(wakeHarness+`
+cx.agents.try_ask = function(_, pane, text)
+	table.insert(calls, text)
+	return {status = "accepted"}
+end
+for i, status in ipairs({403, 404, 409, 200}) do
+	local wakes = {}
+	for id = 1, 515 do table.insert(wakes, wake(tostring(id))) end
+	now += 2000
+	ack_status, ack_ok = status, status == 200
+	handle({type = "snapshot", bindings = {me}, wakes = wakes}, cx)
+	tick(0)
+	assert(#calls == 1 and acknowledgements[i] == acknowledgements[1] and not pending_wakes["1"])
+	if status ~= 200 then
+		assert(not next(acknowledged_wakes))
+		for id = 1, 515 do assert(sent_wakes["me:" .. id]) end
+	end
+end
+assert(not next(sent_wakes) and #ack_order == 512)
+`))
+
+test('repeated 503 ACK retries let an idle pane receive fresh input immediately and only once',()=>run(wakeHarness+`
+cx.agents.try_ask = function(_, pane, text)
+	table.insert(calls, text)
+	return {status = "accepted"}
+end
+ack_status = 503
+enqueue("old")
+tick(0)
+tick(1500)
+tick(1500)
+assert(#calls == 1 and #acknowledgements == 3)
+enqueue("fresh")
+tick(0)
+assert(#calls == 2 and calls[2] == "Wake fresh" and acknowledgements[4] == "old,fresh")
+tick(1500)
+assert(#calls == 2 and sent_wakes["me:old"] and sent_wakes["me:fresh"])
+ack_status = 200
+tick(1500)
+assert(#calls == 2 and not pending_wakes["1"] and not next(sent_wakes))
+`))
+
+test('a partially rejected 515-wake ACK protects all 514 pending IDs on replay without starving new input',()=>run(wakeHarness+`
+cx.agents.try_ask = function(_, pane, text)
+	table.insert(calls, text)
+	return {status = "accepted"}
+end
+local function batch(first, fresh)
+	local wakes = {}
+	for i = first, 515 do table.insert(wakes, wake(tostring(i))) end
+	if fresh then table.insert(wakes, wake("fresh")) end
+	handle({type = "snapshot", bindings = {me}, wakes = wakes}, cx)
+end
+ack_ok, ack_ids = false, {"1"}
+batch(1)
+tick(0)
+assert(#calls == 1 and #acknowledgements == 1 and not pending_wakes["1"])
+assert(#ack_order == 1 and acknowledged_wakes["me:1"] and not sent_wakes["me:1"])
+handle({type = "status_snapshot", bindings = {me}}, cx)
+for i = 2, 515 do assert(sent_wakes["me:" .. i] and not acknowledged_wakes["me:" .. i]) end
+now += 2000
+ack_ids = {"fresh"}
+batch(2, true)
+tick(0)
+local remaining = string.sub(acknowledgements[1], 3)
+assert(#calls == 2 and calls[2] == "Wake fresh" and acknowledgements[2] == remaining .. ",fresh")
+assert(acknowledged_wakes["me:fresh"] and not sent_wakes["me:fresh"] and not pending_wakes["1"])
+for i = 2, 515 do assert(sent_wakes["me:" .. i]) end
+ack_ok, ack_ids = true, nil
+batch(2)
+tick(0)
+assert(#calls == 2 and acknowledgements[3] == remaining and not next(sent_wakes))
+`))
+
+test('an authoritative snapshot releases only sent IDs missing from the broker after a rejected ACK',()=>run(wakeHarness+`
+cx.agents.try_ask = function(_, pane, text)
+	table.insert(calls, text)
+	return {status = "accepted"}
+end
+ack_ok = false
+replay(wake("a"), wake("b"))
+tick(0)
+assert(sent_wakes["me:a"] and sent_wakes["me:b"] and not next(acknowledged_wakes))
+replay(wake("b"))
+assert(not sent_wakes["me:a"] and acknowledged_wakes["me:a"] and sent_wakes["me:b"])
+tick(0)
+assert(#calls == 1 and acknowledgements[2] == "b")
+replay()
+assert(not next(sent_wakes) and acknowledged_wakes["me:b"])
+`))
+
+test('a snapshot while the ACK is in flight preserves the dispatched wake and ignores stale callbacks',()=>run(wakeHarness+`
+local finish, request = nil, tern.fetch
+tern.fetch = function(path, options, callback)
+	if path == "/window/event" and options.body.kind == "wake_delivered" then
+		finish = callback
+	else
+		request(path, options, callback)
+	end
+end
+cx.agents.try_ask = function(_, pane, text)
+	table.insert(calls, text)
+	return {status = "accepted"}
+end
+enqueue("a")
+tick(0)
+local first = finish
+now += 2000
+replay(wake("a"))
+tick(0)
+first({status = 200, body = {ok = true}}, cx)
+assert(#calls == 1 and finish ~= first and sent_wakes["me:a"] and pending_wakes["1"])
+finish({status = 503}, cx)
+assert(sent_wakes["me:a"] and not acknowledged_wakes["me:a"])
+tick(1500)
+finish({status = 200, body = {ok = true}}, cx)
+assert(#calls == 1 and not sent_wakes["me:a"] and acknowledged_wakes["me:a"] and not pending_wakes["1"])
+`))
+
+test('terminal ACK responses after a lost reply release newer wakes without resending the committed prompt',()=>run(wakeHarness+`
+cx.agents.try_ask = function(_, pane, text)
+	table.insert(calls, text)
+	return {status = "accepted"}
+end
+for i, status in ipairs({200, 403, 404, 409}) do
+	local old, fresh = "old" .. i, "fresh" .. i
+	now += 2000
+	ack_status = 503
+	enqueue(old)
+	tick(0)
+	assert(sent_wakes["me:" .. old])
+	ack_status, ack_ok = status, false
+	enqueue(fresh)
+	tick(0)
+	assert(sent_wakes["me:" .. old] and not acknowledged_wakes["me:" .. old])
+	assert(#pending_wakes["1"] == 1 and pending_wakes["1"][1].id == fresh)
+	ack_status, ack_ok = 200, true
+	tick(1500)
+	assert(#calls == i * 2 and calls[#calls] == "Wake " .. fresh and not pending_wakes["1"])
+end
+`))
+
+test('legacy void without a working transition retires after three seconds and releases successors',()=>run(wakeHarness+`
+cx.agents.ask = function(_, pane, text)
+	table.insert(calls, text)
+	if #calls == 2 then return true end
+end
+enqueue("a")
+tick(0)
+enqueue("b")
+tick(0)
+tick(1500)
+assert(#calls == 1 and #acknowledgements == 0)
+tick(1500)
+assert(#calls == 2 and calls[2] == "Wake b" and acknowledgements[1] == "a,b" and not pending_wakes["1"])
+`))
+
+test('legacy ask retries explicit rejection, then observes working before acknowledging a void return',()=>run(wakeHarness+`
+cx.agents.ask = function(_, pane, text)
+	table.insert(calls, text)
+	if #calls == 1 then error("pending prompt") end
+	if #calls == 2 then return false end
+	if #calls == 4 then agent.state = "working" end
+end
+enqueue("a")
+tick(0)
+tick(1500)
+assert(#calls == 2 and #acknowledgements == 0 and not next(sent_wakes))
+tick(1500)
+tick(1500)
+replay(wake("a"))
+tick(0)
+assert(#calls == 3 and #acknowledgements == 0)
+agent.delivery_error = "delivery failed"
+change("waiting_input")
+tick(1500)
+assert(#calls == 3 and #acknowledgements == 0)
+agent.delivery_error = nil
+change("working")
+change("idle")
+tick(0)
+assert(#calls == 3 and acknowledgements[1] == "a")
+enqueue("b")
+tick(0)
+assert(#calls == 4 and acknowledgements[2] == "b")
+`))
+
+test('legacy grace cannot acknowledge an unconfirmed prompt after pane close',()=>run(wakeHarness+`
+cx.agents.ask = function(_, pane, text)
+	table.insert(calls, text)
+	if #calls == 2 then return true end
+end
+enqueue("a")
+tick(0)
+events.pane_closed({pane = 1}, cx)
+now += 3500
+assert(not recheck_pending["1"] and #acknowledgements == 0)
+replay(wake("a"))
+tick(0)
+assert(#calls == 2 and acknowledgements[1] == "a")
+`))
+
+test('a new generation immediately retries unconfirmed legacy input alongside new prompts',()=>run(wakeHarness+`
+cx.agents.ask = function(_, pane, text)
+	table.insert(calls, text)
+	if #calls == 2 then agent.state = "working" end
+end
+enqueue("a")
+tick(0)
+local replacement = table.clone(me)
+replacement.generation = 8
+local a, b = wake("a"), wake("b")
+a.generation, b.generation = 8, 8
+handle({type = "snapshot", bindings = {replacement}, wakes = {a, b}}, cx)
+tick(0)
+assert(now == 0 and #calls == 2 and calls[2] == "Wake a\\n\\n---\\n\\nWake b")
+assert(#acknowledgements == 1 and acknowledgements[1] == "a,b" and not pending_wakes["1"])
+`))
+
+test('a status update replacing the controller releases the legacy guard for an already queued replacement',()=>run(wakeHarness+`
+cx.agents.ask = function(_, pane, text)
+	table.insert(calls, text)
+	if #calls == 2 then return true end
+end
+enqueue("a")
+tick(0)
+local nextOwner, nextWake = table.clone(me), wake("a")
+nextOwner.id, nextOwner.generation = "new", 8
+nextWake.coordinatorId, nextWake.generation = "new", 8
+handle({type = "wake_coordinator", wake = nextWake}, cx)
+tick(0)
+assert(#calls == 1 and #acknowledgements == 0)
+handle({type = "status_snapshot", bindings = {nextOwner}}, cx)
+tick(0)
+assert(now == 0 and #calls == 2 and acknowledgements[1] == "a" and not pending_wakes["1"])
+`))
+
+test('validation rechecks live idle state, cancellation and controller identity before admission',()=>run(wakeHarness+`
+local validate
+tern.fetch = function(path, options, callback)
+	if path == "/api/coordinators/validate" then validate = callback else fetch(path, options, callback) end
+end
+cx.agents.try_ask = function() table.insert(calls, true); return {status = "accepted"} end
+local function validated() validate({status = 200, body = {ok = true}}, cx) end
+enqueue("a")
+tick(0)
+agent.state = "working"
+validated()
+assert(#calls == 0)
+agent.state = "idle"
+tick(1500)
+handle({type = "cancel_wake", wake = wake("a")}, cx)
+validated()
+assert(#calls == 0 and not pending_wakes["1"])
+enqueue("b")
+tick(0)
+handle({type = "status_snapshot", bindings = {peer}}, cx)
+validated()
+assert(#calls == 0 and not pending_wakes["1"])
+`))
+
+const noticeHarness=paneHarness+`
+local shown, removed, posts = {}, {}, 0
+cx.notify = function(_, spec)
+	shown[spec.id] = spec
+	posts += 1
+	return true
+end
+cx.remove_notification = function(_, id)
+	removed[id] = (removed[id] or 0) + 1
+	shown[id] = nil
+end
+local a = {id = "a", name = "Ada", agent = "codex", status = "running", pane = "1", coordinatorId = "me", windowKey = "win"}
+local b = {id = "b", name = "Ben", agent = "claude", status = "queued", pane = "2", coordinatorId = "peer", windowKey = "win"}
+local function finish()
+	snapshot({a, b})
+	a.status, b.status = "done", "failed"
+	snapshot(nil, {a, b})
+end
+`
+
+test('completion notices expire only on the target pane focus or close and keep textual titles',()=>run(noticeHarness+`
+finish()
+snapshot(nil, {a, b})
+assert(posts == 2 and shown["orch:a"].title == "Ada finished" and shown["orch:b"].title == "Ben failed")
+focus(2)
+assert(removed["orch:b"] == 1 and shown["orch:a"].pane == 1)
+snapshot(nil, {a, b})
+focus(2)
+events.pane_closed({pane = 1}, cx)
+snapshot()
+assert(posts == 2 and removed["orch:a"] == 1 and removed["orch:b"] == 1)
+`))
+
+test('late completion snapshots skip both missing and exited coordinator panes',()=>run(noticeHarness+`
+snapshot({a, b})
+panes[1] = nil
+events.pane_closed({pane = 1}, cx)
+panes[2].exited = true
+a.status, b.status = "done", "failed"
+snapshot(nil, {a, b})
+assert(posts == 0 and not next(shown))
+`))
+
+test('completion notices skip error-only exits and non-live agent records even without an exit code',()=>run(noticeHarness+`
+panes[1].error = "failed to launch"
+agents = {{pane = 2, alive = false, state = "idle"}}
+finish()
+assert(posts == 0 and not next(shown))
+a.status, b.status = "running", "queued"
+panes[1].error, panes[1].exited = nil, 0
+agents = {{pane = 2, alive = true, state = "exited"}}
+finish()
+assert(posts == 0 and not next(shown))
+`))
+
+test('dismissal, disappearance, restart and handoff retire stale completion IDs once',()=>run(noticeHarness+`
+finish()
+a.dismissed = true
+snapshot(nil, {a})
+assert(removed["orch:a"] == 1 and removed["orch:b"] == 1)
+a.dismissed, a.status, b.status = false, "running", "running"
+finish()
+a.status, b.coordinatorId = "queued", "me"
+snapshot({a}, {b})
+assert(removed["orch:a"] == 2 and removed["orch:b"] == 2)
+b.status, b.coordinatorId = "queued", "peer"
+finish()
+handle({type = "status_snapshot", bindings = {me, peer}, recent = {a, b}, coordinators = {
+	{id = "me", pane = "2", windowKey = "win", state = "attached", activeCount = 0, interruptedCount = 0},
+	{id = "peer", pane = "2", windowKey = "other", state = "attached", activeCount = 0, interruptedCount = 0},
+}}, cx)
+assert(removed["orch:a"] == 3 and removed["orch:b"] == 3 and posts == 6)
+`))
+
+test('waiting notices survive focus until resolved and suppressed notifications need no removal',()=>run(noticeHarness+`
+a.waiting = true
+snapshot({a, b})
+focus(1)
+assert(shown["orch:a"].title == "Ada needs input" and not next(removed))
+a.waiting = false
+snapshot({a, b})
+assert(removed["orch:a"] == 1)
+cx.notify = function() return false end
+finish()
+events.unload({}, cx)
+assert(removed["orch:a"] == 1 and not removed["orch:b"])
+`))
+
 test('pane creation adopts only a live local pane and waits for a fresh binding before control or wake delivery',()=>run(paneHarness+`
 local foreign = table.clone(peer)
 foreign.windowKey = "source"

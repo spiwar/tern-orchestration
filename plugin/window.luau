@@ -1,11 +1,13 @@
 local pending_wakes = {}
+local queued_wakes = {}
 local inflight_until = {}
 local recheck_pending = {}
 local validating = {}
 local sent_wakes = {}
-local sent_order = {}
-local sent_cursor = 1
-local sent_limit = 512
+local acknowledged_wakes = {}
+local ack_order = {}
+local ack_cursor = 1
+local ack_limit = 512
 local bindings = {}
 local stream_ready = false
 local stopped = false
@@ -1740,14 +1742,14 @@ end
 local function wake_key(wake)
 	return (wake.coordinatorId or "") .. ":" .. wake.id
 end
-local function remember_sent(wake)
-	local key = wake_key(wake)
-	if sent_wakes[key] then return end
-	local oldest = sent_order[sent_cursor]
-	if oldest then sent_wakes[oldest] = nil end
-	sent_order[sent_cursor] = key
-	sent_cursor = sent_cursor % sent_limit + 1
-	sent_wakes[key] = true
+local function remember_ack(key)
+	sent_wakes[key] = nil
+	if acknowledged_wakes[key] then return end
+	local oldest = ack_order[ack_cursor]
+	if oldest then acknowledged_wakes[oldest] = nil end
+	ack_order[ack_cursor] = key
+	ack_cursor = ack_cursor % ack_limit + 1
+	acknowledged_wakes[key] = true
 end
 local function prune_wakes(pane, discard)
 	local q = pending_wakes[pane]
@@ -1761,26 +1763,83 @@ local function prune_wakes(pane, discard)
 	end
 	for i = #q, remain + 1, -1 do q[i] = nil end
 	if remain == 0 then pending_wakes[pane] = nil end
+	local queued = queued_wakes[pane]
+	if queued then
+		for _, item in ipairs(q) do
+			if queued.keys[wake_key(item)] and wake_matches(item, queued.binding) then return end
+		end
+		queued_wakes[pane] = nil
+	end
 end
 local schedule_recheck
-local function idle_agent(pane, cx)
+local function pane_alive(info)
+	return info and info.alive ~= false and not info.exited and not info.error and (info.state or info.status) ~= "exited"
+end
+local function wake_agent(pane, cx)
 	for _, agent in ipairs(cx.agents:list()) do
-		if pane_key(agent.pane) == pane and (agent.state or agent.status) == "idle" then return agent.pane end
+		if pane_key(agent.pane) == pane then
+			if not pane_alive(agent) or not pane_alive(cx.session:pane(agent.pane)) then return nil, "exited" end
+			if not agent.delivery_error then return agent.pane, agent.state or agent.status end
+			return
+		end
 	end
+end
+local function observe_queued(pane, state, finished)
+	local queued = queued_wakes[pane]
+	if not queued then return end
+	if state == "exited" or not same_binding(queued.binding, bindings[pane]) then
+		queued_wakes[pane], inflight_until[pane] = nil, nil
+		return
+	end
+	if not state then return end
+	if not finished then
+		if queued.legacy_until then
+			if state ~= "working" and tern.now() < queued.legacy_until then return end
+		elseif state ~= "idle" then
+			-- Tern reports working even while it still holds an undispatched prompt.
+			return
+		end
+	end
+	queued_wakes[pane] = nil
+	for _, item in ipairs(pending_wakes[pane] or {}) do
+		local key = wake_key(item)
+		if queued.keys[key] and wake_matches(item, queued.binding) then
+			item.sent = true
+			sent_wakes[key] = true
+		end
+	end
+end
+local function wake_ready(pane, state)
+	return state == "idle" and not queued_wakes[pane] and tern.now() >= (inflight_until[pane] or 0)
+end
+local function submit_wake(cx, pane, text)
+	local agent, live = wake_agent(pane, cx)
+	if not wake_ready(pane, live) then return end
+	inflight_until[pane] = tern.now() + 1000
+	if type(cx.agents.try_ask) == "function" then
+		local result = cx.agents:try_ask(agent, text)
+		return type(result) == "table" and result.status
+	end
+	-- Older Tern returns no value on success and exposes pending prompts as working.
+	local result = cx.agents:ask(agent, text)
+	if result == nil then
+		local _, after = wake_agent(pane, cx)
+		return after == "working" and "accepted" or "legacy"
+	end
+	return result == true and "accepted"
 end
 local function try_flush(pane, cx)
 	local q = pending_wakes[pane]
 	if stopped or not stream_ready or not cx or not q or validating[pane] then return end
 	local binding = bindings[pane]
-	local batch, ready, waiting = {}, nil, false
+	local _, state = wake_agent(pane, cx)
+	observe_queued(pane, state)
+	local batch, ready, waiting = {}, wake_ready(pane, state), false
 	for _, item in ipairs(q) do
 		if wake_matches(item, binding) then
-			item.sent = item.sent or sent_wakes[wake_key(item)]
-			if not item.sent and ready == nil then
-				ready = tern.now() >= (inflight_until[pane] or 0) and idle_agent(pane, cx) ~= nil
-			end
-			if item.sent or ready then batch[item] = true
-			else waiting = true end
+			local key = wake_key(item)
+			item.sent = item.sent or sent_wakes[key] or acknowledged_wakes[key]
+			if item.sent or ready then batch[item] = true else waiting = true end
 		end
 	end
 	if not next(batch) then
@@ -1799,29 +1858,51 @@ local function try_flush(pane, cx)
 	local function deliver(next_cx)
 		if validating[pane] ~= batch then return end
 		if stopped or not stream_ready or not next_cx or not same_binding(binding, bindings[pane]) then finish(false); return end
-		local ids, texts = {}, {}
+		local texts = {}
+		for _, item in ipairs(pending_wakes[pane] or {}) do
+			if batch[item] and not item.sent then table.insert(texts, item.text) end
+		end
+		local submitted
+		if #texts > 0 then
+			local ok, result = pcall(submit_wake, next_cx, pane, table.concat(texts, "\n\n---\n\n"))
+			if ok then submitted = result end
+		end
+		local ids, keys = {}, {}
 		for _, item in ipairs(pending_wakes[pane] or {}) do
 			if batch[item] then
-				table.insert(ids, item.id)
-				if not item.sent and not sent_wakes[wake_key(item)] then table.insert(texts, item.text) end
+				if item.sent or submitted == "accepted" then
+					table.insert(ids, item.id)
+					item.sent = true
+					sent_wakes[wake_key(item)] = true
+				else
+					batch[item] = nil
+					keys[wake_key(item)] = true
+				end
 			end
 		end
-		if #ids == 0 then finish(true); return end
-		if #texts > 0 then
-			local agent = idle_agent(pane, next_cx)
-			if not agent then finish(false); return end
-			local ok, submitted = pcall(function() return next_cx.agents:ask(agent, table.concat(texts, "\n\n---\n\n")) end)
-			inflight_until[pane] = tern.now() + 1000
-			if not ok or submitted == false then finish(false); return end
-			for item in pairs(batch) do
-				item.sent = true
-				remember_sent(item)
-			end
+		if submitted == "queued" or submitted == "legacy" then
+			queued_wakes[pane] = {binding = binding, keys = keys, legacy_until = submitted == "legacy" and tern.now() + 3000 or nil}
 		end
+		if #ids == 0 then finish(false); return end
 		post_event("wake_delivered", {
 			wake_ids = ids, pane = pane, coordinatorId = binding and binding.id, generation = binding and binding.generation,
 		}, b, function(result)
-			finish((result.status >= 200 and result.status < 300) or result.status == 403 or result.status == 409)
+			if validating[pane] ~= batch then return end
+			local success = result.status >= 200 and result.status < 300
+			if success then
+				local data = broker_result(result)
+				local acknowledged
+				if data and data.ok == false then
+					acknowledged = {}
+					if type(data.acknowledged) == "table" then
+						for _, id in ipairs(data.acknowledged) do acknowledged[id] = true end
+					end
+				end
+				for item in pairs(batch) do
+					if item.sent and (not acknowledged or acknowledged[item.id]) then remember_ack(wake_key(item)) end
+				end
+			end
+			finish(success or result.status == 403 or result.status == 404 or result.status == 409)
 		end)
 	end
 	if binding then
@@ -1858,7 +1939,9 @@ local function queue_wake(wake)
 	for _, item in ipairs(q) do
 		if item.id == wake.id and item.coordinatorId == wake.coordinatorId and item.generation == wake.generation then return end
 	end
-	wake.sent = sent_wakes[wake_key(wake)]
+	local key = wake_key(wake)
+	wake.sent = sent_wakes[key] or acknowledged_wakes[key]
+	if wake.sent then sent_wakes[key] = wake.sent end
 	table.insert(q, wake)
 	pending_wakes[pane] = q
 	schedule_recheck(pane, 0)
@@ -1870,61 +1953,75 @@ local function cancel_wake(wake)
 	end)
 end
 local seen_workers = nil
-local function notify_workers(x, cx)
+local function remove_worker_notice(cx, worker)
+	if not worker.notice then return end
+	if cx and type(cx.remove_notification) == "function" then
+		pcall(function() cx:remove_notification(worker.notice) end)
+	end
+	worker.notice = nil
+end
+local function clear_pane_notices(cx, pane, include_waiting)
+	for _, worker in pairs(seen_workers or {}) do
+		if worker.pane == pane and (include_waiting or not worker.waiting) then remove_worker_notice(cx, worker) end
+	end
+end
+local function notify_workers(x, cx, lookup)
 	local current, owners = {}, {}
 	for _, owner in ipairs(x.coordinators or {}) do owners[owner.id] = owner end
 	local list = {}
 	for _, w in ipairs(x.workers or {}) do
-		if not w.native then table.insert(list, w) end
+		if not w.native and not w.dismissed then table.insert(list, w) end
 	end
-	for _, w in ipairs(x.recent or {}) do table.insert(list, w) end
+	for _, w in ipairs(x.recent or {}) do
+		if not w.dismissed then table.insert(list, w) end
+	end
 	for _, w in ipairs(list) do
-		current[w.id] = {status = w.status, waiting = w.waiting == true}
+		local owner = owners[w.coordinatorId]
+		current[w.id] = {
+			status = w.status, waiting = w.waiting == true, coordinatorId = w.coordinatorId,
+			pane = pane_key((owner and owner.pane) or w.pane),
+			windowKey = (owner and owner.windowKey) or w.windowKey or window_key,
+		}
 	end
 	if not seen_workers then
 		seen_workers = current
 		return
 	end
-	if cx and type(cx.notify) == "function" then
-		if type(cx.remove_notification) == "function" then
-			for id, prev in pairs(seen_workers) do
-				if prev.waiting and not current[id] then
-					pcall(function() cx:remove_notification("orch:" .. id) end)
-				end
-			end
+	for id, prev in pairs(seen_workers) do
+		local worker = current[id]
+		if worker and worker.pane == prev.pane and worker.windowKey == prev.windowKey and worker.coordinatorId == prev.coordinatorId
+			and worker.waiting == prev.waiting and (worker.waiting or worker.status == prev.status) then
+			worker.notice = prev.notice
+		else
+			remove_worker_notice(cx, prev)
 		end
+	end
+	if cx and type(cx.notify) == "function" then
 		for _, w in ipairs(list) do
-			local owner = owners[w.coordinatorId]
-			local key = (owner and owner.windowKey) or w.windowKey or window_key
-			if key == window_key then
-				local prev = seen_workers[w.id]
+			local worker, prev = current[w.id], seen_workers[w.id]
+			if worker.windowKey == window_key and not worker.notice then
+				local suffix
+				if worker.waiting and not (prev and prev.waiting and prev.pane == worker.pane and prev.windowKey == window_key) then
+					suffix = " needs input"
+				elseif (w.status == "done" or w.status == "failed") and prev and (prev.status == "running" or prev.status == "queued") then
+					suffix = w.status == "failed" and " failed" or " finished"
+				end
+				if not suffix then continue end
+				local target = tonumber(worker.pane)
+				if not worker.waiting then
+					local info = target and cx.session:pane(target)
+					if not pane_alive(info) then continue end
+					local agent = lookup(worker.pane)
+					if agent and not pane_alive(agent) then continue end
+				end
 				local name = text_value(w.name) or w.agent
 				if name == w.id then name = w.agent end
-				local target_pane = tonumber((owner and owner.pane) or w.pane)
 				local nid = "orch:" .. w.id
-				if w.waiting and not (prev and prev.waiting) then
-					pcall(function()
-						cx:notify({
-							id = nid,
-							title = concise(name, 36) .. " needs input",
-							body = concise(w.summary or w.task or "Waiting for your response", 120),
-							pane = target_pane,
-						})
-					end)
-				elseif (w.status == "done" or w.status == "failed") and prev and (prev.status == "running" or prev.status == "queued") then
-					pcall(function()
-						cx:notify({
-							id = nid,
-							title = concise(name, 36) .. (w.status == "failed" and " failed" or " finished"),
-							body = concise(w.error or w.summary or w.task or w.status, 120),
-							pane = target_pane,
-						})
-					end)
-				elseif prev and prev.waiting and not w.waiting then
-					if type(cx.remove_notification) == "function" then
-						pcall(function() cx:remove_notification(nid) end)
-					end
-				end
+				local body = worker.waiting and (w.summary or w.task or "Waiting for your response") or (w.error or w.summary or w.task or w.status)
+				local ok, posted = pcall(function()
+					return cx:notify({id = nid, title = concise(name, 36) .. suffix, body = concise(body, 120), pane = target})
+				end)
+				if ok and posted ~= false then worker.notice = nid end
 			end
 		end
 	end
@@ -2318,10 +2415,22 @@ local function update_snapshot(x, cx)
 		reset_adoptions()
 		stream_ready = true
 		pending_wakes, validating = {}, {}
-		for _, wake in ipairs(x.wakes or {}) do queue_wake(wake) end
+		local pending = {}
+		for _, wake in ipairs(x.wakes or {}) do
+			pending[wake_key(wake)] = true
+			queue_wake(wake)
+		end
+		for key in pairs(sent_wakes) do
+			if not pending[key] then remember_ack(key) end
+		end
 	else
 		for pane, claim in pairs(adoptions) do
 			if not same_binding(claim.binding, bindings[pane]) then cancel_adoption(pane) end
+		end
+	end
+	for pane, queued in pairs(queued_wakes) do
+		if not pending_wakes[pane] or not same_binding(queued.binding, bindings[pane]) then
+			queued_wakes[pane], inflight_until[pane] = nil, nil
 		end
 	end
 	for pane in pairs(pending_wakes) do
@@ -2340,7 +2449,7 @@ local function update_snapshot(x, cx)
 	set_widget(x, cx, lookup)
 	sync_chat_pins(cx)
 	sync_panes(cx, lookup, x.type == "status_snapshot" and old or nil)
-	notify_workers(x, cx)
+	notify_workers(x, cx, lookup)
 	refresh_panels(cx)
 end
 local widget_canvases = {}
@@ -2557,6 +2666,7 @@ tern.timer(0, boot)
 tern.on("focus", function(_, cx)
 	focus_epoch += 1
 	local pane, info = remember_target(cx)
+	if pane then clear_pane_notices(cx, last_focused_pane, false) end
 	if pane and update_pane_icon(cx, last_focused_pane, info) then render_pane_icons() end
 	if focused_panel then tern.timer(0, refresh_panels) end
 	if widget_page ~= 1 or widget_detail then
@@ -2577,15 +2687,31 @@ tern.on("pane_created", function(ev, cx)
 end)
 tern.on("agent_state", function(ev, cx)
 	local pane = pane_key(ev.pane)
-	if (ev.new or ev.state) == "idle" then
-		if pending_wakes[pane] then schedule_recheck(pane, 0) end
-	else
-		inflight_until[pane] = nil
+	local state = ev.new or ev.state
+	if state ~= "idle" then inflight_until[pane] = nil end
+	if state == "exited" then
+		observe_queued(pane, "exited")
+	elseif queued_wakes[pane] and (state == "idle" or queued_wakes[pane].legacy_until and state == "working") then
+		local _, live = wake_agent(pane, cx)
+		observe_queued(pane, live)
 	end
+	if pending_wakes[pane] and (state == "idle" or state == "working") then schedule_recheck(pane, 0) end
 	sync_event_pane(ev, cx)
 	post_event("agent_state", ev)
 end)
-tern.on("agent_finished", function(ev) post_event("agent_finished", ev) end)
+tern.on("agent_finished", function(ev, cx)
+	local pane = pane_key(ev.pane)
+	if queued_wakes[pane] then
+		if ev.result == "exited" or ev.result == "closed" then
+			observe_queued(pane, "exited")
+		elseif ev.result == "done" or ev.result == "failed" then
+			local _, live = wake_agent(pane, cx)
+			observe_queued(pane, live, true)
+			schedule_recheck(pane, 0)
+		end
+	end
+	post_event("agent_finished", ev)
+end)
 pcall(tern.on, "notification_action", function(ev, cx)
 	if not ev or type(ev.id) ~= "string" or string.sub(ev.id, 1, 5) ~= "orch:" then return end
 	if ev.pane and cx and cx.session and type(cx.session.clear_alert) == "function" then
@@ -2594,6 +2720,7 @@ pcall(tern.on, "notification_action", function(ev, cx)
 end)
 tern.on("pane_closed", function(ev, cx)
 	local pane = pane_key(ev.pane)
+	clear_pane_notices(cx, pane, true)
 	cancel_adoption(pane)
 	chat_pins[pane] = nil
 	widget_canvases[pane] = nil
@@ -2601,7 +2728,7 @@ tern.on("pane_closed", function(ev, cx)
 	for owner, block in pairs(widget_browsers) do
 		if pane_key(block) == pane then widget_browsers[owner] = nil end
 	end
-	pending_wakes[pane], validating[pane], inflight_until[pane] = nil, nil, nil
+	pending_wakes[pane], queued_wakes[pane], validating[pane], inflight_until[pane] = nil, nil, nil, nil
 	if recheck_pending[pane] then
 		recheck_pending[pane].timer:cancel()
 		recheck_pending[pane] = nil
@@ -2734,6 +2861,7 @@ tern.chrome.widget("worker", {
 })
 tern.on("unload", function(_, cx)
 	stopped = true
+	for _, worker in pairs(seen_workers or {}) do remove_worker_notice(cx, worker) end
 	reset_adoptions()
 	for pane in pairs(chat_pins) do clear_pin(cx, tonumber(pane)) end
 end)

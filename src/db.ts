@@ -114,7 +114,7 @@ export class CoordinatorLeases{
  }
 }
 
-type WorkerRow=Omit<WorkerRecord,'agent'|'dismissed'|'filesModified'|'plan'>&{agent:string|null;dismissed:number|null;filesModified:string|null;plan:string|null}
+type WorkerRow=Omit<WorkerRecord,'agent'|'dismissed'|'filesModified'|'plan'>&{agent:string|null;dismissed:number|null;filesModified:string|null;plan:string|null;pruned:number}
 type QuestionRow=Omit<QuestionRecord,'options'|'kind'|'fields'>&{options:string|null;kind:QuestionRecord['kind']|null;fields:string|null}
 type WidgetRow=Omit<WidgetRecord,'spec'>&{specJson:string|null}
 function rowWidget({specJson,...row}:WidgetRow):WidgetRecord{
@@ -145,6 +145,7 @@ CREATE INDEX IF NOT EXISTS tool_events_worker ON tool_events(workerId,id);
 CREATE INDEX IF NOT EXISTS tool_events_activity ON tool_events(workerId,MAX(t0,COALESCE(t1,t0)));
 CREATE TABLE IF NOT EXISTS questions(id TEXT PRIMARY KEY,workerId TEXT,dispatchId TEXT,question TEXT,options TEXT,status TEXT,answer TEXT,createdAt INTEGER,answeredAt INTEGER);
 CREATE TABLE IF NOT EXISTS transcript_entries(id INTEGER PRIMARY KEY AUTOINCREMENT,workerId TEXT,dispatchId TEXT,kind TEXT,text TEXT,createdAt INTEGER,report TEXT);
+CREATE INDEX IF NOT EXISTS transcript_worker ON transcript_entries(workerId,id);
 CREATE INDEX IF NOT EXISTS transcript_system_dispatch ON transcript_entries(workerId,dispatchId) WHERE kind='system';
 CREATE TABLE IF NOT EXISTS chat_annotations(id TEXT PRIMARY KEY,coordinatorId TEXT NOT NULL,pane TEXT NOT NULL,quote TEXT NOT NULL,badge TEXT NOT NULL,note TEXT NOT NULL,tone TEXT NOT NULL,look TEXT NOT NULL,createdAt INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS wakes(id TEXT PRIMARY KEY,windowKey TEXT,pane TEXT,workerId TEXT,kind TEXT,text TEXT,status TEXT,createdAt INTEGER,deliveredAt INTEGER);
@@ -165,7 +166,7 @@ CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY,sourcePane TEXT,sourceWi
     ['tool_events','details','TEXT'],['dispatches','usage','TEXT'],['transcript_entries','compaction','TEXT'],['transcript_entries','afterToolId','INTEGER'],
     ['transcript_entries','report','TEXT'],['workers','agent',"TEXT DEFAULT 'codex'"],
     ['workers','supportsImages','INTEGER'],['worker_messages','images','TEXT'],['workers','plan','TEXT'],['workers','currentMode','TEXT'],['workers','sessionTitle','TEXT'],
-    ['workers','coordinatorId','TEXT'],['workers','interruptedAt','INTEGER'],
+    ['workers','coordinatorId','TEXT'],['workers','interruptedAt','INTEGER'],['workers','pruned','INTEGER NOT NULL DEFAULT 0'],
     ['wakes','coordinatorId','TEXT'],['questions','kind','TEXT'],['questions','fields','TEXT'],
     ['handoffs','sourceCoordinatorId','TEXT'],['handoffs','targetCoordinatorId','TEXT'],
     ['handoffs','state','TEXT'],['handoffs','error','TEXT'],
@@ -193,6 +194,8 @@ DROP TABLE IF EXISTS coordinator_displaced;`)
    if(floor>userVersion)this.db.exec(`PRAGMA user_version=${floor}`)
    this.leases.nextGeneration=floor
    this.db.exec(`CREATE INDEX IF NOT EXISTS workers_coordinator ON workers(coordinatorId);
+CREATE INDEX IF NOT EXISTS workers_settled ON workers(COALESCE(settledAt,createdAt) DESC,id DESC) WHERE status IN ('done','failed','stopped');
+CREATE INDEX IF NOT EXISTS workers_unpruned ON workers(id) WHERE pruned=0 AND status IN ('done','failed','stopped');
 CREATE INDEX IF NOT EXISTS wakes_coordinator_pending ON wakes(coordinatorId,createdAt) WHERE status='pending';
 CREATE INDEX IF NOT EXISTS questions_worker_pending ON questions(workerId) WHERE status='pending';
 CREATE INDEX IF NOT EXISTS wakes_question ON wakes(questionId) WHERE questionId IS NOT NULL;
@@ -214,7 +217,7 @@ CREATE INDEX IF NOT EXISTS dispatches_token ON dispatches(tokenHash) WHERE token
   const address=coordinatorAddressPrefix+id
   return {pane:address,windowKey:address}
  }
- private rowWorker(r:WorkerRow):WorkerRecord{
+ private rowWorker({pruned,...r}:WorkerRow):WorkerRecord{
   const coordinatorId=r.coordinatorId??undefined
   const route=this.resolveRoute(coordinatorId,r.pane,r.windowKey)
   return{...r,...route,supportsImages:r.supportsImages==null?undefined:!!r.supportsImages,agent:r.agent??'codex',dismissed:!!r.dismissed,filesModified:JSON.parse(r.filesModified||'[]'),model:r.model??undefined,effort:r.effort??undefined,startedAt:r.startedAt??undefined,settledAt:r.settledAt??undefined,summary:r.summary??undefined,output:r.output??undefined,error:r.error??undefined,reportPath:r.reportPath??undefined,tokens:r.tokens??undefined,contextPct:r.contextPct??undefined,currentDoing:r.currentDoing??undefined,acpSessionId:r.acpSessionId??undefined,executedModel:r.executedModel??undefined,executedEffort:r.executedEffort??undefined,worktreePath:r.worktreePath??undefined,worktreeBranch:r.worktreeBranch??undefined,plan:r.plan?JSON.parse(r.plan):undefined,currentMode:r.currentMode??undefined,sessionTitle:r.sessionTitle??undefined,coordinatorId,interruptedAt:r.interruptedAt??undefined}
@@ -241,7 +244,7 @@ CREATE INDEX IF NOT EXISTS dispatches_token ON dispatches(tokenHash) WHERE token
    x.pane=cur.pane;x.windowKey=cur.windowKey
    dbPane=dbWindowKey=coordinatorAddressPrefix+cur.coordinatorId
   }
-  this.db.run('UPDATE workers SET pane=?,windowKey=?,task=?,model=?,effort=?,mode=?,status=?,dismissed=?,createdAt=?,updatedAt=?,startedAt=?,settledAt=?,summary=?,output=?,error=?,reportPath=?,filesModified=?,toolCount=?,tokens=?,contextPct=?,currentDoing=?,acpSessionId=?,executedModel=?,executedEffort=?,worktreePath=?,worktreeBranch=?,cwd=?,agent=?,plan=?,currentMode=?,sessionTitle=?,interruptedAt=?,supportsImages=? WHERE id=?',[dbPane,dbWindowKey,x.task,x.model??null,x.effort??null,x.mode,x.status,x.dismissed?1:0,x.createdAt,x.updatedAt,x.startedAt??null,x.settledAt??null,x.summary??null,x.output??null,x.error??null,x.reportPath??null,JSON.stringify(x.filesModified),x.toolCount,x.tokens??null,x.contextPct??null,x.currentDoing??null,x.acpSessionId??null,x.executedModel??null,x.executedEffort??null,x.worktreePath??null,x.worktreeBranch??null,x.cwd,x.agent,x.plan?JSON.stringify(x.plan):null,x.currentMode??null,x.sessionTitle??null,x.interruptedAt??null,x.supportsImages==null?null:+x.supportsImages,x.id])
+  this.db.run('UPDATE workers SET pane=?,windowKey=?,task=?,model=?,effort=?,mode=?,status=?,dismissed=?,createdAt=?,updatedAt=?,startedAt=?,settledAt=?,summary=?,output=?,error=?,reportPath=?,filesModified=?,toolCount=?,tokens=?,contextPct=?,currentDoing=?,acpSessionId=?,executedModel=?,executedEffort=?,worktreePath=?,worktreeBranch=?,cwd=?,agent=?,plan=?,currentMode=?,sessionTitle=?,interruptedAt=?,supportsImages=?,pruned=CASE WHEN ? THEN 0 ELSE pruned END WHERE id=?',[dbPane,dbWindowKey,x.task,x.model??null,x.effort??null,x.mode,x.status,x.dismissed?1:0,x.createdAt,x.updatedAt,x.startedAt??null,x.settledAt??null,x.summary??null,x.output??null,x.error??null,x.reportPath??null,JSON.stringify(x.filesModified),x.toolCount,x.tokens??null,x.contextPct??null,x.currentDoing??null,x.acpSessionId??null,x.executedModel??null,x.executedEffort??null,x.worktreePath??null,x.worktreeBranch??null,x.cwd,x.agent,x.plan?JSON.stringify(x.plan):null,x.currentMode??null,x.sessionTitle??null,x.interruptedAt??null,x.supportsImages==null?null:+x.supportsImages,+(x.status==='running'||x.status==='queued'),x.id])
   return x
  }
  worker(id:string){const r=this.db.query<WorkerRow,[string]>('SELECT * FROM workers WHERE id=?').get(id);return r?this.rowWorker(r):undefined}
@@ -265,6 +268,40 @@ CREATE INDEX IF NOT EXISTS dispatches_token ON dispatches(tokenHash) WHERE token
  }
  workersForCoordinator(coordinatorId:string,includeDismissed=false){
   return this.db.query<WorkerRow,[string,number]>('SELECT * FROM workers WHERE coordinatorId=? AND (? OR NOT COALESCE(dismissed,0))').all(coordinatorId,+includeDismissed).map(r=>this.rowWorker(r))
+ }
+ pruneWorkerHistory(busy:ReadonlySet<string>=new Set()){
+  return this.db.transaction(()=>{
+   const batchSize=128
+   type Candidate={id:string;transcript_entries:number|null;tool_events:number|null}
+   const candidates=this.db.query<Candidate,[string,number]>(`SELECT id,
+    (SELECT id FROM transcript_entries WHERE workerId=old.id ORDER BY id DESC LIMIT 1 OFFSET 128) AS transcript_entries,
+    (SELECT id FROM tool_events WHERE workerId=old.id ORDER BY id DESC LIMIT 1 OFFSET 32) AS tool_events
+    FROM workers AS old INDEXED BY workers_unpruned
+    WHERE pruned=0 AND status IN ('done','failed','stopped')
+    AND id NOT IN (SELECT id FROM workers WHERE status IN ('done','failed','stopped')
+     ORDER BY COALESCE(settledAt,createdAt) DESC,id DESC LIMIT 40)
+    AND id NOT IN (SELECT value FROM json_each(?))
+    AND NOT EXISTS (SELECT 1 FROM dispatches WHERE workerId=old.id AND status='running')
+    AND NOT EXISTS (SELECT 1 FROM questions WHERE workerId=old.id AND status='pending')
+    AND NOT EXISTS (SELECT 1 FROM worker_messages WHERE workerId=old.id AND status='queued')
+    LIMIT ?`).all(JSON.stringify([...busy]),batchSize)
+   const completed:string[]=[]
+   let remaining=2048
+   for(const worker of candidates){
+    for(const table of ['transcript_entries','tool_events'] as const){
+     const cutoff=worker[table]
+     if(cutoff===null)continue
+     remaining-=this.db.query(`DELETE FROM ${table} WHERE id IN (
+      SELECT id FROM ${table} WHERE workerId=? AND id<=? ORDER BY id LIMIT ?
+     )`).run(worker.id,cutoff,remaining).changes
+     if(!remaining)break
+    }
+    if(!remaining)break
+    completed.push(worker.id)
+   }
+   if(completed.length)this.db.query('UPDATE workers SET pruned=1 WHERE id IN (SELECT value FROM json_each(?))').run(JSON.stringify(completed))
+   return !remaining||candidates.length===batchSize
+  }).immediate()
  }
  recoverWorkers():{workerId:string}[]{
   const queued=this.db.transaction(()=>{
@@ -318,7 +355,7 @@ INSERT OR IGNORE INTO coordinators(id,provider)
   this.db.transaction(()=>{
    this.db.run('INSERT INTO dispatches (id,workerId,task,status,createdAt,finishedAt,followUpOf,clientRequestId,reported,tokenHash) VALUES (?,?,?,?,?,?,?,?,?,?)',
     [x.id,x.workerId,x.task,x.status,x.createdAt,x.finishedAt??null,x.followUpOf??null,x.clientRequestId??null,x.reported?1:0,token?hashToken(token):null])
-   this.db.run('UPDATE workers SET turnEpoch=turnEpoch+1 WHERE id=?',[x.workerId])
+   this.db.run('UPDATE workers SET turnEpoch=turnEpoch+1,pruned=0 WHERE id=?',[x.workerId])
   }).immediate()
   return x
  }

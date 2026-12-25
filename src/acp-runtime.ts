@@ -2,7 +2,7 @@ import {boundedOutput,providerUsage,structured,type WorkerUsage} from './worker-
 import {BackgroundJobs} from './background-jobs'
 import {planPermission} from './plan-review'
 import {AcpClient} from './acp-client'
-import {questionFields,elicitationValue} from './worker-questions'
+import {questionFields,elicitationValue,requesterLabel} from './worker-questions'
 import {acpInitialize,configOptions,matchCatalogModel,mergeSessionConfig,modeName,parseAgentCatalog,selectChoices,unavailableModel,type AcpSessionConfig,type ModelSuggestion} from './agent-catalog'
 import {resolveAgent,type AgentSpec} from './agent-registry'
 import {modeCandidates,providerProfile} from './provider-profiles'
@@ -18,10 +18,10 @@ export interface RuntimeHooks{
  sessionReady?(workerId:string,x:Partial<Pick<WorkerRecord,'acpSessionId'|'executedModel'|'executedEffort'|'currentMode'|'sessionTitle'|'plan'|'supportsImages'>>):void
  catalog?(entry:AgentCatalogEntry):void
  findModelSuggestion?(model:string,agent:string):ModelSuggestion|undefined
- askCoordinator?(workerId:string,dispatchId:string,question:string,options?:string[],kind?:QuestionRecord['kind'],signal?:AbortSignal,accept?:(x:string)=>boolean,fields?:QuestionRecord['fields']):Promise<string>
+ askCoordinator?(workerId:string,dispatchId:string,question:string,options?:string[],kind?:QuestionRecord['kind'],signal?:AbortSignal,accept?:(x:string)=>boolean,fields?:QuestionRecord['fields'],onAnswer?:()=>void):Promise<string>
  promptDone(worker:WorkerRecord,dispatch:DispatchRecord,output:string,stopReason?:string):void
  error(worker:WorkerRecord,dispatch:DispatchRecord,error:string):void
- permission(worker:WorkerRecord,dispatch:DispatchRecord,request:any,signal?:AbortSignal):Promise<any>
+ permission(worker:WorkerRecord,dispatch:DispatchRecord,request:any,signal?:AbortSignal,requester?:string,onAnswer?:()=>void):Promise<any>
 }
 export interface RuntimeStartOptions{brokerJsonPath:string;cliPath:string;bunExe:string;settingsPath?:string;agentOverrides?:AgentSpec[];codexAcpPath?:string;command?:string[];catalog?:AgentCatalogEntry;priorContext?:string;dispatchToken?:string;brokerUrl?:string;mcpHttp?:boolean}
 export function mapMode(mode:PermissionMode='ask',agent='codex'){return modeCandidates(agent,mode)[0]}
@@ -79,8 +79,20 @@ function cancelAnswer(answer:string){return /^(?:cancel$|error:)/i.test(answer)}
 function nonBlank(value:unknown):value is string{return typeof value==='string'&&value.trim()!==''}
 function workId(id:unknown):id is string{return typeof id==='string'&&id.length>0}
 function cancelled(state:unknown){return typeof state==='string'&&/^(cancelled|canceled|stopped|interrupted|aborted)$/i.test(state)}
+const terminalToolStatuses=new Set(['completed','failed','cancelled','error','done'])
 function workEnded(state:unknown){
- return state==='completed'||state==='failed'||cancelled(state)
+ return typeof state==='string'&&(terminalToolStatuses.has(state)||cancelled(state))
+}
+function toolOutput(u:any){
+ const chunk=u._meta?.terminal_output?.data??u._meta?.terminal_output_delta?.data
+ const delta=u.outputDelta??u.output_delta??u.rawOutput?.delta??u.contentDelta??u.delta??(typeof chunk==='string'?chunk:undefined)
+ const incremental=delta!=null||u.outputMode==='delta'||u.isDelta===true
+ const exitOnly=u.rawOutput&&typeof u.rawOutput==='object'&&!Array.isArray(u.rawOutput)&&Object.keys(u.rawOutput).every(key=>['exit_code','exitCode'].includes(key))
+ const rawOutput=outputText(delta)||(!exitOnly&&outputText(u.rawOutput))||outputText(u.content)
+ const trailer=rawOutput.match(/(?:\r?\n|^)[ \t]*<shellId:[^\r\n]*? completed with exit code (-?\d+)>\s*$/i)
+ const rawExit=u._meta?.terminal_exit?.exit_code??u.rawOutput?.exitCode??u.rawOutput?.exit_code??u.exitCode??trailer?.[1]
+ const exitCode=rawExit!=null&&rawExit!==''&&Number.isInteger(Number(rawExit))?Number(rawExit):undefined
+ return {title:[u.title,u.name,u.tool].find(nonBlank),incremental,exitOnly,exitCode,text:trailer?rawOutput.slice(0,trailer.index):rawOutput}
 }
 
 export type SteerResult=boolean|'startedNewTurn'
@@ -106,7 +118,7 @@ export class AcpWorkerRuntime{
  private optionError?:Error
  private optionUpdate=Promise.resolve()
  private newSessionUpdates?:any[]
- private readonly children=new Set<string>()
+ private readonly children=new Map<string,string|undefined>()
  private readonly activeChildren=new Set<string>()
  private readonly asyncTasks=new Map<string,Set<string>>()
  private readonly jobTracker:BackgroundJobs
@@ -217,7 +229,7 @@ export class AcpWorkerRuntime{
   try{
    this.promptResult=await this.client!.request('session/prompt',{sessionId:this.sessionId,prompt})
   }finally{
-   if(--this.promptsInFlight===0)this.planApproval?.controller.abort()
+   if(--this.promptsInFlight===0)this.planApproval?.abort()
   }
  }
  async steer(text:string):Promise<SteerResult>{
@@ -467,7 +479,10 @@ export class AcpWorkerRuntime{
   if(typ==='subagent_update'||typ==='subagent_spawned'||typ==='subagent_state_update'){
    const id=typ==='subagent_update'?u.sessionId:u.subagentSessionId
    if(!workId(id)||id===session||id===root)return
-   if(typ!=='subagent_state_update')this.children.add(id)
+   if(typ!=='subagent_state_update'){
+    const name=[u.title,u.name,u.subagentName].find(nonBlank)
+    this.children.set(id,name??(typ==='subagent_update'&&u.title===undefined?this.children.get(id):undefined))
+   }
    if(!this.replaying&&this.children.has(id))this.childState(id,typ==='subagent_spawned'?'running':u.state)
    return
   }
@@ -507,24 +522,48 @@ export class AcpWorkerRuntime{
    }
   }
  }
- private planApproval?:{id:string|number;controller:AbortController}
- private pendingRequests=new Map<string|number,AbortController>()
+ private agyCaller(id:unknown){
+  if(this.profile.backgroundDialect==='agy'&&workId(id))return /^([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}):/i.exec(id)?.[1]
+ }
+ private requester(params:any){
+  const root=this.replaying?this.worker.acpSessionId:this.sessionId
+  const tool=params?.toolCall,meta=tool?._meta??params?._meta
+  const child=this.agyCaller(tool?.toolCallId??params?.toolCallId)
+   ??(workId(params?.sessionId)&&params.sessionId!==root?params.sessionId:undefined)
+   ??meta?.claudeCode?.parentToolUseId??meta?.parentToolCallId
+  if(nonBlank(child))return requesterLabel(child,this.children.get(child))
+ }
+ private planApproval?:AbortController
+ private pendingRequests=new Map<string|number,{controller:AbortController;sessionId?:string;toolCallId?:string}>()
  private abortRequests(){
-  this.planApproval?.controller.abort()
-  for(const controller of this.pendingRequests.values())controller.abort()
+  for(const {controller} of this.pendingRequests.values())controller.abort()
   this.pendingRequests.clear()
  }
- private trackRequest<T>(id:string|number,run:(signal:AbortSignal)=>Promise<T>):Promise<T>{
-  this.pendingRequests.get(id)?.abort()
+ private async trackRequest<T>(m:any,run:(signal:AbortSignal,onAnswer:()=>void)=>Promise<T>,cancelled:T,plan=false):Promise<T>{
+  const {id,params}=m
+  this.pendingRequests.get(id)?.controller.abort()
   const controller=new AbortController()
-  this.pendingRequests.set(id,controller)
-  return run(controller.signal).finally(()=>{if(this.pendingRequests.get(id)===controller)this.pendingRequests.delete(id)})
+  const sessionId=workId(params?.sessionId)?params.sessionId:this.sessionId
+  const toolCallId=m.method==='session/request_permission'?params?.toolCall?.toolCallId??params?.toolCallId:undefined
+  if(plan){
+   this.planApproval?.abort()
+   this.planApproval=controller
+  }
+  const {promise,resolve}=Promise.withResolvers<T>()
+  const release=()=>{
+   controller.signal.removeEventListener('abort',abort)
+   if(this.planApproval===controller)this.planApproval=undefined
+   if(this.pendingRequests.get(id)?.controller===controller)this.pendingRequests.delete(id)
+  }
+  const abort=()=>{release();resolve(cancelled)}
+  this.pendingRequests.set(id,{controller,sessionId,toolCallId})
+  controller.signal.addEventListener('abort',abort,{once:true})
+  try{return await Promise.race([run(controller.signal,release),promise])}finally{release()}
  }
  private notification(m:any){
   if(m.method==='$/cancel_request'||m.method==='$/cancelRequest'){
    const id=m.params?.requestId??m.params?.id
-   if(this.planApproval&&this.planApproval.id===id)this.planApproval.controller.abort()
-   if(id!==undefined)this.pendingRequests.get(id)?.abort()
+   if(id!==undefined)this.pendingRequests.get(id)?.controller.abort()
    return
   }
   if(this.client?.closed)return
@@ -538,6 +577,23 @@ export class AcpWorkerRuntime{
   }
   const parent=session===root
   if(root&&session&&(parent||this.children.has(session)))this.backgroundUpdate(root,session,typ,u)
+  const tool=!this.replaying&&(typ==='tool_call'||typ==='tool_call_update')?toolOutput(u):undefined
+  if(tool&&workId(u.toolCallId)){
+   if(workEnded(u.status))for(const pending of [...this.pendingRequests.values()]){
+    if(pending.sessionId===session&&pending.toolCallId===u.toolCallId)pending.controller.abort()
+   }
+   if(parent&&this.profile.backgroundDialect==='agy'){
+    if(workEnded(u.status)||tool.exitCode!==undefined){
+     this.agyCommands.delete(u.toolCallId)
+     this.agyBackground.delete(u.toolCallId)
+    }else if(this.prompting&&u.status==='in_progress'&&(u.name==='run_command'||tool.title==='run_command')){
+     this.agyCommands.add(u.toolCallId)
+    }
+   }
+   const status=cancelled(u.status)?'cancelled':u.status==='done'?'completed':u.status
+   this.recentTools.observe(session??'',{...u,sessionUpdate:typ,title:tool.title,status})
+   if(this.agyCaller(u.toolCallId))return
+  }
   if(!parent||(this.profile.backgroundDialect==='claude'&&u._meta?.claudeCode?.parentToolUseId))return
   if(typ==='config_option_update'){
    this.config=mergeSessionConfig(this.config,u)
@@ -570,16 +626,15 @@ export class AcpWorkerRuntime{
    return
   }
   if(typ==='plan'||typ==='plan_update'||typ==='plan_removed'){
-   this.planApproval?.controller.abort()
+   this.planApproval?.abort()
    sessionPatch?.({plan:typ==='plan_removed'?[]:planSteps(u.entries??u.plan?.entries)})
    return
   }
   if(this.replaying)return
   if(typ==='agent_message_chunk'||typ==='agent_thought_chunk'){
    const text=typeof u.content==='string'?u.content:(u.content?.text??u.text??''); if(typ==='agent_message_chunk')this.output+=text; if(text)this.hooks.output(this.worker.id,u.dispatchId??this.currentDispatch,typ==='agent_message_chunk'?'message':'thought',text)
-  }else if(typ==='tool_call'||typ==='tool_call_update'){
-   const title=[u.title,u.name,u.tool].find(nonBlank)
-   this.recentTools.observe(session??'',{...u,sessionUpdate:typ,title})
+  }else if(tool){
+   const {title,incremental,exitOnly,exitCode}=tool
    if(title)this.lastToolTitle=title
    const label=[u.rawInput?.toolSummary,u.toolSummary].find(nonBlank)?.trim()??title
    const path=u.rawInput?.file_path??u.rawInput?.path??u.path
@@ -594,26 +649,9 @@ export class AcpWorkerRuntime{
    const source=command??(execute?u.target:path??u.target??u.locations?.[0]?.path??diffs[0]?.path)
    const text=(Array.isArray(source)?source.join(' '):typeof source==='string'?source:'').trim()
    const target=execute||command!=null?text.slice(0,16_384):text.replace(/\s+/g,' ').slice(0,4096)
-   const chunk=u._meta?.terminal_output?.data??u._meta?.terminal_output_delta?.data
-   const delta=u.outputDelta??u.output_delta??u.rawOutput?.delta??u.contentDelta??u.delta??(typeof chunk==='string'?chunk:undefined)
-   const incremental=delta!=null||u.outputMode==='delta'||u.isDelta===true
-   const exitOnly=u.rawOutput&&typeof u.rawOutput==='object'&&!Array.isArray(u.rawOutput)&&Object.keys(u.rawOutput).every(key=>['exit_code','exitCode'].includes(key))
-   const rawOutput=outputText(delta)||(!exitOnly&&outputText(u.rawOutput))||outputText(u.content)
-   const trailer=rawOutput.match(/(?:\r?\n|^)[ \t]*<shellId:[^\r\n]*? completed with exit code (-?\d+)>\s*$/i)
-   const rawExit=u._meta?.terminal_exit?.exit_code??u.rawOutput?.exitCode??u.rawOutput?.exit_code??u.exitCode??trailer?.[1]
-   const exitCode=rawExit!=null&&rawExit!==''&&Number.isInteger(Number(rawExit))?Number(rawExit):undefined
-   if(this.profile.backgroundDialect==='agy'&&workId(u.toolCallId)){
-    if(workEnded(u.status)||exitCode!==undefined){
-     this.agyCommands.delete(u.toolCallId)
-     this.agyBackground.delete(u.toolCallId)
-    }else if(this.prompting&&u.status==='in_progress'&&(u.name==='run_command'||title==='run_command')){
-     // Antigravity keeps a backgrounded run_command in progress across a successful turn result.
-     this.agyCommands.add(u.toolCallId)
-    }
-   }
-   const output=boundedOutput(trailer?rawOutput.slice(0,trailer.index):rawOutput)
-   const state=cancelled(u.status)?'cancelled':u.status==='failed'||(exitCode!==undefined&&exitCode!==0)?'err'
-    :u.status==='completed'||exitCode===0?'ok':u.status||typ==='tool_call'?'run':undefined
+   const output=boundedOutput(tool.text)
+   const state=cancelled(u.status)?'cancelled':u.status==='failed'||u.status==='error'||(exitCode!==undefined&&exitCode!==0)?'err'
+    :u.status==='completed'||u.status==='done'||exitCode===0?'ok':u.status||typ==='tool_call'?'run':undefined
    const locations=Array.isArray(u.locations)?u.locations.slice(0,100).filter((l:any)=>typeof l?.path==='string')
     .map(({path,line,endLine}:any)=>({path:path.slice(0,1024),line:Number.isInteger(line)?line:undefined,endLine:Number.isInteger(endLine)?endLine:undefined})):undefined
    const start=u.rawInput?.startLine??u.rawInput?.start_line??u.rawInput?.offset
@@ -634,16 +672,16 @@ export class AcpWorkerRuntime{
   }else if(typ==='usage_update')this.hooks.usage(this.worker.id,providerUsage(u),this.currentDispatch)
  }
  currentDispatch=''
- private ask(question:string,options?:string[],fields?:QuestionRecord['fields'],signal?:AbortSignal){
-  return this.hooks.askCoordinator?.(this.worker.id,this.currentDispatch,question,options,'permission',signal,undefined,fields)??Promise.resolve('cancel')
+ private ask(question:string,options?:string[],fields?:QuestionRecord['fields'],signal?:AbortSignal,onAnswer?:()=>void){
+  return this.hooks.askCoordinator?.(this.worker.id,this.currentDispatch,question,options,'permission',signal,undefined,fields,onAnswer)??Promise.resolve('cancel')
  }
- private async elicit(params:any,signal?:AbortSignal){
+ private async elicit(params:any,signal?:AbortSignal,onAnswer?:()=>void){
   const fields=Object.entries<any>(params.requestedSchema?.properties??{})
   const message=String(params.message??'Provide input for this worker.')
   const [only]=fields
   const choices=fields.length===1?(only?.[1].enum??only?.[1].oneOf?.map((choice:any)=>choice.const)):undefined
   const instructions=fields.length===1?` (${only?.[1].title??only?.[0]})`:fields.length?` Reply with a JSON object containing ${fields.map(([key])=>key).join(', ')}.`:''
-  const answer=(await this.ask(`${this.worker.agent} requests input: ${message}${instructions} Reply with decline or cancel to dismiss.`,choices?.map(String),questionFields(params.requestedSchema),signal)).trim()
+  const answer=(await this.ask(`${this.requester(params)??this.worker.agent} requests input: ${message}${instructions} Reply with decline or cancel to dismiss.`,choices?.map(String),questionFields(params.requestedSchema),signal,onAnswer)).trim()
   if(signal?.aborted||cancelAnswer(answer))return {action:'cancel'}
   if(/^decline$/i.test(answer))return {action:'decline'}
   let input:unknown
@@ -660,12 +698,12 @@ export class AcpWorkerRuntime{
   }
   return {action:'accept',content}
  }
- private async interaction(m:any,title?:string,signal?:AbortSignal){
+ private async interaction(m:any,title?:string,signal?:AbortSignal,onAnswer?:()=>void){
   const tool=m.params?.toolCall
   const input=tool?.rawInput??{}
   const question=input.question??input.Question??input.questions??input.message??m.params?.question??m.params?.message??title??'Input requested by the worker.'
   const options=permissionOptions(m)
-  const answer=(await this.ask(`${this.worker.agent} requests input: ${outputText(question)}`,options.map(option=>option.name??option.id),undefined,signal)).trim()
+  const answer=(await this.ask(`${this.requester(m.params)??this.worker.agent} requests input: ${outputText(question)}`,options.map(option=>option.name??option.id),undefined,signal,onAnswer)).trim()
   if(signal?.aborted||cancelAnswer(answer)||/^decline$/i.test(answer))return permissionResult()
   const option=options.find(option=>option.id===answer||option.name===answer)
   if(option&&!/^reject/i.test(option.kind??option.id))return permissionResult(option.id)
@@ -674,44 +712,41 @@ export class AcpWorkerRuntime{
  private async request(client:AcpClient,m:any){
   if(m.method==='elicitation/create'){
    if(m.params?.mode&&m.params.mode!=='form')client.respondError(m.id,-32602,'Only form elicitation is supported')
-   else await client.respond(m.id,await this.trackRequest(m.id,signal=>this.elicit(m.params??{},signal)))
+   else await client.respond(m.id,await this.trackRequest(m,(signal,onAnswer)=>this.elicit(m.params??{},signal,onAnswer),{action:'cancel'}))
   }else if(m.method==='session/request_permission'){
    const toolCall=m.params?.toolCall
    const toolCallId=toolCall?.toolCallId??m.params?.toolCallId
    const session=m.params?.sessionId
-   const parent=!workId(session)||session===(this.replaying?this.worker.acpSessionId:this.sessionId)
-   const cached=parent&&toolCallId?this.recentTools.get(session||this.sessionId||'',toolCallId):undefined
+   const requester=this.requester(m.params)
+   const cached=workId(toolCallId)?this.recentTools.get(session||this.sessionId||'',toolCallId):undefined
    const correlatedTitle=toolCall?.title||cached?.title
-   const title=correlatedTitle??(parent?this.lastToolTitle:undefined)
+   const title=correlatedTitle??(requester?undefined:this.lastToolTitle)
    const strict=this.strictOptions
    if(strict&&this.opening){await client.respond(m.id,permissionResult());return}
    const input=toolCall?.rawInput
-   const interaction=typeof toolCallId==='string'&&toolCallId.startsWith('interaction_')
+   const localId=this.agyCaller(toolCallId)?toolCallId.slice(toolCallId.indexOf(':')+1):toolCallId
+   const interaction=typeof localId==='string'&&localId.startsWith('interaction_')
     ||strict&&(typeof (input?.question??input?.Question??m.params?.question)==='string'||Array.isArray(input?.questions)
      ||/^(?:ask[ _]?user(?:[ _]?question)?|question|request[ _]?(?:user[ _]?)?input)$/i.test(toolCall?.toolName??toolCall?.name??correlatedTitle??''))
    const fullAccess=normalizePermissionMode(this.worker.mode)==='full-access'
    let result
-   if(planPermission(m)){
-    if(!parent||this.opening||this.cancelled||!this.prompting)return client.respond(m.id,permissionResult())
-    this.planApproval?.controller.abort()
-    const pending=this.planApproval={id:m.id,controller:new AbortController()}
-    try{
-     result=await this.hooks.permission(this.worker,{id:this.currentDispatch}as DispatchRecord,m,pending.controller.signal)
-     if(pending.controller.signal.aborted)result=permissionResult()
-    }finally{if(this.planApproval===pending)this.planApproval=undefined}
+   const plan=planPermission(m)
+   const askPermission=()=>this.trackRequest(m,(signal,onAnswer)=>{
+    const request=!plan&&!toolCall?.title&&title?{...m,params:{...m.params,toolCall:{...toolCall,title}}}:m
+    return this.hooks.permission(this.worker,{id:this.currentDispatch}as DispatchRecord,request,signal,requester,onAnswer)
+   },permissionResult(),!!plan)
+   if(plan){
+    if(requester||this.opening||this.cancelled||!this.prompting)return client.respond(m.id,permissionResult())
+    result=await askPermission()
    }else if(process.env.TERN_ORCH_AUTO_APPROVE_MCP!=='0'&&isOrchestrationMcpCall(correlatedTitle??'',m.params,this.profile,cached)){
     result=permissionResult(selectLeastPrivilegedAllow(m.params))
-   }else if(interaction)result=await this.trackRequest(m.id,signal=>this.interaction(m,title,signal))
+   }else if(interaction)result=await this.trackRequest(m,(signal,onAnswer)=>this.interaction(m,title,signal,onAnswer),permissionResult())
    else if(fullAccess&&!strict)result=permissionResult(selectLeastPrivilegedAllow(m.params))
    else{
     const options=strict&&fullAccess&&/^(?:read|edit|delete|move|search|execute|fetch)$/.test(toolCall?.kind??'')?permissionOptions(m):undefined
     const allowOnce=options?.some(option=>/^reject_(?:once|always)$/.test(option.kind??option.id))
      ?options.find(option=>(option.kind??option.id)==='allow_once'):undefined
-    result=allowOnce?permissionResult(allowOnce.id):await this.trackRequest(m.id,async signal=>{
-     const reply=await this.hooks.permission(this.worker,{id:this.currentDispatch}as DispatchRecord,
-      !toolCall?.title&&title?{...m,params:{...m.params,toolCall:{...toolCall,title}}}:m,signal)
-     return signal.aborted?permissionResult():reply
-    })
+    result=allowOnce?permissionResult(allowOnce.id):await askPermission()
    }
    await client.respond(m.id,result)
   }else client.respondError(m.id,-32601,'Method not found')

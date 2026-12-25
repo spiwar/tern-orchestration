@@ -319,6 +319,78 @@ test('report_done fences dispatch, settles correctly, and wake stays compact',as
  const w=b.store.worker(r.worker_id)!;expect(w.summary).toBe('compact summary');expect(w.filesModified).toEqual(['x.ts'])
  expect(b.store.pendingWakes('p')[0].text.length).toBeLessThan(700)
 })
+test.each(['wake_delivered','wake_failed'] as const)('%s retries succeed only for the active owner and same outcome',async kind=>{
+ const {b,owner,viewer,peer}=await toolDetailBroker()
+ const wake=(binding:CoordinatorBinding)=>b.store.wake({coordinatorId:binding.id,pane:binding.pane,windowKey:binding.windowKey,kind:'wake_coordinator',text:'Result'})
+ const first=wake(owner),second=wake(owner),foreign=wake(peer)
+ const post=async(binding:CoordinatorBinding,ids:string[],event=kind)=>{
+  const response=await b.fetch(new Request(b.url+'/window/event',{method:'POST',headers:{authorization:'Bearer '+b.hostToken},
+   body:JSON.stringify({kind:event,windowKey:binding.windowKey,ev:{wake_ids:ids,pane:binding.pane,coordinatorId:binding.id,generation:binding.generation}})}))
+  expect(response.status).toBe(200)
+  return response.json()
+ }
+ expect(await post(owner,[first.id])).toEqual({ok:true})
+ const receipt=()=>b.store.db.query('SELECT status,deliveredAt FROM wakes WHERE id=?').get(first.id)
+ const original=receipt()
+ expect(original).toMatchObject({status:kind==='wake_delivered'?'delivered':'cancelled',deliveredAt:expect.any(Number)})
+ expect(await post(owner,[first.id])).toEqual({ok:true})
+ expect(await post(owner,[first.id],kind==='wake_delivered'?'wake_failed':'wake_delivered')).toEqual({ok:false})
+ expect(await post({...owner,generation:owner.generation-1},[first.id])).toEqual({ok:false})
+ expect(await post({...owner,windowKey:'elsewhere'},[first.id])).toEqual({ok:false})
+ expect(await post(viewer,[first.id])).toEqual({ok:false})
+ expect(await post(peer,[first.id])).toEqual({ok:false})
+ expect(await post(owner,[second.id,foreign.id])).toEqual({ok:false,acknowledged:[second.id]})
+ expect(b.store.pendingWake(second.id)).toBeUndefined()
+ expect(b.store.pendingWake(foreign.id)).toBeDefined()
+ expect(await post(owner,[first.id,second.id])).toEqual({ok:true})
+ expect(await post(owner,[first.id,second.id])).toEqual({ok:true})
+ expect(b.store.pendingWake(second.id)).toBeUndefined()
+ expect(receipt()).toEqual(original)
+})
+
+test.each(['wake_delivered','wake_failed'] as const)('%s commits every matching ID around a conflicting receipt',async kind=>{
+ const {b,owner}=await toolDetailBroker()
+ const wake=()=>b.store.wake({coordinatorId:owner.id,pane:owner.pane,windowKey:owner.windowKey,kind:'wake_coordinator',text:'Result'}).id
+ const valid=b.store.db.transaction(()=>Array.from({length:514},wake))()
+ const conflict=wake(),target=kind==='wake_delivered'?'delivered':'cancelled'
+ const opposite=target==='delivered'?'cancelled':'delivered'
+ b.store.markWakeForCoordinator(owner.id,valid[0],target)
+ b.store.markWakeForCoordinator(owner.id,conflict,opposite)
+ const event={kind,windowKey:owner.windowKey,ev:{pane:owner.pane,coordinatorId:owner.id,generation:owner.generation,
+  wake_ids:[...valid.slice(0,257),conflict,...valid.slice(257)]}}
+ const post=async()=>await (await b.fetch(new Request(b.url+'/window/event',{method:'POST',
+  headers:{authorization:'Bearer '+b.hostToken},body:JSON.stringify(event)}))).json()
+ expect(await post()).toEqual({ok:false,acknowledged:valid})
+ expect(b.store.pendingWakesForCoordinator(owner.id)).toEqual([])
+ expect(b.store.db.query('SELECT status FROM wakes WHERE id=?').get(conflict)).toEqual({status:opposite})
+ expect(await post()).toEqual({ok:false,acknowledged:valid})
+ expect(b.windowEvent(event)).toBe(true)
+ expect(b.windowEvent({...event,ev:{...event.ev,wake_ids:[conflict]}})).toBe(false)
+})
+
+test.each(['wake_delivered','wake_failed'] as const)('%s accepts the legacy fallback recipient for the original pane only',async kind=>{
+ const b=await setup()
+ const received:string[]=[]
+ b.winSubs.set('fallback',new Set([event=>received.push(event.wake.id)]))
+ const create=()=>b.store.wake({pane:'legacy',windowKey:'gone',kind:'wake_coordinator',text:'Result'})
+ const wake=b.routeWake(create())
+ expect(received).toEqual([wake.id])
+ const ack=(windowKey:string,pane?:string,id=wake.id)=>b.windowEvent({kind,windowKey,ev:{pane,wake_ids:[id]}})
+ b.winSubs.set('late',new Set([()=>{}]))
+ expect(ack('late','legacy')).toBe(false)
+ expect(ack('fallback','other')).toBe(false)
+ expect(ack('fallback')).toBe(false)
+ expect(ack('fallback','legacy',b.routeWake(create(),'owner').id)).toBe(false)
+ expect(b.store.pendingWake(wake.id)).toBeDefined()
+ expect(ack('fallback','legacy')).toBe(true)
+ expect(b.store.pendingWake(wake.id)).toBeUndefined()
+ expect(ack('fallback','legacy')).toBe(true)
+ b.winSubs.set('gone',new Set([()=>{}]))
+ const exact=b.routeWake(create())
+ expect(ack('fallback','legacy',exact.id)).toBe(false)
+ expect(ack('gone','legacy',exact.id)).toBe(true)
+})
+
 test('window stream replays pending wakes for every pane in the subscribed window',async()=>{
  const b=await setup()
  const fetchBroker=(path:string,init?:RequestInit)=>b.fetch(new Request(b.url+path,{
@@ -698,6 +770,123 @@ test('worker callback routes enforce coordinator ownership for bound coordinator
  expect(b.store.worker(w.worker_id)?.status).toBe('running')
  expect((await post('/api/worker/report',{worker_id:w.worker_id,dispatch_id:w.dispatch_id,report:{outcome:'done',subject:'ok',summary:'owned'}},c)).status).toBe(200)
  expect(b.store.worker(w.worker_id)?.status).toBe('done')
+})
+
+function seedHistory(store:Store,workerId:string,entries=150){
+ const dispatchId='dispatch-'+workerId
+ store.db.transaction(()=>{
+  for(let i=0;i<entries;i++)store.transcript({workerId,dispatchId,kind:'message',text:String(i),createdAt:i})
+  for(let i=0;i<40;i++)store.addTool({workerId,dispatchId,label:String(i),state:'ok',t0:i})
+ })()
+}
+
+test('dismissing the oldest of 41 settled workers leaves the most recent 40 protected',async()=>{
+ const b=await capturingBroker(new Map())
+ const {store}=b
+ for(let i=0;i<=40;i++)store.createWorker({id:'w'+i,task:'Check',pane:'p',cwd:process.cwd(),status:'done',
+  createdAt:0,settledAt:i+1,updatedAt:i+1})
+ seedHistory(store,'w0')
+ seedHistory(store,'w1')
+ expect(b.dismissWorker('w0').ok).toBe(true)
+ expect(store.worker('w0')!.updatedAt).toBeGreaterThan(store.worker('w1')!.updatedAt)
+ expect(store.pruneWorkerHistory()).toBe(false)
+ expect(store.transcriptFor('w0')).toHaveLength(128)
+ expect(store.tools('w0',100)).toHaveLength(32)
+ expect(store.transcriptFor('w1')).toHaveLength(150)
+ expect(store.tools('w1',100)).toHaveLength(40)
+})
+
+test('steady-state pruning skips 50k checked histories and reopening resets the marker',()=>{
+ const store=new Store()
+ try{
+  store.db.exec(`WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<50000)
+   INSERT INTO workers(id,status,createdAt) SELECT 'w'||i,'done',i FROM ids`)
+  const marker=(id:string)=>store.db.query<{pruned:number},[string]>('SELECT pruned FROM workers WHERE id=?').get(id)!.pruned
+  const first=store.createDispatch({workerId:'w1',task:'First',status:'done'})
+  seedHistory(store,'w1')
+  let batches=0
+  while(store.pruneWorkerHistory())if(++batches>500)throw new Error('Pruning did not drain')
+  expect(store.db.query('SELECT COUNT(*) AS n FROM workers WHERE pruned=1').get()).toEqual({n:49960})
+  expect(marker('w49960')).toBe(1)
+  expect(marker('w49961')).toBe(0)
+  const before=store.db.query('SELECT total_changes() AS n').get()
+  const start=performance.now()
+  for(let i=0;i<100;i++)expect(store.pruneWorkerHistory()).toBe(false)
+  expect((performance.now()-start)/100).toBeLessThan(5)
+  expect(store.db.query('SELECT total_changes() AS n').get()).toEqual(before)
+  const next=store.createDispatch({workerId:'w1',task:'Follow up',followUpOf:first.id})
+  expect(marker('w1')).toBe(0)
+  store.updateWorker('w2',{status:'queued'})
+  expect(marker('w2')).toBe(0)
+  store.transcript({workerId:'w1',dispatchId:next.id,kind:'message',text:'New result',createdAt:1})
+  expect(store.pruneWorkerHistory()).toBe(false)
+  expect(store.transcriptFor('w1')).toHaveLength(129)
+  store.finishDispatch(next.id,'done')
+  store.updateWorker('w1',{status:'done',settledAt:2})
+  expect(store.pruneWorkerHistory()).toBe(false)
+  expect(marker('w1')).toBe(1)
+  expect(store.transcriptFor('w1')).toHaveLength(128)
+  expect(store.transcriptFor('w1').at(-1)?.text).toBe('New result')
+ }finally{store.close()}
+})
+
+test('history pruning keeps active and recent workers intact and preserves durable records',async()=>{
+ const b=await capturingBroker(new Map())
+ const store=b.store
+ const defaults={task:'Audit',pane:'p',cwd:process.cwd(),summary:'Work saved',createdAt:0}
+ for(const status of ['done','failed','stopped','queued','running'] as const){
+  store.createWorker({...defaults,id:status,status,toolCount:40})
+  seedHistory(store,status)
+ }
+ for(const id of ['pending','background','dispatch']){
+  store.createWorker({...defaults,id,status:'done'})
+  seedHistory(store,id)
+ }
+ store.question({workerId:'pending',dispatchId:'dispatch-pending',question:'Continue?'})
+ store.createDispatch({workerId:'dispatch',task:'In progress'})
+ for(let i=40;i>0;i--)store.createWorker({...defaults,status:'done',settledAt:i,id:'recent-'+i})
+ seedHistory(store,'recent-1')
+ store.createHandoff({id:'history',sourcePane:'p',sourceWindowKey:'win',targetAgent:'claude',placement:'split',cwd:process.cwd(),
+  transcriptPath:'history',turnsIncluded:1,turnsOmitted:0,totalTurns:1,workersTransferred:['done'],createdAt:1})
+ store.createPeerMessage({id:'message',threadId:'thread',hop:1,fromCoordinatorId:'a',toCoordinatorId:'b',body:'Audit ready',createdAt:1})
+ store.saveAnnotations('a','p',[{id:'annotation',quote:'Check',badge:'Audit',note:'Saved',look:'highlight',tone:'info'}])
+ const workers=store.workers()
+ expect(store.pruneWorkerHistory(new Set(['background']))).toBe(false)
+ for(const id of ['done','failed','stopped']){
+  const entries=store.transcriptFor(id),tools=store.tools(id,100)
+  expect(entries).toHaveLength(128)
+  expect(entries[0].text).toBe('22')
+  expect(entries.at(-1)?.text).toBe('149')
+  expect(tools).toHaveLength(32)
+  expect(tools[0].label).toBe('39')
+  expect(tools.at(-1)?.label).toBe('8')
+ }
+ for(const id of ['queued','running','dispatch','pending','background','recent-1']){
+  expect(store.transcriptFor(id)).toHaveLength(150)
+  expect(store.tools(id,100)).toHaveLength(40)
+ }
+ expect(store.workers()).toEqual(workers)
+ expect(store.handoff('history')?.workersTransferred).toEqual(['done'])
+ expect(store.peerMessage('message')?.body).toBe('Audit ready')
+ expect(store.annotationsByIds(['annotation'])[0].note).toBe('Saved')
+})
+
+test('broker drains large history in bounded batches at startup and prunes after settlement',async()=>{
+ dir=mkdtempSync(join(tmpdir(),'orch-history-'))
+ const store=new Store()
+ broker=new Broker({dataDir:dir,runtimeFactory:()=>new ManualRuntime()},store)
+ for(let i=0;i<=40;i++)store.createWorker({task:'Check',pane:'p',cwd:process.cwd(),id:'w'+i,status:'done',settledAt:i})
+ seedHistory(store,'w0',2500)
+ seedHistory(store,'w1')
+ const b=await broker.start()
+ expect(store.transcriptFor('w0')).toHaveLength(2500-2048)
+ await until(()=>store.tools('w0',100).length===32?true:undefined)
+ expect(store.transcriptFor('w0')).toHaveLength(128)
+ expect(store.transcriptFor('w1')).toHaveLength(150)
+ const next=await b.delegate({task:'More',pane:'p'})
+ b.finish(next.worker_id,next.dispatch_id,'done',{summary:'Done'})
+ await until(()=>store.transcriptFor('w1').length===128?true:undefined)
+ expect(store.tools('w1',100)).toHaveLength(32)
 })
 
 test('aborted permission request retracts the pending question and unblocks follow-ups',async()=>{

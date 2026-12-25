@@ -5,9 +5,19 @@ type Route={pane:string;windowKey:string;connection:string;provider?:string}
 type Endpoint={url:string;token:string}
 type TrayMessage={type:string;workers?:TrayWorkerSnapshot[];binding?:CoordinatorBinding;workerId?:string;requestId?:string}
 
+class TrayBindingError extends Error{}
+
+function unavailable(operation:string,status:number){
+ const Failure=status===403||status===409?TrayBindingError:Error
+ return new Failure(`${operation} (${status})`)
+}
+
 export class TraySession{
  private target={sessionId:undefined as string|undefined,controller:new AbortController()}
  private scope=new AbortController()
+ private stream?:AbortController
+ private hasTray=false
+ private expiry?:ReturnType<typeof setTimeout>
  private endpoint?:Endpoint
  private binding?:CoordinatorBinding
  private mode?:NormalizedPermissionMode
@@ -20,7 +30,8 @@ export class TraySession{
  private ordered=Promise.resolve<Response|undefined>(undefined)
 
  constructor(private route:Route,private broker:()=>Promise<Endpoint>,private cwd:()=>string,
-  private reset:(transcript:boolean)=>void,private event:(message:TrayMessage)=>void,private onError:(error:unknown)=>void){}
+  private reset:(transcript:boolean)=>void,private event:(message:TrayMessage)=>void,private onError:(error:unknown)=>void,
+  private reconnectGraceMs=9000){}
 
  private get managed(){return !!(this.route.pane&&this.route.provider)}
  get readOnly(){return this.managed&&(!this.binding||this.scope.signal.aborted||this.binding.readOnly)}
@@ -77,15 +88,26 @@ export class TraySession{
   this.clear(true)
  }
 
- private clear(transcript:boolean){
+ private abortRequests(){
   this.scope.abort()
   this.ordered=Promise.resolve(undefined)
+ }
+
+ private cancelExpiry(){
+  clearTimeout(this.expiry)
+  this.expiry=undefined
+ }
+
+ private clear(transcript:boolean){
+  this.cancelExpiry()
+  this.hasTray=false
+  this.abortRequests()
   this.reset(transcript)
  }
 
  private accept(binding:CoordinatorBinding){
   if(binding.pane!==this.route.pane||binding.connection!==this.route.connection||binding.provider!==this.route.provider)
-   throw new Error('unexpected tray binding')
+   throw new TrayBindingError('unexpected tray binding')
   const old=this.binding
   if(old&&(old.id!==binding.id||old.sessionId!==binding.sessionId||old.generation!==binding.generation||old.readOnly!==binding.readOnly)){
    if(old.sessionId&&old.sessionId!==binding.sessionId)this.nativeAgents=undefined
@@ -116,37 +138,47 @@ export class TraySession{
    try{
     const options=body===undefined?{headers}:{method:'POST',headers:{...headers,'content-type':'application/json'},body:JSON.stringify(body)}
     const result=await fetch(endpoint.url+path,{...options,signal:AbortSignal.any([signal,AbortSignal.timeout(4000)])})
-    if(!signal.aborted&&(result.ok||includeErrors))return result
+    if(signal.aborted)return
+    if(path.startsWith('/api/panes/')&&(result.status===403||result.status===409)){
+     this.stream?.abort()
+     if(this.hasTray)this.clear(false)
+     else this.abortRequests()
+     return
+    }
+    if(result.ok||includeErrors)return result
    }catch{}
   }
   if(ordered)return this.ordered=this.ordered.then(send)
   return send()
  }
 
- private async current(endpoint:Endpoint){
+ private async current(endpoint:Endpoint,signal?:AbortSignal){
   const {pane,connection}=this.route
   const query=new URLSearchParams({pane,connection})
-  const result=await fetch(`${endpoint.url}/api/coordinators/current?${query}`,{headers:this.headers(endpoint),signal:AbortSignal.timeout(2000)})
+  const timeout=AbortSignal.timeout(2000)
+  const result=await fetch(`${endpoint.url}/api/coordinators/current?${query}`,{headers:this.headers(endpoint),signal:signal?AbortSignal.any([signal,timeout]):timeout})
   if(result.status===404)return
-  if(!result.ok)throw new Error(`coordinator lookup failed (${result.status})`)
+  if(!result.ok)throw unavailable('coordinator lookup failed',result.status)
   return await result.json() as CoordinatorBinding
  }
 
  private async attach(endpoint:Endpoint,sessionId:string|undefined,signal:AbortSignal):Promise<{binding:CoordinatorBinding;syncedMode?:NormalizedPermissionMode;syncedModel?:string}|undefined>{
   const omp=this.route.provider==='omp'
-  const current=await this.current(endpoint)
+  const current=await this.current(endpoint,signal)
   if(signal.aborted)return
   if(omp&&current){this.ompRegistered=true;return {binding:current}}
   if(!omp&&current&&current.provider===this.route.provider&&current.sessionId===sessionId)return {binding:current}
+  if(current&&this.hasTray)this.clear(true)
   if(omp&&this.ompRegistered)return
   const sentMode=this.mode
   const sentModel=this.model
   const result=await fetch(`${endpoint.url}/api/coordinators/attach`,{
    method:'POST',headers:{...this.headers(endpoint,current),'content-type':'application/json'},
-   body:JSON.stringify({...this.route,windowKey:current?.windowKey??this.route.windowKey,sessionId,cwd:this.cwd(),...(sentMode?{mode:sentMode}:{}),...(sentModel?{model:sentModel}:{}),...(omp?{provisionalOnly:true}:{})}),signal:AbortSignal.timeout(2000)
+   body:JSON.stringify({...this.route,windowKey:current?.windowKey??this.route.windowKey,sessionId,cwd:this.cwd(),...(sentMode?{mode:sentMode}:{}),...(sentModel?{model:sentModel}:{}),...(omp?{provisionalOnly:true}:{})}),signal:AbortSignal.any([signal,AbortSignal.timeout(2000)])
   })
-  if(!result.ok)throw new Error(`coordinator attach failed (${result.status})`)
+  if(!result.ok)throw unavailable('coordinator attach failed',result.status)
   const binding=await result.json() as CoordinatorBinding
+  if(!omp&&binding.sessionId!==sessionId)throw new TrayBindingError('tray identity changed')
   if(omp)this.ompRegistered=true
   return {binding,syncedMode:sentMode,syncedModel:sentModel}
  }
@@ -154,15 +186,13 @@ export class TraySession{
  private async syncMode(){
   const mode=this.mode
   if(!mode||!this.route.pane)return true
-  const response=await this.request(`/api/panes/${encodeURIComponent(this.route.pane)}/mode`,{mode},true)
-  return !!response?.ok
+  return !!(await this.request(`/api/panes/${encodeURIComponent(this.route.pane)}/mode`,{mode},true))?.ok
  }
 
  private async syncModel(){
   const model=this.model
   if(!model||!this.route.pane)return true
-  const response=await this.request(`/api/panes/${encodeURIComponent(this.route.pane)}/model`,{model},true)
-  return !!response?.ok
+  return !!(await this.request(`/api/panes/${encodeURIComponent(this.route.pane)}/model`,{model},true))?.ok
  }
 
  start(){this.listening=this.listen()}
@@ -172,7 +202,7 @@ export class TraySession{
   while(!this.closing){
    const {sessionId,controller}=this.target
    const signal=controller.signal
-   const stream=new AbortController()
+   const stream=this.stream=new AbortController()
    const streamSignal=AbortSignal.any([signal,stream.signal])
    try{
     const endpoint=this.endpoint=await this.broker()
@@ -186,7 +216,7 @@ export class TraySession{
       throw new Error('coordinator mode sync failed')
      if(this.model&&attached.syncedModel!==this.model&&!attached.binding.readOnly&&!(await this.syncModel()))
       throw new Error('coordinator model sync failed')
-    }else if((this.mode||this.model)&&this.route.pane){
+    }else{
      if(this.scope.signal.aborted)this.scope=new AbortController()
      if(this.mode&&!(await this.syncMode()))throw new Error('pane mode sync failed')
      if(this.model&&!(await this.syncModel()))throw new Error('pane model sync failed')
@@ -196,8 +226,7 @@ export class TraySession{
     let timeout=setTimeout(()=>stream.abort(),4000).unref()
     try{
      const result=await fetch(`${endpoint.url}/tray/stream?${query}`,{headers:this.headers(endpoint,this.binding),signal:streamSignal})
-     if(!result.ok||!result.body)throw new Error(`tray stream unavailable (${result.status})`)
-     delay=250
+     if(!result.ok||!result.body)throw unavailable('tray stream unavailable',result.status)
      const reader=result.body.getReader(),decoder=new TextDecoder()
      let buf=''
      while(!streamSignal.aborted){
@@ -213,7 +242,7 @@ export class TraySession{
        if(this.managed){
         if(message.binding){
          if(this.binding&&message.binding.generation<this.binding.generation)continue
-         if(this.route.provider!=='omp'&&message.binding.sessionId!==sessionId)throw new Error('tray identity changed')
+         if(this.route.provider!=='omp'&&message.binding.sessionId!==sessionId)throw new TrayBindingError('tray identity changed')
          const wasReadOnly=this.readOnly
          this.accept(message.binding)
          if(wasReadOnly&&!this.readOnly&&this.route.pane){
@@ -221,16 +250,31 @@ export class TraySession{
           if(this.model)void this.syncModel().then(ok=>{if(!ok)stream.abort()})
          }
          if(message.type==='snapshot'||wasReadOnly&&!this.readOnly)void this.publishNativeAgents()
-        }else if(message.workers)throw new Error('tray binding missing')
+        }else if(message.workers||message.type==='snapshot')throw new TrayBindingError('tray binding missing')
+       }
+       if(message.type==='snapshot'||Array.isArray(message.workers)){
+        if(!this.managed&&this.scope.signal.aborted)this.scope=new AbortController()
+        this.cancelExpiry()
+        this.hasTray=true
+        delay=250
        }
        this.event(message)
       }
      }
     }finally{clearTimeout(timeout)}
-   }catch(error){if(!signal.aborted)this.onError(error)}
+   }catch(error){
+    if(!signal.aborted){
+     if(error instanceof TrayBindingError&&this.hasTray)this.clear(false)
+     this.onError(error)
+    }
+   }
    finally{
     stream.abort()
-    if(!signal.aborted&&this.binding&&!this.scope.signal.aborted)this.clear(false)
+    this.stream=undefined
+    if(!signal.aborted){
+     this.abortRequests()
+     if(this.hasTray&&!this.expiry)this.expiry=setTimeout(()=>this.clear(false),this.reconnectGraceMs).unref()
+    }
    }
    if(!signal.aborted){
     await sleep(delay,undefined,{signal,ref:false}).catch(()=>{})
@@ -241,8 +285,9 @@ export class TraySession{
 
  close(retire:boolean){
   if(this.closing)return this.closing
+  this.cancelExpiry()
   this.target.controller.abort()
-  this.scope.abort()
+  this.abortRequests()
   return this.closing=this.detach(retire)
  }
 

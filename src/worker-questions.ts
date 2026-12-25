@@ -2,6 +2,11 @@ import type {QuestionField,QuestionRecord,QuestionValue} from './types'
 
 export type WorkerNode={id:string;k:string;p?:Record<string,any>;c?:WorkerNode[]}
 
+export function requesterLabel(id:string,name?:string){
+ const label=(name?.trim()||id.slice(0,8)).replace(/[\s\p{Cc}\p{Cf}]+/gu,' ').trim().slice(0,80)
+ return 'Subagent '+label
+}
+
 export function questionFields(schema:any):QuestionField[]{
  return Object.entries<any>(schema?.properties??{}).map(([id,field])=>{
   const {title,description,type,items,minimum,maximum,minLength,maxLength,minItems,maxItems}=field

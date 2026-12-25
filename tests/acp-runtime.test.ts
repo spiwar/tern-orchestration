@@ -7,6 +7,7 @@ import {AcpClient} from '../src/acp-client'
 import {AcpWorkerRuntime,mapMode,type RuntimeStartOptions} from '../src/acp-runtime'
 import {callTool} from '../src/mcp-server'
 import {SupervisedProcess} from '../src/supervised-process'
+import {WorkerQuestion} from '../src/worker-questions'
 import type {DispatchRecord,ToolUpdate,WorkerRecord} from '../src/types'
 import {settledWorker} from './helpers/settled-worker'
 
@@ -265,11 +266,23 @@ const protocolScript=`
 const {spawn}=require('node:child_process')
 const send=(value,done)=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',...value})+'\\n',done)
 const update=params=>send({method:'session/update',params})
-let finalId,capabilities
+let finalId,capabilities,waiting
+const replies=[]
 function receive(line){
- const {id,method,params}=JSON.parse(line)
+ const message=JSON.parse(line)
+ const {id,method,params}=message
  if(id===undefined)return
+ if(!method){
+  replies.push(message)
+  if(waiting&&replies.length>=waiting.count){send({id:waiting.id,result:replies});waiting=undefined}
+  return
+ }
  let result={}
+ if(method==='test/send')send(params)
+ if(method==='test/replies'){
+  if(replies.length<params.count){waiting={id,count:params.count};return}
+  result=replies
+ }
  if(method==='initialize'){
   capabilities=params.clientCapabilities
   result={protocolVersion:1,agentCapabilities:{loadSession:true}}
@@ -284,6 +297,7 @@ function receive(line){
   return
  }
  if(method==='session/prompt'){
+  if(!params.prompt[0].text.startsWith('['))return
   for(const item of JSON.parse(params.prompt[0].text))update({sessionId:'root',update:item})
   result={stopReason:'end_turn'}
  }
@@ -540,6 +554,210 @@ test('agy accepts repeated steers after earlier prompts end and settles only on 
  expect(runtime.promptEnded).toBe(true)
  expect(stops).toEqual(['max_tokens'])
  expect(await runtime.steer('Too late')).toBe(false)
+})
+
+const agyChild='12345678-ABCD-4321-9876-abcdef123456'
+
+test('Antigravity child commands retain background work without becoming primary tools',async()=>{
+ const child=agyChild+':call_RC'
+ const {runtime,start,tools,update}=protocolRuntime('agy')
+ try{
+  await start([
+   {sessionUpdate:'tool_call',toolCallId:child,name:'run_command',status:'in_progress'},
+   {sessionUpdate:'tool_call',toolCallId:'other:command',title:'Read',status:'completed'},
+   {sessionUpdate:'tool_call',toolCallId:'Z'+child.slice(1),title:'Check',status:'completed'},
+  ])
+  expect(runtime.hasBackgroundWork).toBe(true)
+  await update('root','tool_call_update',{toolCallId:child,rawOutput:{exit_code:1}})
+  expect(runtime.hasBackgroundWork).toBe(false)
+  expect(tools.map(t=>t.label)).toEqual(['Read','Check'])
+ }finally{await runtime.stop()}
+ const other=protocolRuntime('codex')
+ try{
+  await other.start([{sessionUpdate:'tool_call',toolCallId:child,title:'Read',status:'completed'}])
+  expect(other.tools).toHaveLength(1)
+ }finally{await other.runtime.stop()}
+})
+
+test('Antigravity only validates the ASCII UUID before the first colon',async()=>{
+ const {runtime,start,tools}=protocolRuntime('agy')
+ const children=['',' ','\n','::',' more:parts','run:command'].map(suffix=>agyChild+':'+suffix)
+ const primary=[agyChild,agyChild.replace('-','_')+':call','0'+agyChild+':call','１２'+agyChild.slice(2)+':call','prefix:'+agyChild+':call']
+ try{
+  await start([...children,...primary].map(toolCallId=>({sessionUpdate:'tool_call',toolCallId,title:'Read',status:'completed'})))
+  expect(tools.map(tool=>tool.toolCallId)).toEqual(primary)
+ }finally{await runtime.stop()}
+})
+
+async function approvalWorker(){
+ dir=mkdtempSync(join(tmpdir(),'orch-approvals-'))
+ broker=new Broker({dataDir:dir,runtimeFactory:(w,h,o)=>new AcpWorkerRuntime(w,h,{...o,command:[process.execPath,'-e',protocolScript]})})
+ const b=await broker.start()
+ const {worker_id:id}=await b.delegate({agent:'agy',task:'Check approvals',pane:'p',mode:'ask'})
+ const runtime=b.runtimes.get(id) as AcpWorkerRuntime
+ const client=await waitFor(()=>runtime.sessionId&&!runtime.promptEnded?runtime.client:undefined)
+ const update=(sessionId:string,sessionUpdate:string,fields:object)=>client.request('test/update',{sessionId,update:{sessionUpdate,...fields}})
+ const ask=(requestId:number,sessionId:string,toolCallId:string,title?:string)=>client.request('test/send',{
+  id:requestId,method:'session/request_permission',params:{sessionId,toolCall:{toolCallId,title},options:[
+   {optionId:'yes',kind:'allow_once',name:'Allow'},{optionId:'no',kind:'reject_once',name:'Deny'},
+  ]},
+ })
+ const pending=()=>b.store.pendingQuestionsForWorker(id)
+ return {b,id,runtime,client,update,ask,pending}
+}
+
+test('output and exit codes leave approval pending until the tool reports a terminal status',async()=>{
+ const {b,id,client,ask,update,pending}=await approvalWorker()
+ const toolCallId='check'
+ await ask(1,'root',toolCallId,'Check files')
+ const [question]=pending()
+ for(const patch of [
+  {status:'in_progress',rawOutput:{exit_code:0}},
+  {status:'running',_meta:{terminal_exit:{exit_code:1}}},
+  {status:'pending',exitCode:1},
+  {outputDelta:'<shellId:task completed with exit code 0>'},
+  {rawOutput:{exitCode:0}},
+ ]){
+  await update('root','tool_call_update',{toolCallId,...patch})
+  expect(pending().map(q=>q.id)).toEqual([question.id])
+  expect(b.store.pendingWakesForQuestion(id,question.id)).toHaveLength(1)
+ }
+ await update('root','tool_call_update',{toolCallId,status:'done'})
+ expect(pending()).toHaveLength(0)
+ expect(b.store.pendingWakesForQuestion(id,question.id)).toHaveLength(0)
+ expect(await client.request('test/replies',{count:1},{timeoutMs:1500})).toMatchObject([{id:1,result:{outcome:{outcome:'cancelled'}}}])
+})
+
+test('cancellation aliases settle tool accounting, approvals and wakes together',async()=>{
+ const {b,id,runtime,client,ask,update,pending}=await approvalWorker()
+ const aliases=['canceled','stopped','aborted','interrupted']
+ for(const [index,status] of aliases.entries()){
+  const toolCallId='call-'+index
+  await update('root','tool_call',{toolCallId,title:'Run',status:'in_progress'})
+  await ask(index+1,'root',toolCallId)
+  const [question]=pending()
+  expect(runtime.activeTools().map(tool=>tool.id)).toEqual([toolCallId])
+  await update('root','tool_call_update',{toolCallId,status})
+  expect(runtime.activeTools()).toEqual([])
+  expect(b.store.tools(id)[0]).toMatchObject({toolCallId,state:'cancelled'})
+  expect(b.store.getQuestion(question.id)?.status).toBe('cancelled')
+  expect(b.store.pendingWakesForQuestion(id,question.id)).toHaveLength(0)
+  expect(pending()).toHaveLength(0)
+ }
+ const replies=await client.request('test/replies',{count:aliases.length},{timeoutMs:1500})
+ expect(replies).toEqual(aliases.map((_,i)=>({jsonrpc:'2.0',id:i+1,result:{outcome:{outcome:'cancelled'}}})))
+})
+
+test('a same-turn withdrawal preserves an answered elicitation and cancels an unanswered one',async()=>{
+ const {b,client,pending}=await approvalWorker()
+ const ask=(id:number)=>client.request('test/send',{id,method:'elicitation/create',params:{sessionId:'root',
+  message:'Which file?',requestedSchema:{type:'object',properties:{file:{type:'string'}},required:['file']}}})
+ const withdraw=(requestId:number)=>client.emit('notification',{method:'$/cancel_request',params:{requestId}})
+ await ask(1)
+ const [first]=pending()
+ expect(b.replyToWorker(first.id,'source.ts').ok).toBe(true)
+ withdraw(1)
+ await ask(2)
+ const [second]=pending()
+ withdraw(2)
+ expect(b.replyToWorker(second.id,'late.ts').ok).toBe(false)
+ expect(pending()).toHaveLength(0)
+ expect(await client.request('test/replies',{count:2},{timeoutMs:1500})).toEqual([
+  {jsonrpc:'2.0',id:1,result:{action:'accept',content:{file:'source.ts'}}},
+  {jsonrpc:'2.0',id:2,result:{action:'cancel'}},
+ ])
+})
+
+test('same-turn answers and settlements preserve the first decision and a reentrant approval',async()=>{
+ const {b,id,client,ask,pending}=await approvalWorker()
+ const toolCallId='same-call'
+ const settle=()=>client.emit('notification',{method:'session/update',params:{sessionId:'root',
+  update:{sessionUpdate:'tool_call_update',toolCallId,status:'completed'}}})
+ await ask(1,'root',toolCallId,'First')
+ const [first]=pending()
+ expect(b.replyToWorker(first.id,'yes').ok).toBe(true)
+ settle()
+ expect(b.store.getQuestion(first.id)?.status).toBe('answered')
+ const permission=b.permission.bind(b)
+ const hook=spyOn(b,'permission').mockImplementationOnce(async(...args)=>{
+  await permission(...args)
+  throw new Error('Late rejection after cancellation')
+ })
+ try{
+  await ask(2,'root',toolCallId,'Second')
+  const [second]=pending()
+  hook.mock.calls[0][3]!.addEventListener('abort',()=>client.emit('request',{
+   id:3,method:'session/request_permission',params:{sessionId:'root',toolCall:{toolCallId,title:'Third'},
+    options:[{optionId:'yes',kind:'allow_once',name:'Allow'}]},
+  }),{once:true})
+  settle()
+  expect(b.replyToWorker(second.id,'yes').ok).toBe(false)
+  expect(b.store.getQuestion(second.id)?.status).toBe('cancelled')
+  const [third]=pending()
+  expect(third.question).toContain('Third')
+  expect(b.store.pendingWakesForQuestion(id,third.id)).toHaveLength(1)
+  expect(b.replyToWorker(third.id,'yes').ok).toBe(true)
+  const replies=await client.request('test/replies',{count:3},{timeoutMs:1500})
+  expect(replies).toHaveLength(3)
+  for(const id of [1,3])expect(replies).toContainEqual({jsonrpc:'2.0',id,result:{outcome:{outcome:'selected',optionId:'yes'}}})
+  expect(replies).toContainEqual({jsonrpc:'2.0',id:2,result:{outcome:{outcome:'cancelled'}}})
+  expect(pending()).toHaveLength(0)
+ }finally{hook.mockRestore()}
+})
+
+test('settled calls retract only matching approvals and wakes across nested sessions',async()=>{
+ const {b,id,runtime,client,update,ask,pending}=await approvalWorker()
+ const childCall=agyChild+':call_RC'
+ await update('root','subagent_update',{sessionId:'child',title:'Reviewer'})
+ await update('child','subagent_spawned',{subagentSessionId:'nested',name:'Verifier'})
+ await update('root','tool_call',{toolCallId:'parent',title:'Parent read',status:'pending'})
+ await update('root','tool_call',{toolCallId:childCall,title:'Child command',status:'pending'})
+ await ask(1,'root',childCall)
+ await ask(2,'root','parent')
+ await ask(3,'child','parent','Review files')
+ await ask(4,'nested','parent','Verify files')
+ await ask(5,'root',childCall,'Second request')
+ const [child,parent,review,verify,second]=pending()
+ expect(child.question).toBe('Subagent 12345678 asks for approval: Child command')
+ expect(parent.question).toBe('Permission requested: Parent read')
+ expect(review.question).toContain('Subagent Reviewer')
+ expect(verify.question).toContain('Subagent Verifier')
+ expect(b.store.pendingWakesForQuestion(id,child.id)[0].text).toContain(child.question)
+ expect(runtime.activeTools().map(tool=>tool.id)).toEqual(['parent'])
+ await update('child','tool_call_update',{toolCallId:childCall,status:'failed'})
+ await update('root','tool_call_update',{toolCallId:childCall,status:'in_progress'})
+ expect(pending()).toHaveLength(5)
+ await update('root','tool_call_update',{toolCallId:childCall,status:'failed'})
+ expect(pending().map(q=>q.id)).toEqual([parent.id,review.id,verify.id])
+ for(const q of [child,second]){
+  expect(b.store.getQuestion(q.id)?.status).toBe('cancelled')
+  expect(b.store.pendingWakesForQuestion(id,q.id)).toHaveLength(0)
+  expect(b.replyToWorker(q.id,'yes').ok).toBe(false)
+ }
+ expect(b.store.worker(id)?.toolCount).toBe(1)
+ expect(b.store.tools(id).map(t=>t.toolCallId)).toEqual(['parent'])
+ await update('child','tool_call',{toolCallId:'parent',status:'completed'})
+ expect(pending().map(q=>q.id)).toEqual([parent.id,verify.id])
+ expect(b.store.pendingWakesForQuestion(id,parent.id)).toHaveLength(1)
+ expect(b.replyToWorker(parent.id,'yes').ok).toBe(true)
+ await update('root','tool_call_update',{toolCallId:'parent',status:'completed'})
+ expect(b.store.getQuestion(parent.id)?.status).toBe('answered')
+ await update('nested','tool_call_update',{toolCallId:'parent',status:'cancelled'})
+ expect(pending()).toHaveLength(0)
+ await client.request('test/send',{id:6,method:'elicitation/create',params:{sessionId:'nested',message:'Which file?',requestedSchema:{properties:{file:{type:'string'}}}}})
+ const [form]=pending()
+ expect(new WorkerQuestion(form).render(false).c?.[0].p?.text).toContain('Subagent Verifier requests input')
+ expect(b.replyToWorker(form.id,'cancel').ok).toBe(true)
+ await update('root','subagent_update',{sessionId:agyChild,title:'Exit checker'})
+ const interaction=agyChild+':interaction_choice'
+ await ask(7,'root',interaction,'Choose a command')
+ expect(pending()[0].question).toBe('Subagent Exit checker requests input: Choose a command')
+ await update('root','tool_call_update',{toolCallId:interaction,status:'error'})
+ expect(pending()).toHaveLength(0)
+ const replies=await client.request('test/replies',{count:7},{timeoutMs:1500})
+ expect(replies).toHaveLength(7)
+ for(const id of [1,3,4,5,7])expect(replies).toContainEqual({jsonrpc:'2.0',id,result:{outcome:{outcome:'cancelled'}}})
+ expect(replies).toContainEqual({jsonrpc:'2.0',id:2,result:{outcome:{outcome:'selected',optionId:'yes'}}})
 })
 
 test('native child work survives the parent turn and late child output never mutates the parent',async()=>{
