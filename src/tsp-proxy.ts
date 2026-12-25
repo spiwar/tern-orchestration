@@ -79,7 +79,7 @@ const avatarCss=`[data-role="orch.agent.wrap"] { align-items: flex-start; gap: 8
 .sf-row[data-role="orch.peer.head"] { align-items: center; gap: 8px; min-width: 0; }
 [data-role="orch.peer.head"] > .sf-avatar { flex-shrink: 0; }
 [data-role="orch.peer.name"] { font: 600 13px/18px var(--sans); color: var(--t1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-[data-role="orch.peer.verb"] { font: 12.5px/18px var(--sans); color: var(--t3); white-space: nowrap; }
+[data-role="orch.peer.verb"] { font: 12.5px/18px var(--sans); color: var(--sf-c-accent); white-space: nowrap; }
 .sf-row[data-role="orch.peer.meta"] { margin-left: auto; align-items: center; gap: 5px; color: var(--t3); flex-shrink: 0; }
 [data-role="orch.peer.meta.text"] { font: 11.5px/16px var(--sans); color: var(--t3); white-space: nowrap; }
 .sf-icon[data-role="orch.peer.model.icon"] { width: 14px; height: 14px; color: var(--t2); flex-shrink: 0; }
@@ -101,8 +101,12 @@ const avatarCss=`[data-role="orch.agent.wrap"] { align-items: flex-start; gap: 8
 .sf-row[data-role="orch.right"] { margin-left: auto; flex-shrink: 0; }
 .sf-row[data-role="orch.line"] > .sf-avatar { flex-shrink: 0; }
 [data-role="orch.line"] > .sf-text { font: 600 12.5px/18px var(--sans); color: var(--t2); white-space: nowrap; flex: none; }
+[data-role="orch.line"] > [data-role="orch.verb"] { color: var(--sf-c-accent); }
+[data-role="orch.line"] > [data-role="orch.verb.stop"] { color: var(--bad-ink); }
+[data-role="orch.line"] > [data-role="orch.verb.interrupt"] { color: var(--warn-ink); }
+[data-role="orch.line"] > [data-role="orch.verb.handoff"] { color: var(--data-7); }
 [data-role="orch.line"] > :is([data-role="orch.target"], [data-role="omp.fleet.receipt.name"]) { color: var(--t1); flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-[data-role="orch.line"] > :is([data-role="orch.preview"], [data-role="omp.fleet.receipt.line"]) { font-weight: 400; color: var(--t3); overflow: hidden; text-overflow: ellipsis; flex: 1 1 0; min-width: 0; }
+[data-role="orch.line"] > :is([data-role="orch.preview"], [data-role="omp.fleet.receipt.line"]) { font-weight: 400; color: var(--t2); overflow: hidden; text-overflow: ellipsis; flex: 1 1 0; min-width: 0; }
 [data-role="orch.line"] > :is([data-role="orch.mono"], [data-role="omp.fleet.receipt.meta"]) { font: 11.5px/18px var(--mono); color: var(--t4); }
 .sf-text[data-role="orch.chev"] { font: 12px/18px var(--sans); color: var(--t4); }
 .sf-text[data-role="orch.body"], [data-role="orch.pin"] .sf-text { font: 12.5px/18px var(--sans); color: var(--t2); white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
@@ -246,7 +250,7 @@ function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded}:Ro
   case 'send_to_worker':case 'reply_to_worker':case 'answer_worker':case 'read_worker':case 'stop_worker':{
    target=worker?.name||stringField(r.name)||stringField(args.worker_id)||stringField(r.worker_id)||stringField(args.question_id)
    if(!target)return
-   if(tool==='stop_worker')leading.push(txt(id+'.glyph','orch.g.dim','■'))
+   if(tool==='stop_worker')leading.push(txt(id+'.glyph','orch.g.bad','■'))
    avatar(worker?.agent||stringField(r.agent),target)
    if(tool==='read_worker'){
     const view=stringField(args.view)||stringField(r.view)||'summary'
@@ -358,8 +362,11 @@ function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded}:Ro
  }
  const open=expanded&&details.length>0
  if(details.length)right.push(disclosure(id,open))
+ const verbRole=tool==='stop_worker'?'orch.verb.stop'
+  :tool==='handoff_session'?'orch.verb.handoff'
+  :tool==='send_to_worker'&&args.mode==='interrupt'?'orch.verb.interrupt':'orch.verb'
  const head=row(id+'.head','orch.line',[
-  ...leading,txt(id+'.verb','orch.verb',verb),
+  ...leading,txt(id+'.verb',verbRole,verb),
   ...(target?[txt(id+'.target','orch.target',target)]:[]),
   ...(meta?[txt(id+'.meta','orch.mono','· '+meta)]:[]),
   ...(!open&&preview?[txt(id+'.preview','orch.preview',oneLine(preview))]:[]),
