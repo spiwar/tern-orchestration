@@ -383,7 +383,7 @@ const ompOpen=(p:TspProxy)=>p.output(Buffer.from(apc('o',{id:ompSurface,mode:'in
 const ompOps=(p:TspProxy,s:number,ops:any[])=>frameOps(p.output(Buffer.from(apc('f',{sf:ompSurface,s,ops}))))
 const ompEvent=(event:object)=>oscEvent({sf:ompSurface,...event})
 const ompAction=(act:string,id='dock/3~1')=>ompEvent({ev:'act',id,act})
-function wireTree(){
+function wireTree(strict=false){
  const nodes=new Map<string,{parent:string;children:string[];props:Record<string,unknown>}>()
  const detach=(id:string)=>{
   const siblings=nodes.get(nodes.get(id)?.parent??'')?.children
@@ -396,6 +396,7 @@ function wireTree(){
   siblings.splice(before===null?siblings.length:siblings.indexOf(before),0,id)
  }
  const add=(node:any,parent:string,before:string|null)=>{
+  if(strict)expect(nodes.has(node.id),node.id).toBe(false)
   nodes.set(node.id,{parent,children:[],props:{...node.p}})
   place(node.id,parent,before)
   for(const child of node.c??[])add(child,node.id,null)
@@ -893,9 +894,10 @@ test('batch parsing rejects malformed selections atomically and respects native 
  expect(p.input(event('["w_a"]','orch.tray'))).toHaveLength(0)
  expect(actions.splice(0)).toEqual([['tray.kill','w_a']])
  ui.apply(acpOps(p,2,[['add','native','dock',null,{id:'native',k:'col',p:{role:'omp.tray',batch:true,readonly:true}}]]));flush()
- expect(ui.props('native')).toMatchObject({readonly:true,batch:false})
+ expect(ui.props('native')).toMatchObject({readonly:false,batch:true})
  const mixed=event('["w_a","other"]')
  expect(p.input(mixed)).toHaveLength(0)
+ expect(actions.splice(0)).toEqual([['tray.kill','w_a']])
  ui.apply(acpOps(p,3,[['set','native',{readonly:false,batch:false}]]));flush()
  expect(ui.props('native')).toMatchObject({readonly:false,batch:false})
  expect(p.input(mixed)).toHaveLength(0)
@@ -924,11 +926,13 @@ test('tray menu clicks distinguish projected workers from native cards sharing t
  expect(injected.join('')).toContain('orch.to.input.'+worker.id)
  ui.apply(ompOps(p,2,[['set',tray,{readonly:true}]]))
  ui.apply(injected.splice(0).flatMap(frameOps))
- expect(ui.props('orch.tray.'+worker.id)?.actions).toBeFalsy()
+ expect(ui.props('orch.tray.'+worker.id)?.actions).toEqual({menu})
  actions.length=0
- for(const item of menu)expect(p.input(ompAction(item.id,tray))).toHaveLength(0)
- expect(actions).toEqual([])
- expect(injected.join('')).not.toContain('orch.to.input.')
+ for(const item of menu){
+  expect(p.input(ompAction(item.id.replace(String(card.ref),worker.id),tray))).toHaveLength(0)
+  expect(p.input(ompAction(item.id,tray))).toHaveLength(0)
+ }
+ expect(actions).toEqual([['tray.stop',worker.id],['tray.kill',worker.id]])
 })
 
 test('native omp worker and workplane actions pass through while external worker actions are local',()=>{
@@ -6184,38 +6188,1609 @@ test('worker screen routes Inspector aliases locally and forwards only native ba
  expect(p.input(oscEvent({sf,...focus}))).toEqual(ompEvent({...focus,id:ompEditor}))
 })
 
-test('ACP receipts offer Stop and Retry only when the tray allows those actions',()=>{
- const failed='w_fedcba9876543210'
- const {p,injected}=setup([w(workerId,'running'),{...w(failed,'failed'),retryDispatchId:'d'}]),ui=wireTree()
- const mount=(s:number,ops:any[])=>{
-  ui.apply(acpOps(p,s,ops))
-  ui.apply(injected.splice(0).flatMap(frameOps))
+function inspector(workers:TrayWorkerSnapshot[],readOnly=false){
+ const injected:string[]=[],actions:string[][]=[],sent:string[]=[],ui=wireTree(true)
+ const lease={readOnly}
+ const p=new TspProxy({workers:()=>workers,readOnly:()=>lease.readOnly,action:(act,id)=>actions.push([act,id!]),
+  sendWorker:id=>sent.push(id),retryWorker:async(id,dispatch)=>{actions.push([id,dispatch]);return true}},
+  frame=>{if(frame.startsWith('\x1b_tsp;f;'))injected.push(frame)})
+ const flush=()=>ui.apply(injected.splice(0).flatMap(frameOps))
+ const mount=(s:number,ops:any[])=>{ui.apply(acpOps(p,s,ops));flush()}
+ const input=(event:object,sf='acp')=>{
+  const result=p.input(oscEvent({sf,...event}))
+  flush()
+  return result
  }
+ return {p,ui,actions,sent,injected,lease,mount,flush,input}
+}
+
+test('ACP receipts offer Stop and Retry only while the coordinator holds the lease',()=>{
+ const failed='w_fedcba9876543210'
+ const {p,injected,ui,mount,lease,flush}=inspector([w(workerId,'running'),{...w(failed,'failed'),retryDispatchId:'d'}])
  mount(1,[...providerMount([]),userPrompt('wake',`Worker ${workerId} asks: Ready?\n\n---\n\nWorker ${failed} failed: Test failed.`)])
  const live='orch.receipt.wake.0',retry='orch.receipt.wake.1'
  for(const id of [live,retry])ui.apply(toggleRow(p,injected,id))
  injected.length=0
- expect(ui.children(live+'.acts')).toEqual([live+'.open',live+'.chev'])
- expect(ui.children(retry+'.acts')).toEqual([retry+'.open',retry+'.chev'])
- mount(2,[['set','acp.tray',{readonly:false}]])
  expect(ui.children(live+'.acts')).toContain(live+'.stop')
  expect(ui.children(retry+'.acts')).toContain(retry+'.retry')
- mount(3,[['set','acp.tray',{readonly:true}]])
+ lease.readOnly=true
+ mount(2,[['set','acp.tray',{readonly:false}]])
  expect(ui.children(live+'.acts')).toEqual([live+'.open',live+'.chev'])
  expect(ui.children(retry+'.acts')).toEqual([retry+'.open',retry+'.chev'])
+ lease.readOnly=false
+ p.workersUpdated();flush()
+ expect(ui.children(live+'.acts')).toContain(live+'.stop')
+ expect(ui.children(retry+'.acts')).toContain(retry+'.retry')
 })
 
-test('readonly ACP Inspector permits worker inspection but not steering or mutation',()=>{
+test('readonly ACP Inspector permits worker inspection but not steering or mutation after displacement',()=>{
  const worker={...w(workerId,'running'),name:'Audit'}
- const {p,injected,sent,actions}=setup([worker]),ui=wireTree()
- ui.apply(acpOps(p,1,providerMount([providerCard('native','running','Audit')])))
- ui.apply(injected.splice(0).flatMap(frameOps))
+ const {p,injected,sent,actions,ui,mount,flush}=inspector([worker,w('failed','failed')],true)
+ mount(1,providerMount([providerCard('native','running','Audit')]))
+ expect(ui.props('acp.tray')).toMatchObject({readonly:true,batch:false})
+ expect(ui.props('orch.tray.'+workerId)?.actions).toBeFalsy()
  const value=ui.props('orch.tray.'+workerId)?.ref
  const event=(act:string)=>oscEvent({sf:'acp',ev:'action',id:'acp.tray',act,value})
- for(const act of ['agent.steer','tray.retry','tray.stop','tray.kill','tray.dismiss','tray.model'])expect(p.input(event(act))).toHaveLength(0)
+ expect(p.input(event('tray.peek'))).toHaveLength(0);flush()
+ expect(ui.props('orch.tray.peek.open')).toBeDefined()
+ for(const action of ['stop','address','dismiss','retry'])expect(ui.props('orch.tray.peek.'+action)).toBeUndefined()
+ for(const act of ['agent.steer','tray.retry','tray.stop','tray.kill','tray.dismiss','tray.dismiss_all','tray.model']){
+  expect(p.input(event(act))).toHaveLength(0)
+  expect(p.input(event(act+'=Audit'))).toHaveLength(0)
+  p.dispatch(act+'='+worker.id,{})
+ }
  expect(actions).toEqual([])
  expect(sent).toEqual([])
  expect(injected.join('')).not.toContain('orch.to.input.')
  expect(p.input(event('tray.open'))).toHaveLength(0)
  expect(injected.join('')).toContain('orch.worker.input.'+workerId)
+})
+
+test('ACP read-only native cards coexist with writable external menus, peeks, tape and batches',()=>{
+ const live={...w(workerId,'running'),name:'Audit'}
+ const failed={...w('w_failed','failed'),name:'Fix',retryDispatchId:'retry-turn'}
+ const workers=[live,failed,w('Settled','done')]
+ const {p,ui,mount,actions,sent,flush,input}=inspector(workers)
+ const tray='acp.tray'
+ mount(1,providerMount([providerCard('sub','running','Audit')]))
+ const event=(act:string,value?:string)=>({ev:'action',id:tray,act,value})
+ const local=(act:string,value?:string)=>expect(input(event(act,value))).toHaveLength(0)
+ const ref=String(ui.props('orch.tray.'+live.id)!.ref)
+ expect(ref).toBe('Audit-2')
+ expect(ui.props(tray)).toMatchObject({readonly:false,batch:true,hub:true})
+ mount(2,[['set',tray,{readonly:true,batch:false}]])
+ expect(ui.props(tray)).toMatchObject({readonly:false,batch:true})
+ for(const act of ['tray.stop','tray.kill','tray.dismiss','tray.retry','agent.steer']){
+  local(act,'Audit')
+  local(act+'=Audit')
+  p.dispatch(act+'=Audit',{})
+ }
+ expect(actions).toEqual([])
+ expect(ui.props('orch.retry')).toBeUndefined()
+ expect(ui.props('orch.to.input.'+live.id)).toBeUndefined()
+ local('tray.peek',ref)
+ expect(ui.props('orch.tray.peek.stop')?.text).toBe('Stop')
+ expect(ui.props('orch.tray.peek.address')?.text).toBe('Address')
+ local('tray.peek','Fix')
+ expect(ui.props('orch.tray.peek.dismiss')?.text).toBe('Dismiss')
+ expect(ui.props('orch.tray.peek.retry')?.text).toBe('Retry')
+ for(const act of ['tray.peek','tray.open']){
+  const native=event(act,'Audit')
+  expect(input(native)).toEqual(oscEvent({sf:'acp',...native}))
+ }
+ expect(ui.props('orch.tray.peek')).toBeUndefined()
+ local('tray.stop',ref)
+ local('tray.kill='+ref)
+ local('tray.dismiss','Fix')
+ local('tray.dismiss_all')
+ local('tray.batch.stop',JSON.stringify([ref,'Audit',ref]))
+ local('tray.batch.kill='+JSON.stringify(['Audit',ref]))
+ expect(actions.splice(0)).toEqual([
+  ['tray.stop',live.id],['tray.kill',live.id],['tray.dismiss',failed.id],
+  ['tray.dismiss',failed.id],['tray.dismiss','Settled'],['tray.stop',live.id],['tray.kill',live.id]
+ ])
+ local('fleet.tape')
+ expect(ui.props('orch.overlay.tape')).toBeDefined()
+ local('fleet.tape','off')
+ local('tray.retry','Fix')
+ expect(ui.props('orch.retry')).toBeDefined()
+ p.dispatch('orch.retry.confirm='+failed.id,{})
+ expect(actions.splice(0)).toEqual([[failed.id,'retry-turn']])
+ local('agent.steer',ref)
+ expect(ui.props('orch.to.input.'+live.id)).toBeDefined()
+ expect(sent).toEqual([])
+ workers.length=0
+ p.workersUpdated();flush()
+ expect(ui.props(tray)).toMatchObject({readonly:true,batch:false,hub:true})
+ expect(ui.children(tray)).toEqual(['sub'])
+ local('tray.stop','Audit')
+ local('tray.dismiss_all')
+ expect(actions).toEqual([])
+ const hub=event('agents.open')
+ expect(input(hub)).toEqual(oscEvent({sf:'acp',...hub}))
+})
+
+const roster='orch.roster'
+const layerMount=['add','layer','root',null,{id:'layer',k:'col'}]
+const mainMount=['add','main','root',null,{id:'main',k:'col'}]
+const openAgents=(id:string)=>({ev:'action',id,act:'agents.open'})
+const rosterAct=(act:string)=>({ev:'action',id:roster,act})
+const rosterSelect=(item:string,ev='select')=>({ev,id:roster,item})
+const rosterActions=(ui:ReturnType<typeof wireTree>)=>(ui.props(roster)!.actions as {label:string}[]).map(a=>a.label)
+
+test('phone hold and ACP Agents include grouped workers and open the selected native or external transcript',()=>{
+ const live={...w(workerId,'running'),name:'Review',task:'Inspect the build'}
+ const failed={...w('w_failed','failed'),name:'Repair',elapsedMs:185000}
+ const done={...w('w_done','done'),name:'Finish',elapsedMs:3720000,summary:'All clear'}
+ const workers=[live,failed,done]
+ const {p,ui,mount,actions,input,flush}=inspector(workers)
+ const native={...providerCard('child','running','Review'),c:[
+  {id:'head',k:'row',p:{role:'omp.tray.head'},c:[
+   {id:'name',k:'text',p:{role:'omp.tray.name',text:'Review'}},
+   {id:'clock',k:'elapsed',p:{role:'omp.tray.time',age:4000}},
+   {id:'tools',k:'row',p:{role:'omp.tray.tools'},c:[{id:'count',k:'text',p:{text:'/9'}}]}
+  ]},{id:'doing',k:'text',p:{role:'omp.tray.doing',text:'Check docs'}}
+ ]}
+ mount(1,[mainMount,layerMount,...providerMount([native,providerCard('past','done','Past')])])
+ expect(ui.props('orch.tray.'+done.id)).toBeUndefined()
+ expect(ui.props('orch.roster.agent.'+done.id)).toMatchObject({name:'Finish',hidden:true,status:'done'})
+ expect(ui.props('orch.roster.native.past')).toMatchObject({name:'Past',hidden:true,status:'done'})
+ expect(ui.nodes.get('orch.roster.agent.'+done.id)?.parent).toBe('main')
+ const open=openAgents('acp.tray')
+ expect(input(open)).toHaveLength(0)
+ expect(input(open)).toHaveLength(0)
+ expect(ui.children('layer')).toEqual([roster])
+ expect(ui.props(roster)).toMatchObject({title:'Agents',tap:'select',layout:'tree',selected:'worker:'+live.id,total:5,
+  tab:'agents',tabs:[{id:'agents',label:'Agents'},{id:'activity',label:'Activity'}],
+  order:['native:acp:child:Review','native:acp:past:Past','worker:'+live.id,'worker:'+failed.id,'worker:'+done.id],
+  items:[
+   {id:'native:acp:child:Review',label:'Review',detail:'Check docs',facts:{tools:9,time:'4s'}},
+   {id:'native:acp:past:Past',badges:[{text:'Done',tone:'success'}]},
+   {id:'worker:'+live.id,label:'Review-2',detail:live.task,badges:[{text:'Running',tone:'accent'}],facts:{tools:15,time:'19s'}},
+   {id:'worker:'+failed.id,label:'Repair',badges:[{text:'Failed',tone:'error'}],facts:{tools:15,time:'3m 05s'}},
+   {id:'worker:'+done.id,label:'Finish',badges:[{text:'Done',tone:'success'}],facts:{tools:15,time:'1h 02m'}}
+  ]})
+ expect(rosterActions(ui)).toEqual(['Open transcript','Stop','Close'])
+ input(rosterAct('stop:worker:'+live.id))
+ input(rosterSelect('worker:'+failed.id))
+ expect(rosterActions(ui)).toEqual(['Open transcript','Dismiss','Close'])
+ input(rosterAct('stop:worker:'+failed.id))
+ input(rosterAct('dismiss:worker:'+failed.id))
+ input(rosterSelect('worker:'+done.id))
+ expect(ui.props(roster+'.preview')?.text).toContain(done.summary)
+ input(rosterAct('dismiss:worker:'+done.id))
+ input(rosterSelect('native:acp:child:Review'))
+ expect(rosterActions(ui)).toEqual(['Open transcript','Close'])
+ input(rosterAct('stop'))
+ input(rosterAct('dismiss'))
+ expect(actions).toEqual([['tray.stop',live.id],['tray.dismiss',failed.id],['tray.dismiss',done.id]])
+ expect(input(rosterAct('open:native:acp:child:Review'))).toEqual(oscEvent({sf:'acp',ev:'action',id:'acp.tray',act:'tray.open',value:'Review'}))
+ expect(ui.children('layer')).toEqual([])
+ input(open)
+ expect(input(rosterSelect('native:acp:past:Past','activate'))).toEqual(oscEvent({sf:'acp',ev:'action',id:'acp.tray',act:'tray.open',value:'Past'}))
+ input(open)
+ expect(input(rosterSelect('worker:'+done.id,'activate'))).toHaveLength(0)
+ expect(ui.props('orch.worker.input.'+done.id)).toBeDefined()
+ expect(ui.children('layer')).toEqual([])
+ p.exitWorkerChat();flush()
+ input(open)
+ input(rosterAct('close'))
+ expect(ui.children('layer')).toEqual([])
+})
+
+test('standalone phone Agents follows lease changes, keyboard navigation and session teardown',()=>{
+ const workers=[w('Live','running'),w('Done','done')]
+ const {p,ui,mount,actions,input,flush,lease}=inspector(workers)
+ mount(1,[mainMount,layerMount,composerMount])
+ const open=openAgents('orch.tray')
+ expect(ui.props('orch.tray')).toMatchObject({hub:true,readonly:false})
+ input(open)
+ expect(ui.props(roster)?.order).toEqual(['worker:Live','worker:Done'])
+ lease.readOnly=true
+ p.workersUpdated();flush()
+ expect(rosterActions(ui)).toEqual(['Open transcript','Close'])
+ input(rosterAct('stop:worker:Live'))
+ expect(p.input(Buffer.from('\x1b[B'))).toHaveLength(0);flush()
+ expect(ui.props(roster)?.selected).toBe('worker:Done')
+ input(rosterAct('dismiss:worker:Done'))
+ expect(actions).toEqual([])
+ expect(p.input(Buffer.from('\x1b'))).toHaveLength(0);flush()
+ expect(ui.children('layer')).toEqual([])
+ expect(p.input(Buffer.from('hello'))).toEqual(Buffer.from('hello'))
+ input(open)
+ input(rosterAct('open:worker:Live'))
+ expect(ui.props('orch.worker.input.Live')?.readonly).toBe(true)
+ p.input(oscAck(p.outS));flush()
+ p.exitWorkerChat();flush()
+ lease.readOnly=false
+ input(open)
+ input(rosterSelect('worker:Done'))
+ workers.pop()
+ p.workersUpdated();flush()
+ expect(ui.props(roster)?.selected).toBeNull()
+ input(rosterAct('dismiss'))
+ expect(actions).toEqual([])
+ for(const transcript of [false,true]){
+  input(open)
+  p.resetSession(transcript);flush()
+  expect(ui.children('layer')).toEqual([])
+  expect(input(rosterAct('stop'))).toHaveLength(0)
+  expect(actions).toEqual([])
+  p.workersUpdated();flush()
+ }
+ input(open)
+ workers.length=0
+ p.workersUpdated();flush()
+ expect(ui.children('layer')).toEqual([])
+ expect(ui.props('orch.tray')?.hub).toBe(false)
+})
+
+test('omp tray and HUD Agents include native tray and transcript agents and preserve the native hub',()=>{
+ const {p,ui,input,flush}=inspector([w('Live','running'),w('Done','done')])
+ const tray='dock/3~1',seg='agents.segment'
+ ompOpen(p)
+ ui.apply(ompOps(p,1,[...ompMount,layerMount,['set',tray,{hub:true}],
+  ['add','child',tray,null,providerCard('child','running','Native')],
+  ['add',seg,'dock/0',null,{id:seg,k:'row',p:{role:'omp.hud.seg',actions:{click:'agents.open'}}}],
+  ['add','task','main',null,{id:'task',k:'agent',p:{name:'Native>Nested',task:'Audit',status:'done',stats:{tools:3,took:62000}}}]
+ ]));flush()
+ const send=(event:object)=>input(event,ompSurface)
+ expect(send(openAgents(seg))).toHaveLength(0)
+ expect(ui.props(roster)?.order).toEqual(['native:Native','native:Native.Nested','worker:Live','worker:Done'])
+ expect((ui.props(roster)?.items as object[])[1]).toMatchObject({depth:1,detail:'Audit',facts:{tools:3,time:'1m 02s'}})
+ expect(send(rosterAct('native'))).toEqual(ompEvent(openAgents(seg)))
+ expect(send(openAgents(tray))).toHaveLength(0)
+ send(rosterSelect('native:Native'))
+ expect(send(rosterAct('kill'))).toEqual(ompEvent({ev:'action',id:tray,act:'tray.kill',value:'Native'}))
+ expect(ui.children('layer')).toEqual([])
+ send(openAgents(tray))
+ expect(send(rosterSelect('native:Native.Nested','activate'))).toEqual(ompEvent({ev:'action',id:ompEditor,act:'focus:Native.Nested'}))
+ send(openAgents(tray))
+ expect(send(rosterSelect('native:Native','activate'))).toEqual(ompEvent({ev:'action',id:tray,act:'tray.open',value:'Native'}))
+ send(openAgents(tray))
+ send(rosterSelect('worker:Live'))
+ expect(p.input(Buffer.from('\r'))).toHaveLength(0);flush()
+ expect(ui.props('orch.worker.input.Live')).toBeDefined()
+ expect(ui.children('layer')).toEqual([])
+})
+
+test('worker screen Agent Hub handles the phone’s pending Kill and forwards native Open on the parent surface',async()=>{
+ const {p,injected,actions}=setup([w('Build','running'),w('Review','done')],async id=>screenDetail(id))
+ p.input(inlineHello)
+ acpOps(p,1,[mainMount,layerMount,...providerMount([providerCard('native','running','Child')])])
+ await p.openWorkerChat('Build')
+ const sf=tspFrameBody(injected.at(-1)!).sf
+ expect(sf).toStartWith('orch.worker.screen.')
+ const ui=wireTree(true)
+ const flush=()=>{
+  while(injected.length){
+   const frame=tspFrameBody(injected.shift()!)
+   if(frame.sf!==sf)continue
+   ui.apply(frame.ops)
+   p.input(oscAck(frame.s,sf))
+  }
+ }
+ const send=(event:object)=>{
+  const bytes=p.input(oscEvent({sf,...event}))
+  flush()
+  return bytes
+ }
+ flush()
+ expect(ui.props('orch.tray')).toMatchObject({hub:true,batch:true,readonly:false})
+ expect(ui.props('orch.roster.agent.Review')?.name).toBe('Review')
+ const open=openAgents('orch.tray')
+ send(open)
+ expect(ui.props(roster)).toMatchObject({order:['native:acp:native:Child','worker:Build','worker:Review'],tab:'agents',
+  tabs:[{id:'agents'},{id:'activity'}]})
+ send({...rosterAct('tab'),value:'activity'})
+ expect(ui.children('layer')).toEqual(['orch.overlay.tape'])
+ send({ev:'action',id:'orch.tape',act:'fleet.tape',value:'off'})
+ send(open)
+ send(rosterSelect('missing'))
+ send(rosterAct('kill'))
+ send(rosterSelect('Child'))
+ send(rosterAct('kill'))
+ expect(actions).toEqual([])
+ send(rosterAct('close'))
+ send(open)
+ send(rosterSelect('Build'))
+ send(rosterAct('kill'))
+ expect(actions).toEqual([['tray.kill','Build']])
+ expect(ui.children('layer')).toEqual([])
+ send(open)
+ send(rosterSelect('native:acp:native:Child'))
+ expect(send(rosterAct('open:native:acp:native:Child'))).toEqual(oscEvent({sf:'acp',ev:'action',id:'acp.tray',act:'tray.open',value:'Child'}))
+ expect(ui.children('layer')).toEqual([])
+ expect(send(rosterAct('kill'))).toHaveLength(0)
+ expect(actions).toEqual([['tray.kill','Build']])
+})
+
+test('a delayed Escape closes only the active Agents picker and surface teardown drops stale events',()=>{
+ const {p,mount,ui,flush,input,actions}=inspector([w('Live','running')])
+ mount(1,[mainMount,layerMount,composerMount])
+ const open=openAgents('orch.tray')
+ input(open)
+ vi.useFakeTimers()
+ try{
+  expect(p.input(Buffer.from('\x1b'),true)).toHaveLength(0)
+  vi.advanceTimersByTime(31);flush()
+  expect(ui.children('layer')).toEqual([])
+ }finally{vi.useRealTimers()}
+ input(open)
+ const out=Buffer.from(p.output(Buffer.from(apc('x',{id:'acp',keep:true})))).toString()
+ expect(out).toContain(JSON.stringify(['del',roster]))
+ ompOpen(p)
+ expect(input(rosterAct('stop'),ompSurface)).toHaveLength(0)
+ expect(actions).toEqual([])
+})
+
+test.each(['running','done'] as const)('removing the selected %s worker never retargets its actions or keys to the next worker',status=>{
+ const workers=[w('Alpha',status),w('Beta',status)]
+ const {p,ui,mount,input,flush,actions}=inspector(workers)
+ const verb=status==='running'?'stop':'dismiss'
+ mount(1,[mainMount,layerMount,composerMount])
+ input(openAgents('orch.tray'))
+ input(rosterSelect('worker:Alpha'))
+ const bar=(ui.props(roster)?.actions as {id:string}[]).map(action=>action.id)
+ expect(bar).toEqual(['open:worker:Alpha',verb+':worker:Alpha','close'])
+ workers.shift()
+ p.workersUpdated();flush()
+ expect(ui.props(roster)).toMatchObject({order:['worker:Beta'],selected:null})
+ expect(rosterActions(ui)).toEqual(['Close'])
+ input(rosterSelect('worker:Alpha'))
+ input(rosterSelect('worker:Alpha','activate'))
+ for(const act of [bar[0],bar[1],verb,'open','kill'])expect(input(rosterAct(act))).toHaveLength(0)
+ for(const key of ['x','\r'])expect(p.input(Buffer.from(key))).toHaveLength(0)
+ flush()
+ expect(actions).toEqual([])
+ expect(ui.props('orch.worker.input.Beta')).toBeUndefined()
+ expect(ui.props(roster)?.selected).toBeNull()
+ input(rosterSelect('worker:Beta'))
+ input(rosterSelect('worker:Alpha'))
+ input(rosterAct(bar[1]))
+ input(rosterAct(bar[0]))
+ input(rosterAct('kill'))
+ expect(actions).toEqual([])
+ expect(ui.props(roster)?.selected).toBe('worker:Beta')
+ expect(p.input(Buffer.from('x'))).toHaveLength(0)
+ expect(actions).toEqual([['tray.'+verb,'Beta']])
+})
+
+test.each(['acp','omp'])('%s native overlays take the keyboard from the mixed Agents picker',surface=>{
+ const {p,ui,actions,flush,input}=inspector([w('Alpha','running')])
+ const omp=surface==='omp',sf=omp?ompSurface:'acp'
+ if(omp)ompOpen(p)
+ const mount=(s:number,ops:any[])=>{ui.apply((omp?ompOps:acpOps)(p,s,ops));flush()}
+ mount(1,omp?[...ompMount,layerMount]:[mainMount,layerMount,composerMount])
+ const open=()=>input(openAgents(omp?'dock/3~1':'orch.tray'),sf)
+ open()
+ expect(ui.children('layer')).toEqual([roster])
+ const id='child.picker'
+ mount(2,[['add',id,'layer',null,{id,k:'picker',p:{title:'Model'}}],['focus',id]])
+ expect(ui.children('layer')).toEqual([id])
+ open()
+ expect(ui.props(roster)).toBeUndefined()
+ for(const key of ['x','\r','\x1b','typed text'])expect(p.input(Buffer.from(key))).toEqual(Buffer.from(key))
+ expect(input(rosterAct('stop:worker:Alpha'),sf)).toHaveLength(0)
+ expect(actions).toEqual([])
+ mount(3,[['del',id]])
+ open()
+ expect(ui.children('layer')).toEqual([roster])
+ const dialog={id:'dialog',k:'col',p:{role:'omp.dock.dialog'},c:[{id:'answer',k:'editor'}]}
+ const focus=['focus','answer']
+ const result=(omp?ompOps:acpOps)(p,4,[['add','dialog',omp?ompComposer:'dock.composer',null,dialog],focus])
+ expect(result).toContainEqual(focus)
+ ui.apply(result);flush()
+ expect(ui.children('layer')).toEqual([])
+ expect(p.input(Buffer.from('x\r\x1b'))).toEqual(Buffer.from('x\r\x1b'))
+ expect(actions).toEqual([])
+})
+
+test('main Agent Hub consumes Tern phone pending Kill for the viewed worker and protects ACP native agents',async()=>{
+ const {p,ui,mount,actions,input,lease,flush}=inspector([w('Alpha','running'),{...w('w_b','running'),name:'Beta'}])
+ mount(1,[mainMount,layerMount,...providerMount([providerCard('child','running','Native')])])
+ const open=openAgents('acp.tray')
+ input(open)
+ expect(ui.props(roster)).toMatchObject({noun:'agents',tab:'agents',tabs:[{id:'agents'},{id:'activity'}]})
+ for(const name of ['Native','missing','Beta']){
+  input(rosterSelect(name))
+  expect(input(rosterAct('kill'))).toHaveLength(0)
+ }
+ expect(actions).toEqual([])
+ input(rosterAct('close'))
+ await p.openWorkerChat('w_b');flush()
+ input(open)
+ input(rosterSelect('Beta'))
+ expect(ui.props(roster)?.selected).toBe('worker:w_b')
+ expect(input(rosterAct('kill'))).toHaveLength(0)
+ expect(actions.splice(0)).toEqual([['tray.kill','w_b']])
+ expect(ui.children('layer')).toEqual([])
+ input(open)
+ input(rosterSelect('worker:Alpha'))
+ lease.readOnly=true
+ input(rosterAct('kill'))
+ expect(actions).toEqual([])
+})
+
+test('a native namesake arriving after selection cannot take over an external transcript action',()=>{
+ const {ui,mount,input}=inspector([{...w('w_a','running'),name:'Audit'}])
+ mount(1,[mainMount,layerMount,composerMount])
+ input(openAgents('orch.tray'))
+ const original=(ui.props(roster)?.actions as {id:string}[])[0].id
+ expect(original).toBe('open:worker:w_a')
+ mount(2,[providerMount([providerCard('child','running','Audit')])[0]])
+ expect(ui.props(roster)).toMatchObject({selected:'worker:w_a',items:[
+  {id:'native:acp:child:Audit',label:'Audit'},{id:'worker:w_a',label:'Audit-2'}
+ ]})
+ expect(input(rosterAct('open:native:acp:child:Audit'))).toHaveLength(0)
+ expect(ui.props(roster)?.selected).toBe('worker:w_a')
+ expect(input(rosterAct(original))).toHaveLength(0)
+ expect(ui.props('orch.worker.input.w_a')).toBeDefined()
+ expect(ui.children('layer')).toEqual([])
+})
+
+test('focus:Main returns to the omp session even with a worker named Main',()=>{
+ const {p,ui,flush,input}=inspector([{...w('w_a','running'),name:'Main'}])
+ ompOpen(p)
+ ui.apply(ompOps(p,1,ompMount));flush()
+ const focus=(id:string,ref:string)=>({ev:'action',id,act:'focus:'+ref})
+ const back=focus(ompEditor,'Main')
+ expect(ui.props('orch.tray.w_a')?.ref).toBe('Main-2')
+ expect(input(back,ompSurface)).toEqual(ompEvent(back))
+ expect(ui.props('orch.worker.input.w_a')).toBeUndefined()
+ expect(input(focus(ompEditor,'Main-2'),ompSurface)).toHaveLength(0)
+ expect(ui.props('orch.worker.input.w_a')).toBeDefined()
+ expect(input(focus('orch.worker.composer','Main'),ompSurface)).toEqual(ompEvent(back))
+ expect(ui.props('orch.worker.input.w_a')).toBeUndefined()
+ input(focus(ompEditor,'Main-2'),ompSurface)
+ const exit=focus('n.focus.exit','Main')
+ expect(input(exit,ompSurface)).toEqual(ompEvent(exit))
+ expect(ui.props('orch.worker.input.w_a')).toBeUndefined()
+ p.resetSession();p.workersUpdated();flush()
+ expect(ui.props('orch.tray.w_a')?.ref).toBe('Main-2')
+ expect(input(back,ompSurface)).toEqual(ompEvent(back))
+})
+
+test('read-only omp keeps native transcripts accessible without forwarding the mutable native hub',()=>{
+ const workers=[w('Live','running')]
+ const {p,ui,input,flush,lease,actions}=inspector(workers)
+ const tray='dock/3~1',open=openAgents(tray)
+ ompOpen(p)
+ ui.apply(ompOps(p,1,[...ompMount,layerMount,['set',tray,{hub:true}],
+  ['add','child',tray,null,providerCard('child','running','Native')]]));flush()
+ const send=(event:object)=>input(event,ompSurface)
+ send(open)
+ expect(rosterActions(ui)).toContain('Native agents')
+ lease.readOnly=true
+ expect(send(rosterAct('native'))).toHaveLength(0)
+ p.workersUpdated();flush()
+ expect(rosterActions(ui)).toEqual(['Open transcript','Close'])
+ send(rosterSelect('native:Native'))
+ expect(send(rosterAct('kill'))).toHaveLength(0)
+ expect(send(rosterAct('open:native:Native'))).toEqual(ompEvent({ev:'action',id:tray,act:'tray.open',value:'Native'}))
+ workers.length=0
+ p.workersUpdated();flush()
+ expect(send(open)).toHaveLength(0)
+ expect(rosterActions(ui)).toEqual(['Open transcript','Close'])
+ expect(send(rosterAct('native'))).toHaveLength(0)
+ expect(actions).toEqual([])
+ p.input(oscAck(p.outS,ompSurface));flush()
+ send(rosterAct('close'))
+ lease.readOnly=false
+ expect(send(open)).toEqual(ompEvent(open))
+})
+
+function phoneAgentView(viewed:string,workers:TrayWorkerSnapshot[],readOnly=false,agentProps:Record<string,unknown>={}){
+ const inspectorView=inspector(workers,readOnly)
+ const {p,ui,flush,input}=inspectorView
+ const parent=viewed==='LedgerScan'?[{id:'n.focus.crumb:CreditAudit',k:'text',
+  p:{role:'omp.composer.crumb',text:'CreditAudit',actions:{click:'focus:CreditAudit'}}}]:[]
+ const focus={id:'n.focus',k:'row',p:{role:'omp.composer.focus'},c:[
+  ...parent,
+  {id:'n.focus.agent',k:'text',p:{role:'omp.composer.agent',text:viewed,...agentProps}},
+  {id:'n.focus.exit',k:'row',p:{role:'omp.composer.exit',actions:{click:'focus:Main'}}}
+ ]}
+ const editor={id:'n',k:'col',p:{role:'omp.editor'},c:[focus,
+  {id:'n.line',k:'row',p:{role:'omp.composer.line'},c:[{id:'n.input',k:'editor'}]},
+  {id:'n.bar',k:'row',p:{role:'omp.composer.bar'}}
+ ]}
+ const segment={id:'hud.running.agents',k:'row',p:{role:'omp.hud.seg',actions:{click:'agents.open'}}}
+ ompOpen(p)
+ ui.apply(ompOps(p,1,[...ompMount.slice(0,2),layerMount,
+  ['add','hud','dock',null,{id:'hud',k:'row',p:{role:'omp.hud'},c:[segment]}],
+  ['add','g','dock',null,{id:'g',k:'col',c:[editor]}]
+ ]));flush()
+ const send=(event:object)=>input(event,ompSurface)
+ return {...inspectorView,send,open:()=>send(openAgents(segment.id))}
+}
+
+test.each([['inside','CreditAudit'],['nested','LedgerScan']])('phone-agents-%s reserves the viewed native agent for pending Kill',(_,name)=>{
+ const worker={...w('w_a','running'),name}
+ const {p,ui,send,open,actions,flush}=phoneAgentView(name,[worker])
+ expect(ui.props('orch.tray.w_a')?.ref).toBe(name+'-2')
+ expect(open()).toHaveLength(0)
+ send(rosterSelect(name))
+ expect(ui.props(roster)?.selected).toBe('native:'+name)
+ expect(send(rosterAct('kill'))).toHaveLength(0)
+ expect(actions).toEqual([])
+ send(rosterAct('close'))
+ p.resetSession();p.workersUpdated();flush()
+ expect(ui.props('orch.tray.w_a')?.ref).toBe(name+'-2')
+ open()
+ send(rosterSelect(name))
+ send(rosterAct('kill'))
+ expect(actions).toEqual([])
+ send(rosterSelect(name+'-2'))
+ send(rosterAct('kill'))
+ expect(actions).toEqual([])
+ send(rosterSelect('worker:'+worker.id))
+ send(rosterAct('kill'))
+ expect(actions).toEqual([['tray.kill',worker.id]])
+})
+
+test('a late native composer name invalidates a pending worker Kill across text and span updates',()=>{
+ const workers=['Audit','AuditLog','Build','Review'].map((name,i)=>({...w('w_'+i,'running'),name}))
+ const {p,ui,flush,send,open,actions}=phoneAgentView('Other',workers)
+ open()
+ send(rosterSelect('worker:w_0'))
+ const id='n.focus.agent'
+ const patches=[['text',id,'replace','Audit'],['text',id,'append','Log'],['splice',id,0,8,'Build'],['set',id,{spans:[{t:'Review'}]}]]
+ for(const [i,op] of patches.entries()){
+  ui.apply(ompOps(p,i+2,[op]));flush()
+  const worker=workers[i]
+  expect(ui.props('orch.tray.'+worker.id)?.ref).toBe(worker.name+'-2')
+  send(rosterAct('kill'))
+  send(rosterSelect('native:'+worker.name))
+  expect(ui.props(roster)?.selected).toBe('native:'+worker.name)
+  send(rosterAct('kill'))
+  expect(actions).toEqual([])
+ }
+})
+
+test('replacing a native ACP card with the same label invalidates its selection, Open button and activation',()=>{
+ const {p,ui,mount,input}=inspector([w('Live','running')])
+ mount(1,[mainMount,layerMount,...providerMount([providerCard('first','running','Review')])])
+ input(openAgents('acp.tray'))
+ const first='native:acp:first:Review',second='native:acp:second:Review'
+ input(rosterSelect(first))
+ const staleOpen=(ui.props(roster)?.actions as {id:string}[])[0].id
+ expect(staleOpen).toBe('open:'+first)
+ mount(2,[['del','first'],['add','second','acp.tray',null,providerCard('second','running','Review')]])
+ expect(ui.props(roster)).toMatchObject({selected:null,order:[second,'worker:Live']})
+ expect(input(rosterSelect(first))).toHaveLength(0)
+ expect(input(rosterAct(staleOpen))).toHaveLength(0)
+ expect(input(rosterSelect(first,'activate'))).toHaveLength(0)
+ expect(p.input(Buffer.from('\r'))).toHaveLength(0)
+ input(rosterSelect(second))
+ expect(input(rosterAct(staleOpen))).toHaveLength(0)
+ expect(input(rosterAct('open:'+second))).toEqual(oscEvent({sf:'acp',ev:'action',id:'acp.tray',act:'tray.open',value:'Review'}))
+})
+
+test('read-only nested omp Agents navigates the current agent, parent and main session without a tray or task rows',()=>{
+ const {p,ui,open,send,actions,flush}=phoneAgentView('LedgerScan',[],true)
+ for(const [name,id] of [['LedgerScan','n'],['CreditAudit','n.focus.crumb:CreditAudit'],['Main','n.focus.exit']]){
+  expect(open()).toHaveLength(0)
+  expect(ui.children('layer')).toEqual([roster])
+  expect(ui.props(roster)).toMatchObject({noun:'agents',tab:'agents',tabs:[{id:'agents'},{id:'activity'}]})
+  expect(ui.props(roster)?.order).toEqual(['native:CreditAudit','native:LedgerScan','native:Main'])
+  send(rosterSelect('native:'+name))
+  p.input(oscAck(p.outS,ompSurface));flush()
+  expect(rosterActions(ui)).toEqual(['Open transcript','Close'])
+  for(const act of ['kill','revive','stop','dismiss','stop:native:'+name,'dismiss:native:'+name,'native'])expect(send(rosterAct(act))).toHaveLength(0)
+  expect(p.input(Buffer.from('x'))).toHaveLength(0)
+  expect(send(rosterAct('open:native:'+name))).toEqual(ompEvent({ev:'action',id,act:'focus:'+name}))
+  expect(ui.children('layer')).toEqual([])
+ }
+ ui.apply(ompOps(p,2,[['del','n.focus']]));flush()
+ expect(open()).toHaveLength(0)
+ expect(ui.props(roster)).toMatchObject({total:0,order:[],empty:'No subagents yet'})
+ expect(rosterActions(ui)).toEqual(['Close'])
+ send(rosterAct('close'))
+ expect(ui.children('layer')).toEqual([roster])
+ p.input(oscAck(p.outS,ompSurface));flush()
+ expect(ui.children('layer')).toEqual([])
+ expect(actions).toEqual([])
+})
+
+test.each([['inside','CreditAudit'],['nested','LedgerScan']])('phone-agents-%s uses the visible spans for native pending Kill even with stale text',(_,name)=>{
+ const worker={...w('w_a','running'),name}
+ const spans=[name.slice(0,3),{text:'ignored',t:name.slice(3)},null,{t:1},['ignored']]
+ const {p,ui,open,send,flush,actions}=phoneAgentView(name,[worker],false,{text:'Stale',spans})
+ const agent='n.focus.agent'
+ expect(ui.props('orch.tray.w_a')?.ref).toBe(name+'-2')
+ const verify=()=>{
+  open()
+  expect(ui.props(roster)?.items).toContainEqual(expect.objectContaining({id:'native:'+name,label:name}))
+  expect(ui.props(roster)?.order).not.toContain('native:Stale')
+  send(rosterSelect(name))
+  expect(ui.props(roster)?.selected).toBe('native:'+name)
+  expect(send(rosterAct('kill'))).toHaveLength(0)
+  expect(actions).toEqual([])
+  send(rosterAct('close'))
+ }
+ verify()
+ ui.apply(ompOps(p,2,[['set',agent,{text:'Other'}],['text',agent,'append','Agent'],['splice',agent,0,5,'Next']]));flush()
+ verify()
+ ui.apply(ompOps(p,3,[['set',agent,{spans:[]}]]));flush()
+ open()
+ expect(ui.props(roster)?.order).not.toContain('native:'+name)
+ expect(ui.props(roster)?.order).not.toContain('native:NextAgent')
+ send(rosterAct('close'))
+ ui.apply(ompOps(p,4,[['set',agent,{spans:null}]]));flush()
+ open()
+ expect(ui.props(roster)?.order).toContain('native:NextAgent')
+})
+
+test.each(['before open','before select','before kill'])('an external phone Kill cannot cross to a native card arriving %s',async when=>{
+ const {p,ui,input,flush,actions}=inspector([{...w('w_a','running'),name:'Audit'}])
+ const tray='dock/3~1'
+ ompOpen(p)
+ ui.apply(ompOps(p,1,[...ompMount,layerMount,['set',tray,{hub:true}]]));flush()
+ await p.openWorkerChat('w_a');flush()
+ const captured=String(ui.props('orch.composer.agent')?.text)
+ expect(captured).toBe('Audit')
+ const send=(event:object)=>input(event,ompSurface)
+ const arrive=()=>{
+  ui.apply(ompOps(p,2,[['add','late',tray,null,providerCard('late','running',captured)]]));flush()
+  expect(ui.props('orch.tray.w_a')?.ref).toBe('Audit-2')
+ }
+ if(when==='before open')arrive()
+ send(openAgents(tray))
+ if(when==='before select')arrive()
+ send(rosterSelect(captured))
+ if(when==='before kill')arrive()
+ expect(send(rosterAct('kill'))).toHaveLength(0)
+ expect(actions).toEqual([])
+ expect(ui.props('orch.worker.input.w_a')).toBeDefined()
+ expect(ui.props(roster)?.selected).toBe('worker:w_a')
+ send(rosterAct('close'))
+ send(openAgents(tray))
+ send(rosterSelect('Audit-2'))
+ expect(send(rosterAct('kill'))).toHaveLength(0)
+ expect(actions).toEqual([['tray.kill','w_a']])
+})
+
+test('a worker screen binds a pending phone Kill to its rendered worker across native tray updates',async()=>{
+ const {p,injected,actions}=setup([{...w('w_a','running'),name:'Audit'}],async id=>screenDetail(id))
+ p.input(inlineHello)
+ ompOpen(p)
+ const tray='dock/3~1'
+ ompOps(p,1,[...ompMount,layerMount,['set',tray,{hub:true}]])
+ await p.openWorkerChat('w_a')
+ const sf=tspFrameBody(injected.at(-1)!).sf
+ expect(sf).toStartWith('orch.worker.screen.')
+ const send=(event:object)=>p.input(oscEvent({sf,...event}))
+ p.input(oscAck(2,sf))
+ send(openAgents('orch.tray'))
+ const opened=tspFrameBody(injected.at(-1)!)
+ expect(opened.sf).toBe(sf)
+ expect(opened.ops.some(([op,id]:string[])=>op==='add'&&id===roster)).toBe(true)
+ p.input(oscAck(opened.s,sf))
+ ompOps(p,2,[['add','late',tray,null,providerCard('late','running','Audit')]])
+ expect(injected.join('')).toContain('Audit-2')
+ send(rosterSelect('Audit'))
+ expect(send(rosterAct('kill'))).toHaveLength(0)
+ expect(actions).toEqual([])
+})
+
+test('a native pending Kill never falls back to an external alias when the viewed native agent changes',()=>{
+ const {p,ui,open,send,flush,actions}=phoneAgentView('Audit',[{...w('w_a','running'),name:'Audit'}])
+ const tray='dock/3~1'
+ ui.apply(ompOps(p,2,[['add',tray,'dock','g',{id:tray,k:'col',p:{role:'omp.tray',hub:true},c:[providerCard('first','running','Audit')]}]]));flush()
+ open()
+ ui.apply(ompOps(p,3,[['del','first'],['add','second',tray,null,providerCard('second','running','Audit')]]));flush()
+ send(rosterSelect('Audit'))
+ expect(send(rosterAct('kill'))).toHaveLength(0)
+ expect(actions).toEqual([])
+ send(rosterAct('close'))
+ open()
+ send(rosterSelect('Audit'))
+ expect(send(rosterAct('kill'))).toEqual(ompEvent({ev:'action',id:tray,act:'tray.kill',value:'Audit'}))
+ expect(actions).toEqual([])
+})
+
+test('pending Kill rejects names that are also picker row IDs in the other domain',async()=>{
+ const {p,ui,flush,open,send,actions}=phoneAgentView('worker:w_a',[{...w('w_a','running'),name:'native:Audit'}])
+ const tray='dock/3~1'
+ ui.apply(ompOps(p,2,[['add',tray,'dock','g',{id:tray,k:'col',p:{role:'omp.tray',hub:true},c:[
+  providerCard('a','running','Audit'),providerCard('b','running','worker:w_a')
+ ]}]]));flush()
+ open()
+ send(rosterSelect('worker:w_a'))
+ expect(send(rosterAct('kill'))).toHaveLength(0)
+ expect(actions).toEqual([])
+ send(rosterAct('close'))
+ await p.openWorkerChat('w_a');flush()
+ expect(ui.props('orch.composer.agent')?.text).toBe('native:Audit')
+ open()
+ send(rosterSelect('native:Audit'))
+ expect(send(rosterAct('kill'))).toHaveLength(0)
+ expect(actions).toEqual([])
+})
+
+function nativeHubPicker(tab:'activity'|'agents'='agents'){
+ const item='CreditAudit'
+ const activity=tab==='activity'
+ return {id:'0',k:'picker',p:{title:'Agents',icon:'users',size:'lg',
+  tabs:[{id:'agents',label:'Agents'},{id:'activity',label:'Activity'}],tab,noun:activity?'events':'agents',selected:item,
+  items:[{id:item,label:item,dot:'pending'}],order:[item],actions:[
+   {id:'open',label:'Open transcript',keys:['enter'],primary:true},
+   ...activity?[{id:'follow',label:'Follow',keys:['space']},{id:'agents',label:'All agents',keys:['s']}]:
+    [{id:'revive',label:'Revive',keys:['r']},{id:'kill',label:'Kill',keys:['x'],danger:true},{id:'view',label:'By parent',keys:['t']}],
+   {id:'filter',label:'Filter',keys:['/']},{id:'close',label:'Close',keys:['esc'],end:true}
+  ]}}
+}
+
+function boundPhoneTray(replace:boolean,native:boolean){
+ const route={pane:'pane',windowKey:'window',connection:crypto.randomUUID(),provider:'omp'}
+ const original={...w('w_original','running'),name:native?'CreditAudit':'Build'}
+ const current=replace?{...original,id:'w_replacement'}:original
+ let binding:CoordinatorBinding={...route,id:'first',sessionId:'one',generation:1,readOnly:true}
+ let stream!:ReadableStreamDefaultController<Uint8Array>
+ const ready=Array.from({length:3},()=>Promise.withResolvers<void>())
+ const publish=(type:string,worker?:TrayWorkerSnapshot)=>stream.enqueue(new TextEncoder().encode(JSON.stringify({type,binding,workers:worker?[worker]:[]})+'\n'))
+ const server=Bun.serve({hostname:'127.0.0.1',port:0,fetch(req){
+  switch(new URL(req.url).pathname){
+   case '/api/coordinators/current':return Response.json(binding)
+   case '/api/coordinators/detach':return Response.json({ok:true})
+   case '/tray/stream':return new Response(new ReadableStream<Uint8Array>({start(controller){
+    stream=controller
+    publish('snapshot',original)
+   }}))
+   default:return new Response(null,{status:404})
+  }
+ }})
+ const actions:string[][]=[],resets:boolean[]=[],ui=wireTree(true),focus:string[]=[],frames:{s:number;ops:any[]}[]=[]
+ let workers:TrayWorkerSnapshot[]=[]
+ let tray!:TraySession
+ const p=new TspProxy({workers:()=>workers,readOnly:()=>tray.readOnly,action:(act,id)=>actions.push([act,id!])},
+  frame=>{
+   if(!frame.startsWith('\x1b_tsp;f;'))return
+   const {s,ops}=tspFrameBody(frame)
+   frames.push({s,ops})
+   ui.apply(ops)
+   for(const [op,id] of ops)if(op==='focus')focus.push(id)
+  },undefined,'omp')
+ const bridge=createTrayBridge({pane:route.pane,sourceAgent:route.provider,proxy:()=>p,
+  onWorkers:next=>{workers=next},isReadOnly:()=>tray.readOnly,request:(path,body,write)=>tray.request(path,body,write)})
+ tray=new TraySession(route,async()=>({url:server.url.origin,token:'fixture'}),()=>'.',
+  transcript=>{resets.push(transcript);bridge.reset(transcript)},message=>{
+   bridge.event(message)
+   if(message.binding)ready[message.binding.generation-1].resolve()
+  },error=>ready[binding.generation-1].reject(error))
+ const send=(event:object)=>expect(p.input(ompEvent(event))).toHaveLength(0)
+ const open=()=>send(openAgents('dock/3~1'))
+ const ack=(s=p.outS)=>p.input(oscAck(s,ompSurface))
+ const settle=()=>{
+  for(let i=0;i<8;i++){
+   const before=p.outS
+   ack()
+   if(p.outS===before)return
+  }
+  throw new Error('Frame credits did not settle')
+ }
+ const start=async()=>{
+  ompOpen(p)
+  ui.apply(ompOps(p,1,[...ompMount,layerMount]))
+  ack()
+  tray.start()
+  await ready[0].promise
+  expect(tray.readOnly).toBe(true)
+  ack()
+  await p.openWorkerChat(original.id)
+  ack()
+  expect(ui.props('orch.composer.agent')?.text).toBe(original.name)
+ }
+ const rebind=async()=>{
+  binding={...binding,generation:binding.generation+1,readOnly:false,...(replace?{id:'second',sessionId:'two'}:{})}
+  publish('update',native?undefined:current)
+  await ready[binding.generation-1].promise
+  expect(tray.readOnly).toBe(false)
+ }
+ const close=async()=>{
+  await tray.close(true)
+  server.stop(true)
+ }
+ return {p,ui,actions,resets,focus,frames,current,name:original.name,send,open,ack,settle,start,rebind,close}
+}
+
+test.each(['browse only','lease','replacement session','repeated','activity lease','activity replacement','activity native'])('phone hub drains read-only Kill and accepts the first fresh confirmation after rebind (%s)',async change=>{
+ const activity=change.startsWith('activity')
+ const native=change==='activity native'
+ const replace=change.includes('replacement')||native
+ const {p,ui,actions,resets,focus,current,name,send,open,ack,start,rebind,close}=boundPhoneTray(replace,native)
+ try{
+  await start()
+  if(activity)ui.apply(ompOps(p,2,[['add','0','layer',null,nativeHubPicker('activity')]]))
+  open()
+  if(activity)expect(ui.children('layer')).toEqual(['0',roster])
+  const props=ui.props(roster)!
+  expect(props).toMatchObject({noun:'agents',tab:'agents',tabs:[{id:'agents',label:'Agents'},{id:'activity',label:'Activity'}]})
+  expect((props.items as {dot?:string}[]).every(item=>item.dot===undefined)).toBe(true)
+  expect(rosterActions(ui)).toEqual(['Open transcript','Close'])
+  if(change==='browse only')send(rosterAct('close'))
+  else{
+   send(rosterSelect(name))
+   send(rosterAct('kill'))
+  }
+  expect(actions).toEqual([])
+  ack()
+  await rebind()
+  expect(resets).toEqual([replace])
+  expect(ui.props(roster)).toBeUndefined()
+  if(activity){
+   expect(ui.children('layer')).toEqual(['0'])
+   expect(focus.at(-1)).toBe('0')
+   ui.apply(ompOps(p,3,[['del','0']]))
+  }
+  if(native){
+   const event=ompEvent(openAgents('dock/3~1'))
+   expect(p.input(event)).toEqual(event)
+   ui.apply(ompOps(p,4,[['add','0','layer',null,nativeHubPicker()]]))
+   expect(ui.children('layer')).toEqual(['0'])
+   expect(actions).toEqual([])
+   return
+  }
+  await p.openWorkerChat(current.id)
+  expect(ui.props('orch.composer.agent')?.text).toBe(name)
+  open()
+  expect(ui.props(roster)?.noun).toBe('agents')
+  if(change==='repeated'){
+   await rebind()
+   expect(resets).toEqual([false,false])
+   await p.openWorkerChat(current.id)
+   open()
+   expect(ui.props(roster)?.noun).toBe('agents')
+  }
+  expect(actions).toEqual([])
+  send(rosterSelect(name))
+  send(rosterAct('kill'))
+  expect(actions).toEqual([['tray.kill',current.id]])
+ }finally{await close()}
+})
+
+for(const target of ['original','replacement','native']){
+ test.each(['queued','in flight','reopen before send','reopen before ACK','in flight reopen','second reset','blocked child','cumulative ACK'])('two frame credits protect '+target+' from stale Kill (%s)',async timing=>{
+  const native=target==='native',inFlight=timing.startsWith('in flight')
+  const {p,ui,frames,actions,current,name,send,open,ack,settle,start,rebind,close}=boundPhoneTray(target!=='original',native)
+  const stale=()=>{
+   send(rosterSelect(name))
+   send(rosterAct('kill'))
+   send(rosterSelect('worker:'+current.id))
+   send(rosterAct('kill'))
+   send(rosterAct('native'))
+   expect(actions).toEqual([])
+  }
+  try{
+   p.input(Buffer.from(apc('r',{r:'hello',credits:2})))
+   await start()
+   settle()
+   frames.length=0
+   ui.apply(ompOps(p,100,[]))
+   if(!inFlight)ui.apply(ompOps(p,101,[]))
+   open()
+   expect(p.outS).toBe(101)
+   expect(ui.nodes.has(roster)).toBe(inFlight)
+   if(timing==='blocked child')expect(p.output(Buffer.from(apc('f',{sf:ompSurface,s:102,ops:[]})))).toHaveLength(0)
+   await rebind()
+   expect(p.outS).toBe(101)
+   if(timing==='second reset')await rebind()
+   if(timing==='reopen before send')open()
+   stale()
+   expect(ack(100)).toEqual(oscAck(100,ompSurface))
+   expect(p.outS).toBe(102)
+   const drains=frames.filter(frame=>frame.ops.some(([op,id])=>op==='add'&&id===roster))
+   expect(drains).toHaveLength(1)
+   const drain=drains[0]
+   expect(drain.s).toBe(inFlight?101:102)
+   const picker=drain.ops.find(([op,id])=>op==='add'&&id===roster)[4]
+   expect(picker.p).toMatchObject({noun:'agents',tab:'agents',tabs:[{id:'agents'},{id:'activity'}]})
+   expect(picker.p.actions.map((action:{id:string})=>action.id)).not.toContain('native')
+   expect(frames.flatMap(frame=>frame.ops)).not.toContainEqual(['del',roster])
+   expect(ui.props(roster)?.items).toEqual([])
+   expect(ack(100)).toHaveLength(0)
+   expect(p.input(oscAck(drain.s,'other'))).toEqual(oscAck(drain.s,'other'))
+   if(timing==='reopen before ACK'||timing==='in flight reopen')open()
+   stale()
+   if(!inFlight){
+    expect(ack(101)).toEqual(oscAck(101,ompSurface))
+    expect(ui.nodes.has(roster)).toBe(true)
+    stale()
+   }
+   if(timing==='blocked child')expect(ack(drain.s)).toEqual(oscAck(102,ompSurface))
+   else if(timing==='cumulative ACK'){
+    expect(p.outS).toBeGreaterThan(drain.s)
+    expect(ack()).toHaveLength(0)
+   }else expect(ack(drain.s)).toHaveLength(0)
+   settle()
+   expect(ui.nodes.has(roster)).toBe(timing.includes('reopen'))
+   expect(actions).toEqual([])
+   if(native){
+    const event=ompEvent(openAgents('dock/3~1'))
+    expect(p.input(event)).toEqual(event)
+    ui.apply(ompOps(p,150,[['add','0','layer',null,nativeHubPicker()]]))
+    const select=ompEvent({id:'0',ev:'select',item:name})
+    expect(p.input(select)).toEqual(select)
+   }else{
+    await p.openWorkerChat(current.id)
+    settle()
+    open()
+    expect(ui.props(roster)?.noun).toBe('agents')
+    expect(actions).toEqual([])
+    send(rosterSelect(name))
+    send(rosterAct('kill'))
+    expect(actions).toEqual([['tray.kill',current.id]])
+   }
+  }finally{await close()}
+ })
+}
+
+test.each(['original','replacement'])('cumulative ACK after a second binding reset retains the drain until draw (%s)',async target=>{
+ const {p,ui,frames,actions,resets,current,name,send,open,ack,start,rebind,close}=boundPhoneTray(target==='replacement',false)
+ try{
+  p.input(Buffer.from(apc('r',{r:'hello',credits:2})))
+  await start()
+  frames.length=0
+  ui.apply(ompOps(p,100,[]))
+  ui.apply(ompOps(p,101,[]))
+  open()
+  await rebind()
+  expect(ack(100)).toEqual(oscAck(100,ompSurface))
+  expect(frames.map(f=>f.s)).toEqual([102])
+  expect(ui.children('layer')).toEqual([roster])
+  await rebind()
+  expect(resets).toEqual([target==='replacement',false])
+  expect(ack(101)).toEqual(oscAck(101,ompSurface))
+  expect(frames.map(f=>f.s)).toEqual([102,103])
+  expect(frames.flatMap(f=>f.ops)).not.toContainEqual(['del',roster])
+  expect(ui.props(roster)).toMatchObject({tab:'agents',tabs:[{id:'agents'},{id:'activity'}]})
+  expect(ack(103)).toHaveLength(0)
+  expect(frames[2]).toMatchObject({s:104})
+  expect(frames[2].ops).toContainEqual(['del',roster])
+  expect(ui.children('layer')).toEqual([])
+  send(rosterSelect(name))
+  send(rosterAct('kill'))
+  ack()
+  await p.openWorkerChat(current.id)
+  ack()
+  open()
+  expect(actions).toEqual([])
+  send(rosterSelect(name))
+  send(rosterAct('kill'))
+  expect(actions).toEqual([['tray.kill',current.id]])
+ }finally{await close()}
+})
+
+for(const target of ['original','replacement','native']){
+ test.each(['hidden ACK first','hidden rebind first','shown before ACK'])('hidden pane keeps the drain for '+target+' until draw (%s)',async timing=>{
+  const native=target==='native'
+  const {p,ui,frames,actions,current,name,send,open,ack,start,rebind,close}=boundPhoneTray(target!=='original',native)
+  const visible=(value:unknown,sf=ompSurface)=>{
+   const event=oscEvent({ev:'visible',sf,visible:value})
+   expect(p.input(event)).toEqual(event)
+  }
+  try{
+   p.input(Buffer.from(apc('r',{r:'hello',credits:2})))
+   await start()
+   visible(false)
+   frames.length=0
+   open()
+   const drain=p.outS
+   expect(ui.props(roster)).toMatchObject({tab:'agents',tabs:[{id:'agents'},{id:'activity'}]})
+   if(timing==='hidden ACK first')ack(drain)
+   await rebind()
+   if(timing==='hidden rebind first')ack(drain)
+   if(timing!=='shown before ACK')ack()
+   visible(true,'unrelated')
+   visible('true')
+   expect(ui.children('layer')).toEqual([roster])
+   expect(frames.flatMap(frame=>frame.ops)).not.toContainEqual(['del',roster])
+   send(rosterSelect(name))
+   send(rosterAct('kill'))
+   expect(actions).toEqual([])
+   visible(true)
+   if(timing==='shown before ACK'){
+    expect(ui.children('layer')).toEqual([roster])
+    ack(drain)
+   }
+   ack()
+   expect(ui.children('layer')).toEqual([])
+   expect(frames.flatMap(frame=>frame.ops).filter(([op,id])=>op==='del'&&id===roster)).toHaveLength(1)
+   send(rosterSelect(name))
+   send(rosterAct('kill'))
+   expect(actions).toEqual([])
+   if(native){
+    const event=ompEvent(openAgents('dock/3~1'))
+    expect(p.input(event)).toEqual(event)
+    const picker=nativeHubPicker()
+    ui.apply(ompOps(p,100,[['add',picker.id,'layer',null,picker]]))
+    for(const event of [{ev:'select',item:name},{ev:'action',act:'kill'}]){
+     const frame=ompEvent({id:picker.id,...event})
+     expect(p.input(frame)).toEqual(frame)
+    }
+   }else{
+    await p.openWorkerChat(current.id)
+    ack()
+    open()
+    expect(actions).toEqual([])
+    send(rosterSelect(name))
+    send(rosterAct('kill'))
+    expect(actions).toEqual([['tray.kill',current.id]])
+   }
+  }finally{await close()}
+ })
+}
+
+for(const target of ['original','replacement','native']){
+ test.each(['same chunk','same chunk after reset','separate chunks','separate before reset','fragmented','interleaved reset',
+  'queued cleanup','queued reset','shown before replacement ACK'])('local hide ACK before visibility protects '+target+' (%s)',async timing=>{
+  const native=target==='native'
+  const {p,ui,frames,actions,current,name,send,open,ack,settle,start,rebind,close}=boundPhoneTray(target!=='original',native)
+  const hide=ompEvent({ev:'visible',visible:false}),show=ompEvent({ev:'visible',visible:true})
+  const queued=timing.startsWith('queued')
+  const interleaved=timing==='interleaved reset'||timing==='queued reset'
+  const beforeReset=timing==='same chunk'||timing==='separate before reset'
+  const earlyShow=timing==='shown before replacement ACK'
+  const sheet=Buffer.from(apc('s',{sf:ompSurface,name:'fixture',css:''}))
+  try{
+   p.input(Buffer.from(apc('r',{r:'hello',credits:2})))
+   await start()
+   settle()
+   frames.length=0
+   open()
+   const first=p.outS
+   expect(ui.children('layer')).toEqual([roster])
+   if(!interleaved&&!beforeReset)await rebind()
+   if(queued)expect(p.output(sheet.subarray(0,-1))).toHaveLength(0)
+   if(timing.startsWith('same chunk')||timing==='fragmented'){
+    const batch=Buffer.concat([oscAck(first,ompSurface),hide])
+    const output=timing==='fragmented'?Buffer.concat([...batch].map(byte=>p.input(Uint8Array.of(byte),true))):p.input(batch)
+    expect(output).toEqual(hide)
+   }else{
+    expect(ack(first)).toHaveLength(0)
+    if(interleaved)await rebind()
+    expect(ui.nodes.has(roster)).toBe(queued||beforeReset)
+    expect(p.input(hide)).toEqual(hide)
+   }
+   if(beforeReset)await rebind()
+   if(queued)expect(p.output(sheet.subarray(-1))).toEqual(sheet)
+   if(earlyShow&&!ui.nodes.has(roster))ack()
+   if(!earlyShow)settle()
+   const ops=frames.flatMap(frame=>frame.ops)
+   const replaced=!queued&&!beforeReset
+   expect(ops.filter(([op,id])=>op==='add'&&id===roster)).toHaveLength(replaced?2:1)
+   expect(ops.filter(([op,id])=>op==='del'&&id===roster)).toHaveLength(replaced?1:0)
+   expect(ui.children('layer')).toEqual([roster])
+   expect(ui.props(roster)).toMatchObject({tab:'agents',tabs:[{id:'agents'},{id:'activity'}],items:[]})
+   send(rosterSelect(name))
+   send(rosterAct('kill'))
+   expect(actions).toEqual([])
+   expect(p.input(show)).toEqual(show)
+   if(earlyShow)expect(ui.children('layer')).toEqual([roster])
+   else expect(ui.children('layer')).toEqual([])
+   settle()
+   expect(ui.children('layer')).toEqual([])
+   send(rosterSelect(name))
+   send(rosterAct('kill'))
+   expect(actions).toEqual([])
+   if(native){
+    const request=ompEvent(openAgents('dock/3~1'))
+    expect(p.input(request)).toEqual(request)
+    const picker=nativeHubPicker()
+    ui.apply(ompOps(p,100,[['add',picker.id,'layer',null,picker]]))
+    for(const event of [{ev:'select',item:name},{ev:'action',act:'kill'}]){
+     const frame=ompEvent({id:picker.id,...event})
+     expect(p.input(frame)).toEqual(frame)
+    }
+   }else{
+    await p.openWorkerChat(current.id)
+    settle()
+    open()
+    expect(actions).toEqual([])
+    send(rosterSelect(name))
+    send(rosterAct('kill'))
+    expect(actions).toEqual([['tray.kill',current.id]])
+   }
+  }finally{await close()}
+ })
+}
+
+test('a consumed read-only draw does not rearm on a later hide',async()=>{
+ const {p,ui,frames,actions,current,name,send,open,ack,settle,start,rebind,close}=boundPhoneTray(true,false)
+ try{
+  p.input(Buffer.from(apc('r',{r:'hello',credits:2})))
+  await start()
+  settle()
+  open()
+  ack()
+  send(rosterSelect(name))
+  send(rosterAct('kill'))
+  await rebind()
+  settle()
+  expect(ui.children('layer')).toEqual([])
+  frames.length=0
+  for(const visible of [false,true]){
+   const event=ompEvent({ev:'visible',visible})
+   expect(p.input(event)).toEqual(event)
+   settle()
+   expect(ui.children('layer')).toEqual([])
+  }
+  expect(frames.flatMap(frame=>frame.ops).some(([,id])=>id===roster)).toBe(false)
+  await p.openWorkerChat(current.id)
+  settle()
+  open()
+  send(rosterSelect(name))
+  send(rosterAct('kill'))
+  expect(actions).toEqual([['tray.kill',current.id]])
+ }finally{await close()}
+})
+
+test.each(['separate','batched','fragmented','fresh open','fresh navigation','browse only'])('native hub superseding a drain guards draw events following ACK (%s)',async mode=>{
+ const {p,ui,frames,actions,name,open,ack,start,rebind,close}=boundPhoneTray(true,true)
+ const picker=nativeHubPicker()
+ const select=ompEvent({id:picker.id,ev:'select',item:name})
+ const kill=ompEvent({id:picker.id,ev:'action',act:'kill'})
+ const view=ompEvent({id:picker.id,ev:'action',act:'view'})
+ const rendered=oscAck(103,ompSurface)
+ try{
+  p.input(Buffer.from(apc('r',{r:'hello',credits:2})))
+  await start()
+  frames.length=0
+  ui.apply(ompOps(p,100,[]))
+  ui.apply(ompOps(p,101,[]))
+  open()
+  await rebind()
+  ack(100)
+  expect(frames[0].s).toBe(102)
+  expect(ui.children('layer')).toEqual([roster])
+  const ops=[['add',picker.id,'layer',null,picker]]
+  expect(p.output(Buffer.from(apc('f',{sf:ompSurface,s:103,ops})))).toHaveLength(0)
+  expect(ack(101)).toEqual(oscAck(101,ompSurface))
+  expect(frames[1].s).toBe(103)
+  expect(ui.children('layer')).toEqual([roster,picker.id])
+  if(mode==='fresh open'){
+   expect(p.input(rendered)).toEqual(rendered)
+   open()
+  }else if(mode==='fresh navigation'){
+   expect(p.input(rendered)).toEqual(rendered)
+   const down=Buffer.from('\x1b[B')
+   expect(p.input(down)).toEqual(down)
+  }else if(mode==='browse only'){
+   expect(p.input(rendered)).toEqual(rendered)
+   const firstClick=ompEvent({id:picker.id,ev:'select',item:'Other'})
+   expect(p.input(firstClick)).toEqual(firstClick)
+   const activate=ompEvent({id:picker.id,ev:'activate',item:'Other'})
+   expect(p.input(activate)).toEqual(activate)
+  }else if(mode==='separate'){
+   expect(p.input(rendered)).toEqual(rendered)
+   expect(p.input(select)).toEqual(select)
+   expect(p.input(kill)).toHaveLength(0)
+  }else{
+   const batch=Buffer.concat([rendered,view,select,kill])
+   const output=mode==='batched'?p.input(batch):Buffer.concat([...batch].map(byte=>p.input(Uint8Array.of(byte),true)))
+   expect(output).toEqual(Buffer.concat([rendered,view,select]))
+  }
+  expect(ui.children('layer')).toEqual([picker.id])
+  expect(actions).toEqual([])
+  expect(p.input(select)).toEqual(select)
+  expect(p.input(kill)).toEqual(kill)
+ }finally{await close()}
+})
+
+for(const target of ['original','replacement','native']){
+ test.each(['browse only','draw first','fragmented draw first'])('showing a hidden pane retires the drain once for '+target+' (%s)',async timing=>{
+  const native=target==='native'
+  const {p,ui,frames,actions,current,name,open,settle,start,rebind,close}=boundPhoneTray(target!=='original',native)
+  const hide=ompEvent({ev:'visible',visible:false}),show=ompEvent({ev:'visible',visible:true})
+  const picker=nativeHubPicker()
+  const id=native?picker.id:roster
+  const select=ompEvent({id,ev:'select',item:name})
+  const kill=ompEvent({id,ev:'action',act:'kill'})
+  try{
+   p.input(Buffer.from(apc('r',{r:'hello',credits:2})))
+   await start()
+   settle()
+   expect(p.input(hide)).toEqual(hide)
+   open()
+   settle()
+   await rebind()
+   settle()
+   if(native){
+    ui.apply(ompOps(p,100,[['add',id,'layer',null,picker]]))
+    settle()
+   }
+   const remaining=native?[id]:[]
+   expect(ui.children('layer')).toEqual([roster,...remaining])
+   const batch=timing==='browse only'?show:Buffer.concat([select,kill,show])
+   const output=timing==='fragmented draw first'?Buffer.concat([...batch].map(byte=>p.input(Uint8Array.of(byte),true))):p.input(batch)
+   expect(output).toEqual(show)
+   settle()
+   expect(actions).toEqual([])
+   expect(ui.children('layer')).toEqual(remaining)
+   frames.length=0
+   for(const event of [hide,show]){
+    expect(p.input(event)).toEqual(event)
+    settle()
+    expect(ui.children('layer')).toEqual(remaining)
+   }
+   expect(frames.flatMap(frame=>frame.ops).some(([,node])=>node===roster)).toBe(false)
+   if(native)expect(p.input(kill)).toEqual(kill)
+   else{
+    await p.openWorkerChat(current.id)
+    settle()
+    open()
+    expect(p.input(Buffer.concat([select,kill]))).toHaveLength(0)
+    expect(actions).toEqual([['tray.kill',current.id]])
+   }
+  }finally{await close()}
+ })
+}
+
+test.each(['browse only','draw first','draw first then select','show first','fragmented show first'])('native Kill after a hidden draw respects event order (%s)',async timing=>{
+ const {p,ui,name,send,open,ack,start,rebind,close}=boundPhoneTray(true,true)
+ const picker=nativeHubPicker()
+ const select=ompEvent({id:picker.id,ev:'select',item:name})
+ const kill=ompEvent({id:picker.id,ev:'action',act:'kill'})
+ const hide=ompEvent({ev:'visible',visible:false}),show=ompEvent({ev:'visible',visible:true})
+ try{
+  p.input(Buffer.from(apc('r',{r:'hello',credits:2})))
+  await start()
+  expect(p.input(hide)).toEqual(hide)
+  open()
+  ack()
+  await rebind()
+  ack()
+  ui.apply(ompOps(p,100,[['add',picker.id,'layer',null,picker]]))
+  ack()
+  expect(ui.children('layer')).toEqual([roster,picker.id])
+  if(timing.startsWith('draw first')){
+   send({id:picker.id,ev:'select',item:name})
+   send({id:picker.id,ev:'action',act:'kill'})
+  }
+  if(timing.endsWith('show first')){
+   const batch=Buffer.concat([show,select,kill])
+   const output=timing==='show first'?p.input(batch):Buffer.concat([...batch].map(byte=>p.input(Uint8Array.of(byte),true)))
+   expect(output).toEqual(Buffer.concat([show,select]))
+  }else expect(p.input(show)).toEqual(show)
+  expect(ui.children('layer')).toEqual([picker.id])
+  if(timing==='draw first then select')expect(p.input(select)).toEqual(select)
+  expect(p.input(kill)).toEqual(kill)
+  expect(p.input(select)).toEqual(select)
+  expect(p.input(kill)).toEqual(kill)
+ }finally{await close()}
+})
+
+for(const [fixture,name] of [['inside','CreditAudit'],['nested','LedgerScan']]){
+ test.each(['redraw ACK','cumulative ACK','before redraw ACK','before redraw'])('phone-agents-'+fixture+' native selection protects Kill until the child redraw is acknowledged (%s)',timing=>{
+  const workers:TrayWorkerSnapshot[]=[]
+  const {p,ui,lease,open,flush,actions}=phoneAgentView(name,workers,true)
+  const picker=nativeHubPicker()
+  picker.p.items.push({id:'SeqAudit',label:'SeqAudit',dot:'pending'})
+  picker.p.order.push('SeqAudit')
+  const fragmented=(frame:Buffer)=>Buffer.concat([...frame].map(byte=>p.input(Uint8Array.of(byte),true)))
+  const select=ompEvent({id:picker.id,ev:'select',item:'SeqAudit'})
+  const kill=ompEvent({id:picker.id,ev:'action',act:'kill'})
+  const hide=ompEvent({ev:'visible',visible:false}),show=ompEvent({ev:'visible',visible:true})
+  expect(p.input(hide)).toEqual(hide)
+  open()
+  p.input(oscAck(p.outS,ompSurface));flush()
+  lease.readOnly=false
+  ui.apply(ompOps(p,50,[['add',picker.id,'layer',null,picker]]));flush()
+  p.input(oscAck(p.outS,ompSurface));flush()
+  expect(p.input(show)).toEqual(show);flush()
+  expect(ui.children('layer')).toEqual([picker.id])
+  const cleanup=p.outS
+  ui.apply(ompOps(p,51,[['set',picker.id,{title:'Agents'}]]));flush()
+  const previous=p.outS
+  expect(fragmented(select)).toEqual(select)
+  expect(p.input(oscAck(cleanup,ompSurface))).toHaveLength(0)
+  expect(p.input(oscAck(previous,ompSurface))).toEqual(oscAck(51,ompSurface))
+  workers.push(w('Other','running'))
+  p.workersUpdated();flush()
+  expect(p.outS).toBeGreaterThan(previous)
+  expect(p.input(oscAck(p.outS,ompSurface))).toHaveLength(0)
+  if(timing==='before redraw'){
+   expect(fragmented(kill)).toHaveLength(0)
+   return
+  }
+  ui.apply(ompOps(p,52,[['set',picker.id,{selected:'SeqAudit'}]]));flush()
+  const redraw=p.outS
+  expect(redraw).toBeGreaterThan(52)
+  expect(ui.props(picker.id)?.selected).toBe('SeqAudit')
+  expect(p.input(oscAck(redraw,'other'))).toEqual(oscAck(redraw,'other'))
+  if(timing==='before redraw ACK'){
+   expect(fragmented(kill)).toHaveLength(0)
+   return
+  }
+  ui.apply(ompOps(p,53,[]));flush()
+  const cumulative=timing==='cumulative ACK'
+  expect(p.input(oscAck(cumulative?p.outS:redraw,ompSurface))).toEqual(oscAck(cumulative?53:52,ompSurface))
+  expect(p.input(kill)).toEqual(kill)
+  expect(actions).toEqual([])
+ })
+}
+
+test.each(['activity','hidden node','removed','no hub tabs','earlier ACK','switched to agents'])('the acknowledged picker frame determines eligibility for pending Kill (%s)',mode=>{
+ const {p,ui,input,flush,lease}=inspector([],true)
+ const picker=nativeHubPicker(mode==='switched to agents'?'activity':'agents')
+ const mount=(s:number,ops:any[])=>{ui.apply(ompOps(p,s,ops));flush()}
+ ompOpen(p)
+ mount(1,[...ompMount,layerMount])
+ input(openAgents('dock/3~1'),ompSurface)
+ mount(50,[['add',picker.id,'layer',null,picker]])
+ const patch=mode==='hidden node'?{hidden:true}:mode==='no hub tabs'?{tabs:null}:{tab:mode==='switched to agents'?'agents':'activity'}
+ mount(51,[mode==='removed'?['del',picker.id]:['set',picker.id,patch]])
+ lease.readOnly=false
+ p.input(oscAck(mode==='earlier ACK'?50:51,ompSurface));flush()
+ const select=ompEvent({ev:'select',id:picker.id,item:picker.p.selected})
+ const kill=ompEvent({ev:'action',id:picker.id,act:'kill'})
+ expect(p.input(select)).toEqual(select)
+ if(mode==='earlier ACK'||mode==='switched to agents'||mode==='hidden node')expect(p.input(kill)).toHaveLength(0)
+ else expect(p.input(kill)).toEqual(kill)
+})
+
+test.each(['open','close'])('surface %s restores initial visibility for the next drain',mode=>{
+ const {p,ui,flush,input}=inspector([w('Build','running')],true)
+ ompOpen(p)
+ p.input(ompEvent({ev:'visible',visible:false}))
+ if(mode==='open')ompOpen(p)
+ else{
+  p.output(Buffer.from(apc('x',{id:ompSurface,keep:false})))
+  p.output(Buffer.from(apc('o',{id:ompSurface,role:'omp.session',mode:'inline',adopt:true})))
+ }
+ ui.apply(ompOps(p,1,[...ompMount,layerMount]));flush()
+ input(openAgents('dock/3~1'),ompSurface)
+ input(rosterAct('close'),ompSurface)
+ expect(ui.children('layer')).toEqual([roster])
+ p.input(oscAck(p.outS,ompSurface));flush()
+ expect(ui.children('layer')).toEqual([])
+})
+
+test.each(['visible','hidden'])('a replaced layer requires a new drain frame before the previous ACK can release the picker (%s)',visibility=>{
+ const {p,ui,input,flush,lease,actions}=inspector([w('Build','running')],true)
+ ompOpen(p)
+ ui.apply(ompOps(p,1,[...ompMount,layerMount]));flush()
+ const send=(event:object)=>input(event,ompSurface)
+ if(visibility==='hidden')send({ev:'visible',visible:false})
+ send(openAgents('dock/3~1'))
+ const first=p.outS
+ if(visibility==='hidden'){p.input(oscAck(first,ompSurface));flush()}
+ ui.apply(ompOps(p,50,[['del','layer']]));flush()
+ expect(ui.nodes.has(roster)).toBe(false)
+ ui.apply(ompOps(p,51,[layerMount]));flush()
+ expect(ui.props(roster)).toMatchObject({tab:'agents',items:[]})
+ lease.readOnly=false
+ if(visibility==='hidden')send({ev:'visible',visible:true})
+ p.input(oscAck(first,ompSurface));flush()
+ expect(ui.children('layer')).toEqual([roster])
+ p.input(oscAck(51,ompSurface));flush()
+ expect(ui.children('layer')).toEqual([])
+ send(rosterSelect('Build'))
+ send(rosterAct('kill'))
+ expect(actions).toEqual([])
+})
+
+test('post-ACK picker selection navigates without authorizing the draw-generated Kill',()=>{
+ const {p,ui,input,flush,lease,actions}=inspector([w('Build','running'),w('Audit','running')],true)
+ ompOpen(p)
+ ui.apply(ompOps(p,1,[...ompMount,layerMount]));flush()
+ const send=(event:object)=>input(event,ompSurface)
+ send(openAgents('dock/3~1'))
+ lease.readOnly=false
+ p.input(oscAck(p.outS,ompSurface));flush()
+ send(rosterSelect('worker:Audit'))
+ expect(ui.props(roster)?.selected).toBe('worker:Audit')
+ send(rosterAct('kill'))
+ expect(actions).toEqual([])
+ send(rosterSelect('worker:Audit'))
+ send(rosterAct('kill'))
+ expect(actions).toEqual([['tray.kill','Audit']])
+})
+
+test.each(['open','close'])('surface %s clears unacknowledged phone drain state',async mode=>{
+ const {p,actions,lease,ui,flush,input}=inspector([w('Build','running')],true)
+ p.input(Buffer.from(apc('r',{r:'hello',credits:2})))
+ ompOpen(p)
+ ui.apply(ompOps(p,1,[...ompMount,layerMount]));flush()
+ p.input(oscAck(p.outS,ompSurface))
+ input(openAgents('dock/3~1'),ompSurface)
+ const stale=p.outS
+ expect(ui.props(roster)?.noun).toBe('agents')
+ if(mode==='open')ompOpen(p)
+ else{
+  p.output(Buffer.from(apc('x',{id:ompSurface,keep:false})))
+  p.output(Buffer.from(apc('o',{id:ompSurface,role:'omp.session',mode:'inline',adopt:true})))
+ }
+ lease.readOnly=false
+ p.input(Buffer.from(apc('r',{r:'hello',credits:8})))
+ ompOps(p,10,[...ompMount,layerMount])
+ await p.openWorkerChat('Build')
+ p.input(ompEvent(openAgents('dock/3~1')))
+ p.input(ompEvent(rosterSelect('Build')))
+ p.input(ompEvent(rosterAct('kill')))
+ expect(actions).toEqual([['tray.kill','Build']])
+ expect(p.input(oscAck(stale,ompSurface))).toHaveLength(0)
+})
+
+test('layer replacement after a drained read-only Kill does not suppress the next confirmation',async()=>{
+ const {p,ui,open,send,actions,lease,flush}=phoneAgentView('CreditAudit',[w('Build','running')],true)
+ await p.openWorkerChat('Build');flush()
+ open()
+ expect(ui.props(roster)).toMatchObject({noun:'agents',tab:'agents',tabs:[{id:'agents'},{id:'activity'}]})
+ send(rosterSelect('Build'))
+ send(rosterAct('kill'))
+ expect(actions).toEqual([])
+ p.input(oscAck(p.outS,ompSurface));flush()
+ ui.apply(ompOps(p,2,[['del','layer'],layerMount]));flush()
+ lease.readOnly=false
+ open()
+ send(rosterSelect('Build'))
+ send(rosterAct('kill'))
+ expect(actions).toEqual([['tray.kill','Build']])
+})
+
+test('read-only omp drains pending Kill before the native Agent Hub opens and filters native mutations',()=>{
+ const {p,ui,input,actions,lease,flush}=inspector([],true)
+ const tray='dock/3~1',picker=nativeHubPicker()
+ const {id,p:{selected:item,tabs}}=picker
+ const mount=(s:number,ops:any[])=>{ui.apply(ompOps(p,s,ops));flush()}
+ const send=(event:object)=>input(event,ompSurface)
+ ompOpen(p)
+ mount(1,[...ompMount,layerMount,['set',tray,{hub:true}],['add','child',tray,null,providerCard('child','running',item)]])
+ expect(send(openAgents(tray))).toHaveLength(0)
+ expect(ui.props(roster)).toMatchObject({noun:'agents',tab:'agents',tabs})
+ expect(send(rosterSelect(item))).toHaveLength(0)
+ expect(send(rosterAct('kill'))).toHaveLength(0)
+ expect(rosterActions(ui)).toEqual(['Open transcript','Close'])
+ p.input(oscAck(p.outS,ompSurface));flush()
+ mount(2,[['add',id,'layer',null,picker]])
+ expect(ui.children('layer')).toEqual([id])
+ const select={ev:'select',id,item}
+ expect(send(select)).toHaveLength(0)
+ for(const target of [id,tray,'child']){
+  for(const act of ['kill','revive','stop','dismiss','tray.kill','tray.stop','tray.dismiss','tray.dismiss_all',
+   'tray.retry','agent.steer','tray.batch.stop','tray.batch.kill']){
+   const value=act.startsWith('tray.batch.')?JSON.stringify([item]):item
+   expect(send({ev:'action',id:target,act,value})).toHaveLength(0)
+   expect(send({ev:'act',id:target,action:act+'='+value})).toHaveLength(0)
+  }
+ }
+ expect(actions).toEqual([])
+ for(const event of [{ev:'activate',id,item},{ev:'action',id,act:'close'},{ev:'action',id:tray,act:'tray.open',value:item}]){
+  expect(send(event)).toEqual(ompEvent(event))
+ }
+ mount(3,[['set',id,{tab:'activity',noun:'events'}]])
+ expect(send(select)).toHaveLength(0)
+ expect(send({ev:'action',id,act:'kill'})).toHaveLength(0)
+ mount(4,[['set',id,{tabs:null,noun:'models'}]])
+ expect(send(select)).toEqual(ompEvent(select))
+ mount(5,[['set',id,{tabs,tab:'agents',noun:'agents'}]])
+ expect(send(select)).toHaveLength(0)
+ lease.readOnly=false
+ expect(send(select)).toEqual(ompEvent(select))
+ const kill={ev:'action',id,act:'kill'}
+ expect(send(kill)).toEqual(ompEvent(kill))
+})
+
+test('read-only Agents covers Activity until Escape or a newer native overlay takes focus',()=>{
+ const {p,ui,actions,input,flush,injected}=inspector([w('Alpha','running'),w('Beta','running')],true)
+ const mount=(s:number,ops:any[])=>{ui.apply(ompOps(p,s,ops));flush()}
+ const open=()=>input(openAgents('dock/3~1'),ompSurface)
+ const keys=(data:string)=>Buffer.from(p.input(Buffer.from(data))).toString()
+ ompOpen(p)
+ mount(1,[...ompMount,layerMount,['add','0','layer',null,nativeHubPicker('activity')]])
+ expect(keys('s')).toBe('s')
+ open()
+ expect(ui.children('layer')).toEqual(['0',roster])
+ expect(ui.props(roster)?.tab).toBe('agents')
+ mount(2,[['set','0',{selected:'next'}],['focus','0']])
+ expect(keys('xr\x1b[B')).toBe('');flush()
+ expect(ui.props(roster)?.selected).toBe('worker:Beta')
+ expect(keys('\x1b')).toBe('')
+ expect(injected.flatMap(frameOps)).not.toContainEqual(['del',roster])
+ p.input(oscAck(p.outS,ompSurface))
+ expect(injected.flatMap(frameOps)).toContainEqual(['focus','0'])
+ flush()
+ expect(ui.children('layer')).toEqual(['0'])
+ expect(keys('s\x1b[A\r\x1b')).toBe('s\x1b[A\r\x1b')
+ open()
+ mount(3,[['add','model','layer','0',{id:'model',k:'picker',p:{title:'Models'}}]])
+ expect(ui.children('layer')).toEqual(['model','0',roster])
+ expect(keys('s')).toBe('')
+ mount(4,[['move','model','layer',null],['focus','model']])
+ expect(ui.children('layer')).toEqual(['0',roster,'model'])
+ p.input(oscAck(p.outS,ompSurface));flush()
+ expect(ui.children('layer')).toEqual(['0','model'])
+ expect(keys('xr\r\x1b')).toBe('xr\r\x1b')
+ mount(5,[['del','model']])
+ open()
+ mount(6,[['add','help','layer',null,{id:'help',k:'overlay'}]])
+ p.input(oscAck(p.outS,ompSurface));flush()
+ expect(ui.children('layer')).toEqual(['0','help'])
+ expect(keys('xr\r\x1b')).toBe('xr\r\x1b')
+ expect(actions).toEqual([])
+})
+
+test('read-only native Agent Hub drops raw, Kitty and Win32 mutating keys, including every split point',()=>{
+ const {p,ui,flush,actions,lease}=inspector([],true)
+ const mount=(s:number,ops:any[])=>{ui.apply(ompOps(p,s,ops));flush()}
+ const input=(data:string,streaming=false)=>Buffer.from(p.input(Buffer.from(data),streaming)).toString()
+ const blocked=['x','X','r','R','\x1b[120u','\x1b[114;1u','\x1b[88;2u','\x1b[82u',
+  '\x1b[120:88;2:2;88u','\x1b[114:82:114;1:3u','\x1b[0;;120u','\x1b[27;2;114~',
+  '\x1b[88;45;120;1;0;1_','\x1b[82;19;114;1;0;1_','\x1b[88;45;88;1;16;1_',
+  '\x1b[82;19;0;1;0;1_','\x1b[0;0;88;1;0;1_','\x1b[82;19;114;0;0;1_']
+ const safe=['\x1b[A','\x1b[B','\x1b[C','\x1b[D','\x1b[Z','\t','\r','\x1b[13u','\x1b[27u',
+  '\x1b[38;72;0;1;256;1_','\x1b[13;28;13;1;0;1_','\x1b[27;1;27;1;0;1_','\x1b[114;61;0;1;0;1_','t','/','s',' ','\x1b[1;2R']
+ ompOpen(p)
+ mount(1,[...ompMount,layerMount])
+ expect(input('xXrR')).toBe('xXrR')
+ mount(2,[['add','0','layer',null,nativeHubPicker()]])
+ for(const key of [...blocked,...safe]){
+  const result=blocked.includes(key)?'':key
+  expect(input(key)).toBe(result)
+  for(let i=1;i<key.length;i++)expect(input(key.slice(0,i),true)+input(key.slice(i),true)).toBe(result)
+  expect([...key].map(c=>input(c,true)).join('')).toBe(result)
+ }
+ expect(input('\x1b')).toBe('\x1b')
+ expect(input('xR\x1b[Axr\x1b[114ut\x1b[88;45;120;1;0;1_R/\t\r')).toBe('\x1b[At/\t\r')
+ const ack=ompEvent({ev:'action',id:'0',act:'filter'})
+ expect(p.input(ack)).toEqual(ack)
+ mount(3,[['set','0',{actions:[{id:'stop',keys:['z']},{id:'dismiss',keys:['d']}]}]])
+ expect(input('ZzdD\x1b[122u\x1b[68;32;100;1;0;1_')).toBe('')
+ mount(4,[['set','0',{hidden:true}]])
+ expect(input('xR')).toBe('xR')
+ mount(5,[['set','0',{hidden:false}]])
+ expect(input('xR')).toBe('')
+ lease.readOnly=false
+ for(const key of blocked)expect(input(key)).toBe(key)
+ lease.readOnly=true
+ mount(6,[['del','0']])
+ expect(input('xXrR')).toBe('xXrR')
+ expect(actions).toEqual([])
+})
+
+test('read-only omp opens a draining hub with zero rows and no mounted tray or composer',()=>{
+ const {p,ui,input,flush}=inspector([],true)
+ ompOpen(p)
+ ui.apply(ompOps(p,1,[...ompMount.slice(0,2),layerMount]));flush()
+ const send=(event:object)=>input(event,ompSurface)
+ expect(send(openAgents('hud.running.agents'))).toHaveLength(0)
+ expect(ui.props(roster)).toMatchObject({noun:'agents',tab:'agents',tabs:[{id:'agents'},{id:'activity'}],total:0})
+ expect(rosterActions(ui)).toEqual(['Close'])
+ expect(send(rosterSelect('CreditAudit'))).toHaveLength(0)
+ expect(send(rosterAct('kill'))).toHaveLength(0)
+ send(rosterAct('close'))
+ expect(ui.children('layer')).toEqual([roster])
+ p.input(oscAck(p.outS,ompSurface));flush()
+ expect(ui.children('layer')).toEqual([])
+})
+
+test.each(['replacement','close and adopt','replacement before collision'])('surface %s expires old aliases while stylesheets preserve them',mode=>{
+ const {p,actions}=setup([{...w('w_a','running'),name:'Audit'}])
+ const tray='dock/3~1'
+ const native=[
+  ['add','agent',ompEditor,null,{id:'agent',k:'text',p:{role:'omp.composer.agent',text:'Audit'}}],
+  ['add','card',tray,null,providerCard('card','running','Audit')]
+ ]
+ const kill=()=>{
+  expect(p.input(ompEvent(openAgents(tray)))).toHaveLength(0)
+  expect(p.input(ompEvent(rosterSelect('Audit')))).toHaveLength(0)
+  return p.input(ompEvent(rosterAct('kill')))
+ }
+ ompOpen(p)
+ ompOps(p,1,[...ompMount,layerMount])
+ if(mode!=='replacement before collision'){
+  ompOps(p,2,native)
+  p.output(Buffer.from(apc('s',{sf:ompSurface,name:'custom',css:'.sf-text { color: inherit; }'})))
+  expect(kill()).toHaveLength(0)
+  p.input(ompEvent(rosterAct('close')))
+ }
+ if(mode!=='close and adopt')ompOpen(p)
+ else{
+  p.output(Buffer.from(apc('x',{id:ompSurface,keep:true})))
+  p.output(Buffer.from(apc('o',{id:ompSurface,mode:'inline',role:'omp.session',adopt:true})))
+ }
+ ompOps(p,3,[...ompMount,layerMount,...native])
+ expect(kill()).toEqual(ompEvent({ev:'action',id:tray,act:'tray.kill',value:'Audit'}))
+ expect(actions).toEqual([])
 })
