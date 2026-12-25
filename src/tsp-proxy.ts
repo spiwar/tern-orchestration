@@ -4744,8 +4744,11 @@ export class TspProxy{
     if(/^(kill|revive|stop|dismiss|dismiss_all)(?:[=:]|$)/.test(act)&&
      (hub||id==='orch.tray'||this.nativeTrayId&&this.inNativeTray(id,this.nativeTrayId)))return true
    }
-   if(act.startsWith('orch.row.toggle=')||act.startsWith('orch.receipt.toggle=')){
-    if(!screen&&!worker&&(j.ev==='action'||j.ev==='act'))this.toggleInline(act)
+   if(act==='orch.row.toggle'||act==='orch.receipt.toggle'||act.startsWith('orch.row.toggle=')||act.startsWith('orch.receipt.toggle=')){
+    if(!screen&&!worker&&(j.ev==='action'||j.ev==='act')){
+     if(act.includes('='))this.toggleInline(act)
+     else if(typeof j.value==='string'&&j.value)this.toggleInline(act+'='+j.value)
+    }
     return true
    }
    if(id==='orch.jobs.tabs'){

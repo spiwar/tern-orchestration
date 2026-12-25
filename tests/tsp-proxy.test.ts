@@ -1047,9 +1047,11 @@ test('native omp worker chat keeps edits, paste, undo, send and Escape local and
 })
 
 function toggleRow(p:TspProxy,injected:string[],id:string,sf='acp'){
- const act=id.startsWith('orch.receipt.')?'orch.receipt.toggle='+id:'orch.row.toggle='+id.slice('orch.row.'.length)
+ const receipt=id.startsWith('orch.receipt.')
+ const act=receipt?'orch.receipt.toggle':'orch.row.toggle'
+ const value=receipt?id:id.slice('orch.row.'.length)
  const start=injected.length
- expect(p.input(oscEvent({ev:'action',sf,id:id+'.head',act}))).toHaveLength(0)
+ expect(p.input(oscEvent({ev:'action',sf,id:id+'.head',act,value}))).toHaveLength(0)
  return injected.slice(start).flatMap(frameOps)
 }
 
