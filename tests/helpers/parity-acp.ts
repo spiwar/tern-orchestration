@@ -39,7 +39,7 @@ let finishQuestion:((result:any)=>void)|undefined
 let loaded=false
 
 async function prompt(m:any){
- const task=String(m.params.prompt[0].text).split('Prior work')[0]
+ const task=String(m.params.prompt[0].text).split('\n\nPrior work (saved reference only):')[0].split('\nTask:\n').at(-1)!
  if(task.includes('Lazy options')){
   update('config_option_update',{configOptions:options()})
   const deadline=Date.now()+1000
