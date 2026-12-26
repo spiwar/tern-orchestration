@@ -30,7 +30,9 @@ import {runtimeRetention} from './runtime-retention'
 import {workspaceDirectory} from './workspace'
 import {folderBasename,listPeerSessions,sendPeerMessage} from './peer-messaging'
 import {annotationId,sanitizeAnnotations} from './annotations'
-import {coordinatorMcpEnv,handleMcpHttp,mcpVersionError,type McpEnv} from './mcp-server'
+import {coordinatorMcpEnv,handleMcpHttp,mcpVersionError,toolsFor,type McpEnv} from './mcp-server'
+import {isToolDetailObject,OmpToolDetails,validOmpToolDetailId} from './omp-tool-details'
+const ompToolNames=new Set(toolsFor('coordinator').map(t=>t.name))
 
 type BoundarySteer=PendingSteer&{abort:AbortController;turn:Promise<void>;messages:Set<string>}
 export interface RuntimeLike{
@@ -133,6 +135,7 @@ export class Broker implements RuntimeHooks{
  readonly paneModes=new Map<string,NormalizedPermissionMode>()
  readonly paneModels=new Map<string,string>()
  private nativeAgents=new Map<string,{generation:number;agents:NativeAgent[]}>()
+ private ompToolDetails=new OmpToolDetails()
  private dirtyWorkers=new Set<string>()
  private dirtyTrays=new Set<string>()
  private idleTimers=new Map<string,ReturnType<typeof setTimeout>>()
@@ -205,6 +208,7 @@ export class Broker implements RuntimeHooks{
  private async halt(){
   this.closed=true;this.sessions.close();this.shutdown.abort()
   this.nativeAgents.clear()
+  this.ompToolDetails.clear()
   for(const id of this.pendingSteers.keys())this.discardSteer(id)
   for(const timer of this.timers)clearTimeout(timer)
   for(const {resolve} of this.questions.values())resolve('error: broker stopped')
@@ -372,8 +376,27 @@ export class Broker implements RuntimeHooks{
    const binding=this.sessions.current(req,false)
    const pane=req.headers.get('x-tern-pane')??u.searchParams.get('pane')
    this.checkPane(binding,u.searchParams.get('pane')??undefined)
+   if(u.searchParams.get('tool')==='omp'){
+    if(!binding||binding.provider!=='omp'||!binding.sessionId)throw new RequestError('omp coordinator required',403)
+    return json(this.ompToolDetail(u.searchParams,binding.id),{headers:{'Cache-Control':'no-store'}})
+   }
    if(!pane||!binding&&this.coordinators.current(pane))throw new RequestError('coordinator connection required',403)
    return json(this.toolDetail(u.searchParams,binding,pane),{headers:{'Cache-Control':'no-store'}})
+  }
+  if(p==='/api/tool-detail'&&req.method==='POST'){
+   if(caller.role!=='coordinator')throw new RequestError('coordinator required',403)
+   const binding=this.sessions.current(req,true)
+   if(!binding)throw new RequestError('coordinator connection required',403)
+   this.requireBinding(binding)
+   if(binding.provider!=='omp'||!binding.sessionId)throw new RequestError('omp coordinator required',403)
+   const input=await body(req)
+   this.requireBinding(binding)
+   if(!isToolDetailObject(input)||input.tool!=='omp')throw new RequestError('expected omp tool detail',400)
+   if(!validOmpToolDetailId(input.id))throw new RequestError('invalid or missing id',400)
+   if(typeof input.name!=='string'||!ompToolNames.has(input.name))throw new RequestError('invalid or missing name',400)
+   if(!isToolDetailObject(input.args)||!isToolDetailObject(input.result))throw new RequestError('invalid args or result',400)
+   if(!this.ompToolDetails.put(binding.id,input.id,input.name,input.args,input.result))throw new RequestError('tool detail too large',413)
+   return json({ok:true})
   }
   if(p==='/api/annotations'&&req.method==='POST'){
    if(caller.role!=='coordinator')throw new RequestError('coordinator required',403)
@@ -614,6 +637,14 @@ export class Broker implements RuntimeHooks{
    })
   }
   return json({error:'not found'},{status:404})
+ }
+ private ompToolDetail(params:URLSearchParams,coordinatorId:string){
+  const id=params.get('id'),name=params.get('name')
+  if(!validOmpToolDetailId(id))throw new RequestError('invalid or missing id',400)
+  if(!name||!ompToolNames.has(name))throw new RequestError('invalid or missing name',400)
+  const record=this.ompToolDetails.get(coordinatorId,id,name)
+  if(!record)throw new RequestError('tool detail not found',404)
+  return record
  }
  private toolDetail(params:URLSearchParams,binding:CoordinatorBinding|undefined,pane:string){
   const required=(key:string)=>{

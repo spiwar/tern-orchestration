@@ -1696,6 +1696,207 @@ function abbreviatedTool(id:string,tool:string,target:string,result?:object){
  return node
 }
 
+function conciseTool(id:string,key:string,name:string,target:string){
+ return {id,k:'tool',p:{name,role:'omp.tool.'+name,key,title:name,target,targetKind:'text',status:'done',frame:'inline',collapsible:true,collapsed:true}}
+}
+function ompView(workers:TrayWorkerSnapshot[]=[],toolDetail?:TspEvents['toolDetail']){
+ const state=setup(workers,undefined,toolDetail),{p,injected}=state,ui=wireTree()
+ ompOpen(p)
+ let s=0
+ const drain=()=>ui.apply(injected.splice(0).flatMap(frameOps))
+ const send=(...ops:any[])=>{
+  const forwarded=ompOps(p,++s,ops)
+  ui.apply(forwarded)
+  drain()
+  return forwarded
+ }
+ const settle=async()=>{for(let i=0;i<5;i++)await Promise.resolve();drain()}
+ const text=(id:string)=>ui.props(id)?.text
+ const allText=(id:string)=>{
+  let out=''
+  const visit=(nodeId:string)=>{
+   const node=ui.nodes.get(nodeId)
+   if(!node)return
+   const value=ui.props(nodeId)?.text
+   if(typeof value==='string')out+=value+'\n'
+   for(const child of node.children)visit(child)
+  }
+  visit(id)
+  return out
+ }
+ const toggle=(id:string)=>{
+  const start=injected.length
+  const ops=toggleRow(p,injected,id,ompSurface)
+  injected.length=start
+  ui.apply(ops)
+  return ops
+ }
+ return {...state,ui,send,settle,text,allText,toggle}
+}
+
+test('concise omp list_agents hydrates from tool detail and discloses counts and names via a split action',async()=>{
+ const pending=Promise.withResolvers<Record<string,unknown>>()
+ const queries:any[]=[]
+ const {ui,send,settle,text,toggle}=ompView([],async query=>{queries.push(query);return pending.promise})
+ const node=conciseTool('main.tool:list','call_list','list_agents','List available agents')
+ send(...ompMount,['add',node.id,'main',null,node])
+ expect(queries).toEqual([{tool:'omp',id:'call_list',name:'list_agents'}])
+ expect(ui.props(node.id)?.hidden).not.toBe(true)
+ pending.resolve({
+  args:{agent:'codex'},
+  result:{
+   available_agents:[{id:'codex',name:'Codex',ready:true},{id:'claude',name:'Claude',ready:true},{id:'agy',name:'Antigravity',ready:false}],
+   sessions:[{id:'c_2',name:'Other'}],
+  },
+ })
+ await settle()
+ expect(ui.props(node.id)?.hidden).toBe(true)
+ const row=[...ui.nodes.keys()].find(id=>id.startsWith('orch.row.')&&ui.props(id+'.verb'))!
+ expect(row).toBeDefined()
+ expect(text(row+'.verb')).toBe('List agents')
+ expect(ui.props(row+'.agent.0')).toBeUndefined()
+ toggle(row)
+ expect(text(row+'.meta')).toContain('2 ready')
+ expect(text(row+'.meta')).toContain('1 peer session')
+ expect(String(text(row+'.agent.0')).toLowerCase()).toBe('codex')
+ expect(String(text(row+'.agent.1')).toLowerCase()).toBe('claude')
+ expect(text(row+'.peer.0')).toBe('Peer: Other')
+})
+
+test('concise omp message_session renders the outgoing peer card immediately without a click',async()=>{
+ const pending=Promise.withResolvers<Record<string,unknown>>()
+ const queries:any[]=[]
+ const {ui,send,settle,text}=ompView([],async query=>{queries.push(query);return pending.promise})
+ const node=conciseTool('main.tool:msg','call_msg','message_session','Message Peer about status')
+ send(...ompMount,['add',node.id,'main',null,node])
+ expect(queries).toEqual([{tool:'omp',id:'call_msg',name:'message_session'}])
+ pending.resolve({
+  args:{to:'Peer',message:'Hello from coordinator'},
+  result:{ok:true,to:{name:'Peer',provider:'omp',model:'gpt-5.4'},message_id:'msg_1'},
+ })
+ await settle()
+ expect(ui.props(node.id)?.hidden).toBe(true)
+ const peer=[...ui.nodes.keys()].find(id=>ui.props(id)?.role==='orch.peer.out')!
+ expect(peer).toBeDefined()
+ expect(text(peer+'.name')).toBe('Peer')
+ expect(text(peer+'.body')).toBe('Hello from coordinator')
+})
+
+test('concise omp read_worker hydrates summary payloads without transcript or tools',async()=>{
+ const queries:any[]=[]
+ const {ui,send,settle,text,toggle}=ompView([w(workerId,'running')],async query=>{
+  queries.push(query)
+  return {args:{worker_id:workerId,view:'summary'},result:{worker_id:workerId,view:'summary',summary:'Reviewed the change.',total_chars:2100}}
+ })
+ const node=conciseTool('main.tool:read','call_read','read_worker','Read worker summary')
+ send(...ompMount,['add',node.id,'main',null,node])
+ await settle()
+ expect(queries).toEqual([{tool:'omp',id:'call_read',name:'read_worker'}])
+ expect(ui.props(node.id)?.hidden).toBe(true)
+ const row=[...ui.nodes.keys()].find(id=>id.startsWith('orch.row.')&&ui.props(id+'.verb'))!
+ expect(text(row+'.meta')).toBe('· summary')
+ toggle(row)
+ expect(text(row+'.body')).toBe('Reviewed the change.')
+})
+
+test('concise omp delegate_task hydrates its worker id and mounts the inline agent card',async()=>{
+ const queries:any[]=[]
+ const {ui,send,settle}=ompView([{...w(workerId,'running'),name:'Inspector'}],async query=>{
+  queries.push(query)
+  return {args:{name:'Inspector',agent:'codex',task:'Review the change'},result:{worker_id:workerId,name:'Inspector',agent:'codex',model:'gpt-5.4'}}
+ })
+ const node=conciseTool('main.tool:delegate','call_delegate','delegate_task','Delegate task to Inspector')
+ send(...ompMount,['add',node.id,'main',null,node])
+ await settle()
+ expect(queries).toEqual([{tool:'omp',id:'call_delegate',name:'delegate_task'}])
+ expect(ui.props(node.id)?.hidden).toBe(true)
+ expect(ui.props('orch.agent.wrap.'+workerId)).toBeDefined()
+})
+
+const conciseFailureCases:[string,()=>Promise<Record<string,unknown>|undefined>][]=[
+ ['missing',async():Promise<Record<string,unknown>|undefined>=>undefined],
+ ['failed',async():Promise<Record<string,unknown>|undefined>=>{throw new Error('tool detail unavailable')}],
+ ['without result',async():Promise<Record<string,unknown>|undefined>=>({args:{agent:'codex'}})],
+]
+for(const [name,lookup] of conciseFailureCases)test('concise omp list_agents keeps its native expandable row when tool detail is '+name,async()=>{
+ const queries:any[]=[]
+ const {ui,send,settle}=ompView([],async query=>{queries.push(query);return lookup()})
+ const node=conciseTool('main.tool:missing','call_missing','list_agents','List available agents')
+ send(...ompMount,['add',node.id,'main',null,node])
+ await settle()
+ expect(queries.some(query=>query.tool==='omp'&&query.id==='call_missing'&&query.name==='list_agents')).toBe(true)
+ const native=ui.props(node.id)
+ expect(native?.hidden).not.toBe(true)
+ expect(native).toMatchObject({collapsible:true,collapsed:true})
+ expect([...ui.nodes.keys()].some(id=>id.startsWith('orch.row.'))).toBe(false)
+})
+
+test('a late concise omp tool detail reply is ignored after the call key is replaced',async()=>{
+ const old=Promise.withResolvers<Record<string,unknown>>(),fresh=Promise.withResolvers<Record<string,unknown>>()
+ const queries:any[]=[]
+ const {ui,send,settle,text}=ompView([],query=>{
+  queries.push(query)
+  const id='id' in query?query.id:undefined
+  return id==='call_old'?old.promise:fresh.promise
+ })
+ const node=conciseTool('main.tool:peer','call_old','message_session','Message Peer')
+ send(...ompMount,['add',node.id,'main',null,node])
+ expect(queries.map(query=>query.id)).toEqual(['call_old'])
+ send(['set',node.id,{key:'call_new'}])
+ expect(queries.map(query=>query.id)).toEqual(['call_old','call_new'])
+ fresh.resolve({args:{to:'FreshPeer',message:'Fresh message'},result:{ok:true,to:{name:'FreshPeer',provider:'omp'}}})
+ await settle()
+ expect([...ui.nodes.keys()].some(id=>ui.props(id)?.role==='orch.peer.out'&&text(id+'.body')==='Fresh message')).toBe(true)
+ old.resolve({args:{to:'StalePeer',message:'Stale message'},result:{ok:true,to:{name:'StalePeer',provider:'omp'}}})
+ await settle()
+ expect([...ui.nodes.values()].some(node=>node.props.text==='Stale message')).toBe(false)
+ expect([...ui.nodes.keys()].some(id=>ui.props(id)?.role==='orch.peer.out'&&text(id+'.body')==='Fresh message')).toBe(true)
+})
+
+const conciseToolCases:[string,Record<string,unknown>,Record<string,unknown>,string,string][]=[
+ ['send_to_worker',{worker_id:workerId,task:'Finish the review'},{worker_id:workerId,delivery:'started'},'Send →','Finish the review'],
+ ['reply_to_worker',{question_id:'q_1',answer:'Run it'},{ok:true,status:'done',worker_id:workerId,answer:'Run it'},'Reply ↩','Run it'],
+ ['answer_worker',{question_id:'q_2',answer:'Yes'},{ok:true,status:'done',worker_id:workerId,answer:'Yes'},'Answer ↩','Yes'],
+ ['stop_worker',{worker_id:workerId},{status:'stopped',message:'Active task cancelled'},'Stop','Active task cancelled'],
+ ['handoff_session',{agent:'codex',model:'gpt-5.4',brief:'Brief here',next_step:'Next here',placement:'split'},{turns_included:3,workers_transferred:['a']},'Hand off ⇄','Next here'],
+ ['read_handoff',{handoff_id:'h_1',offset:0},{text:'History excerpt',total_chars:1200},'Read handoff','History excerpt'],
+ ['annotate_chat',{quote:'Important line',badge:'Review',note:'Please check',tone:'warning'},{count:1,ids:['a_1']},'Annotate chat','Important line'],
+]
+for(const [tool,args,result,verb,expected] of conciseToolCases)test('concise omp '+tool+' hydrates through shared tool detail',async()=>{
+ const queries:any[]=[]
+ const {ui,send,settle,text,toggle,allText}=ompView([w(workerId,'running')],async query=>{
+  queries.push(query)
+  return {args,result}
+ })
+ const node=conciseTool('main.tool:'+tool,'call_'+tool,tool,tool+' intent')
+ send(...ompMount,['add',node.id,'main',null,node])
+ await settle()
+ expect(queries).toEqual([{tool:'omp',id:'call_'+tool,name:tool}])
+ expect(ui.props(node.id)?.hidden).toBe(true)
+ const row=[...ui.nodes.keys()].find(id=>id.startsWith('orch.row.')&&ui.props(id+'.verb'))!
+ expect(row).toBeDefined()
+ expect(text(row+'.verb')).toBe(verb)
+ toggle(row)
+ expect(allText(row)).toContain(expected)
+})
+
+test('concise omp render_widget hydrates its heading and summary',async()=>{
+ const queries:any[]=[]
+ const {ui,send,settle,text}=ompView([],async query=>{
+  queries.push(query)
+  return {args:{kind:'chart',title:'Chart title',summary:'Chart summary'},result:{kind:'chart',title:'Chart title',summary:'Chart summary'}}
+ })
+ const node=conciseTool('main.tool:widget','call_widget','render_widget','Render a chart')
+ send(...ompMount,['add',node.id,'main',null,node])
+ await settle()
+ expect(queries).toEqual([{tool:'omp',id:'call_widget',name:'render_widget'}])
+ expect(ui.props(node.id)?.hidden).toBe(true)
+ const row=[...ui.nodes.keys()].find(id=>id.startsWith('orch.row.')&&ui.props(id+'.verb'))!
+ expect(text(row+'.verb')).toBe('Render chart')
+ expect(text(row+'.target')).toBe('Chart title')
+ expect(text(row+'.preview')).toBe('Chart summary')
+})
+
 test('the tray waits for the matching snapshot before fetching tool details by GET',async()=>{
  const {p}=setup([])
  const requests:string[]=[]

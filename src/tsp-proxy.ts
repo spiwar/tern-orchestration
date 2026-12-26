@@ -219,8 +219,8 @@ function charLabel(length:number){
  return length>=1000?(length/1000).toFixed(1)+'k chars':countLabel(length,'char')
 }
 type RowWorker={id:string;name:string;agent:string}
-type RowState={call:CoordinatorCall;worker?:RowWorker;widget?:WidgetSpec;hidden:boolean;open:boolean}
-function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded}:RowState):ViewNode|undefined{
+type RowState={call:CoordinatorCall;worker?:RowWorker;widget?:WidgetSpec;hidden:boolean;open:boolean;native?:boolean}
+function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded,native}:RowState):ViewNode|undefined{
  if(call.failed)return
  const {tool,args,result,settled}=call
  const r=result??{}
@@ -229,8 +229,9 @@ function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded}:Ro
   const message=stringField(args.message)
   if(!message)return
   const queued=r.queued===true||r.pending===true||['queued','pending'].includes(r.delivery??r.status)||/^Message (?:queued|pending)\b/i.test(stringField(r.next))
-  return peerCard('orch.peer.out.'+key,stringField(r.to?.name)||stringField(args.to)||'peer',stringField(r.to?.provider)||'omp',
-   stringField(r.to?.model),args.reply_to?'Replied to':'Sent to',message,hidden,true,undefined,queued)
+  const to=r.to&&typeof r.to==='object'?r.to as Record<string,unknown>:undefined
+  return peerCard('orch.peer.out.'+key,stringField(typeof r.to==='string'?r.to:to?.name)||stringField(args.to)||'peer',stringField(to?.provider)||'omp',
+   stringField(to?.model),args.reply_to?'Replied to':'Sent to',message,hidden,true,undefined,queued)
  }
  const id='orch.row.'+key
  const leading:ViewNode[]=[],details:ViewNode[]=[],right:ViewNode[]=[]
@@ -304,24 +305,33 @@ function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded}:Ro
    icon('list')
    verb='List agents'
    target=stringField(args.agent)
-   if(Array.isArray(r.available_agents)){
-    const ready=r.available_agents.filter(agent=>agent&&(typeof agent==='string'||agent.ready===true))
-    const peers=Array.isArray(r.sessions)?r.sessions:[]
-    meta=ready.length+' ready · '+countLabel(peers.length,'peer session')
-    const chips=[
-     ...ready.map((agent,i)=>badge(id+'.agent.'+i,stringField(agent.id||agent.name||agent),'success')),
-     ...peers.map((peer,i)=>badge(id+'.peer.'+i,'Peer: '+stringField(peer?.name||peer?.id||peer),'accent')),
-    ]
-    if(chips.length)details.push(row(id+'.chips','orch.chips',chips,{wrap:true}))
+   const agents=Array.isArray(r.available_agents)?r.available_agents:undefined
+   const peers=Array.isArray(r.sessions)?r.sessions:[]
+   const workers=Array.isArray(r.workers)?r.workers:[]
+   if(!agents&&!Array.isArray(r.sessions)&&!workers.length){
+    if(native)return
+    break
    }
+   const ready=(agents??[]).filter(agent=>typeof agent==='string'?!!agent.trim():!!agent&&typeof agent==='object'&&agent.ready!==false&&!!stringField(agent.name||agent.id))
+   meta=[ready.length+' ready',countLabel(peers.length,'peer session'),workers.length?countLabel(workers.length,'worker'):undefined].filter(Boolean).join(' · ')
+   const chips=[
+    ...ready.map((agent,i)=>badge(id+'.agent.'+i,stringField(agent.name||agent.id||agent),'success')),
+    ...peers.map((peer,i)=>badge(id+'.peer.'+i,'Peer: '+stringField(peer?.name||peer?.id||peer),'accent')),
+    ...workers.map((worker,i)=>badge(id+'.worker.'+i,'Worker: '+stringField(worker?.name||worker?.id||worker?.agent||worker),
+     worker?.status==='failed'?'error':worker?.status==='running'?'accent':undefined)),
+   ]
+   if(native&&!chips.length)return
+   if(chips.length)details.push(row(id+'.chips','orch.chips',chips,{wrap:true}))
    break
   }
   case 'read_handoff':
    icon('file')
    verb='Read handoff'
    target=stringField(args.handoff_id)||stringField(r.handoff_id)
+   if(native&&!target)return
    meta='offset '+(args.offset??r.offset??0)
    read(stringField(r.text)||stringField(r.excerpt))
+   if(native&&!details.length)return
    break
   case 'render_widget':{
    icon('sparkle')
@@ -332,6 +342,7 @@ function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded}:Ro
    if(side)label('side')
    const url=side?stringField(r.url):''
    if(url||/[\r\n]/.test(preview)||!incompleteArgument(preview)&&(side||preview.length>80))body([preview,url].filter(Boolean).join('\n'))
+   if(native&&!target&&!preview&&!widget)return
    break
   }
   case 'annotate_chat':{
@@ -356,9 +367,14 @@ function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded}:Ro
      txt(key+'.note','orch.note','“'+stringField(pin.quote)+'” '+stringField(pin.note)),
     ])
    })))
+   if(native&&!target&&!details.length)return
    break
   }
   default:return
+ }
+ if(native){
+  if(tool==='read_worker'&&!details.length)return
+  if(!details.length&&!preview&&!(target&&(meta||right.length)))return
  }
  const open=expanded&&details.length>0
  if(details.length)right.push(disclosure(id,open))
@@ -825,7 +841,7 @@ function isRenderWidgetProps(p:Record<string,unknown>){
 }
 
 type WakePrompt={texts:Map<string,string>;receipts:ViewNode[];hidden:boolean;expanded?:Set<string>;ompReceipt?:boolean}
-type TrackedNode={value?:unknown;rawInput?:unknown;command?:string;blob?:string;path?:string;alt?:string;href?:string;spans?:unknown;id:string;parentId:string;k:string;role?:string;chatPart?:string;title?:string;intent?:string;target?:string;targetKind?:string;name?:string;status?:string;task?:string;stats?:{tools?:number;age?:number;took?:number};replayedRead?:boolean;tone?:string;text:string;children:string[]}
+type TrackedNode={value?:unknown;rawInput?:unknown;command?:string;blob?:string;path?:string;alt?:string;href?:string;spans?:unknown;key?:string;collapsible?:boolean;collapsed?:boolean;id:string;parentId:string;k:string;role?:string;chatPart?:string;title?:string;intent?:string;target?:string;targetKind?:string;name?:string;status?:string;task?:string;stats?:{tools?:number;age?:number;took?:number};replayedRead?:boolean;tone?:string;text:string;children:string[]}
 const providerPrefix='orch.acp.'
 type DockProps={busy?:boolean;role?:string|null;composerPart?:string|null;actions?:{click?:string};item?:string;createdAt?:number;age?:number;stopped?:number;kind?:string;blob?:string;hidden?:boolean|null;quiet?:boolean|null;main?:boolean|null;peek?:string|null;focus?:number|null;hub?:boolean|null;text?:string|null;label?:string|null;spans?:unknown;status?:string|null;waiting?:boolean|null;ref?:string;readonly?:boolean;batch?:boolean;count?:number;aria?:string}
 function agentPlainText(props:DockProps){
@@ -1703,6 +1719,9 @@ export class TspProxy{
    target:typeof p.target==='string'?p.target:undefined,
    targetKind:typeof p.targetKind==='string'?p.targetKind:undefined,
    name:typeof p.name==='string'?p.name:undefined,
+   key:typeof p.key==='string'&&p.key?p.key:undefined,
+   collapsible:p.collapsible===true?true:undefined,
+   collapsed:typeof p.collapsed==='boolean'?p.collapsed:undefined,
    ...(node.k==='agent'?{task:typeof p.task==='string'?p.task:undefined,stats:p.stats}:{}),
    status:typeof p.status==='string'?p.status:undefined,
    tone:p.tone,
@@ -1712,6 +1731,7 @@ export class TspProxy{
   })
   this.linkChild(parentId,node.id,before)
   const {delegate,workerControl,coordinator}=acpToolIdentity(p)
+  if(this.surfaceKind==='omp'&&coordinator&&!coordinator.nativeKey&&typeof p.key==='string'&&p.key)coordinator.nativeKey=p.key
   const renderWidget=coordinator?.tool==='render_widget'||isRenderWidgetProps(p)
   const tool=node.k==='tool'||p.role?.startsWith?.('omp.tool.')||p.title==='call_mcp_tool'||delegate||renderWidget
   if(tool&&this.surfaceKind==='acp'){
@@ -1814,6 +1834,28 @@ export class TspProxy{
    if(!this.viewingWorkerId||tool.parentId!=='main')ops.push(['set',tool.id,{hidden:false}])
   }
  }
+ private applyNativeIdentity(tool:ToolCandidate,call:CoordinatorCall){
+  if(!call.nativeKey)return
+  const worker=stringField(call.result?.worker_id)||stringField(call.args.worker_id)
+  if(tool.delegate&&/^w_[\w-]+$/.test(worker))tool.workerId=worker
+  const widget=stringField(call.result?.widget_id)||stringField(call.args.widget_id)
+  if(tool.renderWidget&&/^a_[\w-]+$/.test(widget))tool.widgetId=widget
+ }
+ private coordinatorHasBody({tool,args,result}:CoordinatorCall){
+  if(result&&Object.keys(result).length)return true
+  switch(tool){
+   case 'message_session':return !incompleteArgument(args.message)
+   case 'send_to_worker':return !incompleteArgument(args.task)
+   case 'reply_to_worker':case 'answer_worker':return !incompleteArgument(args.answer)
+   case 'read_worker':case 'stop_worker':return !!stringField(args.worker_id)
+   case 'handoff_session':return !!(stringField(args.agent)||stringField(args.brief)||stringField(args.next_step))
+   case 'list_agents':return !!(stringField(args.agent)||args.refresh===true)
+   case 'read_handoff':return !!stringField(args.handoff_id)
+   case 'render_widget':return !!(stringField(args.kind)||stringField(args.title)||stringField(args.summary))
+   case 'annotate_chat':return args.action==='clear'||Array.isArray(args.pins)||!!stringField(args.quote)
+  }
+  return false
+ }
  private coordinatorCall(tool:ToolCandidate,identity:CoordinatorCall){
   const call=this.toolDisplayHeads.coordinator(tool.id,identity)
   const query=this.events.toolDetail&&toolDetailQuery(call)
@@ -1829,6 +1871,11 @@ export class TspProxy{
   }
   const detail=request.value
   if(!detail)return call
+  if(query.tool==='omp'){
+   const next={...call,args:{...(detail.args as Record<string,unknown>)},result:{...(detail.result as Record<string,unknown>)},authoritative:true}
+   this.applyNativeIdentity(tool,next)
+   return next
+  }
   const args={...call.args}
   for(const [field,value] of Object.entries(detail)){
    if(field==='pins'&&Array.isArray(value)||typeof value==='string'&&incompleteArgument(args[field]))args[field]=value
@@ -1841,7 +1888,26 @@ export class TspProxy{
   let detail
   try{detail=await this.events.toolDetail?.(query)}catch{}
   if(tool.evicted||tool.details?.get(key)!==request||this.toolCandidates.get(tool.id)!==tool)return
+  if(query.tool==='omp'&&(tool.coordinator?.nativeKey!==query.id||tool.coordinator.tool!==query.name)){
+   if(tool.details?.get(key)===request)tool.details.delete(key)
+   return
+  }
   request.pending=false
+  if(query.tool==='omp'){
+   const record=detail&&typeof detail==='object'&&!Array.isArray(detail)?detail as Record<string,unknown>:undefined
+   const args=record?.args,result=record?.result
+   detail=args&&typeof args==='object'&&!Array.isArray(args)&&result&&typeof result==='object'&&!Array.isArray(result)?{args,result} as Record<string,unknown>:undefined
+   request.value=detail
+   if(!detail){
+    if(tool.details?.get(key)===request)tool.details.delete(key)
+    return
+   }
+   tool.receipt=undefined
+   const ops=this.inlineAgentOps()
+   ops.push(...this.widgetOps())
+   this.injectOps(ops)
+   return
+  }
   if((query.tool==='reply_to_worker'||query.tool==='answer_worker')&&!stringField(detail?.answer))detail=undefined
   request.value=detail
   if(!tool.receipt||JSON.stringify(toolDetailQuery(tool.receipt))!==key)return
@@ -1860,13 +1926,20 @@ export class TspProxy{
     continue
    }
    const call=tool.receipt??=this.coordinatorCall(tool,coordinator)
+   if(tool.coordinator?.nativeKey)this.applyNativeIdentity(tool,call)
+   const tracked=this.mainNodes.get(id)
+   const native=!!call.nativeKey||tracked?.collapsible===true||typeof tracked?.collapsed==='boolean'
+   if(native&&!call.authoritative&&(call.nativeKey||!this.coordinatorHasBody(call))){
+    this.releaseRow(tool,ops)
+    continue
+   }
    const ref=call.args.worker_id??this.questionWorkers.get(call.args.question_id)??call.result?.worker_id
    const current=workers.get(ref)
    const worker=current?{id:current.id,agent:current.agent,name:workerName(current)}:mounted?.worker?.id===ref?mounted?.worker:undefined
    const widget=tool.widgetId?this.widgets.get(tool.widgetId):undefined
    const hidden=!!this.activeWorkerId||!!tool.rawHidden,open=!!tool.open
-   if(mounted&&mounted.call===call&&mounted.widget===widget&&mounted.hidden===hidden&&mounted.open===open&&isDeepStrictEqual(worker,mounted.worker))continue
-   const state={call,worker,widget,hidden,open}
+   if(mounted&&mounted.call===call&&mounted.widget===widget&&mounted.hidden===hidden&&mounted.open===open&&mounted.native===native&&isDeepStrictEqual(worker,mounted.worker))continue
+   const state={call,worker,widget,hidden,open,native}
    const node=coordinatorNode(safeKey(id),state)
    if(!node){
     this.releaseRow(tool,ops)
@@ -1905,6 +1978,12 @@ export class TspProxy{
  private inlineAgentOps(workers=this.events.workers()){
   const ops:any[]=[],byId=new Map(workers.map(w=>[w.id,w]))
   this.coordinatorRows(ops,byId)
+  for(const tool of this.toolCandidates.values()){
+   const coordinator=tool.coordinator
+   if(!coordinator||tool.evicted||this.excludesToolDetection(tool.id)||!tool.delegate&&!coordinator.nativeKey)continue
+   const call=tool.receipt??=this.coordinatorCall(tool,coordinator)
+   if(coordinator.nativeKey)this.applyNativeIdentity(tool,call)
+  }
   for(const tool of this.toolCandidates.values()){
    const workerId=tool.workerId
    if(!tool.delegate||!workerId||this.excludesToolDetection(tool.id))continue
@@ -2527,9 +2606,12 @@ export class TspProxy{
      if('href'in parent)tracked.href=typeof parent.href==='string'?parent.href:undefined
      if('title'in parent)tracked.title=typeof parent.title==='string'?parent.title:undefined
      if('intent'in parent)tracked.intent=typeof parent.intent==='string'?parent.intent:undefined
-     if('target'in parent)tracked.target=typeof parent.target==='string'?parent.target:undefined
-     if('targetKind'in parent)tracked.targetKind=typeof parent.targetKind==='string'?parent.targetKind:undefined
-     if('name'in parent)tracked.name=typeof parent.name==='string'?parent.name:undefined
+    if('target' in parent)tracked.target=typeof parent.target==='string'?parent.target:undefined
+    if('targetKind' in parent)tracked.targetKind=typeof parent.targetKind==='string'?parent.targetKind:undefined
+    if('name' in parent)tracked.name=typeof parent.name==='string'?parent.name:undefined
+    if('key' in parent)tracked.key=typeof parent.key==='string'&&parent.key?parent.key:undefined
+    if('collapsible' in parent)tracked.collapsible=parent.collapsible===true?true:undefined
+    if('collapsed' in parent)tracked.collapsed=typeof parent.collapsed==='boolean'?parent.collapsed:undefined
      if(tracked.k==='agent'&&'task'in parent)tracked.task=typeof parent.task==='string'?parent.task:undefined
      if(tracked.k==='agent'&&'stats'in parent)tracked.stats=parent.stats
      if(tracked.k==='agent'&&'name'in parent)this.reserveIdentity(tracked.name)
@@ -2560,11 +2642,13 @@ export class TspProxy{
     const candidate=this.toolCandidates.get(id)
     if(candidate){
      if('hidden'in parent)candidate.rawHidden=!!parent.hidden
-     if('status'in parent||'tone'in parent)candidate.receipt=undefined
-     if(tracked&&('title'in parent||'target'in parent||'name'in parent||'role'in parent||'rawInput'in parent||'targetKind'in parent||'command'in parent)){
+     if('status' in parent||'tone' in parent)candidate.receipt=undefined
+     if(tracked&&('title' in parent||'target' in parent||'name' in parent||'role' in parent||'rawInput' in parent||'targetKind' in parent||'command' in parent||'key' in parent)){
       const previous=candidate.coordinator?.tool
       Object.assign(candidate,acpToolIdentity(tracked))
+      if(this.surfaceKind==='omp'&&candidate.coordinator&&!candidate.coordinator.nativeKey&&tracked.key)candidate.coordinator.nativeKey=tracked.key
       candidate.receipt=undefined
+      if('key' in parent)candidate.details=undefined
       if(candidate.hidden&&!candidate.delegate)this.releaseDelegation(candidate,ops)
       if(previous!==candidate.coordinator?.tool){
        candidate.open=false

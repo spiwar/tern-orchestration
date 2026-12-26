@@ -2,6 +2,7 @@ import {afterEach,test,expect,spyOn} from 'bun:test'
 import {existsSync,mkdtempSync,readFileSync,rmSync,utimesSync,writeFileSync} from 'node:fs';import {tmpdir} from 'node:os';import {join} from 'node:path'
 import {once} from 'node:events';import {createServer,type AddressInfo} from 'node:net'
 import {Broker,type RuntimeLike} from '../src/broker'
+import {OmpToolDetails} from '../src/omp-tool-details'
 import {BrokerAlreadyRunningError,brokerHealth,ensureBroker,stopBroker} from '../src/broker-lock'
 import type {RuntimeStartOptions} from '../src/acp-runtime'
 import {Store} from '../src/db'
@@ -902,4 +903,146 @@ test('aborted permission request retracts the pending question and unblocks foll
  b.finish(w.worker_id,w.dispatch_id,'done',{summary:'finished'},'done')
  const follow=await b.sendToWorker(w.worker_id,'next step','queue') as any
  expect(follow.delivery).toBe('started')
+})
+
+async function ompToolDetailBroker(){
+ const b=await capturingBroker(new Map())
+ const attach=(pane:string,sessionId:string,provider='omp')=>b.attachCoordinator({pane,sessionId,windowKey:'win',connection:crypto.randomUUID(),provider})
+ const owner=attach('omp','session'),viewer=attach('viewer','session'),other=attach('other','other-session')
+ const headers=(binding:CoordinatorBinding)=>({authorization:'Bearer '+b.token,'x-tern-pane':binding.pane,'x-tern-connection':binding.connection,'x-tern-generation':String(binding.generation)})
+ const publish=(input:object,binding:CoordinatorBinding=owner,token=b.token)=>b.fetch(new Request(b.url+'/api/tool-detail',{
+  method:'POST',headers:{...headers(binding),authorization:'Bearer '+token},body:JSON.stringify(input),
+ }))
+ const get=(params:Record<string,string>,binding:CoordinatorBinding=owner,token=b.token)=>b.fetch(new Request(b.url+'/api/tool-detail?'+new URLSearchParams(params),{
+  headers:{...headers(binding),authorization:'Bearer '+token},
+ }))
+ const detail=(id:string,name:string,binding:CoordinatorBinding=owner,token=b.token)=>get({tool:'omp',id,name},binding,token)
+ return {b,owner,viewer,other,attach,headers,publish,get,detail}
+}
+
+test('omp tool detail publishes only from a live writable native omp binding and scopes reads to the same coordinator',async()=>{
+ const {b,owner,viewer,other,attach,headers,publish,get,detail}=await ompToolDetailBroker()
+ const args={worker_id:'w_1',view:'full'},result={output:'full worker output'}
+ expect(await (await publish({tool:'omp',id:'call_1',name:'read_worker',args,result})).json()).toEqual({ok:true})
+ expect(viewer.readOnly).toBe(true)
+ for(const binding of [owner,viewer]){
+  const response=await detail('call_1','read_worker',binding)
+  expect(response.status).toBe(200)
+  expect(await response.json()).toEqual({args,result})
+ }
+ expect((await detail('call_1','read_worker',other)).status).toBe(404)
+ expect((await detail('call_1','read_worker',{...owner,generation:owner.generation+1})).status).toBe(409)
+ expect((await get({tool:'omp',id:'call_1',name:'read_worker',pane:'elsewhere'})).status).toBe(403)
+ expect((await detail('call_1','send_to_worker')).status).toBe(404)
+ expect((await detail('call_1','not_a_tool')).status).toBe(400)
+ expect((await detail('call_1','read_worker',owner,b.hostToken)).status).toBe(403)
+ const unbound=await b.fetch(new Request(b.url+'/api/tool-detail?'+new URLSearchParams({tool:'omp',id:'call_1',name:'read_worker'}),{headers:{authorization:'Bearer '+b.token}}))
+ expect(unbound.status).toBe(403)
+ const codex=attach('codex','session','codex')
+ expect((await publish({tool:'omp',id:'call_codex',name:'read_worker',args,result},codex)).status).toBe(403)
+ expect((await detail('call_1','read_worker',codex)).status).toBe(403)
+ expect((await publish({tool:'omp',id:'call_viewer',name:'read_worker',args,result},viewer)).status).toBe(403)
+ const worker=b.store.createWorker({task:'Task',coordinatorId:owner.id,pane:owner.pane,cwd:process.cwd()})
+ const token=crypto.randomUUID()
+ b.store.createDispatch({workerId:worker.id,task:worker.task,token})
+ expect((await publish({tool:'omp',id:'call_worker',name:'read_worker',args,result},owner,token)).status).toBe(403)
+ expect((await detail('call_1','read_worker',owner,token)).status).toBe(403)
+ expect((await b.fetch(new Request(b.url+'/api/tool-detail',{method:'POST',headers:{authorization:'Bearer '+b.token},body:JSON.stringify({tool:'omp',id:'call_absent',name:'read_worker',args,result})}))).status).toBe(403)
+})
+
+test('omp tool detail validates tool names, ids, args and results',async()=>{
+ const {b,owner,attach,publish,detail}=await ompToolDetailBroker()
+ const valid={tool:'omp',id:'call_1',name:'list_agents',args:{refresh:true},result:{agents:[]}}
+ const names=['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','answer_worker','stop_worker','handoff_session','read_handoff','render_widget','message_session','annotate_chat']
+ for(const name of names){
+  const input={...valid,id:'call_'+name,name}
+  expect((await publish(input)).status).toBe(200)
+  expect(await (await detail(input.id,name)).json()).toEqual({args:valid.args,result:valid.result})
+ }
+ for(const input of [
+  {...valid,tool:'message_session'},{...valid,tool:'omp',name:'report_done'},{...valid,name:''},{...valid,name:5},
+  {...valid,id:''},{...valid,id:'has space'},{...valid,id:'tab\tid'},{...valid,id:'x'.repeat(257)},{...valid,id:5},
+  {...valid,args:undefined},{...valid,args:null},{...valid,args:[]},{...valid,args:'text'},
+  {...valid,result:undefined},{...valid,result:null},{...valid,result:[]},{...valid,result:7},
+ ])expect((await publish(input)).status).toBe(400)
+ const queries:Record<string,string>[]=[{},{tool:'omp'},{tool:'omp',id:'call_1'},{tool:'omp',name:'list_agents'},{tool:'omp',id:'has space',name:'list_agents'},{tool:'omp',id:'call_1',name:'report_done'}]
+ for(const query of queries)
+  expect((await b.fetch(new Request(b.url+'/api/tool-detail?'+new URLSearchParams(query),{headers:{authorization:'Bearer '+b.token,'x-tern-pane':owner.pane,'x-tern-connection':owner.connection,'x-tern-generation':String(owner.generation)}}))).status).toBe(400)
+ const provisional=attach('prov','')
+ expect(provisional.sessionId).toBeUndefined()
+ expect((await publish(valid,provisional)).status).toBe(403)
+ expect((await detail('call_list_agents','list_agents',provisional)).status).toBe(403)
+})
+
+test('omp tool detail rejects stale bindings and survives same-session rebind only',async()=>{
+ const {b,owner,attach,publish,detail}=await ompToolDetailBroker()
+ const args={worker_id:'w_1'},result={output:'details'}
+ const input={tool:'omp',id:'call_1',name:'read_worker',args,result}
+ expect((await publish(input)).status).toBe(200)
+ expect(b.sessions.detach({pane:owner.pane,connection:owner.connection,generation:owner.generation})).toBe(true)
+ expect((await detail('call_1','read_worker')).status).toBe(409)
+ expect((await publish(input)).status).toBe(409)
+ const rebound=attach(owner.pane,'session')
+ expect(rebound.id).toBe(owner.id)
+ expect(rebound.generation).not.toBe(owner.generation)
+ expect((await detail('call_1','read_worker',{...rebound,generation:rebound.generation+1})).status).toBe(409)
+ expect(await (await detail('call_1','read_worker',rebound)).json()).toEqual({args,result})
+ expect((await publish({...input,id:'call_2'},rebound)).status).toBe(200)
+ expect((await detail('call_2','read_worker',rebound)).status).toBe(200)
+ expect(b.sessions.detach({pane:rebound.pane,connection:rebound.connection,generation:rebound.generation})).toBe(true)
+ const replacement=attach(owner.pane,'different-session')
+ expect(replacement.id).not.toBe(owner.id)
+ expect((await detail('call_1','read_worker',replacement)).status).toBe(404)
+ expect((await detail('call_2','read_worker',replacement)).status).toBe(404)
+ expect((await publish({...input,id:'call_3'},replacement)).status).toBe(200)
+ expect((await detail('call_3','read_worker',replacement)).status).toBe(200)
+ expect((await detail('call_3','read_worker',owner)).status).toBe(409)
+})
+
+test('omp tool detail store enforces byte and count limits and clears on shutdown',async()=>{
+ const one={args:{v:'x'},result:{v:'y'}}
+ const bytes=Buffer.byteLength(JSON.stringify(one))
+ const counted=new OmpToolDetails(1_000_000,2)
+ expect(counted.put('c1','a','list_agents',one.args,one.result)).toBe(true)
+ expect(counted.put('c1','b','list_agents',one.args,one.result)).toBe(true)
+ expect(counted.put('c2','a','list_agents',one.args,one.result)).toBe(true)
+ expect(counted.get('c1','a','list_agents')).toBeUndefined()
+ expect(counted.get('c1','b','list_agents')).toEqual(one)
+ expect(counted.get('c2','a','list_agents')).toEqual(one)
+ const store=new OmpToolDetails(bytes*2,10)
+ expect(store.put('c1','a','list_agents',one.args,one.result)).toBe(true)
+ expect(store.put('c1','b','list_agents',one.args,one.result)).toBe(true)
+ expect(store.put('c2','a','list_agents',one.args,one.result)).toBe(true)
+ expect(store.get('c1','a','list_agents')).toBeUndefined()
+ expect(store.get('c1','b','list_agents')).toEqual(one)
+ expect(store.get('c2','a','list_agents')).toEqual(one)
+ expect(store.get('c2','a','delegate_task')).toBeUndefined()
+ store.put('c1','b','list_agents',one.args,one.result)
+ store.put('c1','c','list_agents',one.args,one.result)
+ expect(store.get('c2','a','list_agents')).toBeUndefined()
+ expect(store.get('c1','b','list_agents')).toEqual(one)
+ expect(store.get('c1','c','list_agents')).toEqual(one)
+ const small=new OmpToolDetails(30,10)
+ expect(small.put('c','big','list_agents',{v:'x'.repeat(20)},{})).toBe(false)
+ expect(small.get('c','big','list_agents')).toBeUndefined()
+ expect(small.put('c','ok','list_agents',{}, {})).toBe(true)
+ expect(small.get('c','ok','list_agents')).toEqual({args:{},result:{}})
+ store.clear()
+ expect(store.get('c1','b','list_agents')).toBeUndefined()
+ expect(store.get('c1','c','list_agents')).toBeUndefined()
+ const b=await capturingBroker(new Map())
+ const binding=b.attachCoordinator({pane:'omp',windowKey:'win',provider:'omp',connection:crypto.randomUUID(),sessionId:'session'})
+ const request=(method:string,body?:object)=>b.fetch(new Request(b.url+'/api/tool-detail',{
+  method,headers:{authorization:'Bearer '+b.token,'x-tern-pane':binding.pane,'x-tern-connection':binding.connection,'x-tern-generation':String(binding.generation)},
+  body:body&&JSON.stringify(body),
+ }))
+ expect((await request('POST',{tool:'omp',id:'call_1',name:'read_worker',args:{worker_id:'w'},result:{output:'x'}})).status).toBe(200)
+ await b.stop()
+ const reopened=await capturingBroker(new Map())
+ const rebind=reopened.attachCoordinator({pane:'omp',windowKey:'win',provider:'omp',connection:crypto.randomUUID(),sessionId:'session'})
+ expect(rebind.id).toBe(binding.id)
+ const response=await reopened.fetch(new Request(reopened.url+'/api/tool-detail?'+new URLSearchParams({tool:'omp',id:'call_1',name:'read_worker'}),{
+  headers:{authorization:'Bearer '+reopened.token,'x-tern-pane':rebind.pane,'x-tern-connection':rebind.connection,'x-tern-generation':String(rebind.generation)},
+ }))
+ expect(response.status).toBe(404)
 })

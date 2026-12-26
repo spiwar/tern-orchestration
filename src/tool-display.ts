@@ -206,16 +206,18 @@ function toolCall(props:Props):McpCall|undefined{
 function isWorkerCall(call?:McpCall){
  return call?.server==='tern-orchestration'&&workerTools.has(call.tool)
 }
-export type CoordinatorCall={tool:string;args:Props;result?:Props;settled?:boolean;failed?:boolean}
+export type CoordinatorCall={tool:string;args:Props;result?:Props;settled?:boolean;failed?:boolean;nativeKey?:string;authoritative?:boolean}
 export type ToolDetailQuery=
  |{tool:'message_session'|'handoff_session'|'reply_to_worker'|'answer_worker';id:string}
  |{tool:'send_to_worker';worker_id:string;dispatch_id?:string;message_id?:string;delivery?:string;prefix?:string}
  |{tool:'annotate_chat';ids:string}
+ |{tool:'omp';id:string;name:string}
 export function incompleteArgument(value:unknown){
  return typeof value!=='string'||!value.trim()||value.trimEnd().endsWith('…')
 }
-export function toolDetailQuery({tool,args,result,settled,failed}:CoordinatorCall):ToolDetailQuery|undefined{
+export function toolDetailQuery({tool,args,result,settled,failed,nativeKey}:CoordinatorCall):ToolDetailQuery|undefined{
  if(failed||result?.ok===false||result?.error)return
+ if(nativeKey)return coordinatorTools.has(tool)&&settled&&!/\s/.test(nativeKey)?{tool:'omp',id:nativeKey,name:tool}:undefined
  const field=(key:string)=>{
   const value=result?.[key]||args[key]
   return incompleteArgument(value)?'':String(value)
@@ -264,8 +266,9 @@ function coordinatorArgs(call:McpCall,props:Props){
 }
 export function acpToolIdentity(props:Props){
  const call=toolCall(props)
+ const nativeKey=typeof props.key==='string'&&props.key&&typeof props.role==='string'&&props.role.startsWith('omp.tool.')?props.key:undefined
  const coordinator=call?.server==='tern-orchestration'&&coordinatorTools.has(call.tool)
-  ?{tool:call.tool,args:coordinatorArgs(call,props)}:undefined
+  ?{tool:call.tool,args:coordinatorArgs(call,props),...(nativeKey?{nativeKey}:{})}:undefined
  return {delegate:coordinator?.tool==='delegate_task',workerControl:isWorkerCall(call),coordinator}
 }
 function coordinatorHeading(tool:string,args:Props,result?:Props){

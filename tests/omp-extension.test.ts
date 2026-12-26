@@ -938,3 +938,140 @@ test('install and uninstall manage the companion in the selected omp directory',
  expect(existsSync(profile)).toBe(false)
  expect(existsSync(ompDir)).toBe(true)
 })
+
+test('wrapped omp publishes filtered details for live registrations and survives failures and old brokers',async()=>{
+ const {broker,dir}=await setup()
+ const pane='detail-pane',connection='detail-conn',file=join(dir,'session.jsonl'),peerCwd=join(dir,'project')
+ mkdirSync(peerCwd,{recursive:true})
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:pane,TERN_WINDOW_KEY:'window',TERN_ORCH_TSP_WRAPPED:'1',TERN_ORCH_CONNECTION:connection})
+ const mock=mockPi(dir,{getSessionFile:()=>file,getSessionId:()=>'session'})
+ mock.start()
+ await eventually(()=>broker.ompSubs.get(pane)?.size||undefined)
+ const binding=broker.coordinators.current(pane)!
+ const peer=broker.attachCoordinator({pane:'detail-peer',sessionId:'peer',windowKey:'window',connection:crypto.randomUUID(),provider:'claude',cwd:peerCwd,model:'peer-model'})
+ const run=(name:string,id:string,args:object)=>mock.tools.get(name).execute(id,args,undefined,undefined,mock.context)
+ const detail=async(id:string,name:string)=>{
+  const response=await broker.fetch(new Request(broker.url+'/api/tool-detail?'+new URLSearchParams({tool:'omp',id,name}),{
+   headers:{authorization:'Bearer '+broker.token,'x-tern-pane':pane,'x-tern-connection':connection,'x-tern-generation':String(binding.generation)},
+  }))
+  return response.status===200?await response.json():undefined
+ }
+ const delegated=await run('delegate_task','call-delegate',{task:'Review',model:'test-model'})
+ const {worker_id,dispatch_id}=delegated.details
+ expect(await detail('call-delegate','delegate_task')).toMatchObject({args:{task:'Review',model:'test-model'},result:{worker_id,worker:{status:'running'}}})
+ expect(await detail('call-delegate','list_agents')).toBeUndefined()
+ await run('list_agents','call-list',{})
+ const listed=await detail('call-list','list_agents')
+ expect(listed.args).toEqual({})
+ expect(listed.result.available_agents).toContainEqual(expect.objectContaining({id:'codex',ready:true}))
+ expect(listed.result.sessions).toContainEqual({id:peer.id,name:'project',provider:'claude',model:'peer-model'})
+ expect(listed.result.workers).toContainEqual(expect.objectContaining({id:worker_id,status:'running'}))
+ const sent=await run('message_session','call-message',{to:'project',message:'Need details'})
+ expect(await detail('call-message','message_session')).toMatchObject({args:{message:'Need details'},result:{message_id:sent.details.message_id,to:{name:'project',provider:'claude',model:'peer-model'}}})
+ expect((await detail('call-message','message_session')).result.to).not.toHaveProperty('cwd')
+ const widget=await run('render_widget','call-widget',{kind:'html',title:'Demo',html:'<p>Secret</p>',spec:'{"secret":1}'})
+ expect(await detail('call-widget','render_widget')).toMatchObject({args:{kind:'html',title:'Demo'},result:{widget_id:widget.details.widget_id}})
+ expect((await detail('call-widget','render_widget')).args).not.toHaveProperty('html')
+ expect((await detail('call-widget','render_widget')).args).not.toHaveProperty('spec')
+ const question=broker.store.question({workerId:worker_id,dispatchId:dispatch_id,question:'Which option?',kind:'question'})
+ expect(await run('reply_to_worker','call-reply',{worker_id,question_id:question.id,answer:'Use A'})).toMatchObject({details:{ok:true}})
+ expect(await detail('call-reply','reply_to_worker')).toEqual({args:{worker_id,question_id:question.id,answer:'Use A'},result:{ok:true}})
+ const queued=await run('send_to_worker','call-send',{worker_id,task:'Follow up',mode:'queue'})
+ expect(await detail('call-send','send_to_worker')).toMatchObject({args:{worker_id,task:'Follow up',mode:'queue'},result:{worker_id,message_id:queued.details.message_id,delivery:'queued'}})
+ await run('read_worker','call-read',{worker_id,view:'summary'})
+ const read=await detail('call-read','read_worker')
+ expect(read.args).toEqual({worker_id,view:'summary'})
+ expect(read.result).toMatchObject({worker_id,status:'running',summary:null})
+ for(const key of ['text','output_excerpt','report_path'])expect(read.result).not.toHaveProperty(key)
+ expect(await run('stop_worker','call-stop',{worker_id})).toMatchObject({details:{ok:true}})
+ expect(await detail('call-stop','stop_worker')).toEqual({args:{worker_id},result:{ok:true}})
+ await expect(run('stop_worker','call-fail',{worker_id:'w_missing'})).rejects.toThrow('unknown worker')
+ expect(await detail('call-fail','stop_worker')).toBeUndefined()
+ await expect(run('message_session','call-throw',{to:'missing',message:'Hello'})).rejects.toThrow()
+ expect(await detail('call-throw','message_session')).toBeUndefined()
+ const original=broker.fetch.bind(broker)
+ broker.fetch=async(req,server)=>new URL(req.url).pathname==='/api/tool-detail'&&req.method==='POST'?new Response('{"error":"not found"}',{status:404}):original(req,server)
+ const old=await run('list_agents','call-old',{})
+ expect(old.details.available_agents.length).toBeGreaterThan(0)
+ expect(await detail('call-old','list_agents')).toBeUndefined()
+ broker.fetch=original
+ await run('list_agents','call-retry',{})
+ expect(await detail('call-retry','list_agents')).toMatchObject({args:{}})
+})
+
+test('wrapped omp filters every coordinator detail shape without leaking secrets or raw payloads',async()=>{
+ const {broker,dir}=await setup()
+ const pane='filter-pane',connection='filter-conn',file=join(dir,'session.jsonl')
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:pane,TERN_WINDOW_KEY:'window',TERN_ORCH_TSP_WRAPPED:'1',TERN_ORCH_CONNECTION:connection})
+ const mock=mockPi(dir,{getSessionFile:()=>file,getSessionId:()=>'session'})
+ mock.start()
+ await eventually(()=>broker.ompSubs.get(pane)?.size||undefined)
+ const original=broker.fetch.bind(broker),posts:any[]=[]
+ let current:any
+ broker.fetch=async(req,server)=>{
+  const url=new URL(req.url)
+  if(url.pathname==='/api/tool-detail'&&req.method==='POST'){posts.push(await req.json());return Response.json({ok:true})}
+  return current?Response.json(current):original(req,server)
+ }
+ const cases:[string,object,object][]=[
+  ['list_agents',{agent:'codex'},{available_agents:[{id:'codex',name:'Codex',ready:true,models:[{id:'m'}]},{id:'off',ready:false}],sessions:[{id:'c',name:'Project',provider:'codex',cwd:'C:/secret'}],workers:[{id:'w',name:'W',status:'done',secret:'leak'}],secret:'leak'}],
+  ['delegate_task',{task:'Review',client_request_id:'key'},{worker_id:'w',dispatch_id:'d',worker:{name:'W',status:'done',secret:'leak'},next:'x',secret:'leak'}],
+  ['send_to_worker',{worker_id:'w',task:'Follow up',mode:'queue'},{worker_id:'w',message_id:'m',delivery:'queued',reused_session:true,next:'x',secret:'leak'}],
+  ['reply_to_worker',{worker_id:'w',question_id:'q',answer:'A'},{ok:true,answer:'A',secret:'leak'}],
+  ['answer_worker',{worker_id:'w',question_id:'q',answer:'A'},{ok:true,answer:'A',secret:'leak'}],
+  ['read_worker',{worker_id:'w',view:'summary'},{worker_id:'w',view:'summary',status:'done',summary:'ok',total_chars:40,has_more:true,text:'raw',tools:[{}],output_excerpt:'raw',report_path:'C:/secret',secret:'leak'}],
+  ['stop_worker',{worker_id:'w'},{ok:true,status:'stopped',message:'Stopped',secret:'leak'}],
+  ['handoff_session',{agent:'codex',brief:'Continue',next_step:'Check'},{handoff_id:'h',agent:'codex',brief:'Continue',transcript_path:'C:/secret',secret:'leak'}],
+  ['read_handoff',{handoff_id:'h'},{handoff_id:'h',total_chars:50,has_more:true,text:'raw',transcript_path:'C:/secret',secret:'leak'}],
+  ['render_widget',{kind:'html',title:'T',html:'<p>Secret</p>',spec:'{"secret":1}'},{ok:true,widget_id:'a_1',kind:'html',title:'T',url:'http://secret',secret:'leak'}],
+  ['message_session',{to:'Project',message:'Need details',client_request_id:'key'},{ok:true,message_id:'m',to:{id:'c',name:'Project',provider:'codex',cwd:'C:/secret'},next:'x',secret:'leak'}],
+  ['annotate_chat',{action:'add',pins:[{id:'p',quote:'Q',badge:'B',note:'N',secret:'leak'}]},{ok:true,count:1,ids:['p'],secret:'leak'}],
+ ]
+ for(const [name,args,raw] of cases){
+  current=raw
+  try{await mock.tools.get(name).execute('call-'+name,args,undefined,undefined,mock.context)}finally{current=undefined}
+ }
+ expect(posts).toHaveLength(cases.length)
+ for(const post of posts){
+  expect(post).toMatchObject({tool:'omp',id:'call-'+post.name,name:post.name})
+  expect(JSON.stringify(post)).not.toContain('secret')
+  expect(JSON.stringify(post)).not.toContain('leak')
+ }
+ const byName=Object.fromEntries(posts.map(post=>[post.name,post]))
+ expect(byName.list_agents.result).toEqual({available_agents:[{id:'codex',name:'Codex',ready:true}],sessions:[{id:'c',name:'Project',provider:'codex'}],workers:[{id:'w',name:'W',status:'done'}]})
+ expect(byName.delegate_task.result).toEqual({worker_id:'w',dispatch_id:'d',worker:{name:'W',status:'done'}})
+ expect(byName.message_session).toMatchObject({args:{message:'Need details'},result:{to:{name:'Project',provider:'codex'}}})
+ expect(byName.render_widget.args).toEqual({kind:'html',title:'T'})
+ expect(byName.render_widget.result).toEqual({ok:true,widget_id:'a_1',kind:'html',title:'T'})
+ expect(byName.read_worker.result).toMatchObject({summary:'ok',total_chars:40,has_more:true})
+ expect(byName.stop_worker.result).toEqual({ok:true,status:'stopped',message:'Stopped'})
+ for(const [name,keys] of [['handoff_session',['transcript_path']],['read_handoff',['text','transcript_path']],['render_widget',['html','spec']],['message_session',['client_request_id']],['read_worker',['text','tools','output_excerpt','report_path']]] as const)
+  for(const key of keys){expect(byName[name].args).not.toHaveProperty(key);expect(byName[name].result).not.toHaveProperty(key)}
+})
+
+test('wrapped omp does not publish without live registration or when unwrapped',async()=>{
+ const {broker,dir}=await setup()
+ const path=join(dir,'broker.json'),original=broker.fetch.bind(broker)
+ let posts=0
+ broker.fetch=async(req,server)=>{
+  if(new URL(req.url).pathname==='/api/tool-detail'&&req.method==='POST'){posts++;return Response.json({ok:true})}
+  return original(req,server)
+ }
+ env({TERN_ORCH_BROKER:path,TERN_PANE:'no-registration',TERN_WINDOW_KEY:'window',TERN_ORCH_TSP_WRAPPED:'1',TERN_ORCH_CONNECTION:undefined})
+ const unregistered=mockPi(dir)
+ const listed=await unregistered.tools.get('list_agents').execute('no-registration',{},undefined,undefined,unregistered.context)
+ expect(Array.isArray(listed.details.available_agents)).toBe(true)
+ expect(posts).toBe(0)
+ broker.fetch=original
+ env({TERN_ORCH_BROKER:path,TERN_PANE:'native-details',TERN_WINDOW_KEY:'window',TERN_ORCH_TSP_WRAPPED:undefined,TERN_ORCH_CONNECTION:'native-conn'})
+ const native=mockPi(dir,{getSessionFile:()=>join(dir,'native.jsonl'),getSessionId:()=>'native'})
+ native.start()
+ await eventually(()=>broker.ompSubs.get('native-details')?.size||undefined)
+ const binding=broker.coordinators.current('native-details')!
+ const delegated=await native.tools.get('delegate_task').execute('native-call',{task:'Review'},undefined,undefined,native.context)
+ expect(delegated.details.worker_id).toBeString()
+ const response=await broker.fetch(new Request(broker.url+'/api/tool-detail?'+new URLSearchParams({tool:'omp',id:'native-call',name:'delegate_task'}),{
+  headers:{authorization:'Bearer '+broker.token,'x-tern-pane':binding.pane,'x-tern-connection':binding.connection,'x-tern-generation':String(binding.generation)},
+ }))
+ expect(response.status).toBe(404)
+})

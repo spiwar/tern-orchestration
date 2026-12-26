@@ -197,6 +197,7 @@ function contextModel(ctx?:Context){
  return typeof raw==='string'?raw.trim()||undefined:undefined
 }
 
+
 async function untilAborted<T>(pending:Promise<T>,signal:AbortSignal){
  signal.throwIfAborted()
  const {promise,reject}=Promise.withResolvers<never>()
@@ -295,6 +296,73 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
   if(text?.trimStart().startsWith('{'))try{return JSON.parse(text) as Fields}catch{}
  }
 
+ function detailObject(value:unknown):Fields|undefined{
+  return value&&typeof value==='object'&&!Array.isArray(value)?value as Fields:undefined
+ }
+
+ function detailPick(value:unknown,keys:string[]){
+  const source=detailObject(value),picked:Fields={}
+  if(source)for(const key of keys)if(Object.hasOwn(source,key)&&source[key]!==undefined)picked[key]=source[key]
+  return picked
+ }
+
+ function toolDetailPayload(name:string,args:Fields,result:Fields){
+  switch(name){
+   case 'list_agents':{
+    const payload:Fields={
+     available_agents:catalogRows(result.available_agents).filter(agent=>agent.ready===true).map(agent=>detailPick(agent,['id','name','ready'])),
+     workers:catalogRows(result.workers).map(worker=>detailPick(worker,['id','name','agent','model','effort','status','tool_count','elapsed_ms','summary'])),
+    }
+    if(Array.isArray(result.sessions))payload.sessions=catalogRows(result.sessions).map(session=>detailPick(session,['id','name','provider','model']))
+    if(result.next_offset!==undefined)payload.next_offset=result.next_offset
+    return {args:detailPick(args,['refresh','agent','offset']),result:payload}
+   }
+   case 'delegate_task':{
+    const worker=detailObject(result.worker)
+    return {args:detailPick(args,['task','name','agent','model','effort','isolation']),
+     result:{...detailPick(result,['worker_id','dispatch_id']),...(worker?{worker:detailPick(worker,['name','agent','model','effort','status','elapsedMs','toolCount','summary','error'])}:{})}}
+   }
+   case 'send_to_worker':
+    return {args:detailPick(args,['worker_id','task','mode']),result:detailPick(result,['worker_id','dispatch_id','message_id','delivery','status','steer_fallback','queued_count','waiting_tool'])}
+   case 'reply_to_worker':case 'answer_worker':
+    return {args:detailPick(args,['worker_id','question_id','answer']),result:detailPick(result,['ok','worker_id','question_id','status','answer'])}
+   case 'read_worker':
+    return {args:detailPick(args,['worker_id','view','offset']),result:detailPick(result,['worker_id','view','offset','status','tool_count','total','total_chars','has_more','next_offset','summary','error','name','agent','model','effort','elapsed_ms'])}
+   case 'stop_worker':
+    return {args:detailPick(args,['worker_id','close']),result:detailPick(result,['ok','worker_id','status','close','message'])}
+   case 'handoff_session':
+    return {args:detailPick(args,['agent','model','effort','placement','brief','next_step','transfer_workers']),result:detailPick(result,['handoff_id','launched','agent','target_agent','model','effort','placement','turns_included','turns_omitted','total_turns','workers_transferred'])}
+   case 'read_handoff':
+    return {args:detailPick(args,['handoff_id','offset']),result:detailPick(result,['handoff_id','source_agent','target_agent','offset','total_chars','next_offset','has_more'])}
+   case 'render_widget':
+    return {args:detailPick(args,['kind','title','summary','placement','height']),result:detailPick(result,['ok','widget_id','kind','title','placement'])}
+   case 'message_session':{
+    const to=detailObject(result.to),payload=detailPick(result,['ok','message_id','thread_id','hop','max_hops'])
+    if(to)payload.to=detailPick(to,['name','provider','model'])
+    return {args:detailPick(args,['to','message','reply_to']),result:payload}
+   }
+   case 'annotate_chat':{
+    const payload=detailPick(args,['action','quote','badge','note','id','tone','look'])
+    if(Array.isArray(args.pins))payload.pins=args.pins.map(pin=>detailPick(pin,['id','quote','badge','note','tone','look']))
+    return {args:payload,result:detailPick(result,['ok','count','ids','cleared'])}
+   }
+  }
+  return {args:detailPick(args,[]),result:detailPick(result,[])}
+ }
+
+ async function publishToolDetail(id:string,name:string,args:Fields,details:unknown,access:Registration|undefined,cancellation?:AbortSignal){
+  if(!wrapped||!access)return
+  const raw=detailObject(details)
+  if(!raw||raw.ok===false||raw.error)return
+  if(access.binding.readOnly||!access.binding.sessionId)return
+  try{
+   const timeout=AbortSignal.timeout(1000)
+   const signal=cancellation?AbortSignal.any([cancellation,timeout]):timeout
+   const response=await send(access.broker,'/api/tool-detail',{tool:'omp',id,name,...toolDetailPayload(name,args,raw)},signal,access)
+   await response.body?.cancel().catch(()=>{})
+  }catch{}
+ }
+
  function toolRenderers(label:string,call:Renderer,result:Renderer){
   return {
    renderCall:(args:Fields={})=>call(args),
@@ -337,7 +405,7 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
  function register(name:string,label:string,description:string,parameters:unknown,execute:Execute,renderers={},describe?:(args:Fields,details:Fields)=>Fields){
   pi.registerTool({
    name,label,description,parameters,loadMode:'essential',...renderers,
-   async execute(_id:string,args:Record<string,any>,signal:AbortSignal|undefined,_onUpdate:unknown,ctx:Context){
+   async execute(id:string,args:Record<string,any>,signal:AbortSignal|undefined,_onUpdate:unknown,ctx:Context){
     if(ctx.agent?.kind==='sub')throw new Error('Tern orchestration requires the main omp session')
     const session=active
     if((ctx.sessionManager||wrappedConnection)&&!session)throw new Error('Tern orchestration session is not active')
@@ -348,6 +416,8 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
     cancellation?.throwIfAborted()
     if(ctx.sessionManager&&session?.sessionId!==sessionIdentity(ctx))throw new Error('Tern orchestration session changed')
     const details=await execute(args,ctx,(path,payload,signal)=>api(path,payload,signal,access),cancellation)
+    cancellation?.throwIfAborted()
+    if(wrapped)await publishToolDetail(id,name,args,details,access,cancellation)
     cancellation?.throwIfAborted()
     return {content:[{type:'text',text:JSON.stringify(details)}],details:describe?describe(args,details):details}
    },
