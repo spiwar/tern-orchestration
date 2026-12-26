@@ -53,18 +53,27 @@ local function ensure_mcp_registered(cx)
 			TERN_ORCH_BROKER = "${TERN_ORCH_BROKER}",
 			TERN_ORCH_CONNECTION = "${TERN_ORCH_CONNECTION}",
 			TERN_ORCH_VISUAL_HINT = "${TERN_ORCH_VISUAL_HINT}",
+			TERN_ORCH_VISUALS = "${TERN_ORCH_VISUALS}",
+			TERN_EMOJI_PACK = "${TERN_EMOJI_PACK}",
+			COPILOT_CUSTOM_INSTRUCTIONS_DIRS = "${COPILOT_CUSTOM_INSTRUCTIONS_DIRS}",
 		},
 	}
 	local index = #list + 1
 	for i, current in ipairs(list) do
 		if type(current) == "table" and current.name == entry.name then
 			local args, env = current.args, current.env
+			local env_matches = type(env) == "table"
+			if env_matches then
+				for key, value in pairs(entry.env) do
+					if env[key] ~= value then
+						env_matches = false
+						break
+					end
+				end
+			end
 			if current.enabled == true and current.transport == entry.transport and current.command == bun_exe
 				and type(args) == "table" and #args == 3 and args[1] == "run" and args[2] == cli_path and args[3] == "mcp"
-				and type(env) == "table" and env.TERN_PANE == entry.env.TERN_PANE
-				and env.TERN_WINDOW_KEY == entry.env.TERN_WINDOW_KEY and env.TERN_ORCH_BROKER == entry.env.TERN_ORCH_BROKER
-				and env.TERN_ORCH_CONNECTION == entry.env.TERN_ORCH_CONNECTION
-				and env.TERN_ORCH_VISUAL_HINT == entry.env.TERN_ORCH_VISUAL_HINT then
+				and env_matches then
 				return
 			end
 			index = i

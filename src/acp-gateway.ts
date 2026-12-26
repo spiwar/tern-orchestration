@@ -34,7 +34,7 @@ export interface PendingAcpRequest{
  sessionId?:string
  cancelled?:boolean
  settle?:(response:AcpMessage)=>void
- optional?:{original:AcpMessage;originalFrame?:AcpFrame;retryWhen:(error:any)=>boolean;retried?:boolean}
+ optional?:{original:AcpMessage;originalFrame?:AcpFrame;retryWhen:(error:any)=>boolean;retryMessage?:(error:any,original:AcpMessage,originalFrame?:AcpFrame)=>AcpMessage|AcpFrame|undefined;retried?:boolean}
 }
 
 export class AcpRequestRouter{
@@ -188,7 +188,7 @@ export class AcpStateFacts{
  snapshot(){return structuredClone({capabilities:this.capabilities,lineage:this.lineage,sessions:Object.fromEntries(this.sessions)})}
 }
 
-export interface AcpOptionalTransform{optional:true;message:AcpMessage;retryWhen?:(error:any)=>boolean}
+export interface AcpOptionalTransform{optional:true;message:AcpMessage;retryWhen?:(error:any)=>boolean;retryMessage?:(error:any,original:AcpMessage,originalFrame?:AcpFrame)=>AcpMessage|AcpFrame|undefined}
 export type AcpHookResult=AcpMessage|null|false|undefined|void
 export interface AcpMiddlewareContext{
  facts:AcpStateFacts
@@ -213,7 +213,7 @@ export interface AcpMiddleware{
 }
 type MessageHook='onAgentRequest'|'onAgentResponse'|'onAgentNotification'|'onCancel'
 
-export const optionalTransform=(message:AcpMessage,retryWhen?:(error:any)=>boolean):AcpOptionalTransform=>({optional:true,message,retryWhen})
+export const optionalTransform=(message:AcpMessage,retryWhen?:(error:any)=>boolean,retryMessage?:(error:any,original:AcpMessage,originalFrame?:AcpFrame)=>AcpMessage|AcpFrame|undefined):AcpOptionalTransform=>({optional:true,message,retryWhen,retryMessage})
 const rejectedTransform=(error:any)=>error?.code===-32601||error?.code===-32602
 
 export class AcpGateway{
@@ -327,7 +327,7 @@ export class AcpGateway{
  private applyClientHook(next:AcpHookResult|AcpOptionalTransform,current:AcpMessage,message:AcpMessage,frame:AcpFrame,optional:PendingAcpRequest['optional']){
   if(next===null||next===false)return {drop:true as const,current,optional}
   if(isObject(next)&&next.optional===true&&isObject(next.message)){
-   optional??={original:current,originalFrame:current===message?frame:undefined,retryWhen:next.retryWhen??rejectedTransform}
+   optional??={original:current,originalFrame:current===message?frame:undefined,retryWhen:next.retryWhen??rejectedTransform,retryMessage:next.retryMessage}
    current=next.message
   }else if(isObject(next))current=next
   return {drop:false as const,current,optional}
@@ -407,9 +407,17 @@ export class AcpGateway{
   if(message.error&&optional&&!optional.retried&&!entry.cancelled&&message.error.code!==-32800
    &&!turnMethods.has(entry.method)&&!turnMethods.has(optional.original.method)&&optional.retryWhen(message.error)){
    optional.retried=true
-   Object.assign(entry,{method:optional.original.method,message:optional.original,sessionId:sessionOf(optional.original.params)})
-   this.facts.observeRequest(optional.original)
-   this.out.toAgent(optional.originalFrame??optional.original)
+   const fallback=optional.retryMessage?.(message.error,optional.original,optional.originalFrame)
+   let next=optional.original,nextFrame=optional.originalFrame
+   if(isObject(fallback)){next=fallback;nextFrame=undefined}
+   else if(fallback!==undefined){
+    nextFrame=fallback
+    const parsed=parse(fallback)
+    if(parsed)next=parsed
+   }
+   Object.assign(entry,{method:next.method,message:next,sessionId:sessionOf(next.params)})
+   this.facts.observeRequest(next)
+   this.out.toAgent(nextFrame??next)
    return Promise.resolve()
   }
   this.router.complete('toAgent',message.id)

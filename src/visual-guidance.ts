@@ -1,4 +1,4 @@
-import {existsSync,readFileSync} from 'node:fs'
+import {existsSync,readFileSync,statSync} from 'node:fs'
 import {delimiter,join,resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {providerProfile} from './provider-profiles'
@@ -7,12 +7,22 @@ import {emojiGuidance,loadEmojiPack} from './emoji-pack'
 const root=fileURLToPath(new URL('../',import.meta.url))
 const copilotRoot=join(root,'skill','visuals')
 const instructionFile=join(copilotRoot,'.github','instructions','tern.instructions.md')
-let cachedGuidance:string|undefined
+let cachedGuidance:{text:string;mtimeMs:number;size:number}|undefined
 
 function visualInstructions(){
- if(cachedGuidance===undefined)try{cachedGuidance=readFileSync(instructionFile,'utf8').replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/,'').trim()}
- catch{cachedGuidance=''}
- return cachedGuidance
+ let stat:{mtimeMs:number;size:number}|undefined
+ try{const info=statSync(instructionFile);stat={mtimeMs:info.mtimeMs,size:info.size}}catch{}
+ if(cachedGuidance&&cachedGuidance.mtimeMs===(stat?.mtimeMs??-1)&&cachedGuidance.size===(stat?.size??-1))return cachedGuidance.text
+ let text=''
+ if(stat)try{text=readFileSync(instructionFile,'utf8').replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/,'').replace(/\r\n?/g,'\n').trim()}catch{}
+ cachedGuidance={text,mtimeMs:stat?.mtimeMs??-1,size:stat?.size??-1}
+ return text
+}
+
+function stripCoordinator(text:string){
+ const lines=text.split(/\r?\n/)
+ const cut=lines.findIndex(line=>/^In ACP coordinator\b/.test(line))
+ return (cut===-1?lines:lines.slice(0,cut)).join('\n').trimEnd()
 }
 
 function hasCopilotRoot(dirs:string){
@@ -20,12 +30,22 @@ function hasCopilotRoot(dirs:string){
  return dirs.split(',').some(path=>path.trim()&&same(path.trim(),copilotRoot))
 }
 
-export function visualGuidance(env:NodeJS.ProcessEnv=process.env){
- const visuals=env.TERN_ORCH_VISUALS==='0'?'':visualInstructions()
+function stripCopilotRoot(env:NodeJS.ProcessEnv){
+ const previous=env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS
+ if(previous===undefined||!hasCopilotRoot(previous))return
+ const same=(a:string,b:string)=>process.platform==='win32'?resolve(a).toLowerCase()===resolve(b).toLowerCase():resolve(a)===resolve(b)
+ const kept=previous.split(',').filter(part=>part.trim()&&!same(part.trim(),copilotRoot))
+ if(kept.length)env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS=kept.join(',')
+ else delete env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS
+}
+
+export function visualGuidance(env:NodeJS.ProcessEnv=process.env,opts?:{worker?:boolean}){
+ const source=env.TERN_ORCH_VISUALS==='0'?'':visualInstructions()
+ const visuals=opts?.worker?stripCoordinator(source):source
  if(!env.TERN_EMOJI_PACK)return visuals
  const emojis=emojiGuidance(loadEmojiPack(env.TERN_EMOJI_PACK))
  if(!emojis)return visuals
- if(!visuals||env.TERN_ORCH_VISUAL_HINT==='1'&&hasCopilotRoot(env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS??''))return emojis
+ if(!visuals||!opts?.worker&&env.TERN_ORCH_VISUAL_HINT==='1'&&hasCopilotRoot(env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS??''))return emojis
  return visuals+'\n\n'+emojis
 }
 
@@ -40,10 +60,13 @@ export function configureVisuals(env:NodeJS.ProcessEnv,source:string|undefined,s
  const agent=source?.toLowerCase()
  if(!agent||agent==='omp')return
  env.TERN_ORCH_VISUAL_HINT='0'
+ const copilot=agent==='copilot'
+ const instructions=copilot?visualInstructions():''
+ if(copilot&&(env.TERN_ORCH_VISUALS==='0'||!instructions))stripCopilotRoot(env)
  if(!gatewayEnabled(env,agent))return
- if(agent==='copilot'){
+ if(copilot){
   if(env.TERN_EMOJI_PACK&&loadEmojiPack(env.TERN_EMOJI_PACK))env.TERN_ORCH_VISUAL_HINT='1'
-  if(env.TERN_ORCH_VISUALS==='0'||!visualInstructions())return
+  if(env.TERN_ORCH_VISUALS==='0'||!instructions)return
   const previous=env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS??''
   if(!copilotRoot.includes(',')&&!hasCopilotRoot(previous))
    env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS=previous?`${previous},${copilotRoot}`:copilotRoot
@@ -71,9 +94,14 @@ export function configureVisuals(env:NodeJS.ProcessEnv,source:string|undefined,s
  env[pathKey]=dir+delimiter+path
 }
 
+const nonAdapterFlags:Record<string,true>={'--login':true,'--version':true,'-v':true,'-V':true,'--help':true,'-h':true,'--cli':true}
+const nonAdapterCommands:Record<string,true>={login:true,logout:true,auth:true,cli:true,version:true,help:true,mcp:true,config:true,doctor:true,status:true,update:true,install:true,uninstall:true,'setup-token':true,exec:true,e:true,'app-server':true,apply:true,review:true,cloud:true,sandbox:true,debug:true,features:true,init:true,completion:true,completions:true}
+
 export function isVisualAdapter(agent:string,args:readonly string[]){
- if(agent==='agy')return args[0]==='acp'&&!args.includes('--login')
+ const extra=args.slice(1)
+ if(extra.some((arg,index)=>Object.hasOwn(nonAdapterFlags,arg.toLowerCase())||index===0&&Object.hasOwn(nonAdapterCommands,arg.toLowerCase())))return false
+ if(agent==='agy')return args[0]==='acp'
  const script=args[0]?.replaceAll('\\','/')
  const pkg=agent==='codex'?'codex-acp':agent==='claude'?'claude-agent-acp':undefined
- return !!pkg&&!!script?.endsWith(`/@agentclientprotocol/${pkg}/dist/index.js`)&&args.length===1
+ return !!pkg&&!!script?.endsWith(`/@agentclientprotocol/${pkg}/dist/index.js`)
 }

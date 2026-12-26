@@ -7,7 +7,8 @@ import {fileURLToPath} from 'node:url'
 import {AcpClient} from '../src/acp-client'
 import {AcpGateway,type AcpFrame,type AcpMessage,type AcpMiddleware} from '../src/acp-gateway'
 import {copilotModeMiddleware,runCopilotAcpBridge,transformCopilotNotification,transformCopilotResponse,translateCopilotModeRequest} from '../src/copilot-acp-bridge'
-import {visualMiddleware} from '../src/visual-bridge'
+import {mcpMiddleware,visualMiddleware} from '../src/visual-bridge'
+import {visualGuidance} from '../src/visual-guidance'
 
 const agent='https://agentclientprotocol.com/protocol/session-modes#agent'
 const plan='https://agentclientprotocol.com/protocol/session-modes#plan'
@@ -249,6 +250,75 @@ test('composed visualMiddleware + copilotModeMiddleware handles systemPrompt ret
  await h.fromAgent({id:2,result:{...config('on')}})
  expect(h.client[2].result.modes.currentModeId).toBe('copilot:full-access')
  expect(h.client[2].result.modes.availableModes.map((m:{id:string})=>m.id)).toEqual(['copilot:ask','copilot:auto','copilot:full-access'])
+})
+
+test('Copilot directory instructions take precedence and emoji guidance goes through MCP when configured',async()=>{
+ const pack=makeTempDir();writeFileSync(join(pack,'win.png'),'')
+ const directory=join(process.cwd(),'skill','visuals')
+ const relay={TERN_ORCH_MCP_URL:'http://127.0.0.1:4111/mcp/tab',TERN_ORCH_MCP_TOKEN:'tab-token'}
+ const stdio={name:'tern-orchestration',command:'bun',args:['run','cli.ts','mcp'],env:[]}
+ const other={name:'other',command:'custom',args:[],env:[]}
+ const start=async(env:NodeJS.ProcessEnv,capabilities:object)=>{
+  const h=gatewayHarness([mcpMiddleware('copilot',env),visualMiddleware('copilot',()=>visualGuidance(env),{env})])
+  await h.fromClient({id:0,method:'initialize',params:{protocolVersion:1}})
+  await h.fromAgent({id:0,result:{agentCapabilities:capabilities}})
+  return h
+ }
+ const standard={sessionCapabilities:{systemPrompt:{}},mcpCapabilities:{http:true}}
+ const emojiEnv={...relay,COPILOT_CUSTOM_INSTRUCTIONS_DIRS:directory,TERN_ORCH_VISUALS:'1',TERN_EMOJI_PACK:pack,TERN_ORCH_VISUAL_HINT:'0'}
+ const http=await start(emojiEnv,standard)
+ await http.fromClient({id:1,method:'session/new',params:{cwd:'.',mcpServers:[stdio,other]}})
+ const opened=http.agent.at(-1)!
+ expect(opened.params.systemPrompt).toBeUndefined()
+ expect(opened.params.mcpServers).toEqual([
+  {type:'http',name:'tern-orchestration',url:relay.TERN_ORCH_MCP_URL,headers:[
+   {name:'Authorization',value:'Bearer tab-token'},{name:'x-tern-visual-hint',value:'1'}]},
+  other,
+ ])
+ const nonHttp=await start(emojiEnv,{sessionCapabilities:{systemPrompt:{}}})
+ await nonHttp.fromClient({id:1,method:'session/new',params:{cwd:'.',mcpServers:[stdio]}})
+ const nonHttpOpened=nonHttp.agent.at(-1)!
+ expect(nonHttpOpened.params.systemPrompt).toBeUndefined()
+ expect(nonHttpOpened.params.mcpServers[0].env).toEqual([{name:'TERN_ORCH_VISUAL_HINT',value:'1'}])
+ const noEmojiEnv={...relay,COPILOT_CUSTOM_INSTRUCTIONS_DIRS:directory,TERN_ORCH_VISUALS:'1',TERN_ORCH_VISUAL_HINT:'0'}
+ const noEmoji=await start(noEmojiEnv,standard)
+ await noEmoji.fromClient({id:1,method:'session/new',params:{cwd:'.',mcpServers:[stdio]}})
+ const noEmojiOpened=noEmoji.agent.at(-1)!
+ expect(noEmojiOpened.params.systemPrompt).toBeUndefined()
+ expect(noEmojiOpened.params.mcpServers[0].headers).toEqual([{name:'Authorization',value:'Bearer tab-token'}])
+ const fallback=await start(emojiEnv,{sessionCapabilities:{systemPrompt:{}}})
+ await fallback.fromClient({id:1,method:'session/new',params:{cwd:'.',mcpServers:[]}})
+ const fallbackText=fallback.agent.at(-1)!.params.systemPrompt.content.map((block:any)=>block.text).join('\n')
+ expect(fallbackText).toContain(':win:')
+ expect(fallbackText).not.toContain('var(--accent)')
+})
+
+test('Copilot emoji guidance uses MCP when configured and falls back to prompt without it',async()=>{
+ const pack=makeTempDir();writeFileSync(join(pack,'wave.png'),'')
+ const relay={TERN_ORCH_MCP_URL:'http://127.0.0.1:4111/mcp/tab',TERN_ORCH_MCP_TOKEN:'tab-token'}
+ const stdio={name:'tern-orchestration',command:'bun',args:['run','cli.ts','mcp'],env:[]}
+ const standard={sessionCapabilities:{systemPrompt:{}},mcpCapabilities:{http:true}}
+ const env={...relay,TERN_ORCH_VISUALS:'0',TERN_EMOJI_PACK:pack,TERN_ORCH_CONNECTION:'conn',TERN_ORCH_VISUAL_HINT:'0'}
+ const h=gatewayHarness([mcpMiddleware('copilot',env),visualMiddleware('copilot',()=>visualGuidance({...env,TERN_ORCH_VISUALS:'0'}),{env})])
+ await h.fromClient({id:0,method:'initialize',params:{protocolVersion:1}})
+ await h.fromAgent({id:0,result:{agentCapabilities:standard}})
+ await h.fromClient({id:1,method:'session/new',params:{cwd:'.',mcpServers:[stdio]}})
+ const opened=h.agent.at(-1)!
+ expect(opened.params.systemPrompt).toBeUndefined()
+ expect(opened.params.mcpServers[0].headers).toEqual([{name:'Authorization',value:'Bearer tab-token'},{name:'x-tern-visual-hint',value:'1'}])
+ const plain=gatewayHarness([visualMiddleware('copilot',()=>visualGuidance({...env,TERN_ORCH_VISUALS:'0'}),{env})])
+ await plain.fromClient({id:0,method:'initialize',params:{protocolVersion:1}})
+ await plain.fromAgent({id:0,result:{agentCapabilities:{sessionCapabilities:{systemPrompt:{}}}}})
+ await plain.fromClient({id:1,method:'session/new',params:{cwd:'.',mcpServers:[]}})
+ expect(plain.agent.at(-1)!.params.systemPrompt.content.map((block:any)=>block.text).join('\n')).toContain(':wave:')
+ const dedupEnv={...relay,TERN_ORCH_VISUALS:'1',TERN_ORCH_VISUAL_HINT:'1'}
+ const dedup=gatewayHarness([mcpMiddleware('copilot',dedupEnv),visualMiddleware('copilot',()=>'Visual sample',{env:dedupEnv})])
+ await dedup.fromClient({id:0,method:'initialize',params:{protocolVersion:1}})
+ await dedup.fromAgent({id:0,result:{agentCapabilities:standard}})
+ await dedup.fromClient({id:1,method:'session/new',params:{cwd:'.',mcpServers:[stdio]}})
+ const dedupOpened=dedup.agent.at(-1)!
+ expect(dedupOpened.params.systemPrompt.content.at(-1).text).toBe('Visual sample')
+ expect(dedupOpened.params.mcpServers[0].headers).toEqual([{name:'Authorization',value:'Bearer tab-token'},{name:'x-tern-visual-hint',value:'0'}])
 })
 
 test('single-process visual+copilot gateway sets TERN_ORCH_COPILOT_BRIDGED and prevents double-bridging',async()=>{

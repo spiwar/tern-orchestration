@@ -149,16 +149,15 @@ export interface CopilotBridgeOptions extends AcpGatewayRunOptions{
 
 export async function runCopilotAcpBridge(command:string[],opts:CopilotBridgeOptions={}){
  const env:NodeJS.ProcessEnv={...process.env,...opts.env,TERN_ORCH_COPILOT_BRIDGED:'1'}
- const viaMcp=env.TERN_ORCH_VISUAL_HINT==='1'&&env.TERN_EMOJI_PACK
- let guidance=''
- if(!viaMcp){
-  if(opts.visuals!==false&&env.TERN_ORCH_VISUALS!=='0')guidance=opts.visualGuidance??visualGuidance(env)
-  else if(env.TERN_ORCH_CONNECTION&&env.TERN_EMOJI_PACK)guidance=visualGuidance({...env,TERN_ORCH_VISUALS:'0'})
+ const guidance=()=>{
+  if(opts.visuals!==false&&env.TERN_ORCH_VISUALS!=='0')return opts.visualGuidance??visualGuidance(env)
+  if(env.TERN_ORCH_CONNECTION&&env.TERN_EMOJI_PACK)return visualGuidance({...env,TERN_ORCH_VISUALS:'0'})
+  return ''
  }
  const persistence=modePersistenceMiddleware('copilot',{env})
  const middleware:AcpMiddleware[]=[
   mcpMiddleware('copilot',env),
-  ...(guidance?[visualMiddleware('copilot',guidance)]:[]),
+  visualMiddleware('copilot',guidance,{env}),
   mediaAttachmentMiddleware(env.TERN_ORCH_JOB_SINK),
   orchMcpAutoApproveMiddleware('copilot',{enabled:env.TERN_ORCH_AUTO_APPROVE_MCP!=='0'}),
   persistence,

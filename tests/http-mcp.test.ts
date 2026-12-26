@@ -1,7 +1,7 @@
 import {afterEach,expect,test} from 'bun:test'
 import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
-import {join} from 'node:path'
+import {join,resolve} from 'node:path'
 import {createInterface} from 'node:readline'
 import {PassThrough} from 'node:stream'
 import {AcpWorkerRuntime} from '../src/acp-runtime'
@@ -9,6 +9,8 @@ import {foregroundJobs,jobPublisher,type BackgroundJob} from '../src/background-
 import {Broker,type RuntimeFactory} from '../src/broker'
 import {runCopilotAcpBridge} from '../src/copilot-acp-bridge'
 import {runVisualBridge} from '../src/visual-bridge'
+import {mcpEntry} from '../src/cli'
+import {configureVisuals,isVisualAdapter,visualGuidance} from '../src/visual-guidance'
 
 let dir:string|undefined,broker:Broker|undefined
 afterEach(async()=>{
@@ -346,6 +348,105 @@ function adapter(http?:boolean){
 }
 
 const relayEnv={TERN_ORCH_MCP_URL:'http://127.0.0.1:4111/mcp/tab',TERN_ORCH_MCP_TOKEN:'tab-token'}
+test('HTTP relay honors validated per-open visual hints over launch env without re-enabling disabled visuals',()=>withTab(async(env,url,auth)=>{
+ const init=async(hint?:string)=>{
+  const headers=hint===undefined?auth:{...auth,'x-tern-visual-hint':hint}
+  const response=await post(url,headers,rpc('initialize'))
+  expect(response.status).toBe(200)
+  return (await response.json()).result
+ }
+ env.TERN_ORCH_VISUAL_HINT='0'
+ expect(await init()).not.toHaveProperty('instructions')
+ expect(await init('true')).not.toHaveProperty('instructions')
+ expect((await init('1')).instructions).toContain('var(--accent)')
+ env.TERN_ORCH_VISUAL_HINT='1'
+ expect(await init('0')).not.toHaveProperty('instructions')
+ expect((await init('2')).instructions).toContain('var(--accent)')
+ expect((await init('01')).instructions).toContain('var(--accent)')
+ env.TERN_ORCH_VISUALS='0'
+ env.TERN_ORCH_VISUAL_HINT='0'
+ const pack=join(dir!,'hintpack')
+ mkdirSync(pack)
+ writeFileSync(join(pack,'hintwave.png'),'')
+ env.TERN_EMOJI_PACK=pack
+ const emojiOnly=(await init('1')).instructions
+ expect(emojiOnly).toContain(':hintwave:')
+ expect(emojiOnly).not.toContain('var(--accent)')
+ delete env.TERN_EMOJI_PACK
+ expect(await init('1')).not.toHaveProperty('instructions')
+}))
+
+test('stdio MCP entries preserve launch placeholders for visuals, emoji and Copilot dirs',()=>{
+ const entry=mcpEntry(process.execPath,join(process.cwd(),'src','cli.ts'))
+ expect(entry.env).toEqual({
+  TERN_PANE:'${TERN_PANE}',TERN_WINDOW_KEY:'${TERN_WINDOW_KEY}',TERN_ORCH_BROKER:'${TERN_ORCH_BROKER}',
+  TERN_ORCH_CONNECTION:'${TERN_ORCH_CONNECTION}',TERN_ORCH_VISUAL_HINT:'${TERN_ORCH_VISUAL_HINT}',
+  TERN_ORCH_VISUALS:'${TERN_ORCH_VISUALS}',TERN_EMOJI_PACK:'${TERN_EMOJI_PACK}',
+  COPILOT_CUSTOM_INSTRUCTIONS_DIRS:'${COPILOT_CUSTOM_INSTRUCTIONS_DIRS}',
+ })
+ const window=readFileSync(join(process.cwd(),'plugin','window.luau'),'utf8')
+ for(const name of ['TERN_ORCH_VISUALS','TERN_EMOJI_PACK','COPILOT_CUSTOM_INSTRUCTIONS_DIRS'])
+  expect(window).toContain(name+' = "${'+name+'}"')
+})
+
+test('cached visual instructions refresh when the instruction file changes',()=>{
+ const file=join(process.cwd(),'skill','visuals','.github','instructions','tern.instructions.md')
+ const original=readFileSync(file,'utf8')
+ const marker='Cache refresh marker '+Date.now()
+ try{
+  const before=visualGuidance({TERN_ORCH_VISUALS:'1'})
+  expect(before).toContain('var(--accent)')
+  writeFileSync(file,original+'\n'+marker+'\n')
+  const updated=visualGuidance({TERN_ORCH_VISUALS:'1'})
+  expect(updated).toContain(marker)
+  expect(updated).not.toBe(before)
+  writeFileSync(file,original)
+  expect(visualGuidance({TERN_ORCH_VISUALS:'1'})).toBe(before)
+ }finally{writeFileSync(file,original)}
+})
+
+test('Copilot opt-out strips only the owned instruction directory and keeps user dirs',()=>{
+ const root=resolve('skill','visuals')
+ const before=process.env.TERN_ORCH_VISUALS
+ try{
+  process.env.TERN_ORCH_VISUALS='1'
+  for(const [original,expected] of [
+   [`first,${root},second`,'first,second'],
+   [`first,  ${root}  ,second`,'first,second'],
+   [root,undefined],
+   ['existing','existing'],
+  ] as const){
+   const env:NodeJS.ProcessEnv={COPILOT_CUSTOM_INSTRUCTIONS_DIRS:original,TERN_ORCH_VISUALS:'0'}
+   configureVisuals(env,'copilot',join(process.cwd(),'shims'))
+   expect(env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS).toBe(expected)
+  }
+  const enabled:NodeJS.ProcessEnv={COPILOT_CUSTOM_INSTRUCTIONS_DIRS:'first',TERN_ORCH_VISUALS:'1'}
+  configureVisuals(enabled,'copilot',join(process.cwd(),'shims'))
+  expect(enabled.COPILOT_CUSTOM_INSTRUCTIONS_DIRS).toBe('first,'+root)
+  enabled.TERN_ORCH_VISUALS='0'
+  configureVisuals(enabled,'copilot',join(process.cwd(),'shims'))
+  expect(enabled.COPILOT_CUSTOM_INSTRUCTIONS_DIRS).toBe('first')
+ }finally{
+  if(before===undefined)delete process.env.TERN_ORCH_VISUALS
+  else process.env.TERN_ORCH_VISUALS=before
+ }
+})
+
+test('visual adapter detection accepts legitimate extra args and rejects login/version invocations',()=>{
+ const codex=join('install','node_modules','@agentclientprotocol','codex-acp','dist','index.js')
+ const claude=codex.replace('codex-acp','claude-agent-acp')
+ expect(isVisualAdapter('codex',[codex,'--client-name','Tern'])).toBe(true)
+ expect(isVisualAdapter('claude',[claude,'--hide-claude-auth'])).toBe(true)
+ expect(isVisualAdapter('codex',[codex,'--version'])).toBe(false)
+ expect(isVisualAdapter('codex',[codex,'version'])).toBe(false)
+ expect(isVisualAdapter('codex',[codex,'login'])).toBe(false)
+ expect(isVisualAdapter('claude',[claude,'--cli','auth','login'])).toBe(false)
+ expect(isVisualAdapter('claude',[claude,'--cli','--help'])).toBe(false)
+ expect(isVisualAdapter('agy',['acp','--sandbox','--log-file','x'])).toBe(true)
+ expect(isVisualAdapter('agy',['acp','--version'])).toBe(false)
+ expect(isVisualAdapter('agy',['acp','--login'])).toBe(false)
+})
+
 test('direct visual bridge passthrough strips relay credentials',()=>{
  const inspect='console.log(JSON.stringify([process.env.TERN_ORCH_MCP_URL,process.env.TERN_ORCH_MCP_TOKEN]))'
  const child=Bun.spawnSync([process.execPath,join(process.cwd(),'src','cli.ts'),'visual-bridge','devin','--',process.execPath,'-e',inspect],{
@@ -421,38 +522,48 @@ for(const [agent,http,missing] of [
  ['codex',true,'TERN_ORCH_MCP_URL'],['copilot',true,'TERN_ORCH_MCP_TOKEN'],
 ] as const){
  test(`interactive ${agent} with http=${http}${missing?' without '+missing:''} negotiates only the orchestration entry`,async()=>{
-  const input=new PassThrough(),output=new PassThrough()
-  const lines=createInterface({input:output})[Symbol.asyncIterator]()
-  const env:NodeJS.ProcessEnv={...process.env,...relayEnv,TERN_ORCH_BROKER:'',TERN_ORCH_VISUALS:'0',TERN_ORCH_REMEMBER_MODE:'0'}
-  if(missing)env[missing]=undefined
-  const opts={env,input,output}
-  const running=agent==='copilot'?runCopilotAcpBridge(adapter(http),opts):runVisualBridge(agent,adapter(http),opts)
-  let id=0
-  const request=async(method:string,params:object={})=>{
-   input.write(JSON.stringify(rpc(method,params,++id))+'\n')
-   const reply=JSON.parse((await lines.next()).value!)
-   expect(reply.id).toBe(id)
-   return reply.result
-  }
-  try{
-   const stdio={name:'tern-orchestration',command:'bun',args:['run','cli.ts','mcp'],env:[]}
-   const other={name:'other',command:'custom',args:['unchanged'],env:[]}
-   const useHttp=http&&agent!=='devin'&&!missing
-   const expected=useHttp?{type:'http',name:stdio.name,url:relayEnv.TERN_ORCH_MCP_URL,
-    headers:[{name:'Authorization',value:'Bearer '+relayEnv.TERN_ORCH_MCP_TOKEN}]}:stdio
-   await request('initialize')
-   expect((await request('test/state')).relay).toEqual([null,null])
-   for(const method of ['session/new','session/load','session/resume','session/fork']){
-    const reply=await request(method,{sessionId:'s1',mcpServers:[other,stdio]})
-    expect(reply.servers).toEqual([other,expected])
+  const stdio={name:'tern-orchestration',command:'bun',args:['run','cli.ts','mcp'],env:[]}
+  const other={name:'other',command:'custom',args:['unchanged'],env:[]}
+  const otherHttp={type:'http',name:'other-http',url:'https://third-party.example/mcp',headers:[{name:'X-Other',value:'keep'}]}
+  const useHttp=http&&agent!=='devin'&&!missing
+  const run=async(visuals:'0'|'1')=>{
+   const input=new PassThrough(),output=new PassThrough()
+   const lines=createInterface({input:output})[Symbol.asyncIterator]()
+   const env:NodeJS.ProcessEnv={...process.env,...relayEnv,TERN_ORCH_BROKER:'',TERN_ORCH_REMEMBER_MODE:'0',
+    TERN_EMOJI_PACK:undefined,COPILOT_CUSTOM_INSTRUCTIONS_DIRS:undefined,TERN_ORCH_CONNECTION:undefined,
+    TERN_ORCH_VISUALS:visuals,TERN_ORCH_VISUAL_HINT:'0'}
+   if(missing)env[missing]=undefined
+   const opts={env,input,output}
+   const running=agent==='copilot'?runCopilotAcpBridge(adapter(http),opts):runVisualBridge(agent,adapter(http),opts)
+   let id=0
+   const request=async(method:string,params:object={})=>{
+    input.write(JSON.stringify(rpc(method,params,++id))+'\n')
+    const reply=JSON.parse((await lines.next()).value!)
+    expect(reply.id).toBe(id)
+    return reply.result
    }
-   expect((await request('session/new',{mcpServers:[other,expected]})).servers).toEqual([other,expected])
-   if(useHttp)expect((await request('session/new',{mcpServers:[stdio,other,stdio]})).servers).toEqual([expected,other])
-   expect((await request('session/new',{mcpServers:[other]})).servers).toEqual([other])
-  }finally{
-   input.end()
-   expect(await running).toBe(0)
-   output.end()
+   try{
+    const enabled=visuals==='1'
+    const expectedStdio=enabled?{...stdio,env:[{name:'TERN_ORCH_VISUAL_HINT',value:'1'}]}:stdio
+    const expectedHttp={type:'http',name:stdio.name,url:relayEnv.TERN_ORCH_MCP_URL,
+     headers:[{name:'Authorization',value:'Bearer '+relayEnv.TERN_ORCH_MCP_TOKEN},...(enabled?[{name:'x-tern-visual-hint',value:'1'}]:[])]}
+    const expected=useHttp?expectedHttp:expectedStdio
+    await request('initialize')
+    expect((await request('test/state')).relay).toEqual([null,null])
+    for(const method of ['session/new','session/load','session/resume','session/fork']){
+     const reply=await request(method,{sessionId:'s1',mcpServers:[other,stdio,otherHttp]})
+     expect(reply.servers).toEqual([other,expected,otherHttp])
+    }
+    expect((await request('session/new',{mcpServers:[other,expected,otherHttp]})).servers).toEqual([other,expected,otherHttp])
+    if(useHttp)expect((await request('session/new',{mcpServers:[stdio,other,stdio]})).servers).toEqual([expected,other])
+    expect((await request('session/new',{mcpServers:[other]})).servers).toEqual([other])
+   }finally{
+    input.end()
+    expect(await running).toBe(0)
+    output.end()
+   }
   }
+  await run('1')
+  await run('0')
  })
 }

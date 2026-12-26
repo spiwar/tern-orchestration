@@ -8,15 +8,19 @@ const hint='Visual sample: use var(--accent)'
 const call=(method:string,params:object={},id:string|number=2)=>JSON.stringify({jsonrpc:'2.0',method,id,params})
 const standard={sessionCapabilities:{systemPrompt:{}}}
 const agy={_meta:{antigravity:{systemPrompt:{append:true}}}}
-function start(agent='codex',capabilities:object=standard){
+function start(agent='codex',capabilities:object=standard,env:NodeJS.ProcessEnv=process.env){
  const sent:string[]=[],received:string[]=[]
- const bridge=new VisualRelay(agent,hint,s=>sent.push(s),s=>received.push(s))
+ const bridge=new VisualRelay(agent,hint,s=>sent.push(s),s=>received.push(s),env)
  bridge.fromClient(call('initialize',{},0))
  bridge.fromAgent(JSON.stringify({id:0,result:{agentCapabilities:capabilities}}))
  sent.length=received.length=0
  const params=(method:string,input:object={})=>{bridge.fromClient(call(method,input));return JSON.parse(sent.at(-1)!).params}
  return {bridge,sent,received,params}
 }
+const relayEnv:NodeJS.ProcessEnv={TERN_ORCH_MCP_URL:'http://127.0.0.1:4111/mcp/tab',TERN_ORCH_MCP_TOKEN:'tab-token'}
+const httpStandard={...standard,mcpCapabilities:{http:true}}
+const stdioServer={name:'tern-orchestration',command:'bun',args:['run','cli.ts','mcp'],env:[]}
+const authHeader={name:'Authorization',value:'Bearer tab-token'}
 
 test.each(['codex','claude','custom'])('%s appends once on every supported open, never in a user turn',agent=>{
  const {params,bridge,sent}=start(agent)
@@ -49,11 +53,17 @@ test('Antigravity injects lazy MCP tool guidance on both negotiated routes only 
  contract(standardNext.systemPrompt.content.map((block:{text:string})=>block.text).join('\n'))
  expect(standardBridge.params('session/load',standardNext)).toEqual(standardNext)
  expect(standardBridge.params('session/resume',standardNext)).toEqual(standardNext)
+ expect(standardBridge.params('session/fork',standardNext)).toEqual(standardNext)
  const {params,bridge,sent}=start('agy',agy)
  const first=params('session/new',{mcpServers:servers})
  contract(first._meta.antigravity.systemPrompt.append)
  expect(params('session/fork',first)).toEqual(first)
- expect(params('session/load',first)).toEqual(first)
+ const loaded=params('session/load',first)
+ expect(loaded._meta).toEqual(first._meta)
+ expect(loaded.mcpServers).toEqual([{...servers[0],headers:[{name:'x-tern-visual-hint',value:'1'}]}])
+ const resumed=params('session/resume',{sessionId:'r',mcpServers:servers})
+ expect(resumed._meta).toBeUndefined()
+ expect(resumed.mcpServers[0].headers).toEqual([{name:'x-tern-visual-hint',value:'1'}])
  bridge.fromClient(call('session/new',first))
  expect(JSON.parse(sent.at(-1)!).params).toEqual(first)
 })
@@ -113,7 +123,143 @@ test('retry only a rejected optional prompt, preserving request IDs and unrelate
  expect(received).toEqual([reverse,failure]);expect(sent.slice(2)).toEqual([a])
  bridge.fromAgent(invalid)
  expect(received.at(-1)).toBe(invalid)
- bridge.fromClient(b);expect(sent.at(-1)).toBe(b)
+ bridge.fromClient(b)
+ expect(JSON.parse(sent.at(-1)!).params.systemPrompt.content.at(-1).text).toBe(hint)
+ const c=call('session/new',{cwd:'c'},'three')
+ bridge.fromClient(c);expect(sent.at(-1)).toBe(c)
+})
+
+test('retries only explicit system prompt injection rejections',()=>{
+ const {bridge,sent,received}=start('codex',httpStandard,{...relayEnv,TERN_ORCH_VISUAL_HINT:'0'})
+ const unrelated=[
+  {id:2,error:{code:-32602,message:'invalid metadata'}},
+  {id:3,error:{code:-32602,message:'unsupported prompt'}},
+  {id:4,error:{code:-32601,message:'unsupported systemPrompt'}},
+  {id:5,error:{code:-32600,message:'invalid instructions'}},
+ ]
+ for(const failure of unrelated){
+  bridge.fromClient(call('session/load',{sessionId:'s',mcpServers:[stdioServer]},failure.id))
+  expect(JSON.parse(sent.at(-1)!).params.systemPrompt.content.at(-1).text).toBe(hint)
+  const before=sent.length
+  bridge.fromAgent(JSON.stringify(failure))
+  expect(received.at(-1)).toBe(JSON.stringify(failure))
+  expect(sent).toHaveLength(before)
+ }
+ bridge.fromClient(call('session/new',{mcpServers:[stdioServer]},6))
+ bridge.fromAgent(JSON.stringify({id:6,error:{code:-32602,message:'unsupported antigravity.systemPrompt append'}}))
+ const retry=JSON.parse(sent.at(-1)!)
+ expect(retry.id).toBe(6)
+ expect(retry.params.systemPrompt).toBeUndefined()
+ expect(retry.params.mcpServers[0].headers).toEqual([authHeader,{name:'x-tern-visual-hint',value:'1'}])
+})
+
+test('HTTP MCP hint deduplicates prompt delivery, falls back when capability is missing and preserves explicit overrides',()=>{
+ const dedup=start('codex',httpStandard,{...relayEnv,TERN_ORCH_VISUAL_HINT:'1'})
+ const prompt=dedup.params('session/new',{mcpServers:[stdioServer]})
+ expect(prompt.systemPrompt.content.at(-1).text).toBe(hint)
+ expect(prompt.mcpServers[0].headers).toEqual([authHeader,{name:'x-tern-visual-hint',value:'0'}])
+ const override={systemPrompt:{mode:'override',content:[{type:'text',text:'Custom'}]},mcpServers:[stdioServer]}
+ const overridden=dedup.params('session/new',override)
+ expect(overridden.systemPrompt).toEqual(override.systemPrompt)
+ expect(overridden.mcpServers[0].headers).toEqual([authHeader])
+
+ const fallback=start('codex',{mcpCapabilities:{http:true}},{...relayEnv,TERN_ORCH_VISUAL_HINT:'0'})
+ const missing=fallback.params('session/new',{mcpServers:[stdioServer]})
+ expect(missing.systemPrompt).toBeUndefined()
+ expect(missing.mcpServers[0].headers).toEqual([authHeader,{name:'x-tern-visual-hint',value:'1'}])
+
+ const alreadyOff=start('codex',httpStandard,{...relayEnv,TERN_ORCH_VISUAL_HINT:'0'})
+ expect(alreadyOff.params('session/new',{mcpServers:[stdioServer]}).mcpServers[0].headers).toEqual([authHeader])
+ const alreadyOn=start('codex',{mcpCapabilities:{http:true}},{...relayEnv,TERN_ORCH_VISUAL_HINT:'1'})
+ expect(alreadyOn.params('session/new',{mcpServers:[stdioServer]}).mcpServers[0].headers).toEqual([authHeader])
+})
+
+test('stdio MCP entries receive TERN_ORCH_VISUAL_HINT per open only when necessary',()=>{
+ const other={name:'other',command:'custom',args:['unchanged'],env:[]}
+ const dedup=start('custom',standard,{TERN_ORCH_VISUAL_HINT:'1'})
+ const prompt=dedup.params('session/new',{mcpServers:[stdioServer,other]})
+ expect(prompt.systemPrompt.content.at(-1).text).toBe(hint)
+ expect(prompt.mcpServers).toEqual([{...stdioServer,env:[{name:'TERN_ORCH_VISUAL_HINT',value:'0'}]},other])
+
+ const fallback=start('custom',{}, {TERN_ORCH_VISUAL_HINT:'0'})
+ const missing=fallback.params('session/new',{mcpServers:[{...stdioServer,env:[{name:'KEEP',value:'1'}]}]})
+ expect(missing.systemPrompt).toBeUndefined()
+ expect(missing.mcpServers[0].env).toEqual([{name:'KEEP',value:'1'},{name:'TERN_ORCH_VISUAL_HINT',value:'1'}])
+
+ const unchanged=start('codex',standard,{TERN_ORCH_VISUAL_HINT:'0'})
+ expect(unchanged.params('session/new',{mcpServers:[stdioServer]}).mcpServers[0].env).toEqual([])
+ const missingCapability=start('codex',{mcpCapabilities:{http:true}},{TERN_ORCH_VISUAL_HINT:'0'}).params('session/new',{mcpServers:[stdioServer]})
+ expect(missingCapability.systemPrompt).toBeUndefined()
+ expect(missingCapability.mcpServers[0].env).toEqual([{name:'TERN_ORCH_VISUAL_HINT',value:'1'}])
+ const inheritedFallback=start('custom',{}, {TERN_ORCH_VISUAL_HINT:'1'}).params('session/new',{mcpServers:[stdioServer]})
+ expect(inheritedFallback.systemPrompt).toBeUndefined()
+ expect(inheritedFallback.mcpServers[0].env).toEqual([{name:'TERN_ORCH_VISUAL_HINT',value:'1'}])
+})
+
+test('Antigravity antigravity route falls back through stdio MCP on resume and load without metadata',()=>{
+ const {params}=start('agy',agy,{TERN_ORCH_VISUAL_HINT:'0'})
+ for(const method of ['session/load','session/resume']){
+  const next=params(method,{sessionId:'s',mcpServers:[stdioServer]})
+  expect(next._meta).toBeUndefined()
+  expect(next.mcpServers[0].env).toEqual([{name:'TERN_ORCH_VISUAL_HINT',value:'1'}])
+ }
+ const standardNext=params('session/new',{mcpServers:[stdioServer]})
+ expect(standardNext._meta.antigravity.systemPrompt.append).toContain(hint)
+ expect(standardNext._meta.antigravity.systemPrompt.append).toContain('call_mcp_tool')
+ expect(standardNext.mcpServers[0].env).toEqual([])
+})
+
+test('rejected optional append retries with MCP fallback instead of disabling the bridge',()=>{
+ const {bridge,sent,received}=start('codex',httpStandard,{...relayEnv,TERN_ORCH_VISUAL_HINT:'0'})
+ bridge.fromClient(call('session/load',{sessionId:'s',mcpServers:[stdioServer]},2))
+ const first=JSON.parse(sent[0]!)
+ expect(first.params.systemPrompt.content.at(-1).text).toBe(hint)
+ expect(first.params.mcpServers[0].headers).toEqual([authHeader])
+ const unrelated=call('session/request_permission',{toolCall:{title:'question'}},'q')
+ bridge.fromAgent(unrelated)
+ expect(received).toEqual([unrelated])
+ bridge.fromAgent(JSON.stringify({id:2,error:{code:-32602,message:'unsupported systemPrompt content'}}))
+ const retry=JSON.parse(sent.at(-1)!)
+ expect(retry.id).toBe(2)
+ expect(retry.params.systemPrompt).toBeUndefined()
+ expect(retry.params.mcpServers[0].headers).toEqual([authHeader,{name:'x-tern-visual-hint',value:'1'}])
+ bridge.fromClient(call('session/load',{sessionId:'s',mcpServers:[stdioServer]},3))
+ const later=JSON.parse(sent.at(-1)!)
+ expect(later.params.systemPrompt).toBeUndefined()
+ expect(later.params.mcpServers[0].headers).toEqual([authHeader,{name:'x-tern-visual-hint',value:'1'}])
+ bridge.fromClient(call('session/new',{mcpServers:[stdioServer]},4))
+ const otherMethod=JSON.parse(sent.at(-1)!)
+ expect(otherMethod.params.systemPrompt.content.at(-1).text).toBe(hint)
+ expect(otherMethod.params.mcpServers[0].headers).toEqual([authHeader])
+ bridge.fromClient(call('session/prompt',{sessionId:'s',prompt:[{type:'text',text:'/compact'}]},5))
+ expect(sent.at(-1)).toBe(call('session/prompt',{sessionId:'s',prompt:[{type:'text',text:'/compact'}]},5))
+})
+
+test('rejected stdio prompt retry carries fallback env',()=>{
+ const {bridge,sent}=start('codex',standard,{TERN_ORCH_VISUAL_HINT:'0'})
+ bridge.fromClient(call('session/new',{mcpServers:[stdioServer]},2))
+ expect(JSON.parse(sent[0]!).params.mcpServers[0].env).toEqual([])
+ bridge.fromAgent(JSON.stringify({id:2,error:{code:-32602,message:'unsupported systemPrompt content'}}))
+ const retry=JSON.parse(sent.at(-1)!)
+ expect(retry.params.systemPrompt).toBeUndefined()
+ expect(retry.params.mcpServers[0].env).toEqual([{name:'TERN_ORCH_VISUAL_HINT',value:'1'}])
+})
+
+test('guidance refreshes per open and removes stale own guidance',()=>{
+ let current='Visual one'
+ const sent:string[]=[],received:string[]=[]
+ const bridge=new VisualRelay('codex',()=>current,s=>sent.push(s),s=>received.push(s))
+ bridge.fromClient(call('initialize',{},0))
+ bridge.fromAgent(JSON.stringify({id:0,result:{agentCapabilities:standard}}))
+ sent.length=0
+ const params=(method:string,input:object={})=>{bridge.fromClient(call(method,input));return JSON.parse(sent.at(-1)!).params}
+ const first=params('session/new',{systemPrompt:{mode:'append',content:[{type:'text',text:'Keep'}]}})
+ expect(first.systemPrompt.content).toEqual([{type:'text',text:'Keep'},{type:'text',text:'Visual one'}])
+ current='Visual two'
+ const second=params('session/new',first)
+ expect(second.systemPrompt.content).toEqual([{type:'text',text:'Keep'},{type:'text',text:'Visual two'}])
+ const duplicated=params('session/new',{systemPrompt:{mode:'append',content:[...second.systemPrompt.content,{type:'text',text:'Visual two'}]}})
+ expect(duplicated.systemPrompt.content).toEqual([{type:'text',text:'Keep'},{type:'text',text:'Visual two'}])
 })
 
 test('cancelling a load suppresses the optional retry',()=>{

@@ -48,7 +48,9 @@ async function relayMcp(request:Request,env:NodeJS.ProcessEnv,cwd?:()=>string|un
    'x-tern-connection':env.TERN_ORCH_CONNECTION??'',
   }
   if(env.TERN_ORCH_GENERATION!==undefined)headers['x-tern-generation']=env.TERN_ORCH_GENERATION
-  if(env.TERN_ORCH_VISUAL_HINT!==undefined)headers['x-tern-visual-hint']=env.TERN_ORCH_VISUAL_HINT
+  const perOpenHint=request.headers.get('x-tern-visual-hint')
+  const visualHint=perOpenHint==='0'||perOpenHint==='1'?perOpenHint:env.TERN_ORCH_VISUAL_HINT
+  if(visualHint!==undefined)headers['x-tern-visual-hint']=visualHint
   if(env.TERN_ORCH_VISUALS!==undefined)headers['x-tern-visuals']=env.TERN_ORCH_VISUALS
   if(env.TERN_EMOJI_PACK)headers['x-tern-emoji-pack']=encodeURIComponent(env.TERN_EMOJI_PACK)
   if(env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS)headers['x-tern-copilot-instructions-dirs']=encodeURIComponent(env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS)
