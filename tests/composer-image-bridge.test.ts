@@ -1,8 +1,9 @@
 import {afterEach,expect,test} from 'bun:test'
 import {createHash} from 'node:crypto'
-import {mkdtempSync,readFileSync,readdirSync,rmSync,writeFileSync} from 'node:fs'
+import {existsSync,mkdtempSync,readFileSync,readdirSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
+import {fileURLToPath,pathToFileURL} from 'node:url'
 import {TspProxy,apc} from '../src/tsp-proxy'
 import {MAX_BLOB_BYTES,imageBlob,parseImageDimensions,type ImageBlob} from '../src/read-image-preview'
 import {ComposerImageBridge} from '../src/composer-image-bridge'
@@ -394,7 +395,7 @@ test('cache staging is atomic and a miss publishes the original data in bounded 
  const bytes=png(640,480,100000),id=sha(bytes)
  input(transfer(bytes,'image/png',3072))
  expect(add().c[0].p.blob).toBe(id)
- for(let i=0;i<100&&!injected.length;i++)await Bun.sleep(5)
+ for(let i=0;i<100&&!injected.some(s=>s.includes('"q":"blobs"'));i++)await Bun.sleep(5)
  expect(readdirSync(dir)).toEqual([id])
  expect(readFileSync(join(dir,id)).equals(bytes)).toBe(true)
  expect(injected).toContain(apc('q',{q:'blobs',ids:[id]}))
@@ -827,4 +828,238 @@ test('native file images keep Tern #N headings, gain filename titles and real di
  expect(replacement.c[0].p).toMatchObject({blob:editedBlob.id,w:41,h:31,actions:{click:'annotate'}})
  expect(replacement.c[1].p.text).toBe('41×31')
  expect(replacement.c[2]).toEqual(nativeChip(1).c[2])
+})
+
+function previewBridge(){
+ const injected:any[]=[]
+ const bridge=new ComposerImageBridge(()=>{},ops=>injected.push(ops))
+ bridge.annotate=true
+ bridge.previewEnabled=true
+ bridge.layerAvailable=true
+ return {bridge,injected,flat:()=>injected.flat()}
+}
+
+test('legacy image chips link local files and clipboard bytes, keep titles and renumber around unlinked media',async()=>{
+ process.env.TERN_BLOB_DIR=dir=mkdtempSync(join(tmpdir(),'tern-links-'))
+ const file=join(dir,'shot.png'),bytes=png(3,4)
+ writeFileSync(file,bytes)
+ const {bridge,injected,flat}=previewBridge()
+ const img1=imageBlob(bytes,'image/png')!,img2=imageBlob(png(5,6),'image/png')!,clip=imageBlob(png(7,8),'image/png')!
+ bridge.expect(img1,{kind:'image',name:'shot.png',meta:'3×4',path:file},'image/png')
+ bridge.expect(img2,{kind:'image',name:'clip.png',meta:'5×6'},'image/png')
+ bridge.expect(clip,{kind:'video',name:'clip.mp4',meta:'5s'},'image/png')
+ const raw=[pill(0),pill(1),pill(2)],added=raw.map(n=>structuredClone(n))
+ for(const node of added)bridge.addedNode(node)
+ bridge.sync(mount(...raw),[])
+ const [first,second,video]=added
+ expect(first.p.actions).toEqual({click:'orch.image.preview'})
+ expect(second.p.actions).toEqual({click:'orch.image.preview'})
+ expect(video.p.actions).toBeUndefined()
+ expect(video.p.head).toEqual([{s:'strong',t:'clip.mp4'}])
+ expect(first.p.title).toBe('shot.png')
+ expect(second.c[1].c[1].p.title).toBe('Remove clip.png')
+ const hrefOf=(id:string,heading:string)=>flat().find(op=>op[0]==='set'&&op[1]===id&&op[2]?.head?.[0]?.t==='\uf03e '+heading)?.[2]?.head?.[0]?.href
+ const fileHref=pathToFileURL(file).href
+ await until(()=>hrefOf(first.id,'#1'))
+ expect(hrefOf(first.id,'#1')).toBe(fileHref)
+ expect(flat()).toContainEqual(['set',first.id,{head:[{s:'strong',t:'\uf03e #1',href:fileHref}],title:'shot.png'}])
+ await until(()=>hrefOf(second.id,'#2'))
+ const clipHref=hrefOf(second.id,'#2')!
+ expect(clipHref).not.toBe(fileHref)
+ expect(readFileSync(fileURLToPath(clipHref)).equals(png(5,6))).toBe(true)
+ expect(flat()).toContainEqual(['set',second.id,{head:[{s:'strong',t:'\uf03e #2',href:clipHref}],title:'clip.png'}])
+ const renumber:any[]=[]
+ bridge.sync(mount(raw[1],raw[2]),renumber)
+ expect(renumber).toContainEqual(['set',second.id,{head:[{s:'strong',t:'\uf03e #1',href:clipHref}],title:'clip.png'}])
+ expect(renumber.some(op=>op[0]==='set'&&op[1]===video.id)).toBe(false)
+ expect(injected.length).toBeGreaterThan(0)
+ bridge.close()
+})
+
+test('native image cards link dropped files, rewrite acpchat renumbering and keep filename titles',async()=>{
+ process.env.TERN_BLOB_DIR=dir=mkdtempSync(join(tmpdir(),'tern-native-links-'))
+ const file=join(dir,'photo.jpg'),bytes=png(40,30)
+ writeFileSync(file,bytes)
+ const {bridge,flat}=previewBridge()
+ const firstImg=imageBlob(bytes,'image/png')!,secondImg=imageBlob(png(5,6),'image/png')!
+ bridge.expect(firstImg,{kind:'image',name:'photo.jpg',meta:'40×30',path:file},'image/png')
+ bridge.expect(secondImg,{kind:'image',name:'clip.png',meta:'5×6'},'image/png')
+ const [first,second]=[nativeChip(0),nativeChip(1)]
+ bridge.addedNode(first);bridge.addedNode(second)
+ bridge.sync(mount(first,second),[])
+ expect(first.p.head).toBe('#1')
+ expect(first.p.title).toBe('photo.jpg')
+ expect(first.p.actions).toEqual({click:'orch.image.preview'})
+ expect(first.c[0].p.actions.click).toBe('annotate')
+ const fileHref=pathToFileURL(file).href
+ await until(()=>flat().some(op=>op[0]==='set'&&op[1]===first.id&&op[2]?.head?.[0]?.href===fileHref))
+ expect(flat()).toContainEqual(['set',first.id,{head:[{s:'strong',t:'\uf03e #1',href:fileHref}]}])
+ await until(()=>flat().some(op=>op[0]==='set'&&op[1]===second.id&&op[2]?.head?.[0]?.href))
+ const secondHref=flat().find(op=>op[0]==='set'&&op[1]===second.id&&op[2]?.head?.[0]?.href)![2].head[0].href
+ expect(secondHref).not.toBe(fileHref)
+ expect(readFileSync(fileURLToPath(secondHref)).equals(png(5,6))).toBe(true)
+ const update:any[]=[['set',second.id,{head:'#1'}]]
+ bridge.sync(mount(second),update)
+ expect(update).toContainEqual(['set',second.id,{head:[{s:'strong',t:'\uf03e #1',href:secondHref}]}])
+ expect(second.p.title).toBe('clip.png')
+ bridge.close()
+})
+
+test('image card preview opens a modal overlay in the layer and closes on toggle, outside, escape, renumber and remove',()=>{
+ const {bridge,injected,flat}=previewBridge()
+ const firstImage=imageBlob(png(3,4),'image/png')!,image=imageBlob(png(5,6),'image/png')!
+ bridge.expect(firstImage,{kind:'image',name:'shot.png',meta:'3×4'},'image/png')
+ bridge.expect(image,{kind:'image',name:'second.png',meta:'5×6'},'image/png')
+ const raw=[pill(0),pill(1)],added=raw.map(n=>structuredClone(n))
+ for(const node of added)bridge.addedNode(node)
+ bridge.sync(mount(...raw),[])
+ const [,second]=added
+ const open=()=>bridge.event(second.id,'action','orch.image.preview',null,false)
+ expect(bridge.previewOpen).toBe(false)
+ expect(open()).toBe(true)
+ expect(bridge.previewOpen).toBe(true)
+ const addedOverlay=flat().find(op=>op[0]==='add'&&op[1]==='orch.composer.chipPreview')
+ expect(addedOverlay?.[2]).toBe('layer')
+ const node=addedOverlay![4]
+ expect(node.k).toBe('overlay')
+ expect(node.p).toEqual({role:'omp.composer.chipPreview',anchor:{node:second.id,side:'above'},size:'md',modal:true,head:'\uf03e #2',meta:'5×6',actions:{outside:'close'}})
+ expect(node.c).toEqual([{id:'orch.composer.chipPreview.image',k:'image',p:{blob:image.id,w:5,h:6,alt:'second.png',max:{w:'80ch',h:'24lines'},title:'Annotate',actions:{click:'annotate'}}}])
+ const beforeToggle=injected.length
+ expect(open()).toBe(true)
+ expect(injected.slice(beforeToggle).flat()).toContainEqual(['del','orch.composer.chipPreview'])
+ expect(bridge.previewOpen).toBe(false)
+ open()
+ const beforeOutside=injected.length
+ expect(bridge.event('orch.composer.chipPreview','action','close',null,false)).toBe(true)
+ expect(injected.slice(beforeOutside).flat()).toContainEqual(['del','orch.composer.chipPreview'])
+ expect(bridge.previewOpen).toBe(false)
+ open()
+ const dismissed:any[]=[]
+ bridge.dismissPreview(dismissed)
+ expect(dismissed).toEqual([['del','orch.composer.chipPreview']])
+ expect(bridge.previewOpen).toBe(false)
+ open()
+ const beforeRenumber=injected.length,renumber:any[]=[]
+ bridge.sync(mount(raw[1]),renumber)
+ expect(bridge.previewOpen).toBe(true)
+ expect(renumber).toContainEqual(['set','orch.composer.chipPreview',{head:'\uf03e #1'}])
+ expect(injected.length).toBe(beforeRenumber)
+ const wire=bridge.event(second.c[1].c[1].id,'action','remove',null,false)
+ expect(wire).toContain('"act":"remove"')
+ expect(bridge.previewOpen).toBe(false)
+ expect(flat()).toContainEqual(['del','orch.composer.chipPreview'])
+ open()
+ const beforeDisable=injected.length
+ bridge.previewEnabled=false
+ expect(bridge.previewOpen).toBe(false)
+ const disabled=injected.slice(beforeDisable).flat()
+ expect(disabled).toContainEqual(['del','orch.composer.chipPreview'])
+ expect(disabled).toContainEqual(['set',second.id,{actions:null}])
+ bridge.close()
+})
+
+test('preview actions require overlay support and a mounted layer, and non-image media are ignored',()=>{
+ const {bridge,flat}=previewBridge()
+ const image=imageBlob(png(3,4),'image/png')!
+ bridge.expect(image,{kind:'image',name:'shot.png',meta:'3×4'},'image/png')
+ bridge.previewEnabled=false
+ const card=structuredClone(pill(0))
+ bridge.addedNode(card)
+ bridge.sync(mount(pill(0)),[])
+ expect(card.p.actions).toBeUndefined()
+ expect(bridge.event(card.id,'action','orch.image.preview',null,false)).toBeUndefined()
+ bridge.previewEnabled=true
+ expect(flat()).toContainEqual(['set',card.id,{actions:{click:'orch.image.preview'}}])
+ bridge.layerAvailable=false
+ expect(bridge.event(card.id,'action','orch.image.preview',null,false)).toBe(true)
+ expect(bridge.previewOpen).toBe(false)
+ bridge.layerAvailable=true
+ expect(bridge.event(card.id,'action','orch.image.preview',null,false)).toBe(true)
+ expect(bridge.previewOpen).toBe(true)
+ bridge.close()
+ const video=structuredClone(pill(1,'video/mp4'))
+ video.p.kind='video'
+ const other=new ComposerImageBridge(()=>{},()=>{})
+ other.previewEnabled=true
+ other.layerAvailable=true
+ other.addedNode(video)
+ other.sync(mount(video),[])
+ expect(other.event(video.id,'action','orch.image.preview',null,false)).toBeUndefined()
+ expect(other.previewOpen).toBe(false)
+ other.close()
+})
+
+test('annotating from the preview updates the card and popover while edited images never link the original file',async()=>{
+ process.env.TERN_BLOB_DIR=dir=mkdtempSync(join(tmpdir(),'tern-annotate-links-'))
+ const file=join(dir,'scan.png'),original=png(3,4),edited=png(9,10)
+ writeFileSync(file,original)
+ const {bridge,injected,flat}=previewBridge()
+ const img=imageBlob(original,'image/png')!
+ bridge.expect(img,{kind:'image',name:'scan.png',meta:'3×4',path:file},'image/png')
+ const node=structuredClone(pill(0))
+ bridge.addedNode(node)
+ bridge.sync(mount(pill(0)),[])
+ const fileHref=pathToFileURL(file).href
+ await until(()=>flat().some(op=>op[0]==='set'&&op[1]===node.id&&op[2]?.head?.[0]?.href===fileHref))
+ expect(bridge.event(node.id,'action','orch.image.preview',null,false)).toBe(true)
+ const before=injected.length
+ const wire=bridge.event('orch.composer.chipPreview.image','change','',{mime:'image/png',data:edited.toString('base64'),w:9,h:10},false)
+ expect(wire).toContain(edited.toString('base64'))
+ expect(wire).toContain('"act":"remove"')
+ const ops=injected.slice(before).flat()
+ expect(ops).toContainEqual(['set',node.id,{head:[{s:'strong',t:'#1'}],title:'scan.png'}])
+ expect(ops).toContainEqual(['set','orch.composer.chipPreview.image',{blob:sha(edited),w:9,h:10,title:'Annotate',actions:{click:'annotate'}}])
+ expect(ops).toContainEqual(['set','orch.composer.chipPreview',{meta:'9×10'}])
+ expect(bridge.previewOpen).toBe(true)
+ let editedHref:string|undefined
+ await until(()=>{
+  editedHref=flat().find(op=>op[0]==='set'&&op[1]===node.id&&op[2]?.head?.[0]?.href&&op[2].head[0].href!==fileHref)?.[2]?.head?.[0]?.href
+  return editedHref
+ })
+ expect(editedHref).toBeDefined()
+ expect(readFileSync(fileURLToPath(editedHref!)).equals(edited)).toBe(true)
+ expect(readFileSync(file).equals(original)).toBe(true)
+ expect(flat()).toContainEqual(['set',node.id,{head:[{s:'strong',t:'\uf03e #1',href:editedHref}],title:'scan.png'}])
+ const replacement=structuredClone(pill(1))
+ bridge.addedNode(replacement)
+ const syncOps:any[]=[]
+ bridge.sync(mount(pill(1)),syncOps)
+ expect(syncOps).toContainEqual(['del','orch.composer.chipPreview'])
+ expect(bridge.previewOpen).toBe(false)
+ expect(replacement.p).toMatchObject({head:[{s:'strong',t:'\uf03e #1',href:editedHref}],title:'scan.png',kind:'image'})
+ expect(replacement.c[0].p.blob).toBe(sha(edited))
+ expect(replacement.c[1].c[1].p.title).toBe('Remove scan.png')
+ bridge.close()
+ await until(()=>!existsSync(fileURLToPath(editedHref!)))
+})
+
+test('reset discards stale link resolutions and close removes staged link files',async()=>{
+ process.env.TERN_BLOB_DIR=dir=mkdtempSync(join(tmpdir(),'tern-link-reset-'))
+ const file=join(dir,'one.png')
+ writeFileSync(file,png(3,4))
+ const {bridge,injected,flat}=previewBridge()
+ bridge.expect(imageBlob(png(3,4),'image/png')!,{kind:'image',name:'one.png',meta:'3×4',path:file},'image/png')
+ const node=structuredClone(pill(0))
+ bridge.addedNode(node)
+ bridge.sync(mount(pill(0)),[])
+ bridge.reset()
+ await Promise.resolve()
+ await Promise.resolve()
+ expect(flat().some(op=>op[2]?.head?.[0]?.href)).toBe(false)
+ expect(bridge.previewOpen).toBe(false)
+ const clip=imageBlob(png(6,7),'image/png')!
+ bridge.expect(clip,{kind:'image',name:'clip.png',meta:'6×7'},'image/png')
+ const next=structuredClone(pill(1))
+ bridge.addedNode(next)
+ bridge.sync(mount(pill(1)),[])
+ let href:string|undefined
+ await until(()=>{
+  href=flat().find(op=>op[0]==='set'&&op[1]===next.id&&op[2]?.head?.[0]?.href)?.[2]?.head?.[0]?.href
+  return href
+ })
+ expect(existsSync(fileURLToPath(href!))).toBe(true)
+ bridge.close()
+ expect(bridge.previewOpen).toBe(false)
+ await until(()=>!existsSync(fileURLToPath(href!)))
+ expect(injected.length).toBeGreaterThan(0)
 })

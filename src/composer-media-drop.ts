@@ -244,7 +244,7 @@ async function prepareImage(path:string,name:string,size:number,gateway:boolean,
  const fitted=fitsImage(size,size0)?{bytes:original,mime}:await fitImage(path,name,mime,signal,jpegFirst)
  const manifest:MediaManifest={v:1,kind:'image',path,name,size,mime,width:size0.width,height:size0.height}
  return {bytes:gateway?embedManifest(fitted.bytes,fitted.mime,manifest)??fitted.bytes:fitted.bytes,mime:fitted.mime,
-  chip:{kind:'image',name,meta:dims(size0.width,size0.height)??''}}
+  chip:{kind:'image',name,meta:dims(size0.width,size0.height)??'',path}}
 }
 
 async function prepareAudio(path:string,name:string,size:number,gateway:boolean,signal:AbortSignal,mime=audioMime(path),known?:MediaProbe):Promise<PreparedMedia>{

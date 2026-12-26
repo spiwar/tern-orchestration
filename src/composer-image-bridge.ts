@@ -1,16 +1,22 @@
 import {imageBlob,MAX_BLOB_BYTES,stageImageBlob,type ImageBlob} from './read-image-preview'
 import type {ImageRelay} from './image-relay'
+import {ComposerImageLinks} from './composer-image-links'
 
 export const CLIPBOARD_OSC='\x1b]5522;'
 const ST='\x1b\\'
 const PREFIX='orch.composer.image.'
+const PREVIEW_ID='orch.composer.chipPreview'
+const PREVIEW_IMAGE_ID=PREVIEW_ID+'.image'
+const PREVIEW_ACTION='orch.image.preview'
+const PREVIEW_ACTIONS={click:PREVIEW_ACTION}
+const CHIP_ICON='\uf03e'
 const MAX_ENCODED=4*Math.ceil(MAX_BLOB_BYTES/3)
 type Node={id:string;k:string;p?:Record<string,any>;c?:Node[]}
 type Pill={id:string;key:string;parent:string;props:Record<string,any>}
 type DockEntry=[string,{parent:string;k:string;props:Record<string,any>}]
-export type MediaChip={kind:'image'|'video'|'audio';name:string;meta:string}
-type Attachment={pill:Pill;image?:ImageBlob;media?:MediaChip;editable:boolean}
-type LegacySlot=Attachment&{native:false;thumb:string;heading:string;label:string}
+export type MediaChip={kind:'image'|'video'|'audio';name:string;meta:string;path?:string}
+type Attachment={pill:Pill;image?:ImageBlob;media?:MediaChip;editable:boolean;heading:string;label:string;href?:string;linkKey?:string;preview:boolean}
+type LegacySlot=Attachment&{native:false;thumb:string}
 type NativeSlot=Attachment&{native:true;pictureId?:string;sizeId?:string;sizeText?:string;sizeApplied?:string;endId?:string;replayed?:boolean}
 type Slot=LegacySlot|NativeSlot
 type Paste={mime:string;parts:Buffer[];size:number}
@@ -18,6 +24,10 @@ type Pending={mime:string;image?:ImageBlob;media?:MediaChip}
 type ReplayItem={image:ImageBlob;wire:ImageBlob;media?:MediaChip}
 type Replay={size:number;originals:Set<string>;items:ReplayItem[];replacements:Map<string,ReplayItem>}
 const annotateProps={title:'Annotate',actions:{click:'annotate'}}
+const linkedHead=(heading:string,href:string)=>[{s:'strong',t:CHIP_ICON+' '+heading,href}]
+const plainHead=(heading:string)=>[{s:'strong',t:heading}]
+const headProp=(slot:Attachment)=>slot.href?linkedHead(slot.heading,slot.href):plainHead(slot.heading)
+const headPatch=(slot:Slot)=>slot.native?{head:headProp(slot)}:{head:headProp(slot),...(slot.label?{title:slot.label}:{})}
 
 export function sniffImage(bytes:Uint8Array){
  const b=Buffer.from(bytes.buffer,bytes.byteOffset,bytes.byteLength)
@@ -71,10 +81,11 @@ function thumbnail(image:ImageBlob,label:string,editable:boolean){
 
 function dimensions(image:ImageBlob){return {text:`${image.width}×${image.height}`,tone:'muted',wrap:'none'}}
 
-function chip({pill:{id,props},thumb,image,media,editable,heading,label}:LegacySlot):Node{
+function chip(slot:LegacySlot):Node{
+ const {pill:{id,props},thumb,image,media,editable,label}=slot
  if(!image)return {id,k:'attachment',p:props}
  const name=media?.name??props.name
- return {id,k:'card',p:{key:props.key,role:'omp.composer.chip',tone:'accent',kind:media?.kind??'image',head:[{s:'strong',t:heading}],...(label?{title:label}:{})},c:[
+ return {id,k:'card',p:{key:props.key,role:'omp.composer.chip',tone:'accent',kind:media?.kind??'image',...(slot.preview?{actions:PREVIEW_ACTIONS}:{}),head:headProp(slot),...(label?{title:label}:{})},c:[
   {id:thumb,k:'image',p:thumbnail(image,name,editable)},
   {id:thumb+'.info',k:'row',p:{gap:'xs',align:'center'},c:[
    {id:thumb+'.dims',k:'text',p:media?.meta?{text:media.meta,tone:'muted',wrap:'none'}:dimensions(image)},
@@ -91,10 +102,21 @@ function patchNative(ops:any[],slot:NativeSlot,old?:Slot,node?:Node){
   if(op?.[0]!=='set'||op[1]!==id||!op[2]||typeof op[2]!=='object'||!('head' in op[2]))continue
   const head=op[2].head
   const heading=typeof head==='string'?head:Array.isArray(head)?head.map(span=>span?.t??span?.text??'').join(''):''
-  if(/^#\d+$/.test(heading))continue
+  if(/^(?:[^\s#]*\s)?#\d+$/.test(heading)){
+   if(slot.href){
+    const {head:_head,...rest}=op[2]
+    const next=linkedHead(slot.heading,slot.href)
+    ops[i]=Object.keys(rest).length?['set',id,{...rest,head:next}]:['set',id,{head:next}]
+   }
+   continue
+  }
   const {head:_head,...rest}=op[2]
   if(Object.keys(rest).length)ops[i]=['set',id,rest]
   else ops.splice(i,1)
+ }
+ if(imageChip&&slot.href){
+  if(node)Object.assign(node.p??={}, {head:linkedHead(slot.heading,slot.href)})
+  else if(old?.href!==slot.href&&!ops.some(([op,key,p])=>op==='set'&&key===id&&p&&'head'in p))ops.push(['set',id,{head:linkedHead(slot.heading,slot.href)}])
  }
  const patch=(target:string,values:Record<string,any>,changed:boolean)=>{
   const added=target===id?node:node?.c?.find(c=>c.id===target)
@@ -102,6 +124,10 @@ function patchNative(ops:any[],slot:NativeSlot,old?:Slot,node?:Node){
   else if(changed||ops.some(([op,key,p])=>key===target&&(op==='add'||op==='set'&&Object.keys(values).some(k=>k in p)))){
    ops.push(['set',target,values])
   }
+ }
+ if(imageChip){
+  if(slot.preview)patch(id,{actions:PREVIEW_ACTIONS},old?.preview!==true)
+  else if(old?.preview)patch(id,{actions:null},true)
  }
  if(media){
   if(isImageChip(media)){
@@ -144,11 +170,120 @@ export class ComposerImageBridge{
  private staged=new Set<string>()
  private serial=0
  private removed?:string
+ private links=new ComposerImageLinks()
+ private linkCache=new Map<string,string|undefined>()
+ private pendingLinks=new Set<string>()
+ private preview?:{cardId:string;heading:string;imageId:string;editable:boolean}
+ private _previewEnabled=false
+ private _layerAvailable=false
+ private generation=0
+ private closed=false
  stableKeys=false
  annotate=false
  enabled=true
 
  constructor(private publish:(blob:ImageBlob,cached:boolean)=>void,private inject:(ops:any[])=>void){}
+
+ get previewEnabled(){return this._previewEnabled}
+ set previewEnabled(value:boolean){
+  if(value===this._previewEnabled)return
+  this._previewEnabled=value
+  const ops:any[]=[]
+  for(const slot of this.slots){
+   const preview=value&&!!slot.image&&isImageChip(slot.media)
+   if(slot.preview===preview)continue
+   slot.preview=preview
+   ops.push(['set',slot.pill.id,{actions:preview?PREVIEW_ACTIONS:null}])
+  }
+  if(!value)this.dismissPreview(ops)
+  if(ops.length)this.inject(ops)
+ }
+
+ get layerAvailable(){return this._layerAvailable}
+ set layerAvailable(value:boolean){
+  if(value===this._layerAvailable)return
+  this._layerAvailable=value
+  if(!value&&this.preview)this.preview=undefined
+ }
+
+ get previewOpen(){return !!this.preview}
+
+ dismissPreview(ops?:any[]){
+  if(!this.preview)return
+  this.preview=undefined
+  if(ops)ops.push(['del',PREVIEW_ID])
+  else this.inject([['del',PREVIEW_ID]])
+ }
+
+ close(){
+  this.closed=true
+  this.generation++
+  this.preview=undefined
+  this.pendingLinks.clear()
+  this.linkCache.clear()
+  const ids=[...this.slots.map(slot=>slot.image?.id),...this.pending.map(pending=>pending.image?.id),...(this.replay?.items.map(item=>item.image.id)??[])]
+  this.slots=[]
+  this.added.clear()
+  this.pending=[]
+  this.replay=undefined
+  this.transfer=undefined
+  this.removed=undefined
+  this.releaseIds(ids)
+  this.links.close()
+ }
+
+ private linkKey(image:ImageBlob,path?:string){return image.id+'|'+(path??'')}
+
+ private startLink(key:string,image:ImageBlob,path?:string){
+  if(this.pendingLinks.has(key))return
+  const generation=this.generation
+  this.pendingLinks.add(key)
+  void this.links.prepare(image,path).then(href=>{
+   if(generation===this.generation)this.pendingLinks.delete(key)
+   if(this.closed||generation!==this.generation)return
+   this.linkCache.set(key,href)
+   if(!href)return
+   const ops:any[]=[]
+   for(const slot of this.slots){
+    if(slot.linkKey!==key)continue
+    slot.href=href
+    ops.push(['set',slot.pill.id,headPatch(slot)])
+   }
+   if(ops.length)this.inject(ops)
+  },()=>{
+   if(generation===this.generation)this.pendingLinks.delete(key)
+  })
+ }
+
+ private ensureLinks(){
+  for(const slot of this.slots){
+   if(!slot.linkKey||!slot.image)continue
+   if(this.linkCache.has(slot.linkKey)){slot.href=this.linkCache.get(slot.linkKey);continue}
+   const path=isImageChip(slot.media)?slot.media?.path:undefined
+   this.startLink(slot.linkKey,slot.image,path)
+  }
+ }
+
+ private previewNode(slot:Slot):Node{
+  const image=slot.image!
+  return {id:PREVIEW_ID,k:'overlay',p:{
+   role:'omp.composer.chipPreview',anchor:{node:slot.pill.id,side:'above'},size:'md',modal:true,
+   head:CHIP_ICON+' '+slot.heading,meta:dimensions(image).text,actions:{outside:'close'},
+  },c:[{id:PREVIEW_IMAGE_ID,k:'image',p:{
+   blob:image.id,w:image.width,h:image.height,alt:slot.label,max:{w:'80ch',h:'24lines'},
+   ...(slot.editable?annotateProps:{}),
+  }}]}
+ }
+
+ private togglePreview(slot:Slot){
+  if(!this._previewEnabled||!this._layerAvailable||!slot.image||!isImageChip(slot.media))return
+  if(this.preview?.cardId===slot.pill.id){this.dismissPreview();return}
+  const ops:any[]=[]
+  if(this.preview)ops.push(['del',PREVIEW_ID])
+  ops.push(['add',PREVIEW_ID,'layer',null,this.previewNode(slot)])
+  this.preview={cardId:slot.pill.id,heading:slot.heading,imageId:slot.image.id,editable:slot.editable}
+  this.inject(ops)
+ }
 
  blob(id:string){
   const live=this.slots.find(slot=>slot.image?.id===id)?.image
@@ -248,6 +383,7 @@ export class ComposerImageBridge{
   const previous=this.slots
   const chips=nodes.find(([,node])=>node.props.role==='omp.composer.chips')?.[0]
   if(!chips){
+   if(this.preview){ops.push(['del',PREVIEW_ID]);this.preview=undefined}
    if(previous.length||this.replay||this.pending.length)this.reset()
    this.added.clear()
    return
@@ -299,12 +435,14 @@ export class ComposerImageBridge{
    const imageChip=!!image&&isImageChip(media)
    const heading=imageChip?'#'+(++imageIndex):media?.name??name??''
    const label=media?.name??name??''
+   const linkKey=imageChip&&image?this.linkKey(image,media?.path):undefined
+   const href=linkKey?this.linkCache.get(linkKey):undefined
    if(pill.native){
     const endId=end??children.find(([,node])=>node.k==='icon'&&node.props.actions?.click)?.[0]
-    return {pill,image,media,editable:false,native:true,pictureId:picture?.[0],sizeId:size?.[0],sizeText:size?.[1].props.text,endId,replayed}
+    return {pill,image,media,editable:false,native:true,pictureId:picture?.[0],sizeId:size?.[0],sizeText:size?.[1].props.text,endId,replayed,heading,label,href,linkKey,preview:false}
    }
    const thumb=old&&!old.native&&old.image===image?old.thumb:PREFIX+(++this.serial)
-   return {pill,image,media,thumb,editable:false,native:false,heading,label}
+   return {pill,image,media,thumb,editable:false,native:false,heading,label,href,linkKey,preview:false}
   })
   this.finishReplay(slots,stable,ops)
   let editable=this.annotate
@@ -312,22 +450,41 @@ export class ComposerImageBridge{
    const slot=slots[i],old=byKey.get(slot.pill.key)
    editable=editable&&!!slot.image&&isImageChip(slot.media)&&(!slot.native||!!slot.endId)
    slot.editable=editable
+   slot.preview=this._previewEnabled&&!!slot.image&&isImageChip(slot.media)
    const node=this.added.get(slot.pill.id)
    if(slot.native){
     patchNative(ops,slot,old,node)
    }else if(node){
     if(slot.image)Object.assign(node,chip(slot))
-   }else if((slot.image||old?.image)&&(old?.native||!old||old.thumb!==slot.thumb||old.editable!==editable)){
+   }else if((slot.image||old?.image)&&(old?.native||!old||old.thumb!==slot.thumb||old.editable!==editable||old.preview!==slot.preview)){
     this.replace(ops,slot,slots[i+1]?.pill.id??null)
-   }else if(old&&!old.native&&slot.image&&(old.heading!==slot.heading||old.label!==slot.label)){
-    ops.push(['set',slot.pill.id,{head:[{s:'strong',t:slot.heading}],...(slot.label?{title:slot.label}:{})}])
+   }else if(old&&!old.native&&slot.image&&(old.heading!==slot.heading||old.label!==slot.label||old.href!==slot.href)){
+    ops.push(['set',slot.pill.id,{head:headProp(slot),...(slot.label?{title:slot.label}:{})}])
    }
   }
   this.slots=slots
   this.added.clear()
+  this.ensureLinks()
+  if(this.preview){
+   const preview=this.preview
+   const slot=slots.find(s=>s.pill.id===preview.cardId)
+   if(!slot||!slot.image||!isImageChip(slot.media))this.dismissPreview(ops)
+   else{
+    const props:Record<string,any>={}
+    if(slot.heading!==preview.heading){props.head=CHIP_ICON+' '+slot.heading;preview.heading=slot.heading}
+    const imageChanged=slot.image.id!==preview.imageId
+    const editableChanged=slot.editable!==preview.editable
+    if(imageChanged){props.meta=dimensions(slot.image).text;preview.imageId=slot.image.id}
+    if(Object.keys(props).length)ops.push(['set',PREVIEW_ID,props])
+    if(imageChanged||editableChanged){
+     ops.push(['set',PREVIEW_IMAGE_ID,{blob:slot.image.id,w:slot.image.width,h:slot.image.height,...(slot.editable?annotateProps:{title:null,actions:null})}])
+     preview.editable=slot.editable
+    }
+   }
+  }
   const gone=previous.map(slot=>slot.image?.id)
   if(!slots.length&&previous.length){
-   this.reset()
+   this.reset(ops)
    this.releaseIds(gone)
    return
   }
@@ -335,17 +492,26 @@ export class ComposerImageBridge{
  }
 
  event(id:string,ev:string,act:string,value:any,local:boolean){
-  const ours=id.startsWith(PREFIX)
+  const ours=id.startsWith(PREFIX)||id===PREVIEW_ID||id.startsWith(PREVIEW_ID+'.')
   if(local)return ours||undefined
   if(ev==='action'||ev==='act'){
+   if(id===PREVIEW_ID&&act==='close'){this.dismissPreview();return true}
+   if(id===PREVIEW_ID||id.startsWith(PREVIEW_ID+'.'))return true
+   if(act===PREVIEW_ACTION&&this._previewEnabled){
+    const index=this.slots.findIndex(s=>s.pill.id===id&&s.image&&isImageChip(s.media))
+    if(index>=0){this.togglePreview(this.slots[index]);return true}
+   }
    const index=this.slots.findIndex(s=>s.native?act==='click'&&s.endId===id:act==='remove'&&(s.thumb+'.remove'===id||s.pill.id===id))
    if(index>=0){
-    this.removed=this.slots[index].pill.key
-    if(ours)return remove(this.slots[index])
+    const slot=this.slots[index]
+    this.removed=slot.pill.key
+    if(this.preview?.cardId===slot.pill.id)this.dismissPreview()
+    if(ours&&id.startsWith(PREFIX))return remove(slot)
    }
   }
   if(ev!=='change')return ours||undefined
-  const index=this.slots.findIndex(s=>(s.native?s.pictureId:s.thumb)===id)
+  let index=this.slots.findIndex(s=>(s.native?s.pictureId:s.thumb)===id)
+  if(index<0&&id===PREVIEW_IMAGE_ID&&this.preview)index=this.slots.findIndex(s=>s.pill.id===this.preview!.cardId)
   if(index<0)return ours||undefined
   if(this.replay||this.removed!==undefined||this.pending.length||this.transfer)return true
   const slot=this.slots[index]
@@ -355,7 +521,7 @@ export class ComposerImageBridge{
   if(!image||image.width!==value.w||image.height!==value.h)return true
   const previous=slot.image
   slot.image=image
-  if(slot.media?.kind==='image')slot.media={...slot.media,meta:dimensions(image).text}
+  if(slot.media?.kind==='image')slot.media={...slot.media,meta:dimensions(image).text,path:undefined}
   const suffix=this.slots.slice(index)
   const items=suffix.map(s=>{
    const full=s.image!
@@ -364,24 +530,40 @@ export class ComposerImageBridge{
   this.replay={size:this.slots.length,originals:new Set(suffix.map(s=>s.pill.key)),items,replacements:new Map()}
   this.stage(image)
   this.releaseIds([previous?.id])
+  slot.linkKey=this.linkKey(image)
+  slot.href=this.linkCache.get(slot.linkKey)
+  const ops:any[]=[['set',slot.pill.id,headPatch(slot)]]
+  const target=slot.native?slot.pictureId:slot.thumb
   if(slot.native){
-   const ops:any[]=[['set',id,{blob:image.id,w:image.width,h:image.height,...annotateProps}]]
+   if(target)ops.push(['set',target,{blob:image.id,w:image.width,h:image.height,...annotateProps}])
    if(slot.sizeId){
     const text=dimensions(image).text
     slot.sizeApplied=text
     ops.push(['set',slot.sizeId,{text}])
    }
-   this.inject(ops)
-  }else this.inject([['set',id,thumbnail(image,slot.label||slot.pill.props.name,true)],['set',id+'.dims',dimensions(image)]])
+  }else if(target){
+   ops.push(['set',target,thumbnail(image,slot.label||slot.pill.props.name,true)],['set',target+'.dims',dimensions(image)])
+  }
+  const preview=this.preview
+  if(preview&&preview.cardId===slot.pill.id){
+   ops.push(['set',PREVIEW_IMAGE_ID,{blob:image.id,w:image.width,h:image.height,...(slot.editable?annotateProps:{title:null,actions:null})}],['set',PREVIEW_ID,{meta:dimensions(image).text}])
+   preview.imageId=image.id
+  }
+  this.inject(ops)
+  this.ensureLinks()
   return items.map(item=>paste(item.wire,this.tag)).join('')+suffix.reverse().map(remove).join('')
  }
 
  reset(ops?:any[]){
+  this.dismissPreview(ops)
   if(ops)for(const [i,slot] of this.slots.entries()){
    if(slot.native)patchNative(ops,{...slot,media:undefined,editable:false},slot)
    else if(slot.image)this.replace(ops,{...slot,image:undefined},this.slots[i+1]?.pill.id??null)
   }
   const ids=[...this.slots.map(slot=>slot.image?.id),...this.pending.map(pending=>pending.image?.id),...(this.replay?.items.map(item=>item.image.id)??[])]
+  this.generation++
+  this.linkCache.clear()
+  this.pendingLinks.clear()
   this.slots=[]
   this.added.clear()
   this.pending=[]

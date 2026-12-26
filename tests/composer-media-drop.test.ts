@@ -306,7 +306,7 @@ test.skipIf(!mediaTool('ffmpeg'))('metadata-padded 64x48 16-bit RGB PNGs stay PN
  expect(parseImageDimensions(fitted.bytes,'image/png')).toEqual({width:64,height:48})
  expect(fitted.bytes.length).toBeLessThan(MAX_BLOB_BYTES)
  expect(extractManifest(fitted.bytes,'image/png')?.manifest).toMatchObject({kind:'image',path,name:'rgb16-padded.png',size:bytes.length,width:64,height:48,mime:'image/png'})
- expect(fitted.chip).toEqual({kind:'image',name:'rgb16-padded.png',meta:'64×48'})
+ expect(fitted.chip).toEqual({kind:'image',name:'rgb16-padded.png',meta:'64×48',path})
 })
 
 test.skipIf(!mediaTool('ffmpeg'))('metadata-padded 64x48 clipboard PNGs keep their offered header and stay PNG',async()=>{
@@ -744,7 +744,7 @@ test('synthetic paste events and replies follow the OSC 5522 read handshake',()=
 test('images carry a manifest only with a gateway, and audio/video need one',async()=>{
  const {files}=fixture()
  const image=await prepareMedia(files.png,'image',{gateway:true})
- expect(image.chip).toEqual({kind:'image',name:'shot.png',meta:'3×2'})
+ expect(image.chip).toEqual({kind:'image',name:'shot.png',meta:'3×2',path:files.png})
  expect(extractManifest(image.bytes,image.mime)?.manifest).toMatchObject({kind:'image',path:files.png,name:'shot.png',width:3,height:2})
  const plain=await prepareMedia(files.png,'image',{gateway:false})
  expect(plain.bytes.equals(readFileSync(files.png))).toBe(true)
@@ -807,7 +807,7 @@ test('large file images pack after manifest and forward a carrier while expectin
   expect(writes[1]).toContain('status=DATA:id=r9:mime='+Buffer.from('image/gif').toString('base64')+';')
   expect(expects).toHaveLength(1)
   expect(expects[0].image.id).toBe(original.id)
-  expect(expects[0].chip).toEqual({kind:'image',name:'shot.gif',meta:'2×2'})
+  expect(expects[0].chip).toEqual({kind:'image',name:'shot.gif',meta:'2×2',path:gif})
   expect(expects[0].wireMime).toBe('image/png')
   expect(extractManifest(expects[0].image.bytes,'image/gif')?.manifest).toMatchObject({kind:'image',path:gif,name:'shot.gif',width:2,height:2,mime:'image/gif'})
   expect(captures).toEqual([])
@@ -831,7 +831,7 @@ test('small file images still transfer unchanged and expect their chip when pack
   expect(replyData(writes[1]).equals(prepared.bytes)).toBe(true)
   expect(expects).toHaveLength(1)
   expect(Buffer.from(expects[0].image.bytes).equals(prepared.bytes)).toBe(true)
-  expect(expects[0].chip).toEqual({kind:'image',name:'shot.png',meta:'3×2'})
+  expect(expects[0].chip).toEqual({kind:'image',name:'shot.png',meta:'3×2',path:files.png})
   expect(expects[0].wireMime).toBeUndefined()
  }finally{drop.reset()}
 })
@@ -969,7 +969,7 @@ test('mixed file drops pack only images and leave audio attachments untouched',a
   expect(writes[2]).toContain(';'+Buffer.from(audio.mime).toString('base64'))
   expect(expects).toHaveLength(2)
   expect(Buffer.from(expects[0].image.bytes).equals(image.bytes)).toBe(true)
-  expect(expects[0].chip).toEqual({kind:'image',name:'shot.gif',meta:'2×2'})
+  expect(expects[0].chip).toEqual({kind:'image',name:'shot.gif',meta:'2×2',path:gif})
   expect(expects[0].wireMime).toBe('image/png')
   expect(Buffer.from(expects[1].image.bytes).equals(audio.bytes)).toBe(true)
   expect(expects[1].chip?.kind).toBe('audio')

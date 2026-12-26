@@ -1102,6 +1102,14 @@ export class TspProxy{
   this.publishBlob(blob,cached)
   this.flushDecorations()
  },ops=>this.injectOps(ops))
+ private layerMounted=false
+ private syncComposerPreview(){
+  this.composerImages.previewEnabled=!this.helloKinds||this.helloKinds.has('overlay')
+  this.composerImages.layerAvailable=this.layerMounted
+ }
+ private dismissPreview(ops?:any[]){
+  if(this.composerImages.previewOpen)this.composerImages.dismissPreview(ops)
+ }
  mediaGateway=false
  private relay?:ImageRelay
  private relayIds=new Map<string,{id:string;width:number;height:number}>()
@@ -1401,6 +1409,9 @@ export class TspProxy{
      if(this.screen){this.screen=undefined;void this.refreshWorkerChat()}
      if(!j.adopt||this.surfaceId!==j.id){
       this.cancelSessionInput()
+      this.dismissPreview()
+      this.layerMounted=false
+      this.syncComposerPreview()
       this.resetBlobs()
       this.composerImages.reset();this.resetMediaDrop()
       this.review.reset();this.review.unmount();this.workerImages.reset()
@@ -1413,6 +1424,8 @@ export class TspProxy{
       this.mainChildIds.clear();this.hiddenMainIds.clear();this.rewoundWorkers.clear()
       this.nativeScreens.clear();this.peekRef=null;this.fleet.reset([])
       this.layers=[]
+      this.layerMounted=false
+      this.syncComposerPreview()
       this.resetInspectorIdentity()
       this.paneVisible=true
       this.rosterDrain=undefined
@@ -1428,6 +1441,9 @@ export class TspProxy{
      this.rosterDrain=undefined
      this.rosterDraw=undefined
      this.cancelSessionInput()
+     this.dismissPreview()
+     this.layerMounted=false
+     this.syncComposerPreview()
      if(this.donePage)out.push(Buffer.from(apc('x',{id:this.donePage.id})))
      this.donePage=undefined
      this.resetBlobs()
@@ -1458,6 +1474,8 @@ export class TspProxy{
      this.agents={}
      this.resetInspectorIdentity()
      this.layers=[]
+     this.layerMounted=false
+     this.syncComposerPreview()
      this.fleet.reset([]);this.resetDock();this.mainSeen=false
      this.publishNativeAgents()
      this.setCoordinatorMode()
@@ -2377,9 +2395,9 @@ export class TspProxy{
   if(images.length===count)card.c[card.c.indexOf(badge)]=row(badge.id,'omp.user.images',images,{key:badge.p?.key,gap:'xs',wrap:true})
  }
  private trackChildOps(ops:any[],replay:boolean){
-  if(this.surfaceKind==='acp'&&ops.some(([op,,parent,,node])=>op==='add'&&parent==='main'&&node?.p?.role==='omp.welcome')){
-   this.resetTurnActivity()
-  }
+   if(this.surfaceKind==='acp'&&ops.some(([op,,parent,,node])=>op==='add'&&parent==='main'&&node?.p?.role==='omp.welcome')){
+    this.resetTurnActivity()
+   }
   if(!replay)this.promoteUserImages(ops)
   let traySets:{node:DockNode;patch:Record<string,unknown>}[]|undefined
   const hide=new Set<string>(),changedWakes=new Set<string>(),changedReads=new Set<string>()
@@ -2411,6 +2429,9 @@ export class TspProxy{
    if(op==='del'||op==='add'){
     if(id==='main'){this.agents.shortcuts=undefined;this.dirty=true}
     if(id==='layer'){
+     this.layerMounted=op==='add'
+     this.dismissPreview(ops)
+     this.syncComposerPreview()
      if(this.rosterDraw){
       this.rosterDraw.retirement=undefined
       this.rosterDraw.waitingForLayer=op==='del'
@@ -2426,6 +2447,9 @@ export class TspProxy{
     }
    }
    if((op==='add'||op==='move')&&parent==='layer'){
+    this.layerMounted=true
+    if(id!=='orch.composer.chipPreview')this.dismissPreview(ops)
+    this.syncComposerPreview()
     const previous=this.removeLayer(id)
     const layer=op==='move'&&previous?previous:overlayLayer(id,node)
     const before=value?this.layers.findIndex(other=>other.id===value):-1
@@ -2433,6 +2457,7 @@ export class TspProxy{
    }else if(op==='del'||op==='move')this.removeLayer(id)
    else if(op==='set'&&parent&&('hidden'in parent||'tabs'in parent||'tab'in parent||'actions'in parent)){
     const layer=this.layers.find(layer=>layer.id===id)
+    if((id==='layer'||layer)&&parent.hidden===false)this.dismissPreview(ops)
     if(layer&&'hidden'in parent)layer.visible=!parent.hidden
     if(layer&&'tabs'in parent)layer.hub=hasActivityTab(parent.tabs)
     if(layer&&'tab'in parent)layer.activity=parent.tab==='activity'
@@ -3204,6 +3229,11 @@ export class TspProxy{
   return action==='kill'&&(draw.selected?draw.selected.id===event.id:draw.ackSequence!==undefined&&draw.hubs.has(event.id))
  }
  private injectOps(ops:any[],out=this.activeChunk?undefined:this.rawOutput){
+  if(this.composerImages.previewOpen&&ops.some(([op,id,parent])=>(op==='add'||op==='move')&&parent==='layer'&&id!=='orch.composer.chipPreview')){
+   const close:any[]=[]
+   this.composerImages.dismissPreview(close)
+   if(close.length)ops=[...close,...ops]
+  }
   if(!ops.length&&!(this.drainQueued&&!this.agents.picker&&this.agents.selected===undefined))return
   if(this.mainFull||(this.inApc||this.activeChunk)&&!out)this.pendingInjectedOps.push(ops)
   else{
@@ -3238,6 +3268,7 @@ export class TspProxy{
    this.nodeParent.delete(id);this.mainNodes.delete(id)
   }
  }
+ close(){this.composerImages.close()}
  resetSession(transcript=true){
   this.cancelSessionInput()
   this.composerChipOrder=[]
@@ -3258,6 +3289,7 @@ export class TspProxy{
   const queuedPicker=this.pendingInjectedOps.some(group=>group.some(([op,id])=>op==='add'&&id===rosterId))
   this.pendingInjectedOps.length=0
   const ops:any[]=[]
+  this.dismissPreview(ops)
   this.retireRoster(ops,queuedPicker)
   for(const node of this.agents.shortcuts??[])ops.push(['del',node.id])
   this.agents.shortcuts=undefined
@@ -3833,6 +3865,7 @@ export class TspProxy{
  }
  openWorkerChat(id:string){
   if(!this.events.workers().some(w=>w.id===id))return
+  this.dismissPreview()
   if(this.agents.selected!==undefined)this.rosterAction(this.agents,'close')
   if(this.screen&&this.screen.agents.selected!==undefined)this.rosterAction(this.screen.agents,'close')
   this.closeDonePage(false)
@@ -3889,6 +3922,7 @@ export class TspProxy{
   if((this.localInputPending||this.drainingClipboard)&&!this.discardPendingClipboard())this.discardLocalInput=true
  }
  exitWorkerChat(){
+  this.dismissPreview()
   if(this.agents.selected!==undefined)this.rosterAction(this.agents,'close')
   this.leaveWorkerInput()
   if(this.workerRequest)this.composers.get(this.workerRequest.id)?.flush()
@@ -3925,6 +3959,7 @@ export class TspProxy{
   if(this.nativeScreens.size)return false
   const entries=this.doneEntries()
   if(!entries.length)return false
+  this.dismissPreview()
   this.closeWorkerScreen()
   if(this.peekRef){this.peekRef=null;this.refreshTray()}
   const id=donePagePrefix+(++this.screenSerial)
@@ -3988,6 +4023,7 @@ export class TspProxy{
  }
  private closeWorkerScreen(){
   if(!this.screen)return
+  this.dismissPreview()
   this.review.unmount()
   const frame=apc('x',{id:this.screen.id})
   this.screen=undefined
@@ -4317,6 +4353,7 @@ export class TspProxy{
    this.cancelPendingInput()
    if(literal&&local&&!discard&&!page&&!roster&&request===this.workerRequest&&address===this.fleet.address)this.workerKey(literal)
    if(escape&&!discard){
+    if(this.composerImages.previewOpen){this.dismissPreview();return}
     if(!local){
      const key=this.mediaDrop.keys('\x1b')
      if(key)this.events.writeChild?.(key)
@@ -4529,6 +4566,7 @@ export class TspProxy{
     if((guard||streaming&&(this.mediaDrop.pending||this.discardMediaFrame))&&/^\x1b(?:\[[0-9:;?>=]*|O)$/.test(rest))break
     const next=s.indexOf('\x1b',i+1),end=next<0?s.length:next
     const keys=guard?readOnlyHubKeys(s.slice(i,end),top.mutations):s.slice(i,end)
+    if(this.composerImages.previewOpen&&/^(?:\x1b|\x1b\[27(?:;[0-9:]*)?u)$/.test(keys)){this.dismissPreview();i=end;continue}
     if(keys&&!this.nativeScreens.size)this.rosterDraw=undefined
     if(!this.discardMediaFrame&&!this.nativeScreens.size)this.observeMainKeys(keys)
     const data=this.mediaDrop.pending&&!this.discardMediaFrame&&!keys.startsWith('\x1b')
@@ -4604,6 +4642,7 @@ export class TspProxy{
     this.mediaDrop.nativeMedia=this.composerImages.stableKeys=false
     if(Array.isArray(j.kinds)){this.helloKinds=new Set(j.kinds);this.readPreviews.invalidate()}
     this.composerImages.enabled=!this.helloKinds||this.helloKinds.has('image')
+    this.syncComposerPreview()
     this.composerImages.annotate=false
     if(Number.isSafeInteger(j.apc)&&j.apc>=128)this.apcLimit=Math.min(j.apc,65_536)
     this.credits=Number.isSafeInteger(j.credits)&&j.credits>0?j.credits:2
@@ -4705,8 +4744,13 @@ export class TspProxy{
   }
   if(j.sf!==undefined&&j.sf!==this.surfaceId)return false
   const ids=new Set<string>(Array.isArray(j.ids)?j.ids:[j.id??j.sf])
-  if(ids.has('layer')||ids.has(this.surfaceId))this.layers=[]
-  else this.layers=this.layers.filter(layer=>!ids.has(layer.id))
+  if(ids.has('orch.composer.chipPreview'))this.dismissPreview()
+  if(ids.has('layer')||ids.has(this.surfaceId)){
+   this.layers=[]
+   this.layerMounted=false
+   this.dismissPreview()
+   this.syncComposerPreview()
+  }else this.layers=this.layers.filter(layer=>!ids.has(layer.id))
   if(ids.has(rosterId)||ids.has('layer')||ids.has(this.surfaceId)){
    this.agents.selected=undefined
    this.agents.picker=undefined
@@ -5444,6 +5488,7 @@ export async function runTspWrap(argv:string[]){
   stopInput()
   if(!fastStdin)process.stdin.pause()
   clearInterval(ticker)
+  proxy.close()
   void foreground?.close()
   udp.close()
   cleanupCustomBridge?.()
