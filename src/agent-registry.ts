@@ -1,6 +1,6 @@
 import {readFileSync, statSync} from 'node:fs'
 import {homedir} from 'node:os'
-import {delimiter, join, resolve} from 'node:path'
+import {basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep} from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {codexConfig, providerProfile} from './provider-profiles'
 
@@ -16,6 +16,8 @@ export interface AgentSpec {
 }
 
 interface DiscoveryOptions {settingsPath?: string; localAppData?: string; path?: string; agentOverrides?: AgentSpec[]}
+
+export interface ClaudeCliOptions {localAppData?: string; path?: string; env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform; arch?: string}
 
 const windows = process.platform === 'win32'
 const shimDir = fileURLToPath(new URL('../shims', import.meta.url))
@@ -46,6 +48,65 @@ function isFile(path: string) {
  try { return statSync(path).isFile() } catch { return false }
 }
 
+function ternDataDir(localAppData: string | undefined, platform = process.platform, env = process.env) {
+ const local = localAppData ?? (platform === 'win32' ? env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local') : undefined)
+ return platform === 'win32' || local
+  ? join(local ?? join(homedir(), 'AppData', 'Local'), 'Tern')
+  : join(env.XDG_DATA_HOME ?? join(homedir(), '.local', 'share'), 'tern')
+}
+
+function claudeSdkPackages(platform: NodeJS.Platform, arch: string) {
+ const base = `claude-agent-sdk-${platform}-${arch}`
+ if (platform !== 'linux') return [base]
+ let musl = false
+ if (process.platform === 'linux') {
+  try {
+   const report = process.report?.getReport() as {header?: {glibcVersionRuntime?: string}} | undefined
+   musl = !report?.header?.glibcVersionRuntime
+  } catch {}
+ }
+ const alternate = `${base}-musl`
+ return musl ? [alternate, base] : [base, alternate]
+}
+
+function claudeModuleRoots(adapterPath: string) {
+ if (!isAbsolute(adapterPath)) return []
+ let dir = dirname(adapterPath)
+ while (basename(dir) !== 'node_modules') {
+  const parent = dirname(dir)
+  if (parent === dir) return [join(dirname(adapterPath), 'node_modules')]
+  dir = parent
+ }
+ const parts = relative(dir, adapterPath).split(sep)
+ const packageParts = parts[0]?.startsWith('@') ? parts.slice(0, 2) : parts.slice(0, 1)
+ const packageRoot = parts.length > 1 ? join(dir, ...packageParts) : dir
+ return [...new Set([join(packageRoot, 'node_modules'), dir])]
+}
+
+function claudeBundleCandidates(adapterPath: string, packages: string[], binary: string) {
+ return claudeModuleRoots(adapterPath).flatMap(root => packages.flatMap(pkg => [
+  join(root, '@anthropic-ai', pkg, binary),
+  join(root, '@anthropic-ai', 'claude-agent-sdk', 'node_modules', '@anthropic-ai', pkg, binary),
+ ]))
+}
+
+export function resolveClaudeCli(opts: ClaudeCliOptions = {}): string | undefined {
+ const env = opts.env ?? process.env
+ const platform = opts.platform ?? process.platform
+ const arch = opts.arch ?? process.arch
+ if (env.CLAUDE_CODE_EXECUTABLE) return env.CLAUDE_CODE_EXECUTABLE
+ const onPath = executable(platform === 'win32' ? 'claude.exe' : 'claude', opts.path ?? env.PATH ?? '')
+ if (onPath) return onPath
+ const binary = platform === 'win32' ? 'claude.exe' : 'claude'
+ const packages = claudeSdkPackages(platform, arch)
+ const adapterRoot = join(ternDataDir(opts.localAppData, platform, env), 'agents', 'claude')
+ const roots = [
+  ...(env.TERN_CLAUDE_ACP ? claudeBundleCandidates(env.TERN_CLAUDE_ACP, packages, binary) : []),
+  ...claudeBundleCandidates(join(adapterRoot, 'node_modules', '@agentclientprotocol', 'claude-agent-acp', 'dist', 'index.js'), packages, binary),
+ ]
+ return roots.find(isFile)
+}
+
 function customAgents(settingsPath: string): AgentSpec[] {
  let entries: unknown
  try {
@@ -71,9 +132,7 @@ function customAgents(settingsPath: string): AgentSpec[] {
 
 export function discoverAgents(opts: DiscoveryOptions = {}): AgentSpec[] {
  const localAppData = opts.localAppData ?? process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local')
- const ternData = windows || opts.localAppData
-  ? join(localAppData, 'Tern')
-  : join(process.env.XDG_DATA_HOME ?? join(homedir(), '.local', 'share'), 'tern')
+ const ternData = ternDataDir(opts.localAppData)
  const launcher = executable('node') ?? executable('bun') ?? process.execPath
  const nodeAgent = (id: string, name: string, pkg: string, override?: string): AgentSpec => {
   const script = override || join(ternData, 'agents', id, 'node_modules', '@agentclientprotocol', pkg, 'dist', 'index.js')

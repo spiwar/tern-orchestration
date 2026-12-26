@@ -2,7 +2,7 @@ import {afterEach, expect, spyOn, test} from 'bun:test'
 import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {delimiter, dirname, join, resolve} from 'node:path'
-import {discoverAgents, providerIcon, resolveAgent} from '../src/agent-registry'
+import {discoverAgents, providerIcon, resolveAgent, resolveClaudeCli} from '../src/agent-registry'
 import {providerProfile} from '../src/provider-profiles'
 import {probeAgentCatalog} from '../src/agent-catalog'
 import {createBroker} from '../src/broker'
@@ -170,6 +170,82 @@ test('built-in Claude skips batch files and shims, prefers an explicit CLI and o
   if(prior===undefined)delete process.env.CLAUDE_CODE_EXECUTABLE
   else process.env.CLAUDE_CODE_EXECUTABLE=prior
  }
+})
+
+test('Claude CLI resolution prefers explicit executables and PATH, then trusted bundled SDK layouts',()=>{
+ const dir=tempDir(),local=join(dir,'Tern with spaces'),adapterRoot=join(local,'Tern','agents','claude')
+ const binary=process.platform==='win32'?'claude.exe':'claude'
+ const pkg=join(adapterRoot,'node_modules','@anthropic-ai',`claude-agent-sdk-${process.platform}-${process.arch}`)
+ const bundled=join(pkg,binary)
+ mkdirSync(pkg,{recursive:true});writeFileSync(bundled,'',{mode:0o755})
+ const env={} as NodeJS.ProcessEnv
+ try{
+  expect(resolveClaudeCli({localAppData:local,env,path:''})).toBe(bundled)
+  const pathDir=join(dir,'bin with spaces')
+  mkdirSync(pathDir)
+  const onPath=join(pathDir,binary)
+  writeFileSync(onPath,'',{mode:0o755})
+  expect(resolveClaudeCli({localAppData:local,env,path:pathDir})).toBe(onPath)
+  expect(resolveClaudeCli({localAppData:local,env,path:[resolve('shims'),pathDir].join(delimiter)})).toBe(onPath)
+  env.CLAUDE_CODE_EXECUTABLE=process.execPath
+  expect(resolveClaudeCli({localAppData:local,env,path:pathDir})).toBe(process.execPath)
+  const explicitRoot=join(dir,'custom adapter with spaces')
+  const explicitAdapter=join(explicitRoot,'node_modules','@agentclientprotocol','claude-agent-acp','dist','index.js')
+  mkdirSync(dirname(explicitAdapter),{recursive:true});writeFileSync(explicitAdapter,'')
+  const nested=join(explicitRoot,'node_modules','@agentclientprotocol','claude-agent-acp','node_modules','@anthropic-ai',`claude-agent-sdk-${process.platform}-${process.arch}`,binary)
+  mkdirSync(dirname(nested),{recursive:true});writeFileSync(nested,'',{mode:0o755})
+  delete env.CLAUDE_CODE_EXECUTABLE
+  env.TERN_CLAUDE_ACP=explicitAdapter
+  expect(resolveClaudeCli({localAppData:local,env,path:''})).toBe(nested)
+ }finally{
+  delete env.CLAUDE_CODE_EXECUTABLE
+  delete env.TERN_CLAUDE_ACP
+ }
+})
+
+test('Claude CLI resolution honors nested SDK packages and reports missing binaries',()=>{
+ const dir=tempDir(),local=join(dir,'Tern'),adapterRoot=join(local,'Tern','agents','claude')
+ const binary=process.platform==='win32'?'claude.exe':'claude'
+ const env={} as NodeJS.ProcessEnv
+ expect(resolveClaudeCli({localAppData:local,env,path:''})).toBeUndefined()
+ const nested=join(adapterRoot,'node_modules','@anthropic-ai','claude-agent-sdk','node_modules','@anthropic-ai',`claude-agent-sdk-${process.platform}-${process.arch}`,binary)
+ mkdirSync(dirname(nested),{recursive:true});writeFileSync(nested,'',{mode:0o755})
+ expect(resolveClaudeCli({localAppData:local,env,path:''})).toBe(nested)
+})
+
+test('Claude CLI resolution never searches parent node_modules for TERN_CLAUDE_ACP',()=>{
+ const dir=tempDir(),local=join(dir,'Tern'),binary=process.platform==='win32'?'claude.exe':'claude'
+ const pkg=`claude-agent-sdk-${process.platform}-${process.arch}`
+ const env={} as NodeJS.ProcessEnv
+ const forbidden=join(dir,'node_modules','@anthropic-ai',pkg,binary)
+ mkdirSync(dirname(forbidden),{recursive:true});writeFileSync(forbidden,'',{mode:0o755})
+ const adapter=join(dir,'project','src','adapter.js')
+ mkdirSync(dirname(adapter),{recursive:true});writeFileSync(adapter,'')
+ env.TERN_CLAUDE_ACP=adapter
+ expect(resolveClaudeCli({localAppData:local,env,path:''})).toBeUndefined()
+ const own=join(dir,'project','src','node_modules','@anthropic-ai',pkg,binary)
+ mkdirSync(dirname(own),{recursive:true});writeFileSync(own,'',{mode:0o755})
+ expect(resolveClaudeCli({localAppData:local,env,path:''})).toBe(own)
+ env.TERN_CLAUDE_ACP='project/src/adapter.js'
+ expect(resolveClaudeCli({localAppData:local,env,path:''})).toBeUndefined()
+})
+
+test('Claude CLI resolution derives package names and binary names for other platforms',()=>{
+ const dir=tempDir(),local=join(dir,'Tern'),root=join(local,'Tern','agents','claude','node_modules','@anthropic-ai')
+ const cases=[
+  ['linux','arm64','claude-agent-sdk-linux-arm64-musl','claude'],
+  ['darwin','arm64','claude-agent-sdk-darwin-arm64','claude'],
+  ['win32','x64','claude-agent-sdk-win32-x64','claude.exe'],
+ ] as const
+ for(const [, ,pkg,binary] of cases){
+  const packageDir=join(root,pkg)
+  mkdirSync(packageDir,{recursive:true});writeFileSync(join(packageDir,binary),'',{mode:0o755})
+ }
+ const env={} as NodeJS.ProcessEnv
+ for(const [platform,arch,pkg,binary] of cases){
+  expect(resolveClaudeCli({localAppData:local,env,path:'',platform,arch})).toBe(join(root,pkg,binary))
+ }
+ expect(resolveClaudeCli({localAppData:local,env,path:'',platform:'freebsd',arch:'x64'})).toBeUndefined()
 })
 
 test('migrates an existing workers table and preserves legacy rows',()=>{

@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import {defaultSettingsPath} from './agent-registry'
+import {defaultSettingsPath, resolveAgent, resolveClaudeCli} from './agent-registry'
 import type {ShellHookOptions} from './shell-hook'
 import {existsSync,mkdirSync,copyFileSync,readFileSync,writeFileSync,renameSync,rmSync} from 'node:fs'
 import {join,dirname} from 'node:path'
@@ -75,6 +75,7 @@ export async function uninstall(settingsPath=defaultSettingsPath(),skipLink=fals
  removeShellHook(shellHookOptions)
  return{settingsPath,installed:false}
 }
+
 
 async function main(){
  if(cmd==='broker'){
@@ -161,10 +162,19 @@ async function main(){
   await serveMcp()
  }
  else if(cmd==='agent-cli'){
-  const {resolveAgent}=await import('./agent-registry')
-  const agent=resolveAgent(args[1])
-  if(agent.source!=='custom')throw new Error(`The ${agent.id} CLI executable was not found on PATH`)
-  process.exitCode=await Bun.spawn([agent.command,...agent.args,...args.slice(2)],{stdin:'inherit',stdout:'inherit',stderr:'inherit',env:{...process.env,...agent.env,TERN_ORCH_TSP_WRAPPED:'1'}}).exited
+  const rest=args.slice(2),auth=rest[0]?.toLowerCase()==='auth'&&(rest[1]?.toLowerCase()==='login'||rest[1]?.toLowerCase()==='status')
+  let command:string[],env:Record<string,string|undefined>=process.env
+  if(args[1]?.toLowerCase()==='claude'&&auth){
+   const cli=resolveClaudeCli()
+   if(!cli)throw new Error('Claude CLI executable not found for auth. Add Claude Code to PATH, set CLAUDE_CODE_EXECUTABLE, or install the Tern Claude adapter with its bundled SDK binary.')
+   command=[cli,...rest]
+  }else{
+   const agent=resolveAgent(args[1])
+   if(agent.source!=='custom')throw new Error(`The ${agent.id} CLI executable was not found on PATH`)
+   command=[agent.command,...agent.args,...rest]
+   env={...process.env,...agent.env,TERN_ORCH_TSP_WRAPPED:'1'}
+  }
+  process.exitCode=await Bun.spawn(command,{stdin:'inherit',stdout:'inherit',stderr:'inherit',env}).exited
  }
  else if(cmd==='install'||cmd==='uninstall'){
   const operation=cmd==='install'?install:uninstall
