@@ -1,0 +1,217 @@
+import {afterEach,expect,test} from 'bun:test'
+import {mkdirSync,mkdtempSync,realpathSync,rmSync,writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {pathToFileURL} from 'node:url'
+import {loadEmojiPack} from '../src/emoji-pack'
+import {updateView,type ViewNode} from '../src/fleet-chrome'
+import {workerChatBlocks} from '../src/tsp-proxy'
+import type {QueuedWorkerMessage,TranscriptEntry,ToolEvent,WorkerView} from '../src/types'
+import {decorateWorkerReplies} from '../src/worker-visuals'
+
+const dirs:string[]=[]
+function tempDir(){
+ const dir=mkdtempSync(join(tmpdir(),'tern-worker-visuals-'))
+ dirs.push(dir)
+ return dir
+}
+afterEach(()=>{for(const dir of dirs.splice(0))rmSync(dir,{recursive:true,force:true})})
+
+function workerView(patch:{worker?:Partial<WorkerView['worker']>;dispatches?:WorkerView['dispatches'];transcript?:TranscriptEntry[];tools?:ToolEvent[];queuedMessages?:QueuedWorkerMessage[]}={}):WorkerView{
+ const id='w_visual'
+ const worker:WorkerView['worker']={id,name:'Visual',agent:'codex',status:'done',windowKey:'w',pane:'p',cwd:'/repo',worktreePath:'/repo/.worktrees/wt1',mode:'auto',dismissed:false,createdAt:1,updatedAt:2,settledAt:3,toolCount:0,filesModified:[],task:'Task'}
+ return {
+  worker:{...worker,...patch.worker},
+  dispatches:patch.dispatches??[{id:'d1',workerId:id,task:'Task',status:'done',createdAt:1,finishedAt:2,reported:false}],
+  tools:patch.tools??[],
+  transcript:patch.transcript??[],
+  queuedMessages:patch.queuedMessages,
+ }
+}
+function entry(kind:TranscriptEntry['kind'],text:string,id=1,extra:Partial<TranscriptEntry>={}):TranscriptEntry{
+ return {id,workerId:'w_visual',dispatchId:'d1',kind,text,createdAt:id,...extra}
+}
+function all(nodes:ViewNode[]):ViewNode[]{
+ return nodes.flatMap(node=>[node,...all(node.c??[])])
+}
+function emojiTag(bytes:Buffer){
+ return `<img src="data:image/png;base64,${bytes.toString('base64')}" width="20" height="20" alt=":gigachad:">`
+}
+
+test('worker chat decorates only direct assistant prose and the latest fallback while preserving transcript and worktree cwd',()=>{
+ const dir=tempDir(),bytes=Buffer.from('89504e470d0a1a0a','hex')
+ writeFileSync(join(dir,'gigachad.png'),bytes)
+ const pack=loadEmojiPack(dir),tag=emojiTag(bytes),worktree='/repo/.worktrees/wt1'
+ const rawMessage=`:gigachad:\n<iframe src="https://example.org/demo" title="Compare" height="800"></iframe>\nAfter`
+ const rawThought=`:gigachad:\n<iframe src="https://example.org/thought"></iframe>`
+ const rawTask=`:gigachad:\n<iframe src="https://example.org/task"></iframe>`
+ const rawReport=`:gigachad:\n<iframe src="https://example.org/report"></iframe>`
+ const rawQueued=`:gigachad:\n<iframe src="https://example.org/queued"></iframe>`
+ const rawTool=`:gigachad:\n<iframe src="https://example.org/tool"></iframe>`
+ const transcript=[
+  entry('message',rawMessage,1),
+  entry('thought',rawThought,2),
+  entry('system','Permission requested: <iframe src="https://example.org/system"></iframe> :gigachad:',3),
+  entry('report',rawReport,4,{report:{files_modified:['a.ts'],report_path:'report.md'}}),
+ ]
+ const view=workerView({
+  dispatches:[{id:'d1',workerId:'w_visual',task:rawTask,status:'done',createdAt:1,finishedAt:2,reported:true}],
+  transcript,
+  tools:[{workerId:'w_visual',dispatchId:'d1',id:1,label:'Run',kind:'execute',state:'ok',t0:2,t1:3,target:'cmd',output:rawTool}],
+  queuedMessages:[{id:'q1',workerId:'w_visual',task:rawQueued,status:'queued',createdAt:3}],
+ })
+ const blocks=workerChatBlocks(view),root='orch.chat.w_visual.d1'
+ decorateWorkerReplies(blocks,worktree,true,pack)
+ const nodes=all(blocks),byId=new Map(nodes.map(node=>[node.id,node]))
+ const message=byId.get(root+'.entry.1')!
+ expect(message.c?.some(node=>node.k==='web'&&node.p?.url==='https://example.org/demo'&&node.p?.h===800)).toBe(true)
+ expect(message.c?.some(node=>node.k==='col')).toBe(false)
+ expect(message.c?.filter(node=>node.k==='md').map(node=>node.p?.text).join('')).toContain(tag)
+ expect(message.c?.filter(node=>node.k==='md').every(node=>node.p?.cwd===worktree)).toBe(true)
+ expect(byId.get(root+'.entry.2.text')?.p?.text).toBe(rawThought)
+ expect(byId.get(root+'.task')?.p?.text).toBe(rawTask)
+ expect(byId.get(root+'.summary')?.p?.text).toBe(rawReport)
+ expect(byId.get('orch.chat.w_visual.queued.q1.text')?.p?.text).toBe(rawQueued)
+ expect(nodes.find(node=>node.p?.text===rawTool)).toBeDefined()
+ expect(nodes.some(node=>node.k==='web'&&node.p?.url?.includes('/thought'))).toBe(false)
+ expect(nodes.some(node=>node.k==='web'&&node.p?.url?.includes('/task'))).toBe(false)
+ expect(nodes.some(node=>node.k==='web'&&node.p?.url?.includes('/report'))).toBe(false)
+ expect(nodes.some(node=>node.k==='web'&&node.p?.url?.includes('/queued'))).toBe(false)
+ expect(nodes.some(node=>node.k==='web'&&node.p?.url?.includes('/tool'))).toBe(false)
+ expect(transcript.map(item=>item.text)).toEqual([rawMessage,rawThought,'Permission requested: <iframe src="https://example.org/system"></iframe> :gigachad:',rawReport])
+})
+
+test('latest fallback output gets emoji and inline pages when a dispatch has no message entry',()=>{
+ const dir=tempDir(),bytes=Buffer.from('89504e470d0a1a0a','hex')
+ writeFileSync(join(dir,'gigachad.png'),bytes)
+ const pack=loadEmojiPack(dir),tag=emojiTag(bytes),worktree='/repo/.worktrees/wt1'
+ const raw=`:gigachad:\n<iframe src="https://example.org/fallback" title="Fallback"></iframe>\nDone`
+ const blocks=workerChatBlocks(workerView({worker:{output:raw}}))
+ decorateWorkerReplies(blocks,worktree,true,pack)
+ const reply=blocks.find(node=>node.id==='orch.chat.w_visual.d1.reply')!
+ expect(reply.c?.some(node=>node.k==='web'&&node.p?.url==='https://example.org/fallback')).toBe(true)
+ expect(reply.c?.filter(node=>node.k==='md').map(node=>node.p?.text).join('')).toContain(tag)
+ expect(reply.c?.filter(node=>node.k==='md').every(node=>node.p?.cwd===worktree)).toBe(true)
+})
+
+test('streaming emits safe links, final embeds once, and stable ids keep incremental diffs append-only',()=>{
+ const raw='Before\n<iframe src="https://example.org/demo" title="Compare" height="800"></iframe>\nAfter'
+ const make=(text:string,stream:boolean):ViewNode[]=>[{
+  id:'reply',k:'col',p:{role:'omp.assistant',chatPart:'reply'},
+  c:[{id:'msg',k:'md',p:{text,cwd:'/worktree',...(stream?{stream:true}:{})}}],
+ }]
+ const streaming=make(raw,true)
+ decorateWorkerReplies(streaming,'/worktree',true,undefined)
+ const live=streaming[0].c!
+ expect(live.some(node=>node.k==='web')).toBe(false)
+ expect(live.some(node=>node.k==='md'&&node.p?.text.includes('https://example.org/demo'))).toBe(true)
+ expect(live.every(node=>node.p?.stream===true)).toBe(true)
+ const old=structuredClone(streaming)
+ const final=make(raw,false)
+ decorateWorkerReplies(final,'/worktree',true,undefined)
+ const settled=final[0].c!
+ const web=settled.find(node=>node.k==='web')!
+ expect(web.p).toEqual({url:'https://example.org/demo',title:'Compare',h:800})
+ const ids=settled.map(node=>node.id)
+ expect(ids).toHaveLength(3)
+ expect(ids[0].startsWith('msg.')&&ids[2].startsWith('msg.')).toBe(true)
+ expect(settled.filter(node=>node.k==='md').every(node=>!node.p?.stream&&node.p?.cwd==='/worktree')).toBe(true)
+ const ops:unknown[][]=[]
+ updateView(ops,old[0],final[0])
+ expect(ops).toContainEqual(['add',web.id,'reply',ids[2],web])
+ expect(ops.some(op=>op[0]==='del'&&(op[1]===ids[0]||op[1]===ids[2]))).toBe(false)
+ const repeated=structuredClone(final)
+ decorateWorkerReplies(repeated,'/worktree',true,undefined)
+ expect(repeated[0].c?.map(node=>node.id)).toEqual(ids)
+ const appended=make(raw+' tail',false)
+ decorateWorkerReplies(appended,'/worktree',true,undefined)
+ const diff:unknown[][]=[]
+ updateView(diff,structuredClone(final[0]),appended[0])
+ expect(diff).toContainEqual(['text',ids[2],'append',' tail'])
+})
+
+test('web=false and TERN_ORCH_EMBEDS=0 fall back to escaped markdown links instead of live web nodes',()=>{
+ const raw='<iframe src="https://example.org/demo" title="Compare"></iframe>'
+ const blocks=():ViewNode[]=>[{id:'reply',k:'col',p:{role:'omp.assistant',chatPart:'reply'},c:[{id:'msg',k:'md',p:{text:raw}}]}]
+ const previous=process.env.TERN_ORCH_EMBEDS
+ try{
+  delete process.env.TERN_ORCH_EMBEDS
+  const unsupported=blocks()
+  decorateWorkerReplies(unsupported,'/worktree',false,undefined)
+  expect(unsupported[0].c?.some(node=>node.k==='web')).toBe(false)
+  expect(unsupported[0].c?.map(node=>node.p?.text??'').join('')).toContain('https://example.org/demo')
+  expect(unsupported[0].c?.map(node=>node.p?.text??'').join('')).not.toContain('<iframe')
+  process.env.TERN_ORCH_EMBEDS='0'
+  const optedOut=blocks()
+  decorateWorkerReplies(optedOut,'/worktree',true,undefined)
+  expect(optedOut[0].c?.some(node=>node.k==='web')).toBe(false)
+  expect(optedOut[0].c?.map(node=>node.p?.text??'').join('')).toContain('https://example.org/demo')
+  expect(optedOut[0].c?.map(node=>node.p?.text??'').join('')).not.toContain('<iframe')
+ }finally{
+  if(previous===undefined)delete process.env.TERN_ORCH_EMBEDS
+  else process.env.TERN_ORCH_EMBEDS=previous
+ }
+})
+
+test('worker worktree resolves local pages anywhere and missing cwd keeps absolute pages',()=>{
+ const root=tempDir(),work=join(root,'work'),page=join(work,'page.html'),outside=join(root,'outside.htm')
+ mkdirSync(work)
+ writeFileSync(page,'<title>Local</title>')
+ writeFileSync(outside,'<title>Outside</title>')
+ const realPage=realpathSync(page),realOutside=realpathSync(outside)
+ const raw='<iframe src="page.html" title="Local" height="360"></iframe>\n<iframe src="../outside.htm" title="Outside"></iframe>'
+ const blocks=workerChatBlocks(workerView({
+  worker:{cwd:root,worktreePath:work},
+  transcript:[entry('message',raw,1)],
+  dispatches:[{id:'d1',workerId:'w_visual',task:'Task',status:'done',createdAt:1,finishedAt:2,reported:false}],
+ }))
+ decorateWorkerReplies(blocks,work,true,undefined)
+ const nodes=all(blocks)
+ const webs=nodes.filter(node=>node.k==='web')
+ expect(webs.map(node=>node.p)).toEqual([
+  {url:pathToFileURL(realPage).href,title:'Local',h:360},
+  {url:pathToFileURL(realOutside).href,title:'Outside'},
+ ])
+ expect(nodes.filter(node=>node.k==='md'&&node.id.startsWith('orch.chat.w_visual.d1.entry.1.text.')).every(node=>node.p?.cwd===work)).toBe(true)
+
+ const remote='https://example.org/remote'
+ const missing:ViewNode[]=[{id:'reply',k:'col',p:{role:'omp.assistant',chatPart:'reply'},c:[{
+  id:'msg',k:'md',p:{text:`<iframe src="${remote}"></iframe>\n<iframe src="page.html"></iframe>\n<iframe src="${pathToFileURL(realPage).href}"></iframe>`},
+ }]}]
+ decorateWorkerReplies(missing,undefined,true,undefined)
+ const missingWebs=all(missing).filter(node=>node.k==='web')
+ expect(missingWebs.map(node=>node.p)).toEqual([{url:remote},{url:pathToFileURL(realPage).href}])
+ expect(all(missing).filter(node=>node.k==='md').every(node=>node.p?.cwd===undefined)).toBe(true)
+ expect(all(missing).map(node=>node.p?.text??'').join('')).toContain('page.html')
+})
+
+test('direct reply prose is decorated while thoughts, users, tools, reports and other chat parts stay literal',()=>{
+ const raw='<iframe src="https://example.org/direct"></iframe>'
+ const untouched=(id:string,role:string,chatPart?:string):ViewNode=>({
+  id,k:'md',p:{text:`:gigachad:\n<iframe src="https://example.org/${id}"></iframe>`,...(role?{role}:{}),...(chatPart?{chatPart}:{})},
+ })
+ const blocks:ViewNode[]=[
+  {id:'reply',k:'col',p:{role:'omp.assistant',chatPart:'reply'},c:[
+   {id:'reply.md',k:'md',p:{text:raw}},
+   {id:'reply.thought',k:'section',p:{role:'omp.thinking',chatPart:'thought'},c:[untouched('nested-thought','omp.thinking','thought')]},
+   {id:'reply.footer',k:'row',p:{role:'omp.turn.usage'},c:[]},
+  ]},
+  {id:'latest',k:'col',p:{role:'omp.assistant',chatPart:'reply'},c:[{id:'latest.md',k:'md',p:{text:'<iframe src="https://example.org/latest"></iframe>'}}]},
+  {id:'user',k:'col',p:{role:'omp.user',chatPart:'prompt'},c:[{id:'user.card',k:'card',c:[untouched('user','omp.user','prompt')]}]},
+  {id:'tool',k:'tool',p:{role:'omp.tool.read'},c:[untouched('tool','omp.tool.read')]},
+  {id:'report',k:'card',p:{head:'Report'},c:[untouched('report','')]},
+  {id:'other',k:'col',p:{role:'omp.assistant',chatPart:'thought'},c:[untouched('other','omp.assistant','thought')]},
+ ]
+ decorateWorkerReplies(blocks,'/worktree',true,undefined)
+ const nodes=all(blocks),byId=new Map(nodes.map(node=>[node.id,node]))
+ const reply=byId.get('reply')!
+ expect(reply.c?.some(node=>node.k==='web'&&node.p?.url==='https://example.org/direct')).toBe(true)
+ expect(reply.c?.at(-1)).toMatchObject({id:'reply.footer',k:'row'})
+ expect(byId.get('latest')?.c?.some(node=>node.k==='web'&&node.p?.url==='https://example.org/latest')).toBe(true)
+ expect(byId.get('nested-thought')?.p?.text).toContain(':gigachad:')
+ expect(byId.get('user')?.p?.text).toContain(':gigachad:')
+ expect(byId.get('tool')?.p?.text).toContain(':gigachad:')
+ expect(byId.get('report')?.p?.text).toContain(':gigachad:')
+ expect(byId.get('other')?.p?.text).toContain(':gigachad:')
+ expect(nodes.filter(node=>node.k==='web').map(node=>node.p?.url)).toEqual(['https://example.org/direct','https://example.org/latest'])
+})

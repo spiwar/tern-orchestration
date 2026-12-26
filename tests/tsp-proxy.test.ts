@@ -2,7 +2,7 @@ import {test,expect,vi,spyOn} from 'bun:test'
 import {wrappedReceipt} from '../omp-extension/tern-orchestration'
 import {TspProxy,type TspEvents,acpArgvAgent,acpChildEnv,apc,createInjectionWriter,createTrayBridge,inlineAgentNode,parseOsc7Path,stripShimsFromPath,tapeNode,trayFrame,trayNode,workerChatBlocks} from '../src/tsp-proxy'
 import {providerProfile} from '../src/provider-profiles'
-import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
+import {mkdirSync,mkdtempSync,realpathSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {delimiter,join,resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
@@ -13,6 +13,8 @@ import {InspectorIdentity} from '../src/inspector-identity'
 import {TraySession} from '../src/tray-session'
 import type {CoordinatorBinding,NativeAgent,TrayWorkerSnapshot,WorkerView} from '../src/types'
 import {widgetNode,type WidgetSpec} from '../src/widget-nodes'
+import {fleetJobs} from '../src/fleet-chrome'
+import type {BackgroundJob} from '../src/background-jobs'
 
 test('stripShimsFromPath removes Windows shim entries while preserving the remaining PATH',()=>{
  const before='C:\\Program Files (x86)\\Agent Tools\\bin'
@@ -50,7 +52,7 @@ test.skipIf(process.platform!=='win32')('Windows ACP child resolves the adapterâ
 const w=(id:string,status:TrayWorkerSnapshot['status']):TrayWorkerSnapshot=>({id,name:id,agent:'codex',status,elapsedMs:19700,toolCount:15,doing:'Grep shader',model:'gpt-5.4',effort:'xhigh',stats:'2%',task:'task',filesModified:[],events:[]})
 function setup(workers=[w('b','running'),w('a','failed')],workerView?:(id:string)=>Promise<WorkerView|undefined>,toolDetail?:TspEvents['toolDetail']){
  const injected:string[]=[],actions:any[]=[],sent:any[]=[]
- const p=new TspProxy({workers:()=>workers,workerView,toolDetail,action:(a,v)=>actions.push([a,v]),sendWorker:(id,text,mode)=>sent.push([id,text,mode])},s=>{if(s.startsWith('\x1b_tsp;f;'))injected.push(s)})
+ const p=new TspProxy({workers:()=>workers,workerView,toolDetail,action:(a,v)=>actions.push([a,v]),sendWorker:(id,text,mode)=>sent.push([id,text,mode])},s=>{if(s.startsWith('\x1b_tsp;f;'))injected.push(s)},undefined,undefined,undefined)
  return{p,injected,actions,workers,sent}
 }
 const frameOps=(frame:string|Uint8Array)=>JSON.parse(Buffer.from(frame).toString().slice(8,-2)).ops as any[]
@@ -418,7 +420,11 @@ function wireTree(strict=false){
   }
  }
  const doneRows=()=>[...nodes.values()].filter(n=>n.props.role==='omp.tray.done.item').map(n=>n.props.ref)
- return {nodes,apply,doneRows,children:(id:string)=>nodes.get(id)?.children,props:(id:string)=>nodes.get(id)?.props}
+ const text=(id:string)=>{
+  const value=nodes.get(id)?.props.text
+  return typeof value==='string'?value:undefined
+ }
+ return {nodes,apply,doneRows,children:(id:string)=>nodes.get(id)?.children,props:(id:string)=>nodes.get(id)?.props,text}
 }
 
 test('native omp chunked frames discover the composer, tray and HUD on their own surface',()=>{
@@ -3105,6 +3111,477 @@ function withEmojiProxy(check:(proxy:TspProxy,tag:string)=>void,image:Buffer=pix
   rmSync(dir,{recursive:true,force:true})
  }
 }
+
+test('ACP pages render as ordered sibling segments after streaming and preserve original handoff text',()=>withEmojiProxy((p,emoji)=>{
+ const src='<iframe src="https://example.org/demo" title="Compare" height="800"></iframe>'
+ const raw=`:gigachad:\n${src}\nAfter`
+ const reply={id:'reply',k:'col',p:{role:'omp.assistant'},c:[{id:'body',k:'md',p:{text:raw,stream:true}}]}
+ const first=acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col',c:[reply]}]])
+ expect(JSON.stringify(first)).not.toContain('"k":"web"')
+ const ui=wireTree()
+ ui.apply(first)
+ expect(ui.children('reply')).toEqual(['orch.page.body.md.0','orch.page.body.md.1','orch.page.body.md.2','body'])
+ expect(ui.props('body')?.hidden).toBe(true)
+ expect(ui.children('reply')!.every(id=>ui.props(id)?.stream===true)).toBe(true)
+ expect(ui.props('orch.page.body.md.1')).toMatchObject({text:'[Compare](<https://example.org/demo>)'})
+ const settled=acpOps(p,2,[['set','body',{stream:null}]])
+ ui.apply(settled)
+ expect(ui.children('reply')).toEqual(['orch.page.body.md.0','orch.page.body.web.1','orch.page.body.md.2','body'])
+ expect(ui.props('orch.page.body.md.0')).toMatchObject({text:emoji+'\n'})
+ expect(ui.props('orch.page.body.web.1')).toEqual({url:'https://example.org/demo',title:'Compare',h:800})
+ expect(ui.props('orch.page.body.md.2')).toMatchObject({text:'\nAfter'})
+ expect(ui.props('body')?.hidden).toBe(true)
+ expect(p.captureTranscript()[0].text).toBe(raw)
+ const edited=acpOps(p,3,[['text','body','append','!']])
+ expect(edited).toContainEqual(['text','orch.page.body.md.2','append','!'])
+ ui.apply(edited)
+ expect(ui.props('orch.page.body.md.2')?.text).toBe('\nAfter!')
+ const removed=acpOps(p,4,[['splice','body',raw.indexOf(src),src.length,'removed']])
+ expect(removed).toContainEqual(['set','body',{hidden:false}])
+ ui.apply(removed)
+ expect(ui.children('reply')).toEqual(['body'])
+ expect(ui.props('body')?.hidden).toBe(false)
+ expect(p.captureTranscript()[0].text).toBe(raw.replace(src,'removed')+'!')
+}))
+
+test('workspace HTML previews resolve local files anywhere and respect code fences, sender and host capabilities',()=>{
+ const dir=mkdtempSync(join(tmpdir(),'tern-pages-'))
+ try{
+  const root=join(dir,'work'),file=join(root,'my page.html'),outside=join(dir,'outside.htm')
+  mkdirSync(root)
+  writeFileSync(file,'<title>Local</title>')
+  writeFileSync(outside,'<title>Outside</title>')
+  const realFile=realpathSync(file),realOutside=realpathSync(outside)
+  const local=`<iframe title='Local' src='my page.html'></iframe>`
+  const parent=`<iframe title='Parent' src='../outside.htm?x=1#top'></iframe>`
+  const remote='<iframe src="http://localhost:8080/" height="42"></iframe>'
+  const text=['```html',remote,'```','~~~~',remote,'~~~','~~~~','    '+remote,
+   '`'+remote+'`','<iframe src="javascript:alert(1)"></iframe>',
+   '<iframe src="https://user:pass@example.org"></iframe>',local,parent,remote].join('\n')
+  const mount=[['add','main','acp',null,{id:'main',k:'col',c:[
+   {id:'user',k:'col',p:{role:'omp.user'},c:[resultNode('prompt',remote)]},
+   {id:'reply',k:'col',p:{role:'omp.assistant'},c:[
+    {id:'tool',k:'tool',c:[resultNode('output',remote)]},resultNode('answer',text),
+   ]},
+  ]}]]
+  const {p}=setup([])
+  p.currentCwd=root
+  const ui=wireTree()
+  ui.apply(acpOps(p,1,mount))
+  expect(ui.children('reply')?.at(-1)).toBe('answer')
+  expect(ui.props('answer')?.hidden).toBe(true)
+  expect(ui.children('reply')!.map(id=>ui.props(id)).filter(props=>props?.url!==undefined).map(props=>({
+   url:props!.url,title:props!.title,w:props!.w,h:props!.h,
+  }))).toEqual([
+   {url:pathToFileURL(realFile).href,title:'Local',w:undefined,h:undefined},
+   {url:pathToFileURL(realOutside).href+'?x=1#top',title:'Parent',w:undefined,h:undefined},
+   {url:'http://localhost:8080/',title:undefined,w:undefined,h:42},
+  ])
+  ui.apply(acpOps(p,2,[['move','answer','user',null]]))
+  expect(ui.children('reply')).toEqual(['tool'])
+  expect(ui.props('answer')?.hidden).toBe(false)
+  const absolute=setup([]).p
+  const absoluteOnly=[['add','main','acp',null,{id:'main',k:'col',c:[
+   {id:'reply',k:'col',p:{role:'omp.assistant'},c:[resultNode('answer',`<iframe src="${file}"></iframe>`)]},
+  ]}]]
+  const absoluteUi=wireTree()
+  absoluteUi.apply(acpOps(absolute,1,absoluteOnly))
+  expect(absoluteUi.children('reply')!.map(id=>absoluteUi.props(id)).filter(props=>props?.url!==undefined).map(props=>({
+   url:props!.url,title:props!.title,w:props!.w,h:props!.h,
+  }))).toEqual([{url:pathToFileURL(realFile).href,title:undefined,w:undefined,h:undefined}])
+  const limited=setup([]).p
+  limited.input(Buffer.from(apc('r',{r:'hello',kinds:['md','col']})))
+  const fallback=JSON.stringify(acpOps(limited,1,mount))
+  expect(fallback).toContain('[Open preview](<http://localhost:8080/>)')
+  expect(fallback).not.toContain('"k":"web"')
+ }finally{rmSync(dir,{recursive:true,force:true})}
+})
+
+test('ACP iframe segments stay ordered through anchors, moves, hiding and cleanup',()=>{
+ const {p}=setup([])
+ const ui=wireTree()
+ const src='<iframe src="https://example.org/demo" title="Compare"></iframe>'
+ const raw='Before\n'+src+'\nAfter'
+ const reply={id:'reply',k:'col',p:{role:'omp.assistant'},c:[resultNode('body',raw),resultNode('tail','tail')]}
+ ui.apply(acpOps(p,1,[['add','reply','main',null,reply]]))
+ expect(ui.children('reply')).toEqual(['orch.page.body.md.0','orch.page.body.web.1','orch.page.body.md.2','body','tail'])
+ expect(ui.props('body')?.hidden).toBe(true)
+ expect(ui.props('orch.page.body.md.0')).toMatchObject({text:'Before\n'})
+ expect(ui.props('orch.page.body.md.2')).toMatchObject({text:'\nAfter'})
+ const anchored=acpOps(p,2,[['add','first','reply','body',resultNode('first','First')]])
+ expect(anchored).toContainEqual(['add','first','reply','orch.page.body.md.0',expect.anything()])
+ ui.apply(anchored)
+ expect(ui.children('reply')).toEqual(['first','orch.page.body.md.0','orch.page.body.web.1','orch.page.body.md.2','body','tail'])
+ ui.apply(acpOps(p,3,[['add','other','main',null,{id:'other',k:'col',p:{role:'omp.assistant'},c:[]}]]))
+ const moved=acpOps(p,4,[['move','body','other',null]])
+ expect(moved).toContainEqual(['move','orch.page.body.md.0','other','orch.page.body.web.1'])
+ ui.apply(moved)
+ expect(ui.children('other')).toEqual(['orch.page.body.md.0','orch.page.body.web.1','orch.page.body.md.2','body'])
+ const hidden=acpOps(p,5,[['set','body',{hidden:true}]])
+ expect(hidden).toContainEqual(['del','orch.page.body.md.0'])
+ ui.apply(hidden)
+ expect(ui.children('other')).toEqual(['body'])
+ expect(ui.props('body')?.hidden).toBe(true)
+ const shown=acpOps(p,6,[['set','body',{hidden:false}]])
+ expect(shown).toContainEqual(['set','body',{hidden:true}])
+ ui.apply(shown)
+ expect(ui.children('other')).toEqual(['orch.page.body.md.0','orch.page.body.web.1','orch.page.body.md.2','body'])
+ expect(ui.props('body')?.hidden).toBe(true)
+ const streaming=acpOps(p,7,[['set','body',{stream:true}]])
+ expect(JSON.stringify(streaming)).not.toContain('"k":"web"')
+ ui.apply(streaming)
+ expect(ui.children('other')).toEqual(['orch.page.body.md.0','orch.page.body.md.1','orch.page.body.md.2','body'])
+ expect(ui.props('orch.page.body.md.1')).toMatchObject({text:'[Compare](<https://example.org/demo>)',stream:true})
+ ui.apply(acpOps(p,8,[['set','body',{stream:null}]]))
+ expect(ui.children('other')).toEqual(['orch.page.body.md.0','orch.page.body.web.1','orch.page.body.md.2','body'])
+ const gone=acpOps(p,9,[['del','body']])
+ expect(gone).toEqual(expect.arrayContaining([['del','orch.page.body.md.0'],['del','orch.page.body.web.1'],['del','orch.page.body.md.2']]))
+ ui.apply(gone)
+ expect(ui.children('other')).toEqual([])
+ expect(ui.nodes.has('orch.page.body.web.1')).toBe(false)
+})
+
+test('late hello without web downgrades settled pages to safe links and re-enables them',()=>{
+ const {p,injected}=setup([])
+ const ui=wireTree()
+ const src='<iframe src="https://example.org/demo" title="Compare"></iframe>'
+ const reply={id:'reply',k:'col',p:{role:'omp.assistant'},c:[resultNode('body','Before\n'+src+'\nAfter')]}
+ ui.apply(acpOps(p,1,[['add','reply','main',null,reply]]))
+ expect(ui.children('reply')).toEqual(['orch.page.body.md.0','orch.page.body.web.1','orch.page.body.md.2','body'])
+ injected.length=0
+ p.input(Buffer.from(apc('r',{r:'hello',kinds:['md','col']})))
+ const fallbackFrames=injected.splice(0)
+ const fallback=fallbackFrames.flatMap(frame=>frameOps(frame))
+ expect(fallback).toContainEqual(['del','orch.page.body.web.1'])
+ expect(fallback.some(op=>op[0]==='add'&&op[1]==='orch.page.body.md.1'&&op[4].p.text==='[Compare](<https://example.org/demo>)')).toBe(true)
+ ui.apply(fallback)
+ p.input(oscAck(tspFrameBody(fallbackFrames.at(-1)!).s))
+ expect(ui.children('reply')).toEqual(['orch.page.body.md.0','orch.page.body.md.1','orch.page.body.md.2','body'])
+ expect(ui.children('reply')!.map(id=>ui.props(id)).some(props=>props?.url!==undefined)).toBe(false)
+ injected.length=0
+ p.input(Buffer.from(apc('r',{r:'hello',kinds:['md','web','col']})))
+ ui.apply(injected.flatMap(frame=>frameOps(frame)))
+ expect(ui.children('reply')).toEqual(['orch.page.body.md.0','orch.page.body.web.1','orch.page.body.md.2','body'])
+})
+
+test('late hello without web downgrades an open worker page to a safe link and restores it after ACK',async()=>{
+ const demoUrl='https://example.org/demo'
+ const raw='Before\n<iframe src="https://example.org/demo" title="Compare"></iframe>\nAfter'
+ const coordinatorRaw='Coordinator raw transcript remains untouched'
+ const worker={...w('w_late','running'),name:'Late',worktreePath:'/work/tree'}
+ const base=screenDetail('w_late')
+ const detail:WorkerView={...base,worker:{...base.worker,name:worker.name,worktreePath:worker.worktreePath},
+  dispatches:[{...base.dispatches[0],status:'done',reported:true,finishedAt:10}],
+  transcript:[{id:1,workerId:'w_late',dispatchId:'d',kind:'message',text:raw,createdAt:2}]}
+ const settle=async()=>{for(let i=0;i<5;i++)await Promise.resolve()}
+ for(const features of [undefined,['inline','tray','dock']]){
+  const frames:string[]=[]
+  const p=new TspProxy({workers:()=>[worker],workerView:async()=>detail,action(){}},s=>{if(s.startsWith('\x1b_tsp;f;'))frames.push(s)})
+  if(features)p.input(Buffer.from(apc('r',{r:'hello',features,credits:2})))
+  acpOps(p,1,[composerMount,['add','main','acp',null,{id:'main',k:'col',c:[
+   {id:'coord',k:'col',p:{role:'omp.assistant'},c:[resultNode('coord.body',coordinatorRaw)]},
+  ]}]])
+  frames.length=0
+  await p.openWorkerChat(worker.id)
+  const chatSurface=tspFrameBody(frames.at(-1)!).sf
+  expect(chatSurface==='acp'||chatSurface.startsWith('orch.worker.screen.')).toBe(true)
+  const ui=wireTree()
+  const applyChat=()=>{
+   const applied=frames.filter(frame=>tspFrameBody(frame).sf===chatSurface)
+   frames.length=0
+   for(const frame of applied)ui.apply(frameOps(frame))
+   return applied.map(frame=>tspFrameBody(frame))
+  }
+  const pages=()=>[...ui.nodes.values()].filter(node=>node.props.url!==undefined)
+  const opened=applyChat()
+  expect(opened.length).toBeGreaterThan(0)
+  expect(pages().map(node=>node.props)).toEqual([expect.objectContaining({url:demoUrl,title:'Compare'})])
+  expect(p.captureTranscript().map(turn=>turn.text)).toEqual([coordinatorRaw])
+  p.input(oscAck(opened.at(-1)!.s,chatSurface))
+  frames.length=0
+  p.input(Buffer.from(apc('r',{r:'hello',kinds:['md','col']})))
+  await settle()
+  const downgraded=applyChat()
+  expect(downgraded.length).toBeGreaterThan(0)
+  expect(pages()).toEqual([])
+  expect([...ui.nodes.values()].map(node=>node.props.text)).toContain('[Compare](<https://example.org/demo>)')
+  expect(p.captureTranscript().map(turn=>turn.text)).toEqual([coordinatorRaw])
+  expect(detail.transcript[0].text).toBe(raw)
+  p.input(oscAck(downgraded.at(-1)!.s,chatSurface))
+  frames.length=0
+  p.input(Buffer.from(apc('r',{r:'hello',kinds:['md','web','col']})))
+  await settle()
+  const restored=applyChat()
+  expect(restored.length).toBeGreaterThan(0)
+  expect(pages().map(node=>node.props)).toEqual([expect.objectContaining({url:demoUrl,title:'Compare'})])
+  expect(p.captureTranscript().map(turn=>turn.text)).toEqual([coordinatorRaw])
+ }
+})
+
+test('assistant prose gets fleet marks for workers and jobs, preserves base marks and updates live',()=>{
+ const worker={...w('w_mention','running'),name:'Builder'}
+ const job:BackgroundJob={id:'bg_1',sessionId:'s1',kind:'terminal',label:'Tests',startedAt:1,status:'running',output:'',cancellable:true}
+ let workers:TrayWorkerSnapshot[]=[worker]
+ let jobs:BackgroundJob[]=[job]
+ const frames:string[]=[]
+ const p=new TspProxy({workers:()=>workers,jobs:()=>jobs,action(){}},s=>{if(s.startsWith('\x1b_tsp;f;'))frames.push(s)})
+ const ref=fleetJobs(workers,jobs)[0].ref
+ const raw=`agent://w_mention is running while proc://${ref} waits. Native stays.`
+ const baseMark={t:'Native',href:'agent://Native',status:'done'}
+ const reply={id:'reply',k:'col',p:{role:'omp.assistant'},c:[{id:'body',k:'md',p:{text:raw,marks:[baseMark]}}]}
+ const added=acpOps(p,1,[['add','reply','main',null,reply]])
+ const bodyNode=added[0][4].c[0]
+ expect(bodyNode.p.text).toBe('Builder is running while Tests waits. Native stays.')
+ expect(bodyNode.p.marks).toEqual([baseMark,
+  {t:'Builder',href:'agent://w_mention',status:'running'},
+  {t:'Tests',href:'job://'+ref,status:'running'},
+ ])
+ expect(p.captureTranscript()[0].text).toBe(raw)
+ worker.status='done'
+ job.status='failed'
+ frames.length=0
+ p.workersUpdated()
+ const live=frames.flatMap(frame=>frameOps(frame))
+ const marksUpdate=live.find(op=>op[0]==='set'&&op[1]==='body')!
+ expect(marksUpdate[2].marks).toEqual([baseMark,
+  {t:'Builder',href:'agent://w_mention',status:'done'},
+  {t:'Tests',href:'job://'+ref,status:'failed'},
+ ])
+ workers=[];jobs=[]
+ frames.length=0
+ p.workersUpdated()
+ const cleared=frames.flatMap(frame=>frameOps(frame))
+ expect(cleared).toContainEqual(['set','body',{marks:[baseMark]}])
+ expect(cleared).toContainEqual(['text','body','replace',raw])
+})
+
+test('assistant page segments and streaming keep fleet marks on prose segments',()=>{
+ const worker={...w('w_seg','running'),name:'Builder'}
+ const p=new TspProxy({workers:()=>[worker],action(){}},()=>{})
+ const src='<iframe src="https://example.org/demo" title="Demo"></iframe>'
+ const raw=`agent://w_seg\n${src}\nAfter`
+ const reply={id:'reply',k:'col',p:{role:'omp.assistant'},c:[{id:'body',k:'md',p:{text:raw,stream:true}}]}
+ const ui=wireTree()
+ ui.apply(acpOps(p,1,[['add','reply','main',null,reply]]))
+ expect(ui.children('reply')).toEqual(['orch.page.body.md.0','orch.page.body.md.1','orch.page.body.md.2','body'])
+ const mark={t:'Builder',href:'agent://w_seg',status:'running'}
+ expect(ui.props('orch.page.body.md.0')?.marks).toEqual([mark])
+ expect(ui.props('orch.page.body.md.1')?.marks).toBeUndefined()
+ expect(ui.props('orch.page.body.md.2')?.marks).toBeUndefined()
+ expect(ui.props('body')?.hidden).toBe(true)
+ ui.apply(acpOps(p,2,[['set','body',{stream:null}]]))
+ expect(ui.children('reply')).toEqual(['orch.page.body.md.0','orch.page.body.web.1','orch.page.body.md.2','body'])
+ expect(ui.props('orch.page.body.web.1')?.marks).toBeUndefined()
+ expect(ui.props('orch.page.body.md.0')?.marks).toEqual([mark])
+ expect(ui.props('orch.page.body.md.2')?.marks).toBeUndefined()
+ const open=spyOn(p,'openWorkerChat').mockImplementation(()=>undefined)
+ expect(p.input(oscEvent({ev:'action',id:'orch.page.body.md.0',act:'fleet.thread',value:'w_seg'})).length).toBe(0)
+ expect(open).toHaveBeenCalledWith('w_seg')
+})
+
+test('native omp prose marks are preserved without double-converting fleet mentions',()=>{
+ const worker={...w('w_omp','running'),name:'Builder'}
+ const p=new TspProxy({workers:()=>[worker],action(){}},()=>{})
+ ompOpen(p)
+ const raw='Builder is working'
+ const native={t:'Builder',href:'agent://native-builder',status:'done'}
+ const reply={id:'reply',k:'col',p:{chatPart:'reply'},c:[{id:'body',k:'md',p:{text:raw,marks:[native]}}]}
+ const ops=ompOps(p,1,[...ompMount,['add','reply','main',null,reply]])
+ const shown=ops.find(op=>op[1]==='reply')![4]
+ expect(shown.c[0].p.text).toBe(raw)
+ expect(shown.c[0].p.marks).toEqual([native])
+})
+
+test('fleet.thread clicks open local workers and jobs, block stale cross-targets and preserve native',()=>{
+ const worker={...w('w_click','running'),name:'Builder'}
+ const job:BackgroundJob={id:'bg_click',sessionId:'s1',kind:'terminal',label:'Tests',startedAt:1,status:'running',output:'',cancellable:true}
+ let workers:TrayWorkerSnapshot[]=[worker]
+ let jobs:BackgroundJob[]=[job]
+ const frames:string[]=[]
+ const p=new TspProxy({workers:()=>workers,jobs:()=>jobs,action(){}},s=>{if(s.startsWith('\x1b_tsp;f;'))frames.push(s)})
+ const ref=fleetJobs(workers,jobs)[0].ref
+ const raw=`agent://w_click and proc://${ref}`
+ const reply={id:'reply',k:'col',p:{role:'omp.assistant'},c:[resultNode('body',raw)]}
+ acpOps(p,1,[['add','reply','main',null,reply]])
+ const open=spyOn(p,'openWorkerChat').mockImplementation(()=>undefined)
+ expect(p.input(oscEvent({ev:'action',id:'body',act:'fleet.thread',value:'w_click'})).length).toBe(0)
+ expect(open).toHaveBeenCalledWith('w_click')
+ open.mockClear()
+ frames.length=0
+ expect(p.input(oscEvent({ev:'action',id:'body',act:'fleet.thread='+ref})).length).toBe(0)
+ expect(open).not.toHaveBeenCalled()
+ expect(frames.flatMap(frame=>frameOps(frame))).toContainEqual(expect.arrayContaining(['add','orch.overlay.jobs','layer']))
+ workers=[];jobs=[{...job,id:'w_click'}]
+ frames.length=0
+ expect(p.input(oscEvent({ev:'action',id:'body',act:'fleet.thread',value:'w_click'})).length).toBe(0)
+ expect(open).not.toHaveBeenCalled()
+ expect(frames).toEqual([])
+ const omp=new TspProxy({workers:()=>[worker],jobs:()=>[],action(){}},()=>{})
+ ompOpen(omp)
+ const click=ompEvent({ev:'action',id:'native.body',act:'fleet.thread',value:'NativeAgent'})
+ expect(omp.input(click)).toEqual(click)
+})
+
+test('fleet marks author only current targets for each visible segment and replacement',()=>{
+ const workerA={...w('w_auth_a','running'),name:'Alpha'}
+ const workerB={...w('w_auth_b','running'),name:'Beta'}
+ const job:BackgroundJob={id:'bg_auth',sessionId:'s1',kind:'terminal',label:'Tests',startedAt:1,status:'running',output:'',cancellable:true}
+ const workers=[workerA,workerB]
+ const jobs=[job]
+ const frames:string[]=[]
+ const p=new TspProxy({workers:()=>workers,jobs:()=>jobs,action(){}},s=>{if(s.startsWith('\x1b_tsp;f;'))frames.push(s)})
+ const ref=fleetJobs(workers,jobs)[0].ref
+ const src='<iframe src="https://example.org/demo" title="Demo"></iframe>'
+ const raw=`agent://w_auth_a\n${src}\nproc://${ref}`
+ const reply={id:'reply',k:'col',p:{role:'omp.assistant'},c:[resultNode('body',raw)]}
+ const ui=wireTree()
+ ui.apply(acpOps(p,1,[['add','reply','main',null,reply]]))
+ expect(ui.children('reply')).toEqual(['orch.page.body.md.0','orch.page.body.web.1','orch.page.body.md.2','body'])
+ expect(ui.props('orch.page.body.md.0')?.marks).toEqual([{t:'Alpha',href:'agent://w_auth_a',status:'running'}])
+ expect(ui.props('orch.page.body.md.1')?.marks).toBeUndefined()
+ expect(ui.props('orch.page.body.md.2')?.marks).toEqual([{t:'Tests',href:'job://'+ref,status:'running'}])
+ const open=spyOn(p,'openWorkerChat').mockImplementation(()=>undefined)
+ expect(p.input(oscEvent({ev:'action',id:'orch.page.body.md.0',act:'fleet.thread',value:'w_auth_a'})).length).toBe(0)
+ expect(open).toHaveBeenCalledWith('w_auth_a')
+ open.mockClear()
+ frames.length=0
+ expect(p.input(oscEvent({ev:'action',id:'orch.page.body.md.0',act:'fleet.thread',value:ref})).length).toBe(0)
+ expect(frames.flatMap(frame=>frameOps(frame)).some(op=>op[0]==='add'&&op[1]==='orch.overlay.jobs')).toBe(false)
+ expect(p.input(oscEvent({ev:'action',id:'orch.page.body.md.2',act:'fleet.thread',value:'w_auth_a'})).length).toBe(0)
+ expect(open).not.toHaveBeenCalled()
+ frames.length=0
+ expect(p.input(oscEvent({ev:'action',id:'orch.page.body.md.2',act:'fleet.thread',value:ref})).length).toBe(0)
+ expect(frames.flatMap(frame=>frameOps(frame))).toContainEqual(expect.arrayContaining(['add','orch.overlay.jobs','layer']))
+ acpOps(p,2,[['text','body','replace','agent://w_auth_b']])
+ open.mockClear()
+ frames.length=0
+ expect(p.input(oscEvent({ev:'action',id:'body',act:'fleet.thread',value:'w_auth_a'})).length).toBe(0)
+ expect(open).not.toHaveBeenCalled()
+ expect(frames.flatMap(frame=>frameOps(frame)).some(op=>op[0]==='add'&&op[1]==='orch.overlay.jobs')).toBe(false)
+ expect(p.input(oscEvent({ev:'action',id:'body',act:'fleet.thread',value:'w_auth_b'})).length).toBe(0)
+ expect(open).toHaveBeenCalledWith('w_auth_b')
+})
+
+test('fleet.thread rejects unmarked nodes, non-canonical job ids and recycled worker or job ids',()=>{
+ const worker={...w('w_recycled','running'),name:'Builder'}
+ const job:BackgroundJob={id:'bg_recycled',sessionId:'s1',kind:'terminal',label:'Tests',startedAt:1,status:'running',output:'',cancellable:true}
+ let workers=[worker]
+ let jobs=[job]
+ const frames:string[]=[]
+ const p=new TspProxy({workers:()=>workers,jobs:()=>jobs,action(){}},s=>{if(s.startsWith('\x1b_tsp;f;'))frames.push(s)})
+ const ref=fleetJobs(workers,jobs)[0].ref
+ const reply={id:'reply',k:'col',p:{role:'omp.assistant'},c:[
+  resultNode('plain','Nothing to open'),
+  resultNode('body',`agent://w_recycled proc://${ref}`),
+ ]}
+ acpOps(p,1,[['add','reply','main',null,reply]])
+ const open=spyOn(p,'openWorkerChat').mockImplementation(()=>undefined)
+ expect(p.input(oscEvent({ev:'action',id:'plain',act:'fleet.thread',value:'w_recycled'})).length).toBe(0)
+ expect(open).not.toHaveBeenCalled()
+ frames.length=0
+ expect(p.input(oscEvent({ev:'action',id:'body',act:'fleet.thread',value:job.id})).length).toBe(0)
+ expect(frames).toEqual([])
+ workers=[]
+ jobs=[{...job,id:'w_recycled'}]
+ expect(p.input(oscEvent({ev:'action',id:'body',act:'fleet.thread',value:'w_recycled'})).length).toBe(0)
+ expect(open).not.toHaveBeenCalled()
+ expect(frames).toEqual([])
+ workers=[{...w('bg_recycled','running'),name:'Worker'}]
+ jobs=[job]
+ expect(p.input(oscEvent({ev:'action',id:'body',act:'fleet.thread',value:'bg_recycled'})).length).toBe(0)
+ expect(open).not.toHaveBeenCalled()
+ expect(frames).toEqual([])
+ workers=[worker]
+ jobs=[job]
+ frames.length=0
+ expect(p.input(oscEvent({ev:'action',id:'body',act:'fleet.thread',value:ref})).length).toBe(0)
+ expect(frames.flatMap(frame=>frameOps(frame))).toContainEqual(expect.arrayContaining(['add','orch.overlay.jobs','layer']))
+})
+
+test('native omp prose keeps raw mentions and iframe text, preserves marks and forwards fleet.thread',()=>{
+ const worker={...w('w_omp_uri','running'),name:'Builder'}
+ const p=new TspProxy({workers:()=>[worker],action(){}},()=>{})
+ ompOpen(p)
+ const raw='agent://w_omp_uri\n<iframe src="https://example.org/demo" title="Demo"></iframe>'
+ const native={t:'Builder',href:'agent://native-builder',status:'done'}
+ const reply={id:'reply',k:'col',p:{chatPart:'reply'},c:[{id:'body',k:'md',p:{text:raw,marks:[native]}}]}
+ const ops=ompOps(p,1,[...ompMount,['add','reply','main',null,reply]])
+ const shown=ops.find(op=>op[1]==='reply')![4]
+ expect(shown.c[0].p.text).toBe(raw)
+ expect(shown.c[0].p.marks).toEqual([native])
+ expect(JSON.stringify(ops)).not.toContain('"k":"web"')
+ const click=ompEvent({ev:'action',id:'body',act:'fleet.thread',value:'w_omp_uri'})
+ expect(p.input(click)).toEqual(click)
+})
+
+test('fleet marks refresh only URI candidates, resolve unknown targets later and clear deleted nodes',()=>{
+ let workers:TrayWorkerSnapshot[]=[]
+ let jobs:BackgroundJob[]=[]
+ const frames:string[]=[]
+ const p=new TspProxy({workers:()=>workers,jobs:()=>jobs,action(){}},s=>{if(s.startsWith('\x1b_tsp;f;'))frames.push(s)})
+ const job:BackgroundJob={id:'bg_late',sessionId:'s1',kind:'terminal',label:'Tests',startedAt:1,status:'running',output:'',cancellable:true}
+ const ref=fleetJobs([], [job])[0].ref
+ const reply={id:'reply',k:'col',p:{role:'omp.assistant'},c:[
+  resultNode('plain','Plain text'),
+  resultNode('body','agent://w_late'),
+  resultNode('jobbody',`proc://${ref}`),
+ ]}
+ acpOps(p,1,[['add','reply','main',null,reply]])
+ workers=[{...w('w_late','running'),name:'Late'}]
+ jobs=[job]
+ frames.length=0
+ p.workersUpdated()
+ const ops=frames.flatMap(frame=>frameOps(frame))
+ expect(ops).toContainEqual(['text','body','replace','Late'])
+ expect(ops).toContainEqual(['set','body',{marks:[{t:'Late',href:'agent://w_late',status:'running'}]}])
+ expect(ops).toContainEqual(['text','jobbody','replace','Tests'])
+ expect(ops).toContainEqual(['set','jobbody',{marks:[{t:'Tests',href:'job://'+ref,status:'running'}]}])
+ expect(ops.some(op=>op[1]==='plain')).toBe(false)
+ acpOps(p,2,[['del','body'],['del','jobbody']])
+ workers=[{...workers[0],status:'done'}]
+ jobs=[]
+ frames.length=0
+ p.workersUpdated()
+ const after=frames.flatMap(frame=>frameOps(frame))
+ expect(after.some(op=>op[1]==='body'||op[1]==='jobbody'||op[1]==='plain')).toBe(false)
+})
+
+test('worker chat decoration expands emoji and pages in inline and screen chats with the worker worktreePath',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'tern-worker-visual-'))
+ const previous=process.env.TERN_EMOJI_PACK
+ try{
+  writeFileSync(join(dir,'gigachad.webp'),pixelWebp)
+  process.env.TERN_EMOJI_PACK=dir
+  const tag=`<img src="data:image/webp;base64,${pixelWebp.toString('base64')}" width="20" height="20" alt=":gigachad:">`
+  const src='<iframe src="https://example.org/demo" title="Demo"></iframe>'
+  const raw=`:gigachad:\n${src}\nAfter`
+  const worker={...w('w_visual','running'),name:'Visual',worktreePath:'/work/tree'}
+  const base=screenDetail('w_visual')
+  const detail:WorkerView={...base,worker:{...base.worker,name:worker.name,worktreePath:worker.worktreePath},
+   dispatches:[{...base.dispatches[0],status:'done',reported:true,finishedAt:10}],
+   transcript:[{id:1,workerId:'w_visual',dispatchId:'d',kind:'message',text:raw,createdAt:2}]}
+  const collect=(nodes:any[]):any[]=>nodes.flatMap(node=>[node,...collect(node.c??[])])
+  const run=async(features?:string[])=>{
+   const frames:string[]=[]
+   const p=new TspProxy({workers:()=>[worker],workerView:async()=>detail,action(){}},s=>{if(s.startsWith('\x1b_tsp;f;'))frames.push(s)})
+   if(features)p.input(Buffer.from(apc('r',{r:'hello',features,credits:10})))
+   acpOps(p,1,[composerMount,['add','main','acp',null,{id:'main',k:'col'}]])
+   frames.length=0
+   await p.openWorkerChat('w_visual')
+   return frames.flatMap(frame=>frameOps(frame))
+  }
+  for(const features of [undefined,['inline','tray','dock']]){
+   const ops=await run(features)
+   const nodes=collect(ops.filter(op=>op[0]==='add'&&op[4]).map(op=>op[4]))
+   expect(nodes.find(node=>node.k==='web')?.p).toEqual({url:'https://example.org/demo',title:'Demo'})
+   expect(nodes.some(node=>node.k==='md'&&typeof node.p?.text==='string'&&node.p.text.includes(tag)&&node.p.cwd==='/work/tree')).toBe(true)
+  }
+ }finally{
+  if(previous===undefined)delete process.env.TERN_EMOJI_PACK
+  else process.env.TERN_EMOJI_PACK=previous
+  rmSync(dir,{recursive:true,force:true})
+ }
+})
 
 test('assistant Markdown streams and splices use raw UTF-16 offsets and keep handoffs raw',()=>withEmojiProxy((p,tag)=>{
  const reply={id:'reply',k:'col',p:{role:'omp.assistant'},c:[resultNode('body','ðŸ’¡ ')]}
@@ -7997,3 +8474,303 @@ test.each(['replacement','close and adopt','replacement before collision'])('sur
  expect(kill()).toEqual(ompEvent({ev:'action',id:tray,act:'tray.kill',value:'Audit'}))
  expect(actions).toEqual([])
 })
+
+const autoGraphTable=[
+ '| Scene | Before (FPS) | After (FPS) |',
+ '| --- | --- | --- |',
+ '| Rain | 30 | 45 |',
+ '| Sun | 42 | 55 |',
+ '| Night | 37 | 41 |',
+ '| Snow | 50 | 61 |',
+ '| Fog | 21 | 60 |',
+ '| Beach | 36 | 50 |',
+].join('\n')
+const autoGraphOtherTable=[
+ '| Day | Users |',
+ '| --- | --- |',
+ '| 2026-01-01 | 100 |',
+ '| 2026-01-02 | 220 |',
+ '| 2026-01-03 | 115 |',
+ '| 2026-01-04 | 190 |',
+ '| 2026-01-05 | 230 |',
+ '| 2026-01-06 | 280 |',
+ '| 2026-01-07 | 450 |',
+].join('\n')
+const autoGraphChartSpec={kind:'bars',labels:['Rain','Sun','Night','Snow','Fog','Beach'],series:[
+ {label:'Before (FPS)',values:[30,42,37,50,21,36]},
+ {label:'After (FPS)',values:[45,55,41,61,60,50]},
+]}
+const autoGraphOtherSpec={kind:'bars',labels:['X','Y','Z'],series:[{values:[9,8,7]}]}
+const autoGraphWidget=(id:string,spec:Record<string,any>=autoGraphChartSpec):WidgetSpec=>testWidget(id,{kind:'chart',title:'FPS by scene',summary:'Before and after FPS',placement:'inline',spec})
+const autoGraphTool=(id:string,result?:string)=>({id,k:'tool',p:{title:'call_mcp_tool',target:'ServerName="tern-orchestration", ToolName="render_widget"'},c:[resultNode(id+'.out',result??'pending')]})
+const svgCount=(text:string|undefined)=>(text??'').split('```svg').length-1
+
+test('ACP coordinator tables chart after emoji and mentions while preserving raw handoffs, marks and links',()=>{
+ const {p}=setup([{...w(workerId,'running'),name:'Builder'}])
+ const ui=wireTree()
+ const baseMark={t:'docs',href:'https://example.org/docs',status:'done'}
+ const raw=`agent://${workerId} see [docs](https://example.org/docs).\n\n${autoGraphTable}\n\nAfter table.`
+ const reply={id:'reply',k:'col',p:{role:'omp.assistant'},c:[{id:'body',k:'md',p:{text:raw,marks:[baseMark]}}]}
+ ui.apply(acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col',c:[reply]}]]))
+ const shown=ui.text('body')
+ expect(shown).toContain('Builder')
+ expect(shown).toContain('[docs](https://example.org/docs)')
+ expect(shown).toContain(autoGraphTable)
+ expect(svgCount(shown)).toBe(1)
+ expect(shown!.indexOf(autoGraphTable)).toBeLessThan(shown!.indexOf('```svg'))
+ expect(shown!.indexOf('```svg')).toBeLessThan(shown!.indexOf('After table.'))
+ expect(ui.props('body')?.marks).toEqual(expect.arrayContaining([baseMark,{t:'Builder',href:`agent://${workerId}`,status:'running'}]))
+ expect(p.captureTranscript()[0].text).toBe(raw)
+ const appended=acpOps(p,2,[['text','body','append','\nMore']])
+ ui.apply(appended)
+ expect(svgCount(ui.text('body'))).toBe(1)
+ expect(ui.text('body')).toContain('\nMore')
+ expect(p.captureTranscript()[0].text).toBe(raw+'\nMore')
+ const at=(raw+'\nMore').indexOf('30')
+ ui.apply(acpOps(p,3,[['splice','body',at,2,'31']]))
+ expect(ui.text('body')).toContain('| Rain | 31 | 45 |')
+ expect(svgCount(ui.text('body'))).toBe(1)
+ expect(p.captureTranscript()[0].text).toBe((raw+'\nMore').replace('| Rain | 30 |','| Rain | 31 |'))
+})
+
+test('streaming tables chart on settle and drop stale charts when streaming resumes or text is replaced',()=>{
+ const {p}=setup([])
+ const ui=wireTree()
+ const reply={id:'reply',k:'col',p:{role:'omp.assistant'},c:[{id:'body',k:'md',p:{text:autoGraphTable,stream:true}}]}
+ ui.apply(acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col',c:[reply]}]]))
+ expect(ui.text('body')).toBe(autoGraphTable)
+ expect(svgCount(ui.text('body'))).toBe(0)
+ ui.apply(acpOps(p,2,[['set','body',{stream:null}]]))
+ expect(svgCount(ui.text('body'))).toBe(1)
+ expect(ui.text('body')).toContain(autoGraphTable)
+ ui.apply(acpOps(p,3,[['set','body',{stream:true}]]))
+ expect(ui.text('body')).toBe(autoGraphTable)
+ expect(svgCount(ui.text('body'))).toBe(0)
+ ui.apply(acpOps(p,4,[['set','body',{stream:null}]]))
+ expect(svgCount(ui.text('body'))).toBe(1)
+ const replaced=autoGraphOtherTable+'\n\nTail'
+ ui.apply(acpOps(p,5,[['text','body','replace',replaced]]))
+ const shown=ui.text('body')
+ expect(shown).toContain(autoGraphOtherTable)
+ expect(shown).not.toContain(replaced)
+ expect(svgCount(shown)).toBe(1)
+ expect(shown!.indexOf(autoGraphOtherTable)).toBeLessThan(shown!.indexOf('```svg'))
+ expect(shown!.indexOf('```svg')).toBeLessThan(shown!.indexOf('Tail'))
+ expect(shown).not.toContain('Rain')
+ expect(p.captureTranscript()[0].text).toBe(replaced)
+})
+
+test('role changes, tool titles and moves recompute or remove generated charts without touching raw text',()=>{
+ const {p}=setup([])
+ const ui=wireTree()
+ const reply={id:'reply',k:'col',p:{role:'omp.assistant'},c:[resultNode('body',autoGraphTable),resultNode('tail','tail')]}
+ ui.apply(acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col',c:[reply]}]]))
+ expect(svgCount(ui.text('body'))).toBe(1)
+ ui.apply(acpOps(p,2,[['set','body',{title:'call_mcp_tool'}]]))
+ expect(ui.text('body')).toBe(autoGraphTable)
+ ui.apply(acpOps(p,3,[['set','body',{title:null}]]))
+ expect(svgCount(ui.text('body'))).toBe(1)
+ ui.apply(acpOps(p,4,[['set','reply',{role:'omp.thinking'}]]))
+ expect(ui.text('body')).toBe(autoGraphTable)
+ ui.apply(acpOps(p,5,[['set','reply',{role:'omp.assistant'}]]))
+ expect(svgCount(ui.text('body'))).toBe(1)
+ ui.apply(acpOps(p,6,[['add','other','main',null,{id:'other',k:'col',c:[]}]]))
+ ui.apply(acpOps(p,7,[['move','body','other',null]]))
+ expect(ui.text('body')).toBe(autoGraphTable)
+ ui.apply(acpOps(p,8,[['move','body','reply','tail']]))
+ expect(svgCount(ui.text('body'))).toBe(1)
+ expect(p.captureTranscript().map(turn=>turn.text).join('\n')).toContain(autoGraphTable)
+})
+
+test('native omp, user prompts, thoughts and tool subtrees never receive AutoGraph charts',()=>{
+ const {p}=setup([])
+ const ui=wireTree()
+ const reply={id:'reply',k:'col',p:{role:'omp.assistant'},c:[
+  resultNode('body',autoGraphTable),
+  {id:'prompt',k:'card',p:{role:'omp.user',tone:'user'},c:[
+   {id:'prompt.tools',k:'row',p:{role:'omp.user.tools'}},
+   resultNode('user',autoGraphTable),
+  ]},
+  {id:'thought',k:'col',p:{role:'omp.thinking'},c:[resultNode('reason',autoGraphTable)]},
+  {id:'tool',k:'tool',p:{title:'Read'},c:[resultNode('output',autoGraphTable)]},
+ ]}
+ ui.apply(acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col',c:[reply]}]]))
+ expect(svgCount(ui.text('body'))).toBe(1)
+ for(const id of ['user','reason','output'])expect(ui.text(id)).toBe(autoGraphTable)
+ const native=setup([]),nativeUi=wireTree()
+ ompOpen(native.p)
+ nativeUi.apply(ompOps(native.p,1,[...ompMount,['add','main',ompSurface,null,{id:'main',k:'col',c:[{id:'reply',k:'col',p:{chatPart:'reply'},c:[resultNode('body',autoGraphTable)]}]}]]))
+ expect(nativeUi.text('body')).toBe(autoGraphTable)
+ const ompAgent=new TspProxy({workers:()=>[],action(){}},()=>{},undefined,'omp')
+ const ompUi=wireTree()
+ ompUi.apply(acpOps(ompAgent,1,[['add','main','acp',null,{id:'main',k:'col',c:[{id:'reply',k:'col',p:{role:'omp.assistant'},c:[resultNode('body',autoGraphTable)]}]}]]))
+ expect(ompUi.text('body')).toBe(autoGraphTable)
+})
+
+test('explicit matching inline chart widgets suppress duplicate table charts including late mounts and unrelated charts stay charted',()=>{
+ const widgetId='a_1111222233334444',otherId='a_2222333344445555'
+ const widget=autoGraphWidget(widgetId),other=autoGraphWidget(otherId,autoGraphOtherSpec)
+ const {p,injected}=setup([])
+ const ui=wireTree()
+ const reply={id:'reply',k:'col',p:{role:'omp.assistant'},c:[
+  autoGraphTool('render',`widget_id=${widgetId}`),
+  autoGraphTool('renderOther',`widget_id=${otherId}`),
+  resultNode('body',autoGraphTable+'\n\n'+autoGraphOtherTable),
+ ]}
+ ui.apply(acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col',c:[reply]}]]))
+ expect(svgCount(ui.text('body'))).toBe(2)
+ p.mountWidget(other)
+ const afterOther=injected.splice(0).flatMap(frameOps)
+ expect(afterOther.some(([op,id])=>op==='text'&&id==='body')).toBe(false)
+ ui.apply(afterOther)
+ expect(svgCount(ui.text('body'))).toBe(2)
+ p.mountWidget(widget)
+ const late=injected.splice(0).flatMap(frameOps)
+ expect(late.some(([op,id,parent])=>op==='text'&&id==='body'&&parent==='replace')).toBe(true)
+ ui.apply(late)
+ const text=ui.text('body')
+ expect(text).toContain(autoGraphTable)
+ expect(text).toContain(autoGraphOtherTable)
+ expect(svgCount(text)).toBe(1)
+ expect(text!.indexOf('```svg')).toBeGreaterThan(text!.indexOf(autoGraphOtherTable))
+ expect(p.captureTranscript()[0].text).toBe(autoGraphTable+'\n\n'+autoGraphOtherTable)
+ p.setWidgets([])
+ ui.apply(injected.splice(0).flatMap(frameOps))
+ expect(svgCount(ui.text('body'))).toBe(2)
+})
+
+test('a late anchored widget removes its duplicate chart and widgets from another turn or data do not suppress tables',()=>{
+ const widgetId='a_3333444455556666',otherTurnId='a_4444555566667777'
+ const widget=autoGraphWidget(widgetId),otherTurn=autoGraphWidget(otherTurnId)
+ const {p,injected}=setup([])
+ const ui=wireTree()
+ const reply={id:'reply',k:'col',p:{role:'omp.assistant'},c:[
+  autoGraphTool('render'),
+  resultNode('body',autoGraphTable),
+ ]}
+ const otherReply={id:'otherReply',k:'col',p:{role:'omp.assistant'},c:[
+  autoGraphTool('renderOther',`widget_id=${otherTurnId}`),
+  resultNode('otherBody','Note'),
+ ]}
+ const userPromptCard={id:'user',k:'card',p:{role:'omp.user',tone:'user'},c:[
+  {id:'user.tools',k:'row',p:{role:'omp.user.tools'}},
+  resultNode('userText','Compare scenes'),
+ ]}
+ ui.apply(acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col',c:[reply,userPromptCard,otherReply]}]]))
+ expect(svgCount(ui.text('body'))).toBe(1)
+ p.mountWidget(otherTurn)
+ ui.apply(injected.splice(0).flatMap(frameOps))
+ expect(svgCount(ui.text('body'))).toBe(1)
+ p.mountWidget(widget)
+ ui.apply(injected.splice(0).flatMap(frameOps))
+ expect(svgCount(ui.text('body'))).toBe(1)
+ ui.apply(acpOps(p,2,[['text','render.out','replace',`widget_id=${widgetId}`]]))
+ ui.apply(injected.splice(0).flatMap(frameOps))
+ expect(svgCount(ui.text('body'))).toBe(0)
+ expect(ui.text('body')).toBe(autoGraphTable)
+})
+
+test('explicit chart widgets follow widgetNode inline support across auto, side and side-only cards',()=>{
+ for(const [placement,kinds,expected] of [
+  ['auto',undefined,0],
+  ['side',undefined,0],
+  ['side',['md','col'],1],
+ ] as const){
+  const widgetId='a_5555666677778888'
+  const widget=autoGraphWidget(widgetId)
+  widget.placement=placement
+  const {p,injected}=setup([])
+  if(kinds)p.input(Buffer.from(apc('r',{r:'hello',kinds:[...kinds],credits:32})))
+  const ui=wireTree()
+  const reply={id:'reply',k:'col',p:{role:'omp.assistant'},c:[
+   autoGraphTool('render',`widget_id=${widgetId}`),
+   resultNode('body',autoGraphTable),
+  ]}
+  ui.apply(acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col',c:[reply]}]]))
+  expect(svgCount(ui.text('body'))).toBe(1)
+  p.mountWidget(widget)
+  ui.apply(injected.splice(0).flatMap(frameOps))
+  expect(svgCount(ui.text('body'))).toBe(expected)
+  if(expected)expect(ui.text('body')).not.toBe(autoGraphTable)
+  else expect(ui.text('body')).toBe(autoGraphTable)
+ }
+})
+
+test('replayed and moved turns recompute explicit chart suppression without stale text',()=>{
+ const widgetId='a_6666777788889999'
+ const widget=autoGraphWidget(widgetId)
+ const {p,injected}=setup([])
+ const ui=wireTree()
+ p.mountWidget(widget)
+ const reply=()=>({id:'reply',k:'col',p:{role:'omp.assistant'},c:[
+  resultNode('body',autoGraphTable),
+  autoGraphTool('render',`widget_id=${widgetId}`),
+ ]})
+ ui.apply(acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col',c:[reply()]}]]))
+ ui.apply(injected.splice(0).flatMap(frameOps))
+ expect(ui.text('body')).toBe(autoGraphTable)
+ ui.apply(acpOps(p,2,[['add','main','acp',null,{id:'main',k:'col',c:[reply()]}]]))
+ ui.apply(injected.splice(0).flatMap(frameOps))
+ expect(ui.text('body')).toBe(autoGraphTable)
+ expect(svgCount(ui.text('body'))).toBe(0)
+ expect(p.captureTranscript()[0].text).toBe(autoGraphTable)
+ ui.apply(acpOps(p,3,[
+  ['add','prompt','main',null,{id:'prompt',k:'card',p:{role:'omp.user',tone:'user'},c:[
+   {id:'prompt.tools',k:'row',p:{role:'omp.user.tools'}},
+   resultNode('prompt.text','Compare'),
+  ]}],
+  ['add','other','main',null,{id:'other',k:'col',p:{role:'omp.assistant'},c:[]}],
+ ]))
+ ui.apply(acpOps(p,4,[['move','render','other',null]]))
+ ui.apply(injected.splice(0).flatMap(frameOps))
+ expect(svgCount(ui.text('body'))).toBe(1)
+ ui.apply(acpOps(p,5,[['move','render','reply','body']]))
+ ui.apply(injected.splice(0).flatMap(frameOps))
+ expect(ui.text('body')).toBe(autoGraphTable)
+ expect(svgCount(ui.text('body'))).toBe(0)
+})
+
+test('AutoGraph opt-out leaves tables raw and toggling restores generated charts',()=>{
+ const previous=process.env.TERN_ORCH_AUTOGRAPH
+ try{
+  process.env.TERN_ORCH_AUTOGRAPH='0'
+  const {p,injected}=setup([])
+  const ui=wireTree()
+  const reply={id:'reply',k:'col',p:{role:'omp.assistant'},c:[resultNode('body',autoGraphTable),resultNode('tail','tail')]}
+  ui.apply(acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col',c:[reply]}]]))
+  ui.apply(injected.splice(0).flatMap(frameOps))
+  expect(ui.text('body')).toBe(autoGraphTable)
+  expect(p.captureTranscript()[0].text).toBe(autoGraphTable+'\ntail')
+  delete process.env.TERN_ORCH_AUTOGRAPH
+  ui.apply(acpOps(p,2,[['set','tail',{text:'tail!'}]]))
+  ui.apply(injected.splice(0).flatMap(frameOps))
+  expect(svgCount(ui.text('body'))).toBe(1)
+  process.env.TERN_ORCH_AUTOGRAPH='0'
+  ui.apply(acpOps(p,3,[['set','tail',{text:'tail?'}]]))
+  ui.apply(injected.splice(0).flatMap(frameOps))
+  expect(ui.text('body')).toBe(autoGraphTable)
+ }finally{
+  if(previous===undefined)delete process.env.TERN_ORCH_AUTOGRAPH
+  else process.env.TERN_ORCH_AUTOGRAPH=previous
+ }
+})
+
+test('replayed ACP transcripts decorate settled tables once and keep inline pages ordered after charts',()=>withEmojiProxy((p,tag)=>{
+ const ui=wireTree()
+ const src='<iframe src="https://example.org/demo" title="Compare"></iframe>'
+ const raw=`:gigachad:\n\n${autoGraphTable}\n\n${src}\n\nAfter`
+ const reply={id:'reply',k:'col',p:{role:'omp.assistant'},c:[resultNode('body',raw)]}
+ ui.apply(acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col',c:[reply]}]]))
+ expect(ui.children('reply')).toEqual(['orch.page.body.md.0','orch.page.body.web.1','orch.page.body.md.2','body'])
+ const before=ui.text('orch.page.body.md.0')
+ expect(before).toContain(tag)
+ expect(before).toContain(autoGraphTable)
+ expect(svgCount(before)).toBe(1)
+ expect(ui.props('orch.page.body.web.1')).toMatchObject({url:'https://example.org/demo',title:'Compare'})
+ expect(ui.props('orch.page.body.md.2')).toMatchObject({text:'\n\nAfter'})
+ expect(p.captureTranscript()[0].text).toBe(raw)
+ const replay={id:'main',k:'col',c:[{id:'reply',k:'col',p:{role:'omp.assistant'},c:[resultNode('body',raw)]}]}
+ ui.apply(acpOps(p,2,[['add','main','acp',null,replay]]))
+ expect(svgCount(ui.text('orch.page.body.md.0'))).toBe(1)
+ expect(p.captureTranscript()[0].text).toBe(raw)
+}))

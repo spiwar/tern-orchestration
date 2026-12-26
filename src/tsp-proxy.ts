@@ -1,4 +1,4 @@
-import {FleetChrome,btn,col,doneGroup,donePageOps,doneRef,isLive,modelLine,oneLine,row,txt,updateChildren,updateView,workerActions,type FleetJob,type ProviderDone,type ViewNode} from './fleet-chrome'
+import {FleetChrome,btn,col,doneGroup,donePageOps,doneRef,fleetJobs,isLive,modelLine,oneLine,row,txt,updateChildren,updateView,workerActions,type FleetJob,type ProviderDone,type ViewNode} from './fleet-chrome'
 import {foregroundJobs,type BackgroundJob} from './background-jobs'
 import {InspectorIdentity} from './inspector-identity'
 import {jobWidgetNode,parseJobProgress} from './job-progress'
@@ -22,6 +22,11 @@ import {TraySession} from './tray-session'
 import {workspaceDirectory} from './workspace'
 import {configureVisuals} from './visual-guidance'
 import {expandEmojiMarkdown,loadEmojiPack,type EmojiPack} from './emoji-pack'
+import {inlinePages} from './inline-pages'
+import {autoGraph} from './auto-graph'
+import {matchesChart} from './chart-match'
+import {fleetMentions} from './fleet-mentions'
+import {decorateWorkerReplies} from './worker-visuals'
 import {configureCustomSteeringBridge} from './steering-bridge'
 import {widgetNode,type WidgetSpec} from './widget-nodes'
 import {formatWorkerToolRow} from './tool-display'
@@ -979,9 +984,93 @@ function isIgnoredModelChild(k:string|undefined,props:Record<string,any>|undefin
  const role=props?.role
  return k==='icon'||k==='effort'||k==='deco'||role==='orch.composer.model.icon'||role==='omp.composer.effort'||role==='omp.composer.model.effort'||props?.composerPart==='effort'
 }
-class EmojiDisplay{
- private expanded=new WeakSet<TrackedNode>()
- constructor(private pack:EmojiPack,private nodes:ReadonlyMap<string,TrackedNode>,private tools:ReadonlyMap<string,ToolCandidate>){}
+type MentionMark={t:string;href:string;status:string}
+type MentionResult={text:string;marks:MentionMark[]}
+function graphProse(text:string,streaming:boolean,charts:readonly Record<string,any>[]){
+ if(!charts.length)return autoGraph(text,streaming)
+ return autoGraph(text,streaming,rows=>charts.some(chart=>matchesChart(rows,chart)))
+}
+type MarkdownState={
+ expanded?:boolean
+ streaming?:boolean
+ hidden?:boolean
+ segments?:ViewNode[]
+ baseMarks?:unknown
+ appliedMarks?:unknown
+ appliedText?:string
+ authoredIds:string[]
+ cwd?:string
+ props?:Record<string,unknown>
+}
+class MarkdownDisplay{
+ private states=new WeakMap<TrackedNode,MarkdownState>()
+ private authored=new Map<string,Set<string>>()
+ private candidates=new Map<string,TrackedNode>()
+ private pages=new Map<string,TrackedNode>()
+ private tables=new Map<string,TrackedNode>()
+ private candidateEpoch=0
+ constructor(private pack:EmojiPack|undefined,private nodes:ReadonlyMap<string,TrackedNode>,private tools:ReadonlyMap<string,ToolCandidate>,private preview:(id:string,text:string,stream:boolean)=>ViewNode|undefined,private mentions:(text:string)=>MentionResult|undefined,private coordinator:()=>boolean,private explicitCharts:(node:TrackedNode)=>readonly Record<string,any>[]){}
+
+ private state(node:TrackedNode){
+  let state=this.states.get(node)
+  if(!state){state={authoredIds:[]};this.states.set(node,state)}
+  return state
+ }
+
+ get hasCandidates(){return this.candidates.size>0}
+ get hasTables(){return this.tables.size>0}
+ get candidateKey(){return this.candidateEpoch}
+
+ private trackCandidate(node:TrackedNode){
+  const existing=this.candidates.get(node.id)
+  if(this.coordinator()&&node.k==='md'&&(node.text.includes('agent://')||node.text.includes('proc://'))){
+   if(existing!==node){this.candidates.set(node.id,node);this.candidateEpoch++}
+  }else if(existing!==undefined){this.candidates.delete(node.id);this.candidateEpoch++}
+ }
+
+ private trackPage(node:TrackedNode){
+  const existing=this.pages.get(node.id)
+  if(this.coordinator()&&node.k==='md'&&node.parentId!=='main'&&/<iframe/i.test(node.text)&&this.assistantProse(node)){
+   if(existing!==node)this.pages.set(node.id,node)
+  }else if(existing!==undefined)this.pages.delete(node.id)
+ }
+
+ private trackTable(node:TrackedNode){
+  const existing=this.tables.get(node.id)
+  if(this.coordinator()&&node.k==='md'&&node.text.includes('|')&&/^ {0,3}\|?[ \t]*:?-+:?[ \t]*\|/m.test(node.text)){
+   if(existing!==node)this.tables.set(node.id,node)
+  }else if(existing!==undefined)this.tables.delete(node.id)
+ }
+
+ anchor(id:string){
+  const node=this.nodes.get(id)
+  return node&&this.states.get(node)?.segments?.[0]?.id
+ }
+
+ authoredHrefs(id:string){return this.authored.get(id)}
+
+ forget(id:string,ops:any[][],emit=true){
+  const node=this.nodes.get(id)
+  const state=node?this.states.get(node):undefined
+  if(state){
+   if(emit)for(const segment of state.segments??[])ops.push(['del',segment.id])
+   for(const key of state.authoredIds)this.authored.delete(key)
+   this.authored.delete(id)
+   this.states.delete(node!)
+  }else this.authored.delete(id)
+  if(this.candidates.delete(id))this.candidateEpoch++
+  this.pages.delete(id)
+  this.tables.delete(id)
+ }
+
+ reset(){
+  this.authored.clear()
+  if(this.candidates.size)this.candidateEpoch++
+  this.candidates.clear()
+  this.pages.clear()
+  this.tables.clear()
+  this.states=new WeakMap()
+ }
 
  private assistantProse(node:TrackedNode){
   let reply=false
@@ -997,49 +1086,274 @@ class EmojiDisplay{
   return reply
  }
 
- private render(node:TrackedNode,edited:boolean){
-  const text=this.assistantProse(node)?expandEmojiMarkdown(node.text,this.pack):node.text
-  if(text===node.text){
-   if(!this.expanded.has(node))return
-   this.expanded.delete(node)
-   return node.text
-  }
-  if(!edited&&this.expanded.has(node))return
-  this.expanded.add(node)
-  return text
+ private baseMarkList(base:unknown){
+  if(Array.isArray(base))return base
+  if(typeof base==='string'&&base)return [{t:base}]
+  return []
  }
 
- added(node:ViewNode){
+ private sameMark(item:unknown,mark:MentionMark){
+  if(typeof item==='string')return item===mark.t
+  if(!item||typeof item!=='object')return false
+  const record=item as Record<string,unknown>
+  return record.t===mark.t||record.href===mark.href
+ }
+
+ private mergeMarks(base:unknown,marks:readonly MentionMark[]){
+  if(!marks.length)return base
+  const merged=[...this.baseMarkList(base)]
+  for(const mark of marks){
+   if(merged.some(existing=>this.sameMark(existing,mark)))continue
+   merged.push(mark)
+  }
+  return merged
+ }
+
+ private addedFleetMarks(base:unknown,marks:readonly MentionMark[]){
+  const existing=this.baseMarkList(base)
+  return marks.filter(mark=>!existing.some(item=>this.sameMark(item,mark)))
+ }
+
+ private segmentMarks(base:unknown,fleet:readonly MentionMark[],text:string){
+  const existing=this.baseMarkList(base)
+  if(!fleet.length)return existing.length?base:undefined
+  const applicable=fleet.filter(mark=>text.includes(mark.t))
+  if(!applicable.length)return existing.length?base:undefined
+  return this.mergeMarks(base,applicable)
+ }
+
+ private baseProps(props:Record<string,unknown>){
+  const result:Record<string,unknown>={}
+  for(const [key,value] of Object.entries(props))if(key!=='text'&&key!=='marks'&&key!=='stream'&&key!=='hidden')result[key]=value
+  return result
+ }
+
+ private updateProps(state:MarkdownState,patch:Record<string,unknown>){
+  if(!state.props)return
+  for(const [key,value] of Object.entries(patch)){
+   if(key==='text'||key==='marks'||key==='stream'||key==='hidden')continue
+   if(value===null||value===undefined)delete state.props[key]
+   else state.props[key]=value
+  }
+ }
+
+ private syncAuthored(state:MarkdownState,current:Map<string,readonly string[]>){
+  for(const id of state.authoredIds)if(!current.has(id))this.authored.delete(id)
+  for(const [id,hrefs] of current){
+   if(!hrefs.length){this.authored.delete(id);continue}
+   this.authored.set(id,new Set(hrefs))
+  }
+  state.authoredIds=[...current.keys()]
+ }
+
+ private updateSegments(node:TrackedNode,state:MarkdownState,next:ViewNode[]|undefined,ops:any[][],moved:boolean){
+  const previous=state.segments
+  if(!next?.length){
+   if(previous){
+    for(const segment of previous)ops.push(['del',segment.id])
+    state.segments=undefined
+    if(!state.hidden)ops.push(['set',node.id,{hidden:false}])
+   }
+   return
+  }
+  const old=new Map((previous??[]).map(segment=>[segment.id,segment]))
+  const oldOrder=(previous??[]).map(segment=>segment.id)
+  const nextIds=next.map(segment=>segment.id)
+  if(!previous)ops.push(['set',node.id,{hidden:true}])
+  for(const segment of previous??[])if(!nextIds.includes(segment.id))ops.push(['del',segment.id])
+  const sameOrder=oldOrder.length===nextIds.length&&oldOrder.every((id,index)=>id===nextIds[index])
+  let anchor=node.id
+  for(let index=next.length-1;index>=0;index--){
+   const segment=next[index],prior=old.get(segment.id)
+   if(prior){
+    const oldIndex=oldOrder.indexOf(segment.id)
+    const oldNext=oldOrder[oldIndex+1]??node.id
+    if(moved||!sameOrder&&oldNext!==anchor)ops.push(['move',segment.id,node.parentId,anchor])
+    updateView(ops,prior,segment)
+   }else ops.push(['add',segment.id,node.parentId,anchor,segment])
+   anchor=segment.id
+  }
+  state.segments=next
+ }
+
+ private render(node:TrackedNode,edited:boolean,ops:any[][],options?:{moved?:boolean;patch?:Record<string,any>;outgoing?:ViewNode;expectedText?:string}){
+  const state=this.state(node)
+  const hidden=!!state.hidden
+  const streaming=!!state.streaming
+  const prose=this.assistantProse(node)
+  const coordinator=this.coordinator()
+  const emoji=prose&&this.pack?expandEmojiMarkdown(node.text,this.pack):node.text
+  let text=emoji
+  let fleet:readonly MentionMark[]=[]
+  if(prose&&coordinator&&(emoji.includes('agent://')||emoji.includes('proc://'))){
+   const result=this.mentions(emoji)
+   if(result){text=result.text;fleet=result.marks}
+  }
+  if(prose&&coordinator&&!hidden&&text.includes('|'))text=graphProse(text,streaming,this.explicitCharts(node))
+  const base=state.baseMarks
+  const merged=this.mergeMarks(base,fleet)
+  const added=this.addedFleetMarks(base,fleet)
+  const candidate=prose&&coordinator&&!hidden&&node.parentId!=='main'&&/<iframe/i.test(node.text)
+  const preview=candidate?this.preview('orch.page.'+node.id,text,streaming):undefined
+  const nextSegments=preview?.c?.length?preview.c:undefined
+  if(nextSegments){
+   for(const segment of nextSegments){
+    if(segment.k!=='md')continue
+    const p={...(state.props??{}),...(segment.p??{})}
+    if(state.streaming)p.stream=true
+    if(merged!==undefined){
+     const marks=this.segmentMarks(base,fleet,segment.p?.text??'')
+     if(marks!==undefined)p.marks=Array.isArray(marks)?[...marks]:marks
+    }
+    if(state.cwd!==undefined&&p.cwd===undefined)p.cwd=state.cwd
+    segment.p=p
+   }
+  }
+  this.updateSegments(node,state,nextSegments,ops,!!options?.moved)
+  const authored=new Map<string,readonly string[]>()
+  if(prose&&coordinator){
+   if(nextSegments){
+    for(const segment of nextSegments){
+     if(segment.k!=='md')continue
+     const segmentText=segment.p?.text??''
+     authored.set(segment.id,added.filter(mark=>segmentText.includes(mark.t)).map(mark=>mark.href))
+    }
+   }else if(!hidden)authored.set(node.id,added.map(mark=>mark.href))
+  }
+  this.syncAuthored(state,authored)
+  if(options?.outgoing){
+   if(merged!==undefined)options.outgoing.p!.marks=Array.isArray(merged)?[...merged]:merged
+   state.appliedMarks=merged
+  }else if(nextSegments){
+   if(options?.patch&&'marks'in options.patch)state.appliedMarks=options.patch.marks
+  }else{
+   const patch=options?.patch
+   const same=JSON.stringify(state.appliedMarks)===JSON.stringify(merged)
+   if(patch){
+    if(!same||'marks'in patch)patch.marks=merged===undefined?null:merged
+   }else if(!same)ops.push(['set',node.id,{marks:merged===undefined?null:merged}])
+   state.appliedMarks=merged
+  }
+  const displayed=text
+  if(options?.outgoing){
+   state.expanded=displayed!==node.text
+   state.appliedText=displayed
+   return displayed!==node.text?displayed:undefined
+  }
+  const previousApplied=state.appliedText
+  if(displayed===node.text){
+   const wasExpanded=!!state.expanded
+   state.expanded=false
+   state.appliedText=displayed
+   if(wasExpanded)return node.text
+   if(options?.expectedText!==undefined&&options.expectedText!==displayed)return displayed
+   return
+  }
+  if(!edited&&state.expanded&&previousApplied===displayed){state.appliedText=displayed;return}
+  state.expanded=true
+  state.appliedText=displayed
+  return displayed
+ }
+
+ added(node:ViewNode,ops:any[][]){
   if(node.k!=='md'||typeof node.p?.text!=='string')return
   const tracked=this.nodes.get(node.id)
-  if(tracked)node.p.text=this.render(tracked,true)??tracked.text
+  if(!tracked)return
+  const state=this.state(tracked)
+  state.streaming=!!node.p.stream
+  state.hidden=!!node.p.hidden
+  if('marks'in node.p)state.baseMarks=node.p.marks
+  if(typeof node.p.cwd==='string')state.cwd=node.p.cwd
+  state.props=this.baseProps(node.p)
+  const text=this.render(tracked,true,ops,{outgoing:node})
+  node.p.text=text??tracked.text
+  this.trackCandidate(tracked)
+  this.trackPage(tracked)
+  this.trackTable(tracked)
  }
 
- private refresh(id:string,ops:any[][]){
+ private refreshNode(node:TrackedNode,ops:any[][],moved=false){
+  if(node.k!=='md')return
+  const state=this.state(node)
+  const text=this.render(node,false,ops,{moved,expectedText:state.appliedText??node.text})
+  if(text!==undefined)ops.push(['text',node.id,'replace',text])
+ }
+
+ private refresh(id:string,ops:any[][],moved=false){
   const node=this.nodes.get(id)
   if(!node)return
-  if(node.k==='md'){
-   const text=this.render(node,false)
-   if(text!==undefined)ops.push(['text',id,'replace',text])
-  }
+  this.refreshNode(node,ops,moved)
   for(const child of node.children)this.refresh(child,ops)
  }
 
+ refreshAll(ops:any[][]){
+  for(const node of [...this.candidates.values()]){
+   if(this.nodes.get(node.id)!==node)continue
+   this.refreshNode(node,ops)
+  }
+ }
+
+ refreshPages(ops:any[][]){
+  for(const node of [...this.pages.values()]){
+   if(this.nodes.get(node.id)!==node)continue
+   this.refreshNode(node,ops)
+  }
+ }
+
+ refreshTables(ops:any[][]){
+  for(const node of [...this.tables.values()]){
+   if(this.nodes.get(node.id)!==node)continue
+   this.refreshNode(node,ops)
+  }
+ }
+
  update(operation:any[],ops:any[][]){
-  const [op,id,patch]=operation
-  if(op==='move')return this.refresh(id,ops)
+  const [op,id,patch,fourth,fifth]=operation
+  if(op==='move'){
+   const moved=this.nodes.get(id)
+   if(moved)this.trackTable(moved)
+   return this.refresh(id,ops,true)
+  }
   if(op!=='set'&&op!=='text'&&op!=='splice')return
   const node=this.nodes.get(id)
   if(!node)return
-  if(op==='set'&&patch&&('role'in patch||'chatPart'in patch||'title'in patch||'name'in patch||'target'in patch)){
+  this.trackCandidate(node)
+  this.trackPage(node)
+  this.trackTable(node)
+  const state=this.state(node)
+  if(op==='set'&&patch&&node.k==='md'){
+   if('stream'in patch)patch.stream?state.streaming=true:state.streaming=false
+   if('hidden'in patch){
+    if(patch.hidden)state.hidden=true
+    else{
+     state.hidden=false
+     if(state.segments)patch.hidden=true
+    }
+   }
+   if('marks'in patch){
+    state.baseMarks=patch.marks
+    if(typeof patch.text!=='string')state.appliedMarks=patch.marks
+   }
+   if('cwd'in patch)state.cwd=typeof patch.cwd==='string'?patch.cwd:undefined
+   this.updateProps(state,patch)
+  }
+  if(op==='set'&&patch&&('role'in patch||'chatPart'in patch||'title'in patch||'name'in patch||'target'in patch||'marks'in patch||'cwd'in patch||node.k==='md'&&('stream'in patch||'hidden'in patch))){
    if(typeof patch.text!=='string')return this.refresh(id,ops)
    for(const child of node.children)this.refresh(child,ops)
   }
   if(node.k!=='md'||op==='set'&&typeof patch?.text!=='string')return
-  const text=this.render(node,true)
+  if(op==='set'){
+   const text=this.render(node,true,ops,{patch,expectedText:patch.text})
+   if(text!==undefined)patch.text=text
+   return
+  }
+  const previous=state.appliedText??node.text
+  const expectedText=op==='text'
+   ?patch==='append'?previous+fourth:fourth
+   :previous.slice(0,patch)+fifth+previous.slice(patch+fourth)
+  const text=this.render(node,true,ops,{expectedText})
   if(text===undefined)return
-  if(op==='set')patch.text=text
-  else operation.splice(0,operation.length,'text',id,'replace',text)
+  operation.splice(0,operation.length,'text',id,'replace',text)
  }
 }
 
@@ -1069,7 +1383,9 @@ export class TspProxy{
  private hiddenMainIds=new Set<string>()
  private nodeParent=new Map<string,string>()
  private mainNodes=new Map<string,TrackedNode>()
- private emojiDisplay?:EmojiDisplay
+ private markdownDisplay:MarkdownDisplay
+ private readonly emojiPack:EmojiPack|undefined
+ private markSignature?:string
  private modelUi=createModelDecorationState()
  private toolCandidates=new Map<string,ToolCandidate>()
  private inlineAgents=new Map<string,InlineAgent>()
@@ -1091,6 +1407,9 @@ export class TspProxy{
  }
  private helloKinds?:Set<string>
  private widgets=new Map<string,WidgetSpec>()
+ private graphKey=''
+ private chartRevisions=new WeakMap<Record<string,any>,number>()
+ private nextChartRevision=1
  private liveWidgets=new Set<string>()
  private mountedWidgets=new Map<string,MountedWidget>()
  private widgetsHidden=false
@@ -1272,8 +1591,17 @@ export class TspProxy{
  private discardPasteEnd:number|undefined
  private fetchedAt:number|undefined
  constructor(private events:TspEvents,private writeInjected:(s:string)=>void,private sessionIdentity?:SessionIdentityTracker,private sourceAgent?:string,emojiPack=loadEmojiPack()){
+  this.emojiPack=emojiPack?.size?emojiPack:undefined
   this.fleet=new FleetChrome(events,()=>this.refreshTray())
-  if(emojiPack?.size)this.emojiDisplay=new EmojiDisplay(emojiPack,this.mainNodes,this.toolCandidates)
+  this.markdownDisplay=new MarkdownDisplay(this.emojiPack,this.mainNodes,this.toolCandidates,
+   (id,text,stream)=>inlinePages(id,text,this.currentCwd??process.cwd(),this.helloKinds?.has('web')??true,{stream}),
+   text=>{
+    if(!text.includes('agent://')&&!text.includes('proc://'))return
+    const workers=this.events.workers()
+    return fleetMentions(text,workers,fleetJobs(workers,this.events.jobs?.()))
+  },
+  ()=>this.surfaceKind!=='omp'&&providerProfile(this.sourceAgent).id!=='omp',
+  node=>this.explicitChartSpecs(node.id))
  }
  output(chunk:Uint8Array):Uint8Array{
   this.outBuf=this.outBuf.length?Buffer.concat([this.outBuf,chunk]):Buffer.from(chunk)
@@ -1720,7 +2048,7 @@ export class TspProxy{
   }
   return turns
  }
- private trackMainTree(node:ViewNode,parentId:string,changedWakes:Set<string>,changedReads:Set<string>,before?:string){
+ private trackMainTree(node:ViewNode,parentId:string,changedWakes:Set<string>,changedReads:Set<string>,ops:any[][],before?:string){
   if(node.id.startsWith('orch.')||(parentId!=='main'&&!this.nodeParent.has(parentId)))return
   this.readPreviews.invalidate()
   this.nodeParent.set(node.id,parentId)
@@ -1763,20 +2091,25 @@ export class TspProxy{
   }
   if(node.p)this.trackToolProps(node.id,node.p)
   this.observeMainTodoNode(node)
-  this.emojiDisplay?.added(node)
+  this.markdownDisplay.added(node,ops)
   if(node.k==='tool'&&this.surfaceKind==='acp')changedReads.add(node.id)
-  for(const child of node.c??[])this.trackMainTree(child,node.id,changedWakes,changedReads)
+  for(const child of node.c??[])this.trackMainTree(child,node.id,changedWakes,changedReads,ops)
  }
  private forgetMainTree(id:string,ops:any[],changedWakes:Set<string>,evicted=false){
   if(id==='main'){
    this.resetTurnActivity()
    this.workerChat=[];this.workerViewIds=[];this.mountedWidgets.clear()
+   this.graphKey=''
   }
   const removed=new Set<string>([id])
   for(const node of this.nodeParent.keys()){
    for(let parent=this.nodeParent.get(node);parent;parent=this.nodeParent.get(parent)){
     if(removed.has(parent)){removed.add(node);break}
    }
+  }
+  for(const node of removed){
+   if(node===id)this.markdownDisplay.forget(node,ops,id!=='main')
+   else this.markdownDisplay.forget(node,ops,false)
   }
   const topParent=this.nodeParent.get(id)
   if(topParent){
@@ -2499,6 +2832,7 @@ export class TspProxy{
    }
    const anchor=(op==='move'||op==='add')&&value?this.toolCandidates.get(value)?.row:undefined
    if(anchor&&anchor.parentId===parent)operation[3]=anchor.node.id
+   else if((op==='move'||op==='add')&&value)operation[3]=this.markdownDisplay.anchor(value)??value
    ops.push(operation)
    if(op==='add'){
     if(id==='main'){
@@ -2506,10 +2840,10 @@ export class TspProxy{
      this.forgetMainTree('main',ops,changedWakes)
      this.mainChildIds.clear();this.hiddenMainIds.clear()
      this.mainSeen=true
-     for(const child of node?.c??[]){add(child.id,child);this.trackMainTree(child,'main',changedWakes,changedReads)}
+     for(const child of node?.c??[]){add(child.id,child);this.trackMainTree(child,'main',changedWakes,changedReads,ops)}
      if(this.viewingWorkerId)this.workerDirty(this.viewingWorkerId)
     }else if(parent==='main')add(id,node,value)
-    if(node)this.trackMainTree(node,parent,changedWakes,changedReads,value)
+    if(node)this.trackMainTree(node,parent,changedWakes,changedReads,ops,value)
     if(value&&parent!=='main'){
      const root=this.wakeRoot(parent)
      if(root)this.rebuildWake(root,changedWakes)
@@ -2715,7 +3049,7 @@ export class TspProxy{
     }
    }
    if(this.surfaceKind==='acp')this.toolDisplayHeads.normalize(operation,ops,previousParent)
-   this.emojiDisplay?.update(operation,ops)
+   this.markdownDisplay.update(operation,ops)
    if(this.mainChildIds.has(id)&&(this.toolCandidates.get(id)?.hidden||this.toolCandidates.get(id)?.row))this.hiddenMainIds.add(id)
   }
   this.discoverDock(hide,ops)
@@ -2931,6 +3265,72 @@ export class TspProxy{
   for(const id of this.liveWidgets)if(!this.widgets.has(id))this.liveWidgets.delete(id)
   this.refreshWidgetRows()
  }
+ private turnScope(id:string){
+  let root=id
+  while(this.nodeParent.has(root)&&this.nodeParent.get(root)!=='main')root=this.nodeParent.get(root)!
+  if(!this.nodeParent.has(root))return
+  let boundary=''
+  for(const child of this.mainChildIds){
+   if(child===root)break
+   const node=this.mainNodes.get(child)
+   if(node&&(node.role==='omp.user'||node.chatPart==='prompt'||this.wakePrompts.has(child)&&node.role!=='omp.assistant'))boundary=child
+  }
+  return boundary
+ }
+ private chartWidgetSpecs(){
+  let charts:Map<string,Record<string,any>>|undefined
+  for(const [id,widget] of this.widgets){
+   if(widget.kind!=='chart'||!widget.spec||typeof widget.spec!=='object')continue
+   if(!widgetNode(widget,this.helloKinds).c?.some(child=>child.k==='chart'))continue
+   ;(charts??=new Map()).set(id,widget.spec)
+  }
+  return charts
+ }
+ private explicitChartSpecs(nodeId:string){
+  const charts=this.chartWidgetSpecs()
+  if(!charts)return []
+  const scope=this.turnScope(nodeId)
+  if(scope===undefined)return []
+  const specs:Record<string,any>[]=[],seen=new Set<string>()
+  for(const tool of this.toolCandidates.values()){
+   if(!tool.renderWidget||!tool.widgetId||tool.workerControl||seen.has(tool.widgetId)||!this.mainNodes.has(tool.id)||this.excludesToolDetection(tool.id))continue
+   const spec=charts.get(tool.widgetId)
+   if(!spec||this.turnScope(tool.id)!==scope)continue
+   seen.add(tool.widgetId)
+   specs.push(spec)
+  }
+  return specs
+ }
+ private refreshGraphTables(ops:any[][]){
+  const eligible=this.chartWidgetSpecs()
+  const revisionFor=(spec:Record<string,any>)=>{
+   let revision=this.chartRevisions.get(spec)
+   if(revision===undefined){revision=this.nextChartRevision++;this.chartRevisions.set(spec,revision)}
+   return revision
+  }
+  const charts:[string,number,string|null,string][]=[]
+  if(eligible)for(const [id,mounted] of this.mountedWidgets){
+   if(!mounted.toolNodeId)continue
+   const spec=eligible.get(id)
+   if(!spec)continue
+   charts.push([id,revisionFor(spec),mounted.toolNodeId,this.turnScope(mounted.toolNodeId)??''])
+  }
+  charts.sort((left,right)=>left[0]<right[0]?-1:left[0]>right[0]?1:0)
+  const explicit:[string,number,string,string][]=[]
+  if(eligible)for(const tool of this.toolCandidates.values()){
+   if(!tool.renderWidget||!tool.widgetId||tool.workerControl||!this.mainNodes.has(tool.id)||this.excludesToolDetection(tool.id))continue
+   const spec=eligible.get(tool.widgetId)
+   if(!spec)continue
+   explicit.push([tool.widgetId,revisionFor(spec),tool.id,this.turnScope(tool.id)??''])
+  }
+  explicit.sort((left,right)=>left[0]<right[0]?-1:left[0]>right[0]?1:left[2]<right[2]?-1:left[2]>right[2]?1:0)
+  const key=JSON.stringify([process.env.TERN_ORCH_AUTOGRAPH??'',charts,explicit])
+  if(key===this.graphKey)return
+  const initial=!this.graphKey
+  this.graphKey=key
+  if(initial&&!charts.length&&!explicit.length)return
+  if(this.markdownDisplay.hasTables)this.markdownDisplay.refreshTables(ops)
+ }
  private refreshWidgetRows(){
   const ops:any[]=[]
   this.coordinatorRows(ops)
@@ -3008,6 +3408,7 @@ export class TspProxy{
    ops.push(['add',node.id,target.parentId,target.before,node])
    this.mountedWidgets.set(id,target)
   }
+  this.refreshGraphTables(ops)
   return ops
  }
  private flushWidgets(){
@@ -3261,10 +3662,14 @@ export class TspProxy{
   if(restore)ops.push(...this.receiptVisibilityOps(false))
   if(!retained.size){
    this.nodeParent.clear();this.mainNodes.clear()
+   this.markdownDisplay.reset()
+   this.graphKey=''
+   this.markSignature=undefined
    return
   }
   for(const id of retained)for(const child of this.mainNodes.get(id)?.children??[])retained.add(child)
   for(const id of this.nodeParent.keys())if(!retained.has(id)){
+   this.markdownDisplay.forget(id,[],false)
    this.nodeParent.delete(id);this.mainNodes.delete(id)
   }
  }
@@ -3372,8 +3777,34 @@ export class TspProxy{
   this.appendTrayOps(ops,dockReady)
   this.injectOps(ops)
  }
+ private markKey(){
+  const workers=this.events.workers()
+  const jobs=this.events.jobs?.()??[]
+  return JSON.stringify([
+   workers.map(worker=>[worker.id,worker.name,worker.status,(worker.jobs??[]).map(job=>[job.id,job.sessionId,job.kind,job.label,job.status])]),
+   jobs.map(job=>[job.id,job.sessionId,job.kind,job.label,job.status,(job as BackgroundJob&{ref?:string}).ref]),
+  ])
+ }
+ private refreshMarks(ops:any[][]){
+  if(!this.markdownDisplay.hasCandidates){this.markSignature=undefined;return}
+  const key=this.markdownDisplay.candidateKey+'\0'+this.markKey()
+  if(key===this.markSignature)return
+  this.markSignature=key
+  this.markdownDisplay.refreshAll(ops)
+ }
+ private refreshWebCapability(){
+  const ops:any[][]=[]
+  this.markdownDisplay.refreshPages(ops)
+  if(ops.length)this.injectOps(ops)
+  const view=this.workerRequest?.view
+  if(view){
+   this.pendingView=view
+   this.flushWorkerChat()
+  }else if(this.workerRequest)void this.refreshWorkerChat()
+ }
  private appendTrayOps(ops:any[],dockReady:boolean){
   this.dirty=false
+  this.refreshMarks(ops)
   this.toolDisplayHeads.refreshWorkers(ops)
   this.wakeReceiptOps(ops,new Set([...this.wakePrompts].filter(([,prompt])=>
    prompt.receipts.some(receipt=>receipt.p?.role==='omp.fleet.receipt')
@@ -4096,8 +4527,10 @@ export class TspProxy{
   screen.draftDirty=false
   screen.fleet.render(ops)
   if(this.pendingView){
-   this.syncWorkerScreenTodo(ops,screen,this.pendingView)
-   const blocks=workerChatBlocks(this.pendingView,readOnly,this.surfaceKind,this.helloKinds?.has('json'),this.state(worker.id).forms)
+   const view=this.pendingView
+   this.syncWorkerScreenTodo(ops,screen,view)
+   const blocks=workerChatBlocks(view,readOnly,this.surfaceKind,this.helloKinds?.has('json'),this.state(worker.id).forms)
+   decorateWorkerReplies(blocks,view.worker.worktreePath||view.worker.cwd,this.helloKinds?.has('web')??true,this.emojiPack)
    updateChildren(ops,'main',screen.chat,blocks)
    screen.chat=blocks
    this.pendingView=undefined
@@ -4167,8 +4600,10 @@ export class TspProxy{
   }else if(this.workerComposer)updateView(ops,this.workerComposer,composer)
   this.workerComposer=composer
   if(this.pendingView&&this.mainSeen!==false){
-   this.workerHudPlan=this.effectiveWorkerPlan(this.pendingView)
-   const blocks=workerChatBlocks(this.pendingView,this.events.readOnly?.(),this.surfaceKind,this.helloKinds?.has('json'),this.state(worker.id).forms)
+   const view=this.pendingView
+   this.workerHudPlan=this.effectiveWorkerPlan(view)
+   const blocks=workerChatBlocks(view,this.events.readOnly?.(),this.surfaceKind,this.helloKinds?.has('json'),this.state(worker.id).forms)
+   decorateWorkerReplies(blocks,view.worker.worktreePath||view.worker.cwd,this.helloKinds?.has('web')??true,this.emojiPack)
    updateChildren(ops,'main',this.workerChat,blocks)
    this.workerChat=blocks
    this.workerViewIds=blocks.map(node=>node.id)
@@ -4640,7 +5075,12 @@ export class TspProxy{
    if(!other&&verb==='e;'&&this.coordinatorSend(j))return frame
    if(other&&j.r==='hello'){
     this.mediaDrop.nativeMedia=this.composerImages.stableKeys=false
-    if(Array.isArray(j.kinds)){this.helloKinds=new Set(j.kinds);this.readPreviews.invalidate()}
+    if(Array.isArray(j.kinds)){
+     const web=this.helloKinds?.has('web')??true
+     this.helloKinds=new Set(j.kinds)
+     this.readPreviews.invalidate()
+     if(this.helloKinds.has('web')!==web)this.refreshWebCapability()
+    }
     this.composerImages.enabled=!this.helloKinds||this.helloKinds.has('image')
     this.syncComposerPreview()
     this.composerImages.annotate=false
@@ -4961,6 +5401,10 @@ export class TspProxy{
      return local?prefix+JSON.stringify(j)+suffix:false
     }
     const name=act.split('=',1)[0]
+    if(name==='fleet.thread'){
+     const value=act===name?j.value:act.slice(name.length+1)
+     return this.fleetThread(id,value,screen)
+    }
     if(name==='tray.batch.stop'||name==='tray.batch.kill'){
      const value=this.routeBatch(name==='tray.batch.kill'?'tray.kill':'tray.stop',act===name?j.value:act.slice(name.length+1))
      if(!value)return true
@@ -5142,6 +5586,24 @@ export class TspProxy{
   }else if(this.peekRef&&(this.peekRef===doneRef||dismissed.has(this.peekRef))){
    this.peekRef=null;this.refreshTray()
   }
+ }
+ private fleetThread(id:string,value:unknown,screen?:WorkerScreen){
+  const target=typeof value==='string'?value.trim():''
+  if(!target)return true
+  const authored=this.markdownDisplay.authoredHrefs(id)
+  if(!authored&&!id.startsWith('orch.page.')&&(this.surfaceKind==='omp'||providerProfile(this.sourceAgent).id==='omp'))return false
+  if(!authored)return true
+  const agentHref='agent://'+target,jobHref='job://'+target
+  if(authored.has(agentHref)){
+   const worker=this.events.workers().find(w=>w.id===target)
+   if(worker){void this.openWorkerChat(worker.id);return true}
+  }
+  if(authored.has(jobHref)){
+   const jobs=fleetJobs(this.events.workers(),this.events.jobs?.())
+   const job=jobs.find(job=>job.ref===target)
+   if(job&&(screen?.fleet??this.fleet).action('tray.open',job.ref,job.ref))return true
+  }
+  return true
  }
  dispatch(act:string,j:any){
   const{name,value:val,ref}=actionTarget(act,j)
