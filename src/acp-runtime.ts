@@ -76,6 +76,7 @@ function toolDiffs(content:unknown):ToolDiff[]{
 }
 function cancelAnswer(answer:string){return /^(?:cancel$|error:)/i.test(answer)}
 
+const CLAUDE_AUTH_ERROR='Claude Code authentication required. Run `claude auth login` in a Tern terminal, then retry the worker. Claude Desktop sign-in is separate.'
 function nonBlank(value:unknown):value is string{return typeof value==='string'&&value.trim()!==''}
 function workId(id:unknown):id is string{return typeof id==='string'&&id.length>0}
 function cancelled(state:unknown){return typeof state==='string'&&/^(cancelled|canceled|stopped|interrupted|aborted)$/i.test(state)}
@@ -131,6 +132,11 @@ export class AcpWorkerRuntime{
   this.jobTracker=new BackgroundJobs(this.profile.backgroundDialect==='claude')
  }
  private get profile(){return providerProfile(this.worker.agent||'codex')}
+ private isAuthFailure(error:unknown){
+  if(this.profile.id!=='claude'||typeof error!=='object'||error===null)return false
+  const {code,message}=error as {code?:unknown;message?:unknown}
+  return code===-32000||message==='Authentication required'
+ }
  private get strictOptions(){return this.profile.strictOptions}
  private get prompting(){return this.promptsInFlight>0}
  get promptEnded(){return !this.prompting&&!this.opening}
@@ -215,11 +221,12 @@ export class AcpWorkerRuntime{
    this.hooks.promptDone({...this.worker,acpSessionId:this.sessionId},dispatch,this.output,pr?.stopReason)
   }catch(e){
    const error=this.optionError??e
-   if(this.opening||this.optionError||this.client?.closed){
+   const authFailure=this.isAuthFailure(error)
+   if(this.opening||this.optionError||this.client?.closed||authFailure){
     await this.client?.stop()
     this.client=undefined;this.resetConnection()
    }
-   this.hooks.error({...this.worker,acpSessionId:this.sessionId},dispatch,error instanceof Error?error.message:String(error))
+   this.hooks.error({...this.worker,acpSessionId:this.sessionId},dispatch,authFailure?CLAUDE_AUTH_ERROR:error instanceof Error?error.message:String(error))
   }finally{this.clearTools();this.agyCommands.clear();this.executing=false;this.opening=false}
  }
  private async prompt(text:string,images?:DispatchRecord['images']){
@@ -307,7 +314,10 @@ export class AcpWorkerRuntime{
     res=await client.request('session/load',{...params,sessionId:this.worker.acpSessionId})
     this.sessionId=this.worker.acpSessionId
     this.resumed=true
-   }catch{this.config={};this.children.clear()}finally{this.replaying=false}
+   }catch(e){
+    if(this.isAuthFailure(e))throw e
+    this.config={};this.children.clear()
+   }finally{this.replaying=false}
   }
   if(!this.resumed){
    const updates=this.newSessionUpdates=[]
@@ -368,8 +378,12 @@ export class AcpWorkerRuntime{
     let result:{response:AcpSessionConfig;selected?:string}|undefined
     try{result=await (option?select:legacy)()}
     catch(e){
+     if(this.isAuthFailure(e))throw e
      try{result=await (option?legacy:select)()}
-     catch{if(strict||match&&!alreadySelected)throw new Error(`Agent "${this.worker.agent}" could not select model "${modelId}": ${e instanceof Error?e.message:String(e)}`)}
+     catch(e2){
+      if(this.isAuthFailure(e2))throw e2
+      if(strict||match&&!alreadySelected)throw new Error(`Agent "${this.worker.agent}" could not select model "${modelId}": ${e instanceof Error?e.message:String(e)}`)
+     }
     }
     if(result){
      const {response}=result
@@ -402,6 +416,7 @@ export class AcpWorkerRuntime{
      if(actual||choices.length)this.hooks.sessionReady?.(this.worker.id,{executedEffort:actual??selected})
     }catch(e){
      this.effortApplied=undefined
+     if(this.isAuthFailure(e))throw e
      if(strict)throw new Error(`Agent "${this.worker.agent}" could not select effort "${effort}": ${e instanceof Error?e.message:String(e)}`)
     }
    }
@@ -451,6 +466,7 @@ export class AcpWorkerRuntime{
     applied=true
     break
    }catch(e){
+    if(this.isAuthFailure(e))throw e
     failure=e instanceof Error?e:new Error(String(e))
     if(strict)throw new Error(`Agent "${agent}" could not enforce permission mode "${candidate}": ${failure.message}`)
    }

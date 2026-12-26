@@ -49,7 +49,12 @@ export class AcpClient extends EventEmitter{
    const p=this.pending.get(Number(m.id))
    if(p){
     this.pending.delete(Number(m.id))
-    m.error?p.reject(new Error(m.error.message||JSON.stringify(m.error))):p.resolve(m.result)
+    if(m.error){
+     const detail=typeof m.error==='string'?m.error:typeof m.error?.message==='string'&&m.error.message?m.error.message:'ACP request failed'
+     const error=new Error(detail) as Error&{code?:number}
+     if(typeof m.error==='object'&&m.error?.code!==undefined)error.code=m.error.code
+     p.reject(error)
+    }else p.resolve(m.result)
     return true
    }
   }else if(m.method){

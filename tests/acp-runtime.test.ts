@@ -1025,6 +1025,121 @@ process.stdin.on('data',chunk=>{
  }finally{await client.stop().catch(()=>{})}
 })
 
+test('the ACP client preserves JSON-RPC error codes without exposing error data',async()=>{
+ const script=`for await(const line of console){const {id,method}=JSON.parse(line);console.log(JSON.stringify({jsonrpc:'2.0',id,error:method==='missing'?{code:-32000,data:{secret:'hidden'}}:{code:-32000,message:'Authentication required',data:{secret:'hidden'}}}))}`
+ const client=new AcpClient([process.execPath,'-e',script],process.cwd())
+ try{
+  const error=await client.request('initialize').catch(e=>e)
+  expect(error).toBeInstanceOf(Error)
+  expect(error.message).toBe('Authentication required')
+  expect(error.code).toBe(-32000)
+  const missing=await client.request('missing').catch(e=>e)
+  expect(missing).toBeInstanceOf(Error)
+  expect(missing.message).toBe('ACP request failed')
+  expect(missing.code).toBe(-32000)
+  expect(missing.message).not.toContain('secret')
+ }finally{await client.stop()}
+})
+
+function authRuntime(agent:string,stage:'initialize'|'prompt',marker:string,error:{code?:number;message:string}){
+ const script=`
+const {existsSync}=require('node:fs')
+const send=value=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',...value})+'\\n')
+const fail=()=>existsSync(${JSON.stringify(marker)})
+const error=${JSON.stringify(error)}
+let input=''
+process.stdin.setEncoding('utf8')
+process.stdin.on('data',chunk=>{
+ input+=chunk
+ let end
+ while((end=input.indexOf('\\n'))>=0){
+  const line=input.slice(0,end);input=input.slice(end+1)
+  if(!line)continue
+  const m=JSON.parse(line)
+  if(m.method==='initialize')send({id:m.id,result:{protocolVersion:1,agentCapabilities:{}}})
+  else if(m.method==='session/new'){
+   if(fail()&&${JSON.stringify(stage)}==='initialize')send({id:m.id,error})
+   else send({id:m.id,result:{sessionId:'auth-session'}})
+  }else if(m.method==='session/prompt'){
+   if(fail()&&${JSON.stringify(stage)}==='prompt')send({id:m.id,error})
+   else{
+    send({method:'session/update',params:{sessionId:'auth-session',update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'recovered'}}}})
+    send({id:m.id,result:{stopReason:'end_turn'}})
+   }
+  }else if(m.id!==undefined)send({id:m.id,result:{}})
+ }
+})
+`
+ const worker:WorkerRecord={id:'w_auth',name:'auth',windowKey:'win',pane:'pane',task:'test',agent,mode:'full-access',
+  status:'running',dismissed:false,createdAt:0,updatedAt:0,filesModified:[],toolCount:0,cwd:process.cwd()}
+ const dispatch:DispatchRecord={id:'d_auth',workerId:worker.id,task:worker.task,status:'running',createdAt:0,reported:false}
+ const errors:string[]=[],clients=new Set<AcpClient>(),outputs:string[]=[]
+ let runtime:AcpWorkerRuntime
+ runtime=new AcpWorkerRuntime(worker,{
+  output:(_worker,_dispatch,_kind,text)=>{outputs.push(text)},
+  usage(){},tool(){},
+  promptDone(){},
+  permission:async()=>({outcome:{outcome:'cancelled'}}),
+  sessionReady:()=>{if(runtime.client)clients.add(runtime.client)},
+  error:(_worker,_dispatch,message)=>{errors.push(message)},
+ },{brokerJsonPath:'',cliPath:'',bunExe:process.execPath,command:[process.execPath,'-e',script]})
+ return {runtime,errors,clients,outputs}
+}
+
+const claudeAuthError='Claude Code authentication required. Run `claude auth login` in a Tern terminal, then retry the worker. Claude Desktop sign-in is separate.'
+
+test.each([
+ ['initialize',{code:-32000,message:'OAuth token missing'}],
+ ['prompt',{code:-32000,message:'OAuth token missing'}],
+ ['prompt',{message:'Authentication required'}],
+] as const)('Claude %s authentication failures report an actionable error and retry with a fresh adapter',async(stage,error)=>{
+ const tmp=mkdtempSync(join(tmpdir(),'orch-auth-'))
+ const marker=join(tmp,'fail')
+ writeFileSync(marker,'')
+ const {runtime,errors,clients,outputs}=authRuntime('claude',stage,marker,error)
+ try{
+  await runtime.start({id:'d_auth',workerId:'w_auth',task:'go',status:'running',createdAt:0,reported:false},'go')
+  expect(errors).toEqual([claudeAuthError])
+  expect(runtime.client).toBeUndefined()
+  rmSync(marker)
+  await runtime.start({id:'d_auth_retry',workerId:'w_auth',task:'go',status:'running',createdAt:0,reported:false},'go')
+  expect(errors).toHaveLength(1)
+  expect(clients.size).toBe(2)
+  const [first,second]=[...clients]
+  expect(first.closed).toBe(true)
+  expect(second.closed).toBe(false)
+  expect(outputs).toContain('recovered')
+ }finally{
+  await runtime.stop()
+  rmSync(tmp,{recursive:true,force:true})
+ }
+})
+
+test.each([
+ ['claude','prompt',{code:-32603,message:'Authentication required for workspace'}],
+ ['claude','prompt',{code:-32603,message:'Authentication expired'}],
+ ['claude','initialize',{code:-32603,message:'OAuth token missing'}],
+ ['codex','prompt',{code:-32000,message:'Authentication required'}],
+ ['codex','prompt',{message:'Authentication required'}],
+ ['codex','initialize',{code:-32000,message:'OAuth token missing'}],
+] as const)('%s %s errors unrelated to Claude authentication stay unchanged',async(agent,stage,error)=>{
+ const tmp=mkdtempSync(join(tmpdir(),'orch-auth-'))
+ const marker=join(tmp,'fail')
+ writeFileSync(marker,'')
+ const {runtime,errors}=authRuntime(agent,stage,marker,error)
+ try{
+  await runtime.start({id:'d_auth',workerId:'w_auth',task:'go',status:'running',createdAt:0,reported:false},'go')
+  expect(errors).toEqual([error.message])
+  if(stage==='prompt'){
+   expect(runtime.client).toBeDefined()
+   expect(runtime.client?.closed).toBe(false)
+  }else expect(runtime.client).toBeUndefined()
+ }finally{
+  await runtime.stop()
+  rmSync(tmp,{recursive:true,force:true})
+ }
+})
+
 test('ACP requests time out or abort individually without closing the client',async()=>{
  const client=new AcpClient([process.execPath,'-e','process.stdin.resume()'],process.cwd())
  try{
