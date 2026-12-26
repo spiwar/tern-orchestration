@@ -31,6 +31,17 @@ function largePng(){
  return Buffer.concat([png.subarray(0,33),pngChunk('paDd',Buffer.alloc(22*1024*1024-png.length-12)),png.subarray(33)])
 }
 
+async function paddedRgb16(media:string,name:string,size='64x48'){
+ const src=join(media,`source-${size}.png`)
+ await runMediaTool('ffmpeg',['-f','lavfi','-i',`testsrc=size=${size}`,'-frames:v','1','-pix_fmt','rgb48be',src])
+ const png=readFileSync(src)
+ expect([png[24],png[25]]).toEqual([16,2])
+ const bytes=Buffer.concat([png.subarray(0,png.length-12),pngChunk('paDd',Buffer.alloc(17*1024*1024)),png.subarray(png.length-12)])
+ const path=join(media,name)
+ writeFileSync(path,bytes)
+ return {path,bytes}
+}
+
 function clipboard(clipboardTimeoutMs?:number,relay?:{pack:(image:ImageBlob)=>ImageBlob}){
  const writes:string[]=[],warnings:string[]=[],captures:string[]=[],expects:{image:ImageBlob;chip?:MediaChip;wireMime?:string}[]=[],packed:ImageBlob[]=[]
  const event=Promise.withResolvers<void>(),sent=Promise.withResolvers<void>()
@@ -287,6 +298,73 @@ test.skipIf(!mediaTool('ffmpeg'))('a 22 MiB dropped PNG fits the carrier while r
  }finally{drop.reset()}
 })
 
+test.skipIf(!mediaTool('ffmpeg'))('metadata-padded 64x48 16-bit RGB PNGs stay PNG',async()=>{
+ const {media}=fixture()
+ const {path,bytes}=await paddedRgb16(media,'rgb16-padded.png')
+ const fitted=await prepareMedia(path,'image',{gateway:true})
+ expect(fitted.mime).toBe('image/png')
+ expect(parseImageDimensions(fitted.bytes,'image/png')).toEqual({width:64,height:48})
+ expect(fitted.bytes.length).toBeLessThan(MAX_BLOB_BYTES)
+ expect(extractManifest(fitted.bytes,'image/png')?.manifest).toMatchObject({kind:'image',path,name:'rgb16-padded.png',size:bytes.length,width:64,height:48,mime:'image/png'})
+ expect(fitted.chip).toEqual({kind:'image',name:'rgb16-padded.png',meta:'64×48'})
+})
+
+test.skipIf(!mediaTool('ffmpeg'))('metadata-padded 64x48 clipboard PNGs keep their offered header and stay PNG',async()=>{
+ const {media}=fixture()
+ const {bytes}=await paddedRgb16(media,'rgb16-clip.png')
+ const {drop,writes,warnings,captures,forward,sent}=clipboard()
+ const wire=pasteReply('image/png',bytes,'r5')
+ const start=packet('OK:id=r5'),done=packet('DONE:id=r5')
+ try{
+  drop.nativeMedia=true
+  expect(forward(wire)).toBe(start)
+  expect(drop.keys('draft\r')).toBe('')
+  await sent
+  expect(writes).toHaveLength(2)
+  expect(writes[1]).toBe('draft\r')
+  const fitted=replyData(writes[0])
+  expect(sniffImage(fitted)).toBe('image/png')
+  expect(parseImageDimensions(fitted,'image/png')).toEqual({width:64,height:48})
+  expect(writes[0]).toContain('status=DATA:id=r5:mime='+Buffer.from('image/png').toString('base64')+';')
+  expect(writes[0].endsWith(done)).toBe(true)
+  expect(captures.map(body=>'\x1b]5522;'+body+'\x1b\\').join('')).toBe(writes[0])
+  expect(warnings).toEqual([])
+ }finally{drop.reset()}
+},15000)
+
+test.skipIf(!mediaTool('ffmpeg'))('large 16-bit RGB PNGs skip PNG re-encoding for files and clipboard unless they carry tRNS',async()=>{
+ const {media}=fixture()
+ const {path,bytes}=await paddedRgb16(media,'rgb16-big.png','2048x1536')
+ const fitted=await prepareMedia(path,'image',{gateway:true})
+ expect(fitted.mime).toBe('image/jpeg')
+ expect(parseImageDimensions(fitted.bytes,'image/jpeg')).toEqual({width:2048,height:1536})
+ expect(fitted.bytes.length).toBeLessThan(MAX_BLOB_BYTES)
+ expect(extractManifest(fitted.bytes,'image/jpeg')?.manifest).toMatchObject({kind:'image',path,name:'rgb16-big.png',size:bytes.length,width:2048,height:1536,mime:'image/png'})
+ const trns=join(media,'rgb16-trns.png')
+ writeFileSync(trns,Buffer.concat([bytes.subarray(0,33),pngChunk('tRNS',Buffer.alloc(6)),bytes.subarray(33)]))
+ const kept=await prepareMedia(trns,'image',{gateway:true})
+ expect(kept.mime).toBe('image/png')
+ expect(parseImageDimensions(kept.bytes,'image/png')).toEqual({width:2048,height:1536})
+ const {drop,writes,warnings,captures,forward,sent}=clipboard()
+ const wire=pasteReply('image/png',bytes,'r5')
+ const start=packet('OK:id=r5'),done=packet('DONE:id=r5')
+ try{
+  drop.nativeMedia=true
+  expect(forward(wire)).toBe(start)
+  expect(drop.keys('draft\r')).toBe('')
+  await sent
+  expect(writes).toHaveLength(2)
+  expect(writes[1]).toBe('draft\r')
+  const reply=replyData(writes[0])
+  expect(sniffImage(reply)).toBe('image/jpeg')
+  expect(parseImageDimensions(reply,'image/jpeg')).toEqual({width:2048,height:1536})
+  expect(writes[0]).toContain('status=DATA:id=r5:mime='+Buffer.from('image/png').toString('base64')+';')
+  expect(writes[0].endsWith(done)).toBe(true)
+  expect(captures.map(body=>'\x1b]5522;'+body+'\x1b\\').join('')).toBe(writes[0])
+  expect(warnings).toEqual([])
+ }finally{drop.reset()}
+},15000)
+
 test.each([22,65])('a rejected %i MiB image falls back to a URL outside the typed image path grammar',async size=>{
  const {files}=fixture()
  writeFileSync(files.quote,'invalid header')
@@ -408,6 +486,99 @@ test('native path rewriting quotes absolute files without consuming prose or par
   for(const text of ['tone.mp3','see ./tone.mp3','./tone.mp3 please','./tone.mp3 ./notes.md','./tone.mp3 ./missing.png',pathToFileURL(pdf).href+'#page=2']){
    expect(drop.paste(text)).toBeUndefined()
   }
+ }finally{drop.reset()}
+})
+
+test('consecutive image drops prepare two at a time and transfer in input order',async()=>{
+ const {media,files}=fixture()
+ const third=join(media,'third.png')
+ writeFileSync(third,encodePng(new Uint8Array(4*4*4).fill(60),4,4))
+ const writes:string[]=[],sent=[0,1,2].map(()=>Promise.withResolvers<void>())
+ let gateways=0
+ const drop=new ComposerMediaDrop({
+  writeChild(data){
+   writes.push(data)
+   if(writes.length===1)sent[0].resolve()
+   if(writes.length===3)sent[1].resolve()
+   if(writes.length===5)sent[2].resolve()
+  },
+  expect(){},toast(){},gateway(){gateways++;return false},cwd:()=>media,
+ })
+ try{
+  expect(drop.paste([files.png,files.quote,third].map(quote).join(' '))).toBe('')
+  await sent[0].promise
+  expect(gateways).toBe(2)
+  expect(writes).toHaveLength(1)
+  drop.childRead(drop.localRead)
+  await sent[1].promise
+  expect(gateways).toBe(3)
+  drop.childRead(drop.localRead)
+  await sent[2].promise
+  expect(gateways).toBe(3)
+  drop.childRead(drop.localRead)
+  await Promise.resolve()
+  expect(replyData(writes[1]).equals(readFileSync(files.png))).toBe(true)
+  expect(replyData(writes[3]).equals(readFileSync(files.quote))).toBe(true)
+  expect(replyData(writes[5]).equals(readFileSync(third))).toBe(true)
+  expect(writes).toHaveLength(6)
+ }finally{drop.reset()}
+})
+
+test('queued audio does not prepare alongside an image',async()=>{
+ const {media,files}=fixture()
+ const writes:string[]=[],first=Promise.withResolvers<void>()
+ let gateways=0
+ const drop=new ComposerMediaDrop({writeChild(data){writes.push(data);first.resolve()},expect(){},toast(){},gateway(){gateways++;return false},cwd:()=>media})
+ try{
+  expect(drop.paste(quote(files.png)+' '+quote(files.mp3))).toBe('')
+  await first.promise
+  expect(gateways).toBe(1)
+  expect(writes).toHaveLength(1)
+ }finally{drop.reset()}
+})
+
+test('an early prefetched rejection falls back after the first image without an unhandled rejection',async()=>{
+ const {media,files}=fixture()
+ writeFileSync(files.quote,'invalid header')
+ const writes:string[]=[],warnings:string[]=[]
+ const first=Promise.withResolvers<void>(),fallback=Promise.withResolvers<void>(),sent=Promise.withResolvers<void>()
+ const drop=new ComposerMediaDrop({
+  writeChild(data){
+   writes.push(data)
+   if(writes.length===1)first.resolve()
+   if(writes.length===3)fallback.resolve()
+   if(data.endsWith('\r'))sent.resolve()
+  },
+  expect(){},toast(text){warnings.push(text)},gateway:()=>true,cwd:()=>media,
+ })
+ try{
+  expect(drop.paste(quote(files.png)+' '+quote(files.quote))).toBe('')
+  expect(drop.keys('\r')).toBe('')
+  await first.promise
+  drop.childRead(drop.localRead)
+  await fallback.promise
+  expect(replyData(writes[1]).equals((await prepareMedia(files.png,'image',{gateway:true})).bytes)).toBe(true)
+  expect(writes[2]).toContain(';'+Buffer.from('text/plain').toString('base64'))
+  drop.childRead(drop.localRead)
+  await sent.promise
+  expect(replyData(writes[3]).toString()).toBe('[Image not attached] '+pathToFileURL(files.quote).href+' ')
+  expect(warnings).toEqual([expect.stringContaining('not a supported image')])
+ }finally{drop.reset()}
+})
+
+test('reset during a prefetched rejection leaves no writes, warnings or unhandled rejection',async()=>{
+ const {media,files}=fixture()
+ writeFileSync(files.quote,'invalid header')
+ const writes:string[]=[],warnings:string[]=[],first=Promise.withResolvers<void>()
+ const drop=new ComposerMediaDrop({writeChild(data){writes.push(data);first.resolve()},expect(){},toast(text){warnings.push(text)},gateway:()=>true,cwd:()=>media})
+ try{
+  expect(drop.paste(quote(files.png)+' '+quote(files.quote))).toBe('')
+  await first.promise
+  drop.reset()
+  drop.childRead(drop.localRead)
+  for(let i=0;i<4;i++)await Promise.resolve()
+  expect(writes).toHaveLength(1)
+  expect(warnings).toEqual([])
  }finally{drop.reset()}
 })
 

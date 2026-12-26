@@ -156,11 +156,26 @@ function fitsImage(size:number,{width,height}:{width:number;height:number}){
  return size<=CARRIER_LIMIT&&width<=MAX_SIDE&&height<=MAX_SIDE
 }
 
-async function fitImage(path:string,name:string,mime:string,signal:AbortSignal){
+function jpegFirstPng(head:Buffer,mime:string,{width,height}:{width:number;height:number}){
+ if(mime!=='image/png'||width>MAX_SIDE||height>MAX_SIDE||width*height*6<=CARRIER_LIMIT)return false
+ if(head.length<41||head.readUInt32BE(8)!==13||head.toString('latin1',12,16)!=='IHDR'||head[24]!==16||head[25]!==2)return false
+ for(let at=8;at+8<=head.length;){
+  const length=head.readUInt32BE(at),type=head.toString('latin1',at+4,at+8)
+  if(type==='tRNS')return false
+  if(type==='IDAT')return true
+  if(type==='IEND')return false
+  const next=at+12+length
+  if(next<=at||next+8>head.length)return false
+  at=next
+ }
+ return false
+}
+
+async function fitImage(path:string,name:string,mime:string,signal:AbortSignal,jpegFirst=false){
  if(!mediaTool('ffmpeg'))throw new MediaDropError(`${name} is over Tern's 16 MiB / 4096 px image limit and ffmpeg is needed to downscale it`)
  return withTempDir('tern-orch-image-',async dir=>{
   const scale=`scale='min(${MAX_SIDE},iw)':'min(${MAX_SIDE},ih)':force_original_aspect_ratio=decrease`
-  const attempts:[string,string[]][]=[...(mime==='image/jpeg'?[]:[['png',[]] as [string,string[]]]),['jpg',['-q:v','2']],['jpg',['-q:v','5']],['jpg',['-q:v','10']]]
+  const attempts:[string,string[]][]=[...(mime==='image/jpeg'||jpegFirst?[]:[['png',[]] as [string,string[]]]),['jpg',['-q:v','2']],['jpg',['-q:v','5']],['jpg',['-q:v','10']]]
   for(const [i,[ext,extra]] of attempts.entries()){
    const out=join(dir,`fit-${i}.${ext}`)
    await runMediaTool('ffmpeg',['-i',path,'-frames:v','1','-vf',scale,...extra,out],signal)
@@ -225,7 +240,8 @@ async function prepareImage(path:string,name:string,size:number,gateway:boolean,
  const mime=sniffImage(original)
  const size0=mime==='image/jpeg'&&size>original.length?await jpegFileDimensions(path,size,original,signal):mime&&parseImageDimensions(original,mime)
  if(!mime||!size0)throw new MediaDropError(`${name} is not a supported image`)
- const fitted=fitsImage(size,size0)?{bytes:original,mime}:await fitImage(path,name,mime,signal)
+ const jpegFirst=jpegFirstPng(original,mime,size0)
+ const fitted=fitsImage(size,size0)?{bytes:original,mime}:await fitImage(path,name,mime,signal,jpegFirst)
  const manifest:MediaManifest={v:1,kind:'image',path,name,size,mime,width:size0.width,height:size0.height}
  return {bytes:gateway?embedManifest(fitted.bytes,fitted.mime,manifest)??fitted.bytes:fitted.bytes,mime:fitted.mime,
   chip:{kind:'image',name,meta:dims(size0.width,size0.height)??''}}
@@ -322,6 +338,7 @@ class ClipboardImage{
  private wireBytes=0
  private reason?:string
  private mime?:string
+ private jpegFirst=false
  private header=''
  done:string
 
@@ -373,17 +390,18 @@ class ClipboardImage{
   this.done=done
   if(this.reason||!this.started)return
   let head=this.head(32)
-  if(head[0]===0xff)head=this.head(HEADER_BYTES)
+  if(head[0]===0xff||this.size>CARRIER_LIMIT)head=this.head(HEADER_BYTES)
   const mime=sniffImage(head)
   if(!mime){
    this.reason='Clipboard image has an unsupported or invalid header'
    return
   }
+  let dims=parseImageDimensions(head,mime)
   if(this.size<=CARRIER_LIMIT){
-   let dims=parseImageDimensions(head,mime)
    if(!dims&&mime==='image/jpeg'&&this.size>head.length)dims=parseImageDimensions(this.head(this.size),mime)
    if(dims&&fitsImage(this.size,dims))return
   }
+  if(mime==='image/png')this.jpegFirst=!!dims&&jpegFirstPng(head,mime,dims)
   this.mime=mime
  }
 
@@ -429,7 +447,7 @@ class ClipboardImage{
    const path=join(dir,'clipboard.'+mime.split('/')[1])
    await writeFile(path,this.parts,{signal})
    this.parts=[]
-   return fitImage(path,'Clipboard image',mime,signal)
+   return fitImage(path,'Clipboard image',mime,signal,this.jpegFirst)
   })
  }
 }
@@ -635,10 +653,17 @@ export class ComposerMediaDrop{
   return replies+this.ordered(data.slice(replies.length))
  }
 
+ private startPrepare(item:DropTarget){
+  const promise=prepareMedia(item.path,item.kind,{gateway:this.host.gateway(),signal:this.abort.signal})
+  promise.catch(()=>{})
+  return promise
+ }
+
  private async run(){
   if(this.running)return
   this.running=true
   const generation=this.generation
+  let prefetched:{item:DropTarget;promise:Promise<PreparedMedia>}|undefined
   try{
    while(this.queue.length&&generation===this.generation){
     if(this.queue[0]===this.clipboard)return
@@ -662,7 +687,12 @@ export class ComposerMediaDrop{
     }
     let reason='The composer did not accept the attachment'
     try{
-     const prepared=await prepareMedia(item.path,item.kind,{gateway:this.host.gateway(),signal:this.abort.signal})
+     const ready=prefetched?.item===item?prefetched.promise:undefined
+     if(ready)prefetched=undefined
+     const preparing=ready??this.startPrepare(item)
+     const next=this.queue[0]
+     if(item.kind==='image'&&next&&typeof next!=='string'&&!(next instanceof ClipboardImage)&&next.kind==='image')prefetched={item:next,promise:this.startPrepare(next)}
+     const prepared=await preparing
      if(generation!==this.generation)return
      const image=imageBlob(prepared.bytes,prepared.mime)
      if(await this.transfer(prepared.mime,prepared.bytes,image&&{image,chip:prepared.chip,pack:item.kind==='image'}))continue
