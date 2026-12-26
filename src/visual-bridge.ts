@@ -49,6 +49,8 @@ export function mcpMiddleware(agent:string,env:NodeJS.ProcessEnv=process.env):Ac
  }
 }
 
+const agyLazyMcp='For tern-orchestration MCP tools: if they are exposed only through call_mcp_tool, call call_mcp_tool with ServerName "tern-orchestration", ToolName (e.g. "delegate_task"), and Arguments as an object; never invoke lazy tools by bare name. If the tools are exposed directly, call them directly.'
+
 export function visualMiddleware(agent:string,guidance=visualGuidance()):AcpMiddleware{
  if(!guidance)return {}
  let route:'standard'|'antigravity'|undefined
@@ -66,8 +68,11 @@ export function visualMiddleware(agent:string,guidance=visualGuidance()):AcpMidd
     return
    }
    if(!route||!fields(message.params)||!/^session\/(new|load|resume|fork)$/.test(message.method))return
-   const next=route==='standard'?appendPrompt(message.params,guidance)
-    :(message.method==='session/new'||message.method==='session/fork')?appendAntigravity(message.params,guidance):undefined
+   const append=(params:Fields,text:string)=>route==='standard'?appendPrompt(params,text)
+    :(message.method==='session/new'||message.method==='session/fork')?appendAntigravity(params,text):undefined
+   let next=append(message.params,guidance)
+   const servers=message.params.mcpServers
+   if(agent==='agy'&&Array.isArray(servers)&&servers.some(server=>fields(server)&&server.name==='tern-orchestration'))next=append(next??message.params,agyLazyMcp)??next
    if(!next)return
    return optionalTransform({...message,params:next},error=>{
     const rejected=fields(error)&&error.code===-32602&&typeof error.message==='string'&&/system[ _-]?prompt/i.test(error.message)

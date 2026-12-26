@@ -5,7 +5,7 @@ description: Spawn and coordinate Tern ACP workers and hand off Tern sessions wi
 
 # Tern Orchestration
 
-Any Tern ACP agent can coordinate. Call the `tern-orchestration` MCP tools directly.
+Any Tern ACP agent can coordinate. Use the `tern-orchestration` MCP tools as exposed by your client.
 
 1. Prefer native subagents when available, unless the user asks for a specific external agent or provider, a model not offered natively, or Tern orchestration. Call `list_agents` and check `available_agents` for ready external agent IDs and their discovered `models` and `efforts` (`refresh: true` to refresh the catalog, with optional `agent`). If a requested agent or model is unavailable, tell the user, don't silently switch. Delegate with `delegate_task({ agent, name, model, effort, task })`. Use a short CamelCase `name` (up to 32 characters) or omit it for an auto-generated name. With `agent` omitted, delegation selects the unique ready agent advertising the requested model when there is one and falls back to the default agent otherwise. Make each `task` self-contained (workers have no parent chat history): include the target, constraints, deliverable, and the evidence that proves it is done.
 2. Delegate asynchronously and end your turn so the user can keep chatting while workers run. Completions wake this chat automatically. When workers settle, report per worker: outcome, evidence, and any open blockers; rerun checks only for a gap or contradiction.

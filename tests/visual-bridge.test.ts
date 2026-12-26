@@ -39,6 +39,57 @@ test('does not mask client overrides, provider-specific Claude instructions or u
  expect(start('custom',agy).params('session/new',{})).toEqual({})
 })
 
+test('Antigravity injects lazy MCP tool guidance on both negotiated routes only when tern-orchestration is present',()=>{
+ const servers=[{name:'tern-orchestration',type:'http'}]
+ const contract=(text:string)=>{
+  for(const token of ['call_mcp_tool','ServerName','tern-orchestration','ToolName','delegate_task','Arguments'])expect(text).toContain(token)
+ }
+ const standardBridge=start('agy',standard)
+ const standardNext=standardBridge.params('session/new',{mcpServers:servers})
+ contract(standardNext.systemPrompt.content.map((block:{text:string})=>block.text).join('\n'))
+ expect(standardBridge.params('session/load',standardNext)).toEqual(standardNext)
+ expect(standardBridge.params('session/resume',standardNext)).toEqual(standardNext)
+ const {params,bridge,sent}=start('agy',agy)
+ const first=params('session/new',{mcpServers:servers})
+ contract(first._meta.antigravity.systemPrompt.append)
+ expect(params('session/fork',first)).toEqual(first)
+ expect(params('session/load',first)).toEqual(first)
+ bridge.fromClient(call('session/new',first))
+ expect(JSON.parse(sent.at(-1)!).params).toEqual(first)
+})
+
+test('Antigravity still appends visual guidance when lazy MCP tool guidance already exists',()=>{
+ const servers=[{name:'tern-orchestration',type:'http'}]
+ const standardBridge=start('agy',standard)
+ const standardNext=standardBridge.params('session/new',{mcpServers:servers})
+ const lazyText=standardNext.systemPrompt.content[1].text
+ const partial={systemPrompt:{mode:'append',content:[{type:'text',text:lazyText}]}}
+ const merged=standardBridge.params('session/new',partial)
+ expect(merged.systemPrompt.content.map((block:{text:string})=>block.text)).toEqual([lazyText,hint])
+ const {params}=start('agy',agy)
+ const first=params('session/new',{mcpServers:servers})
+ const lazy=first._meta.antigravity.systemPrompt.append.slice(hint.length+2)
+ const partialAgy={_meta:{antigravity:{systemPrompt:{append:lazy}}}}
+ expect(params('session/new',partialAgy)._meta.antigravity.systemPrompt.append).toBe(lazy+'\n\n'+hint)
+})
+
+test('Antigravity omits lazy MCP tool guidance when tern-orchestration is absent',()=>{
+ for(const caps of [standard,agy]){
+  const {params}=start('agy',caps)
+  const next=params('session/new',{mcpServers:[{name:'other'}]})
+  const text=caps===standard?next.systemPrompt.content.at(-1).text:next._meta.antigravity.systemPrompt.append
+  expect(text).toBe(hint)
+ }
+})
+
+test('other providers do not receive lazy MCP tool guidance',()=>{
+ for(const agent of ['codex','claude','custom']){
+  const {params}=start(agent,standard)
+  const next=params('session/new',{mcpServers:[{name:'tern-orchestration'}]})
+  expect(next.systemPrompt.content.at(-1).text).toBe(hint)
+ }
+})
+
 test('Antigravity merges existing metadata and does not append again on reload',()=>{
  const {params}=start('agy',agy)
  const original={_meta:{other:3,antigravity:{tier:true,systemPrompt:{append:'First'}}}}
