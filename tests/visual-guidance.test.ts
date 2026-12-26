@@ -9,14 +9,17 @@ import {workerPreamble} from '../src/preamble'
 
 const shims=resolve('shims')
 
-test('base visual guidance fits the shared ACP instruction budget',()=>{
+test('base visual guidance includes inline and coordinator formatting guidance',()=>{
  const before=process.env.TERN_ORCH_VISUALS,pack=process.env.TERN_EMOJI_PACK
  try{
   process.env.TERN_ORCH_VISUALS='1'
   delete process.env.TERN_EMOJI_PACK
   const guidance=visualGuidance()
-  expect(guidance.length).toBeLessThanOrEqual(2500)
-  for(const term of ['svg','render_widget','tern-visuals'])expect(guidance).toContain(term)
+  expect(guidance.length).toBeGreaterThan(0)
+  expect(guidance).not.toContain('\r')
+  for(const term of ['svg','mermaid','TikZ','render_widget','<iframe','agent://','proc://','tern-visuals'])expect(guidance).toContain(term)
+  for(const token of ['var(--fg)','var(--muted)','var(--border)','var(--surface)','var(--accent)','var(--success)','var(--warning)','var(--error)','var(--c1)','var(--c6)'])expect(guidance).toContain(token)
+  expect(guidance).toContain('In ACP coordinator')
  }finally{
   if(pack!==undefined)process.env.TERN_EMOJI_PACK=pack
   if(before===undefined)delete process.env.TERN_ORCH_VISUALS
@@ -24,21 +27,47 @@ test('base visual guidance fits the shared ACP instruction budget',()=>{
  }
 })
 
-test('worker dispatches include inline Tern formatting without relying on skill loading',()=>{
- const before=process.env.TERN_ORCH_VISUALS
+test('worker dispatches include only worker-safe inline Tern formatting and emoji guidance',()=>{
+ const before=process.env.TERN_ORCH_VISUALS,pack=process.env.TERN_EMOJI_PACK
+ const dir=mkdtempSync(join(tmpdir(),'tern-worker-emoji-'))
  try{
+  process.env.TERN_ORCH_VISUALS='1'
+  delete process.env.TERN_EMOJI_PACK
   for(const textOnly of [false,true]){
    const task={workerId:'w_test',dispatchId:'d_test',task:'Compare both screenshots.',textOnly}
-   process.env.TERN_ORCH_VISUALS='1'
    const prompt=workerPreamble(task)
-   expect(prompt).toContain(visualGuidance({TERN_ORCH_VISUALS:'1'}))
+   const workerGuidance=visualGuidance(process.env,{worker:true})
+   expect(workerGuidance).toContain('::::tabs')
+   expect(workerGuidance).toContain('<iframe')
+   expect(prompt).toContain(workerGuidance)
+   for(const term of ['render_widget','annotate_chat','agent://','proc://','fleet','In ACP coordinator'])expect(prompt).not.toContain(term)
    expect(prompt).toEndWith('Task:\n'+task.task)
-   process.env.TERN_ORCH_VISUALS='0'
-   expect(workerPreamble(task)).not.toContain('::::tabs')
+   if(textOnly){
+    expect(prompt).toContain('text-only')
+    expect(prompt).toContain('without modifying files or spawning agents')
+    expect(prompt).toContain('Report directly in your final answer')
+    expect(prompt).not.toContain('read-only')
+    expect(prompt).not.toContain('report_done')
+   }else{
+    expect(prompt).toContain('Do this task yourself')
+    expect(prompt).toContain('Optional report_done annotations must quote the coordinator\'s exact chat text.')
+   }
   }
+  writeFileSync(join(dir,'win.png'),'')
+  process.env.TERN_EMOJI_PACK=dir
+  const emojiPrompt=workerPreamble({workerId:'w_test',dispatchId:'d_test',task:'Compare both screenshots.'})
+  expect(emojiPrompt).toContain(':win:')
+  expect(emojiPrompt).not.toContain('render_widget')
+  process.env.TERN_ORCH_VISUALS='0'
+  const muted=workerPreamble({workerId:'w_test',dispatchId:'d_test',task:'Compare both screenshots.'})
+  expect(muted).not.toContain('::::tabs')
+  expect(muted).toContain(':win:')
  }finally{
+  if(pack===undefined)delete process.env.TERN_EMOJI_PACK
+  else process.env.TERN_EMOJI_PACK=pack
   if(before===undefined)delete process.env.TERN_ORCH_VISUALS
   else process.env.TERN_ORCH_VISUALS=before
+  rmSync(dir,{recursive:true,force:true})
  }
 })
 

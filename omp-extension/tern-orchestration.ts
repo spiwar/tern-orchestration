@@ -540,7 +540,7 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
   d=>toolLine(readTitle(d),quantity(d.total_chars??d.text?.length,'char'),d.has_more?'more available':undefined),
  ))
 
- register('render_widget','Render widget','Render a native Tern widget (chart, table, stats, doc, media, carousel, view) or an interactive HTML widget. Prefer inline Markdown images and fenced SVG for static visuals; use kind="html" only when interactivity, animation, or browser-only rendering is needed. Supply JSON-encoded spec for native widgets or self-contained html for interactive HTML.',object({
+ register('render_widget','Render widget','Render a native Tern widget (chart, table, stats, doc, media, carousel, view) or self-contained HTML for agent feedback, file-free interaction or a side panel. Prefer standalone iframe lines for existing pages, Markdown images or fenced SVG for static visuals. Supply JSON-encoded spec for native widgets or self-contained html for interactive HTML.',object({
   kind:choice(['html','chart','table','stats','carousel','doc','media','view'],'Widget kind'),
   title:Type.String({description:'Short widget title',minLength:1,maxLength:200}),
   summary:optional(Type.String({description:'Brief text alternative',maxLength:500})),

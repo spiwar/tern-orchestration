@@ -9,11 +9,23 @@ description: Advanced Tern Markdown and SVG syntax, renderer limits, and render_
 
 For user-facing Tern chat only. Skip for headless completion reports, project files or `TERN_ORCH_VISUALS=0`. Use Markdown for static output and as the fallback when `render_widget` is unavailable. Prefer native widgets over HTML for charts, interactive tables, documents and media.
 
+## Choose the presentation
+
+- **Diagrams:** fenced `mermaid` for flows, dependencies, sequences, states and timelines; fenced `svg` for layouts, mockups and custom geometry; `tikz` only for precise mathematical geometry. Don't wrap a static diagram or image in HTML.
+- **Exact values vs plots:** Markdown tables for exact values; `render_widget` `table` (`selectable`, `sortable`) for interactive rows; `kind: "chart"` for trends, distributions and Pareto comparisons. Don't chart the same numbers twice.
+- **Automatic table charts (AutoGraph):** in main ACP coordinator replies, eligible Markdown tables keep their original rows and get a local automatic SVG chart immediately after the table once streaming finishes. Don't add a duplicate manual chart for the same numbers; use `render_widget` for specialized or interactive charts and tables. Worker replies, headless reports and `TERN_ORCH_AUTOGRAPH=0` are left unchanged. Charts are generated locally with no extra model calls.
+- **Comparisons:** `::::tabs` for alternatives, before/after or light/dark screenshots; `#gh-dark-mode-only` / `#gh-light-mode-only` image pairs when only one screenshot should show; `kind: "media"` for video, audio, PDF, 3D and linked pan/zoom comparisons.
+- **Existing pages vs new interactivity:** a standalone `<iframe ...>` for an existing local file the native WebView can render, including temp files and files without an `.html` suffix, or a trusted HTTP(S) page, used directly when no widget feedback or sandboxing is needed; `render_widget` `kind: "html"` for file-free, self-contained HTML, interactive UI design comparisons, agent feedback or a dedicated side panel.
+
 ## Markdown edge cases
 
 - Severity dots appear only on unformatted `high`, `medium` or `low` body cells, case-insensitively.
 - Swatches accept 3, 6 or 8 hex digits. Backtick numeric shorthand (`#123`) to distinguish it from an issue number. Commit chips require 7–40 lowercase hex characters, both letters and digits, in a code span outside a link.
 - File chips need a directory or line. Ranges and anchors work: `src/file.ts:42-48`, `src/file.ts#L42`, `[name](path:line)`. Citation chips take 1–3 digits and don't generate a bibliography.
+
+### Worker and job mentions
+
+In ACP coordinator prose, reference known workers and jobs with explicit `agent://<workerId>` or `proc://<uniqueJobId>` URIs (the unique worker or job ID, not a bare name or display label). The host converts them into native marks.
 
 ### Blocks
 
@@ -109,7 +121,7 @@ Use `strike` in a `text` node’s `p.spans` for superseded values, e.g. `[{"t":"
 
 Clickable `diff`: put the unified patch in `p.text` and an action name in `p.actions.line`. Events include `side` (`old` or `new`) and applicable 1-based `old`/`new` line numbers.
 
-Preview newly produced or compared video, audio, PDF and 3D files inline with `kind: "media"` rather than just listing paths. Pass file `path` and optional Git `rev`. Images and SVG work too. Share `link` on one surface to sync pan and zoom:
+Preview newly produced or compared video, audio, PDF and 3D files inline with `kind: "media"` rather than just listing paths. Pass file `path` and optional Git `rev`. Images and SVG work too. Share `link` on one surface to sync pan and zoom; use this for linked before/after media instead of separate previews:
 
 ```json
 {"kind":"view","title":"Header before and after","spec":{"k":"row","c":[
@@ -136,12 +148,25 @@ Use native `kind: "chart"` over HTML for standalone plots, including Pareto comp
 
 ## Interactive HTML/CSS/JS
 
-Use `kind: "html"` only for interactive prototypes, scenario controls, simulations, Canvas, SVG animation or multi-step explorers where interactivity or browser-only rendering materially helps. Never wrap a static image or SVG in `kind: "html"` solely for display. Default `placement: "auto"` opens a Browser split on Windows; `"side"` requests full height.
+### Standalone iframe previews
 
-- Self-contained inline `<style>` and `<script>` only. CSP blocks external URLs and CDNs.
+For an existing page in an ACP reply, put a standalone line like `<iframe src="preview.html" title="Design review" height="360"></iframe>` outside code blocks. No MCP call is needed. It loads any local file the native WebView can render, including temp files and files without an `.html` suffix, or a trusted HTTP(S) URL without credentials. Relative paths resolve against the worker's or chat's working directory; absolute paths, `file://` URLs, symlinks, and paths with query or fragment are accepted. Unsafe schemes, credentials and UNC paths are rejected. Don't embed untrusted pages.
+
+- Quote attributes; `src`, `width`, `height` and `title` are used. Omit `width` and `height`, or pass an invalid value, to use native Tern sizing. Both accept `px`, `%`, `vw`, `vh`, `ch` and `em`; dimensions aren't clamped, and there's no count or size limit per Markdown block. `sandbox`, `csp`, `credentialless` and `srcdoc` turn the embed into a link.
+- Unsupported hosts, `TERN_ORCH_EMBEDS=0`, and streaming output render a link instead (or a pending caption for an incomplete tag). Completed previews load automatically once visible, take the keyboard on click, and return it on Escape. An unfocused page goes idle after 30 s (keeping a still or a Click to load card); click to reload. Hosts without a web view get a link.
+- Standalone iframes have no `window.ternWidget` bridge and are not sandboxed like HTML widgets: their own scripts and network requests run normally. Set `TERN_ORCH_EMBEDS=0` to disable embedding and render links instead.
+- Prefer a direct inline iframe for existing local pages or trusted HTTP(S) pages when you don't need widget controls, feedback or sandboxing. Use `render_widget` instead for native controls, feedback to the agent, self-contained HTML without creating a file, or a dedicated side panel.
+
+### Sandboxed HTML widgets
+
+Use `kind: "html"` only for interactive prototypes, UI design comparisons, scenario controls, simulations, Canvas, SVG animation or multi-step explorers where interactivity or browser-only rendering materially helps. Never wrap a static image or SVG in `kind: "html"` solely for display. Default `placement: "auto"` opens a Browser split on Windows; `"side"` requests full height.
+
+- Self-contained inline `<style>` and `<script>` only. The widget CSP is `default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'self'; form-action 'none'; base-uri 'none'`: external URLs, CDNs, remote images and form submission are blocked. Use buttons or inputs with `window.ternWidget.send` instead of forms.
+- Limits: `html` up to 512 KB; `spec` up to 256 KB; `title` 1–200 characters; `summary` up to 500; `height` 120–500 (default 360); native `view` trees up to 32 levels and 2,000 nodes.
 - Use CSS `var()` with the SVG tokens plus `--bg`, `--surface-2`, `--border-strong`, `--accent-soft`. Sliders, buttons, selects and tabular numbers are pre-styled.
 - Helpers: `.shell`, `.header`/`.subtitle`, `.card`, `.kpis`/`.kpi`, `.controls`/`.control`, `.pills`/`.pill.active`, `.tooltip.show`.
-- Give direct hover, drag or state feedback. Keep exploration local. Only send compact choices to chat on explicit Apply or Confirm via `window.ternWidget.send(event, data)`.
+- Give direct hover, drag or state feedback. Keep exploration local. `window.ternWidget.send(event, data)` posts an event to the agent and returns a promise; send only compact choices on an explicit Apply or Confirm button, never on every input change.
+- Native widget events: button cells send their `act`; `sortable: true` emits `sort` with `{col, dir}` (the host reorders and resends rows with updated `sort`); `selectable: true` emits row selection; commentable docs emit edit and comment events.
 
 ```json
 {"kind":"html","title":"Choose a limit","html":"<input id='limit' type='range' aria-label='Limit'><button id='apply'>Apply</button><script>document.querySelector('#apply').onclick=()=>window.ternWidget?.send('apply',{limit:document.querySelector('#limit').valueAsNumber})</script>"}
