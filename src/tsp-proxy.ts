@@ -1818,7 +1818,10 @@ export class TspProxy{
       this.resetDock()
       this.publishNativeAgents()
       this.setCoordinatorMode()
-     }else if(this.mainChildIds.size||this.mountedWidgets.size)this.mainSeen=true
+     }else{
+      this.outToChildS.clear();this.outstandingMain.clear()
+      if(this.mainChildIds.size||this.mountedWidgets.size)this.mainSeen=true
+     }
     }else if(verb==='x'&&j.id===this.surfaceId){
      const draining=this.rosterDrain?.sequence!==undefined
      this.acpUserSendPending=false

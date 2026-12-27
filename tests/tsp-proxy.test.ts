@@ -5498,6 +5498,36 @@ test('chunked non-ACP messages are preserved and UTF-8 can cross chunk bodies',(
  expect(p.input(foreign)).toEqual(foreign)
 })
 
+for(const credits of [1,2])test(`same-inline-id adoption clears old credit mappings while keeping the document and monotonic output sequencing with ${credits} credit${credits===1?'':'s'}`,()=>{
+ const {p}=setup([])
+ p.input(Buffer.from(apc('r',{r:'hello',credits})))
+ const initial=Buffer.from(p.output(Buffer.from(apc('f',{sf:'acp',s:1,ops:[
+  ['add','main','acp',null,{id:'main',k:'col',c:[
+   {id:'assistant',k:'col',p:{role:'omp.assistant'},c:[{id:'kept',k:'md',p:{text:'Kept turn'}}]},
+  ]}],
+  composerMount,
+ ]})))).toString()
+ const initialBody=tspFrameBody(initial)
+ expect(initialBody.s).toBe(1)
+ expect(initialBody.ops).toContainEqual(['add','main','acp',null,expect.objectContaining({id:'main'})])
+ expect(p.outS).toBe(credits)
+ expect(p.outToChildS.get(1)).toBe(1)
+ const close=apc('x',{id:'acp',keep:true}),adopt=apc('o',{id:'acp',mode:'inline',role:'omp.session',adopt:true})
+ expect(Buffer.from(p.output(Buffer.from(close))).toString()).toEndWith(close)
+ expect(Buffer.from(p.output(Buffer.from(adopt))).toString()).toBe(adopt)
+ expect(p.outToChildS.size).toBe(0)
+ expect(mappedAck(p,1)).toBeUndefined()
+ expect(mappedAck(p,2)).toBeUndefined()
+ expect(p.outS).toBe(credits)
+ const fresh=Buffer.from(p.output(Buffer.from(apc('f',{sf:'acp',s:1,ops:[['set','dock.composer',{busy:true}]]})))).toString()
+ const assigned=tspFrameBody(fresh).s
+ expect(assigned).toBe(credits+1)
+ expect(p.outToChildS.size).toBe(1)
+ expect(p.outToChildS.get(assigned)).toBe(1)
+ expect(mappedAck(p,assigned)).toBe(1)
+ expect(p.captureTranscript().map(turn=>turn.text)).toEqual(['Kept turn'])
+})
+
 test('cumulative credits map across more than 256 mixed output frames and free acknowledged mappings',()=>{
  const {p,injected}=setup([])
  let previousOut=0
