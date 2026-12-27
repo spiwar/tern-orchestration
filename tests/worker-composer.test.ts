@@ -170,7 +170,7 @@ test('Kitty associated text overrides shifted keys without turning text into act
  c.key('\x1b[101:69;2:1;101:769u')
  c.key('\x1b[57409;1;44u')
  expect(c.text).toBe('!\u00e9e\u0301,')
- for(const report of ['49;2:3;33','49;33;33','49;3;33','49;5;33','57376;1;33','49;1;13','49;1;27','49;1;55296','49;1;1114112']){
+ for(const report of ['49;2:3;33','49;33;33','49;3;33','49;5;33','57376;1;33']){
   expect(c.key('\x1b['+report+'u')).toBeUndefined()
  }
  expect(c.text).toBe('!\u00e9e\u0301,')
@@ -179,6 +179,41 @@ test('Kitty associated text overrides shifted keys without turning text into act
  await p.openWorkerChat('a')
  for(const byte of Buffer.from('one\x1b[49;2;33u\r'))expect(p.input(Uint8Array.of(byte),true)).toHaveLength(0)
  expect(sent).toEqual(['one!'])
+})
+
+test('Kitty shifted, associated, keypad and malformed subparameters follow text semantics',()=>{
+ const c=new WorkerComposer('a')
+ for(const [key,want] of [
+  ['\x1b[49;2u','!'],['\x1b[49:33;2u','!'],['\x1b[49:38;2u','&'],['\x1b[47;2u','?'],
+  ['\x1b[97;2u','A'],['\x1b[97:65;2u','A'],['\x1b[65;2u','A'],['\x1b[65u','A'],
+  ['\x1b[97;;233u','\u00e9'],['\x1b[233:201;2u','\u00c9'],['\x1b[233;2u','\u00c9'],
+  ['\x1b[223;2u','\u00df'],['\x1b[1092;2u','\u0424'],
+  ['\x1b[0;;65:66u','AB'],['\x1b[0;;228u','\u00e4'],['\x1b[0;;20320:22909u','\u4f60\u597d'],
+  ['\x1b[57399u','0'],['\x1b[57399;2u','0'],['\x1b[57409u','.'],['\x1b[57409;2u','.'],
+  ['\x1b[57415;2u','='],['\x1b[57416;2u',','],['\x1b[57409;1;44u',','],
+  ['\x1b[97;1;104:105u','hi'],['\x1b[97;1;104::105u','hi'],['\x1b[97;1;55296u','a'],
+  ['\x1b[97;1;13u','a'],['\x1b[97;1;27u','a'],['\x1b[97;1;1114112u','a'],
+  ['\x1b[97;1;0u','a'],['\x1b[97;1;u','a'],['\x1b[97:55296;2u','A'],
+  ['\x1b[49:27;2u','!'],['\x1b[49:127;2u','!'],['\x1b[49:133;2u','!'],['\x1b[97:3u','a'],
+  ['\x1b[57409;1;55296u','.'],['\x1b[97;1:2u','a']
+ ] as const){
+  c.key(key)
+  expect(c.text).toBe(want)
+  c.key('\x15')
+ }
+ expect(c.text).toBe('')
+})
+
+test('Kitty releases, malformed fields and filtered chords are dropped',()=>{
+ const c=new WorkerComposer('a')
+ c.key('draft')
+ for(const key of ['\x1b[97;1:3u','\x1b[97;1:03u','\x1b[97;1:003u','\x1b[97;1:3:1u','\x1b[97;1:3;97u',
+  '\x1b[1;1:3A','\x1b[1;1:03A','\x1b[1;1:3:1A','\x1b[u','\x1b[;2u','\x1b[97;1;abc u',
+  '\x1b[0u','\x1b[0;1u','\x1b[0;;13u','\x1b[57344u','\x1b[55296u','\x1b[1114112u','\x1b[128u',
+  '\x1b[57400;5u','\x1b[57409;3u','\x1b[49;3;33u','\x1b[49;5;33u','\x1b[49;33;33u']){
+  expect(c.key(key)).toBeUndefined()
+ }
+ expect(c.editor).toEqual({text:'draft',cursor:5})
 })
 
 test('tmux modified keys edit only the worker draft and retain their wire encoding for the child',async()=>{
