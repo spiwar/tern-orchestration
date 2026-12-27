@@ -198,3 +198,165 @@ test('close aborts the live stream and pending requests without scheduling expir
   expect(f.errors).toEqual([])
  }finally{await f.stop()}
 })
+
+function transportFixture(provider:string|undefined,options:{current?:CoordinatorBinding;wakes?:unknown[]}={}){
+ const route={pane:'1',windowKey:'window',connection:'launch',...(provider===undefined?{}:{provider})}
+ const binding:CoordinatorBinding={pane:'1',windowKey:'window',connection:'launch',provider:provider??'omp',id:'one',sessionId:'first',generation:1,readOnly:false}
+ const attachBodies:Record<string,unknown>[]=[],streams:string[]=[],messages:Record<string,any>[]=[],resets:boolean[]=[],errors:unknown[]=[]
+ const state={current:options.current,attachBinding:binding,wakes:options.wakes??[] as unknown[]}
+ const encoder=new TextEncoder()
+ let stream:ReadableStreamDefaultController<Uint8Array>|undefined
+ const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
+  const url=new URL(req.url)
+  if(url.pathname==='/api/coordinators/current')return state.current?Response.json(state.current):new Response(null,{status:404})
+  if(url.pathname==='/api/coordinators/attach'){
+   attachBodies.push(await req.json() as Record<string,unknown>)
+   return Response.json(state.attachBinding)
+  }
+  if(url.pathname==='/api/coordinators/detach')return Response.json({ok:true})
+  if(url.pathname!=='/tray/stream')return new Response(null,{status:404})
+  streams.push(url.search)
+  return new Response(new ReadableStream<Uint8Array>({start(controller){
+   stream=controller
+   controller.enqueue(encoder.encode(JSON.stringify({type:'snapshot',binding:provider===undefined?undefined:state.attachBinding,wakes:state.wakes})+'\n'))
+  }}))
+ }})
+ const tray=new TraySession(route,async()=>({url:server.url.origin,token:'fixture'}),()=>'.',
+  transcript=>resets.push(transcript),message=>messages.push(message),error=>errors.push(error))
+ return {tray,binding,state,attachBodies,streams,messages,resets,errors,
+  send:(message:unknown)=>stream?.enqueue(encoder.encode(JSON.stringify(message)+'\n')),
+  drop:()=>stream?.close(),
+  async stop(){
+   try{await tray.close(false)}finally{await server.stop(true)}
+  }}
+}
+
+test('managed ACP attaches with acpWakes and streams on the tray with acpWakes=1',async()=>{
+ const f=transportFixture('codex')
+ try{
+  f.tray.switchTo('first')
+  f.tray.start()
+  await until(()=>f.messages.some(m=>m.type==='snapshot'))
+  expect(f.attachBodies).toHaveLength(1)
+  expect(f.attachBodies[0]).toMatchObject({pane:'1',connection:'launch',provider:'codex',sessionId:'first',acpWakes:true})
+  expect(new URLSearchParams(f.streams[0]).get('acpWakes')).toBe('1')
+  const snapshot=f.messages.find(m=>m.type==='snapshot')!
+  expect(snapshot.binding).toMatchObject({id:'one',generation:1})
+  expect(snapshot.wakes).toEqual([])
+  expect(f.errors).toEqual([])
+ }finally{await f.stop()}
+})
+
+test('managed omp and unmanaged trays never opt into acpWakes',async()=>{
+ for(const provider of ['omp',undefined] as const){
+  const f=transportFixture(provider)
+  try{
+   f.tray.start()
+   await until(()=>f.messages.some(m=>m.type==='snapshot'))
+   expect(new URLSearchParams(f.streams[0]).has('acpWakes')).toBe(false)
+   if(provider==='omp'){
+    expect(f.attachBodies).toHaveLength(1)
+    expect(f.attachBodies[0]).not.toHaveProperty('acpWakes')
+    expect(f.attachBodies[0]).toMatchObject({provisionalOnly:true})
+   }else expect(f.attachBodies).toEqual([])
+  }finally{await f.stop()}
+ }
+})
+
+test('a matching current binding still re-registers acpWakes after a broker restart',async()=>{
+ const current:CoordinatorBinding={pane:'1',windowKey:'window',connection:'launch',provider:'codex',id:'one',generation:1,readOnly:false}
+ const f=transportFixture('codex',{current})
+ f.state.attachBinding=current
+ try{
+  f.tray.start()
+  await until(()=>f.messages.filter(m=>m.type==='snapshot').length===1)
+  expect(f.attachBodies).toHaveLength(1)
+  expect(f.attachBodies[0]).toMatchObject({acpWakes:true,windowKey:'window'})
+  f.drop()
+  await until(()=>f.messages.filter(m=>m.type==='snapshot').length===2)
+  expect(f.attachBodies).toHaveLength(2)
+  expect(f.attachBodies[1]).toMatchObject({acpWakes:true,windowKey:'window'})
+  expect(f.resets).toEqual([])
+  expect(f.errors).toEqual([])
+ }finally{await f.stop()}
+})
+
+test('ACP snapshots and updates carry the active binding and only matching wakes',async()=>{
+ const wake=(id:string,overrides:Record<string,unknown>={})=>({id,pane:'1',coordinatorId:'one',generation:1,text:id,...overrides})
+ const f=transportFixture('codex')
+ try{
+  f.tray.switchTo('first')
+  f.tray.start()
+  await until(()=>f.messages.some(m=>m.type==='snapshot'))
+  f.send({type:'snapshot',binding:f.binding,wakes:[wake('keep'),wake('stale',{generation:0}),wake('other',{coordinatorId:'two'}),wake('pane',{pane:'2'})]})
+  await until(()=>f.messages.filter(m=>m.type==='snapshot').length===2)
+  const snapshot=f.messages.filter(m=>m.type==='snapshot')[1]!
+  expect(snapshot.binding).toEqual(f.binding)
+  expect(snapshot.wakes.map((w:{id:string})=>w.id)).toEqual(['keep'])
+
+  f.send({type:'update',wakes:[wake('keep'),wake('stale',{generation:0})]})
+  await until(()=>f.messages.some(m=>m.type==='update'&&!m.marker))
+  const update=f.messages.find(m=>m.type==='update'&&!m.marker)!
+  expect(update.binding).toEqual(f.binding)
+  expect(update.wakes.map((w:{id:string})=>w.id)).toEqual(['keep'])
+
+  f.send({type:'wake_coordinator',wake:wake('live')})
+  f.send({type:'wake_coordinator',wake:wake('stale',{generation:0})})
+  f.send({type:'cancel_wake',wake:wake('live')})
+  f.send({type:'cancel_wake',wake:wake('other',{coordinatorId:'two'})})
+  f.send({type:'update',marker:1})
+  await until(()=>f.messages.some(m=>m.marker===1))
+  expect(f.messages.filter(m=>m.type==='wake_coordinator').map(m=>m.wake.id)).toEqual(['live'])
+  expect(f.messages.filter(m=>m.type==='cancel_wake').map(m=>m.wake.id)).toEqual(['live'])
+ }finally{await f.stop()}
+})
+
+test('read-only takeover and reconnect drop stale ACP wakes and cancels',async()=>{
+ const wake=(id:string,generation:number)=>({id,pane:'1',coordinatorId:'one',generation,text:id})
+ const f=transportFixture('codex')
+ try{
+  f.tray.switchTo('first')
+  f.tray.start()
+  await until(()=>f.messages.some(m=>m.type==='snapshot'))
+  const readOnly={...f.binding,generation:2,readOnly:true}
+  f.send({type:'update',binding:readOnly,wakes:[wake('old',1),wake('ro',2)]})
+  await until(()=>f.messages.some(m=>m.type==='update'))
+  expect(f.tray.readOnly).toBe(true)
+  const takeover=f.messages.find(m=>m.type==='update')!
+  expect(takeover.binding).toEqual(readOnly)
+  expect(takeover.wakes).toEqual([])
+
+  f.state.current=readOnly
+  f.state.attachBinding=readOnly
+  f.state.wakes=[wake('old',1),wake('ro',2)]
+  f.drop()
+  await until(()=>f.messages.filter(m=>m.type==='snapshot').length===2)
+  const readOnlySnapshot=f.messages.filter(m=>m.type==='snapshot')[1]!
+  expect(readOnlySnapshot.binding).toEqual(readOnly)
+  expect(readOnlySnapshot.wakes).toEqual([])
+  f.send({type:'wake_coordinator',wake:wake('ro',2)})
+  f.send({type:'cancel_wake',wake:wake('ro',2)})
+  f.send({type:'update',marker:1})
+  await until(()=>f.messages.some(m=>m.marker===1))
+  expect(f.messages.filter(m=>m.type==='wake_coordinator'||m.type==='cancel_wake')).toEqual([])
+
+  const writable={...f.binding,generation:3,readOnly:false}
+  f.state.current=writable
+  f.state.attachBinding=writable
+  f.state.wakes=[wake('old',2),wake('live',3)]
+  f.drop()
+  await until(()=>f.messages.filter(m=>m.type==='snapshot').length===3)
+  const writableSnapshot=f.messages.filter(m=>m.type==='snapshot')[2]!
+  expect(writableSnapshot.binding).toEqual(writable)
+  expect(writableSnapshot.wakes.map((w:{id:string})=>w.id)).toEqual(['live'])
+  f.send({type:'wake_coordinator',wake:wake('old',2)})
+  f.send({type:'wake_coordinator',wake:wake('live',3)})
+  f.send({type:'cancel_wake',wake:wake('old',2)})
+  f.send({type:'cancel_wake',wake:wake('live',3)})
+  f.send({type:'update',marker:2})
+  await until(()=>f.messages.some(m=>m.marker===2))
+  expect(f.messages.filter(m=>m.type==='wake_coordinator').map(m=>m.wake.id)).toEqual(['live'])
+  expect(f.messages.filter(m=>m.type==='cancel_wake').map(m=>m.wake.id)).toEqual(['live'])
+  expect(f.errors).toEqual([])
+ }finally{await f.stop()}
+})

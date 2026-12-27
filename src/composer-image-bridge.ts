@@ -207,6 +207,7 @@ export class ComposerImageBridge{
  }
 
  get previewOpen(){return !!this.preview}
+ get busy(){return !!this.transfer||!!this.replay||this.pending.length>0}
 
  dismissPreview(ops?:any[]){
   if(!this.preview)return

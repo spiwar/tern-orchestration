@@ -19,6 +19,7 @@ import {handoffNextStep,parseHandoffHeader,type ParsedHandoffHeader} from './han
 import {defaultBrokerPath} from './mcp-server'
 import {SessionIdentityTracker} from './session-identity'
 import {TraySession} from './tray-session'
+import {AcpWakes} from './acp-wakes'
 import {workspaceDirectory} from './workspace'
 import {configureVisuals} from './visual-guidance'
 import {expandEmojiMarkdown,loadEmojiPack,type EmojiPack} from './emoji-pack'
@@ -846,9 +847,9 @@ function isRenderWidgetProps(p:Record<string,unknown>){
 }
 
 type WakePrompt={texts:Map<string,string>;receipts:ViewNode[];hidden:boolean;expanded?:Set<string>;ompReceipt?:boolean}
-type TrackedNode={value?:unknown;rawInput?:unknown;command?:string;blob?:string;path?:string;alt?:string;href?:string;spans?:unknown;key?:string;collapsible?:boolean;collapsed?:boolean;id:string;parentId:string;k:string;role?:string;chatPart?:string;title?:string;intent?:string;target?:string;targetKind?:string;name?:string;status?:string;task?:string;stats?:{tools?:number;age?:number;took?:number};replayedRead?:boolean;tone?:string;text:string;children:string[]}
+type TrackedNode={value?:unknown;rawInput?:unknown;command?:string;blob?:string;path?:string;alt?:string;href?:string;spans?:unknown;key?:string;collapsible?:boolean;collapsed?:boolean;id:string;parentId:string;k:string;role?:string;chatPart?:string;title?:string;intent?:string;target?:string;targetKind?:string;name?:string;status?:string;task?:string;stats?:{tools?:number;age?:number;took?:number};replayedRead?:boolean;tone?:string;text:string;children:string[];acpPromptText?:string}
 const providerPrefix='orch.acp.'
-type DockProps={busy?:boolean;role?:string|null;composerPart?:string|null;actions?:{click?:string};item?:string;createdAt?:number;age?:number;stopped?:number;kind?:string;blob?:string;hidden?:boolean|null;quiet?:boolean|null;main?:boolean|null;peek?:string|null;focus?:number|null;hub?:boolean|null;text?:string|null;label?:string|null;spans?:unknown;status?:string|null;waiting?:boolean|null;ref?:string;readonly?:boolean;batch?:boolean;count?:number;aria?:string}
+type DockProps={busy?:boolean;role?:string|null;composerPart?:string|null;actions?:{click?:string};item?:string;createdAt?:number;age?:number;stopped?:number;kind?:string;blob?:string;hidden?:boolean|null;quiet?:boolean|null;main?:boolean|null;peek?:string|null;focus?:number|null;hub?:boolean|null;text?:string|null;label?:string|null;spans?:unknown;status?:string|null;waiting?:boolean|null;ref?:string;readonly?:boolean;disabled?:boolean;sendable?:boolean;batch?:boolean;count?:number;aria?:string}
 function agentPlainText(props:DockProps){
  if(Array.isArray(props.spans))return props.spans.map(span=>typeof span==='string'?span:typeof span?.t==='string'?span.t:'').join('')
  return typeof props.text==='string'?props.text:''
@@ -1357,6 +1358,13 @@ class MarkdownDisplay{
  }
 }
 
+const localSlashCommands:Record<string,true>={agent:true,model:true,mode:true,config:true,sessions:true,new:true,fork:true,rewind:true,agents:true,copy:true,log:true,logout:true,help:true,quit:true,exit:true}
+function localSlashCommand(text:string){
+ const trimmed=text.trim()
+ if(!trimmed.startsWith('/'))return false
+ const name=trimmed.slice(1).split(/\s/,1)[0]
+ return localSlashCommands[name]===true
+}
 export class TspProxy{
  inApc=false;composerSeen=false;outS=0;outToChildS=new Map<number,number>();trayActive=false;dirty=false;peekRef:string|null=null
  surfaceId='acp'
@@ -1461,6 +1469,8 @@ export class TspProxy{
  private dockNodes=new Map<string,DockNode>()
  private dockChildOrder:string[]=[]
  private composerChipOrder:string[]=[]
+ private acpWakes?:AcpWakes
+ private acpUserSendPending=false
  private liveTurnSeen=false
  private mainKeyPrefix=''
  private submittedImages?:Map<string,string>
@@ -1555,6 +1565,46 @@ export class TspProxy{
  tickTape(){
   if(this.fleet.tapeOpen)this.refreshTray()
   if(this.screen?.fleet.tapeOpen){this.screen.dirty=true;this.flushWorkerChat()}
+ }
+ setAcpWakes(wakes:AcpWakes|undefined){this.acpWakes=wakes}
+ acpWakeReady(){
+  if(this.surfaceKind!=='acp'||this.events.readOnly?.()||!this.events.writeChild)return false
+  if(this.acpUserSendPending)return false
+  if(this.topLayer||this.nativeDialog||this.nativeScreens.size)return false
+  if(!this.composerSeen||!this.composerId||!this.composerInputId||!this.dockVisible(this.composerId))return false
+  const editor=this.dockNodes.get(this.composerInputId)
+  if(!editor||editor.k!=='editor'||editor.props.sendable!==true||editor.props.readonly===true||editor.props.disabled===true||editor.props.hidden===true)return false
+  if(typeof editor.props.text==='string'&&editor.props.text.length)return false
+  if(this.mediaDrop.pending||this.composerChipOrder.length||this.composerImages.previewOpen||this.composerImages.busy)return false
+  if(this.nativeWorkingId)return false
+  for(const [id,node] of this.dockNodes){
+   const role=node.props.role
+   if(role==='omp.composer.chips'&&this.dockVisible(id)&&node.children.length)return false
+   if(role==='omp.working'||role==='omp.queue'||role==='omp.composer.stop')return false
+   if(role==='omp.dock.dialog'&&this.dockVisible(id))return false
+   if(node.props.busy===true&&(id===this.composerId||id===this.composerInputId||node.props.composerPart==='composer'||role==='omp.editor'||role==='omp.composer'))return false
+  }
+  return true
+ }
+ sendAcpWake(text:string){
+  if(!this.acpWakeReady())throw new Error('ACP wake composer is not ready')
+  const frame='\x1b]877;tsp;e;'+JSON.stringify({ev:'send',sf:this.surfaceId,id:this.composerInputId,text})+ST
+  this.events.writeChild!(Buffer.from(frame,'utf8').toString('latin1'))
+ }
+ private observeAcpPrompts(changed:Set<string>,replay:boolean){
+  if(this.surfaceKind!=='acp'||replay)return
+  for(const root of changed){
+   if(!this.mainChildIds.has(root))continue
+   const node=this.mainNodes.get(root)
+   if(!node||node.role==='omp.changelog'||node.role==='omp.thinking'||node.chatPart==='thought')continue
+   if(node.role!=='omp.user'&&node.chatPart!=='prompt')continue
+   const text=this.nodeText(root,true)
+   if(!text)continue
+   this.acpUserSendPending=false
+   if(node.acpPromptText===text)continue
+   node.acpPromptText=text
+   this.acpWakes?.observed(text)
+  }
  }
  private viewingWorkerId:string|null=null
  private workerChat:ViewNode[]=[]
@@ -1744,6 +1794,7 @@ export class TspProxy{
       this.composerImages.reset();this.resetMediaDrop()
       this.review.reset();this.review.unmount();this.workerImages.reset()
       this.surfaceId=j.id;this.surfaceKind=kind
+      this.acpUserSendPending=false
       this.avatarStylesInstalled=false;this.mainSeen=false;this.welcomeBlobs.clear()
       this.outToChildS.clear();this.outstandingMain.clear()
       this.pendingInjectedOps.length=0;this.pendingTeardownOps.length=0
@@ -1765,6 +1816,7 @@ export class TspProxy{
      }else if(this.mainChildIds.size||this.mountedWidgets.size)this.mainSeen=true
     }else if(verb==='x'&&j.id===this.surfaceId){
      const draining=this.rosterDrain?.sequence!==undefined
+     this.acpUserSendPending=false
      this.paneVisible=true
      this.rosterDrain=undefined
      this.rosterDraw=undefined
@@ -1813,7 +1865,7 @@ export class TspProxy{
      this.nativeScreens.add(j.id)
      this.screen=undefined
     }else if(verb==='x'&&this.nativeScreens.delete(j.id)&&this.workerRequest)void this.refreshWorkerChat()
-    out.push(...frames);return
+    out.push(...frames);this.acpWakes?.tick();return
    }
    if(!mainFrame){out.push(...frames);return}
    const childS=j.s as number
@@ -1822,7 +1874,8 @@ export class TspProxy{
    this.outToChildS.set(assigned,childS)
    if(!sessionEnded){
     this.rewriteRelayOps(j.ops)
-    this.trackChildOps(j.ops,j.replay===true)
+    const changedWakes=this.trackChildOps(j.ops,j.replay===true)
+    this.observeAcpPrompts(changedWakes,j.replay===true)
     if(this.surfaceKind==='acp'){
      decorateModelPickerOps(j.ops,this.modelUi)
      if(this.modelUi.pill?.text)this.setCoordinatorModel(this.modelUi.pill.text)
@@ -1832,6 +1885,7 @@ export class TspProxy{
    }
    this.prepareRosterFrame(assigned,j.ops)
    out.push(Buffer.from(tspOutput('f',j,`orch${assigned}`,this.apcLimit)))
+   if(!sessionEnded)this.acpWakes?.tick()
   }catch{out.push(...frames)}
  }
  private excludesToolDetection(id:string,tracking=false){
@@ -2445,13 +2499,17 @@ export class TspProxy{
   this.nativeWorkingId=undefined;this.nativeWorkingLabelId=undefined;this.setWorkingBase();this.workingInjected=false;this.workingProgressApplied=undefined
   this.hudTodoNodes=[];this.hudTodoParent=undefined
   this.composerSeen=false;this.trayActive=false;this.tray=undefined;this.trayAnchor=null
+  this.acpUserSendPending=false
   this.nativeTrayOrderDirty=false
   this.doneOverlay=undefined
   this.hudMounted=false;this.workerComposer=undefined
  }
  private observeComposerActivity(id:string,props:DockProps,role=props.role){
   if(role==='omp.working'||props.busy===true&&(id==='dock.composer'||id==='dock.composer.line.input'||id===this.composerId||id===this.composerInputId||
-   role==='omp.composer'||role==='omp.editor'))this.liveTurnSeen=true
+   props.composerPart==='composer'||role==='omp.composer'||role==='omp.editor')){
+   this.liveTurnSeen=true
+   this.acpUserSendPending=false
+  }
  }
  private trackDockTree(node:ViewNode,parent:string,replay:boolean,before?:string){
   if(node.id.startsWith('orch.')&&!(this.surfaceKind==='acp'&&node.id.startsWith(providerPrefix)))return
@@ -2666,8 +2724,11 @@ export class TspProxy{
   const sequence=input.match(/^\x1b(?:\[[\d:;]+[u_~]|OM)/)?.[0]
   if(sequence&&workerKeyText(sequence)==='\r')this.submittedPrompt()
  }
- private submittedPrompt(){
+ private submittedPrompt(text?:string){
   if(this.surfaceKind!=='acp')return
+  const submitted=text??this.dockNodes.get(this.composerInputId??'')?.props.text
+  if(typeof submitted==='string'&&localSlashCommand(submitted))return
+  this.acpUserSendPending=true
   this.liveTurnSeen=true
   this.submittedImages=undefined
   if(!this.composerChipOrder.length)return
@@ -3068,7 +3129,7 @@ export class TspProxy{
   if(changedWakes.size)this.toolDisplayHeads.refreshWorkers(ops)
   ops.push(...this.inlineAgentOps(),...this.readPreviewOps())
   this.syncWorkingLabel(ops)
-  if(!this.nativeTrayId)return
+  if(!this.nativeTrayId)return changedWakes
   const native=this.dockNodes.get(this.nativeTrayId)!
   const reconcile=providerContentChanged||(this.tray?.id!==this.nativeTrayId||this.nativeTrayOrderDirty)&&(
    (this.surfaceKind==='omp'||this.tray||this.credits!==undefined)&&this.events.workers().length||
@@ -3082,6 +3143,7 @@ export class TspProxy{
     for(const [key,value] of Object.entries(merged))if(key in patch)patch[key]=value
    }
   }
+  return changedWakes
  }
  private dockVisible(id:string|undefined){
   for(let cur=id;cur&&cur!=='dock';){
@@ -3676,6 +3738,7 @@ export class TspProxy{
  close(){this.composerImages.close()}
  resetSession(transcript=true){
   this.cancelSessionInput()
+  this.acpUserSendPending=false
   this.composerChipOrder=[]
   if(transcript&&this.lastNativeAgents?.length)this.lastNativeAgents=undefined
   if(transcript&&this.surfaceKind!=='omp'){
@@ -5177,6 +5240,13 @@ export class TspProxy{
    this.flushWidgets()
    return true
   }
+  if(sf===this.surfaceId){
+   this.screen=undefined
+   this.donePage=undefined
+   this.workerRequest=undefined
+   this.viewingWorkerId=null
+   this.nativeScreens.clear()
+  }
   if(this.nativeScreens.delete(sf)){
    this.flushWorkerChat()
    if(this.workerRequest)void this.refreshWorkerChat()
@@ -5260,7 +5330,7 @@ export class TspProxy{
    const workerSurface=typeof j.sf==='string'&&j.sf.startsWith(workerScreenPrefix)
    if(this.coordinatorSend(j)){
     this.liveTurnSeen=true
-    if(!workerSurface&&j.id===this.composerInputId)return false
+    if(!workerSurface&&j.id===this.composerInputId){this.acpUserSendPending=true;return false}
     if(workerSurface)j.sf=this.surfaceId
     j.id=this.composerInputId
     return prefix+JSON.stringify(j)+suffix
@@ -5500,7 +5570,7 @@ export class TspProxy{
    if(!screen&&!workerField&&this.surfaceKind==='acp'){
     const sendClick=act==='click'&&(id==='dock.composer.bar.send'||this.dockNodes.get(id)?.props.role==='omp.composer.send')
     const submit=j.ev==='send'||(j.ev==='action'||j.ev==='act')&&(act==='submit'||sendClick)
-    if(submit&&!this.discardMediaFrame)this.submittedPrompt()
+    if(submit&&!this.discardMediaFrame)this.submittedPrompt(typeof j.text==='string'?j.text:undefined)
     if((this.mediaDrop.pending||this.discardMediaFrame)&&(submit||j.ev==='edit'||j.ev==='undo'||j.ev==='redo')){
      if(this.discardMediaFrame||!this.mediaDrop.ordered(Buffer.from(frame).toString('latin1'),submit))return true
     }
@@ -5771,9 +5841,27 @@ export function createTrayBridge(o:{
  isReadOnly:()=>boolean;
 }){
  const isOmp=o.sourceAgent?providerProfile(o.sourceAgent).id==='omp':false
+ const managedAcp=!!(o.pane&&o.sourceAgent&&!isOmp)
  let syncedWritable=false,switching=false
  let snapshot=Promise.withResolvers<boolean>()
+ let attached:TspProxy|undefined
+ const wakes=managedAcp?new AcpWakes({
+  request:(path,body)=>o.request(path,body),
+  ready:()=>attached?.acpWakeReady()??false,
+  send:text=>attached?.sendAcpWake(text),
+ }):undefined
+ const attach=()=>{
+  if(!wakes)return
+  const proxy=o.proxy()
+  if(!proxy)return
+  if(attached===proxy)return
+  if(attached)attached.setAcpWakes(undefined)
+  attached=proxy
+  proxy.setAcpWakes(wakes)
+ }
  return {
+  tick(){attach();wakes?.tick()},
+  observed(text:string){attach();wakes?.observed(text);wakes?.tick()},
   async toolDetail(query:ToolDetailQuery){
    const ready=snapshot
    if(!await ready.promise||ready!==snapshot)return
@@ -5782,7 +5870,7 @@ export function createTrayBridge(o:{
    const response=await o.request('/api/tool-detail?'+params,undefined)
    if(response?.ok)return await response.json() as Record<string,unknown>
   },
-  switchSession(){switching=true;o.proxy().resetMediaDrop()},
+  switchSession(){switching=true;attach();o.proxy().resetMediaDrop()},
   modeChanged(mode:NormalizedPermissionMode){
    if(o.setMode)o.setMode(mode)
    else if(o.pane)void o.request(`/api/panes/${encodeURIComponent(o.pane)}/mode`,{mode},true)
@@ -5792,15 +5880,19 @@ export function createTrayBridge(o:{
    else if(o.pane)void o.request(`/api/panes/${encodeURIComponent(o.pane)}/model`,{model},true)
   },
   reset(transcript:boolean){
+   attach()
    snapshot.resolve(false)
    snapshot=Promise.withResolvers<boolean>()
    syncedWritable=false
+   wakes?.reset(transcript)
    o.onWorkers([])
    const resetTranscript=transcript&&(isOmp||switching)
    switching=false
    o.proxy().resetSession(resetTranscript)
   },
   event(m:any){
+   attach()
+   wakes?.event(m)
    const proxy=o.proxy()
    if(m.type==='snapshot')snapshot.resolve(true)
    if(m.type==='snapshot'&&Array.isArray(m.widgets))proxy.setWidgets(m.widgets)
@@ -5815,6 +5907,7 @@ export function createTrayBridge(o:{
    if(m.type==='inspect_worker'&&m.workerId)void proxy.openWorkerChat(m.workerId)
    if(m.type==='capture_transcript'&&m.requestId&&!o.isReadOnly())
     void o.request(`/api/panes/${encodeURIComponent(o.pane)}/transcript`,{request_id:m.requestId,turns:proxy.captureTranscript(),cwd:proxy.currentCwd??process.cwd(),source_agent:o.sourceAgent})
+   wakes?.tick()
   },
  }
 }
@@ -5918,7 +6011,7 @@ export async function runTspWrap(argv:string[]){
  const proxy=new TspProxy(events,s=>writer.writeInjected(s),identity,sourceAgent?.toLowerCase())
  proxy.mediaGateway=!!sourceAgent&&!isOmp&&(providerProfile(sourceAgent).id==='copilot'||!!childEnv.TERN_ORCH_VISUAL_AGENT||!!cleanupCustomBridge)
  if(proxy.mediaGateway)proxy.imageRelay=foreground?.images
- const ticker=setInterval(()=>proxy.tickTape(),1000).unref()
+ const ticker=setInterval(()=>{proxy.tickTape();bridge.tick()},1000).unref()
  const writer=createInjectionWriter(proxy,s=>process.stdout.write(Buffer.from(s)))
  const tray=new TraySession({pane,connection,windowKey:process.env.TERN_WINDOW_KEY??'',provider:sourceAgent?.toLowerCase()},
   ()=>Bun.file(process.env.TERN_ORCH_BROKER??defaultBrokerPath()).json(),

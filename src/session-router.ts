@@ -3,7 +3,7 @@ import type {Coordinators} from './coordinators'
 import {questionMail,questionSuffix,type WakeRow} from './db'
 import {normalizePermissionMode,now,type CoordinatorBinding,type NormalizedPermissionMode,type WakeRecord} from './types'
 
-type Attachment=Parameters<Coordinators['attach']>[0]&{mode?:NormalizedPermissionMode}
+type Attachment=Parameters<Coordinators['attach']>[0]&{mode?:NormalizedPermissionMode;acpWakes?:boolean}
 type Actor={pane:string;connection:string;generation?:number}
 type StreamKind='tray'|'omp'
 type Streams={connection:string;tray:number;omp:number;timer?:ReturnType<typeof setTimeout>}
@@ -26,10 +26,17 @@ function generation(value:unknown){
 
 export class SessionRouter{
  private streams=new Map<string,Streams>()
+ private acpWakeConnections=new Set<string>()
  private sent=new Map<number,Delivery>()
  private targets=new Map<string,TargetWaiter>()
  private closed=false
  constructor(private b:Broker){}
+ private acpWakeKey(pane:string,connection:string){return pane+'\0'+connection}
+ acpWakes(binding:CoordinatorBinding){return binding.provider!=='omp'&&!binding.readOnly&&this.acpWakeConnections.has(this.acpWakeKey(binding.pane,binding.connection))}
+ acpWakesRequested(binding:CoordinatorBinding){return binding.provider!=='omp'&&this.acpWakeConnections.has(this.acpWakeKey(binding.pane,binding.connection))}
+ enableAcpWakes(binding:CoordinatorBinding){
+  if(binding.provider!=='omp'&&!binding.readOnly)this.acpWakeConnections.add(this.acpWakeKey(binding.pane,binding.connection))
+ }
 
  attach(input:Attachment):CoordinatorBinding{
   if(this.closed)throw new Error('broker stopped')
@@ -45,6 +52,16 @@ export class SessionRouter{
   const routeChanged=previous?.generation!==binding.generation
   if(routeChanged)this.changed(previous,binding)
   else if(previous?.cwd!==binding.cwd)this.b.emitTray(binding.pane)
+  const wasOpted=!!previous&&this.acpWakes(previous)
+  const willOpted=input.acpWakes===undefined?wasOpted:!!input.acpWakes&&binding.provider!=='omp'
+  const optInChanged=!routeChanged&&!!previous&&!previous.readOnly&&input.acpWakes!==undefined&&wasOpted!==willOpted
+  if(optInChanged)this.cancelPending(previous)
+  const key=this.acpWakeKey(binding.pane,binding.connection)
+  for(const existing of [...this.acpWakeConnections])if(existing!==key&&existing.startsWith(binding.pane+'\0'))this.acpWakeConnections.delete(existing)
+  if(input.acpWakes!==undefined){
+   if(willOpted)this.acpWakeConnections.add(key)
+   else this.acpWakeConnections.delete(key)
+  }
   if(!binding.readOnly){
    const mode=input.mode??this.b.coordinators.modeOf(binding.id)
    if(input.mode)this.b.coordinators.setMode(binding.id,input.mode)
@@ -60,7 +77,7 @@ export class SessionRouter{
    }
    if(!routeChanged&&modelChanged)this.b.notifyStatus()
   }
-  if(routeChanged&&!binding.readOnly)this.redrive(binding)
+  if((routeChanged||optInChanged)&&!binding.readOnly)this.redrive(binding)
   this.targets.get(binding.pane)?.(binding)
   return binding
  }
@@ -75,9 +92,9 @@ export class SessionRouter{
   if(!previous)return false
   if(previous.windowKey===windowKey)return true
   const windowMail=!previous.readOnly&&previous.provider!=='omp'
-  if(windowMail)this.cancelPending(previous)
+  if(windowMail&&!this.acpWakes(previous))this.cancelPending(previous)
   this.b.emitTray(previous.pane)
-  if(windowMail)this.redrive({...previous,windowKey})
+  if(windowMail&&!this.acpWakes(previous))this.redrive({...previous,windowKey})
   return true
  }
 
@@ -141,6 +158,19 @@ export class SessionRouter{
 
  async handle(req:Request,path:string):Promise<Response>{
   try{
+   if(path==='/api/coordinators/wake-check'){
+    if(req.method!=='POST')throw new RouteError('not found',404)
+    const input=await req.json().catch(()=>null)
+    if(!input||typeof input!=='object'||Array.isArray(input))throw new RouteError('expected a JSON object',400)
+    const ids=input.wake_ids
+    if(!Array.isArray(ids)||ids.some(id=>typeof id!=='string'||!id))throw new RouteError('invalid wake ids',400)
+    const binding=this.current(req,true)
+    if(!binding)throw new RouteError('coordinator attachment is required',400)
+    const pending=new Set(this.b.store.pendingWakesForCoordinator(binding.id).map(wake=>wake.id))
+    const seen=new Set<string>(),out:string[]=[]
+    for(const id of ids)if(pending.has(id)&&!seen.has(id)){seen.add(id);out.push(id)}
+    return Response.json({pending:out})
+   }
    if(path==='/api/coordinators/current'&&req.method==='GET'){
     const binding=this.current(req,false)
     if(!binding)throw new RouteError('pane and connection are required',400)
@@ -172,6 +202,11 @@ export class SessionRouter{
      mode=normalizePermissionMode(input.mode)
      if(!mode)throw new RouteError('invalid permission mode',400)
     }
+    let acpWakes:boolean|undefined
+    if(input.acpWakes!==undefined){
+     if(typeof input.acpWakes!=='boolean')throw new RouteError('invalid acpWakes flag',400)
+     acpWakes=input.acpWakes
+    }
     const stamp=req.headers.get('x-tern-generation')
     if(stamp!==null)this.actor({pane,connection,generation:generation(/^\d+$/.test(stamp)?Number(stamp):NaN)},false)
     if(input.provisionalOnly!==undefined&&input.provisionalOnly!==false){
@@ -193,7 +228,7 @@ export class SessionRouter{
       return Response.json(existing)
      }
     }
-    return Response.json(this.attach({pane,connection,provider,windowKey,sessionId,cwd,mode,model}))
+    return Response.json(this.attach({pane,connection,provider,windowKey,sessionId,cwd,mode,model,acpWakes}))
    }
    return Response.json({error:'not found'},{status:404})
   }catch(error){
@@ -224,6 +259,7 @@ export class SessionRouter{
   this.closed=true
   for(const stream of this.streams.values())clearTimeout(stream.timer)
   this.streams.clear()
+  this.acpWakeConnections.clear()
   this.sent.clear()
   for(const waiter of this.targets.values())waiter(new Error('broker stopped'))
  }
@@ -283,6 +319,7 @@ export class SessionRouter{
   const previous=this.b.coordinators.current(input.pane)
   if(!previous||!this.b.coordinators.detach(input,retire))return false
   this.changed(previous,undefined)
+  if(retire)this.acpWakeConnections.delete(this.acpWakeKey(previous.pane,previous.connection))
   return true
  }
 
@@ -319,6 +356,7 @@ export class SessionRouter{
   this.sent.get(binding.generation)?.ids.delete(id)
   const event={type:'cancel_wake',wake:{id,pane:binding.pane,coordinatorId:binding.id,generation:binding.generation}}
   if(binding.provider==='omp')this.b.emitMap(this.b.ompSubs,binding.pane,event)
+  else if(this.acpWakes(binding))this.b.emitMap(this.b.traySubs,binding.pane,event)
   else this.b.emitMap(this.b.winSubs,binding.windowKey,event)
  }
 
@@ -354,9 +392,11 @@ export class SessionRouter{
 
  private deliver(binding:CoordinatorBinding,wake:WakeRecord){
   if(this.sent.get(binding.generation)?.ids.has(wake.id))return
-  const direct=binding.provider==='omp'
+  const direct=binding.provider==='omp',tray=!direct&&this.acpWakes(binding)
   if(direct){
    if(!this.streams.get(binding.pane)?.omp||!this.b.ompSubs.get(binding.pane)?.size)return
+  }else if(tray){
+   if(!this.b.traySubs.get(binding.pane)?.size)return
   }else if(!this.b.winSubs.get(binding.windowKey)?.size)return
   this.note(binding,wake.id)
   const stamped={...wake,pane:binding.pane,windowKey:binding.windowKey,generation:binding.generation}
@@ -366,6 +406,7 @@ export class SessionRouter{
     id:worker.id,name:worker.name,agent:worker.agent,model:worker.executedModel??worker.model,effort:worker.executedEffort??worker.effort,
     status:worker.status,elapsedMs:(worker.settledAt??now())-(worker.startedAt??worker.createdAt),toolCount:worker.toolCount,summary:worker.summary??worker.error,
    }})
-  }else this.b.emitMap(this.b.winSubs,binding.windowKey,{type:'wake_coordinator',wake:stamped})
+  }else if(tray)this.b.emitMap(this.b.traySubs,binding.pane,{type:'wake_coordinator',wake:stamped})
+  else this.b.emitMap(this.b.winSubs,binding.windowKey,{type:'wake_coordinator',wake:stamped})
  }
 }

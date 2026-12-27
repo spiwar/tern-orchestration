@@ -3,7 +3,8 @@ import {normalizePermissionMode,type CoordinatorBinding,type NativeAgent,type No
 
 type Route={pane:string;windowKey:string;connection:string;provider?:string}
 type Endpoint={url:string;token:string}
-type TrayMessage={type:string;workers?:TrayWorkerSnapshot[];binding?:CoordinatorBinding;workerId?:string;requestId?:string}
+type TrayWake={id?:string;pane?:string;coordinatorId?:string;generation?:number;text?:string}
+type TrayMessage={type:string;workers?:TrayWorkerSnapshot[];binding?:CoordinatorBinding;workerId?:string;requestId?:string;wakes?:TrayWake[];wake?:TrayWake}
 
 class TrayBindingError extends Error{}
 
@@ -34,6 +35,7 @@ export class TraySession{
   private reconnectGraceMs=9000){}
 
  private get managed(){return !!(this.route.pane&&this.route.provider)}
+ private get acpWakes(){return this.managed&&this.route.provider!=='omp'}
  get readOnly(){return this.managed&&(!this.binding||this.scope.signal.aborted||this.binding.readOnly)}
 
  setMode(mode:PermissionMode|undefined){
@@ -118,6 +120,10 @@ export class TraySession{
   this.binding=binding
  }
 
+ private matchesWake(wake:TrayWake|undefined,binding=this.binding){
+  return !!binding&&!binding.readOnly&&wake?.pane===binding.pane&&wake.coordinatorId===binding.id&&wake.generation===binding.generation
+ }
+
  private headers(endpoint:Endpoint,binding?:CoordinatorBinding){
   return {authorization:`Bearer ${endpoint.token}`,...(this.managed?{
    'x-tern-pane':this.route.pane,'x-tern-connection':this.route.connection,
@@ -167,14 +173,14 @@ export class TraySession{
   const current=await this.current(endpoint,signal)
   if(signal.aborted)return
   if(omp&&current){this.ompRegistered=true;return {binding:current}}
-  if(!omp&&current&&current.provider===this.route.provider&&current.sessionId===sessionId)return {binding:current}
-  if(current&&this.hasTray)this.clear(true)
+  const same=!omp&&!!current&&current.provider===this.route.provider&&current.sessionId===sessionId
+  if(!same&&current&&this.hasTray)this.clear(true)
   if(omp&&this.ompRegistered)return
   const sentMode=this.mode
   const sentModel=this.model
   const result=await fetch(`${endpoint.url}/api/coordinators/attach`,{
    method:'POST',headers:{...this.headers(endpoint,current),'content-type':'application/json'},
-   body:JSON.stringify({...this.route,windowKey:current?.windowKey??this.route.windowKey,sessionId,cwd:this.cwd(),...(sentMode?{mode:sentMode}:{}),...(sentModel?{model:sentModel}:{}),...(omp?{provisionalOnly:true}:{})}),signal:AbortSignal.any([signal,AbortSignal.timeout(2000)])
+   body:JSON.stringify({...this.route,windowKey:current?.windowKey??this.route.windowKey,sessionId,cwd:this.cwd(),...(sentMode?{mode:sentMode}:{}),...(sentModel?{model:sentModel}:{}),...(this.acpWakes?{acpWakes:true}:{}),...(omp?{provisionalOnly:true}:{})}),signal:AbortSignal.any([signal,AbortSignal.timeout(2000)])
   })
   if(!result.ok)throw unavailable('coordinator attach failed',result.status)
   const binding=await result.json() as CoordinatorBinding
@@ -223,6 +229,7 @@ export class TraySession{
     }
     const query=new URLSearchParams({pane:this.route.pane,windowKey:this.route.windowKey,token:endpoint.token})
     if(this.binding){query.set('connection',this.binding.connection);query.set('generation',String(this.binding.generation))}
+    if(this.acpWakes)query.set('acpWakes','1')
     let timeout=setTimeout(()=>stream.abort(),4000).unref()
     try{
      const result=await fetch(`${endpoint.url}/tray/stream?${query}`,{headers:this.headers(endpoint,this.binding),signal:streamSignal})
@@ -250,7 +257,17 @@ export class TraySession{
           if(this.model)void this.syncModel().then(ok=>{if(!ok)stream.abort()})
          }
          if(message.type==='snapshot'||wasReadOnly&&!this.readOnly)void this.publishNativeAgents()
-        }else if(message.workers||message.type==='snapshot')throw new TrayBindingError('tray binding missing')
+        }else if(message.type==='snapshot'||message.type==='update'){
+         if(!this.binding)throw new TrayBindingError('tray binding missing')
+        }else if(message.workers)throw new TrayBindingError('tray binding missing')
+        if(message.type==='snapshot'||message.type==='update'){
+         if(!message.binding&&this.binding)message.binding=this.binding
+         if(this.acpWakes){
+          const binding=this.binding
+          message.wakes=(Array.isArray(message.wakes)?message.wakes:[]).filter(wake=>this.matchesWake(wake,binding))
+         }
+        }
+        if(this.acpWakes&&(message.type==='wake_coordinator'||message.type==='cancel_wake')&&!this.matchesWake(message.wake))continue
        }
        if(message.type==='snapshot'||Array.isArray(message.workers)){
         if(!this.managed&&this.scope.signal.aborted)this.scope=new AbortController()

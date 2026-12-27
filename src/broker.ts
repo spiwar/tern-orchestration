@@ -608,6 +608,7 @@ export class Broker implements RuntimeHooks{
    const pane=binding?.pane??u.searchParams.get('pane')??''
    if(!pane&&kind==='omp')return json({error:'pane is required'},{status:400})
    if(binding&&kind==='omp'&&binding.provider!=='omp')throw new RequestError('omp stream requires an omp coordinator',403)
+   if(binding&&kind==='tray'&&u.searchParams.get('acpWakes')==='1')this.sessions.enableAcpWakes(binding)
    return this.paneStream(pane,kind,binding)
   }
   if(p==='/window/stream'){
@@ -866,7 +867,7 @@ export class Broker implements RuntimeHooks{
   return this.store.pendingWakes(windowKey).flatMap(wake=>{
    if(!wake.coordinatorId)return this.legacyOmp.has(wake.pane)||this.coordinators.current(wake.pane)?[]:[{...wake,coordinatorId:undefined}]
    const owner=this.coordinators.byId(wake.coordinatorId)
-   if(!owner?.connection||owner.provider==='omp'||owner.pane!==wake.pane||owner.windowKey!==windowKey)return []
+   if(!owner?.connection||owner.provider==='omp'||owner.pane!==wake.pane||owner.windowKey!==windowKey||this.sessions.acpWakes(owner))return []
    const stamped=this.sessions.stamped(wake)
    return stamped.generation===owner.generation?[stamped]:[]
   })
@@ -880,6 +881,10 @@ export class Broker implements RuntimeHooks{
    const snapshot={type:'snapshot'}
    if(kind==='tray'){
     const widgets=this.store.widgetsFor({coordinatorId:binding?.id,pane},20,false).reverse().map(widget=>this.publicWidget(widget,binding))
+    if(binding&&this.sessions.acpWakesRequested(binding)){
+     const wakes=binding.readOnly?[]:this.store.pendingWakesForCoordinator(binding.id).map(wake=>this.sessions.stamped(wake)).filter(wake=>wake.generation===binding.generation)
+     return {...snapshot,widgets,wakes}
+    }
     return {...snapshot,widgets}
    }
    const wakes=binding
@@ -1698,6 +1703,7 @@ export class Broker implements RuntimeHooks{
    if(owner?.connection){
     const event={type:'cancel_wake',wake:{id,pane:owner.pane,coordinatorId,generation:owner.generation}}
     if(owner.provider==='omp')this.emitMap(this.ompSubs,owner.pane,event)
+    else if(this.sessions.acpWakes(owner))this.emitMap(this.traySubs,owner.pane,event)
     else this.emitMap(this.winSubs,owner.windowKey,event)
    }
   }else{

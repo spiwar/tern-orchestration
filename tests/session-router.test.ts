@@ -43,6 +43,26 @@ function record(subs:Broker['winSubs'],key:string){
  subs.set(key,new Set([x=>events.push(x)]))
  return events
 }
+function streamReader(response:Response){
+ const reader=response.body!.getReader(),decoder=new TextDecoder()
+ let buffer=''
+ return{
+  async next(){
+   for(;;){
+    const end=buffer.indexOf('\n')
+    if(end>=0){
+     const line=buffer.slice(0,end);buffer=buffer.slice(end+1)
+     if(line.trim())return JSON.parse(line)
+     continue
+    }
+    const {done,value}=await reader.read()
+    if(done)return undefined
+    buffer+=decoder.decode(value,{stream:true})
+   }
+  },
+  async close(){await reader.cancel()},
+ }
+}
 
 test('authenticated routes fence a replaced launch and scope workers to its current session',async()=>{
  const b=setup(),s=b.sessions
@@ -624,4 +644,215 @@ test('persisted coordinator mode survives broker restart even when client re-att
   await b1.stop()
   await b2?.stop()
  }
+})
+
+test('opted ACP wakes route through tray snapshots, checks and acknowledgements only',async()=>{
+ const b=setup(),s=b.sessions,windowEvents=record(b.winSubs,launch.windowKey)
+ const owner=s.attach({...launch,acpWakes:true})
+ const worker=b.store.createWorker({...launch,coordinatorId:owner.id,task:'opted'})
+ const first=b.queueWake(owner.pane,'wake_coordinator','snapshot mail',worker.id)
+ const headers={
+  authorization:`Bearer ${b.token}`,'x-tern-pane':owner.pane,'x-tern-connection':owner.connection,'x-tern-generation':String(owner.generation),
+ }
+ const response=await b.fetch(request(`/tray/stream?acpWakes=1&windowKey=${encodeURIComponent(owner.windowKey)}`,undefined,headers))
+ const stream=streamReader(response)
+ try{
+  const snapshot=await stream.next()
+  expect(snapshot).toMatchObject({type:'snapshot',binding:{id:owner.id,generation:owner.generation}})
+  expect(snapshot.wakes).toMatchObject([{id:first.id,pane:owner.pane,coordinatorId:owner.id,generation:owner.generation,text:'snapshot mail'}])
+  expect(windowEvents.filter(e=>e.wake)).toEqual([])
+  const live=b.queueWake(owner.pane,'wake_coordinator','live mail',worker.id)
+  expect(await stream.next()).toMatchObject({
+   type:'wake_coordinator',
+   wake:{id:live.id,pane:owner.pane,coordinatorId:owner.id,generation:owner.generation,text:'live mail'},
+  })
+  const check=async(ids:string[])=>{
+   const result=await b.fetch(request('/api/coordinators/wake-check',{wake_ids:ids},{...headers,'content-type':'application/json'}))
+   return{status:result.status,body:await result.json()}
+  }
+  const checked=await check([first.id,live.id,'missing'])
+  expect(checked).toEqual({status:200,body:{pending:[first.id,live.id]}})
+  expect(JSON.stringify(checked.body)).not.toContain('mail')
+  const ack=await b.fetch(request('/window/event',{
+   kind:'wake_delivered',windowKey:owner.windowKey,
+   ev:{pane:owner.pane,coordinatorId:owner.id,generation:owner.generation,wake_ids:[first.id]},
+  },{...headers,'content-type':'application/json'}))
+  expect(await ack.json()).toEqual({ok:true})
+  expect((await check([first.id,live.id])).body).toEqual({pending:[live.id]})
+  const read=await b.fetch(request(`/api/workers/${worker.id}/read`,undefined,headers))
+  expect(read.status).toBe(200)
+  expect(await stream.next()).toMatchObject({
+   type:'cancel_wake',
+   wake:{id:live.id,pane:owner.pane,coordinatorId:owner.id,generation:owner.generation},
+  })
+  expect((await check([live.id])).body).toEqual({pending:[]})
+  expect(windowEvents.filter(e=>e.type==='wake_coordinator'||e.type==='cancel_wake')).toEqual([])
+ }finally{await stream.close()}
+})
+
+test('opted attach redrives before its stream opens and stays reserved until the connection retires',async()=>{
+ const b=setup(),s=b.sessions
+ const first=s.attach(launch)
+ const worker=b.store.createWorker({...launch,coordinatorId:first.id,task:'pending before opt-in'})
+ const wake=b.queueWake(first.pane,'wake_coordinator','redrive mail',worker.id)
+ expect(s.detach(first)).toBe(true)
+ const trayEvents=record(b.traySubs,launch.pane),windowEvents=record(b.winSubs,launch.windowKey)
+ const opted=s.attach({...launch,acpWakes:true})
+ expect(trayEvents.filter(e=>e.type==='wake_coordinator')).toMatchObject([{
+  wake:{id:wake.id,pane:opted.pane,coordinatorId:opted.id,generation:opted.generation,text:'redrive mail'},
+ }])
+ expect(windowEvents.filter(e=>e.wake)).toEqual([])
+ expect(s.detach(opted)).toBe(true)
+ trayEvents.length=0;windowEvents.length=0
+ const resumed=s.attach(launch)
+ expect(resumed.generation).not.toBe(opted.generation)
+ expect(trayEvents.filter(e=>e.type==='wake_coordinator')).toMatchObject([{
+  wake:{id:wake.id,pane:resumed.pane,coordinatorId:resumed.id,generation:resumed.generation},
+ }])
+ expect(windowEvents.filter(e=>e.wake)).toEqual([])
+ expect(await (await api(b,'detach',{pane:resumed.pane,connection:resumed.connection,generation:resumed.generation,retire:true})).json()).toEqual({ok:true})
+ expect((await api(b,'attach',launch)).status).toBe(409)
+ trayEvents.length=0;windowEvents.length=0
+ const legacy=s.attach({...launch,connection:'launch-new'})
+ expect(legacy.generation).not.toBe(resumed.generation)
+ expect(windowEvents.filter(e=>e.type==='wake_coordinator')).toMatchObject([{
+  wake:{id:wake.id,pane:legacy.pane,coordinatorId:legacy.id,generation:legacy.generation},
+ }])
+ expect(trayEvents.filter(e=>e.wake)).toEqual([])
+})
+
+test('wake-check is scoped to the active writable binding and exposes only pending ids',async()=>{
+ const b=setup(),s=b.sessions
+ const owner=s.attach({...launch,acpWakes:true})
+ const other=s.attach({...duplicate,sessionId:'other',acpWakes:true})
+ const viewer=s.attach({...launch,pane:'pane-v',windowKey:'window-v',connection:'view-v'})
+ expect(viewer).toMatchObject({id:owner.id,readOnly:true})
+ const worker=b.store.createWorker({...launch,coordinatorId:owner.id,task:'owner'})
+ const otherWorker=b.store.createWorker({...duplicate,coordinatorId:other.id,task:'other'})
+ const mine=b.queueWake(owner.pane,'wake_coordinator','secret owner text',worker.id)
+ const theirs=b.queueWake(other.pane,'wake_coordinator','secret other text',otherWorker.id)
+ const bindingHeaders=(binding:CoordinatorBinding)=>({
+  authorization:`Bearer ${b.token}`,'content-type':'application/json',
+  'x-tern-pane':binding.pane,'x-tern-connection':binding.connection,'x-tern-generation':String(binding.generation),
+ })
+ const check=async(ids:string[],headers:Record<string,string>)=>{
+  const result=await b.fetch(request('/api/coordinators/wake-check',{wake_ids:ids},headers))
+  return{status:result.status,body:await result.json()}
+ }
+ const ownerHeaders=bindingHeaders(owner)
+ expect(await check([mine.id,theirs.id,'missing'],ownerHeaders)).toEqual({status:200,body:{pending:[mine.id]}})
+ expect(await check([mine.id],bindingHeaders(other))).toEqual({status:200,body:{pending:[]}})
+ expect(JSON.stringify((await check([mine.id],ownerHeaders)).body)).not.toContain('secret')
+ expect((await check([mine.id],{authorization:`Bearer ${b.token}`,'content-type':'application/json'})).status).toBe(400)
+ expect((await check([mine.id],{...ownerHeaders,'x-tern-generation':String(owner.generation+1)})).status).toBe(409)
+ expect((await check([mine.id],bindingHeaders(viewer))).status).toBe(403)
+ const invalid=await b.fetch(request('/api/coordinators/wake-check',{wake_ids:'not-an-array'},ownerHeaders))
+ expect(invalid.status).toBe(400)
+})
+
+test('opted ACP generation switch cancels old tray wakes and projects only the new generation',async()=>{
+ const b=setup(),s=b.sessions,windowEvents=record(b.winSubs,launch.windowKey)
+ const owner=s.attach({...launch,acpWakes:true})
+ const headers=(binding:CoordinatorBinding)=>({
+  authorization:`Bearer ${b.token}`,
+  'x-tern-pane':binding.pane,'x-tern-connection':binding.connection,'x-tern-generation':String(binding.generation),
+ })
+ const open=async(binding:CoordinatorBinding)=>{
+  const response=await b.fetch(request(`/tray/stream?acpWakes=1&windowKey=${encodeURIComponent(binding.windowKey)}`,undefined,headers(binding)))
+  return streamReader(response)
+ }
+ const first=await open(owner)
+ try{
+  expect(await first.next()).toMatchObject({type:'snapshot',wakes:[],binding:{id:owner.id,generation:owner.generation}})
+  const worker=b.store.createWorker({...launch,coordinatorId:owner.id,task:'switch'})
+  const wake=b.queueWake(owner.pane,'wake_coordinator','old generation',worker.id)
+  expect(await first.next()).toMatchObject({type:'wake_coordinator',wake:{id:wake.id,generation:owner.generation}})
+  expect(await (await windowEvent(b,adoption(owner))).json()).toEqual({ok:true})
+  expect(await first.next()).toMatchObject({
+   type:'update',
+   binding:{id:owner.id,generation:owner.generation,windowKey:duplicate.windowKey},
+  })
+  const adopted=b.coordinators.current(owner.pane)!
+  const check=await b.fetch(request('/api/coordinators/wake-check',{wake_ids:[wake.id]},{
+   ...headers(adopted),'content-type':'application/json',
+  }))
+  expect(await check.json()).toEqual({pending:[wake.id]})
+  const switched=s.attach({...launch,windowKey:duplicate.windowKey,sessionId:'B',acpWakes:true})
+  expect(switched.generation).not.toBe(owner.generation)
+  expect(await first.next()).toMatchObject({
+   type:'cancel_wake',
+   wake:{id:wake.id,pane:owner.pane,coordinatorId:owner.id,generation:owner.generation},
+  })
+  expect(await first.next()).toBeUndefined()
+  const second=await open(switched)
+  try{
+   expect(await second.next()).toMatchObject({
+    type:'snapshot',wakes:[],binding:{id:switched.id,generation:switched.generation,windowKey:duplicate.windowKey},
+   })
+  }finally{await second.close()}
+  expect(windowEvents.filter(e=>e.wake)).toEqual([])
+ }finally{await first.close()}
+})
+
+test('opted ACP cancellations stay on tray across questions, transfers and disconnect',async()=>{
+ const b=setup(),s=b.sessions,windowEvents=record(b.winSubs,launch.windowKey)
+ const trayA=record(b.traySubs,launch.pane),trayB=record(b.traySubs,duplicate.pane)
+ const source=s.attach({...launch,acpWakes:true})
+ const target=s.attach({...duplicate,sessionId:'target',acpWakes:true})
+ const sourceHeaders={
+  authorization:`Bearer ${b.token}`,'content-type':'application/json',
+  'x-tern-pane':source.pane,'x-tern-connection':source.connection,'x-tern-generation':String(source.generation),
+ }
+ const worker=b.store.createWorker({...launch,coordinatorId:source.id,task:'question',status:'running'})
+ const dispatch=b.store.createDispatch({workerId:worker.id,task:worker.task})
+ const question=b.store.question({workerId:worker.id,dispatchId:dispatch.id,kind:'question',question:'Which branch?'})
+ const qwake=b.queueWake(source.pane,'wake_coordinator','Worker asks',worker.id,{questionId:question.id,dispatchId:dispatch.id})
+ expect(trayA.filter(e=>e.type==='wake_coordinator')).toMatchObject([{wake:{id:qwake.id,generation:source.generation}}])
+ const reply=await b.fetch(request(`/api/workers/${worker.id}/reply`,{question_id:question.id,answer:'main'},sourceHeaders))
+ expect(await reply.json()).toEqual({ok:true})
+ expect(trayA.filter(e=>e.type==='cancel_wake')).toMatchObject([{
+  wake:{id:qwake.id,pane:source.pane,coordinatorId:source.id,generation:source.generation},
+ }])
+ const movedWorker=b.store.createWorker({...launch,coordinatorId:source.id,task:'move'})
+ const movedWake=b.queueWake(source.pane,'wake_coordinator','moving',movedWorker.id)
+ trayA.length=0;trayB.length=0
+ expect(s.transfer(source.id,target.id,false,[movedWorker.id])).toEqual([movedWorker.id])
+ expect(trayA.filter(e=>e.type==='cancel_wake')).toMatchObject([{
+  wake:{id:movedWake.id,pane:source.pane,coordinatorId:source.id,generation:source.generation},
+ }])
+ expect(trayB.filter(e=>e.type==='wake_coordinator')).toMatchObject([{
+  wake:{id:movedWake.id,pane:target.pane,coordinatorId:target.id,generation:target.generation},
+ }])
+ const pending=b.queueWake(source.pane,'wake_coordinator','before disconnect',worker.id)
+ trayA.length=0
+ expect(s.detach(source)).toBe(true)
+ expect(trayA.filter(e=>e.type==='cancel_wake')).toMatchObject([{
+  wake:{id:pending.id,pane:source.pane,coordinatorId:source.id,generation:source.generation},
+ }])
+ expect(windowEvents.filter(e=>e.wake)).toEqual([])
+})
+
+test('unflagged ACP and native omp retain legacy wake routing',()=>{
+ const b=setup(),s=b.sessions
+ const legacyWindow=record(b.winSubs,launch.windowKey),legacyTray=record(b.traySubs,launch.pane)
+ const owner=s.attach(launch)
+ const worker=b.store.createWorker({...launch,coordinatorId:owner.id,task:'legacy'})
+ const wake=b.queueWake(owner.pane,'wake_coordinator','legacy mail',worker.id)
+ expect(legacyWindow.filter(e=>e.type==='wake_coordinator')).toMatchObject([{
+  wake:{id:wake.id,pane:owner.pane,coordinatorId:owner.id,generation:owner.generation},
+ }])
+ expect(legacyTray.filter(e=>e.type==='wake_coordinator')).toEqual([])
+ const nativeEvents=record(b.ompSubs,duplicate.pane),nativeWindow=record(b.winSubs,duplicate.windowKey),nativeTray=record(b.traySubs,duplicate.pane)
+ const native=s.attach({...duplicate,provider:'omp',acpWakes:true})
+ const nativeWorker=b.store.createWorker({...duplicate,agent:'omp',coordinatorId:native.id,task:'native'})
+ const nativeWake=b.queueWake(native.pane,'wake_coordinator','native mail',nativeWorker.id)
+ const stop=s.watch(native,'omp')
+ try{
+  s.wake(nativeWake)
+  expect(nativeEvents.filter(e=>e.type==='wake_coordinator')).toMatchObject([{
+   wake:{id:nativeWake.id,pane:native.pane,coordinatorId:native.id,generation:native.generation},
+  }])
+  expect(nativeWindow.filter(e=>e.wake)).toEqual([])
+  expect(nativeTray.filter(e=>e.wake)).toEqual([])
+ }finally{stop()}
 })

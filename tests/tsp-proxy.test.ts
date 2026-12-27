@@ -8774,3 +8774,299 @@ test('replayed ACP transcripts decorate settled tables once and keep inline page
  expect(svgCount(ui.text('orch.page.body.md.0'))).toBe(1)
  expect(p.captureTranscript()[0].text).toBe(raw)
 }))
+
+const wakeComposerEditor='dock.composer.editor.line.input'
+const wakeComposerMount=['add','dock.composer','dock',null,{id:'dock.composer',k:'col',c:[
+ {id:'dock.composer.editor',k:'col',p:{role:'omp.editor',composerPart:'composer'},c:[
+  {id:'dock.composer.editor.chips',k:'row',p:{role:'omp.composer.chips',composerPart:'attachments',hidden:true}},
+  {id:'dock.composer.editor.line',k:'row',p:{role:'omp.composer.line',composerPart:'fold-row'},c:[
+   {id:wakeComposerEditor,k:'editor',p:{sendable:true,readonly:false,text:''}},
+  ]},
+  {id:'dock.composer.editor.bar',k:'row',p:{role:'omp.composer.bar',composerPart:'bar'}},
+ ]},
+]}]
+
+test('managed ACP wakes send through the real composer and acknowledge only a live new prompt',async()=>{
+ const writes:string[]=[],calls:{path:string;body:unknown}[]=[]
+ const sent=Promise.withResolvers<void>()
+ const p=new TspProxy({workers:()=>[],action(){},writeChild:data=>{writes.push(data);sent.resolve()}},()=>{})
+ acpOps(p,1,[wakeComposerMount])
+ const binding:CoordinatorBinding={id:'c1',provider:'codex',sessionId:'s1',pane:'pane',windowKey:'win',connection:'conn',generation:1,readOnly:false}
+ const wake={id:'w1',pane:'pane',coordinatorId:'c1',generation:1,text:'Wake 日本語 🚀'}
+ const bridge=createTrayBridge({
+  pane:'pane',sourceAgent:'codex',proxy:()=>p,onWorkers(){},isReadOnly:()=>false,
+  request:(path:string,body:unknown)=>{
+   calls.push({path,body})
+   if(path==='/api/coordinators/wake-check')return Promise.resolve(Response.json({pending:[wake.id]}))
+   if(path==='/window/event')return Promise.resolve(Response.json({ok:true}))
+   return Promise.resolve(Response.json({ok:true}))
+  },
+ })
+ bridge.event({type:'snapshot',binding,workers:[],wakes:[wake]})
+ await sent.promise
+ expect(calls[0]).toEqual({path:'/api/coordinators/wake-check',body:{wake_ids:[wake.id]}})
+ expect(writes).toHaveLength(1)
+ expect(Buffer.from(writes[0],'latin1').toString('utf8')).toBe('\x1b]877;tsp;e;'+JSON.stringify({ev:'send',sf:'acp',id:wakeComposerEditor,text:wake.text})+'\x1b\\')
+ p.output(Buffer.from(apc('f',{sf:'acp',s:2,replay:true,ops:[userPrompt('p1',wake.text)]})))
+ expect(calls.some(call=>call.path==='/window/event')).toBe(false)
+ acpOps(p,3,[userPrompt('p2',wake.text)])
+ expect(calls.at(-1)).toEqual({
+  path:'/window/event',
+  body:{kind:'wake_delivered',windowKey:'win',ev:{pane:'pane',coordinatorId:'c1',generation:1,wake_ids:[wake.id]}},
+ })
+})
+
+test('ACP wake readiness follows the real composer and idle state without window visibility',()=>{
+ let readOnly=false
+ const p=new TspProxy({workers:()=>[],action(){},readOnly:()=>readOnly,writeChild(){}},()=>{})
+ const disconnected=new TspProxy({workers:()=>[],action(){}},()=>{})
+ acpOps(disconnected,1,[wakeComposerMount])
+ expect(disconnected.acpWakeReady()).toBe(false)
+ acpOps(p,1,[wakeComposerMount])
+ expect(p.acpWakeReady()).toBe(true)
+ p['paneVisible']=false
+ expect(p.acpWakeReady()).toBe(true)
+ acpOps(p,2,[['set',wakeComposerEditor,{text:'draft'}]])
+ expect(p.acpWakeReady()).toBe(false)
+ acpOps(p,3,[['set',wakeComposerEditor,{text:''}]])
+ expect(p.acpWakeReady()).toBe(true)
+ for(const patch of [{sendable:false},{readonly:true},{disabled:true},{hidden:true}]){
+  acpOps(p,4,[['set',wakeComposerEditor,patch]])
+  expect(p.acpWakeReady()).toBe(false)
+  acpOps(p,5,[['set',wakeComposerEditor,{sendable:true,readonly:false,disabled:false,hidden:false}]])
+  expect(p.acpWakeReady()).toBe(true)
+ }
+ acpOps(p,6,[['add','chip','dock.composer.editor.chips',null,{id:'chip',k:'card',p:{role:'omp.composer.chip'}}]])
+ expect(p.acpWakeReady()).toBe(false)
+ acpOps(p,7,[['del','chip']])
+ expect(p.acpWakeReady()).toBe(true)
+ for(const [id,parent,node] of [
+  ['work','dock.composer',{id:'work',k:'row',p:{role:'omp.working'}}],
+  ['queue','dock',{id:'queue',k:'col',p:{role:'omp.queue'}}],
+  ['dialog','dock.composer',{id:'dialog',k:'col',p:{role:'omp.dock.dialog'}}],
+ ] as const){
+  acpOps(p,8,[['add',id,parent,null,node]])
+  expect(p.acpWakeReady()).toBe(false)
+  acpOps(p,9,[['del',id]])
+  expect(p.acpWakeReady()).toBe(true)
+ }
+ acpOps(p,10,[['set','dock.composer',{busy:true}]])
+ expect(p.acpWakeReady()).toBe(false)
+ acpOps(p,11,[['set','dock.composer',{busy:false}]])
+ expect(p.acpWakeReady()).toBe(true)
+ acpOps(p,12,[['add','over','layer',null,{id:'over',k:'card',p:{role:'omp.permission'}}]])
+ expect(p.acpWakeReady()).toBe(false)
+ acpOps(p,13,[['del','over']])
+ expect(p.acpWakeReady()).toBe(true)
+ const mediaDrop=p['mediaDrop'] as unknown as {running?:boolean}
+ const composerImages=p['composerImages']
+ mediaDrop.running=true
+ expect(p.acpWakeReady()).toBe(false)
+ mediaDrop.running=false
+ expect(p.acpWakeReady()).toBe(true)
+ composerImages.capture('type=read:status=DATA:mime='+Buffer.from('image/png').toString('base64')+';AAAA')
+ expect(composerImages.busy).toBe(true)
+ expect(p.acpWakeReady()).toBe(false)
+ composerImages.capture('type=read:status=OK')
+ expect(composerImages.busy).toBe(false)
+ expect(p.acpWakeReady()).toBe(true)
+ p['nativeScreens'].add('native')
+ expect(p.acpWakeReady()).toBe(false)
+ p['nativeScreens'].delete('native')
+ expect(p.acpWakeReady()).toBe(true)
+ readOnly=true
+ expect(p.acpWakeReady()).toBe(false)
+ readOnly=false
+ expect(p.acpWakeReady()).toBe(true)
+})
+
+test('ACP wakes stay ready while inspecting plugin workers and close cleanly with the surface',async()=>{
+ for(const withViewer of [true,false]){
+  const writes:string[]=[]
+  const p=new TspProxy({workers:()=>[w('a','running')],action(){},workerView:withViewer?(async id=>screenDetail(id)):undefined,writeChild:data=>writes.push(data)},()=>{})
+  p.input(inlineHello)
+  acpOps(p,1,[wakeComposerMount])
+  expect(p.acpWakeReady()).toBe(true)
+  await p.openWorkerChat('a')
+  expect(p['screen']?.id).toStartWith('orch.worker.screen.')
+  expect(p['viewingWorkerId']).toBeNull()
+  expect(p['workerRequest']?.id).toBe('a')
+  expect(p.acpWakeReady()).toBe(true)
+  p.sendAcpWake('Wake during inspection')
+  expect(Buffer.from(writes[0],'latin1').toString('utf8')).toBe('\x1b]877;tsp;e;'+JSON.stringify({ev:'send',sf:'acp',id:wakeComposerEditor,text:'Wake during inspection'})+'\x1b\\')
+  p.input(oscEvent({ev:'gone',sf:'acp',ids:['acp']}))
+  expect(p['screen']).toBeUndefined()
+  expect(p['workerRequest']).toBeUndefined()
+  expect(p.acpWakeReady()).toBe(true)
+  p.sendAcpWake('Wake after close')
+  expect(writes).toHaveLength(2)
+  expect(Buffer.from(writes[1],'latin1').toString('utf8')).toBe('\x1b]877;tsp;e;'+JSON.stringify({ev:'send',sf:'acp',id:wakeComposerEditor,text:'Wake after close'})+'\x1b\\')
+ }
+})
+
+test('trimmed and canceled ACP wake batches do not leave the composer locked',async()=>{
+ const writes:string[]=[]
+ const p=new TspProxy({workers:()=>[],action(){},writeChild:data=>writes.push(data)},()=>{})
+ acpOps(p,1,[wakeComposerMount])
+ const binding:CoordinatorBinding={id:'c1',provider:'codex',sessionId:'s1',pane:'pane',windowKey:'win',connection:'conn',generation:1,readOnly:false}
+ const first={id:'w1',pane:'pane',coordinatorId:'c1',generation:1,text:'  First wake  '}
+ const second={id:'w2',pane:'pane',coordinatorId:'c1',generation:1,text:'Second wake'}
+ const third={id:'w3',pane:'pane',coordinatorId:'c1',generation:1,text:'Third wake'}
+ const bridge=createTrayBridge({
+  pane:'pane',sourceAgent:'codex',proxy:()=>p,onWorkers(){},isReadOnly:()=>false,
+  request:(path:string,body:any)=>Promise.resolve(Response.json(path==='/api/coordinators/wake-check'?{pending:body.wake_ids}:{ok:true})),
+ })
+ const flush=async()=>{for(let i=0;i<10;i++)await Promise.resolve()}
+ bridge.event({type:'snapshot',binding,workers:[],wakes:[first]})
+ bridge.tick()
+ await flush()
+ expect(writes).toHaveLength(1)
+ acpOps(p,2,[userPrompt('p1','First wake')])
+ await flush()
+ bridge.event({type:'wake_coordinator',binding,wake:second})
+ bridge.tick()
+ await flush()
+ expect(writes).toHaveLength(2)
+ bridge.event({type:'cancel_wake',wake:{id:'w2',pane:'pane',coordinatorId:'c1',generation:1}})
+ bridge.event({type:'wake_coordinator',binding,wake:third})
+ bridge.tick()
+ await flush()
+ expect(writes).toHaveLength(3)
+ expect(writes.map(frame=>Buffer.from(frame,'latin1').toString('utf8'))).toEqual([
+  '\x1b]877;tsp;e;'+JSON.stringify({ev:'send',sf:'acp',id:wakeComposerEditor,text:first.text})+'\x1b\\',
+  '\x1b]877;tsp;e;'+JSON.stringify({ev:'send',sf:'acp',id:wakeComposerEditor,text:second.text})+'\x1b\\',
+  '\x1b]877;tsp;e;'+JSON.stringify({ev:'send',sf:'acp',id:wakeComposerEditor,text:third.text})+'\x1b\\',
+ ])
+})
+
+test('local slash commands do not leave a pending ACP send blocking wakes',()=>{
+ const p=new TspProxy({workers:()=>[],action(){},writeChild(){}},()=>{})
+ acpOps(p,1,[wakeComposerMount])
+ acpOps(p,2,[['set',wakeComposerEditor,{text:'/help'}]])
+ p.input(Buffer.from('\r'))
+ acpOps(p,3,[['set',wakeComposerEditor,{text:''}]])
+ expect(p.acpWakeReady()).toBe(true)
+ acpOps(p,4,[['set',wakeComposerEditor,{text:'/model gpt-5'}]])
+ p.input(Buffer.from('\r'))
+ acpOps(p,5,[['set',wakeComposerEditor,{text:''}]])
+ expect(p.acpWakeReady()).toBe(true)
+ p.input(oscEvent({sf:'acp',ev:'send',id:wakeComposerEditor,text:'/help'}))
+ expect(p.acpWakeReady()).toBe(true)
+ acpOps(p,6,[['set',wakeComposerEditor,{text:'/compact'}]])
+ p.input(Buffer.from('\r'))
+ acpOps(p,7,[['set',wakeComposerEditor,{text:''}]])
+ expect(p.acpWakeReady()).toBe(false)
+ acpOps(p,8,[userPrompt('p1','/compact')])
+ expect(p.acpWakeReady()).toBe(true)
+})
+
+test('native tool keys are assigned only on native omp surfaces on add and set',()=>{
+ const tool=(key:string)=>conciseTool('t',key,'render_widget','{}')
+ const acp=new TspProxy({workers:()=>[],action(){}},()=>{})
+ acpOps(acp,1,[['add','main','acp',null,{id:'main',k:'col'}],['add','t','main',null,tool('call_1')]])
+ expect(acp['toolCandidates'].get('t')?.coordinator?.nativeKey).toBeUndefined()
+ const omp=new TspProxy({workers:()=>[],action(){}},()=>{},undefined,'omp')
+ ompOpen(omp)
+ ompOps(omp,1,[...ompMount,['add','t','main',null,tool('call_1')]])
+ expect(omp['toolCandidates'].get('t')?.coordinator?.nativeKey).toBe('call_1')
+ ompOps(omp,2,[['set','t',{key:'call_2'}]])
+ expect(omp['toolCandidates'].get('t')?.coordinator?.nativeKey).toBe('call_2')
+ ompOps(omp,3,[['set','t',{key:null}]])
+ expect(omp['toolCandidates'].get('t')?.coordinator?.nativeKey).toBeUndefined()
+})
+
+test('ACP wakes wait for a manual send to reach the child before admission',async()=>{
+ const writes:string[]=[],calls:string[]=[]
+ const p=new TspProxy({workers:()=>[],action(){},writeChild:data=>writes.push(data)},()=>{})
+ acpOps(p,1,[wakeComposerMount])
+ const binding:CoordinatorBinding={id:'c1',provider:'codex',sessionId:'s1',pane:'pane',windowKey:'win',connection:'conn',generation:1,readOnly:false}
+ const wake={id:'w1',pane:'pane',coordinatorId:'c1',generation:1,text:'Queued after manual prompt'}
+ const bridge=createTrayBridge({
+  pane:'pane',sourceAgent:'codex',proxy:()=>p,onWorkers(){},isReadOnly:()=>false,
+  request:(path:string)=>{
+   calls.push(path)
+   return Promise.resolve(Response.json(path==='/api/coordinators/wake-check'?{pending:[wake.id]}:{ok:true}))
+  },
+ })
+ const flush=async()=>{for(let i=0;i<10;i++)await Promise.resolve()}
+ p.input(Buffer.from('\r'))
+ expect(p.acpWakeReady()).toBe(false)
+ bridge.event({type:'snapshot',binding,workers:[],wakes:[wake]})
+ bridge.tick()
+ await flush()
+ expect(calls).toEqual([])
+ expect(writes).toEqual([])
+ acpOps(p,2,[['set','dock.composer',{busy:true}]])
+ expect(p.acpWakeReady()).toBe(false)
+ acpOps(p,3,[['set','dock.composer',{busy:false}]])
+ expect(p.acpWakeReady()).toBe(true)
+ bridge.tick()
+ await flush()
+ expect(calls).toEqual(['/api/coordinators/wake-check'])
+ expect(writes).toHaveLength(1)
+})
+
+test('a second ACP wake batch waits for the first live prompt receipt',async()=>{
+ const writes:string[]=[],calls:{path:string;body:any}[]=[]
+ const p=new TspProxy({workers:()=>[],action(){},writeChild:data=>writes.push(data)},()=>{})
+ acpOps(p,1,[wakeComposerMount])
+ const binding:CoordinatorBinding={id:'c1',provider:'codex',sessionId:'s1',pane:'pane',windowKey:'win',connection:'conn',generation:1,readOnly:false}
+ const first={id:'w1',pane:'pane',coordinatorId:'c1',generation:1,text:'First wake'}
+ const second={id:'w2',pane:'pane',coordinatorId:'c1',generation:1,text:'Second wake'}
+ const bridge=createTrayBridge({
+  pane:'pane',sourceAgent:'codex',proxy:()=>p,onWorkers(){},isReadOnly:()=>false,
+  request:(path:string,body:any)=>{
+   calls.push({path,body})
+   return Promise.resolve(Response.json(path==='/api/coordinators/wake-check'?{pending:body.wake_ids}:{ok:true}))
+  },
+ })
+ const flush=async()=>{for(let i=0;i<10;i++)await Promise.resolve()}
+ bridge.event({type:'snapshot',binding,workers:[],wakes:[first]})
+ bridge.tick()
+ await flush()
+ expect(writes).toHaveLength(1)
+ expect(calls).toEqual([{path:'/api/coordinators/wake-check',body:{wake_ids:['w1']}}])
+ bridge.event({type:'wake_coordinator',binding,wake:second})
+ bridge.tick()
+ await flush()
+ expect(writes).toHaveLength(1)
+ expect(calls).toHaveLength(1)
+ p.output(Buffer.from(apc('f',{sf:'acp',s:2,replay:true,ops:[userPrompt('p1',first.text)]})))
+ bridge.tick()
+ await flush()
+ expect(writes).toHaveLength(1)
+ acpOps(p,3,[userPrompt('p2',first.text)])
+ await flush()
+ expect(writes).toHaveLength(2)
+ expect(calls.filter(call=>call.path==='/api/coordinators/wake-check').map(call=>call.body)).toEqual([
+  {wake_ids:['w1']},{wake_ids:['w2']},
+ ])
+})
+
+test('createTrayBridge wires wakes lazily once the proxy exists',()=>{
+ let p:TspProxy|undefined
+ const bridge=createTrayBridge({pane:'pane',sourceAgent:'codex',proxy:()=>p as TspProxy,onWorkers(){},request:()=>undefined,isReadOnly:()=>false})
+ const missing=createTrayBridge({pane:'pane',sourceAgent:'codex',proxy:()=>undefined as unknown as TspProxy,onWorkers(){},request:()=>undefined,isReadOnly:()=>false})
+ expect(()=>missing.tick()).not.toThrow()
+ p=new TspProxy({workers:()=>[],action(){},writeChild(){}},()=>{})
+ acpOps(p,1,[wakeComposerMount])
+ bridge.tick()
+ expect(p['acpWakes']).toBeDefined()
+})
+
+test('native omp and unmanaged bridges do not opt into ACP tray wakes',()=>{
+ for(const sourceAgent of ['omp',undefined]){
+  const calls:string[]=[],writes:string[]=[]
+  const p=new TspProxy({workers:()=>[],action(){},writeChild:data=>writes.push(data)},()=>{},undefined,sourceAgent)
+  acpOps(p,1,[wakeComposerMount])
+  const bridge=createTrayBridge({
+   pane:'pane',sourceAgent,proxy:()=>p,onWorkers(){},isReadOnly:()=>false,
+   request:path=>{calls.push(path);return Promise.resolve(Response.json({pending:['w1'],ok:true}))},
+  })
+  const binding:CoordinatorBinding={id:'c1',provider:sourceAgent??'codex',sessionId:'s1',pane:'pane',windowKey:'win',connection:'conn',generation:1,readOnly:false}
+  bridge.event({type:'snapshot',binding,workers:[],wakes:[{id:'w1',pane:'pane',coordinatorId:'c1',generation:1,text:'wake'}]})
+  bridge.tick()
+  expect(calls).toEqual([])
+  expect(writes).toEqual([])
+ }
+})
