@@ -2411,7 +2411,7 @@ export class TspProxy{
    }
   }
   if(this.mainSeen&&this.composerSeen)for(const worker of workers){
-   if(this.fallbackWorkers.has(worker.id)&&!this.inlineAgents.has(worker.id)){
+   if(isLive(worker.status)&&this.fallbackWorkers.has(worker.id)&&!this.inlineAgents.has(worker.id)){
     this.inlineAgents.set(worker.id,{toolNodeId:null,parentId:'main',ompTurnId:this.surfaceKind==='omp'?this.ompTurnAt():undefined})
    }
   }
@@ -2436,9 +2436,9 @@ export class TspProxy{
     const turn=agent.ompTurnId
     const start=turn?roots.indexOf(turn):-1
     const next=turnStarts.find(index=>index>(start<0?(turnStarts[0]??-1):start))??-1
-    const boundary=roots[next]
+    const boundary=next>=0?roots[next]:undefined
     const tail=roots.at(next<0?-1:next-1)
-    before=nextCard.get(turn)??this.wakePrompts.get(boundary)?.receipts[0]?.id??boundary??null
+    before=nextCard.get(turn)??(boundary?this.wakePrompts.get(boundary)?.receipts[0]?.id:undefined)??boundary??null
     if(mounted&&(before!==agent.before||tail!==agent.tail))ops.push(['move',node.id,'main',before])
     agent.before=before;agent.tail=tail
     nextCard.set(turn,node.id)
@@ -3791,7 +3791,7 @@ export class TspProxy{
   this.fleet.reset(ops,transcript)
   this.peekRef=null;this.trayFocus=0
   this.fetchedAt=undefined
-  this.fallbackWorkers.clear();this.rewoundWorkers.clear()
+  if(transcript){this.fallbackWorkers.clear();this.rewoundWorkers.clear()}
   for(const agent of this.inlineAgents.values()){
    if(agent.mounted)ops.push(['del',agent.mounted.id])
    agent.mounted=undefined
@@ -3823,7 +3823,7 @@ export class TspProxy{
    for(const id of this.fallbackWorkers)if(!present.has(id))this.fallbackWorkers.delete(id)
    for(const id of this.rewoundWorkers)if(!present.has(id))this.rewoundWorkers.delete(id)
    for(const worker of workers){
-    if(!this.rewoundWorkers.has(worker.id)&&(isLive(worker.status)||(worker.activityAt??0)>=this.startedAt))this.fallbackWorkers.add(worker.id)
+    if(!this.rewoundWorkers.has(worker.id)&&isLive(worker.status))this.fallbackWorkers.add(worker.id)
    }
   }
   this.fetchedAt=Date.now()

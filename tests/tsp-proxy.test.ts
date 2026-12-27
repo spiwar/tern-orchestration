@@ -5509,6 +5509,113 @@ test('an empty initial tray followed by transferred history only mounts live fal
  expect(mounts().map(op=>op.slice(0,4))).toEqual([['add','orch.agent.wrap.w_a1','main',null]])
 })
 
+function ompWire(initial:TrayWorkerSnapshot[]=[]){
+ const {p,injected,workers}=setup(initial)
+ const ui=wireTree()
+ const card='orch.agent.wrap.'+workerId
+ const take=()=>{const ops=injected.splice(0).flatMap(frameOps);ui.apply(ops);return ops}
+ const send=(s:number,ops:any[])=>{ui.apply(ompOps(p,s,ops));take()}
+ const reply=(id:string,text:string)=>['add',id,'main',null,resultNode(id,text)]
+ const gone=(id:string)=>{p.input(oscEvent({ev:'gone',sf:ompSurface,ids:[id]}));take()}
+ const main=()=>ui.children('main')!
+ ompOpen(p)
+ return {p,workers,ui,card,take,send,reply,gone,main}
+}
+
+test('broker refresh never synthesizes a current-turn fallback for a settled worker with recent activity',()=>{
+ const {p,workers,ui,card,take,send,reply}=ompWire()
+ send(1,[...ompMount,userPrompt('u1','Older turn'),reply('r1','Older reply')])
+ p.resetSession(false);take()
+ workers.push({...w(workerId,'done'),name:'NeonParity',activityAt:Date.now()})
+ p.workersUpdated()
+ const refresh=take()
+ expect(refresh.some(([op,id])=>op==='add'&&id===card)).toBe(false)
+ expect(ui.nodes.has(card)).toBe(false)
+ send(2,[userPrompt('u2','Newer turn'),reply('r2','Newer reply')])
+ workers[0].name='NeonParity final'
+ p.workersUpdated()
+ const later=take()
+ expect(later.some(([op,id])=>op==='add'&&id===card)).toBe(false)
+ expect(ui.nodes.has(card)).toBe(false)
+})
+
+test('broker refresh does not resurrect an evicted fallback worker after its turn is gone',()=>{
+ const {p,workers,ui,card,take,send,reply,gone,main}=ompWire([w(workerId,'running')])
+ send(1,[...ompMount,userPrompt('u1','Old turn'),reply('r1','Old reply')])
+ p.workersUpdated();take()
+ expect(main()).toContain(card)
+ send(2,[userPrompt('u2','Second turn'),reply('r2','Second reply')])
+ expect(main().indexOf(card)).toBeLessThan(main().indexOf('u2'))
+ gone('u1')
+ expect(ui.nodes.has(card)).toBe(false)
+ send(3,[userPrompt('u3','Third turn'),reply('r3','Third reply')])
+ p.resetSession(false);take()
+ workers[0]={...w(workerId,'done'),name:'NeonParity',activityAt:Date.now()}
+ p.workersUpdated()
+ const refresh=take()
+ expect(refresh.some(([op,id])=>op==='add'&&id===card)).toBe(false)
+ expect(ui.nodes.has(card)).toBe(false)
+ send(4,[userPrompt('u4','Fourth turn'),reply('r4','Fourth reply')])
+ workers[0].name='NeonParity final'
+ p.workersUpdated()
+ const later=take()
+ expect(later.some(([op,id])=>op==='add'&&id===card)).toBe(false)
+ expect(ui.nodes.has(card)).toBe(false)
+})
+
+test('broker refresh restores a settled delegate card at its older turn anchor',()=>{
+ const {p,workers,ui,card,take,send,reply,main}=ompWire([w(workerId,'running')])
+ const delegate=['add','t1','main',null,{id:'t1',k:'tool',p:{name:'delegate_task',role:'omp.tool.delegate_task'},c:[
+  {id:'t1.r',k:'rows',p:{lines:[`delegate_task worker_id=${workerId}`]}},
+ ]}]
+ send(1,[...ompMount,userPrompt('u1','Older turn'),delegate,reply('r1','Older reply'),userPrompt('u2','Later turn'),reply('r2','Later reply')])
+ expect(main()).toContain(card)
+ expect(main().indexOf(card)).toBeLessThan(main().indexOf('u2'))
+ workers[0]={...w(workerId,'done'),name:'NeonParity',activityAt:Date.now()}
+ p.workersUpdated();take()
+ p.resetSession(false);take()
+ expect(ui.nodes.has(card)).toBe(false)
+ p.workersUpdated()
+ const restored=take()
+ expect(restored.some(op=>(op[0]==='add'||op[0]==='move')&&op[1]===card&&op[2]==='main'&&op[3]==='u2')).toBe(true)
+ expect(main().indexOf(card)).toBeGreaterThan(main().indexOf('u1'))
+ expect(main().indexOf(card)).toBeLessThan(main().indexOf('u2'))
+ send(2,[userPrompt('u3','Newest turn'),reply('r3','Newest reply')])
+ workers[0].name='NeonParity final'
+ p.workersUpdated()
+ const later=take()
+ expect(later.some(op=>(op[0]==='add'||op[0]==='move')&&op[1]===card&&op[2]==='main'&&op[3]==='u3')).toBe(false)
+ expect(main().indexOf(card)).toBeLessThan(main().indexOf('u2'))
+})
+
+test('a live fallback admitted then finished stays at its historical turn across broker refresh',()=>{
+ const {p,workers,ui,card,take,send,reply,main}=ompWire([w(workerId,'running')])
+ send(1,[...ompMount,userPrompt('u1','First turn'),reply('r1','First reply')])
+ p.workersUpdated();take()
+ expect(main().at(-1)).toBe(card)
+ workers[0]={...w(workerId,'done'),name:'NeonParity',activityAt:Date.now()}
+ p.workersUpdated()
+ const finished=take()
+ expect(finished.some(([op,id])=>['add','del','move'].includes(op)&&id===card)).toBe(false)
+ expect(main().at(-1)).toBe(card)
+ send(2,[userPrompt('u2','Second turn'),reply('r2','Second reply')])
+ expect(main().indexOf(card)).toBeLessThan(main().indexOf('u2'))
+ p.resetSession(false);take()
+ expect(ui.nodes.has(card)).toBe(false)
+ workers[0].name='NeonParity final'
+ p.workersUpdated()
+ const restored=take()
+ expect(restored.some(op=>(op[0]==='add'||op[0]==='move')&&op[1]===card&&op[2]==='main'&&op[3]==='u2')).toBe(true)
+ expect(main().indexOf(card)).toBeGreaterThan(main().indexOf('u1'))
+ expect(main().indexOf(card)).toBeLessThan(main().indexOf('u2'))
+ send(3,[userPrompt('u3','Third turn'),reply('r3','Third reply')])
+ workers[0].activityAt=Date.now()
+ p.workersUpdated()
+ const later=take()
+ expect(later.some(op=>['add','move'].includes(op[0])&&op[1]===card)).toBe(false)
+ expect(main().indexOf(card)).toBeLessThan(main().indexOf('u2'))
+})
+
 test('Code Mode workers mount on main, move to a late delegate anchor, and follow worker chat visibility',()=>{
  const {p,injected,workers}=setup([{...w('history','done'),activityAt:1}])
  const main=['add','main','acp',null,{id:'main',k:'col'}]
