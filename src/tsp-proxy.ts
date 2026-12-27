@@ -5106,18 +5106,26 @@ export class TspProxy{
     this.discardLocalInput=false
     local=workerInput()
    }else if(osc||rest.startsWith(INPUT_APC)){
-    const end=rest.indexOf(ST,2),bel=osc?rest.indexOf('\x07',2):-1
-    const finish=end>=0&&(bel<0||end<bel)?end:bel
-    if(pasteEnd!==undefined){
-     const esc=rest.indexOf('\x1b',2)
-     if(esc>=0&&esc+1<rest.length&&(finish<0||esc<finish)){
-      this.discardPasteEnd=0
+    let esc=-1,bel=-1
+    for(let j=2;j<rest.length;j++){
+     const c=rest.charCodeAt(j)
+     if(c===0x1b){esc=j;break}
+     if(osc&&c===0x07){bel=j;break}
+    }
+    const finish=bel>=0?bel:esc>=0&&rest.charCodeAt(esc+1)===0x5c?esc:-1
+    if(pasteEnd!==undefined&&esc>=0&&esc+1<rest.length&&(finish<0||esc<finish)){
+     this.discardPasteEnd=0
+     i+=esc
+     continue
+    }
+    if(finish<0){
+     if(esc>=0&&esc+1<rest.length){
       i+=esc
       continue
      }
+     break
     }
-    if(finish<0)break
-    const length=finish+(finish===end?2:1)
+    const length=finish+(finish===esc?2:1)
     const roster=this.activeRoster
     const frame=this.rewriteAckFrame(Buffer.from(rest.slice(0,length),'latin1').toString('utf8'),osc)
     if(frame){

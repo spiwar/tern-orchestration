@@ -4832,6 +4832,57 @@ test('leaving a worker after ESC keeps OSC replies intact and discards an unfini
  expect(actions).toEqual([])
 })
 
+test('interrupted TSP OSC and APC frames drop before the next key and valid frame at every split',()=>{
+ const unfinished=Buffer.from('\x1b]877;tsp;e;'+JSON.stringify({ev:'resize',cols:1,rows:2,label:'💡'}),'utf8')
+ const arrow=Buffer.from('\x1b[D')
+ const valid=[
+  Buffer.from('\x1b]877;tsp;e;'+JSON.stringify({ev:'resize',cols:100,rows:30,label:'💡'})+'\x1b\\','utf8'),
+  Buffer.from('\x1b]877;tsp;e;'+JSON.stringify({ev:'resize',cols:100,rows:30,label:'💡'})+'\x07','utf8'),
+  Buffer.from(apc('e',{ev:'resize',cols:100,rows:30,label:'💡'}),'utf8'),
+ ]
+ for(const frame of valid)for(const middle of [arrow,Buffer.alloc(0)]){
+  const combined=Buffer.concat([unfinished,middle,frame])
+  for(let split=0;split<=combined.length;split++){
+   const {p}=setup([w('a','running')])
+   acpOps(p,1,[composerMount])
+   p.openWorkerChat('a')
+   expect(p.input(Buffer.from('ab'),true)).toHaveLength(0)
+   const out=Buffer.concat([p.input(combined.subarray(0,split),true),p.input(combined.subarray(split),true)])
+   expect(out.equals(frame)).toBe(true)
+   expect(p['state']('a').editor).toEqual({text:'ab',cursor:middle.length?1:2})
+  }
+ }
+})
+
+test('interrupted TSP frames inside a discarded paste stay private until the paste ends',()=>{
+ const validOsc=Buffer.from('\x1b]877;tsp;e;'+JSON.stringify({ev:'resize',cols:100,rows:30,label:'💡'})+'\x1b\\','utf8')
+ const discarded=Buffer.concat([
+  Buffer.from('\x1b]877;tsp;e;'+JSON.stringify({ev:'resize',cols:1,rows:2,label:'💡'}),'utf8'),
+  Buffer.from('\x1b[D'),
+  Buffer.from('\x1b]877;tsp;e;'+JSON.stringify({ev:'resize',cols:3,rows:4,label:'💡'})+'\x07','utf8'),
+  Buffer.from('\x1b_tsp;e;'+JSON.stringify({ev:'resize',cols:5,rows:6}),'utf8'),
+  Buffer.from('\x1b[A'),
+  Buffer.from(apc('e',{ev:'resize',cols:7,rows:8})),
+  Buffer.from('private💡','utf8'),
+ ])
+ for(let split=0;split<=discarded.length;split++){
+  const {p,actions}=setup([w('a','running')])
+  acpOps(p,1,[composerMount])
+  p.openWorkerChat('a')
+  expect(p.input(Buffer.from('\x1b[200~'),true)).toHaveLength(0)
+  p.resetSession()
+  const out=Buffer.concat([p.input(discarded.subarray(0,split),true),p.input(discarded.subarray(split),true)])
+  expect(out).toHaveLength(0)
+  expect(p['cols']).toBeUndefined()
+  expect(p['rows']).toBeUndefined()
+  expect(actions).toEqual([])
+  const tail=Buffer.concat([Buffer.from('\x1b[201~next\r'),validOsc])
+  expect(p.input(tail,true)).toEqual(Buffer.concat([Buffer.from('next\r'),validOsc]))
+  expect(p['cols']).toBe(100)
+  expect(p['rows']).toBe(30)
+ }
+})
+
 test('main Escape flushes to the child, but not inside paste or after a surface close',()=>{
  const writes:string[]=[]
  const p=new TspProxy({workers:()=>[],action(){},writeChild:data=>writes.push(data)},()=>{})
