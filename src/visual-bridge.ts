@@ -20,6 +20,32 @@ function supportsSystemPrompt(value:unknown){return value===true||fields(value)}
 function samePath(a:string,b:string){return process.platform==='win32'?resolve(a).toLowerCase()===resolve(b).toLowerCase():resolve(a)===resolve(b)}
 function hasCopilotDirectory(dirs:string|undefined){return !!dirs&&dirs.split(',').some(path=>path.trim()&&samePath(path.trim(),copilotRoot))}
 function hasOrchestration(params:Fields){const servers=params.mcpServers;return Array.isArray(servers)&&servers.some(server=>fields(server)&&server.name==='tern-orchestration')}
+function isAssistantOnly(block:Fields){
+ const annotations=fields(block.annotations)?block.annotations:undefined
+ const audience=annotations&&Array.isArray(annotations.audience)?annotations.audience:undefined
+ return Array.isArray(audience)&&audience.length===1&&audience[0]==='assistant'
+}
+function hasExplicitPromptOverride(params:Fields){
+ if(params.systemPrompt!=null)return true
+ const meta=params._meta
+ if(!fields(meta))return false
+ if(meta.systemPrompt!=null)return true
+ if(fields(meta.claudeCode)&&fields(meta.claudeCode.options)&&meta.claudeCode.options.systemPrompt!=null)return true
+ if(fields(meta.antigravity)&&fields(meta.antigravity.systemPrompt)&&meta.antigravity.systemPrompt.override!=null)return true
+ return false
+}
+function isNormalPrompt(prompt:unknown[]){
+ let firstText:string|undefined
+ let visible=false
+ for(const block of prompt){
+  if(!fields(block)||isAssistantOnly(block))continue
+  visible=true
+  if(firstText===undefined&&block.type==='text'&&typeof block.text==='string')firstText=block.text.trim()
+ }
+ if(!visible)return false
+ if(firstText!==undefined&&/^\/[a-z0-9][\w-]*(?:\s|$)/i.test(firstText))return false
+ return true
+}
 
 function removeExact(text:string,item:string){
  if(!item||!text.includes(item))return text
@@ -192,7 +218,7 @@ export function mcpMiddleware(agent:string,env:NodeJS.ProcessEnv=process.env):Ac
  }
 }
 
-const agyLazyMcp='For tern-orchestration MCP tools: if they are exposed only through call_mcp_tool, call call_mcp_tool with ServerName "tern-orchestration", ToolName (e.g. "delegate_task"), and Arguments as an object; never invoke lazy tools by bare name. If the tools are exposed directly, call them directly.'
+const agyLazyMcp='For tern-orchestration MCP tools: if they are exposed only through call_mcp_tool, call call_mcp_tool with ServerName: use the exact advertised server name for tern-orchestration, including suffix (see <mcp_servers>), ToolName (e.g. "delegate_task"), and Arguments as an object; never invent a server name or invoke lazy tools by bare name. If the tools are exposed directly, call them directly.'
 
 function isRejectedAppend(error:unknown){
  if(!fields(error))return false
@@ -212,6 +238,22 @@ export function visualMiddleware(agent:string,guidance:string|(()=>string)=visua
  let route:VisualRoute|undefined
  const rejected=new Set<string>()
  const injected=new Set<string>()
+ const pendingLoads=new Map<string,{sessionId:string;arm:boolean}>()
+ const armed=new Set<string>()
+ const sessionGuidance=new Map<string,Set<string>>()
+ const prompts=new Map<string,number>()
+ const promptSessions=new Map<string,string>()
+ const replayKnown=new Map<string,Set<string>>()
+ const keyOf=(message:AcpMessage)=>`${typeof message.id}:${message.id}`
+ const isLoadMethod=(method:string)=>method==='session/load'||method==='session/resume'
+ const isGuidanceReplay=(sessionId:string,text:string)=>{
+  if(sessionGuidance.get(sessionId)?.has(text))return true
+  const known=replayKnown.get(sessionId)
+  if(!known)return false
+  if(known.has(text))return true
+  for(const item of known)if(item&&text.startsWith(item+'\n\n'))return true
+  return text.startsWith('Custom chat emojis (use in prose when the vibe fits): ')
+ }
  const retryFallback=(original:AcpMessage)=>{
   const originalParams=fields(original.params)?original.params:undefined
   if(!originalParams)return
@@ -288,14 +330,83 @@ export function visualMiddleware(agent:string,guidance:string|(()=>string)=visua
    else if(isAgy&&fields(antigravityPrompt)&&antigravityPrompt.append===true)route='antigravity'
    else route=undefined
   },
+  onAgentResponse(message,context){
+   const request=context.request
+   if(!request)return
+   const key=keyOf({id:request.id} as AcpMessage)
+   if(isLoadMethod(request.method)){
+    const pending=pendingLoads.get(key)
+    pendingLoads.delete(key)
+    if(message.error==null&&fields(message.result)){
+     const sessionId=typeof message.result.sessionId==='string'?message.result.sessionId:pending?.sessionId??request.sessionId
+     if(sessionId&&pending?.arm)armed.add(sessionId)
+     else if(sessionId)armed.delete(sessionId)
+    }
+   }else if(request.method==='session/prompt'){
+    const sessionId=promptSessions.get(key)??request.sessionId
+    promptSessions.delete(key)
+    if(sessionId){
+     const count=(prompts.get(sessionId)??0)-1
+     if(count>0)prompts.set(sessionId,count)
+     else prompts.delete(sessionId)
+    }
+   }else if(request.method==='session/new'||request.method==='session/fork'){
+    if(typeof message.result?.sessionId==='string')armed.delete(message.result.sessionId)
+   }
+  },
+  onAgentNotification(message){
+   if(!isAgy||message.method!=='session/update'||!fields(message.params))return
+   const params=message.params
+   const sessionId=typeof params.sessionId==='string'?params.sessionId:undefined
+   const update=fields(params.update)?params.update:undefined
+   if(!sessionId||!update||update.sessionUpdate!=='user_message_chunk')return
+   const content=fields(update.content)?update.content:undefined
+   if(!content||content.type!=='text'||typeof content.text!=='string')return
+   if(isGuidanceReplay(sessionId,content.text))return null
+  },
   onClientRequest(message){
-   if(message.method==='initialize'){route=undefined;rejected.clear();return}
+   if(message.method==='initialize'){
+    route=undefined;rejected.clear();pendingLoads.clear();armed.clear();sessionGuidance.clear();prompts.clear();promptSessions.clear();replayKnown.clear();return
+   }
+   if(message.method==='session/prompt'){
+    if(!fields(message.params))return
+    const params=message.params,key=keyOf(message)
+    const sessionId=typeof params.sessionId==='string'?params.sessionId:undefined
+    if(sessionId){prompts.set(sessionId,(prompts.get(sessionId)??0)+1);promptSessions.set(key,sessionId)}
+    if(!isAgy||!sessionId||!armed.has(sessionId)||(prompts.get(sessionId)??0)>1)return
+    const prompt=params.prompt
+    if(!Array.isArray(prompt)||!isNormalPrompt(prompt))return
+    const text=guidanceAt()
+    if(!text)return
+    if(prompt.some(block=>fields(block)&&isAssistantOnly(block)&&block.type==='text'&&block.text===text)){armed.delete(sessionId);return}
+    armed.delete(sessionId)
+    let own=sessionGuidance.get(sessionId)
+    if(!own){own=new Set();sessionGuidance.set(sessionId,own)}
+    own.add(text)
+    return {...message,params:{...params,prompt:[...prompt,{type:'text',text,annotations:{audience:['assistant']}}]}}
+   }
    if(!openMethods[message.method]||!fields(message.params))return
    const params=message.params,method=message.method
+   const routeAtOpen=route
+   if(isAgy&&isLoadMethod(method)&&typeof params.sessionId==='string'){
+    const sessionId=params.sessionId
+    if(!replayKnown.has(sessionId)){
+     const known=new Set<string>()
+     const current=guidanceAt()
+     if(current)known.add(current)
+     const visuals=visualGuidance({...env,TERN_ORCH_VISUALS:'1',TERN_EMOJI_PACK:'',TERN_ORCH_VISUAL_HINT:'0'})
+     if(visuals)known.add(visuals)
+     const emojis=visualGuidance({...env,TERN_ORCH_VISUALS:'0',TERN_ORCH_VISUAL_HINT:'0'})
+     if(emojis)known.add(emojis)
+     replayKnown.set(sessionId,known)
+    }
+   }
    if(isCopilot)return copilotOpen(message,params,method)
+   if(isAgy&&isLoadMethod(method)&&typeof params.sessionId==='string'){
+    pendingLoads.set(keyOf(message),{sessionId:params.sessionId,arm:routeAtOpen!=='standard'&&!hasExplicitPromptOverride(params)})
+   }
    const text=guidanceAt()
    if(!text)return
-   const routeAtOpen=route
    const supported=routeAtOpen==='standard'||(routeAtOpen==='antigravity'&&isAgy&&(method==='session/new'||method==='session/fork'))
    const key=routeAtOpen?`${routeAtOpen}:${method}`:undefined
    const canPrompt=supported&&!(key&&rejected.has(key))
@@ -320,6 +431,7 @@ export function visualMiddleware(agent:string,guidance:string|(()=>string)=visua
    let desired:HintValue|undefined
    if(blocked)desired=undefined
    else if(canPrompt)desired='0'
+   else if(isAgy&&isLoadMethod(method)&&routeAtOpen!=='standard'&&!hasExplicitPromptOverride(params))desired='0'
    else desired='1'
    if(desired){
     const hinted=applyVisualHint(current,desired,env)

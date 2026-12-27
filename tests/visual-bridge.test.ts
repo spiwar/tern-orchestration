@@ -3,19 +3,28 @@ import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {AcpGateway} from '../src/acp-gateway'
+import {visualGuidance} from '../src/visual-guidance'
 import {VisualRelay,runVisualBridge,visualMiddleware} from '../src/visual-bridge'
 const hint='Visual sample: use var(--accent)'
 const call=(method:string,params:object={},id:string|number=2)=>JSON.stringify({jsonrpc:'2.0',method,id,params})
 const standard={sessionCapabilities:{systemPrompt:{}}}
 const agy={_meta:{antigravity:{systemPrompt:{append:true}}}}
-function start(agent='codex',capabilities:object=standard,env:NodeJS.ProcessEnv=process.env){
+function startGuidance(agent:string,guidance:string|(()=>string),capabilities:object=standard,env:NodeJS.ProcessEnv=process.env){
  const sent:string[]=[],received:string[]=[]
- const bridge=new VisualRelay(agent,hint,s=>sent.push(s),s=>received.push(s),env)
+ const bridge=new VisualRelay(agent,guidance,s=>sent.push(s),s=>received.push(s),env)
  bridge.fromClient(call('initialize',{},0))
  bridge.fromAgent(JSON.stringify({id:0,result:{agentCapabilities:capabilities}}))
  sent.length=received.length=0
  const params=(method:string,input:object={})=>{bridge.fromClient(call(method,input));return JSON.parse(sent.at(-1)!).params}
  return {bridge,sent,received,params}
+}
+function start(agent='codex',capabilities:object=standard,env:NodeJS.ProcessEnv=process.env){return startGuidance(agent,hint,capabilities,env)}
+function openRequest(bridge:VisualRelay,sent:string[],method:string,input:Record<string,unknown>,id:number,error?:Record<string,unknown>){
+ bridge.fromClient(call(method,input,id))
+ const line=sent.at(-1)!
+ if(error)bridge.fromAgent(JSON.stringify({id,error}))
+ else bridge.fromAgent(JSON.stringify({id,result:{sessionId:typeof input.sessionId==='string'?input.sessionId:'s'}}))
+ return JSON.parse(line).params
 }
 const relayEnv:NodeJS.ProcessEnv={TERN_ORCH_MCP_URL:'http://127.0.0.1:4111/mcp/tab',TERN_ORCH_MCP_TOKEN:'tab-token'}
 const httpStandard={...standard,mcpCapabilities:{http:true}}
@@ -47,6 +56,9 @@ test('Antigravity injects lazy MCP tool guidance on both negotiated routes only 
  const servers=[{name:'tern-orchestration',type:'http'}]
  const contract=(text:string)=>{
   for(const token of ['call_mcp_tool','ServerName','tern-orchestration','ToolName','delegate_task','Arguments'])expect(text).toContain(token)
+  expect(text).toContain('exact advertised server name')
+  expect(text).toContain('including suffix')
+  expect(text).not.toContain('ServerName "tern-orchestration"')
  }
  const standardBridge=start('agy',standard)
  const standardNext=standardBridge.params('session/new',{mcpServers:servers})
@@ -60,10 +72,10 @@ test('Antigravity injects lazy MCP tool guidance on both negotiated routes only 
  expect(params('session/fork',first)).toEqual(first)
  const loaded=params('session/load',first)
  expect(loaded._meta).toEqual(first._meta)
- expect(loaded.mcpServers).toEqual([{...servers[0],headers:[{name:'x-tern-visual-hint',value:'1'}]}])
+ expect(loaded.mcpServers).toEqual(servers)
  const resumed=params('session/resume',{sessionId:'r',mcpServers:servers})
  expect(resumed._meta).toBeUndefined()
- expect(resumed.mcpServers[0].headers).toEqual([{name:'x-tern-visual-hint',value:'1'}])
+ expect(resumed.mcpServers).toEqual(servers)
  bridge.fromClient(call('session/new',first))
  expect(JSON.parse(sent.at(-1)!).params).toEqual(first)
 })
@@ -196,17 +208,138 @@ test('stdio MCP entries receive TERN_ORCH_VISUAL_HINT per open only when necessa
  expect(inheritedFallback.mcpServers[0].env).toEqual([{name:'TERN_ORCH_VISUAL_HINT',value:'1'}])
 })
 
-test('Antigravity antigravity route falls back through stdio MCP on resume and load without metadata',()=>{
+test('Antigravity antigravity route covers load/resume without redundant MCP fallback',()=>{
  const {params}=start('agy',agy,{TERN_ORCH_VISUAL_HINT:'0'})
  for(const method of ['session/load','session/resume']){
   const next=params(method,{sessionId:'s',mcpServers:[stdioServer]})
   expect(next._meta).toBeUndefined()
-  expect(next.mcpServers[0].env).toEqual([{name:'TERN_ORCH_VISUAL_HINT',value:'1'}])
+  expect(next.mcpServers[0].env).toEqual([])
  }
  const standardNext=params('session/new',{mcpServers:[stdioServer]})
  expect(standardNext._meta.antigravity.systemPrompt.append).toContain(hint)
  expect(standardNext._meta.antigravity.systemPrompt.append).toContain('call_mcp_tool')
  expect(standardNext.mcpServers[0].env).toEqual([])
+ const inherited=start('agy',agy,{TERN_ORCH_VISUAL_HINT:'1'}).params('session/load',{sessionId:'s',mcpServers:[stdioServer]})
+ expect(inherited.mcpServers[0].env).toEqual([{name:'TERN_ORCH_VISUAL_HINT',value:'0'}])
+})
+
+test('Antigravity load/resume injects current visual and emoji guidance once on the first normal prompt',()=>{
+ const dir=tempDir()
+ writeFileSync(join(dir,'win.png'),'')
+ const env:NodeJS.ProcessEnv={TERN_ORCH_VISUALS:'1',TERN_EMOJI_PACK:dir}
+ const expected=visualGuidance(env)
+ expect(expected).toContain(':win:')
+ for(const method of ['session/load','session/resume']){
+  const {bridge,sent}=startGuidance('agy',()=>visualGuidance(env),agy,env)
+  const sessionId='session-'+method
+  const opened=openRequest(bridge,sent,method,{sessionId,mcpServers:[{name:'tern-orchestration',type:'http'}]},10)
+  expect(opened._meta).toBeUndefined()
+  expect(opened.mcpServers).toEqual([{name:'tern-orchestration',type:'http'}])
+  const slash=call('session/prompt',{sessionId,prompt:[{type:'text',text:'/compact'}]},11)
+  bridge.fromClient(slash);expect(sent.at(-1)).toBe(slash)
+  const overlapping=call('session/prompt',{sessionId,prompt:[{type:'text',text:'纠正'}]},111)
+  bridge.fromClient(overlapping);expect(sent.at(-1)).toBe(overlapping)
+  bridge.fromAgent(JSON.stringify({id:11,result:{stopReason:'end_turn'}}))
+  bridge.fromAgent(JSON.stringify({id:111,result:{stopReason:'end_turn'}}))
+  const steering=call('_session/steering',{sessionId,prompt:[{type:'text',text:'纠正'}]},12)
+  bridge.fromClient(steering);expect(sent.at(-1)).toBe(steering)
+  bridge.fromAgent(JSON.stringify({id:12,result:{outcome:'injected'}}))
+  const original=[{type:'text',text:'Hello'},{type:'image',mimeType:'image/png',data:'AAAA'}]
+  bridge.fromClient(call('session/prompt',{sessionId,prompt:original},13))
+  const first=JSON.parse(sent.at(-1)!).params
+  expect(first.prompt).toEqual([...original,{type:'text',text:expected,annotations:{audience:['assistant']}}])
+  expect(original).toEqual([{type:'text',text:'Hello'},{type:'image',mimeType:'image/png',data:'AAAA'}])
+  bridge.fromAgent(JSON.stringify({id:13,result:{stopReason:'end_turn'}}))
+  const next=call('session/prompt',{sessionId,prompt:[{type:'text',text:'Again'}]},14)
+  bridge.fromClient(next);expect(sent.at(-1)).toBe(next)
+  bridge.fromAgent(JSON.stringify({id:14,result:{stopReason:'end_turn'}}))
+ }
+})
+
+test('Antigravity prompt guidance arms only after successful load/resume and stays per session',()=>{
+ const {bridge,sent}=startGuidance('agy',hint,agy,{})
+ openRequest(bridge,sent,'session/load',{sessionId:'failed',mcpServers:[]},20,{code:-32603,message:'load failed'})
+ const failed=call('session/prompt',{sessionId:'failed',prompt:[{type:'text',text:'Hi'}]},21)
+ bridge.fromClient(failed);expect(sent.at(-1)).toBe(failed)
+ bridge.fromAgent(JSON.stringify({id:21,result:{stopReason:'end_turn'}}))
+ openRequest(bridge,sent,'session/load',{sessionId:'loaded',mcpServers:[]},22)
+ bridge.fromClient(call('session/prompt',{sessionId:'loaded',prompt:[{type:'text',text:'Hi'}]},23))
+ expect(JSON.parse(sent.at(-1)!).params.prompt).toEqual([{type:'text',text:'Hi'},{type:'text',text:hint,annotations:{audience:['assistant']}}])
+ bridge.fromAgent(JSON.stringify({id:23,result:{stopReason:'end_turn'}}))
+ const other=call('session/prompt',{sessionId:'other',prompt:[{type:'text',text:'Hi'}]},24)
+ bridge.fromClient(other);expect(sent.at(-1)).toBe(other)
+ bridge.fromAgent(JSON.stringify({id:24,result:{stopReason:'end_turn'}}))
+ openRequest(bridge,sent,'session/resume',{sessionId:'resumed',mcpServers:[]},25)
+ bridge.fromClient(call('session/prompt',{sessionId:'resumed',prompt:[{type:'text',text:'Hi'}]},26))
+ expect(JSON.parse(sent.at(-1)!).params.prompt.at(-1)).toEqual({type:'text',text:hint,annotations:{audience:['assistant']}})
+ bridge.fromAgent(JSON.stringify({id:26,result:{stopReason:'end_turn'}}))
+})
+
+test('Antigravity load/resume replays hide injected guidance without hiding user prompts',()=>{
+ const {bridge,sent,received}=startGuidance('agy',hint,agy,{})
+ bridge.fromClient(call('session/load',{sessionId:'replay',mcpServers:[]},30))
+ bridge.fromAgent(JSON.stringify({id:30,result:{sessionId:'replay'}}))
+ bridge.fromClient(call('session/prompt',{sessionId:'replay',prompt:[{type:'text',text:'Hello'}]},31))
+ expect(JSON.parse(sent.at(-1)!).params.prompt.at(-1).text).toBe(hint)
+ bridge.fromAgent(JSON.stringify({id:31,result:{stopReason:'end_turn'}}))
+ received.length=0
+ bridge.fromClient(call('session/load',{sessionId:'replay',mcpServers:[]},32))
+ const hidden=JSON.stringify({jsonrpc:'2.0',method:'session/update',params:{sessionId:'replay',update:{sessionUpdate:'user_message_chunk',content:{type:'text',text:hint}}}})
+ const visible=JSON.stringify({jsonrpc:'2.0',method:'session/update',params:{sessionId:'replay',update:{sessionUpdate:'user_message_chunk',content:{type:'text',text:'Hello'}}}})
+ bridge.fromAgent(hidden);expect(received).toHaveLength(0)
+ bridge.fromAgent(visible);expect(received).toEqual([visible])
+ bridge.fromAgent(JSON.stringify({id:32,result:{sessionId:'replay'}}))
+ const env:NodeJS.ProcessEnv={TERN_ORCH_VISUALS:'1',TERN_EMOJI_PACK:''}
+ const fresh=startGuidance('agy',()=>visualGuidance(env),agy,env)
+ fresh.bridge.fromClient(call('session/load',{sessionId:'old',mcpServers:[]},33))
+ const oldReplay=JSON.stringify({jsonrpc:'2.0',method:'session/update',params:{sessionId:'old',update:{sessionUpdate:'user_message_chunk',content:{type:'text',text:visualGuidance(env)}}}})
+ fresh.bridge.fromAgent(oldReplay);expect(fresh.received).toHaveLength(0)
+ fresh.bridge.fromAgent(JSON.stringify({id:33,result:{sessionId:'old'}}))
+})
+
+test('Antigravity load/resume respects explicit prompt overrides and keeps MCP fallback',()=>{
+ const {bridge,sent}=start('agy',agy,{TERN_ORCH_VISUAL_HINT:'0'})
+ const override={sessionId:'override',systemPrompt:{mode:'override',content:[{type:'text',text:'Custom'}]},mcpServers:[stdioServer]}
+ const next=openRequest(bridge,sent,'session/load',override,40)
+ expect(next.systemPrompt).toEqual(override.systemPrompt)
+ expect(next.mcpServers[0].env).toEqual([{name:'TERN_ORCH_VISUAL_HINT',value:'1'}])
+ const prompt=call('session/prompt',{sessionId:'override',prompt:[{type:'text',text:'Hi'}]},41)
+ bridge.fromClient(prompt);expect(sent.at(-1)).toBe(prompt)
+ bridge.fromAgent(JSON.stringify({id:41,result:{stopReason:'end_turn'}}))
+ const metaOverride={sessionId:'meta-override',_meta:{antigravity:{systemPrompt:{override:'Custom'}}},mcpServers:[stdioServer]}
+ const metaNext=openRequest(bridge,sent,'session/resume',metaOverride,42)
+ expect(metaNext._meta).toEqual(metaOverride._meta)
+ expect(metaNext.mcpServers[0].env).toEqual([{name:'TERN_ORCH_VISUAL_HINT',value:'1'}])
+ const metaPrompt=call('session/prompt',{sessionId:'meta-override',prompt:[{type:'text',text:'Hi'}]},43)
+ bridge.fromClient(metaPrompt);expect(sent.at(-1)).toBe(metaPrompt)
+ bridge.fromAgent(JSON.stringify({id:43,result:{stopReason:'end_turn'}}))
+})
+
+test('standard route, Antigravity new/fork and other providers never get prompt guidance',()=>{
+ for(const [agent,caps] of [['agy',standard],['codex',standard]] as const){
+  const {bridge,sent}=start(agent,caps)
+  bridge.fromClient(call('session/load',{sessionId:'s',mcpServers:[]},50))
+  expect(JSON.parse(sent.at(-1)!).params.systemPrompt.content.at(-1).text).toBe(hint)
+  const prompt=call('session/prompt',{sessionId:'s',prompt:[{type:'text',text:'Hi'}]},51)
+  bridge.fromClient(prompt);expect(sent.at(-1)).toBe(prompt)
+  bridge.fromAgent(JSON.stringify({id:51,result:{stopReason:'end_turn'}}))
+ }
+ for(const agent of ['claude','custom']){
+  const {bridge,sent}=start(agent,agy)
+  bridge.fromClient(call('session/load',{sessionId:'s',mcpServers:[]},50))
+  expect(JSON.parse(sent.at(-1)!).params).toEqual({sessionId:'s',mcpServers:[]})
+  const prompt=call('session/prompt',{sessionId:'s',prompt:[{type:'text',text:'Hi'}]},51)
+  bridge.fromClient(prompt);expect(sent.at(-1)).toBe(prompt)
+  bridge.fromAgent(JSON.stringify({id:51,result:{stopReason:'end_turn'}}))
+ }
+ const {bridge,sent}=start('agy',agy)
+ for(const [method,id] of [['session/new',60],['session/fork',61]] as const){
+  bridge.fromClient(call(method,{sessionId:'s',mcpServers:[]},id))
+  expect(JSON.parse(sent.at(-1)!).params._meta.antigravity.systemPrompt.append).toContain(hint)
+  const prompt=call('session/prompt',{sessionId:'s',prompt:[{type:'text',text:'Hi'}]},id+10)
+  bridge.fromClient(prompt);expect(sent.at(-1)).toBe(prompt)
+  bridge.fromAgent(JSON.stringify({id:id+10,result:{stopReason:'end_turn'}}))
+ }
 })
 
 test('rejected optional append retries with MCP fallback instead of disabling the bridge',()=>{
