@@ -1,5 +1,6 @@
 local pending_wakes = {}
 local queued_wakes = {}
+local failed_wakes = {}
 local inflight_until = {}
 local recheck_pending = {}
 local validating = {}
@@ -1745,6 +1746,7 @@ local function wake_matches(item, binding)
 	if binding then
 		return binding.windowKey == window_key and not binding.readOnly
 			and item.coordinatorId == binding.id and item.generation == binding.generation
+			and (item.pane == nil or binding.pane == nil or pane_key(item.pane) == pane_key(binding.pane))
 	end
 	return item.coordinatorId == nil and item.generation == nil
 end
@@ -1788,13 +1790,60 @@ local function wake_agent(pane, cx)
 	for _, agent in ipairs(cx.agents:list()) do
 		if pane_key(agent.pane) == pane then
 			if not pane_alive(agent) or not pane_alive(cx.session:pane(agent.pane)) then return nil, "exited" end
-			if not agent.delivery_error then return agent.pane, agent.state or agent.status end
-			return
+			local state = agent.state or agent.status
+			return agent.pane, state, agent.delivery_error, agent
 		end
 	end
 end
-local function observe_queued(pane, state, finished)
+local function agent_identity(agent)
+	if not agent then return nil end
+	local pid = agent.pid
+	if type(pid) == "number" then pid = tostring(pid)
+	elseif type(pid) ~= "string" or pid == "" then pid = nil end
+	return {pane = pane_key(agent.pane), session_file = text_value(agent.omp_session_file), command = text_value(agent.command), pid = pid}
+end
+local function same_identity(a, b)
+	if not a or not b or a.pane ~= b.pane then return false end
+	for _, field in ipairs({"session_file", "command", "pid"}) do
+		if a[field] ~= nil or b[field] ~= nil then
+			if a[field] ~= b[field] then return false end
+		end
+	end
+	return true
+end
+local function identified(identity)
+	return identity ~= nil and (identity.session_file ~= nil or identity.command ~= nil or identity.pid ~= nil)
+end
+local function fail_queued(pane, queued)
+	if not queued then return end
+	queued_wakes[pane], inflight_until[pane] = nil, nil
+	local binding = queued.binding
+	local generation = binding and binding.generation
+	local meta = queued.meta or {}
+	for key in pairs(queued.keys or {}) do
+		sent_wakes[key] = nil
+		local info = meta[key]
+		local item_generation = generation
+		if info and info.generation ~= nil then item_generation = info.generation end
+		failed_wakes[key] = {
+			binding = binding, generation = item_generation, pane = pane, identity = queued.identity,
+			id = info and info.id, coordinatorId = info and info.coordinatorId,
+		}
+	end
+	for _, item in ipairs(pending_wakes[pane] or {}) do
+		local key = wake_key(item)
+		local failed = queued.keys and queued.keys[key] and failed_wakes[key]
+		if failed then
+			failed.id, failed.coordinatorId, failed.generation = item.id, item.coordinatorId, item.generation
+		end
+	end
+end
+local function observe_queued(pane, state, finished, delivery_error, agent)
 	local queued = queued_wakes[pane]
+	if delivery_error then
+		fail_queued(pane, queued)
+		return
+	end
 	if not queued then return end
 	if state == "exited" or not same_binding(queued.binding, bindings[pane]) then
 		queued_wakes[pane], inflight_until[pane] = nil, nil
@@ -1809,6 +1858,10 @@ local function observe_queued(pane, state, finished)
 			return
 		end
 	end
+	if not same_identity(queued.identity, agent_identity(agent)) then
+		fail_queued(pane, queued)
+		return
+	end
 	queued_wakes[pane] = nil
 	for _, item in ipairs(pending_wakes[pane] or {}) do
 		local key = wake_key(item)
@@ -1818,79 +1871,158 @@ local function observe_queued(pane, state, finished)
 		end
 	end
 end
-local function wake_ready(pane, state)
-	return state == "idle" and not queued_wakes[pane] and tern.now() >= (inflight_until[pane] or 0)
+local function failed_retryable(pane, item, binding, state, delivery_error, agent)
+	local key = wake_key(item)
+	local failed = failed_wakes[key]
+	if not failed then return true end
+	if item.generation ~= failed.generation then
+		failed_wakes[key] = nil
+		return true
+	end
+	if delivery_error or state ~= "idle" or queued_wakes[pane] then return false end
+	if failed.pane ~= pane then return false end
+	if failed.binding or binding then
+		if not same_binding(failed.binding, binding) then return false end
+	elseif not identified(failed.identity) then
+		return false
+	end
+	return same_identity(failed.identity, agent_identity(agent))
+end
+local function wake_ready(pane, state, delivery_error, binding)
+	if tern.now() < (inflight_until[pane] or 0) or queued_wakes[pane] then return false end
+	if state == "idle" then return true end
+	return state == "waiting_input" and delivery_error ~= nil and binding ~= nil
 end
 local function submit_wake(cx, pane, text)
-	local agent, live = wake_agent(pane, cx)
-	if not wake_ready(pane, live) then return end
+	local agent, live, delivery_error, row = wake_agent(pane, cx)
+	if not wake_ready(pane, live, delivery_error, bindings[pane]) then return end
+	local identity = agent_identity(row)
 	inflight_until[pane] = tern.now() + 1000
 	if type(cx.agents.try_ask) == "function" then
 		local result = cx.agents:try_ask(agent, text)
-		return type(result) == "table" and result.status
+		return type(result) == "table" and result.status, identity
 	end
 	-- Older Tern returns no value on success and exposes pending prompts as working.
 	local result = cx.agents:ask(agent, text)
 	if result == nil then
 		local _, after = wake_agent(pane, cx)
-		return after == "working" and "accepted" or "legacy"
+		return after == "working" and "accepted" or "legacy", identity
 	end
-	return result == true and "accepted"
+	return result == true and "accepted", identity
+end
+local function needs_recheck(pane)
+	if queued_wakes[pane] then return true end
+	for _, item in ipairs(pending_wakes[pane] or {}) do
+		if not failed_wakes[wake_key(item)] then return true end
+	end
+	return false
 end
 local function try_flush(pane, cx)
 	local q = pending_wakes[pane]
 	if stopped or not stream_ready or not cx or not q or validating[pane] then return end
 	local binding = bindings[pane]
-	local _, state = wake_agent(pane, cx)
-	observe_queued(pane, state)
-	local batch, ready, waiting = {}, wake_ready(pane, state), false
+	local _, state, delivery_error, row = wake_agent(pane, cx)
+	observe_queued(pane, state, nil, delivery_error, row)
+	local ready = wake_ready(pane, state, delivery_error, binding)
+	local batch, waiting, fresh_waiting, retry_waiting = {}, false, false, false
 	for _, item in ipairs(q) do
 		if wake_matches(item, binding) then
 			local key = wake_key(item)
 			item.sent = item.sent or sent_wakes[key] or acknowledged_wakes[key]
-			if item.sent or ready then batch[item] = true else waiting = true end
+			local failed = failed_wakes[key] ~= nil
+			local allowed
+			if item.sent then allowed = true
+			elseif failed then
+				local retryable = failed_retryable(pane, item, binding, state, delivery_error, row)
+				allowed = ready and retryable
+				if retryable and not allowed then retry_waiting = true end
+			else allowed = ready end
+			if allowed then batch[item] = true
+			else
+				waiting = true
+				if not failed then fresh_waiting = true end
+			end
 		end
 	end
 	if not next(batch) then
-		if waiting then schedule_recheck(pane, 1500) end
+		if waiting and state ~= "exited" then
+			if delivery_error then
+				if fresh_waiting and (state == "idle" or (state == "waiting_input" and binding ~= nil)) then schedule_recheck(pane, 1500) end
+			elseif state == "idle" and retry_waiting then
+				schedule_recheck(pane, 1500)
+			elseif state ~= "waiting_input" and needs_recheck(pane) then
+				schedule_recheck(pane, 1500)
+			end
+		end
 		return
 	end
 	local b = read_broker()
 	if not b then schedule_recheck(pane, 1500); return end
 	validating[pane] = batch
+	local blocked = delivery_error ~= nil
 	local function finish(discard)
 		if validating[pane] ~= batch then return end
 		validating[pane] = nil
 		if discard then prune_wakes(pane, function(item) return batch[item] end) end
-		if pending_wakes[pane] then schedule_recheck(pane, 1500) end
+		if pending_wakes[pane] and not blocked and needs_recheck(pane) then schedule_recheck(pane, 1500) end
 	end
 	local function deliver(next_cx)
 		if validating[pane] ~= batch then return end
 		if stopped or not stream_ready or not next_cx or not same_binding(binding, bindings[pane]) then finish(false); return end
+		local current_binding = bindings[pane]
+		local _, live_state, live_error, live_row = wake_agent(pane, next_cx)
+		observe_queued(pane, live_state, nil, live_error, live_row)
+		local live_ready = wake_ready(pane, live_state, live_error, current_binding)
 		local texts = {}
 		for _, item in ipairs(pending_wakes[pane] or {}) do
-			if batch[item] and not item.sent then table.insert(texts, item.text) end
-		end
-		local submitted
-		if #texts > 0 then
-			local ok, result = pcall(submit_wake, next_cx, pane, table.concat(texts, "\n\n---\n\n"))
-			if ok then submitted = result end
-		end
-		local ids, keys = {}, {}
-		for _, item in ipairs(pending_wakes[pane] or {}) do
 			if batch[item] then
-				if item.sent or submitted == "accepted" then
-					table.insert(ids, item.id)
-					item.sent = true
-					sent_wakes[wake_key(item)] = true
-				else
-					batch[item] = nil
-					keys[wake_key(item)] = true
+				local key = wake_key(item)
+				item.sent = item.sent or sent_wakes[key] or acknowledged_wakes[key]
+				if not item.sent then
+					local allowed
+					if failed_wakes[key] then
+						allowed = live_ready and failed_retryable(pane, item, current_binding, live_state, live_error, live_row)
+					else
+						allowed = live_ready
+					end
+					if allowed and wake_matches(item, current_binding) then
+						table.insert(texts, item.text)
+					else
+						batch[item] = nil
+					end
 				end
 			end
 		end
-		if submitted == "queued" or submitted == "legacy" then
-			queued_wakes[pane] = {binding = binding, keys = keys, legacy_until = submitted == "legacy" and tern.now() + 3000 or nil}
+		local submitted, submitted_identity
+		if #texts > 0 then
+			local ok, status, identity = pcall(submit_wake, next_cx, pane, table.concat(texts, "\n\n---\n\n"))
+			if ok then submitted, submitted_identity = status, identity end
+		end
+		if submitted == "accepted" or submitted == "queued" or submitted == "legacy" then blocked = false end
+		local ids, keys, meta = {}, {}, {}
+		for _, item in ipairs(pending_wakes[pane] or {}) do
+			if batch[item] then
+				local key = wake_key(item)
+				if item.sent or submitted == "accepted" then
+					table.insert(ids, item.id)
+					item.sent = true
+					sent_wakes[key] = true
+					failed_wakes[key] = nil
+				else
+					if submitted == "queued" or submitted == "legacy" then
+						keys[key] = true
+						meta[key] = {id = item.id, coordinatorId = item.coordinatorId, generation = item.generation}
+						failed_wakes[key] = nil
+					end
+					batch[item] = nil
+				end
+			end
+		end
+		if (submitted == "queued" or submitted == "legacy") and next(keys) then
+			queued_wakes[pane] = {
+				binding = binding, keys = keys, meta = meta, identity = submitted_identity,
+				legacy_until = submitted == "legacy" and tern.now() + 3000 or nil,
+			}
 		end
 		if #ids == 0 then finish(false); return end
 		post_event("wake_delivered", {
@@ -1949,6 +2081,8 @@ local function queue_wake(wake)
 		if item.id == wake.id and item.coordinatorId == wake.coordinatorId and item.generation == wake.generation then return end
 	end
 	local key = wake_key(wake)
+	local failed = failed_wakes[key]
+	if failed and wake.generation ~= failed.generation then failed_wakes[key] = nil end
 	wake.sent = sent_wakes[key] or acknowledged_wakes[key]
 	if wake.sent then sent_wakes[key] = wake.sent end
 	table.insert(q, wake)
@@ -1956,10 +2090,18 @@ local function queue_wake(wake)
 	schedule_recheck(pane, 0)
 end
 local function cancel_wake(wake)
-	prune_wakes(pane_key(wake.pane), function(item)
+	local pane = pane_key(wake.pane)
+	prune_wakes(pane, function(item)
 		return item.id == wake.id and (wake.generation == nil or item.generation == wake.generation)
 			and (wake.coordinatorId == nil or item.coordinatorId == wake.coordinatorId)
 	end)
+	for key, failed in pairs(failed_wakes) do
+		if failed.pane == pane and (failed.id == nil or failed.id == wake.id)
+			and (wake.generation == nil or failed.generation == nil or failed.generation == wake.generation)
+			and (wake.coordinatorId == nil or failed.coordinatorId == wake.coordinatorId) then
+			failed_wakes[key] = nil
+		end
+	end
 end
 local seen_workers = nil
 local function remove_worker_notice(cx, worker)
@@ -2454,6 +2596,13 @@ local function update_snapshot(x, cx)
 		end)
 		if pending_wakes[pane] then schedule_recheck(pane, 0) end
 	end
+	for key, failed in pairs(failed_wakes) do
+		local kept = false
+		for _, item in ipairs(pending_wakes[failed.pane] or {}) do
+			if wake_key(item) == key then kept = true; break end
+		end
+		if not kept then failed_wakes[key] = nil end
+	end
 	local lookup = agent_lookup(cx)
 	set_widget(x, cx, lookup)
 	sync_chat_pins(cx)
@@ -2698,13 +2847,17 @@ tern.on("agent_state", function(ev, cx)
 	local pane = pane_key(ev.pane)
 	local state = ev.new or ev.state
 	if state ~= "idle" then inflight_until[pane] = nil end
+	local delivery_error
 	if state == "exited" then
 		observe_queued(pane, "exited")
-	elseif queued_wakes[pane] and (state == "idle" or queued_wakes[pane].legacy_until and state == "working") then
-		local _, live = wake_agent(pane, cx)
-		observe_queued(pane, live)
+	else
+		local _, live, err, row = wake_agent(pane, cx)
+		delivery_error = err
+		if queued_wakes[pane] and (state == "idle" or state == "waiting_input" or queued_wakes[pane].legacy_until and state == "working") then
+			observe_queued(pane, live, false, err, row)
+		end
 	end
-	if pending_wakes[pane] and (state == "idle" or state == "working") then schedule_recheck(pane, 0) end
+	if pending_wakes[pane] and (state == "idle" or state == "working" or (state == "waiting_input" and delivery_error and needs_recheck(pane))) then schedule_recheck(pane, 0) end
 	sync_event_pane(ev, cx)
 	post_event("agent_state", ev)
 end)
@@ -2714,9 +2867,9 @@ tern.on("agent_finished", function(ev, cx)
 		if ev.result == "exited" or ev.result == "closed" then
 			observe_queued(pane, "exited")
 		elseif ev.result == "done" or ev.result == "failed" then
-			local _, live = wake_agent(pane, cx)
-			observe_queued(pane, live, true)
-			schedule_recheck(pane, 0)
+			local _, live, delivery_error, row = wake_agent(pane, cx)
+			observe_queued(pane, live, true, delivery_error, row)
+			if not delivery_error then schedule_recheck(pane, 0) end
 		end
 	end
 	post_event("agent_finished", ev)
@@ -2738,6 +2891,9 @@ tern.on("pane_closed", function(ev, cx)
 		if pane_key(block) == pane then widget_browsers[owner] = nil end
 	end
 	pending_wakes[pane], queued_wakes[pane], validating[pane], inflight_until[pane] = nil, nil, nil, nil
+	for key, failed in pairs(failed_wakes) do
+		if failed.pane == pane then failed_wakes[key] = nil end
+	end
 	if recheck_pending[pane] then
 		recheck_pending[pane].timer:cancel()
 		recheck_pending[pane] = nil

@@ -152,7 +152,7 @@ end
 const wakeHarness=paneHarness+`
 local now, calls, acknowledgements, ack_status, ack_ok = 0, {}, {}, 200, true
 local ack_ids
-local agent = {pane = 1, state = "idle", alive = true}
+local agent = {pane = 1, state = "idle", alive = true, omp_session_file = "session-a"}
 agents = {agent}
 tern.now = function() return now end
 tern.timer = function(delay, callback) return {cancel = noop, run = callback} end
@@ -524,7 +524,7 @@ cx.agents.ask = function(_, pane, text)
 	table.insert(calls, text)
 	if #calls == 1 then error("pending prompt") end
 	if #calls == 2 then return false end
-	if #calls == 4 then agent.state = "working" end
+	if #calls >= 4 then agent.state = "working" end
 end
 enqueue("a")
 tick(0)
@@ -543,10 +543,12 @@ agent.delivery_error = nil
 change("working")
 change("idle")
 tick(0)
-assert(#calls == 3 and acknowledgements[1] == "a")
+assert(#calls == 4 and calls[4] == "Wake a" and acknowledgements[1] == "a")
+change("idle")
+now += 1000
 enqueue("b")
 tick(0)
-assert(#calls == 4 and acknowledgements[2] == "b")
+assert(#calls == 5 and calls[5] == "Wake b" and acknowledgements[2] == "b")
 `))
 
 test('legacy grace cannot acknowledge an unconfirmed prompt after pane close',()=>run(wakeHarness+`
@@ -621,6 +623,172 @@ tick(0)
 handle({type = "status_snapshot", bindings = {peer}}, cx)
 validated()
 assert(#calls == 0 and not pending_wakes["1"])
+`))
+
+test('a rejected queued prompt clears local queue and inflight without ACK and keeps the broker wake pending',()=>run(wakeHarness+`
+cx.agents.try_ask = function(_, pane, text)
+	table.insert(calls, text)
+	agent.state = "working"
+	return {status = "queued"}
+end
+enqueue("a")
+tick(0)
+assert(#calls == 1 and queued_wakes["1"] and inflight_until["1"])
+agent.delivery_error = "queued prompt chat gone"
+change("waiting_input")
+assert(not queued_wakes["1"] and not inflight_until["1"])
+assert(#acknowledgements == 0 and not next(sent_wakes))
+assert(#pending_wakes["1"] == 1 and pending_wakes["1"][1].id == "a")
+events.agent_finished({pane = 1, result = "failed"}, cx)
+assert(#acknowledgements == 0 and not next(sent_wakes))
+agent.state = "idle"
+change("idle")
+tick(0)
+assert(#calls == 1 and #acknowledgements == 0 and not next(sent_wakes))
+assert(#pending_wakes["1"] == 1 and pending_wakes["1"][1].id == "a")
+replay(wake("a"))
+tick(0)
+assert(#calls == 1 and #acknowledgements == 0 and not queued_wakes["1"])
+`))
+
+test('a failed queued wake is not retried into a replacement chat without a fresh binding',()=>run(wakeHarness+`
+cx.agents.try_ask = function(_, pane, text)
+	table.insert(calls, text)
+	if #calls == 1 then agent.state = "working"; return {status = "queued"} end
+	agent.delivery_error, agent.state = nil, "working"
+	return {status = "accepted"}
+end
+enqueue("a")
+tick(0)
+agent.delivery_error = "queued prompt chat gone"
+change("waiting_input")
+assert(not queued_wakes["1"] and #acknowledgements == 0 and pending_wakes["1"])
+handle({type = "status_snapshot", bindings = {peer}}, cx)
+assert(not pending_wakes["1"] and #calls == 1 and #acknowledgements == 0)
+local replacement = table.clone(me)
+replacement.generation = 8
+local a = wake("a")
+a.generation = 8
+agent.delivery_error, agent.state = nil, "idle"
+handle({type = "snapshot", bindings = {replacement}, wakes = {a}}, cx)
+tick(0)
+assert(#calls == 2 and calls[2] == "Wake a" and acknowledgements[1] == "a" and not pending_wakes["1"])
+`))
+
+test('a fresh ask clears stale delivery error while the failed wake waits for verified retry',()=>run(wakeHarness+`
+local validate
+local fetch = tern.fetch
+tern.fetch = function(path, options, callback)
+	if path == "/api/coordinators/validate" then validate = callback else fetch(path, options, callback) end
+end
+cx.agents.try_ask = function(_, pane, text)
+	table.insert(calls, text)
+	if #calls == 1 then agent.state = "working"; return {status = "queued"} end
+	if #calls == 2 then
+		agent.delivery_error, agent.state = nil, "working"
+		return {status = "accepted"}
+	end
+	agent.state = "idle"
+	return {status = "accepted"}
+end
+enqueue("a")
+tick(0)
+validate({status = 200, body = {ok = true}}, cx)
+assert(#calls == 1 and queued_wakes["1"] and #acknowledgements == 0)
+agent.delivery_error = "queued prompt chat gone"
+change("waiting_input")
+assert(not queued_wakes["1"] and #acknowledgements == 0 and pending_wakes["1"][1].id == "a")
+enqueue("b")
+tick(0)
+assert(#calls == 1)
+validate({status = 200, body = {ok = true}}, cx)
+assert(#calls == 2 and calls[2] == "Wake b" and acknowledgements[1] == "b")
+assert(#pending_wakes["1"] == 1 and pending_wakes["1"][1].id == "a" and not queued_wakes["1"])
+agent.state = "idle"
+change("idle")
+tick(0)
+assert(#calls == 2)
+tick(1500)
+validate({status = 200, body = {ok = true}}, cx)
+assert(#calls == 3 and calls[3] == "Wake a" and acknowledgements[2] == "a" and not pending_wakes["1"])
+`))
+
+test('a failed queued wake does not retry after session_file changes before delivery_error',()=>run(wakeHarness+`
+cx.agents.try_ask = function(_, pane, text)
+	table.insert(calls, text)
+	if #calls == 1 then agent.state = "working"; return {status = "queued"} end
+	agent.state = "idle"
+	return {status = "accepted"}
+end
+enqueue("a")
+tick(0)
+assert(#calls == 1 and queued_wakes["1"] and #acknowledgements == 0)
+agent.omp_session_file = "session-b"
+agent.delivery_error = "queued prompt chat gone"
+change("waiting_input")
+assert(not queued_wakes["1"] and #acknowledgements == 0 and pending_wakes["1"][1].id == "a")
+agent.delivery_error, agent.state = nil, "idle"
+change("idle")
+tick(0)
+assert(not recheck_pending["1"])
+change("idle")
+tick(0)
+assert(not recheck_pending["1"] and #calls == 1 and #acknowledgements == 0 and not next(sent_wakes))
+assert(#pending_wakes["1"] == 1 and pending_wakes["1"][1].id == "a")
+`))
+
+test('a failed wake retry does not deliver after session_file changes during broker validation',()=>run(wakeHarness+`
+local validate
+local harnessFetch = tern.fetch
+tern.fetch = function(path, options, callback)
+	if path == "/api/coordinators/validate" then validate = callback else harnessFetch(path, options, callback) end
+end
+cx.agents.try_ask = function(_, pane, text)
+	table.insert(calls, text)
+	if #calls == 1 then agent.state = "working"; return {status = "queued"} end
+	agent.state = "idle"
+	return {status = "accepted"}
+end
+enqueue("a")
+tick(0)
+validate({status = 200, body = {ok = true}}, cx)
+assert(#calls == 1 and queued_wakes["1"] and #acknowledgements == 0)
+agent.delivery_error = "queued prompt chat gone"
+change("waiting_input")
+assert(not queued_wakes["1"] and #acknowledgements == 0 and pending_wakes["1"][1].id == "a")
+agent.delivery_error, agent.state = nil, "idle"
+change("idle")
+tick(0)
+assert(#calls == 1 and validating["1"])
+agent.omp_session_file = "session-b"
+validate({status = 200, body = {ok = true}}, cx)
+assert(#calls == 1 and #acknowledgements == 0 and not next(sent_wakes))
+assert(#pending_wakes["1"] == 1 and pending_wakes["1"][1].id == "a")
+change("idle")
+tick(0)
+assert(not recheck_pending["1"])
+change("idle")
+tick(0)
+assert(not recheck_pending["1"] and #calls == 1 and #acknowledgements == 0 and not next(sent_wakes))
+assert(#pending_wakes["1"] == 1 and pending_wakes["1"][1].id == "a")
+`))
+
+test('normal queued wake still waits through working and acknowledges once on idle',()=>run(wakeHarness+`
+cx.agents.try_ask = function(_, pane, text)
+	table.insert(calls, text)
+	agent.state = "working"
+	return {status = "queued"}
+end
+enqueue("a")
+tick(0)
+assert(#calls == 1 and queued_wakes["1"] and #acknowledgements == 0 and not next(sent_wakes))
+change("working")
+tick(0)
+tick(1500)
+assert(#calls == 1 and #acknowledgements == 0)
+change("idle")
+tick(0)
+assert(#calls == 1 and acknowledgements[1] == "a" and not queued_wakes["1"] and not pending_wakes["1"])
 `))
 
 const noticeHarness=paneHarness+`
