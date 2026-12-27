@@ -1,6 +1,6 @@
 import {expect,test} from 'bun:test'
 import {acpToolIdentity,toolDetailQuery,formatWorkerToolRow,mcpCall,normalizeToolHead,normalizeToolProps,summarizeShellCommand,unwrapShellCommand} from '../src/tool-display'
-import {apc,TspProxy,workerChatBlocks} from '../src/tsp-proxy'
+import {apc,TspProxy,workerChatBlocks,type TspEvents} from '../src/tsp-proxy'
 import type {ToolEvent,TrayWorkerSnapshot,WorkerView} from '../src/types'
 
 function frames(sf='acp',workers:TrayWorkerSnapshot[]=[]){
@@ -14,6 +14,73 @@ function frames(sf='acp',workers:TrayWorkerSnapshot[]=[]){
 }
 const add=(id:string,k:string,p:object,parent='main',c:any[]=[])=>['add',id,parent,null,{id,k,p,c}]
 const diff=(id:string,text:string)=>({id,k:'diff',p:{text}})
+type ProxyNode={id:string;k:string;p?:Record<string,unknown>;c?:ProxyNode[]}
+type ProxyOp=[string,string,unknown?,unknown?,ProxyNode?]
+type ProxyTreeEntry={parent:string;children:string[];props:Record<string,unknown>}
+const parseProxyOps=(frame:string|Uint8Array)=>{
+ const parsed:unknown=JSON.parse(Buffer.from(frame).toString().slice(8,-2))
+ const ops=parsed&&typeof parsed==='object'&&'ops' in parsed?parsed.ops:undefined
+ if(!Array.isArray(ops))throw new Error('Invalid TSP ops frame')
+ return ops as ProxyOp[]
+}
+function proxyView(sf='acp',options:{workers?:TrayWorkerSnapshot[];toolDetail?:TspEvents['toolDetail']}={}){
+ const injected:string[]=[]
+ const proxy=new TspProxy({workers:()=>options.workers??[],action(){},toolDetail:options.toolDetail},frame=>{if(frame.startsWith('\x1b_tsp;f;'))injected.push(frame)})
+ proxy.output(Buffer.from(apc('o',{id:sf,mode:'inline',role:sf==='acp'?'acp':'omp.session'})))
+ const nodes=new Map<string,ProxyTreeEntry>()
+ const attach=(node:ProxyNode,parent:string)=>{
+  nodes.set(node.id,{parent,children:[],props:{...node.p}})
+  for(const child of node.c??[]){nodes.get(node.id)!.children.push(child.id);attach(child,node.id)}
+ }
+ const apply=(ops:ProxyOp[])=>{
+  for(const [op,id,parent,before,node] of ops){
+   if(op==='add'&&node&&typeof parent==='string')attach(node,parent)
+   else if(op==='del'){
+    const remove=(key:string)=>{
+     for(const child of [...(nodes.get(key)?.children??[])])remove(child)
+     nodes.delete(key)
+    }
+    remove(id)
+   }else if(op==='set'&&nodes.has(id)&&parent&&typeof parent==='object')Object.assign(nodes.get(id)!.props,parent)
+   else if(op==='text'&&nodes.has(id)){
+    const props=nodes.get(id)!.props
+    props.text=parent==='append'?(typeof props.text==='string'?props.text:'')+String(before):before
+   }
+  }
+ }
+ const drain=()=>apply(injected.splice(0).flatMap(parseProxyOps))
+ let s=0
+ const send=(...ops:unknown[])=>{
+  const forwarded=parseProxyOps(proxy.output(Buffer.from(apc('f',{sf,s:++s,ops}))))
+  apply(forwarded)
+  drain()
+  return forwarded
+ }
+ const settle=async()=>{for(let i=0;i<5;i++)await Promise.resolve();drain()}
+ const toggle=(id:string,combined=true)=>{
+  const key=id.slice('orch.row.'.length)
+  const event=combined
+   ?{ev:'action',sf,id:id+'.head',act:'orch.row.toggle='+key}
+   :{ev:'action',sf,id:id+'.head',act:'orch.row.toggle',value:key}
+  proxy.input(Buffer.from('\x1b]877;tsp;e;'+JSON.stringify(event)+'\x1b\\'))
+  drain()
+ }
+ const props=(id:string)=>nodes.get(id)?.props
+ const text=(id:string)=>{
+  const value=props(id)?.text
+  return typeof value==='string'?value:undefined
+ }
+ return {proxy,injected,nodes,send,settle,toggle,props,text}
+}
+const readWorkerId='w_86b9ca05946a4645'
+const ternWorker=(tool:string,id:string,key:string,target:string,result:object,extra:Record<string,unknown>={})=>add(id,'tool',{
+ name:'mcp__tern-orchestration__'+tool,key,role:'omp.tool.mcp__tern-orchestration__'+tool,
+ title:'tern-orchestration/'+tool,status:'done',frame:'card',collapsible:true,target,targetKind:'text',collapsed:true,...extra,
+},'main',[{id:id+'.result',k:'json',p:{value:result}}])
+const ternRead=(extra:Record<string,unknown>={})=>ternWorker('read_worker','read','tool:call_read_worker',
+ 'view="summary", worker_id="'+readWorkerId+'"',{worker_id:readWorkerId,name:'Inspector',status:'done',summary:'Reviewed the change.'},extra)
+const ternList=(extra:Record<string,unknown>={})=>ternWorker('list_agents','list','tool:call_list_agents','call_mcp_tool',
+ {available_agents:[{id:'codex',name:'Codex',ready:true},{id:'claude',name:'Claude',ready:true},{id:'agy',name:'Antigravity',ready:false}],sessions:[{id:'c_2',name:'Other'}]},extra)
 
 test('access and icon inference use tool names, titles and target kinds conservatively',()=>{
  for(const [access,labels] of Object.entries({
@@ -93,6 +160,60 @@ test('all coordinator tools parse nested wrappers, native roles and direct argum
  expect(acpToolIdentity({title:'mcp__another__message_session'}).coordinator).toBeUndefined()
  expect(normalizeToolHead('tern-orchestration/annotate_chat','action=clear').title).toBe('Clear annotations')
  expect(acpToolIdentity({title:'tern-orchestration/message_session',target:'message="short…"',rawInput:{arguments:{message:'complete',to:'Peer'}}}).coordinator?.args.message).toBe('complete')
+})
+
+test('exact Tern server aliases keep coordinator identity across MCP forms without widening prefixes',()=>{
+ const args={worker_id:'w_1',view:'tools'}
+ const target=JSON.stringify(args)
+ for(const server of ['tern-orchestration_eb856b31','tern-orchestration_5e690d87']){
+  for(const source of [
+   {title:'mcp__'+server+'__read_worker',target},
+   {role:'omp.tool.mcp__'+server+'__read_worker',target},
+   {title:server+'/read_worker',target},
+   {title:'Called read_worker from '+server,target},
+   {title:server+': read_worker',target},
+   {title:'call_mcp_tool',target:'ServerName="'+server+'", ToolName="read_worker", Arguments='+target},
+   {title:'call_mcp_tool',target:JSON.stringify({ServerName:server,ToolName:'read_worker',Arguments:args})},
+   {title:'call_mcp_tool',rawInput:{ServerName:server,ToolName:'read_worker',Arguments:args}},
+  ]){
+   expect(acpToolIdentity(source)).toMatchObject({workerControl:true,delegate:false,coordinator:{tool:'read_worker',args}})
+   expect(normalizeToolProps(source)).toMatchObject({name:'mcp',title:'Read worker',target:'w_1 · tools',meta:['tern-orchestration']})
+  }
+  expect(acpToolIdentity({title:'mcp__'+server+'__delegate_task',target:JSON.stringify({name:'Review',task:'Test'})}))
+   .toMatchObject({delegate:true,workerControl:false,coordinator:{tool:'delegate_task'}})
+  expect(acpToolIdentity({title:server+'/list_agents',target:'call_mcp_tool'}))
+   .toMatchObject({delegate:false,workerControl:false,coordinator:{tool:'list_agents'}})
+  expect(normalizeToolHead(server+'/send_to_worker','worker_id=w_1','command')).toEqual({
+   name:'mcp',title:'Send to worker',meta:['tern-orchestration'],target:'w_1',targetKind:'text',
+  })
+  const identity=acpToolIdentity({title:'call_mcp_tool',target:'ServerName="'+server+'", ToolName="send_to_worker", Arguments={"worker_id":"w_1","task":"Check…"}'})
+  expect(identity.coordinator).toMatchObject({tool:'send_to_worker',args:{worker_id:'w_1',task:'Check…'}})
+  expect(toolDetailQuery({...identity.coordinator!,result:{dispatch_id:'d_1'}}))
+   .toEqual({tool:'send_to_worker',worker_id:'w_1',dispatch_id:'d_1',prefix:'Check'})
+  expect(acpToolIdentity({title:server+'/read_worker',target:'cat src/file.ts',targetKind:'command'}).coordinator).toBeUndefined()
+  expect(acpToolIdentity({title:server+'/read_worker',target:'src/file.ts',targetKind:'path'}).coordinator).toBeUndefined()
+  expect(acpToolIdentity({title:server+'/read_worker',target:'bun test'}).coordinator).toBeUndefined()
+ }
+ for(const server of [
+  'tern-orchestration_eb856b3','tern-orchestration_eb856b310','tern-orchestration_EB856B31',
+  'tern-orchestration_eb856b3g','tern-orchestration-eb856b31','tern-orchestration_eb856b31_extra',
+  'xtern-orchestration_eb856b31','tern-orchestration_','tern-orchestration_eb856b31x',
+ ]){
+  for(const source of [
+   {title:'mcp__'+server+'__read_worker',target},
+   {role:'omp.tool.mcp__'+server+'__read_worker',target},
+   {title:server+'/read_worker',target},
+   {title:'Called read_worker from '+server,target},
+   {title:server+': read_worker',target},
+   {title:'call_mcp_tool',target:'ServerName="'+server+'", ToolName="read_worker", Arguments='+target},
+  ]){
+   expect(acpToolIdentity(source).coordinator).toBeUndefined()
+  }
+  expect(normalizeToolProps({title:'call_mcp_tool',target:'ServerName="'+server+'", ToolName="read_worker", Arguments='+target}).meta).toBeUndefined()
+ }
+ expect(acpToolIdentity({title:'mcp__other__read_worker',target}).coordinator).toBeUndefined()
+ expect(acpToolIdentity({title:'other/read_worker',target}).coordinator).toBeUndefined()
+ expect(acpToolIdentity({title:'Calling read_worker from tern-orchestration_eb856b31',target}).coordinator).toBeUndefined()
 })
 
 test('Tern summary prefixes preserve Windows paths and decode line breaks and tabs outside paths',()=>{
@@ -627,4 +748,132 @@ test('omp worker edits and writes carry recorded changes and timing without ACP 
  expect(edit.c?.map(node=>node.p?.path)).toEqual([target,'b'])
  expect(edit.p?.badges).toBeUndefined()
  expect(write.p).toMatchObject({name:'write',target:'new.ts',access:'write',meta:['+1'],at:25,took:25})
+})
+
+test('Tern ACP read_worker and list_agents render custom rows without native detail queries',()=>{
+ const queries:unknown[]=[]
+ const view=proxyView('acp',{
+  workers:[{id:readWorkerId,agent:'codex',name:'Inspector',status:'running',task:'Check',elapsedMs:0,toolCount:0,filesModified:[],events:[]}],
+  toolDetail:async query=>{queries.push(query);return undefined},
+ })
+ const [readOp]=view.send(ternRead())
+ expect(readOp[4]?.p).toMatchObject({name:'mcp',title:'Read worker',target:'Inspector · summary',meta:['tern-orchestration']})
+ expect(view.props('read')?.hidden).toBe(true)
+ expect(view.props('orch.row.read')?.role).toBe('orch.row')
+ expect(view.text('orch.row.read.verb')).toBe('Read')
+ expect(view.text('orch.row.read.target')).toBe('Inspector')
+ expect(view.text('orch.row.read.meta')).toBe('· summary')
+ expect(view.text('orch.row.read.preview')).toBe('Reviewed the change.')
+ expect(view.text('orch.row.read.chev')).toBe('▸')
+ expect(view.props('orch.row.read.head')?.actions).toEqual({click:'orch.row.toggle=read'})
+ view.toggle('orch.row.read')
+ expect(view.props('orch.row.read')?.role).toBe('orch.row.open')
+ expect(view.text('orch.row.read.body')).toBe('Reviewed the change.')
+ expect(view.text('orch.row.read.preview')).toBeUndefined()
+ expect(view.text('orch.row.read.chev')).toBe('▾')
+ expect(view.props('orch.row.read.open')?.actions).toEqual({click:'tray.open='+readWorkerId})
+ view.toggle('orch.row.read',false)
+ expect(view.props('orch.row.read')?.role).toBe('orch.row')
+ expect(view.text('orch.row.read.body')).toBeUndefined()
+
+ const [listOp]=view.send(ternList())
+ expect(listOp[4]?.p).toMatchObject({name:'mcp',title:'List agents',meta:['tern-orchestration']})
+ expect(view.props('list')?.hidden).toBe(true)
+ expect(view.props('orch.row.list')?.role).toBe('orch.row')
+ expect(view.text('orch.row.list.verb')).toBe('List agents')
+ expect(view.text('orch.row.list.meta')).toBe('· 2 ready · 1 peer session')
+ expect(view.text('orch.row.list.chev')).toBe('▸')
+ expect(view.props('orch.row.list.head')?.actions).toEqual({click:'orch.row.toggle=list'})
+ view.toggle('orch.row.list',false)
+ expect(view.props('orch.row.list')?.role).toBe('orch.row.open')
+ expect(view.text('orch.row.list.agent.0')).toBe('Codex')
+ expect(view.text('orch.row.list.agent.1')).toBe('Claude')
+ expect(view.text('orch.row.list.peer.0')).toBe('Peer: Other')
+ view.toggle('orch.row.list')
+ expect(view.props('orch.row.list')?.role).toBe('orch.row')
+ expect(view.props('orch.row.list.agent.0')).toBeUndefined()
+ expect(queries).toEqual([])
+})
+
+test('Tern ACP partial identity patches hydrate custom rows while errors keep native rows',()=>{
+ const queries:unknown[]=[]
+ const view=proxyView('acp',{toolDetail:async query=>{queries.push(query);return undefined}})
+ view.send(add('read','tool',{
+  name:'mcp__tern-orchestration__read_worker',key:'tool:call_read_worker',role:'omp.tool.mcp__tern-orchestration__read_worker',
+  title:'tern-orchestration/read_worker',status:'running',frame:'inline',
+  target:'view="summary", worker_id="'+readWorkerId+'"',targetKind:'text',
+ }))
+ expect(view.props('read')?.hidden).toBe(true)
+ expect(view.props('orch.row.read')?.role).toBe('orch.row')
+ expect(view.text('orch.row.read.verb')).toBe('Read')
+ expect(view.text('orch.row.read.target')).toBe(readWorkerId)
+ expect(view.text('orch.row.read.chev')).toBeUndefined()
+ view.send(['add','read.result','read',null,{id:'read.result',k:'json',p:{value:{worker_id:readWorkerId,name:'Inspector',status:'done',summary:'Reviewed the change.'}}}])
+ view.send(['set','read',{status:'done',frame:'card',collapsible:true,collapsed:true}])
+ expect(view.text('orch.row.read.target')).toBe('Inspector')
+ expect(view.text('orch.row.read.preview')).toBe('Reviewed the change.')
+ expect(view.text('orch.row.read.chev')).toBe('▸')
+ view.toggle('orch.row.read')
+ expect(view.text('orch.row.read.body')).toBe('Reviewed the change.')
+
+ view.send(add('list','tool',{
+  name:'mcp__tern-orchestration__list_agents',key:'tool:call_list_agents',role:'omp.tool.mcp__tern-orchestration__list_agents',
+  title:'tern-orchestration/list_agents',status:'running',frame:'inline',target:'call_mcp_tool',targetKind:'text',
+ }))
+ expect(view.props('list')?.hidden).toBe(true)
+ expect(view.props('orch.row.list')?.role).toBe('orch.row')
+ expect(view.text('orch.row.list.verb')).toBe('List agents')
+ view.send(['add','list.result','list',null,{id:'list.result',k:'json',p:{value:{available_agents:[{id:'codex',name:'Codex',ready:true}],sessions:[{id:'c_2',name:'Other'}]}}}])
+ view.send(['set','list',{status:'done',frame:'card',collapsible:true,collapsed:true}])
+ expect(view.text('orch.row.list.meta')).toBe('· 1 ready · 1 peer session')
+ expect(view.text('orch.row.list.chev')).toBe('▸')
+ view.toggle('orch.row.list')
+ expect(view.text('orch.row.list.agent.0')).toBe('Codex')
+ expect(view.text('orch.row.list.peer.0')).toBe('Peer: Other')
+
+ const [failedOp]=view.send(add('failedRead','tool',{
+  name:'mcp__tern-orchestration__read_worker',key:'tool:call_failed_read',role:'omp.tool.mcp__tern-orchestration__read_worker',
+  title:'tern-orchestration/read_worker',status:'failed',tone:'error',frame:'card',
+  target:'view="summary", worker_id="'+readWorkerId+'"',targetKind:'text',
+ },'main',[{id:'failedRead.error',k:'text',p:{role:'omp.tool.error',text:'Error: denied'}}]))
+ expect(failedOp[4]?.p).toMatchObject({status:'failed',tone:'error',role:'omp.tool.mcp__tern-orchestration__read_worker'})
+ expect(view.props('failedRead')?.hidden).not.toBe(true)
+ expect(view.props('orch.row.failedRead')).toBeUndefined()
+ view.send(ternWorker('list_agents','failedList','tool:call_failed_list','call_mcp_tool',{ok:false,error:'denied'}))
+ expect(view.props('failedList')?.hidden).not.toBe(true)
+ expect(view.props('orch.row.failedList')).toBeUndefined()
+ expect(queries).toEqual([])
+})
+
+test('native omp concise tools still apply their key for detail queries and fallback rows',async()=>{
+ const queries:unknown[]=[]
+ const view=proxyView('omp',{toolDetail:async query=>{
+  queries.push(query)
+  if(query.tool==='omp'&&query.name==='read_worker'){
+   return {args:{worker_id:readWorkerId,view:'summary'},result:{worker_id:readWorkerId,view:'summary',summary:'Native summary.',total_chars:1200}}
+  }
+  return undefined
+ }})
+ const concise=(key:string,name:string,target:string)=>({
+  name,role:'omp.tool.'+name,key,title:name,target,targetKind:'text',status:'done',frame:'inline',collapsible:true,collapsed:true,
+ })
+ view.send(['add','main','omp',null,{id:'main',k:'col'}])
+ view.send(add('main.tool:read','tool',concise('tool:call_read','read_worker','Read worker summary')))
+ await view.settle()
+ expect(queries).toEqual([{tool:'omp',id:'tool:call_read',name:'read_worker'}])
+ expect(view.props('main.tool:read')?.hidden).toBe(true)
+ const readRow=[...view.nodes.keys()].find(id=>id.startsWith('orch.row.')&&view.text(id+'.verb')==='Read')
+ expect(readRow).toBe('orch.row.main%2Etool:read')
+ view.toggle(readRow!)
+ expect(view.text(readRow!+'.body')).toBe('Native summary.')
+
+ view.send(add('main.tool:list','tool',concise('tool:call_list','list_agents','List available agents')))
+ await view.settle()
+ expect(queries).toEqual([
+  {tool:'omp',id:'tool:call_read',name:'read_worker'},
+  {tool:'omp',id:'tool:call_list',name:'list_agents'},
+ ])
+ expect(view.props('main.tool:list')).toMatchObject({collapsible:true,collapsed:true})
+ expect(view.props('main.tool:list')?.hidden).not.toBe(true)
+ expect(view.props('orch.row.main%2Etool:list')).toBeUndefined()
 })

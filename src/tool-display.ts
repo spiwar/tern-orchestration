@@ -116,21 +116,24 @@ const toolTitles:Record<string,string>={
  handoff_session:'Hand off session',read_handoff:'Read handoff',reply_to_worker:'Reply to worker',answer_worker:'Answer worker',
  message_session:'Message session',annotate_chat:'Annotate chat',
 }
+const ternServerAlias=/^tern-orchestration_[0-9a-f]{8}$/
+function isTernServer(server:string){return server==='tern-orchestration'||ternServerAlias.test(server)}
+function canonicalServer(server:string){return isTernServer(server)?'tern-orchestration':server}
 export function mcpCall(title:string,props:Props={}){
  const called=/^Called ([\w.-]+) from ([\w.-]+)$/i.exec(title)
- if(called)return {server:called[2],tool:called[1]}
+ if(called)return {server:canonicalServer(called[2]),tool:called[1]}
  const prefixed=/^mcp__(.+?)__([\w.-]+)$/.exec(title)
- if(prefixed)return {server:prefixed[1],tool:prefixed[2]}
+ if(prefixed)return {server:canonicalServer(prefixed[1]),tool:prefixed[2]}
  const pair=/^([a-z0-9][a-z0-9_.-]*):\s+([\w.-]+)$/.exec(title)
- if(pair&&!icon(pair[1]))return {server:pair[1],tool:pair[2]}
+ if(pair&&!icon(pair[1]))return {server:canonicalServer(pair[1]),tool:pair[2]}
  const slash=/^([a-z0-9][\w.-]*)\/([\w-]+)$/i.exec(title)
  if(!slash||props.command||props.targetKind==='path')return
  if(props.name!=='mcp'&&!/[-_]/.test(slash[1]))return
  const target=typeof props.target==='string'?props.target.trim():''
  const args=/^(?:[\w.-]+\s*=|\{)/.test(target)
- if(props.targetKind==='command'&&!(args&&slash[1]==='tern-orchestration'&&coordinatorTools.has(slash[2])))return
+ if(props.targetKind==='command'&&!(args&&isTernServer(slash[1])&&coordinatorTools.has(slash[2])))return
  if(target&&!args&&(target===title||target.startsWith(title+' ')||accessFor(icon(props.name))==='execute'||shellWrapper(target)||shellHeading(target)))return
- return {server:slash[1],tool:slash[2]}
+ return {server:canonicalServer(slash[1]),tool:slash[2]}
 }
 function summaryText(value:string,key:string){
  return value.replace(/(?:(?<!\w)|(?<=\\[nt]))(?:[a-zA-Z]:\\|\\\\|\.{1,2}\\)[^\s"<>|]*|\\[nt"]/g,part=>{
@@ -200,11 +203,11 @@ function toolCall(props:Props):McpCall|undefined{
   return
  }
  const wrapper={...workerArgs(props.target),...workerArgs(props.rawInput)}
- if(wrapper?.ServerName!=='tern-orchestration'||typeof wrapper.ToolName!=='string')return
- return {server:wrapper.ServerName,tool:wrapper.ToolName,wrapper}
+ if(!isTernServer(wrapper?.ServerName)||typeof wrapper.ToolName!=='string')return
+ return {server:canonicalServer(wrapper.ServerName),tool:wrapper.ToolName,wrapper}
 }
 function isWorkerCall(call?:McpCall){
- return call?.server==='tern-orchestration'&&workerTools.has(call.tool)
+ return !!call&&isTernServer(call.server)&&workerTools.has(call.tool)
 }
 export type CoordinatorCall={tool:string;args:Props;result?:Props;settled?:boolean;failed?:boolean;nativeKey?:string;authoritative?:boolean}
 export type ToolDetailQuery=
@@ -266,9 +269,8 @@ function coordinatorArgs(call:McpCall,props:Props){
 }
 export function acpToolIdentity(props:Props){
  const call=toolCall(props)
- const nativeKey=typeof props.key==='string'&&props.key&&typeof props.role==='string'&&props.role.startsWith('omp.tool.')?props.key:undefined
- const coordinator=call?.server==='tern-orchestration'&&coordinatorTools.has(call.tool)
-  ?{tool:call.tool,args:coordinatorArgs(call,props),...(nativeKey?{nativeKey}:{})}:undefined
+ const coordinator:CoordinatorCall|undefined=call&&isTernServer(call.server)&&coordinatorTools.has(call.tool)
+  ?{tool:call.tool,args:coordinatorArgs(call,props)}:undefined
  return {delegate:coordinator?.tool==='delegate_task',workerControl:isWorkerCall(call),coordinator}
 }
 function coordinatorHeading(tool:string,args:Props,result?:Props){
@@ -390,7 +392,7 @@ export function normalizeToolProps(source:Props,counts:Counts={added:0,removed:0
  const call=toolCall(props)
  if(typeof props.description==='string'&&props.description.trim())props.intent??=props.description
  let meta=Array.isArray(props.meta)?props.meta:undefined
- const coordinator=call?.server==='tern-orchestration'&&coordinatorTools.has(call.tool)
+ const coordinator=call&&isTernServer(call.server)&&coordinatorTools.has(call.tool)
  if(call&&(!call.wrapper||coordinator)){
   props.title=Object.hasOwn(toolTitles,call.tool)?toolTitles[call.tool]:call.tool
   props.name='mcp'
