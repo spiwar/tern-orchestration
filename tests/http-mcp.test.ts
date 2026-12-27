@@ -204,7 +204,8 @@ test('worker and coordinator MCP tools are scoped to the authenticated role and 
   expect(await send(rpc('ping'))).toEqual({})
   const tools=(await send(rpc('tools/list'))).tools.map((tool:any)=>tool.name)
   if(headers===coord){
-   expect(tools).toHaveLength(12)
+   expect(tools).toHaveLength(11)
+   expect(tools).not.toContain('answer_worker')
    expect(tools).toContain('list_agents')
    expect(data(await send(call('list_agents')))).toHaveProperty('workers')
    expect((await send(call('report_done'))).isError).toBe(true)
@@ -275,7 +276,7 @@ test.each(['legacy','stale'])('tab relay serves MCP via REST for a %s broker adv
   expect(ack.status).toBe(202)
   expect(await ack.text()).toBe('')
   expect(await send(rpc('ping'))).toEqual({})
-  expect((await send(rpc('tools/list'))).tools).toHaveLength(12)
+  expect((await send(rpc('tools/list'))).tools).toHaveLength(11)
   const bad=await post(url,auth,'{')
   expect(bad.status).toBe(400)
   expect(await bad.json()).toMatchObject({error:{code:-32700}})

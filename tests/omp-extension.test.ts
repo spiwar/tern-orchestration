@@ -215,7 +215,7 @@ test('native tools, receipts, wake acknowledgement, and widget work with a live 
  const {broker,dir}=await setup()
  env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'native-pane',TERN_WINDOW_PANE:'unused-pane',TERN_WINDOW_KEY:'native-window',TERN_ORCH_TSP_WRAPPED:undefined})
  const mock=mockPi(dir)
- expect(mock.tools.size).toBe(12)
+ expect(mock.tools.size).toBe(11)
  for(const tool of mock.tools.values()){
   expect(tool.renderCall).toBeFunction()
   expect(tool.renderResult).toBeFunction()
@@ -319,7 +319,7 @@ test('send_to_worker distinguishes the requested mode from the actual delivery',
 })
 
 for(const [tool,call,result] of [
- ['reply_to_worker','Reply to','Replied to'],['answer_worker','Answer','Answered'],
+ ['reply_to_worker','Reply to','Replied to'],
 ])test(`${tool} resolves question wakes without exposing question IDs`,async()=>{
  const {broker,mock,worker_id,dispatch_id}=await workerTools()
  const reply=mock.tools.get(tool)
@@ -388,7 +388,7 @@ for(const wrapped of [false,true])test((wrapped?'wrapped':'native')+' coordinato
   {
    name:'handoff_session',label:'Hand off',args:{agent:'codex',model,placement:'split',brief:'Continue\nreview'},
    details:{handoff_id:'h_abc',agent:'codex',model,placement:'split',turns_included:7,total_turns:12,workers_transferred:['w_a','w_b']},
-   call:'Hand off ⇄ GPT-6.3 Astra · split · Continue review',result:'Hand off ⇄ GPT-6.3 Astra · 7 turns · 2 workers · split',
+   call:'Hand off GPT-6.3 Astra · split · Continue review',result:'Hand off GPT-6.3 Astra · 7 turns · 2 workers · split',
   },
   {
    name:'read_handoff',label:'Read handoff',args:{handoff_id:'h_abc',offset:120},
@@ -478,9 +478,9 @@ test('compact coordinator previews handle defaults and avoid showing IDs, instru
  expect(call('message_session',{reply_to:'msg_abc',message:'Ready'})).toBe('Replied to peer · Ready')
  expect(result('message_session',{to:{name:'Project'},hop:1,max_hops:6})).toBe('Sent to Project · queued')
  expect(result('message_session',{reply_to:'msg_abc',to:{name:'Notes',model:'anthropic/claude-opus-5-5-medium'}})).toBe('Replied to Notes · Claude Opus 5.5 · queued')
- expect(call('handoff_session',{agent:'omp',next_step:'Test'})).toBe('Hand off ⇄ omp · tab · Test')
- expect(result('handoff_session',{target_agent:'omp',total_turns:1,workers_transferred:[]})).toBe('Hand off ⇄ omp · 1 turn · tab')
- expect(result('handoff_session',{agent:'codex',turns_included:0,workers_transferred:['w_abc']})).toBe('Hand off ⇄ codex · 0 turns · 1 worker · tab')
+ expect(call('handoff_session',{agent:'omp',next_step:'Test'})).toBe('Hand off omp · tab · Test')
+ expect(result('handoff_session',{target_agent:'omp',total_turns:1,workers_transferred:[]})).toBe('Hand off omp · 1 turn · tab')
+ expect(result('handoff_session',{agent:'codex',turns_included:0,workers_transferred:['w_abc']})).toBe('Hand off codex · 0 turns · 1 worker · tab')
  expect(call('read_handoff',{handoff_id:'h_a',offset:0})).toBe('Read handoff h_a')
  expect(result('read_handoff',{handoff_id:'h_a',total_chars:0})).toBe('Read handoff h_a · 0 chars')
  expect(call('list_agents',{})).toBe('List agents')
@@ -560,7 +560,7 @@ test('wrapped omp sends direct wakes and exposes worker controls without a widge
  await eventually(()=>broker.ompSubs.get('pane')?.size||undefined)
  const delegated=await mock.call('delegate_task',{task:'Review',model:'test-model'})
  const {worker_id,dispatch_id}=delegated.details
- expect(mock.tools.size).toBe(12)
+ expect(mock.tools.size).toBe(11)
  expect(mock.tools.get('delegate_task').renderResult(delegated).render(100)).toEqual([`delegate_task worker_id=${worker_id}`])
  broker.reportDone(worker_id,dispatch_id,{outcome:'done',subject:'Reviewed',summary:'Review complete'})
  const {message,options}=await eventually(()=>mock.messages[0])
@@ -1018,7 +1018,6 @@ test('wrapped omp filters every coordinator detail shape without leaking secrets
   ['delegate_task',{task:'Review',client_request_id:'key'},{worker_id:'w',dispatch_id:'d',worker:{name:'W',status:'done',secret:'leak'},next:'x',secret:'leak'}],
   ['send_to_worker',{worker_id:'w',task:'Follow up',mode:'queue'},{worker_id:'w',message_id:'m',delivery:'queued',reused_session:true,next:'x',secret:'leak'}],
   ['reply_to_worker',{worker_id:'w',question_id:'q',answer:'A'},{ok:true,answer:'A',secret:'leak'}],
-  ['answer_worker',{worker_id:'w',question_id:'q',answer:'A'},{ok:true,answer:'A',secret:'leak'}],
   ['read_worker',{worker_id:'w',view:'summary'},{worker_id:'w',view:'summary',status:'done',summary:'ok',total_chars:40,has_more:true,text:'raw',tools:[{}],output_excerpt:'raw',report_path:'C:/secret',secret:'leak'}],
   ['stop_worker',{worker_id:'w'},{ok:true,status:'stopped',message:'Stopped',secret:'leak'}],
   ['handoff_session',{agent:'codex',brief:'Continue',next_step:'Check'},{handoff_id:'h',agent:'codex',brief:'Continue',transcript_path:'C:/secret',secret:'leak'}],

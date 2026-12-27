@@ -117,6 +117,33 @@ test('handoff_session with transfer_workers false launches and leaves active and
  expect(b.store.worker(recent.worker_id)).toMatchObject({coordinatorId:source.id,status:'done'})
 })
 
+test('handoff headers keep the legacy shape and safely encode optional model fields',()=>{
+ const legacyFile=join(dataDir(),'handoffs','h_abc.md')
+ const legacy=`[Tern Handoff h_abc | from=agy | to=codex | turns=1/2 | omitted=1 | workers=0 | file=${legacyFile}]\n\nNext step:\nContinue`
+ expect(parseHandoffHeader(legacy)).toEqual({id:'h_abc',from:'agy',to:'codex',included:1,total:2,omitted:1,workers:0,file:legacyFile})
+ const opts={dataDir:dataDir(),cwd:process.cwd(),sourceAgent:'agy',targetAgent:'codex',workers:[],transferWorkers:false}
+ const plain=buildHandoffPacket({...opts,handoffId:'h_01',rawTurns:[{role:'user',text:'Continue'}]})
+ const plainLine=plain.prompt.split('\n')[0]
+ expect(plainLine).toMatch(/^\[Tern Handoff h_01 \| from=agy \| to=codex \| turns=1\/1 \| omitted=0 \| workers=0 \| file=.+\]$/)
+ expect(plainLine).not.toContain('source_model')
+ expect(plainLine).not.toContain('target_model')
+ expect(parseHandoffHeader(plain.prompt)).toEqual({id:'h_01',from:'agy',to:'codex',included:1,total:1,omitted:0,workers:0,file:plain.transcriptPath})
+ const sourceModel='openai/gpt|5]\nline',targetModel='account:plan\\模型|]'
+ const packet=buildHandoffPacket({...opts,handoffId:'h_02',sourceModel,targetModel,budgetBytes:4000,rawTurns:[{role:'user',text:'Continue '.repeat(1200)}]})
+ const line=packet.prompt.split('\n')[0]
+ expect(line.split('|')).toHaveLength(9)
+ expect(line).not.toContain(sourceModel)
+ expect(line).not.toContain(targetModel)
+ expect(parseHandoffHeader(packet.prompt)).toMatchObject({id:'h_02',from:'agy',to:'codex',sourceModel,targetModel,file:packet.transcriptPath})
+ expect(Buffer.byteLength(packet.prompt)).toBeLessThanOrEqual(4000)
+ const targetOnly=buildHandoffPacket({...opts,handoffId:'h_03',targetModel:'m|1',rawTurns:[{role:'user',text:'Continue'}]})
+ expect(parseHandoffHeader(targetOnly.prompt)).toMatchObject({targetModel:'m|1'})
+ expect(parseHandoffHeader(targetOnly.prompt)?.sourceModel).toBeUndefined()
+ const sourceOnly=buildHandoffPacket({...opts,handoffId:'h_04',sourceModel:'s]\n1',rawTurns:[{role:'user',text:'Continue'}]})
+ expect(parseHandoffHeader(sourceOnly.prompt)).toMatchObject({sourceModel:'s]\n1'})
+ expect(parseHandoffHeader(sourceOnly.prompt)?.targetModel).toBeUndefined()
+})
+
 test('deduplicates chained packets and keeps the parent handoff ID',()=>{
  const opts={dataDir:dataDir(),cwd:process.cwd(),sourceAgent:'agy',targetAgent:'codex',workers:[],transferWorkers:true}
  const first=buildHandoffPacket({...opts,handoffId:'h_abc',rawTurns:[{role:'user',text:'Historical request'}],nextStep:'Previous next step'})
@@ -410,7 +437,8 @@ test('managed handoff merges workers into the launched session and routes later 
 test('captures chronological TSP text and tools and substitutes a collapsed handoff card',()=>{
  const opts={dataDir:dataDir(),cwd:process.cwd(),sourceAgent:'agy',targetAgent:'codex',workers:[],transferWorkers:false}
  const packet=buildHandoffPacket({...opts,handoffId:'h_abc',rawTurns:[{role:'user',text:'Historical request\n\nNext step:\nPart of history'}],nextStep:'Implement the follow-up'})
- const p=new TspProxy({workers:()=>[],action:()=>{}},()=>{})
+ const injected:string[]=[]
+ const p=new TspProxy({workers:()=>[],action:()=>{}},chunk=>{if(chunk.startsWith('\x1b_tsp;f;'))injected.push(chunk)})
  const frame=(s:number,ops:any[])=>JSON.parse(p.output(Buffer.from(apc('f',{sf:'acp',s,ops}))).toString().slice(8,-2)).ops
  const md=(id:string,text:string)=>({id,k:'md',p:{text}})
  const ops=frame(1,[
@@ -432,12 +460,50 @@ test('captures chronological TSP text and tools and substitutes a collapsed hand
  expect(updates).not.toContainEqual(['set','late',expect.objectContaining({hidden:true})])
  expect(ops).toContainEqual(['set','root',{hidden:true,chatPart:'notice'}])
  const card=ops.find((op:any[])=>op[0]==='add'&&op[1]==='orch.handoff.root')?.[4]
- expect(card.c[0].p.text).toBe('Implement the follow-up')
- expect(card.c[1].p).toMatchObject({head:'Handoff context',collapsible:true,collapsed:true})
+ expect(card).toMatchObject({k:'col',p:{role:'orch.row',chatPart:'prompt',hidden:false}})
+ expect(card.c.map((n:any)=>n.id)).toEqual([card.id+'.head'])
+ const head=card.c[0]
+ expect(head).toMatchObject({k:'row',p:{role:'orch.line',actions:{click:'orch.handoff.toggle='+card.id}}})
+ expect(head.c.find((n:any)=>n.id===card.id+'.preview')?.p).toMatchObject({role:'orch.preview',text:'Implement the follow-up'})
+ injected.splice(0)
+ p.input(Buffer.from(apc('e',{sf:'acp',ev:'action',id:head.id,act:`orch.handoff.toggle=${card.id}`})))
+ const toggled=injected.splice(0).flatMap(frame=>JSON.parse(Buffer.from(frame).toString().slice(8,-2)).ops)
+ expect(toggled).toContainEqual(['set',card.id,{role:'orch.row.open'}])
+ expect(toggled).toContainEqual(['del',card.id+'.preview'])
+ expect(toggled.find((op:any[])=>op[0]==='add'&&op[1]===card.id+'.next')?.[4].p).toMatchObject({role:'orch.handoff.next',text:'Implement the follow-up'})
+ const chips=toggled.find((op:any[])=>op[0]==='add'&&op[1]===card.id+'.chips')?.[4]
+ const context=chips?.c?.find((n:any)=>n.id===card.id+'.context')
+ expect(context?.p).toMatchObject({role:'orch.handoff.context',head:'Handoff context',collapsible:true,collapsed:true})
+ expect(context?.c?.[0]).toMatchObject({id:card.id+'.full',p:{text:packet.prompt}})
+ expect(toggled).toContainEqual(['set','root',{hidden:true,chatPart:'notice'}])
  expect(p.captureTranscript()).toEqual([
   {role:'user',text:packet.prompt,tools:undefined},
   {role:'assistant',text:'Continuing now',tools:[{label:'Read',state:'err',target:'example.ts',output:'Read failed'}]},
  ])
+})
+
+test('handoff headers propagate the source binding, pane model fallback and canonical target model',async()=>{
+ const b=await setup(),canonical='provider:canonical-model'
+ b.catalog({agentId:'handoff-test',models:[{id:canonical,name:'Canonical'}],efforts:[],modes:[],capabilities:{},updatedAt:1})
+ const source=b.attachCoordinator({pane:'source',windowKey:'win',provider:'agy',connection:'from',sessionId:'s',cwd:dir,model:'binding-model'})
+ b.paneModels.set('source','pane-model')
+ const next=await subscribe(b,'/window/stream?windowKey=win')
+ const pending=b.handoffSession({agent:'handoff-test',pane:source.pane,window_key:source.windowKey,cwd:dir,model:'canonical',transcript:[{role:'user',text:'Continue'}]},source)
+ const launch=await next('launch_handoff')
+ expect(launch.handoff.model).toBe(canonical)
+ expect(parseHandoffHeader(launch.handoff.prompt)).toMatchObject({from:'agy',to:'handoff-test',sourceModel:'binding-model',targetModel:canonical})
+ const target=b.attachCoordinator({pane:'target',windowKey:'destination',provider:'handoff-test',connection:'to',sessionId:'t',cwd:dir})
+ await answerLaunch(b,launch,target.pane,target.windowKey)
+ expect(await pending).toMatchObject({launched:true,model:canonical})
+ b.paneModels.set('legacy-source','pane-model')
+ const legacyNext=await subscribe(b,'/window/stream?windowKey=legacy-win')
+ const legacyPending=b.handoffSession({agent:'handoff-test',pane:'legacy-source',window_key:'legacy-win',cwd:dir,transcript:[{role:'user',text:'Legacy'}]})
+ const legacyLaunch=await legacyNext('launch_handoff')
+ expect(parseHandoffHeader(legacyLaunch.handoff.prompt)).toMatchObject({sourceModel:'pane-model'})
+ expect(parseHandoffHeader(legacyLaunch.handoff.prompt)?.targetModel).toBeUndefined()
+ expect(legacyLaunch.handoff.prompt.split('\n')[0]).not.toContain('target_model=')
+ await answerLaunch(b,legacyLaunch,'legacy-target','legacy-dest')
+ expect(await legacyPending).toMatchObject({launched:true})
 })
 
 test('ZCode handoff uses the provider-qualified model and does not inherit unrestricted defaults',async()=>{

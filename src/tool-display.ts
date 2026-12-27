@@ -113,7 +113,7 @@ function accessFor(name?:string){
 const toolTitles:Record<string,string>={
  read_worker:'Read worker',list_agents:'List agents',delegate_task:'Delegate task',send_to_worker:'Send to worker',
  stop_worker:'Stop worker',render_widget:'Render widget',report_done:'Report done',ask_coordinator:'Ask coordinator',
- handoff_session:'Hand off session',read_handoff:'Read handoff',reply_to_worker:'Reply to worker',answer_worker:'Answer worker',
+ handoff_session:'Hand off session',read_handoff:'Read handoff',reply_to_worker:'Reply to worker',
  message_session:'Message session',annotate_chat:'Annotate chat',
 }
 const ternServerAlias=/^tern-orchestration_[0-9a-f]{8}$/
@@ -170,7 +170,7 @@ function mcpTarget(target:string){
  return mcpFields(target)?.map(([key,value])=>value&&/^(worker_id|view|dispatch_id|handoff_id)$/.test(key)?value:key+'='+value).join(' · ')??target
 }
 type WorkerResolver=(id:string)=>string|undefined
-const workerTools=new Set(['send_to_worker','reply_to_worker','answer_worker','read_worker','stop_worker'])
+const workerTools=new Set(['send_to_worker','reply_to_worker','read_worker','stop_worker'])
 const coordinatorTools=new Set([...workerTools,'delegate_task','message_session','handoff_session','list_agents','read_handoff','render_widget','annotate_chat'])
 function jsonObject(value:unknown):Props|undefined{
  if(typeof value==='string'&&value.trimStart().startsWith('{')){
@@ -211,7 +211,7 @@ function isWorkerCall(call?:McpCall){
 }
 export type CoordinatorCall={tool:string;args:Props;result?:Props;settled?:boolean;failed?:boolean;nativeKey?:string;authoritative?:boolean}
 export type ToolDetailQuery=
- |{tool:'message_session'|'handoff_session'|'reply_to_worker'|'answer_worker';id:string}
+ |{tool:'message_session'|'handoff_session'|'reply_to_worker';id:string}
  |{tool:'send_to_worker';worker_id:string;dispatch_id?:string;message_id?:string;delivery?:string;prefix?:string}
  |{tool:'annotate_chat';ids:string}
  |{tool:'omp';id:string;name:string}
@@ -231,7 +231,7 @@ export function toolDetailQuery({tool,args,result,settled,failed,nativeKey}:Coor
    if(id&&incompleteArgument(args.message))return {tool,id}
    break
   }
-  case 'reply_to_worker':case 'answer_worker':{
+  case 'reply_to_worker':{
    if(result?.status==='pending'||!settled&&result?.ok!==true&&typeof result?.answer!=='string')return
    const id=field('question_id')
    if(id&&incompleteArgument(args.answer))return {tool,id}
@@ -282,7 +282,7 @@ function coordinatorHeading(tool:string,args:Props,result?:Props){
    target=[result?.to?.name||args.to||'peer',preview(args.message)].filter(Boolean).join(' · ')
    break
   case 'handoff_session':
-   title='Hand off ⇄'
+   title='Hand off'
    target=[model||args.agent||result?.target_agent||result?.agent,(args.placement??result?.placement)==='split'?'Split':'New tab',preview(args.next_step||args.brief)].filter(Boolean).join(' · ')
    break
   case 'delegate_task':target=[args.name,model||args.agent,preview(args.task)].filter(Boolean).join(' · ');break

@@ -22,10 +22,10 @@ async function withBroker(run:(env:McpEnv,requests:BrokerRequest[])=>Promise<voi
  }
 }
 
-test('coordinator exposes exactly twelve coordinator tools',()=>{
+test('coordinator exposes exactly eleven coordinator tools',()=>{
  expect(roleFor({})).toBe('coordinator')
  const tools=toolsFor('coordinator')
- expect(tools.map(x=>x.name)).toEqual(['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','answer_worker','stop_worker','handoff_session','read_handoff','render_widget','message_session','annotate_chat'])
+ expect(tools.map(x=>x.name)).toEqual(['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','stop_worker','handoff_session','read_handoff','render_widget','message_session','annotate_chat'])
  const pins=tools.find(tool=>tool.name==='annotate_chat')!.inputSchema.properties.pins
  expect(pins).toMatchObject({maxItems:8,items:{required:['quote','badge','note'],additionalProperties:false}})
  expect(pins).toEqual(toolsFor('worker')[0].inputSchema.properties.annotations)
@@ -72,6 +72,7 @@ test('role scoping rejects cross-role tools before any broker call',async()=>{
  await expect(callTool('message_session',{message:'hi'}, {TERN_ORCH_WORKER_ID:'w'})).rejects.toThrow('not available')
  await expect(callTool('delegate_task',{}, {TERN_ORCH_WORKER_ID:'w'} as any)).rejects.toThrow('not available')
  await expect(callTool('report_done',{}, {} as any)).rejects.toThrow('not available')
+ await expect(callTool('answer_worker',{question_id:'q',answer:'yes'}, {})).rejects.toThrow('not available')
  await expect(callTool('wait_for_workers',{}, {})).rejects.toThrow('not available')
 })
 test('managed coordinator sends its launch authority on every broker call without pinning a generation',async()=>{
@@ -82,7 +83,7 @@ test('managed coordinator sends its launch authority on every broker call withou
    ['delegate_task',{task:'task',pane:'active'},'POST','/api/delegate'],
    ['send_to_worker',{worker_id:'w',task:'follow up'},'POST','/api/workers/w/followup'],
    ['reply_to_worker',{worker_id:'w',question_id:'q',answer:'yes'},'POST','/api/workers/w/reply'],
-   ['answer_worker',{question_id:'q',answer:'yes'},'POST','/api/workers/x/reply'],
+   ['reply_to_worker',{question_id:'q',answer:'yes'},'POST','/api/workers/x/reply'],
    ['read_worker',{worker_id:'w'},'GET','/api/workers/w/read?view=summary&offset=0'],
    ['stop_worker',{worker_id:'w'},'POST','/api/workers/w/stop'],
    ['handoff_session',{agent:'codex'},'POST','/api/handoff'],

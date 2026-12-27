@@ -692,8 +692,7 @@ export class Broker implements RuntimeHooks{
     if(!dispatch||dispatch.workerId!==workerId)throw missing
     return {task:dispatch.task}
    }
-   case 'reply_to_worker':
-   case 'answer_worker':{
+   case 'reply_to_worker':{
     const row=this.store.getQuestion(required('id'))
     if(row?.answer==null)throw missing
     requireWorker(row.workerId)
@@ -1876,8 +1875,9 @@ export class Broker implements RuntimeHooks{
     throw new RequestError(`Ambiguous model "${model}" for ${target.id}. Use the full model ID.`,400)
    model=match?.id??model
   }
+  const sourceModel=source?.model??this.paneModels.get(sourcePane)
   const packet=buildHandoffPacket({
-   handoffId,dataDir:this.opts.dataDir,sourceAgent,targetAgent:target.id,cwd,
+   handoffId,dataDir:this.opts.dataDir,sourceAgent,targetAgent:target.id,cwd,sourceModel,targetModel:model,
    rawTurns:captured.turns,workers,transferWorkers:transferWorkers&&!!launch,git,brief:input.brief,nextStep:input.next_step,
   })
   this.store.createHandoff({

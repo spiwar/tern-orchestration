@@ -386,7 +386,7 @@ const ompOps=(p:TspProxy,s:number,ops:any[])=>frameOps(p.output(Buffer.from(apc(
 const ompEvent=(event:object)=>oscEvent({sf:ompSurface,...event})
 const ompAction=(act:string,id='dock/3~1')=>ompEvent({ev:'act',id,act})
 function wireTree(strict=false){
- const nodes=new Map<string,{parent:string;children:string[];props:Record<string,unknown>}>()
+ const nodes=new Map<string,{parent:string;children:string[];props:Record<string,unknown>;k:unknown}>()
  const detach=(id:string)=>{
   const siblings=nodes.get(nodes.get(id)?.parent??'')?.children
   if(siblings?.includes(id))siblings.splice(siblings.indexOf(id),1)
@@ -399,7 +399,7 @@ function wireTree(strict=false){
  }
  const add=(node:any,parent:string,before:string|null)=>{
   if(strict)expect(nodes.has(node.id),node.id).toBe(false)
-  nodes.set(node.id,{parent,children:[],props:{...node.p}})
+  nodes.set(node.id,{parent,children:[],props:{...node.p},k:node.k})
   place(node.id,parent,before)
   for(const child of node.c??[])add(child,node.id,null)
  }
@@ -1090,7 +1090,7 @@ test('native omp retains Fold work and upgrades only delegation tools and marked
  expect(updated).toContainEqual(['set','main/7',{hidden:true}])
  const card=updated.find(op=>op[0]==='add'&&op[1]==='orch.receipt.main/7.0')?.[4]
  expect(card.p).toMatchObject({role:'omp.fleet.receipt',ref:id})
- expect(card.c[0].c[1].p).toMatchObject({role:'orch.avatar',icon:'provider:openai'})
+ expect(card.c[0].c[0].p).toMatchObject({role:'orch.avatar',icon:'provider:openai'})
  const opened=toggleRow(p,injected,card.id,ompSurface)
  expect(card.c[1].c[0].p.text).toBe('Review complete. Checked the result.')
  expect(opened).toContainEqual(['set',card.id+'.detail',{role:'orch.receipt.detail.open'}])
@@ -1164,7 +1164,14 @@ test('avatar stylesheet follows the first composer frame and is scoped to each A
  expect(style.css).toContain('[data-role="omp.fleet.receipt"]:not(.sf-work-open) > [data-role="orch.receipt.detail"] { display: none; }')
  expect(style.css).toMatch(/sf-work-open.*orch\.receipt\.detail\.open.*omp\.fleet\.receipt\.line.*display: none/)
  expect(style.css).toMatch(/sf-agent\.open.*background: transparent; border: none; box-shadow: none/)
- expect(style.css).toMatch(/sf-work-line.*data-status="asked".*content: "\?"/)
+ expect(style.css).not.toContain('orch.g.')
+ expect(style.css).not.toContain('.sf-work-ic::before')
+ expect(style.css).toContain('.sf-col[data-role="omp.fleet.receipt"][data-status="asked"] [data-role="omp.fleet.receipt.verb"] { color: var(--warn-ink); }')
+ expect(style.css).toContain('.sf-col[data-role="omp.fleet.receipt"][data-status="done"] [data-role="omp.fleet.receipt.verb"] { color: var(--ok-ink); }')
+ expect(style.css).toContain('.sf-col[data-role="omp.fleet.receipt"][data-status="failed"] [data-role="omp.fleet.receipt.verb"] { color: var(--bad-ink); }')
+ expect(style.css).toContain('.sf-col[data-role="omp.fleet.receipt"][data-status="stopped"] [data-role="omp.fleet.receipt.verb"] { color: var(--t3); }')
+ expect(style.css).toContain('[data-role="orch.handoff.from"]')
+ expect(style.css).toContain('[data-role="orch.handoff.arrow"]')
  expect(style.css).toMatch(/orch\.row\.open.*background: transparent; border: none; box-shadow: none/)
  expect(style.css).toMatch(/omp\.fleet\.receipt.*::after.*content: none/)
  expect(JSON.parse(written[4].slice(8,-2)).s).toBe(3)
@@ -1860,11 +1867,10 @@ test('a late concise omp tool detail reply is ignored after the call key is repl
 })
 
 const conciseToolCases:[string,Record<string,unknown>,Record<string,unknown>,string,string][]=[
- ['send_to_worker',{worker_id:workerId,task:'Finish the review'},{worker_id:workerId,delivery:'started'},'Send →','Finish the review'],
- ['reply_to_worker',{question_id:'q_1',answer:'Run it'},{ok:true,status:'done',worker_id:workerId,answer:'Run it'},'Reply ↩','Run it'],
- ['answer_worker',{question_id:'q_2',answer:'Yes'},{ok:true,status:'done',worker_id:workerId,answer:'Yes'},'Answer ↩','Yes'],
+ ['send_to_worker',{worker_id:workerId,task:'Finish the review'},{worker_id:workerId,delivery:'started'},'Send','Finish the review'],
+ ['reply_to_worker',{question_id:'q_1',answer:'Run it'},{ok:true,status:'done',worker_id:workerId,answer:'Run it'},'Reply','Run it'],
  ['stop_worker',{worker_id:workerId},{status:'stopped',message:'Active task cancelled'},'Stop','Active task cancelled'],
- ['handoff_session',{agent:'codex',model:'gpt-5.4',brief:'Brief here',next_step:'Next here',placement:'split'},{turns_included:3,workers_transferred:['a']},'Hand off ⇄','Next here'],
+ ['handoff_session',{agent:'codex',model:'gpt-5.4',brief:'Brief here',next_step:'Next here',placement:'split'},{turns_included:3,workers_transferred:['a']},'Hand off','Next here'],
  ['read_handoff',{handoff_id:'h_1',offset:0},{text:'History excerpt',total_chars:1200},'Read handoff','History excerpt'],
  ['annotate_chat',{quote:'Important line',badge:'Review',note:'Please check',tone:'warning'},{count:1,ids:['a_1']},'Annotate chat','Important line'],
 ]
@@ -1944,36 +1950,34 @@ test('incoming out and outgoing 0 peer messages use disjoint IDs across the enti
  expect(text('orch.peer.in.out.0.body')).toBe('Incoming')
 })
 
-for(const [tool,finish] of [['reply_to_worker','status'],['answer_worker','receipt']])test(tool+' waits for '+finish+' before fetching a complete answer',async()=>{
+test('reply_to_worker waits for status before fetching a complete answer',async()=>{
  const calls:object[]=[]
  const {p,mount,send,ui,drain,toggle,text}=orchestrationView([],async query=>{
   calls.push(query)
   return {answer:'Complete answer with more than 23 characters.'}
  })
- const node=abbreviatedTool('reply',tool,'answer="Complete answer with mo…", question_id="q_1"')
+ const node=abbreviatedTool('reply','reply_to_worker','answer="Complete answer with mo…", question_id="q_1"')
  mount({...node,p:{...node.p,status:'running'}})
  p.workersUpdated(false)
  await Promise.resolve()
  drain()
  expect(calls).toEqual([])
  expect(ui.props('orch.row.reply.chev')).toBeUndefined()
- if(finish==='status')send(['set','reply',{status:'done'}])
- else send(['add','result','reply',null,{id:'result',k:'json',p:{value:{ok:true}}}])
+ send(['set','reply',{status:'done'}])
  await Promise.resolve()
  drain()
  toggle('orch.row.reply')
  expect(text('orch.row.reply.body')).toBe('Complete answer with more than 23 characters.')
- send(['set','reply',{status:'done'}])
- expect(calls).toEqual([{tool,id:'q_1'}])
+ expect(calls).toEqual([{tool:'reply_to_worker',id:'q_1'}])
 })
 
-for(const tool of ['reply_to_worker','answer_worker'])test(tool+' ignores pending JSON and hydrates on confirmation without a tool status update',async()=>{
+test('reply_to_worker ignores pending JSON and hydrates on confirmation without a tool status update',async()=>{
  let calls=0
  const {mount,send,drain,text,toggle}=orchestrationView([],async()=>{
   calls++
   return {answer:'Full answer from the broker.'}
  })
- const node=orchestrationTool('reply',tool,{question_id:'q_1',answer:'Full…'},{status:'pending'})
+ const node=orchestrationTool('reply','reply_to_worker',{question_id:'q_1',answer:'Full…'},{status:'pending'})
  mount({...node,p:{...node.p,status:'running'}})
  await Promise.resolve()
  expect(calls).toBe(0)
@@ -2004,19 +2008,19 @@ for(const inFlight of [false,true])test('a pending detail miss retries once on s
  const pending=Promise.withResolvers<undefined>()
  let calls=0
  const {p,mount,send,drain,toggle,text}=orchestrationView([],()=>++calls===1?pending.promise:Promise.resolve({answer:'Ready now.'}))
- const node=orchestrationTool('answer','answer_worker',{question_id:'q_2',answer:'Ready…'},{ok:true})
+ const node=orchestrationTool('reply','reply_to_worker',{question_id:'q_1',answer:'Ready…'},{ok:true})
  mount({...node,p:{...node.p,status:'running'}})
  expect(calls).toBe(1)
  if(!inFlight){pending.resolve(undefined);await pending.promise}
  p.workersUpdated(false)
  drain()
  expect(calls).toBe(1)
- send(['set','answer',{status:'done'}])
+ send(['set','reply',{status:'done'}])
  if(inFlight){pending.resolve(undefined);await pending.promise}
  await Promise.resolve()
  drain()
- toggle('orch.row.answer')
- expect(text('orch.row.answer.body')).toBe('Ready now.')
+ toggle('orch.row.reply')
+ expect(text('orch.row.reply.body')).toBe('Ready now.')
  expect(calls).toBe(2)
 })
 
@@ -2179,7 +2183,7 @@ test('subject-only done wakes cannot inherit a later success unless their summar
  expect(text('orch.receipt.batch.1.body')).toBe('Later success. More details.')
 })
 
-test('short ACP arguments hydrate once per query and patch all six tools without replacing the original calls',async()=>{
+test('short ACP arguments hydrate once per query and patch all five tools without replacing the original calls',async()=>{
  const prefix='01234567890123456789012'
  const short='"'+prefix+'…"'
  const calls:object[]=[]
@@ -2190,7 +2194,7 @@ test('short ACP arguments hydrate once per query and patch all six tools without
   switch(query.tool){
    case 'message_session':return {message,to:{name:'Project',provider:'claude',model:'gpt-5.4'}}
    case 'send_to_worker':return {task:prefix+' continued task'}
-   case 'answer_worker':case 'reply_to_worker':return {answer:prefix+' continued answer',worker_id:workerId}
+   case 'reply_to_worker':return {answer:prefix+' continued answer',worker_id:workerId}
    case 'handoff_session':return {brief:prefix+' continued brief',next_step:'Next action',placement:'split',agent:'codex',model:'gpt-5.4'}
    case 'annotate_chat':return {pins}
   }
@@ -2199,14 +2203,13 @@ test('short ACP arguments hydrate once per query and patch all six tools without
   abbreviatedTool('peer','message_session','message='+short+', to="Project"',{message_id:'msg_1'}),
   abbreviatedTool('send','send_to_worker','worker_id="'+workerId+'", mode="steer", task='+short),
   abbreviatedTool('reply','reply_to_worker','question_id="q_1", answer='+short,{ok:true}),
-  abbreviatedTool('answer','answer_worker','question_id="q_2"',{ok:true}),
   abbreviatedTool('handoff','handoff_session','agent="codex", brief='+short+', …',{handoff_id:'h_1'}),
   abbreviatedTool('pins','annotate_chat','pins=[2 items]',{ids:['one','two'],count:2}),
  )
  expect(text('orch.peer.out.peer.body')).toBe(prefix+'…')
  expect(ui.props('orch.row.send.chev')).toBeUndefined()
  expect(ui.props('orch.row.pins.chev')).toBeUndefined()
- expect(calls).toHaveLength(5)
+ expect(calls).toHaveLength(4)
  const value={worker_id:workerId,dispatch_id:'d_1',delivery:'steered'}
  send(['add','result','send',null,{id:'result',k:'json',p:{value}}])
  expect(calls.at(-1)).toEqual({tool:'send_to_worker',...value,prefix})
@@ -2218,12 +2221,10 @@ test('short ACP arguments hydrate once per query and patch all six tools without
  expect(ui.props('orch.peer.out.peer.more')?.head).toBe('Full message')
  expect(ui.props('orch.peer.out.peer.av')?.icon).toBe('provider:anthropic')
  expect(text('orch.peer.out.peer.meta.text')).toBe('GPT-5.4')
- for(const key of ['send','reply','answer','handoff','pins'])toggle('orch.row.'+key)
+ for(const key of ['send','reply','handoff','pins'])toggle('orch.row.'+key)
  expect(text('orch.row.send.body')).toBe(prefix+' continued task')
- for(const key of ['answer','reply']){
-  expect(text('orch.row.'+key+'.body')).toBe(prefix+' continued answer')
-  expect(text('orch.row.'+key+'.target')).toBe('Review')
- }
+ expect(text('orch.row.reply.body')).toBe(prefix+' continued answer')
+ expect(text('orch.row.reply.target')).toBe('Review')
  expect(text('orch.row.handoff.body')).toBe('Brief\n'+prefix+' continued brief\n\nNext step\nNext action')
  expect(text('orch.row.handoff.meta')).toBe('· split')
  expect(text('orch.row.handoff.target')).toBe('GPT-5.4')
@@ -2232,7 +2233,7 @@ test('short ACP arguments hydrate once per query and patch all six tools without
  send(['set','result',{value}],['set','pins',{target:'pins=[2 items]'}])
  p.workersUpdated(false)
  drain()
- expect(calls).toHaveLength(6)
+ expect(calls).toHaveLength(5)
  expect(p.captureTranscript()).toEqual(transcript)
 })
 
@@ -2370,6 +2371,9 @@ test('utility rows suppress redundant status, zero offsets and open previews whi
  expect(get('zero.meta')).toBe('· transcript')
  expect(get('close.preview')).toBe('Worker process')
  expect(get('close.badge')).toBe('Closed')
+ expect(ui.props('orch.row.close.icon')).toMatchObject({role:'orch.ico',name:'x'})
+ expect(ui.props('orch.row.stop.icon')).toMatchObject({role:'orch.ico',name:'stop'})
+ expect(ui.props('orch.row.handoff.icon')).toMatchObject({role:'orch.ico',name:'swap'})
  expect(get('close.chev')).toBeUndefined()
  for(const key of ['stop','chart','side','handoff']){
   toggle('orch.row.'+key)
@@ -2451,11 +2455,13 @@ test('worker messages use live avatars, keep full text when toggled and patch st
  const task='Check this line.\n'+'Full message. '.repeat(20)+'End.'
  const modes=['steer','steer_after_tool','interrupt','queue']
  mount(...modes.map((mode,i)=>orchestrationTool('m'+i,'send_to_worker',{mode,worker_id:workerId,task},i?{worker_id:workerId,delivery:i===2?'interrupted':'queued'}:undefined,i===1)),
-  orchestrationTool('reply','reply_to_worker',{worker_id:workerId,answer:task},{ok:true}),
-  orchestrationTool('answer','answer_worker',{worker_id:workerId,answer:task},{ok:true}))
- const ids=['m0','m1','m2','m3','reply','answer'].map(key=>'orch.row.'+key)
- expect(ids.map(id=>text(id+'.verb'))).toEqual(['Steer →','Steer after tool →','Interrupt →','Send →','Reply ↩','Answer ↩'])
- expect(ids.map(id=>text(id+'.badge'))).toEqual([undefined,'Queued','Interrupted','Queued','Replied','Answered'])
+  orchestrationTool('reply','reply_to_worker',{worker_id:workerId,answer:task},{ok:true}))
+ const ids=['m0','m1','m2','m3','reply'].map(key=>'orch.row.'+key)
+ expect(ids.map(id=>text(id+'.verb'))).toEqual(['Steer','Steer after tool','Interrupt','Send','Reply'])
+ expect(ids.map(id=>ui.props(id+'.icon')?.name)).toEqual(['forward','forward','pause','send','message'])
+ expect(ui.children(ids[0]+'.head')?.slice(0,4)).toEqual([ids[0]+'.icon',ids[0]+'.verb',ids[0]+'.av',ids[0]+'.target'])
+ expect(ui.props(ids[2]+'.verb')?.role).toBe('orch.verb.interrupt')
+ expect(ids.map(id=>text(id+'.badge'))).toEqual([undefined,'Queued','Interrupted','Queued','Replied'])
  expect(ui.props(ids[2]+'.badge')?.tone).toBe('warning')
  send(['add','out','m0',null,resultNode('out','{"worker_id":"'+workerId+'","delivery":"steer')])
  expect(ui.props(ids[0]+'.badge')).toBeUndefined()
@@ -2478,7 +2484,7 @@ test('worker messages use live avatars, keep full text when toggled and patch st
   expect(ui.props(id)?.role).toBe('orch.row')
   expect(ui.props(id+'.body')).toBeUndefined()
  }
- expect(p.captureTranscript()[0].tools).toHaveLength(6)
+ expect(p.captureTranscript()[0].tools).toHaveLength(5)
 })
 
 test('all worker wakes disclose the complete report or amber question and option badges',()=>{
@@ -2492,7 +2498,8 @@ test('all worker wakes disclose the complete report or amber question and option
  for(const [i,verb] of ['finished','failed','stopped','asked'].entries()){
   const id='orch.receipt.wake.'+i
   expect(text(id+'.verb')).toBe(verb)
-  expect(text(id+'.glyph')).toBe(['✓','▲','■','?'][i])
+  expect(ui.props(id+'.verb')?.tone).toBe(['success','error','muted','warning'][i])
+  expect(ui.props(id+'.glyph')).toBeUndefined()
   expect(ui.props(id+'.detail')?.role).toBe('orch.receipt.detail')
   expect(text(id+'.body')).toContain(i===3?question:summary)
   toggle(id)
@@ -2501,7 +2508,6 @@ test('all worker wakes disclose the complete report or amber question and option
   expect(text(id+'.open')).toBe('Open')
   if(i===3){
    expect(ui.props(id)?.status).toBe('asked')
-   expect(ui.props(id+'.glyph')?.tone).toBe('warning')
    expect(ui.props(id+'.av')?.status).toBeUndefined()
    expect(text(id+'.body')).toBe(question)
    expect(ui.children(id+'.options')?.map(text)).toEqual(['Fast','Safe'])
@@ -2535,14 +2541,24 @@ test('handoff and utility rows expose structured receipts and borderless details
   orchestrationTool('clear','annotate_chat',{action:'clear'}),
  )
  const get=(key:string)=>text('orch.row.'+key)
- expect(get('handoff.verb')).toBe('Hand off ⇄')
+ expect(ui.children('orch.row.handoff.head')?.slice(0,4)).toEqual(['orch.row.handoff.icon','orch.row.handoff.verb','orch.row.handoff.av','orch.row.handoff.target'])
+ expect(ui.props('orch.row.handoff.icon')).toMatchObject({role:'orch.ico',name:'swap'})
+ expect(ui.props('orch.row.handoff.verb')).toMatchObject({role:'orch.verb.handoff',text:'Hand off'})
+ expect(ui.children('orch.row.read.head')?.slice(0,4)).toEqual(['orch.row.read.icon','orch.row.read.verb','orch.row.read.av','orch.row.read.target'])
+ expect(ui.props('orch.row.read.icon')).toMatchObject({role:'orch.ico',name:'file'})
+ expect(ui.props('orch.row.list.icon')).toMatchObject({role:'orch.ico',name:'list'})
+ expect(ui.props('orch.row.history.icon')).toMatchObject({role:'orch.ico',name:'file'})
+ expect(ui.props('orch.row.notes.icon')).toMatchObject({role:'orch.ico',name:'edit'})
+ expect(ui.props('orch.row.clear.icon')).toMatchObject({role:'orch.ico',name:'edit'})
+ expect(get('handoff.verb')).toBe('Hand off')
  expect(get('handoff.target')).toBe('GPT-5.4')
  expect(get('handoff.preview')).toBe('Split · Next here')
  expect(get('handoff.badge')).toBe('14 turns · 2 workers')
  expect(get('read.target')).toBe('WorkerA')
  expect(get('read.meta')).toBe('· transcript · offset 20')
  expect(get('read.badge')).toBe('4.2k chars')
- expect(get('close.glyph')).toBe('■')
+ expect(ui.props('orch.row.close.icon')).toMatchObject({role:'orch.ico',name:'x'})
+ expect(get('close.glyph')).toBeUndefined()
  expect(get('close.badge')).toBe('Closed')
  expect(get('list.meta')).toBe('· 1 ready · 1 peer session')
  expect(get('history.target')).toBe('h_1')
@@ -2550,6 +2566,7 @@ test('handoff and utility rows expose structured receipts and borderless details
  expect(get('widget.verb')).toBe('Render chart')
  expect(get('widget.preview')).toBe('Recent usage')
  expect(ui.children('orch.row.widget.head')).toEqual(['orch.row.widget.icon','orch.row.widget.verb','orch.row.widget.target','orch.row.widget.preview'])
+ expect(ui.props('orch.row.widget.icon')).toMatchObject({role:'orch.ico',name:'sparkle'})
  expect(get('side.badge')).toBe('side')
  expect(get('notes.target')).toBe('2 review pins')
  expect(ui.props('orch.row.notes.badge')).toMatchObject({text:'2 warnings',tone:'warning'})
@@ -2701,12 +2718,10 @@ test('ACP worker controls resolve question wakes and late worker snapshots on ex
  workers.push({...w(workerId,'running'),name:' InspectorNaming  '})
  p.workersUpdated(false)
  expect(injected.flatMap(frameOps)).toContainEqual(['set','reply',{target:'InspectorNaming · Yes'}])
- const [answer,read,stop]=acpOps(p,2,[
-  ['add','answer','main',null,{id:'answer',k:'tool',p:{title:'mcp__tern-orchestration__answer_worker',target:'answer="Run it", question_id=q_1'}}],
+ const [read,stop]=acpOps(p,2,[
   ['add','read','main',null,{id:'read',k:'tool',p:{title:'tern-orchestration: read_worker',target:'view="transcript", worker_id='+workerId+', offset=32'}}],
   ['add','stop','main',null,{id:'stop',k:'tool',p:{title:'tern-orchestration/stop_worker',target:'worker_id='+workerId+', close=true'}}],
  ])
- expect(answer[4].p).toMatchObject({title:'Answer worker',target:'InspectorNaming · Run it'})
  expect(read[4].p).toMatchObject({title:'Read worker',target:'InspectorNaming · transcript · offset 32'})
  expect(stop[4].p).toMatchObject({title:'Close worker',target:'InspectorNaming'})
 })
@@ -2748,14 +2763,29 @@ test('a handoff prompt quoting a transferred delegate mounts only the handoff ca
  expect(ops).toContainEqual(['set','handoff',{hidden:true,chatPart:'notice'}])
  const added=[...ops,...injected.flatMap(frameOps)].filter(([op,id])=>op==='add'&&id.startsWith('orch.'))
  expect(added.map(op=>op[1])).toEqual(['orch.handoff.handoff'])
- expect(added[0][4].p.head).toStartWith('Handed off from codex')
+ const card=added[0][4],id=card.id
+ expect(card).toMatchObject({k:'col',p:{role:'orch.row',chatPart:'prompt',hidden:false}})
+ expect(card.c.map((n:any)=>n.id)).toEqual([id+'.head'])
+ const head=card.c[0]
+ expect(head).toMatchObject({k:'row',p:{role:'orch.line',actions:{click:'orch.handoff.toggle='+id}}})
+ expect(head.c.map((n:any)=>n.id)).toEqual([id+'.icon',id+'.verb',id+'.from.av',id+'.from',id+'.arrow',id+'.to.av',id+'.to',id+'.right'])
+ expect(head.c[0].p).toMatchObject({role:'orch.ico',name:'swap'})
+ expect(head.c[1].p).toMatchObject({role:'orch.verb.handoff',text:'Handoff'})
+ expect(head.c[2].p).toMatchObject({icon:'provider:openai',text:'Codex'})
+ expect(head.c[3].p).toMatchObject({role:'orch.handoff.from',text:'Codex'})
+ expect(head.c[4].p).toMatchObject({role:'orch.handoff.arrow',name:'arrow-right'})
+ expect(head.c[5].p).toMatchObject({icon:'provider:anthropic',text:'Claude Code'})
+ expect(head.c[6].p).toMatchObject({role:'orch.handoff.to',text:'Claude Code'})
+ expect(head.c[7].c.map((n:any)=>n.id)).toEqual([id+'.meta',id+'.chev'])
+ expect(head.c[7].c[0].p).toEqual({text:'1/1 turns · 1 worker'})
+ expect(head.c[7].c[1].p).toMatchObject({role:'orch.chev',text:'▸'})
 })
 
-test('native omp handoff survives late tray binding and follows its prompt through replacement and removal',()=>{
+test('native omp handoff survives late tray binding, toggles open and follows its prompt through replacement, removal and replay',()=>{
  const {p,injected}=setup([]),ui=wireTree()
  const bridge=createTrayBridge({pane:'pane',sourceAgent:'omp',proxy:()=>p,onWorkers(){},request:()=>undefined,isReadOnly:()=>false})
  const flush=()=>ui.apply(injected.splice(0).flatMap(frameOps))
- const text='[Tern Handoff h_abc | from=codex | to=omp | turns=1/1 | omitted=0 | workers=0]\n\nNext step:\nContinue'
+ const text='[Tern Handoff h_abc | from=codex | to=omp | turns=1/2 | omitted=1 | workers=2 | source_model=Gemini%20Neon | target_model=gpt-6.3-astra]\n\nDeparting brief:\nKeep the shader stable.\n\nNext step:\nContinue'
  const prompt=['add','p','main',null,{id:'p',k:'card',p:{role:'omp.user',tone:'user'},c:[
   {id:'p.tools',k:'row',p:{role:'omp.user.tools'},c:[{id:'p.tools/dot',k:'text',p:{text:'·'}}]},
   {id:'p.1',k:'md',p:{text}}
@@ -2767,9 +2797,33 @@ test('native omp handoff survives late tray binding and follows its prompt throu
  const card='orch.handoff.p'
  expect(ui.children('main')).toEqual([card,'p'])
  expect(ui.props('p')).toMatchObject({hidden:true,chatPart:'notice'})
- expect(ui.props(card)).toMatchObject({role:'omp.user',chatPart:'prompt',hidden:false})
- expect(ui.props(card+'.next')?.text).toBe('Continue')
+ expect(ui.props(card)).toMatchObject({role:'orch.row',chatPart:'prompt',hidden:false})
+ expect(ui.props(card+'.preview')?.text).toBe('Continue')
+ expect(ui.props(card+'.from')?.text).toBe('Gemini Neon')
+ expect(ui.props(card+'.to')?.text).toBe('GPT-6.3 Astra')
+ expect(ui.props(card+'.meta')?.text).toBe('1/2 turns · 2 workers')
+ expect(ui.props(card+'.head')?.actions).toEqual({click:'orch.handoff.toggle='+card})
+ expect(ui.props(card+'.next')).toBeUndefined()
  expect(p.captureTranscript()).toMatchObject([{role:'user',text}])
+ p.input(ompEvent({ev:'act',id:card+'.head',act:'orch.handoff.toggle='+card}));flush()
+ expect(ui.props(card)).toMatchObject({role:'orch.row.open',chatPart:'prompt',hidden:false})
+ expect(ui.props(card+'.head')?.actions).toEqual({click:'orch.handoff.toggle='+card})
+ expect(ui.props(card+'.preview')).toBeUndefined()
+ expect(ui.props(card+'.chev')?.text).toBe('▾')
+ expect(ui.nodes.get(card+'.next')?.k).toBe('md')
+ expect(ui.props(card+'.next')).toMatchObject({role:'orch.handoff.next',text:'Continue'})
+ expect(ui.nodes.get(card+'.brief')?.k).toBe('md')
+ expect(ui.props(card+'.brief')).toMatchObject({role:'orch.handoff.brief',text:'Keep the shader stable.'})
+ expect(ui.children(card+'.chips')).toEqual([card+'.omitted',card+'.context'])
+ expect(ui.props(card+'.omitted')?.text).toBe('1 turn omitted')
+ expect(ui.props(card+'.context')).toMatchObject({role:'orch.handoff.context',head:'Handoff context',collapsible:true,collapsed:true})
+ expect(ui.props(card+'.full')?.text).toBe(text)
+ expect(ui.props('p')).toMatchObject({hidden:true,chatPart:'notice'})
+ p.input(ompEvent({ev:'action',id:card+'.head',act:'orch.handoff.toggle',value:card}));flush()
+ expect(ui.props(card)?.role).toBe('orch.row')
+ expect(ui.props(card+'.preview')?.text).toBe('Continue')
+ expect(ui.props(card+'.next')).toBeUndefined()
+ expect(ui.props(card+'.chev')?.text).toBe('▸')
  ui.apply(ompOps(p,3,[['del','p'],prompt]))
  expect(ui.children('main')).toEqual([card,'p'])
  ui.apply(ompOps(p,4,[['del','p']]))
@@ -2783,6 +2837,126 @@ test('native omp handoff survives late tray binding and follows its prompt throu
  expect(ui.props(card)?.hidden).toBe(false)
 })
 
+test('native omp incoming handoff keeps its single prompt mark and full context through phone resize, split toggles and live worker refresh',()=>{
+ const {p,injected,ui,send,workers,actions,sent}=ompView([w('w_live','running')])
+ const flush=()=>ui.apply(injected.splice(0).flatMap(frameOps))
+ const text='[Tern Handoff h_abc | from=codex | to=omp | turns=2/3 | omitted=1 | workers=1 | source_model=Gemini%20Neon | target_model=gpt-6.3-astra]\n\nDeparting brief:\nKeep the shader stable.\n\nNext step:\nContinue'
+ send(...ompMount,userPrompt('source',text,{role:'omp.user',chatPart:'prompt'}))
+ const card='orch.handoff.source'
+ const marks=()=>ui.children('main')?.filter(id=>{
+  const props=ui.props(id)
+  return typeof props?.chatPart==='string'?props.chatPart==='prompt':props?.role==='omp.user'
+ })
+ const splitToggle=()=>{
+  expect(p.input(ompEvent({ev:'action',id:card+'.head',act:'orch.handoff.toggle',value:card}))).toHaveLength(0)
+  flush()
+ }
+ const expectOpen=()=>{
+  expect(ui.props(card)).toMatchObject({role:'orch.row.open',chatPart:'prompt',hidden:false})
+  expect(ui.props(card+'.head')?.actions).toEqual({click:'orch.handoff.toggle='+card})
+  expect(ui.props(card+'.preview')).toBeUndefined()
+  expect(ui.props(card+'.chev')?.text).toBe('▾')
+  expect(ui.nodes.get(card+'.next')?.k).toBe('md')
+  expect(ui.props(card+'.next')).toMatchObject({role:'orch.handoff.next',text:'Continue'})
+  expect(ui.props(card+'.brief')).toMatchObject({role:'orch.handoff.brief',text:'Keep the shader stable.'})
+  expect(ui.children(card+'.chips')).toEqual([card+'.omitted',card+'.context'])
+  expect(ui.props(card+'.omitted')?.text).toBe('1 turn omitted')
+  expect(ui.props(card+'.context')).toMatchObject({role:'orch.handoff.context',head:'Handoff context',collapsible:true,collapsed:true})
+  expect(ui.props(card+'.full')?.text).toBe(text)
+  expect(ui.props('source')).toMatchObject({hidden:true,chatPart:'notice'})
+  expect(marks()).toEqual([card])
+  expect(ui.children('main')?.slice(0,2)).toEqual([card,'source'])
+ }
+ expect(ui.props('source')).toMatchObject({hidden:true,chatPart:'notice'})
+ expect(ui.props(card)).toMatchObject({role:'orch.row',chatPart:'prompt',hidden:false})
+ expect(ui.props(card+'.preview')?.text).toBe('Continue')
+ splitToggle()
+ expectOpen()
+ const resize=ompEvent({ev:'resize',cols:42,rows:80})
+ expect(Buffer.from(p.input(resize))).toEqual(resize)
+ flush()
+ expectOpen()
+ workers[0].doing='Refreshed live task'
+ p.workersUpdated()
+ flush()
+ expectOpen()
+ const live='orch.agent.wrap.w_live'
+ const children=ui.children('main')??[]
+ expect(children.filter(id=>id===live)).toEqual([live])
+ expect(children.slice(0,2)).toEqual([card,'source'])
+ expect(children.indexOf(live)).toBe(2)
+ splitToggle()
+ expect(ui.props(card)).toMatchObject({role:'orch.row',chatPart:'prompt',hidden:false})
+ expect(ui.props(card+'.preview')?.text).toBe('Continue')
+ expect(ui.props(card+'.next')).toBeUndefined()
+ expect(ui.props(card+'.brief')).toBeUndefined()
+ expect(ui.props(card+'.context')).toBeUndefined()
+ expect(ui.props(card+'.full')).toBeUndefined()
+ expect(ui.props('source')).toMatchObject({hidden:true,chatPart:'notice'})
+ expect(marks()).toEqual([card])
+ workers[0].doing='Refreshed live task again'
+ p.workersUpdated()
+ flush()
+ expect(ui.props(card)).toMatchObject({role:'orch.row',chatPart:'prompt',hidden:false})
+ expect(ui.props(card+'.next')).toBeUndefined()
+ expect(ui.props('source')).toMatchObject({hidden:true,chatPart:'notice'})
+ expect(marks()).toEqual([card])
+ splitToggle()
+ expectOpen()
+ expect(ui.children('main')?.filter(id=>id===live)).toEqual([live])
+ expect(actions).toEqual([])
+ expect(sent).toEqual([])
+})
+
+test('ACP compact handoff cards expand with split and combined toggle events while preserving prompt visibility',()=>{
+ const {p,ui,drain,mount}=orchestrationView()
+ const text='[Tern Handoff h_abc | from=agy | to=claude | turns=1/2 | omitted=1 | workers=1 | source_model=Gemini%20Neon | target_model=claude-opus-4-6]\n\nDeparting brief:\nShip the fix.\n\nNext step:\nReview the diff.'
+ mount(userPrompt('hybrid',text,{role:'omp.user',chatPart:'prompt'})[4])
+ const card='orch.handoff.hybrid'
+ expect(ui.props('hybrid')).toMatchObject({hidden:true,chatPart:'notice'})
+ expect(ui.props(card)).toMatchObject({role:'orch.row',chatPart:'prompt',hidden:false})
+ expect(ui.props(card+'.from')?.text).toBe('Gemini Neon')
+ expect(ui.props(card+'.to')?.text).toBe('Claude Opus 4.6')
+ expect(ui.props(card+'.from.av')).toMatchObject({icon:'provider:google-antigravity'})
+ expect(ui.props(card+'.to.av')).toMatchObject({icon:'provider:anthropic'})
+ expect(ui.props(card+'.meta')?.text).toBe('1/2 turns · 1 worker')
+ expect(ui.props(card+'.preview')?.text).toBe('Review the diff.')
+ p.input(oscEvent({ev:'action',id:card+'.head',act:'orch.handoff.toggle',value:card}));drain()
+ expect(ui.props(card)).toMatchObject({role:'orch.row.open',chatPart:'prompt',hidden:false})
+ expect(ui.nodes.get(card+'.next')?.k).toBe('md')
+ expect(ui.props(card+'.next')).toMatchObject({role:'orch.handoff.next',text:'Review the diff.'})
+ expect(ui.nodes.get(card+'.brief')?.k).toBe('md')
+ expect(ui.props(card+'.brief')).toMatchObject({role:'orch.handoff.brief',text:'Ship the fix.'})
+ expect(ui.children(card+'.chips')).toEqual([card+'.omitted',card+'.context'])
+ expect(ui.props(card+'.full')?.text).toBe(text)
+ expect(ui.props('hybrid')).toMatchObject({hidden:true,chatPart:'notice'})
+ p.input(oscEvent({ev:'action',id:card+'.head',act:'orch.handoff.toggle='+card}));drain()
+ expect(ui.props(card)?.role).toBe('orch.row')
+ expect(ui.props(card+'.preview')?.text).toBe('Review the diff.')
+ expect(ui.props(card+'.next')).toBeUndefined()
+ expect(ui.props('hybrid')).toMatchObject({hidden:true,chatPart:'notice'})
+ p.input(oscEvent({ev:'act',id:card+'.head',act:'orch.handoff.toggle='+card}));drain()
+ expect(ui.props(card)?.role).toBe('orch.row.open')
+ expect(ui.props(card+'.full')?.text).toBe(text)
+})
+
+test('read-only ACP handoff cards still expand and collapse',()=>{
+ const frames:string[]=[]
+ const p=new TspProxy({workers:()=>[],action(){},readOnly:()=>true},s=>{if(s.startsWith('\x1b_tsp;f;'))frames.push(s)})
+ const ui=wireTree()
+ const text='[Tern Handoff h_abc | from=codex | to=omp | turns=1/1 | omitted=0 | workers=0]\n\nNext step:\nContinue'
+ ui.apply(acpOps(p,1,[userPrompt('readonly',text,{role:'omp.user',chatPart:'prompt'})]))
+ const card='orch.handoff.readonly'
+ expect(ui.props(card)?.role).toBe('orch.row')
+ p.input(oscEvent({ev:'action',id:card+'.head',act:'orch.handoff.toggle='+card}))
+ ui.apply(frames.splice(0).flatMap(frameOps))
+ expect(ui.props(card)?.role).toBe('orch.row.open')
+ expect(ui.props(card+'.next')?.text).toBe('Continue')
+ p.input(oscEvent({ev:'action',id:card+'.head',act:'orch.handoff.toggle',value:card}))
+ ui.apply(frames.splice(0).flatMap(frameOps))
+ expect(ui.props(card)?.role).toBe('orch.row')
+})
+
 test('spans-only edits replace and retire a native handoff after a tray reset',()=>{
  const {p,injected}=setup([]),ui=wireTree()
  const header='[Tern Handoff h_abc | from=codex | to=omp | turns=1/1 | omitted=0 | workers=0]\n\nNext step:\n'
@@ -2790,9 +2964,14 @@ test('spans-only edits replace and retire a native handoff after a tray reset',(
  ui.apply(ompOps(p,1,[...ompMount,userPrompt('prompt',header+'Original')]))
  p.resetSession(true)
  ui.apply(injected.splice(0).flatMap(frameOps))
- expect(ui.props('orch.handoff.prompt.next')?.text).toBe('Original')
+ const card='orch.handoff.prompt'
+ expect(ui.props(card)).toMatchObject({role:'orch.row',chatPart:'prompt',hidden:false})
+ expect(ui.props(card+'.preview')?.text).toBe('Original')
+ p.input(ompEvent({ev:'act',id:card+'.head',act:'orch.handoff.toggle',value:card}))
+ ui.apply(injected.splice(0).flatMap(frameOps))
+ expect(ui.props(card+'.next')?.text).toBe('Original')
  ui.apply(ompOps(p,2,[['set','prompt.text',{spans:[{t:header},{t:'Updated'}]}]]))
- expect(ui.props('orch.handoff.prompt.next')?.text).toBe('Updated')
+ expect(ui.props(card+'.next')?.text).toBe('Updated')
  expect(ui.props('prompt')?.hidden).toBe(true)
  ui.apply(ompOps(p,3,[['set','prompt.text',{spans:[{t:'Ordinary '},{t:'prompt'}]}]]))
  expect(ui.children('main')).toEqual(['prompt'])
@@ -2801,7 +2980,7 @@ test('spans-only edits replace and retire a native handoff after a tray reset',(
 })
 
 test('incremental prompt classification moves one mark between the handoff and its source',()=>{
- const {p}=setup([]),ui=wireTree()
+ const {p,injected}=setup([]),ui=wireTree()
  const text='[Tern Handoff h_abc | from=codex | to=omp | turns=1/1 | omitted=0 | workers=0]\n\nNext step:\nContinue'
  const marks=()=>ui.children('main')?.filter(id=>{
   const props=ui.props(id)
@@ -2813,15 +2992,19 @@ test('incremental prompt classification moves one mark between the handoff and i
  ui.apply(ompOps(p,2,[['set','source',{role:null,chatPart:'prompt'}]]))
  expect(marks()).toEqual(['orch.handoff.source'])
  expect(p.captureTranscript()).toMatchObject([{role:'user',text}])
+ const card='orch.handoff.source'
+ p.input(ompEvent({ev:'action',id:card+'.head',act:'orch.handoff.toggle='+card}))
+ ui.apply(injected.splice(0).flatMap(frameOps))
+ expect(ui.props(card+'.next')?.text).toBe('Continue')
  ui.apply(ompOps(p,3,[['set','source',{chatPart:'prompt',hidden:false}],['text','source.text','append',' now']]))
- expect(marks()).toEqual(['orch.handoff.source'])
- expect(ui.props('orch.handoff.source.next')?.text).toBe('Continue now')
+ expect(marks()).toEqual([card])
+ expect(ui.props(card+'.next')?.text).toBe('Continue now')
  expect(ui.props('source')?.hidden).toBe(true)
  ui.apply(ompOps(p,4,[['text','source.text','replace','Ordinary']]))
  expect(marks()).toEqual(['source'])
  expect(ui.props('source')).toMatchObject({chatPart:'prompt',hidden:false})
  ui.apply(ompOps(p,5,[['text','source.text','replace',text],['set','source',{role:'omp.user',chatPart:null}]]))
- expect(marks()).toEqual(['orch.handoff.source'])
+ expect(marks()).toEqual([card])
  ui.apply(ompOps(p,6,[['set','source',{chatPart:'notice'}]]))
  expect(marks()).toEqual([])
  expect(ui.children('main')).toEqual(['source'])
@@ -2833,7 +3016,8 @@ test('retiring an ACP handoff on reset restores the original prompt and visibili
  const text='[Tern Handoff h_abc | from=omp | to=codex | turns=1/1 | omitted=0 | workers=0]\n\nNext step:\nContinue'
  ui.apply(acpOps(p,1,[userPrompt('source',text,{chatPart:'prompt'})]))
  expect(ui.props('source')).toMatchObject({hidden:true,chatPart:'notice'})
- expect(ui.props('orch.handoff.source')).toMatchObject({hidden:false,chatPart:'prompt'})
+ expect(ui.props('orch.handoff.source')).toMatchObject({role:'orch.row',hidden:false,chatPart:'prompt'})
+ expect(ui.props('orch.handoff.source.head')?.actions).toEqual({click:'orch.handoff.toggle=orch.handoff.source'})
  p.resetSession(true)
  ui.apply(injected.flatMap(frameOps))
  expect(ui.props('orch.handoff.source')).toBeUndefined()
@@ -3084,7 +3268,8 @@ test('coalesced wakes mount in order with fallback metadata and stay hidden in t
  expect(mounts.map(op=>ui.props(op[1]+'.line')?.text)).toEqual([
   'Saved excerpt.','Renderer exited','Cancelled by the coordinator.','Which renderer?'
  ])
- expect(mounts.map(op=>ui.props(op[1]+'.glyph')?.text)).toEqual(['✓','▲','■','?'])
+ expect(mounts.map(op=>ui.props(op[1]+'.glyph'))).toEqual([undefined,undefined,undefined,undefined])
+ expect(mounts.map(op=>ui.props(op[1]+'.verb')?.tone)).toEqual(['success','error','muted','warning'])
  expect(ui.props(base+'3.verb')).toMatchObject({text:'asked',tone:'warning'})
  p.exitWorkerChat()
  const restored=frameOps(injected.at(-1)!)
@@ -4611,12 +4796,12 @@ test('worker views resolve existing question-only ACP answers without a wake',as
  const {p,injected}=setup([{...w(workerId,'running'),name:'InspectorNaming'}],async id=>({
   ...screenDetail(id),questions:[{id:'q_view',workerId:id,dispatchId:'d',question:'Ready?',status:'pending',createdAt:2}],
  }))
- const [tool]=acpOps(p,1,[['add','answer','main',null,{id:'answer',k:'tool',p:{
-  title:'tern-orchestration/answer_worker',target:'question_id=q_view, answer="Ready"',
+ const [tool]=acpOps(p,1,[['add','reply','main',null,{id:'reply',k:'tool',p:{
+  title:'tern-orchestration/reply_to_worker',target:'question_id=q_view, answer="Ready"',
  }}]])
- expect(tool[4].p.target).toBe('q_view · Ready')
+ expect(tool[4].p).toMatchObject({title:'Reply to worker',target:'q_view · Ready'})
  await p.openWorkerChat(workerId)
- expect(injected.flatMap(frameOps)).toContainEqual(['set','answer',{target:'InspectorNaming · Ready'}])
+ expect(injected.flatMap(frameOps)).toContainEqual(['set','reply',{target:'InspectorNaming · Ready'}])
 })
 
 test('closing a fallback worker releases the keyboard and restores a kept surface before adoption',async()=>{
@@ -9778,7 +9963,8 @@ test('AGY Tern server aliases render custom stop controls and hide the original 
  expect(text(row+'.target')).toBe('AliasWorker')
  expect(text(row+'.preview')).toBe('Active task cancelled')
  expect(text(row+'.badge')).toBe('Stopped')
- expect(text(row+'.glyph')).toBe('■')
+ expect(ui.props(row+'.icon')).toMatchObject({role:'orch.ico',name:'stop'})
+ expect(text(row+'.glyph')).toBeUndefined()
  const slashStop={
   id:'slashStop',k:'tool',
   p:{title:'tern-orchestration_5e690d87/stop_worker',name:'mcp__tern-orchestration_5e690d87__stop_worker',role:'omp.tool.mcp__tern-orchestration_5e690d87__stop_worker',
@@ -9793,6 +9979,7 @@ test('AGY Tern server aliases render custom stop controls and hide the original 
  expect(text(slashRow+'.target')).toBe('AliasWorker')
  expect(text(slashRow+'.preview')).toBe('Worker process')
  expect(text(slashRow+'.badge')).toBe('Closed')
+ expect(ui.props(slashRow+'.icon')).toMatchObject({role:'orch.ico',name:'x'})
 })
 
 for(const [title,name,role] of [
@@ -9873,7 +10060,7 @@ for(const [kind,label] of [['receipt','a worker receipt'],['question','an ordina
  }
  expect(ui.props(stopRow)?.role).toBe('orch.row')
  expect(ui.text(stopRow+'.verb')).toBe('Stop')
- expect(ui.text(stopRow+'.glyph')).toBe('■')
+ expect(ui.props(stopRow+'.icon')).toMatchObject({role:'orch.ico',name:'stop'})
  expect(ui.props(stopTool)?.hidden).toBe(true)
  expect(ui.props(delegateTool)?.hidden).toBe(true)
  expect(main.filter(id=>id===wrap)).toEqual([wrap])
@@ -9885,7 +10072,7 @@ for(const [kind,label] of [['receipt','a worker receipt'],['question','an ordina
  expect(ui.nodes.has(stopRow)).toBe(true)
  expect(ui.props(stopRow)?.role).toBe('orch.row')
  expect(ui.text(stopRow+'.verb')).toBe('Stop')
- expect(ui.text(stopRow+'.glyph')).toBe('■')
+ expect(ui.props(stopRow+'.icon')).toMatchObject({role:'orch.ico',name:'stop'})
  expect(ui.props(stopTool)?.hidden).toBe(true)
  expect(ui.props(delegateTool)?.hidden).toBe(true)
  expect(main.filter(id=>id===wrap)).toEqual([wrap])
@@ -9902,6 +10089,7 @@ for(const [kind,label] of [['receipt','a worker receipt'],['question','an ordina
  take()
  expect(ui.nodes.has(stopRow)).toBe(true)
  expect(ui.text(stopRow+'.verb')).toBe('Stop')
+ expect(ui.props(stopRow+'.icon')).toMatchObject({role:'orch.ico',name:'stop'})
  expect(ui.text(stopRow+'.target')).toBe('AliasWorker final')
  expect(ui.text(stopRow+'.preview')).toBe('Active task cancelled')
  expect(ui.text(stopRow+'.badge')).toBe('Stopped')

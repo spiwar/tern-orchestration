@@ -8,17 +8,26 @@ const MAX_TOOL_OUTPUT_CHARS=2_000
 const MAX_TOOL_LINES_PER_TURN=12
 const MIDDLE_MARKER='\n[... middle omitted ...]\n'
 
-const HANDOFF_HEADER_RE=/^\[Tern Handoff (h_[a-f0-9]+) \| from=([^\s|\]]+) \| to=([^\s|\]]+) \| turns=(\d+)\/(\d+) \| omitted=(\d+) \| workers=(\d+)(?: \| file=([^\r\n]+))?\](?:\r?\n|$)/
+const HANDOFF_HEADER_RE=/^\[Tern Handoff (h_[a-f0-9]+) \| from=([^\s|\]]+) \| to=([^\s|\]]+) \| turns=(\d+)\/(\d+) \| omitted=(\d+) \| workers=(\d+)(?: \| source_model=([^\s|\]]+))?(?: \| target_model=([^\s|\]]+))?(?: \| file=([^\r\n]+))?\](?:\r?\n|$)/
 const NEXT_STEP='\n\nNext step:\n'
 
 export interface ParsedHandoffHeader{
- id:string;from:string;to:string;included:number;total:number;omitted:number;workers:number;file?:string
+ id:string;from:string;to:string;included:number;total:number;omitted:number;workers:number;sourceModel?:string;targetModel?:string;file?:string
+}
+
+function decodeHeaderValue(value:string|undefined){
+ if(value===undefined)return
+ try{return decodeURIComponent(value)}catch{return value}
 }
 
 export function parseHandoffHeader(text:string):ParsedHandoffHeader|undefined{
  const m=text.trimStart().match(HANDOFF_HEADER_RE)
  if(!m)return
- return{id:m[1],from:m[2],to:m[3],included:Number(m[4]),total:Number(m[5]),omitted:Number(m[6]),workers:Number(m[7]),file:m[8]}
+ const sourceModel=decodeHeaderValue(m[8]),targetModel=decodeHeaderValue(m[9])
+ return{
+  id:m[1],from:m[2],to:m[3],included:Number(m[4]),total:Number(m[5]),omitted:Number(m[6]),workers:Number(m[7]),
+  ...(sourceModel!==undefined?{sourceModel}:{}),...(targetModel!==undefined?{targetModel}:{}),file:m[10],
+ }
 }
 export function handoffNextStep(text:string){
  const start=text.lastIndexOf(NEXT_STEP)
@@ -251,7 +260,7 @@ export function writeTranscriptFile(dataDir:string,handoffId:string,content:stri
 export function buildHandoffPacket(opts:{
  handoffId:string;dataDir:string;sourceAgent:string;targetAgent:string;cwd:string;
  rawTurns:HandoffTurn[];workers:WorkerRecord[];transferWorkers:boolean;
- git?:string;brief?:string;nextStep?:string;budgetBytes?:number;
+ git?:string;brief?:string;nextStep?:string;budgetBytes?:number;sourceModel?:string;targetModel?:string;
 }){
  const full=fullTurns(opts.rawTurns)
  const turns=compactTurns(full.turns)
@@ -281,10 +290,15 @@ export function buildHandoffPacket(opts:{
  const nextText=opts.nextStep?.trim()
   ||'Briefly state where the prior session stopped and continue from there. Ask only if the session context and workspace do not provide enough information to proceed.'
  const nextSection=`Next step:\n${fitMiddle(quoteSlashCommands(nextText),8000)}`
- const overhead=Buffer.byteLength([...fixedSections,nextSection,transcriptPath,transcriptPath,opts.sourceAgent,opts.targetAgent].join('\n\n'))+600
+ const sourceModel=opts.sourceModel?.trim()||undefined,targetModel=opts.targetModel?.trim()||undefined
+ const modelFields=[
+  ...(sourceModel?[`source_model=${encodeURIComponent(sourceModel)}`]:[]),
+  ...(targetModel?[`target_model=${encodeURIComponent(targetModel)}`]:[]),
+ ]
+ const overhead=Buffer.byteLength([...fixedSections,nextSection,transcriptPath,transcriptPath,opts.sourceAgent,opts.targetAgent,...modelFields].join('\n\n'))+600
  const historyBudget=Math.max(0,totalBudget-overhead)
  const selected=selectHandoffTurns(turns,historyBudget)
- const header=`[Tern Handoff ${opts.handoffId} | from=${opts.sourceAgent} | to=${opts.targetAgent} | turns=${selected.turnsIncluded}/${turns.length} | omitted=${selected.turnsOmitted} | workers=${opts.workers.length} | file=${transcriptPath}]`
+ const header=`[Tern Handoff ${opts.handoffId} | from=${opts.sourceAgent} | to=${opts.targetAgent} | turns=${selected.turnsIncluded}/${turns.length} | omitted=${selected.turnsOmitted} | workers=${opts.workers.length}${modelFields.length?` | ${modelFields.join(' | ')}`:''} | file=${transcriptPath}]`
  const omittedNote=selected.turnsOmitted>0
   ?` Omitted turns: #${selected.omittedIndices.slice(-20).join(', #')}${selected.omittedIndices.length>20?` (+${selected.omittedIndices.length-20} older)`:''}. Read ${transcriptPath} or call read_handoff("${opts.handoffId}") only if needed.`
   :` Full transcript saved at ${transcriptPath}.`

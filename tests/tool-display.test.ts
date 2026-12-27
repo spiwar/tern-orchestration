@@ -131,11 +131,10 @@ test('all coordinator tools parse nested wrappers, native roles and direct argum
   ['delegate_task','Delegate task',{name:'Review',task:'Test',agent:'codex'}],
   ['send_to_worker','Steer worker',{worker_id:'w_1',task:'Run it',mode:'steer'}],
   ['reply_to_worker','Reply to worker',{question_id:'q_1',answer:'Go'}],
-  ['answer_worker','Answer worker',{question_id:'q_1',answer:'Go'}],
   ['read_worker','Read worker',{worker_id:'w_1',view:'tools'}],
   ['stop_worker','Close worker',{worker_id:'w_1',close:true}],
   ['message_session','Replied to',{reply_to:'msg_1',message:'Hello, world'}],
-  ['handoff_session','Hand off ⇄',{agent:'codex',model:'gpt-5.4',next_step:'Go'}],
+  ['handoff_session','Hand off',{agent:'codex',model:'gpt-5.4',next_step:'Go'}],
   ['read_handoff','Read handoff',{handoff_id:'h_1',offset:5}],
   ['render_widget','Render chart',{kind:'chart',title:'Usage'}],
   ['list_agents','List agents',{agent:'claude'}],
@@ -259,7 +258,7 @@ test('tool detail queries use receipt IDs and ACP argument prefixes without empt
  expect(query('send_to_worker','task="Complete", worker_id=w_1',dispatch)).toBeUndefined()
  expect(query('message_session','message="'+prefix+'…"',{message_id:'msg_1'})).toEqual({tool:'message_session',id:'msg_1'})
  expect(query('message_session','message="Hello"',{message_id:'msg_1'})).toBeUndefined()
- for(const tool of ['reply_to_worker','answer_worker'] as const){
+ for(const tool of ['reply_to_worker'] as const){
   const args={question_id:'q_1',answer:prefix+'…'}
   expect(toolDetailQuery({tool,args})).toBeUndefined()
   expect(toolDetailQuery({tool,args,result:{}})).toBeUndefined()
@@ -297,7 +296,6 @@ test('ACP worker controls present the same name, preview and MCP metadata across
  for(const [tool,args,title,target] of [
   ['send_to_worker','mode="steer", task="Review, then\\nverify", worker_id="w_1"','Steer worker','InspectorNaming · Review, then verify'],
   ['reply_to_worker','question_id="q_2", answer="Use \\"safe\\" defaults"','Reply to worker','InspectorNaming · Use "safe" defaults'],
-  ['answer_worker','worker_id=w_1, question_id=q_missing, answer="Yes"','Answer worker','InspectorNaming · Yes'],
   ['read_worker','worker_id=w_1, offset=10, view="tools"','Read worker','InspectorNaming · tools · offset 10'],
   ['stop_worker','close=true, worker_id=w_1','Close worker','InspectorNaming'],
  ]){

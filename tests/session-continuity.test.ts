@@ -174,7 +174,7 @@ test('four Antigravity workers follow the conversation from A to B, not a fork o
 
  const review=await json('/api/widget/action',{action:'review',workerId:waiting,coordinatorId:b.id,generation:b.generation,pane:b.pane,windowKey:b.windowKey})
  expect(review).toMatchObject({question:expect.stringContaining('Apply reviewed change'),options:expect.arrayContaining(['Allow [allow]'])})
- expect(await tool(b,'answer_worker',{worker_id:waiting,question_id:review.questionId,answer:'Allow [allow]'})).toEqual({ok:true})
+ expect(await tool(b,'reply_to_worker',{worker_id:waiting,question_id:review.questionId,answer:'Allow [allow]'})).toEqual({ok:true})
  expect(await permission).toEqual({outcome:{outcome:'selected',optionId:'allow'}})
  await finish(turns.get(running)![0],'Documentation review completed in B')
  const newWake:ScopedWake=(await destination.next('wake_coordinator')).wake

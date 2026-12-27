@@ -97,8 +97,6 @@ const avatarCss=`[data-role="orch.agent.wrap"] { align-items: flex-start; gap: 8
 .sf-col:is([data-role="orch.peer"], [data-role="orch.peer.out"]):has(> .sf-section:not(.collapsed)) > [data-role="orch.peer.preview"] { display: none; }
 .sf-col:is([data-role="orch.row"], [data-role="orch.row.open"]), .sf-col[data-role="omp.fleet.receipt"]:has(> [data-role="orch.line"]) { flex-direction: column; align-items: stretch; gap: 4px; padding: 3px 4px; min-width: 0; background: transparent; border: none; box-shadow: none; }
 .sf-col[data-role="omp.fleet.receipt"]:has(> [data-role="orch.line"])::after { content: none; }
-.sf-work-line[data-kind="receipt"]:has(+ [data-role="omp.fleet.receipt"][data-status="asked"]) .sf-work-ic > * { display: none; }
-.sf-work-line[data-kind="receipt"]:has(+ [data-role="omp.fleet.receipt"][data-status="asked"]) .sf-work-ic::before { content: "?"; font: 700 12px/14px var(--sans); color: var(--warn-ink); }
 .sf-col > .sf-row[data-role="orch.line"], .sf-col > .sf-row[data-role="orch.line"].sf-act { align-self: stretch; width: 100%; }
 .sf-col[data-role="omp.fleet.receipt"]:not(.sf-work-open) > [data-role="orch.receipt.detail"] { display: none; }
 .sf-col[data-role="omp.fleet.receipt"]:not(.sf-work-open):has(> [data-role="orch.receipt.detail"]) [data-role="orch.right"] > :not([data-role="orch.chev"]) { display: none; }
@@ -122,10 +120,10 @@ const avatarCss=`[data-role="orch.agent.wrap"] { align-items: flex-start; gap: 8
 .sf-row[data-role="orch.chips"] { gap: 6px; flex-wrap: wrap; align-items: center; }
 .sf-row[data-role="orch.pin"] { gap: 6px; align-items: baseline; }
 .sf-icon[data-role="orch.ico"], .sf-icon[data-role="orch.ico"] .ico { width: 14px; height: 14px; color: var(--t3); flex: none; }
-[data-role="orch.line"] > [data-role^="orch.g."] { width: 12px; text-align: center; color: var(--t4); }
-[data-role="orch.line"] > [data-role="orch.g.warn"], [data-role="orch.line"]:has(> [data-role="orch.g.warn"]) > [data-role="omp.fleet.receipt.verb"] { color: var(--warn-ink); }
-[data-role="orch.line"] > [data-role="orch.g.ok"], [data-role="orch.line"]:has(> [data-role="orch.g.ok"]) > [data-role="omp.fleet.receipt.verb"] { color: var(--ok-ink); }
-[data-role="orch.line"] > [data-role="orch.g.bad"], [data-role="orch.line"]:has(> [data-role="orch.g.bad"]) > [data-role="omp.fleet.receipt.verb"] { color: var(--bad-ink); }
+.sf-col[data-role="omp.fleet.receipt"][data-status="asked"] [data-role="omp.fleet.receipt.verb"] { color: var(--warn-ink); }
+.sf-col[data-role="omp.fleet.receipt"][data-status="done"] [data-role="omp.fleet.receipt.verb"] { color: var(--ok-ink); }
+.sf-col[data-role="omp.fleet.receipt"][data-status="failed"] [data-role="omp.fleet.receipt.verb"] { color: var(--bad-ink); }
+.sf-col[data-role="omp.fleet.receipt"][data-status="stopped"] [data-role="omp.fleet.receipt.verb"] { color: var(--t3); }
 [data-role="orch.avatar"].logo .av-face { background: transparent; border: none; box-shadow: none; padding: 0; }
 [data-role="orch.avatar"].logo .av-face svg, [data-role="orch.avatar"].logo .av-face .ico { width: 100%; height: 100%; }
 [data-role="omp.composer.model"] > .sf-icon[data-role="orch.composer.model.icon"] { color: var(--t1); flex-shrink: 0; }
@@ -135,6 +133,18 @@ const avatarCss=`[data-role="orch.agent.wrap"] { align-items: flex-start; gap: 8
 const acpWelcomeCss=`[data-role="omp.welcome"] [data-role="omp.welcome.logo"] { color: var(--t1); }
 [data-role="omp.welcome"] [data-role="omp.welcome.logo"]::after { display: none !important; opacity: 0 !important; }
 [data-role="omp.welcome"] [data-role="omp.welcome.logo"] .sf-img-svg { opacity: 1 !important; }`
+const handoffCss=`[data-role="orch.handoff.from"], [data-role="orch.handoff.to"] { color: var(--t1); }
+.sf-icon[data-role="orch.handoff.arrow"] { width: 14px; height: 14px; color: var(--t3); flex: none; margin: 0 2px; }
+.sf-icon[data-role="orch.handoff.arrow"] .ico { width: 14px; height: 14px; }
+.sf-row[data-role="orch.line"]:has(> [data-role="orch.handoff.from"]) { flex-wrap: wrap; column-gap: 8px; row-gap: 2px; }
+.sf-row[data-role="orch.line"]:has(> [data-role="orch.handoff.from"]) > [data-role="orch.preview"] { flex-basis: 64px; }
+[data-role="orch.row.open"] > :is([data-role="orch.handoff.next"], [data-role="orch.handoff.brief"]) { margin: 0; padding-left: 24px; font: 13px/19px var(--sans); color: var(--t2); }
+[data-role="orch.row.open"] > [data-role="orch.handoff.brief"] { margin-top: -2px; }
+.sf-row[data-role="orch.chips"] > .sf-section[data-role="orch.handoff.context"] { flex: 0 0 auto; padding: 1px 8px; border-radius: 999px; background: var(--bg-2); box-shadow: inset 0 0 0 1px var(--l2); font: 12px/18px var(--sans); color: var(--t2); }
+.sf-row[data-role="orch.chips"] > .sf-section[data-role="orch.handoff.context"]:not(.collapsed) { flex-basis: 100%; padding: 0; background: transparent; box-shadow: none; }
+.sf-col[data-chat-part="prompt"]:is([data-role="orch.row"], [data-role="orch.row.open"]) > .sf-row[data-role="orch.line"]:has(> [data-role="orch.handoff.from"]) { pointer-events: auto; }
+.sf-col[data-chat-part="prompt"]:is([data-role="orch.row"], [data-role="orch.row.open"]) > .sf-row[data-role="orch.chips"]:has(> .sf-section[data-role="orch.handoff.context"]) { pointer-events: auto; }
+.sf-col[data-chat-part="prompt"]:is([data-role="orch.row"], [data-role="orch.row.open"]) > .sf-row[data-role="orch.chips"] > .sf-section[data-role="orch.handoff.context"] { pointer-events: auto; }`
 function providerAvatar(id:string,agent:string,name:string,status?:WorkerStatus,size:'xs'|'sm'|'md'='xs'):ViewNode{
  return{id,k:'avatar',p:{role:'orch.avatar',icon:providerProfile(agent).icon,text:name,seed:agent,size,status:status?avatarStatus[status]:undefined,title:name}}
 }
@@ -154,7 +164,7 @@ function receiptNode(id:string,match:RegExpMatchArray,worker:TrayWorkerSnapshot|
  const [,workerId,outcome,body]=match
  const status=outcome==='asks'?'asked':outcome==='failed'||outcome==='stopped'?outcome:'done'
  const verb=status==='done'?'finished':status
- const [glyph,color,tone]={asked:['?','warn','warning'],done:['✓','ok','success'],failed:['▲','bad','error'],stopped:['■','dim','muted']}[status]
+ const tone={asked:'warning',done:'success',failed:'error',stopped:'muted'}[status]
  const meta=worker?[formatModelLabel(worker.model,worker.effort)||worker.model,`${(worker.elapsedMs/1000).toFixed(1)}s`,`${worker.toolCount} ${worker.toolCount===1?'tool':'tools'}`].filter(Boolean).join(' · '):''
  const details=body.replace(/\s(?:Only call read_worker\("w_[a-f0-9]+"\)[^\r\n]*|Use read_worker\("w_[a-f0-9]+"\)[^\r\n]*|Use reply_to_worker\("q_[\w-]+",\s*answer\)\.?)\s*$/,'')
  const parsed=details.replace(/^(?: dispatch \S+ without report_done\.|[.:]) ?/,'')
@@ -169,7 +179,6 @@ function receiptNode(id:string,match:RegExpMatchArray,worker:TrayWorkerSnapshot|
  const actions=worker?workerActions(id,worker,readOnly):[btn(id+'.open','Open','tray.open='+workerId)]
  return col(id,'omp.fleet.receipt',[
   row(id+'.head','orch.line',[
-   txt(id+'.glyph','orch.g.'+color,glyph,{tone}),
    providerAvatar(id+'.av',worker?.agent??'',worker?.name??workerId,status==='asked'?undefined:status),
    txt(id+'.name','omp.fleet.receipt.name',worker?.name??workerId),
    txt(id+'.verb','omp.fleet.receipt.verb',verb,{tone}),
@@ -243,8 +252,9 @@ function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded,nat
  }
  const id='orch.row.'+key
  const leading:ViewNode[]=[],details:ViewNode[]=[],right:ViewNode[]=[]
+ let avatarNode:ViewNode|undefined
  const icon=(name:string)=>leading.push({id:id+'.icon',k:'icon',p:{role:'orch.ico',name}})
- const avatar=(agent:string,name:string)=>leading.push(providerAvatar(id+'.av',agent,name))
+ const avatar=(agent:string,name:string)=>{avatarNode=providerAvatar(id+'.av',agent,name)}
  const label=(text:string,tone?:string)=>right.push(badge(id+'.badge',text,tone))
  const body=(text:string)=>{if(text)details.push(txt(id+'.body','orch.body',text))}
  let verb='',target='',meta='',preview=''
@@ -256,12 +266,12 @@ function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded,nat
   else if(excerpt)label(charLabel(excerpt.length))
  }
  switch(tool){
-  case 'send_to_worker':case 'reply_to_worker':case 'answer_worker':case 'read_worker':case 'stop_worker':{
+  case 'send_to_worker':case 'reply_to_worker':case 'read_worker':case 'stop_worker':{
    target=worker?.name||stringField(r.name)||stringField(args.worker_id)||stringField(r.worker_id)||stringField(args.question_id)
    if(!target)return
-   if(tool==='stop_worker')leading.push(txt(id+'.glyph','orch.g.bad','■'))
    avatar(worker?.agent||stringField(r.agent),target)
    if(tool==='read_worker'){
+    icon('file')
     const view=stringField(args.view)||stringField(r.view)||'summary'
     verb='Read'
     const offset=Number(args.offset??r.offset)
@@ -272,6 +282,7 @@ function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded,nat
     if(ref&&details.length&&expanded)right.push(btn(id+'.open','Open','tray.open='+ref))
    }else if(tool==='stop_worker'){
     const close=args.close===true||args.close==='true'
+    icon(close?'x':'stop')
     verb=close?'Close':'Stop'
     const detail=stringField(r.message)
     if(detail&&!/^(?:stopped|closed)\.?$/i.test(detail))body(detail)
@@ -281,12 +292,14 @@ function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded,nat
     preview=stringField(tool==='send_to_worker'?args.task:args.answer)
     if(!incompleteArgument(preview)||/[\r\n]/.test(preview))body(preview)
     if(tool==='send_to_worker'){
-     verb=args.mode==='steer'?'Steer →':args.mode==='steer_after_tool'?'Steer after tool →':args.mode==='interrupt'?'Interrupt →':'Send →'
+     icon(args.mode==='steer'||args.mode==='steer_after_tool'?'forward':args.mode==='interrupt'?'pause':'send')
+     verb=args.mode==='steer'?'Steer':args.mode==='steer_after_tool'?'Steer after tool':args.mode==='interrupt'?'Interrupt':'Send'
      const delivery=/^w_[\w-]+$/.test(stringField(r.worker_id))?deliveryLabel(r):undefined
      if(delivery)label(delivery.startsWith('Queued')?'Queued':delivery,delivery==='Steered'?'success':delivery==='Interrupted'?'warning':undefined)
     }else{
-     verb=tool==='reply_to_worker'?'Reply ↩':'Answer ↩'
-     if(settled||r.ok)label(tool==='reply_to_worker'?'Replied':'Answered')
+     icon('message')
+     verb='Reply'
+     if(settled||r.ok)label('Replied')
     }
    }
    break
@@ -296,7 +309,8 @@ function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded,nat
    target=formatModelLabel(r.model||args.model,r.effort||args.effort)||agent
    if(!target)return
    avatar(agent,target)
-   verb='Hand off ⇄'
+   icon('swap')
+   verb='Hand off'
    const brief=stringField(args.brief),next=stringField(args.next_step)
    const placement=(r.placement??args.placement)==='split'?'Split':'New tab'
    preview=[placement,next||brief].filter(Boolean).join(' · ')
@@ -391,6 +405,7 @@ function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded,nat
   :tool==='send_to_worker'&&args.mode==='interrupt'?'orch.verb.interrupt':'orch.verb'
  const head=row(id+'.head','orch.line',[
   ...leading,txt(id+'.verb',verbRole,verb),
+  ...(avatarNode?[avatarNode]:[]),
   ...(target?[txt(id+'.target','orch.target',target)]:[]),
   ...(meta?[txt(id+'.meta','orch.mono','· '+meta)]:[]),
   ...(!open&&preview?[txt(id+'.preview','orch.preview',oneLine(preview))]:[]),
@@ -398,17 +413,50 @@ function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded,nat
  ],details.length?{actions:{click:'orch.row.toggle='+key}}:{})
  return col(id,open?'orch.row.open':'orch.row',[head,...(open?details:[])],{hidden})
 }
-function handoffCardNode(id:string,header:ParsedHandoffHeader,fullText:string,hidden:boolean):ViewNode{
+function handoffBrief(text:string){
+ const history=text.indexOf('\n\nConversation history')
+ const scope=history>=0?text.slice(0,history):text
+ const marker='\n\nDeparting brief:\n'
+ const start=scope.indexOf(marker)
+ if(start<0)return
+ const rest=scope.slice(start+marker.length)
+ const end=rest.search(/\r?\n\r?\n(?:Workspace git state:|Orchestration workers(?: \(|:)|Next step:\r?\n)/)
+ return (end<0?rest:rest.slice(0,end)).trim()||undefined
+}
+function handoffModel(agent:string,model?:string){
+ const formatted=typeof model==='string'?formatModelLabel(model)||model.trim():''
+ return formatted||providerProfile(agent).name||agent||'agent'
+}
+function handoffCardNode(id:string,header:ParsedHandoffHeader,fullText:string,hidden:boolean,open:boolean):ViewNode{
  const nextStep=handoffNextStep(fullText)
- const meta=[
-  `${header.included}/${header.total} turns`,
-  header.omitted?`${header.omitted} omitted`:undefined,
-  header.workers?`${header.workers} ${header.workers===1?'worker':'workers'}`:undefined,
- ].filter(Boolean).join(' · ')
+ const brief=handoffBrief(fullText)
+ const source=handoffModel(header.from,header.sourceModel)
+ const target=handoffModel(header.to,header.targetModel)
+ const meta=[`${header.included}/${header.total} turns`,header.workers?countLabel(header.workers,'worker'):undefined].filter(Boolean).join(' · ')
+ const head=row(`${id}.head`,'orch.line',[
+  {id:`${id}.icon`,k:'icon',p:{role:'orch.ico',name:'swap'}},
+  txt(`${id}.verb`,'orch.verb.handoff','Handoff'),
+  providerAvatar(`${id}.from.av`,header.from,source),
+  txt(`${id}.from`,'orch.handoff.from',source),
+  {id:`${id}.arrow`,k:'icon',p:{role:'orch.handoff.arrow',name:'arrow-right'}},
+  providerAvatar(`${id}.to.av`,header.to,target),
+  txt(`${id}.to`,'orch.handoff.to',target),
+  ...(!open&&nextStep?[txt(`${id}.preview`,'orch.preview',oneLine(nextStep))]:[]),
+  row(`${id}.right`,'orch.right',[
+   badge(`${id}.meta`,meta),
+   disclosure(id,open),
+  ]),
+ ],{actions:{click:`orch.handoff.toggle=${id}`}})
  const body:ViewNode[]=[]
- if(nextStep)body.push(md(`${id}.next`,nextStep))
- body.push({id:`${id}.context`,k:'section',p:{head:'Handoff context',collapsible:true,collapsed:true},c:[md(`${id}.full`,fullText)]})
- return{id,k:'card',p:{role:'omp.user',chatPart:'prompt',head:`Handed off from ${header.from} · ${meta}`,tone:'user',hidden},c:body}
+ if(open){
+  if(nextStep)body.push({id:`${id}.next`,k:'md',p:{role:'orch.handoff.next',text:nextStep}})
+  if(brief)body.push({id:`${id}.brief`,k:'md',p:{role:'orch.handoff.brief',text:brief}})
+  const chips:ViewNode[]=[]
+  if(header.omitted>0)chips.push(badge(`${id}.omitted`,`${countLabel(header.omitted,'turn')} omitted`))
+  chips.push({id:`${id}.context`,k:'section',p:{role:'orch.handoff.context',head:'Handoff context',collapsible:true,collapsed:true},c:[md(`${id}.full`,fullText)]})
+  body.push(row(`${id}.chips`,'orch.chips',chips,{wrap:true}))
+ }
+ return col(id,open?'orch.row.open':'orch.row',[head,...body],{chatPart:'prompt',hidden})
 }
 function splitToolVerb(text:string){
  const [verb,...words]=oneLine(text).replace(/^tern-orchestration:\s*/i,'').split(' ')
@@ -1750,7 +1798,7 @@ export class TspProxy{
   }
   if(this.composerSeen&&!this.avatarStylesInstalled){
    this.avatarStylesInstalled=true
-   const css=this.surfaceKind==='acp'?`${avatarCss}\n${acpWelcomeCss}`:avatarCss
+   const css=this.surfaceKind==='acp'?`${avatarCss}\n${handoffCss}\n${acpWelcomeCss}`:`${avatarCss}\n${handoffCss}`
    this.writeInjected(tspOutput('s',{sf:this.surfaceId,name:'orch-avatars',css},'orch-avatars',this.apcLimit))
   }
   this.flushWorkerChat()
@@ -2060,7 +2108,7 @@ export class TspProxy{
    const fullText=receipt?.text??raw
    const receipts:ViewNode[]=[]
    const hidden=!!this.activeWorkerId
-   if(handoff)receipts.push(handoffCardNode('orch.handoff.'+root,handoff,fullText,hidden))
+   if(handoff){const id='orch.handoff.'+root;receipts.push(handoffCardNode(id,handoff,fullText,hidden,!!prompt.expanded?.has(id)))}
    else if(this.surfaceKind!=='omp'||receipt){
     const blocks=receipt?.encoded?[fullText]:wakeBlocks(fullText)
     for(const [i,block] of blocks.entries()){
@@ -2310,7 +2358,7 @@ export class TspProxy{
   switch(tool){
    case 'message_session':return !incompleteArgument(args.message)
    case 'send_to_worker':return !incompleteArgument(args.task)
-   case 'reply_to_worker':case 'answer_worker':return !incompleteArgument(args.answer)
+   case 'reply_to_worker':return !incompleteArgument(args.answer)
    case 'read_worker':case 'stop_worker':return !!stringField(args.worker_id)
    case 'handoff_session':return !!(stringField(args.agent)||stringField(args.brief)||stringField(args.next_step))
    case 'list_agents':return !!(stringField(args.agent)||args.refresh===true)
@@ -2372,7 +2420,7 @@ export class TspProxy{
    this.injectOps(ops)
    return
   }
-  if((query.tool==='reply_to_worker'||query.tool==='answer_worker')&&!stringField(detail?.answer))detail=undefined
+  if(query.tool==='reply_to_worker'&&!stringField(detail?.answer))detail=undefined
   request.value=detail
   if(!tool.receipt||JSON.stringify(toolDetailQuery(tool.receipt))!==key)return
   if(!detail&&!retryDetail(request,tool.receipt))return
@@ -2426,6 +2474,15 @@ export class TspProxy{
    if(tool?.row?.node.c?.[0].p?.actions?.click===act){
     tool.open=!tool.open
     this.coordinatorRows(ops)
+   }
+  }else if(act.startsWith('orch.handoff.toggle=')){
+   const id=act.slice('orch.handoff.toggle='.length)
+   for(const [root,prompt] of this.wakePrompts){
+    if(!prompt.receipts.some(node=>node.id===id))continue
+    const expanded=prompt.expanded??=new Set()
+    if(!expanded.delete(id))expanded.add(id)
+    this.wakeReceiptOps(ops,new Set([root]))
+    break
    }
   }else{
    const id=act.slice('orch.receipt.toggle='.length)
@@ -5645,7 +5702,7 @@ export class TspProxy{
     if(/^(kill|revive|stop|dismiss|dismiss_all)(?:[=:]|$)/.test(act)&&
      (hub||id==='orch.tray'||this.nativeTrayId&&this.inNativeTray(id,this.nativeTrayId)))return true
    }
-   if(act==='orch.row.toggle'||act==='orch.receipt.toggle'||act.startsWith('orch.row.toggle=')||act.startsWith('orch.receipt.toggle=')){
+   if(act==='orch.row.toggle'||act==='orch.receipt.toggle'||act==='orch.handoff.toggle'||act.startsWith('orch.row.toggle=')||act.startsWith('orch.receipt.toggle=')||act.startsWith('orch.handoff.toggle=')){
     if(!screen&&!worker&&(j.ev==='action'||j.ev==='act')){
      if(act.includes('='))this.toggleInline(act)
      else if(typeof j.value==='string'&&j.value)this.toggleInline(act+'='+j.value)

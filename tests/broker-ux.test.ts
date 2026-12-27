@@ -164,7 +164,7 @@ test('interactive ACP permission wakes show the tool and resolve with real optio
  for(const [answer,tool,response] of [
   ['acp-always','reply_to_worker',{outcome:{outcome:'selected',optionId:'acp-always'}}],
   ['allow','reply_to_worker',{outcome:{outcome:'selected',optionId:'acp-yes'}}],
-  ['deny','answer_worker',{outcome:{outcome:'cancelled'}}],
+  ['deny','reply_to_worker',{outcome:{outcome:'cancelled'}}],
   ['acp-no','reply_to_worker',{outcome:{outcome:'cancelled'}}]
  ] as const){
   const pending=b.permission(worker,dispatch,request)

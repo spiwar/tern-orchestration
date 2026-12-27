@@ -174,14 +174,15 @@ test('tool detail matches Tern summary escapes and rejects ambiguous Windows pat
  for(const prefix of [wire,decoded])expect((await detail({...steer,prefix})).status).toBe(404)
 })
 
-test('tool detail exposes both question aliases only after an answer is recorded',async()=>{
+test('tool detail exposes the question only after an answer is recorded',async()=>{
  const {b,owner,detail,verify}=await toolDetailBroker()
  const {worker_id,dispatch_id}=await b.delegate({task:'Ask for a decision'},owner)
  const question='Which of the two alternatives should I use?',answer='Use the first option and keep the existing defaults.'
  const {id}=b.store.question({workerId:worker_id,dispatchId:dispatch_id,question})
- for(const tool of ['reply_to_worker','answer_worker'])expect((await detail({tool,id})).status).toBe(404)
+ expect((await detail({tool:'reply_to_worker',id})).status).toBe(404)
  b.store.answerQuestion(id,answer)
- for(const tool of ['reply_to_worker','answer_worker'])await verify({tool,id},{question,answer,worker_id})
+ await verify({tool:'reply_to_worker',id},{question,answer,worker_id})
+ expect((await detail({tool:'answer_worker',id})).status).toBe(400)
 })
 
 test('tool detail preserves ordered pins through clear and restart and prevents cross-session overwrites',async()=>{
@@ -953,7 +954,7 @@ test('omp tool detail publishes only from a live writable native omp binding and
 test('omp tool detail validates tool names, ids, args and results',async()=>{
  const {b,owner,attach,publish,detail}=await ompToolDetailBroker()
  const valid={tool:'omp',id:'call_1',name:'list_agents',args:{refresh:true},result:{agents:[]}}
- const names=['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','answer_worker','stop_worker','handoff_session','read_handoff','render_widget','message_session','annotate_chat']
+ const names=['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','stop_worker','handoff_session','read_handoff','render_widget','message_session','annotate_chat']
  for(const name of names){
   const input={...valid,id:'call_'+name,name}
   expect((await publish(input)).status).toBe(200)

@@ -324,7 +324,7 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
    }
    case 'send_to_worker':
     return {args:detailPick(args,['worker_id','task','mode']),result:detailPick(result,['worker_id','dispatch_id','message_id','delivery','status','steer_fallback','queued_count','waiting_tool'])}
-   case 'reply_to_worker':case 'answer_worker':
+   case 'reply_to_worker':
     return {args:detailPick(args,['worker_id','question_id','answer']),result:detailPick(result,['ok','worker_id','question_id','status','answer'])}
    case 'read_worker':
     return {args:detailPick(args,['worker_id','view','offset']),result:detailPick(result,['worker_id','view','offset','status','tool_count','total','total_chars','has_more','next_offset','summary','error','name','agent','model','effort','elapsed_ms'])}
@@ -501,8 +501,6 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
   },
  ))
 
- register('answer_worker','Answer worker','Answer a question from a worker.',object(question),reply,replyRenderers('Answer','Answered'),confirmation)
-
  register('stop_worker','Stop worker','Cancel the active turn or close the worker process.',object({
   worker_id:workerId,close:optional(Type.Boolean({description:'Close the worker process.'})),
  }), (args,_ctx,request,signal)=>request(target(args,'stop'),{close:args.close},signal),workerRenderers(
@@ -512,7 +510,7 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
 
  function handoffTitle(d:Fields){
   const target=modelLabel(d.model,d.effort)||d.target_agent||d.agent
-  return target?'Hand off ⇄ '+target:'Hand off'
+  return target?'Hand off '+target:'Hand off'
  }
 
  register('handoff_session','Hand off session','Open a new Tern agent session with this chat’s context and optionally transfer workers.',object({
