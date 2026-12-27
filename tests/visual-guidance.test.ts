@@ -10,10 +10,10 @@ import {workerPreamble} from '../src/preamble'
 const shims=resolve('shims')
 
 test('base visual guidance includes inline and coordinator formatting guidance',()=>{
- const before=process.env.TERN_ORCH_VISUALS,pack=process.env.TERN_EMOJI_PACK
+ const before=process.env.TERN_ORCH_VISUALS,previousHint=process.env.TERN_EMOJI_GUIDANCE
  try{
   process.env.TERN_ORCH_VISUALS='1'
-  delete process.env.TERN_EMOJI_PACK
+  delete process.env.TERN_EMOJI_GUIDANCE
   const guidance=visualGuidance()
   expect(guidance.length).toBeGreaterThan(0)
   expect(guidance).not.toContain('\r')
@@ -21,18 +21,17 @@ test('base visual guidance includes inline and coordinator formatting guidance',
   for(const token of ['var(--fg)','var(--muted)','var(--border)','var(--surface)','var(--accent)','var(--success)','var(--warning)','var(--error)','var(--c1)','var(--c6)'])expect(guidance).toContain(token)
   expect(guidance).toContain('In ACP coordinator')
  }finally{
-  if(pack!==undefined)process.env.TERN_EMOJI_PACK=pack
+  if(previousHint!==undefined)process.env.TERN_EMOJI_GUIDANCE=previousHint
   if(before===undefined)delete process.env.TERN_ORCH_VISUALS
   else process.env.TERN_ORCH_VISUALS=before
  }
 })
 
 test('worker dispatches include only worker-safe inline Tern formatting and emoji guidance',()=>{
- const before=process.env.TERN_ORCH_VISUALS,pack=process.env.TERN_EMOJI_PACK
- const dir=mkdtempSync(join(tmpdir(),'tern-worker-emoji-'))
+ const before=process.env.TERN_ORCH_VISUALS,previousHint=process.env.TERN_EMOJI_GUIDANCE
  try{
   process.env.TERN_ORCH_VISUALS='1'
-  delete process.env.TERN_EMOJI_PACK
+  delete process.env.TERN_EMOJI_GUIDANCE
   for(const textOnly of [false,true]){
    const task={workerId:'w_test',dispatchId:'d_test',task:'Compare both screenshots.',textOnly}
    const prompt=workerPreamble(task)
@@ -53,8 +52,7 @@ test('worker dispatches include only worker-safe inline Tern formatting and emoj
     expect(prompt).toContain('Optional report_done annotations must quote the coordinator\'s exact chat text.')
    }
   }
-  writeFileSync(join(dir,'win.png'),'')
-  process.env.TERN_EMOJI_PACK=dir
+  process.env.TERN_EMOJI_GUIDANCE=hostHint
   const emojiPrompt=workerPreamble({workerId:'w_test',dispatchId:'d_test',task:'Compare both screenshots.'})
   expect(emojiPrompt).toContain(':win:')
   expect(emojiPrompt).not.toContain('render_widget')
@@ -63,45 +61,27 @@ test('worker dispatches include only worker-safe inline Tern formatting and emoj
   expect(muted).not.toContain('::::tabs')
   expect(muted).toContain(':win:')
  }finally{
-  if(pack===undefined)delete process.env.TERN_EMOJI_PACK
-  else process.env.TERN_EMOJI_PACK=pack
+  if(previousHint===undefined)delete process.env.TERN_EMOJI_GUIDANCE
+  else process.env.TERN_EMOJI_GUIDANCE=previousHint
   if(before===undefined)delete process.env.TERN_ORCH_VISUALS
   else process.env.TERN_ORCH_VISUALS=before
-  rmSync(dir,{recursive:true,force:true})
  }
 })
 
-test('cached visual guidance follows the current emoji pack and drops it when unset',()=>{
+const hostHint='Host policy · 雪. Custom chat emojis: :win:'
+
+test('guidance uses the supplied hint verbatim and never generates one from a pack',()=>{
  const dir=mkdtempSync(join(tmpdir(),'tern-visual-emoji-'))
- const pack=process.env.TERN_EMOJI_PACK,visuals=process.env.TERN_ORCH_VISUALS
  try{
-  process.env.TERN_ORCH_VISUALS='1'
-  delete process.env.TERN_EMOJI_PACK
-  const base=visualGuidance()
-  process.env.TERN_EMOJI_PACK=dir
-  expect(visualGuidance()).toBe(base)
   writeFileSync(join(dir,'win.png'),'')
-  expect(visualGuidance()).toBe(base+'\n\nCustom chat emojis (use in prose when the vibe fits): :win:')
-  process.env.TERN_ORCH_VISUALS='0'
-  expect(visualGuidance()).toBe('Custom chat emojis (use in prose when the vibe fits): :win:')
-  process.env.TERN_ORCH_VISUALS='1'
-  const second=join(dir,'second')
-  mkdirSync(second)
-  writeFileSync(join(second,'wave.png'),'')
-  process.env.TERN_EMOJI_PACK=second
-  expect(visualGuidance()).toContain(':wave:')
-  expect(visualGuidance()).not.toContain(':win:')
-  process.env.TERN_EMOJI_PACK=''
-  expect(visualGuidance()).toBe(base)
-  delete process.env.TERN_EMOJI_PACK
-  expect(visualGuidance()).toBe(base)
- }finally{
-  if(pack===undefined)delete process.env.TERN_EMOJI_PACK
-  else process.env.TERN_EMOJI_PACK=pack
-  if(visuals===undefined)delete process.env.TERN_ORCH_VISUALS
-  else process.env.TERN_ORCH_VISUALS=visuals
-  rmSync(dir,{recursive:true,force:true})
- }
+  const env={TERN_ORCH_VISUALS:'0',TERN_EMOJI_PACK:dir}
+  expect(visualGuidance(env)).toBe('')
+  expect(visualGuidance({...env,TERN_EMOJI_GUIDANCE:''})).toBe('')
+  expect(visualGuidance({...env,TERN_EMOJI_GUIDANCE:hostHint})).toBe(hostHint)
+  expect(visualGuidance({TERN_ORCH_VISUALS:'0',TERN_EMOJI_GUIDANCE:hostHint},{worker:true})).toBe(hostHint)
+  const base=visualGuidance({TERN_ORCH_VISUALS:'1'})
+  expect(visualGuidance({TERN_ORCH_VISUALS:'1',TERN_EMOJI_GUIDANCE:hostHint})).toBe(base+'\n\n'+hostHint)
+ }finally{rmSync(dir,{recursive:true,force:true})}
 })
 
 async function initializeMcp(env:NodeJS.ProcessEnv){
@@ -114,18 +94,14 @@ async function initializeMcp(env:NodeJS.ProcessEnv){
 }
 
 test('Copilot MCP receives emoji guidance once with or without static visual instructions',async()=>{
- const dir=mkdtempSync(join(tmpdir(),'tern-copilot-emoji-'))
- try{
-  writeFileSync(join(dir,'win.png'),'')
-  for(const visuals of ['0','1']){
-   const env=cleanEnv({TERN_ORCH_CONNECTION:'launch',TERN_ORCH_VISUALS:visuals,TERN_EMOJI_PACK:dir,COPILOT_CUSTOM_INSTRUCTIONS_DIRS:undefined})
+ for(const visuals of ['0','1']){
+   const env=cleanEnv({TERN_ORCH_CONNECTION:'launch',TERN_ORCH_VISUALS:visuals,TERN_EMOJI_GUIDANCE:hostHint,COPILOT_CUSTOM_INSTRUCTIONS_DIRS:undefined})
    configureVisuals(env,'copilot',shims)
    expect(env.TERN_ORCH_VISUAL_HINT).toBe('1')
    expect(!!env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS).toBe(visuals==='1')
    const result=await initializeMcp(env)
-   expect(result.instructions).toBe('Custom chat emojis (use in prose when the vibe fits): :win:')
-  }
- }finally{rmSync(dir,{recursive:true,force:true,maxRetries:5})}
+   expect(result.instructions).toBe(hostHint)
+ }
 })
 
 test('only interactive Tern coordinators on the MCP route receive visual instructions',async()=>{
@@ -190,7 +166,7 @@ test('ACP bridges append emoji guidance when every other gateway feature is disa
   expect(gatewayEnabled(env,'codex')).toBe(false)
   const fixture=join(dir,'adapter.cjs')
   writeFileSync(fixture,promptFixture)
-  writeFileSync(join(dir,'win.png'),'')
+  env.TERN_EMOJI_GUIDANCE=hostHint
   expect(gatewayEnabled(env,'codex')).toBe(true)
   const custom={...env}
   configureVisuals(custom,'custom',shims)
@@ -200,7 +176,7 @@ test('ACP bridges append emoji guidance when every other gateway feature is disa
    try{
     await client.request('initialize',{protocolVersion:1})
     const result=await client.request('session/new',{cwd:dir,mcpServers:[]})
-    expect(result.instructions?.content).toEqual([{type:'text',text:'Custom chat emojis (use in prose when the vibe fits): :win:'}])
+    expect(result.instructions?.content).toEqual([{type:'text',text:hostHint}])
    }finally{await client.stop()}
   }
  }finally{rmSync(dir,{recursive:true,force:true,maxRetries:5})}

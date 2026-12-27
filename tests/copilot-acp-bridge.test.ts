@@ -253,7 +253,6 @@ test('composed visualMiddleware + copilotModeMiddleware handles systemPrompt ret
 })
 
 test('Copilot directory instructions take precedence and emoji guidance goes through MCP when configured',async()=>{
- const pack=makeTempDir();writeFileSync(join(pack,'win.png'),'')
  const directory=join(process.cwd(),'skill','visuals')
  const relay={TERN_ORCH_MCP_URL:'http://127.0.0.1:4111/mcp/tab',TERN_ORCH_MCP_TOKEN:'tab-token'}
  const stdio={name:'tern-orchestration',command:'bun',args:['run','cli.ts','mcp'],env:[]}
@@ -265,7 +264,7 @@ test('Copilot directory instructions take precedence and emoji guidance goes thr
   return h
  }
  const standard={sessionCapabilities:{systemPrompt:{}},mcpCapabilities:{http:true}}
- const emojiEnv={...relay,COPILOT_CUSTOM_INSTRUCTIONS_DIRS:directory,TERN_ORCH_VISUALS:'1',TERN_EMOJI_PACK:pack,TERN_ORCH_VISUAL_HINT:'0'}
+ const emojiEnv={...relay,COPILOT_CUSTOM_INSTRUCTIONS_DIRS:directory,TERN_ORCH_VISUALS:'1',TERN_EMOJI_GUIDANCE:'Host policy: :win:',TERN_ORCH_VISUAL_HINT:'0'}
  const http=await start(emojiEnv,standard)
  await http.fromClient({id:1,method:'session/new',params:{cwd:'.',mcpServers:[stdio,other]}})
  const opened=http.agent.at(-1)!
@@ -294,11 +293,10 @@ test('Copilot directory instructions take precedence and emoji guidance goes thr
 })
 
 test('Copilot emoji guidance uses MCP when configured and falls back to prompt without it',async()=>{
- const pack=makeTempDir();writeFileSync(join(pack,'wave.png'),'')
  const relay={TERN_ORCH_MCP_URL:'http://127.0.0.1:4111/mcp/tab',TERN_ORCH_MCP_TOKEN:'tab-token'}
  const stdio={name:'tern-orchestration',command:'bun',args:['run','cli.ts','mcp'],env:[]}
  const standard={sessionCapabilities:{systemPrompt:{}},mcpCapabilities:{http:true}}
- const env={...relay,TERN_ORCH_VISUALS:'0',TERN_EMOJI_PACK:pack,TERN_ORCH_CONNECTION:'conn',TERN_ORCH_VISUAL_HINT:'0'}
+ const env={...relay,TERN_ORCH_VISUALS:'0',TERN_EMOJI_GUIDANCE:'Host policy: :wave:',TERN_ORCH_CONNECTION:'conn',TERN_ORCH_VISUAL_HINT:'0'}
  const h=gatewayHarness([mcpMiddleware('copilot',env),visualMiddleware('copilot',()=>visualGuidance({...env,TERN_ORCH_VISUALS:'0'}),{env})])
  await h.fromClient({id:0,method:'initialize',params:{protocolVersion:1}})
  await h.fromAgent({id:0,result:{agentCapabilities:standard}})
@@ -376,7 +374,7 @@ createInterface({input:process.stdin}).on('line',line=>{
  expect(enabled.opened.modes.availableModes.map((m:{id:string})=>m.id)).toEqual(['copilot:ask','copilot:auto','copilot:full-access'])
  expect(enabled.switched.modes.currentModeId).toBe('copilot:auto')
 
- const disabled=await runCheck(['copilot-acp-bridge'],{TERN_ORCH_CONNECTION:'conn-1',TERN_ORCH_VISUALS:'0',TERN_ORCH_COPILOT_BRIDGED:'',TERN_EMOJI_PACK:''})
+ const disabled=await runCheck(['copilot-acp-bridge'],{TERN_ORCH_CONNECTION:'conn-1',TERN_ORCH_VISUALS:'0',TERN_ORCH_COPILOT_BRIDGED:'',TERN_EMOJI_GUIDANCE:''})
  expect(disabled.info.bridged).toBe('1')
  expect(disabled.info.receivedPrompt).toBeUndefined()
  expect(disabled.opened.modes.availableModes.map((m:{id:string})=>m.id)).toEqual(['copilot:ask','copilot:auto','copilot:full-access'])

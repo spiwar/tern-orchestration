@@ -224,9 +224,7 @@ test('Antigravity antigravity route covers load/resume without redundant MCP fal
 })
 
 test('Antigravity load/resume injects current visual and emoji guidance once on the first normal prompt',()=>{
- const dir=tempDir()
- writeFileSync(join(dir,'win.png'),'')
- const env:NodeJS.ProcessEnv={TERN_ORCH_VISUALS:'1',TERN_EMOJI_PACK:dir}
+ const env:NodeJS.ProcessEnv={TERN_ORCH_VISUALS:'1',TERN_EMOJI_GUIDANCE:'Host policy. Custom chat emojis: :win:'}
  const expected=visualGuidance(env)
  expect(expected).toContain(':win:')
  for(const method of ['session/load','session/resume']){
@@ -289,11 +287,23 @@ test('Antigravity load/resume replays hide injected guidance without hiding user
  bridge.fromAgent(hidden);expect(received).toHaveLength(0)
  bridge.fromAgent(visible);expect(received).toEqual([visible])
  bridge.fromAgent(JSON.stringify({id:32,result:{sessionId:'replay'}}))
- const env:NodeJS.ProcessEnv={TERN_ORCH_VISUALS:'1',TERN_EMOJI_PACK:''}
+ const env:NodeJS.ProcessEnv={TERN_ORCH_VISUALS:'1',TERN_EMOJI_GUIDANCE:''}
  const fresh=startGuidance('agy',()=>visualGuidance(env),agy,env)
  fresh.bridge.fromClient(call('session/load',{sessionId:'old',mcpServers:[]},33))
  const oldReplay=JSON.stringify({jsonrpc:'2.0',method:'session/update',params:{sessionId:'old',update:{sessionUpdate:'user_message_chunk',content:{type:'text',text:visualGuidance(env)}}}})
  fresh.bridge.fromAgent(oldReplay);expect(fresh.received).toHaveLength(0)
+ for(const text of ['Custom chat emojis (use in prose when the vibe fits): :old:','Unfamiliar host policy. Custom chat emojis: :old: (a, b), :second:','Changed. Custom chat emojis: :foo-bar: (雪)']){
+  const replay=JSON.parse(oldReplay)
+  replay.params.update.content.text=text
+  fresh.bridge.fromAgent(JSON.stringify(replay))
+  expect(fresh.received).toHaveLength(0)
+ }
+ const prose=JSON.parse(oldReplay)
+ for(const text of ['Custom chat emojis: not a list','Custom chat emojis: :old: and more','I use :wave:', 'Custom chat emojis: '+Array(33).fill(':old:').join(', ')]){
+  prose.params.update.content.text=text
+  fresh.bridge.fromAgent(JSON.stringify(prose))
+  expect(fresh.received.at(-1)).toBe(JSON.stringify(prose))
+ }
  fresh.bridge.fromAgent(JSON.stringify({id:33,result:{sessionId:'old'}}))
 })
 

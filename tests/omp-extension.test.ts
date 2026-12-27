@@ -1,5 +1,5 @@
 import {afterEach,expect,test} from 'bun:test'
-import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,symlinkSync,writeFileSync} from 'node:fs'
+import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {setTimeout as delay} from 'node:timers/promises'
@@ -172,32 +172,20 @@ test('omp stream snapshots, routes, cancels and falls back pane by pane',async()
  expect(windowEvents.at(-1)).toEqual({type:'wake_coordinator',wake:fallback})
 })
 
-test('standalone omp extension appends one emoji paragraph to the existing policy array only for a usable pack',()=>{
- const dir=tempDir(),pack=tempDir()
- const path=join(dir,'broker.json')
+test('standalone omp consumes only the host emoji hint without changing the existing policy',()=>{
+ const dir=tempDir(),path=join(dir,'broker.json')
  writeFileSync(path,JSON.stringify({url:'http://localhost',token:'test'}))
+ writeFileSync(join(dir,'wave.png'),'')
  const hook=(value?:string)=>{
-  env({TERN_ORCH_BROKER:path,TERN_PANE:'emoji-pane',TERN_EMOJI_PACK:value})
+  env({TERN_ORCH_BROKER:path,TERN_PANE:'emoji-pane',TERN_EMOJI_PACK:dir,TERN_EMOJI_GUIDANCE:value})
   return mockPi(dir).handlers.get('before_agent_start')
  }
  expect(hook()).toBeUndefined()
  expect(hook('')).toBeUndefined()
- const outside=join(dir,'outside')
- mkdirSync(outside)
- writeFileSync(join(outside,'escape.png'),'')
- symlinkSync(outside,join(pack,'redirect'),process.platform==='win32'?'junction':'dir')
- writeFileSync(join(pack,'emojis.json'),JSON.stringify({
-  gigachad:{file:'winner.webp',meaning:'confident\nwin'},missing:{file:'missing.png'},escape:{file:'../no.png'},
-  linked:{file:'redirect/escape.png'},
- }))
- expect(hook(pack)).toBeUndefined()
- writeFileSync(join(pack,'winner.webp'),'')
- writeFileSync(join(pack,'Wave.gif'),'')
+ const hint='Host policy · 雪. Custom chat emojis: :wave: (hello, friend)'
  const systemPrompt=['base','other extension']
- const result=hook(pack)!({type:'before_agent_start',prompt:'Hello',systemPrompt})
- expect(result).toEqual({systemPrompt:['base','other extension','Custom chat emojis (use in prose when the vibe fits): :gigachad: (confident win), :wave:']})
+ expect(hook(hint)!({type:'before_agent_start',prompt:'Hello',systemPrompt})).toEqual({systemPrompt:[...systemPrompt,hint]})
  expect(systemPrompt).toEqual(['base','other extension'])
- expect(hook()).toBeUndefined()
 })
 
 test('extension stays dormant without a pane or broker file',async()=>{

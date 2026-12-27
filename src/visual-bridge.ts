@@ -13,6 +13,14 @@ type VisualRoute='standard'|'antigravity'
 type HintValue='0'|'1'
 type AppendResult={kind:'blocked'}|{kind:'unchanged'}|{kind:'changed';params:Fields}
 const openMethods:Record<string,true>={'session/new':true,'session/load':true,'session/resume':true,'session/fork':true}
+const emojiMarker='Custom chat emojis: '
+function emojiReplay(text:string){
+ if(text.startsWith('Custom chat emojis (use in prose when the vibe fits): '))return true
+ const marker=text.indexOf(emojiMarker)
+ if(marker<0||/[\r\n]/.test(text))return false
+ const entries=text.slice(marker+emojiMarker.length).split(/, (?=:[a-z0-9][a-z0-9_-]{1,31}:)/,33)
+ return entries.length<=32&&entries.every(entry=>/^:[a-z0-9][a-z0-9_-]{1,31}:(?: \(.{1,80}\))?$/u.test(entry))
+}
 const copilotRoot=join(fileURLToPath(new URL('../',import.meta.url)),'skill','visuals')
 
 function fields(value:unknown):value is Fields{return typeof value==='object'&&value!==null&&!Array.isArray(value)}
@@ -252,7 +260,7 @@ export function visualMiddleware(agent:string,guidance:string|(()=>string)=visua
   if(!known)return false
   if(known.has(text))return true
   for(const item of known)if(item&&text.startsWith(item+'\n\n'))return true
-  return text.startsWith('Custom chat emojis (use in prose when the vibe fits): ')
+  return emojiReplay(text)
  }
  const retryFallback=(original:AcpMessage)=>{
   const originalParams=fields(original.params)?original.params:undefined
@@ -272,7 +280,7 @@ export function visualMiddleware(agent:string,guidance:string|(()=>string)=visua
   const key=routeAtOpen?`${routeAtOpen}:${method}`:undefined
   const supported=routeAtOpen==='standard'
   if(directory){
-   const emoji=env.TERN_EMOJI_PACK?visualGuidance({...env,TERN_ORCH_VISUALS:'0',TERN_ORCH_VISUAL_HINT:'1'}):''
+   const emoji=env.TERN_EMOJI_GUIDANCE
    if(!emoji)return
    if(mcpEntry){
     const hinted=applyVisualHint(params,'1',env)
@@ -288,7 +296,7 @@ export function visualMiddleware(agent:string,guidance:string|(()=>string)=visua
   }
   const text=guidanceAt()
   if(!text)return
-  if(mcpEntry&&env.TERN_EMOJI_PACK){
+  if(mcpEntry&&env.TERN_EMOJI_GUIDANCE){
    const hinted=applyVisualHint(params,'1',env)
    return hinted?{...message,params:hinted}:undefined
   }
@@ -394,10 +402,9 @@ export function visualMiddleware(agent:string,guidance:string|(()=>string)=visua
      const known=new Set<string>()
      const current=guidanceAt()
      if(current)known.add(current)
-     const visuals=visualGuidance({...env,TERN_ORCH_VISUALS:'1',TERN_EMOJI_PACK:'',TERN_ORCH_VISUAL_HINT:'0'})
+     const visuals=visualGuidance({...env,TERN_ORCH_VISUALS:'1',TERN_EMOJI_GUIDANCE:'',TERN_ORCH_VISUAL_HINT:'0'})
      if(visuals)known.add(visuals)
-     const emojis=visualGuidance({...env,TERN_ORCH_VISUALS:'0',TERN_ORCH_VISUAL_HINT:'0'})
-     if(emojis)known.add(emojis)
+     if(env.TERN_EMOJI_GUIDANCE)known.add(env.TERN_EMOJI_GUIDANCE)
      replayKnown.set(sessionId,known)
     }
    }

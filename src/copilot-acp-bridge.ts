@@ -151,7 +151,7 @@ export async function runCopilotAcpBridge(command:string[],opts:CopilotBridgeOpt
  const env:NodeJS.ProcessEnv={...process.env,...opts.env,TERN_ORCH_COPILOT_BRIDGED:'1'}
  const guidance=()=>{
   if(opts.visuals!==false&&env.TERN_ORCH_VISUALS!=='0')return opts.visualGuidance??visualGuidance(env)
-  if(env.TERN_ORCH_CONNECTION&&env.TERN_EMOJI_PACK)return visualGuidance({...env,TERN_ORCH_VISUALS:'0'})
+  if(env.TERN_ORCH_CONNECTION&&env.TERN_EMOJI_GUIDANCE)return env.TERN_EMOJI_GUIDANCE
   return ''
  }
  const persistence=modePersistenceMiddleware('copilot',{env})

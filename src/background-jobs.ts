@@ -52,7 +52,7 @@ async function relayMcp(request:Request,env:NodeJS.ProcessEnv,cwd?:()=>string|un
   const visualHint=perOpenHint==='0'||perOpenHint==='1'?perOpenHint:env.TERN_ORCH_VISUAL_HINT
   if(visualHint!==undefined)headers['x-tern-visual-hint']=visualHint
   if(env.TERN_ORCH_VISUALS!==undefined)headers['x-tern-visuals']=env.TERN_ORCH_VISUALS
-  if(env.TERN_EMOJI_PACK)headers['x-tern-emoji-pack']=encodeURIComponent(env.TERN_EMOJI_PACK)
+  if(env.TERN_EMOJI_GUIDANCE)headers['x-tern-emoji-guidance']=Buffer.from(env.TERN_EMOJI_GUIDANCE).toString('base64')
   if(env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS)headers['x-tern-copilot-instructions-dirs']=encodeURIComponent(env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS)
   if(mcpHttp===true){
    if(version!==null)headers['mcp-protocol-version']=version

@@ -1,7 +1,7 @@
 import {closeSync,constants,fstatSync,openSync,readFileSync,readSync,readdirSync,realpathSync,statSync} from 'node:fs'
 import {extname,isAbsolute,join,relative,sep,win32} from 'node:path'
 
-type Emoji={name:string;path:string;meaning?:string}
+type Emoji={name:string;path:string}
 export type EmojiPack=ReadonlyMap<string,Emoji>
 
 const shortcode=/^[a-z0-9][a-z0-9_-]{1,31}$/
@@ -20,7 +20,7 @@ function packFile(root:string,file:string){
  }catch{}
 }
 
-function readManifest(root:string):Record<string,{file?:unknown;meaning?:unknown;aliases?:unknown}>{
+function readManifest(root:string):Record<string,{file?:unknown;aliases?:unknown}>{
  const path=packFile(root,'emojis.json')
  if(path)try{
   const data=JSON.parse(readFileSync(path,'utf8'))
@@ -43,8 +43,7 @@ export function loadEmojiPack(dir=process.env.TERN_EMOJI_PACK):EmojiPack|undefin
   if(!shortcode.test(name)||typeof item?.file!=='string'||!image.test(item.file))continue
   const path=packFile(root,item.file)
   if(!path||!image.test(path))continue
-  const meaning=typeof item.meaning==='string'?item.meaning:undefined
-  const emoji={name,path,meaning}
+  const emoji={name,path}
   images.set(emoji,{root})
   pack.set(name,emoji)
   claimed.add(path)
@@ -64,20 +63,6 @@ export function loadEmojiPack(dir=process.env.TERN_EMOJI_PACK):EmojiPack|undefin
  }
  for(const [alias,emoji] of aliases)if(!pack.has(alias))pack.set(alias,emoji)
  return pack.size?pack:undefined
-}
-
-export function emojiGuidance(pack?:EmojiPack){
- if(!pack?.size)return ''
- const entries:string[]=[]
- for(const [name,emoji] of pack){
-  if(name!==emoji.name)continue
-  const line=emoji.meaning?.replace(/\s+/g,' ').replace(/\p{Cc}/gu,'').trim()??''
-  const characters=Array.from(line)
-  const hint=characters.length>80?characters.slice(0,79).join('')+'…':line
-  entries.push(':'+name+':'+(hint?' ('+hint+')':''))
-  if(entries.length===32)break
- }
- return 'Custom chat emojis (use in prose when the vibe fits): '+entries.join(', ')
 }
 
 function imageFormat(bytes:Buffer){

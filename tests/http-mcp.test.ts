@@ -1,5 +1,5 @@
 import {afterEach,expect,test} from 'bun:test'
-import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
+import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join,resolve} from 'node:path'
 import {createInterface} from 'node:readline'
@@ -119,28 +119,24 @@ test('relay validates Host and Origin independently against its bound loopback p
 }))
 
 test('HTTP initialization uses tab guidance even with different broker visuals and emoji settings',()=>withTab(async(env,url,auth)=>{
- const previous={TERN_EMOJI_PACK:process.env.TERN_EMOJI_PACK,TERN_ORCH_VISUALS:process.env.TERN_ORCH_VISUALS}
- const pack=join(dir!,'tab % 雪')
- mkdirSync(pack)
- writeFileSync(join(pack,'tabwave.png'),'')
- writeFileSync(join(dir!,'brokerwave.png'),'')
+ const previous={TERN_EMOJI_GUIDANCE:process.env.TERN_EMOJI_GUIDANCE,TERN_ORCH_VISUALS:process.env.TERN_ORCH_VISUALS}
  const initialize=()=>client(url,auth)(rpc('initialize'))
  try{
-  process.env.TERN_EMOJI_PACK=dir!
+  process.env.TERN_EMOJI_GUIDANCE='Broker only: :brokerwave:'
   process.env.TERN_ORCH_VISUALS='1'
   env.TERN_ORCH_VISUALS='0'
+  delete env.TERN_EMOJI_GUIDANCE
   expect(await initialize()).not.toHaveProperty('instructions')
-  env.TERN_EMOJI_PACK=pack
+  env.TERN_EMOJI_GUIDANCE='Tab % 雪. Custom chat emojis: :tabwave: (hello, world)'
   const emojiOnly=(await initialize()).instructions
-  expect(emojiOnly).toContain(':tabwave:')
-  expect(emojiOnly).not.toContain(':brokerwave:')
+  expect(emojiOnly).toBe(env.TERN_EMOJI_GUIDANCE)
   expect(emojiOnly).not.toContain('var(--accent)')
   env.TERN_ORCH_VISUALS='1'
   env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS=join(process.cwd(),'skill','visuals')
   expect((await initialize()).instructions).toBe(emojiOnly)
   process.env.TERN_ORCH_VISUALS='0'
   delete env.TERN_ORCH_VISUALS
-  delete env.TERN_EMOJI_PACK
+  delete env.TERN_EMOJI_GUIDANCE
   const defaults=(await initialize()).instructions
   expect(defaults).toContain('var(--accent)')
   expect(defaults).not.toContain(':brokerwave:')
@@ -255,11 +251,10 @@ test.each(['legacy','stale'])('tab relay serves MCP via REST for a %s broker adv
   return new Response('Not Found',{status:404})
  }})
  const env:NodeJS.ProcessEnv={TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_WINDOW_PANE:'p1',TERN_WINDOW_KEY:'win',
-  TERN_ORCH_CONNECTION:'tab',TERN_ORCH_GENERATION:'7',TERN_EMOJI_PACK:dir,TERN_ORCH_VISUALS:'0',TERN_ORCH_VISUAL_HINT:'1'}
+  TERN_ORCH_CONNECTION:'tab',TERN_ORCH_GENERATION:'7',TERN_EMOJI_GUIDANCE:'Host hint: :legacywave:',TERN_ORCH_VISUALS:'0',TERN_ORCH_VISUAL_HINT:'1'}
  let relay:ReturnType<typeof foregroundJobs>|undefined
  try{
   let trackedCwd=dir
-  writeFileSync(join(dir,'legacywave.png'),'')
   writeFileSync(env.TERN_ORCH_BROKER!,JSON.stringify({url:legacy.url.origin,token,...(mode==='stale'?{mcpHttp:true}:{})}))
   relay=foregroundJobs(env,()=>{},{cwd:()=>trackedCwd})
   const url=env.TERN_ORCH_MCP_URL!,auth=bearer(env.TERN_ORCH_MCP_TOKEN!),send=client(url,auth)
@@ -366,14 +361,11 @@ test('HTTP relay honors validated per-open visual hints over launch env without 
  expect((await init('01')).instructions).toContain('var(--accent)')
  env.TERN_ORCH_VISUALS='0'
  env.TERN_ORCH_VISUAL_HINT='0'
- const pack=join(dir!,'hintpack')
- mkdirSync(pack)
- writeFileSync(join(pack,'hintwave.png'),'')
- env.TERN_EMOJI_PACK=pack
+ env.TERN_EMOJI_GUIDANCE='Host hint: :hintwave:'
  const emojiOnly=(await init('1')).instructions
  expect(emojiOnly).toContain(':hintwave:')
  expect(emojiOnly).not.toContain('var(--accent)')
- delete env.TERN_EMOJI_PACK
+ delete env.TERN_EMOJI_GUIDANCE
  expect(await init('1')).not.toHaveProperty('instructions')
 }))
 
@@ -382,11 +374,11 @@ test('stdio MCP entries preserve launch placeholders for visuals, emoji and Copi
  expect(entry.env).toEqual({
   TERN_PANE:'${TERN_PANE}',TERN_WINDOW_KEY:'${TERN_WINDOW_KEY}',TERN_ORCH_BROKER:'${TERN_ORCH_BROKER}',
   TERN_ORCH_CONNECTION:'${TERN_ORCH_CONNECTION}',TERN_ORCH_VISUAL_HINT:'${TERN_ORCH_VISUAL_HINT}',
-  TERN_ORCH_VISUALS:'${TERN_ORCH_VISUALS}',TERN_EMOJI_PACK:'${TERN_EMOJI_PACK}',
+  TERN_ORCH_VISUALS:'${TERN_ORCH_VISUALS}',TERN_EMOJI_GUIDANCE:'${TERN_EMOJI_GUIDANCE}',
   COPILOT_CUSTOM_INSTRUCTIONS_DIRS:'${COPILOT_CUSTOM_INSTRUCTIONS_DIRS}',
  })
  const window=readFileSync(join(process.cwd(),'plugin','window.luau'),'utf8')
- for(const name of ['TERN_ORCH_VISUALS','TERN_EMOJI_PACK','COPILOT_CUSTOM_INSTRUCTIONS_DIRS'])
+ for(const name of ['TERN_ORCH_VISUALS','TERN_EMOJI_GUIDANCE','COPILOT_CUSTOM_INSTRUCTIONS_DIRS'])
   expect(window).toContain(name+' = "${'+name+'}"')
 })
 
@@ -531,7 +523,7 @@ for(const [agent,http,missing] of [
    const input=new PassThrough(),output=new PassThrough()
    const lines=createInterface({input:output})[Symbol.asyncIterator]()
    const env:NodeJS.ProcessEnv={...process.env,...relayEnv,TERN_ORCH_BROKER:'',TERN_ORCH_REMEMBER_MODE:'0',
-    TERN_EMOJI_PACK:undefined,COPILOT_CUSTOM_INSTRUCTIONS_DIRS:undefined,TERN_ORCH_CONNECTION:undefined,
+    TERN_EMOJI_GUIDANCE:undefined,COPILOT_CUSTOM_INSTRUCTIONS_DIRS:undefined,TERN_ORCH_CONNECTION:undefined,
     TERN_ORCH_VISUALS:visuals,TERN_ORCH_VISUAL_HINT:'0'}
    if(missing)env[missing]=undefined
    const opts={env,input,output}

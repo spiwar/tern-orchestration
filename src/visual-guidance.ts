@@ -2,7 +2,6 @@ import {existsSync,readFileSync,statSync} from 'node:fs'
 import {delimiter,join,resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {providerProfile} from './provider-profiles'
-import {emojiGuidance,loadEmojiPack} from './emoji-pack'
 
 const root=fileURLToPath(new URL('../',import.meta.url))
 const copilotRoot=join(root,'skill','visuals')
@@ -42,8 +41,7 @@ function stripCopilotRoot(env:NodeJS.ProcessEnv){
 export function visualGuidance(env:NodeJS.ProcessEnv=process.env,opts?:{worker?:boolean}){
  const source=env.TERN_ORCH_VISUALS==='0'?'':visualInstructions()
  const visuals=opts?.worker?stripCoordinator(source):source
- if(!env.TERN_EMOJI_PACK)return visuals
- const emojis=emojiGuidance(loadEmojiPack(env.TERN_EMOJI_PACK))
+ const emojis=env.TERN_EMOJI_GUIDANCE
  if(!emojis)return visuals
  if(!visuals||!opts?.worker&&env.TERN_ORCH_VISUAL_HINT==='1'&&hasCopilotRoot(env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS??''))return emojis
  return visuals+'\n\n'+emojis
@@ -53,7 +51,7 @@ export function gatewayEnabled(env:NodeJS.ProcessEnv,agent?:string){
  const steering=(!agent||providerProfile(agent).steering==='none')&&env.TERN_ORCH_STEERING_BRIDGE!=='0'
  return env.TERN_ORCH_VISUALS!=='0'||steering
   ||env.TERN_ORCH_AUTO_APPROVE_MCP!=='0'||env.TERN_ORCH_REMEMBER_MODE!=='0'
-  ||!!env.TERN_EMOJI_PACK&&!!loadEmojiPack(env.TERN_EMOJI_PACK)
+  ||!!env.TERN_EMOJI_GUIDANCE
 }
 
 export function configureVisuals(env:NodeJS.ProcessEnv,source:string|undefined,shimsDir:string){
@@ -65,7 +63,7 @@ export function configureVisuals(env:NodeJS.ProcessEnv,source:string|undefined,s
  if(copilot&&(env.TERN_ORCH_VISUALS==='0'||!instructions))stripCopilotRoot(env)
  if(!gatewayEnabled(env,agent))return
  if(copilot){
-  if(env.TERN_EMOJI_PACK&&loadEmojiPack(env.TERN_EMOJI_PACK))env.TERN_ORCH_VISUAL_HINT='1'
+  if(env.TERN_EMOJI_GUIDANCE)env.TERN_ORCH_VISUAL_HINT='1'
   if(env.TERN_ORCH_VISUALS==='0'||!instructions)return
   const previous=env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS??''
   if(!copilotRoot.includes(',')&&!hasCopilotRoot(previous))

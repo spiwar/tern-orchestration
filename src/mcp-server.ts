@@ -158,7 +158,7 @@ export function coordinatorMcpEnv(headers:Headers):McpEnv{
   TERN_ORCH_GENERATION:headers.get('x-tern-generation')??undefined,
   TERN_ORCH_VISUAL_HINT:headers.get('x-tern-visual-hint')??undefined,
   TERN_ORCH_VISUALS:headers.get('x-tern-visuals')??undefined,
-  TERN_EMOJI_PACK:decodeURIComponent(headers.get('x-tern-emoji-pack')??''),
+  TERN_EMOJI_GUIDANCE:Buffer.from(headers.get('x-tern-emoji-guidance')??'','base64').toString('utf8'),
   COPILOT_CUSTOM_INSTRUCTIONS_DIRS:decodeURIComponent(headers.get('x-tern-copilot-instructions-dirs')??''),
  }
 }
