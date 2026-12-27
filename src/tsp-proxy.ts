@@ -838,7 +838,7 @@ function retryDetail(request:DetailRequest,call:CoordinatorCall){
 }
 type ToolCandidate={id:string;parentId:string;kind:string;text:string;textId?:string;workerControl?:boolean;delegate?:boolean;workerId?:string;renderWidget?:boolean;widgetId?:string;hidden?:boolean
  coordinator?:CoordinatorCall;receipt?:CoordinatorCall;row?:MountedRow;open?:boolean;rawHidden?:boolean;evicted?:boolean
- details?:Map<string,DetailRequest>
+ details?:Map<string,DetailRequest>;acpReplay?:boolean
 }
 type InlineAgent={toolNodeId:string|null;parentId:string;mounted?:ViewNode;ompTurnId?:string;before?:string|null;tail?:string}
 type MountedWidget={toolNodeId:string|null;parentId:string;before:string|null}
@@ -1471,6 +1471,10 @@ export class TspProxy{
  private composerChipOrder:string[]=[]
  private acpWakes?:AcpWakes
  private acpUserSendPending=false
+ private acpDocumentPending=false
+ private acpDocumentAwaitingBind=false
+ private acpDocumentFreshMain=false
+ private acpReceiptMetadataPending=false
  private liveTurnSeen=false
  private mainKeyPrefix=''
  private submittedImages?:Map<string,string>
@@ -1795,6 +1799,7 @@ export class TspProxy{
       this.review.reset();this.review.unmount();this.workerImages.reset()
       this.surfaceId=j.id;this.surfaceKind=kind
       this.acpUserSendPending=false
+      this.acpDocumentPending=false;this.acpDocumentAwaitingBind=false;this.acpDocumentFreshMain=false;this.acpReceiptMetadataPending=false
       this.avatarStylesInstalled=false;this.mainSeen=false;this.welcomeBlobs.clear()
       this.outToChildS.clear();this.outstandingMain.clear()
       this.pendingInjectedOps.length=0;this.pendingTeardownOps.length=0
@@ -1958,9 +1963,39 @@ export class TspProxy{
  }
  private wakeCandidate(role:unknown,chatPart:unknown,kind?:string){
   if(role==='omp.changelog')return false
+  if(typeof role==='string'&&(role==='omp.assistant'||role.startsWith('omp.assistant.')))return false
   if(this.surfaceKind==='omp'&&role==='omp.custom')return true
   if(typeof chatPart==='string')return chatPart==='prompt'
   return role==='omp.user'||this.surfaceKind!=='omp'&&role!=='omp.assistant'&&kind!=='tool'
+ }
+ private markAcpDocumentFresh(kind:'main'|'welcome'){
+  if(this.surfaceKind!=='acp')return
+  if(kind==='welcome'&&this.acpDocumentFreshMain){this.acpDocumentFreshMain=false;return}
+  if(kind==='main')this.acpDocumentFreshMain=true
+  if(this.acpDocumentPending)return
+  if(this.acpDocumentAwaitingBind){this.acpDocumentAwaitingBind=false;return}
+  this.acpDocumentPending=true
+ }
+ private settleAcpDocument(){
+  if(this.surfaceKind!=='acp')return
+  if(this.acpDocumentPending)for(const tool of this.toolCandidates.values())if(tool.acpReplay)tool.acpReplay=false
+  this.acpDocumentPending=false
+  this.acpDocumentAwaitingBind=false
+  this.acpDocumentFreshMain=false
+ }
+ private preservedAcpReceiptRoots(){
+  if(this.surfaceKind!=='acp'||!this.acpDocumentPending)return
+  const roots=new Set<string>()
+  for(const [root,prompt] of this.wakePrompts){
+   if(!prompt.receipts.length||!this.mainChildIds.has(root)||this.nodeParent.get(root)!=='main')continue
+   const source=this.mainNodes.get(root)
+   if(!source||(typeof source.role==='string'&&source.role.startsWith('omp.assistant'))||source.chatPart==='reply'||source.chatPart==='thought'||source.k==='tool')continue
+   if(source.role==='omp.changelog'||source.role==='omp.user.tools'||source.role==='omp.welcome.block'||source.role==='omp.status-block')continue
+   if(!this.wakeCandidate(source.role,source.chatPart,source.k))continue
+   if(!prompt.receipts.every(node=>node.id.startsWith('orch.receipt.')||node.id.startsWith('orch.peer.in.')||node.id.startsWith('orch.handoff.')))continue
+   roots.add(root)
+  }
+  return roots.size?roots:undefined
  }
  private dismissToolWake(root:string,id:string){
   const turn=this.mainNodes.get(root)
@@ -2141,7 +2176,7 @@ export class TspProxy{
   const content=nodeContent(p)
   if(content)this.trackWakeText(node.id,content,changedWakes)
   if((node.k==='card'||tool)&&!this.excludesToolDetection(node.id,true)){
-   this.toolCandidates.set(node.id,{id:node.id,parentId,kind:node.k,text:'',delegate,renderWidget,workerControl,coordinator,rawHidden:!!p.hidden})
+   this.toolCandidates.set(node.id,{id:node.id,parentId,kind:node.k,text:'',delegate,renderWidget,workerControl,coordinator,rawHidden:!!p.hidden,...(this.surfaceKind==='acp'&&this.acpDocumentPending?{acpReplay:true}:{})})
   }
   if(node.p)this.trackToolProps(node.id,node.p)
   this.observeMainTodoNode(node)
@@ -2505,10 +2540,11 @@ export class TspProxy{
   this.hudMounted=false;this.workerComposer=undefined
  }
  private observeComposerActivity(id:string,props:DockProps,role=props.role){
-  if(role==='omp.working'||props.busy===true&&(id==='dock.composer'||id==='dock.composer.line.input'||id===this.composerId||id===this.composerInputId||
+   if(role==='omp.working'||props.busy===true&&(id==='dock.composer'||id==='dock.composer.line.input'||id===this.composerId||id===this.composerInputId||
    props.composerPart==='composer'||role==='omp.composer'||role==='omp.editor')){
    this.liveTurnSeen=true
    this.acpUserSendPending=false
+   this.settleAcpDocument()
   }
  }
  private trackDockTree(node:ViewNode,parent:string,replay:boolean,before?:string){
@@ -2725,7 +2761,7 @@ export class TspProxy{
   if(sequence&&workerKeyText(sequence)==='\r')this.submittedPrompt()
  }
  private submittedPrompt(text?:string){
-  if(this.surfaceKind!=='acp')return
+   if(this.surfaceKind!=='acp')return
   const submitted=text??this.dockNodes.get(this.composerInputId??'')?.props.text
   if(typeof submitted==='string'&&localSlashCommand(submitted))return
   this.acpUserSendPending=true
@@ -2789,8 +2825,12 @@ export class TspProxy{
   if(images.length===count)card.c[card.c.indexOf(badge)]=row(badge.id,'omp.user.images',images,{key:badge.p?.key,gap:'xs',wrap:true})
  }
  private trackChildOps(ops:any[],replay:boolean){
-   if(this.surfaceKind==='acp'&&ops.some(([op,,parent,,node])=>op==='add'&&parent==='main'&&node?.p?.role==='omp.welcome')){
-    this.resetTurnActivity()
+   if(this.surfaceKind==='acp'){
+    const mainOp=ops.some(([op,id])=>(op==='add'||op==='del')&&id==='main')
+    const welcomeOp=ops.some(([op,,parent,,node])=>op==='add'&&parent==='main'&&node?.p?.role==='omp.welcome')
+    if(mainOp)this.markAcpDocumentFresh('main')
+    if(welcomeOp){this.markAcpDocumentFresh('welcome');this.resetTurnActivity()}
+    if(mainOp&&ops.length>1||!mainOp&&!welcomeOp)this.acpDocumentFreshMain=false
    }
   if(!replay)this.promoteUserImages(ops)
   let traySets:{node:DockNode;patch:Record<string,unknown>}[]|undefined
@@ -3036,7 +3076,7 @@ export class TspProxy{
      if(tracked.k==='agent'&&'stats'in parent)tracked.stats=parent.stats
      if(tracked.k==='agent'&&'name'in parent)this.reserveIdentity(tracked.name)
      if('status'in parent){
-      if(!replay&&tracked.k==='tool'&&activeToolStatus(tracked.status))this.liveTurnSeen=true
+      if(!replay&&tracked.k==='tool'&&activeToolStatus(tracked.status)){this.liveTurnSeen=true;this.settleAcpDocument()}
       tracked.status=typeof parent.status==='string'?parent.status:undefined
       if(tracked.k==='tool')markRead(id)
      }
@@ -3410,8 +3450,10 @@ export class TspProxy{
   }
   if(tool.hidden){
    tool.hidden=false
-   this.hiddenMainIds.delete(id)
-   if(!this.viewingWorkerId||!this.mainChildIds.has(id))ops.push(['set',id,{hidden:false}])
+   if(!tool.rawHidden){
+    this.hiddenMainIds.delete(id)
+    if(!this.viewingWorkerId||!this.mainChildIds.has(id))ops.push(['set',id,{hidden:false}])
+   }
   }
  }
  private removeNewsAnchors(id:string,ops:any[]){
@@ -3707,10 +3749,15 @@ export class TspProxy{
    else this.writeInjected(frame)
   }
  }
- private resetTranscriptNodes(ops:any[],restore:boolean){
+ private resetTranscriptNodes(ops:any[],restore:boolean,preserved?:Set<string>,keep?:ReadonlySet<string>){
   const retained=new Set<string>()
+  if(keep)for(const id of keep)if(this.mainNodes.has(id))retained.add(id)
   for(const [root,prompt] of this.wakePrompts){
    if(this.surfaceKind==='omp'&&prompt.receipts[0]?.p?.chatPart==='prompt'){
+    retained.add(root)
+    continue
+   }
+   if(preserved?.has(root)){
     retained.add(root)
     continue
    }
@@ -3732,7 +3779,7 @@ export class TspProxy{
   for(const id of retained)for(const child of this.mainNodes.get(id)?.children??[])retained.add(child)
   for(const id of this.nodeParent.keys())if(!retained.has(id)){
    this.markdownDisplay.forget(id,[],false)
-   this.nodeParent.delete(id);this.mainNodes.delete(id)
+   this.nodeParent.delete(id);this.mainNodes.delete(id);this.toolDisplayHeads.delete(id)
   }
  }
  close(){this.composerImages.close()}
@@ -3740,6 +3787,17 @@ export class TspProxy{
   this.cancelSessionInput()
   this.acpUserSendPending=false
   this.composerChipOrder=[]
+  const preservedRoots=transcript?this.preservedAcpReceiptRoots():undefined
+  const freshDocument=this.surfaceKind==='acp'&&!!this.sessionIdentity&&this.acpDocumentPending
+  const replayTools=freshDocument?[...this.toolCandidates.values()].filter(tool=>tool.acpReplay&&!tool.evicted&&this.underMain(tool.id)):[]
+  const replayAdoption=this.surfaceKind==='acp'&&(!!preservedRoots||!!replayTools.length)
+  const replayToolIds=new Set(replayTools.map(tool=>tool.id))
+  const replayAgents=new Map(replayAdoption?[...this.inlineAgents].filter(([,agent])=>!!agent.toolNodeId&&replayToolIds.has(agent.toolNodeId)):[])
+  if(this.surfaceKind==='acp'&&transcript){
+   this.acpDocumentAwaitingBind=!this.acpDocumentPending
+   this.acpDocumentPending=false
+   this.acpDocumentFreshMain=false
+  }
   if(transcript&&this.lastNativeAgents?.length)this.lastNativeAgents=undefined
   if(transcript&&this.surfaceKind!=='omp'){
    if(this.activeChunk)this.activeChunk.sessionEnded=true
@@ -3775,11 +3833,16 @@ export class TspProxy{
   }
   this.viewingWorkerId=null;this.workerComposer=undefined
   if(transcript){
-   for(const tool of this.toolCandidates.values())this.releaseRow(tool,ops)
+   for(const tool of this.toolCandidates.values()){
+    if(replayToolIds.has(tool.id))continue
+    this.releaseRow(tool,ops)
+    if(tool.delegate&&tool.hidden)this.releaseDelegation(tool,ops)
+   }
   }else this.coordinatorRows(ops)
   for(const tool of this.toolCandidates.values()){
    tool.details=undefined
    tool.receipt=undefined
+   if(replayToolIds.has(tool.id))tool.acpReplay=false
   }
   if(transcript){
    this.composerImages.reset(ops);this.resetMediaDrop()
@@ -3792,17 +3855,38 @@ export class TspProxy{
   this.peekRef=null;this.trayFocus=0
   this.fetchedAt=undefined
   if(transcript){this.fallbackWorkers.clear();this.rewoundWorkers.clear()}
-  for(const agent of this.inlineAgents.values()){
+  for(const [workerId,agent] of this.inlineAgents){
+   if(replayAgents.has(workerId))continue
    if(agent.mounted)ops.push(['del',agent.mounted.id])
    agent.mounted=undefined
   }
   if(transcript){
    this.currentCwd=undefined;this.osc7Pending=''
-   this.inlineAgents.clear();this.toolCandidates.clear();this.toolDisplayHeads.clear()
-   this.questionWorkers.clear()
+   if(replayAdoption){
+    for(const tool of [...this.toolCandidates.values()])if(!replayToolIds.has(tool.id)){this.toolCandidates.delete(tool.id);this.toolDisplayHeads.delete(tool.id)}
+    for(const workerId of [...this.inlineAgents.keys()])if(!replayAgents.has(workerId))this.inlineAgents.delete(workerId)
+   }else{
+    this.inlineAgents.clear();this.toolCandidates.clear();this.toolDisplayHeads.clear()
+   }
+   if(preservedRoots?.size){
+    const kept=new Map<string,string>()
+    for(const root of preservedRoots)for(const text of this.wakePrompts.get(root)?.texts.values()??[])
+     for(const match of text.matchAll(/Use reply_to_worker\("(q_[\w-]+)", answer\)\./g)){
+      const worker=this.questionWorkers.get(match[1])
+      if(worker)kept.set(match[1],worker)
+     }
+    this.questionWorkers.clear()
+    for(const [question,worker] of kept)this.questionWorkers.set(question,worker)
+   }else this.questionWorkers.clear()
    this.mainTodoSource=undefined;this.mainTodoPhases=undefined
    // Tern can replay main before emitting the session marker. Only document ops retire its mounted roots.
-   this.resetTranscriptNodes(ops,restoreReceipts)
+   let keep:Set<string>|undefined
+   if(replayToolIds.size){
+    keep=new Set()
+    for(const id of replayToolIds)for(let cur:string|undefined=id;cur&&cur!=='main';cur=this.nodeParent.get(cur))keep.add(cur)
+   }
+   this.resetTranscriptNodes(ops,restoreReceipts,preservedRoots,keep)
+   if(this.surfaceKind==='acp')this.acpReceiptMetadataPending=!!preservedRoots?.size
    this.resetInspectorIdentity()
    for(const node of this.mainNodes.values())if(node.k==='agent')this.reserveIdentity(node.name)
    for(const {props} of this.dockNodes.values())this.reserveDockIdentity(props)
@@ -3815,6 +3899,7 @@ export class TspProxy{
  workersUpdated(paneKnown=true){
   const workers=this.events.workers()
   this.fleet.validate()
+  this.acpReceiptMetadataPending=false
   if(paneKnown){
    const present=new Set(workers.map(w=>w.id))
    if((this.peekRef===doneRef||this.screen?.peek===doneRef)&&(this.doneOverlay||workers.some(w=>!w.waiting&&(w.status==='done'||w.status==='stopped'))))present.add(doneRef)
@@ -3869,7 +3954,7 @@ export class TspProxy{
   this.dirty=false
   this.refreshMarks(ops)
   this.toolDisplayHeads.refreshWorkers(ops)
-  this.wakeReceiptOps(ops,new Set([...this.wakePrompts].filter(([,prompt])=>
+  if(!this.acpReceiptMetadataPending)this.wakeReceiptOps(ops,new Set([...this.wakePrompts].filter(([,prompt])=>
    prompt.receipts.some(receipt=>receipt.p?.role==='omp.fleet.receipt')
   ).map(([id])=>id)))
   if(dockReady){this.trayActive=true;ops.push(...this.trayOps())}
@@ -5330,6 +5415,7 @@ export class TspProxy{
    const workerSurface=typeof j.sf==='string'&&j.sf.startsWith(workerScreenPrefix)
    if(this.coordinatorSend(j)){
     this.liveTurnSeen=true
+    this.settleAcpDocument()
     if(!workerSurface&&j.id===this.composerInputId){this.acpUserSendPending=true;return false}
     if(workerSurface)j.sf=this.surfaceId
     j.id=this.composerInputId

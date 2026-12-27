@@ -2662,6 +2662,35 @@ test('mounted rows follow moves and retire on changelog, del, gone and reset',()
  expect(p.captureTranscript()).toEqual([])
 })
 
+test('full reset without an identity tracker releases fresh ACP tool rows and hidden worker tools',()=>{
+ const {p,mount,ui,drain}=orchestrationView([{...w(workerId,'running'),name:'Worker'}])
+ const row='orch.row.stop',wrap='orch.agent.wrap.'+workerId
+ mount(
+  orchestrationTool('stop','stop_worker',{worker_id:workerId},{worker_id:workerId,status:'stopped'}),
+  orchestrationTool('delegate','delegate_task',{name:'Worker',agent:'codex',task:'Review'},{worker_id:workerId}),
+  userPrompt('question','Can you review this change?')[4],
+ )
+ expect(ui.props(row)?.role).toBe('orch.row')
+ expect(ui.props('stop')?.hidden).toBe(true)
+ expect(ui.props('delegate')?.hidden).toBe(true)
+ expect(ui.props(wrap)?.role).toBe('orch.agent.wrap')
+ p.resetSession()
+ drain()
+ expect(ui.props(row)).toBeUndefined()
+ expect(ui.props(wrap)).toBeUndefined()
+ expect(ui.props('stop')?.hidden).toBe(false)
+ expect(ui.props('delegate')?.hidden).toBe(false)
+ expect(ui.props('question')?.hidden).not.toBe(true)
+ p.workersUpdated(false)
+ drain()
+ expect(ui.props(row)).toBeUndefined()
+ expect(ui.props(wrap)).toBeUndefined()
+ expect(ui.props('stop')?.hidden).toBe(false)
+ expect(ui.props('delegate')?.hidden).toBe(false)
+ expect(ui.props('question')?.hidden).not.toBe(true)
+ expect(p.captureTranscript()).toEqual([])
+})
+
 test('ACP worker controls resolve question wakes and late worker snapshots on existing tools',()=>{
  const {p,workers,injected}=setup([])
  const ops=acpOps(p,1,[
@@ -9176,4 +9205,344 @@ test('native omp and unmanaged bridges do not opt into ACP tray wakes',()=>{
   expect(calls).toEqual([])
   expect(writes).toEqual([])
  }
+})
+
+function receiptWire(initial:TrayWorkerSnapshot[]=[],provider='agy',useBridge=false){
+ const injected:string[]=[],returned:string[]=[],workers=[...initial]
+ let proxy:TspProxy
+ let onIdentity=()=>proxy.resetSession()
+ const tracker=new SessionIdentityTracker(provider,()=>onIdentity())
+ proxy=new TspProxy({workers:()=>workers,action(){}},s=>{if(s.startsWith('\x1b_tsp;f;'))injected.push(s)},tracker,provider)
+ const bridge=useBridge?createTrayBridge({
+  pane:'pane',sourceAgent:provider,proxy:()=>proxy,
+  onWorkers:next=>{workers.splice(0,workers.length,...next)},
+  request:()=>undefined,isReadOnly:()=>false,
+ }):undefined
+ if(bridge){const current=bridge;onIdentity=()=>{current.switchSession();current.reset(true)}}
+ const ui=wireTree()
+ const capture=(bytes:Buffer)=>{
+  const rendered=Buffer.from(proxy.output(bytes)).toString('utf8')
+  for(const match of rendered.matchAll(/\x1b_tsp;f;[\s\S]*?\x1b\\/g))returned.push(match[0])
+ }
+ const take=()=>{
+  const ops=[...returned.splice(0),...injected.splice(0)].flatMap(frameOps)
+  ui.apply(ops)
+  return ops
+ }
+ const marker=(id:string)=>capture(Buffer.from('\x1b]1337;SetUserVar=tern_acp_session='+Buffer.from(provider+':'+id).toString('base64')+'\x07'))
+ const send=(s:number,ops:any[])=>capture(Buffer.from(apc('f',{sf:'acp',s,ops})))
+ const replay=(s:number,ops:any[])=>capture(Buffer.from(apc('f',{sf:'acp',s,replay:true,ops})))
+ return {proxy,workers,ui,take,marker,send,replay,bridge}
+}
+const replayedPromptNode=(id:string,text:string)=>({
+ id,k:'card',p:{role:'omp.user',tone:'user'},c:[
+  {id:id+'.tools',k:'row',p:{role:'omp.user.tools'},c:[
+   {id:id+'.time',k:'elapsed',p:{role:'omp.user.tools.time',age:5000}},
+   {id:id+'.dot',k:'text',p:{text:'·'}},
+  ]},
+  {id:id+'.bubble',k:'card',c:[resultNode(id+'.text',text)]},
+ ],
+})
+const assistantQuoteNode=(id:string,text:string)=>({id,k:'col',p:{role:'omp.assistant'},c:[resultNode(id+'.body',text)]})
+const replayMain=(...c:any[])=>({id:'main',k:'col',c})
+
+for(const mode of ['first','replacement','welcome'] as const)test(`ACP replay ${mode} preserves worker receipts through the session marker and refreshes metadata`,()=>{
+ const {proxy,ui,take,marker,send,replay,workers}=receiptWire([{...w(workerId,'done'),name:'OldWorker',summary:'Replayed report.'}])
+ const text='Worker '+workerId+' done: Replayed report.'
+ if(mode==='first'){
+  replay(1,[composerMount,['add','main','acp',null,replayMain(replayedPromptNode('wake',text),assistantQuoteNode('quote',text))]])
+ }else{
+  marker('previous');take()
+  send(1,[composerMount,['add','main','acp',null,replayMain(assistantQuoteNode('oldQuote','Old coordinator turn'))]])
+  take()
+  if(mode==='replacement'){
+   replay(2,[['del','main'],['add','main','acp',null,replayMain(replayedPromptNode('wake',text),assistantQuoteNode('quote',text))]])
+  }else{
+   replay(2,[
+    ['del','oldQuote'],
+    ['add','fresh','main',null,{id:'fresh',k:'card',p:{role:'omp.welcome'}}],
+    ['add','wake','main',null,replayedPromptNode('wake',text)],
+    ['add','quote','main',null,assistantQuoteNode('quote',text)],
+   ])
+  }
+ }
+ const replayOps=take()
+ expect(replayOps).toContainEqual(['set','wake',{hidden:true}])
+ expect(ui.props('wake')?.hidden).toBe(true)
+ expect(ui.props('orch.receipt.wake.0')).toMatchObject({role:'omp.fleet.receipt',ref:workerId})
+ expect(ui.text('orch.receipt.wake.0.name')).toBe('OldWorker')
+ expect(ui.text('orch.receipt.wake.0.line')).toBe('Replayed report')
+ expect(ui.props('quote')?.hidden).not.toBe(true)
+ expect(ui.text('quote.body')).toBe(text)
+ expect([...ui.nodes.keys()].filter(id=>id.startsWith('orch.receipt.quote'))).toEqual([])
+ expect(proxy.captureTranscript().filter(turn=>turn.role==='user').map(turn=>turn.text)).toEqual([text])
+ marker('resumed');const markerOps=take()
+ expect(markerOps).not.toContainEqual(['del','orch.receipt.wake.0'])
+ expect(ui.nodes.has('orch.receipt.wake.0')).toBe(true)
+ expect(ui.props('wake')?.hidden).toBe(true)
+ expect(ui.text('orch.receipt.wake.0.line')).toBe('Replayed report')
+ expect(ui.text('quote.body')).toBe(text)
+ expect(proxy.captureTranscript().filter(turn=>turn.role==='user').map(turn=>turn.text)).toEqual([text])
+ workers[0]={...workers[0],name:'LateReplayWorker',summary:'Replayed report.'}
+ proxy.workersUpdated();take()
+ expect(ui.text('orch.receipt.wake.0.name')).toBe('LateReplayWorker')
+ expect(ui.props('orch.receipt.wake.0')).toMatchObject({status:'done'})
+ expect(ui.props('orch.receipt.wake.0.meta')?.text).toContain('GPT-5.4')
+})
+
+test('ACP replay after the marker mounts once and a duplicate same-session marker keeps the receipt',()=>{
+ const worker={...w(workerId,'done'),name:'SameWorker',summary:'Replayed report.'}
+ const {proxy,ui,take,marker,replay}=receiptWire([worker])
+ marker('same');take()
+ const text='Worker '+workerId+' done: Replayed report.'
+ replay(1,[composerMount,['add','main','acp',null,replayMain(replayedPromptNode('wake',text))]])
+ take()
+ expect(ui.props('wake')?.hidden).toBe(true)
+ expect(ui.props('orch.receipt.wake.0')).toMatchObject({role:'omp.fleet.receipt',ref:workerId})
+ expect(ui.text('orch.receipt.wake.0.name')).toBe('SameWorker')
+ expect(proxy.captureTranscript().filter(turn=>turn.role==='user').map(turn=>turn.text)).toEqual([text])
+ marker('same')
+ expect(take()).toEqual([])
+ expect(ui.nodes.has('orch.receipt.wake.0')).toBe(true)
+ expect(ui.props('wake')?.hidden).toBe(true)
+ expect(proxy.captureTranscript().filter(turn=>turn.role==='user').map(turn=>turn.text)).toEqual([text])
+})
+
+test('a real ACP session switch drops stale receipts and worker controls before B replay',()=>{
+ const workerAId='w_aaaaaaaaaaaaaaaa',workerBId='w_bbbbbbbbbbbbbbbb'
+ const workers=[
+  {...w(workerAId,'done'),name:'AWorker',summary:'A report.'},
+  {...w(workerBId,'done'),name:'BWorker',summary:'B report.'},
+ ]
+ const {proxy,ui,take,marker,send,replay}=receiptWire(workers)
+ marker('A');take()
+ send(1,[composerMount,['add','main','acp',null,replayMain(replayedPromptNode('a','Worker '+workerAId+' done: A report.'))]])
+ take()
+ send(2,[
+  ['add','stopA','main',null,{id:'stopA',k:'tool',p:{title:'mcp__tern-orchestration__stop_worker',target:'worker_id="'+workerAId+'"',status:'done'},c:[
+   {id:'stopA.result',k:'json',p:{value:{worker_id:workerAId,status:'stopped'}}},
+  ]}],
+  ['add','delegateA','main',null,delegation('delegateA',[resultNode('delegateA.result',JSON.stringify({worker_id:workerAId}))])],
+ ])
+ take()
+ expect(ui.nodes.has('orch.receipt.a.0')).toBe(true)
+ expect(ui.nodes.has('orch.row.stopA')).toBe(true)
+ expect(ui.nodes.has('orch.agent.wrap.'+workerAId)).toBe(true)
+ marker('B')
+ const switchOps=take()
+ expect(switchOps).toContainEqual(['del','orch.receipt.a.0'])
+ expect(switchOps).toContainEqual(['del','orch.row.stopA'])
+ expect(switchOps).toContainEqual(['del','orch.agent.wrap.'+workerAId])
+ expect(ui.nodes.has('orch.receipt.a.0')).toBe(false)
+ expect(ui.nodes.has('orch.row.stopA')).toBe(false)
+ expect(ui.nodes.has('orch.agent.wrap.'+workerAId)).toBe(false)
+ expect(ui.props('stopA')?.hidden).toBe(false)
+ expect(ui.props('delegateA')?.hidden).toBe(false)
+ const textB='Worker '+workerBId+' done: B report.'
+ replay(3,[['del','main'],['add','main','acp',null,replayMain(replayedPromptNode('b',textB))]])
+ take()
+ expect(ui.nodes.has('orch.receipt.a.0')).toBe(false)
+ expect(ui.nodes.has('orch.row.stopA')).toBe(false)
+ expect(ui.nodes.has('orch.agent.wrap.'+workerAId)).toBe(false)
+ expect(ui.nodes.has('a')).toBe(false)
+ expect(ui.props('b')?.hidden).toBe(true)
+ expect(ui.props('orch.receipt.b.0')).toMatchObject({role:'omp.fleet.receipt',ref:workerBId})
+ expect(ui.text('orch.receipt.b.0.name')).toBe('BWorker')
+ expect(proxy.captureTranscript().filter(turn=>turn.role==='user').map(turn=>turn.text)).toEqual([textB])
+})
+
+test('a replayed worker receipt never acknowledges a pending ACP wake',async()=>{
+ const writes:string[]=[],calls:{path:string;body:unknown}[]=[]
+ const worker={...w(workerId,'done'),name:'ReplayWorker',summary:'Replayed report.'}
+ const proxy=new TspProxy({workers:()=>[worker],action(){},writeChild:data=>writes.push(data)},()=>{})
+ acpOps(proxy,1,[wakeComposerMount])
+ const binding:CoordinatorBinding={id:'c1',provider:'agy',sessionId:'s1',pane:'pane',windowKey:'win',connection:'conn',generation:1,readOnly:false}
+ const text='Worker '+workerId+' done: Replayed report.'
+ const wake={id:'w1',pane:'pane',coordinatorId:'c1',generation:1,text}
+ const bridge=createTrayBridge({
+  pane:'pane',sourceAgent:'agy',proxy:()=>proxy,onWorkers(){},isReadOnly:()=>false,
+  request:(path:string,body:unknown)=>{
+   calls.push({path,body})
+   if(path==='/api/coordinators/wake-check')return Promise.resolve(Response.json({pending:[wake.id]}))
+   return Promise.resolve(Response.json({ok:true}))
+  },
+ })
+ const flush=async()=>{for(let i=0;i<10;i++)await Promise.resolve()}
+ bridge.event({type:'snapshot',binding,workers:[worker],wakes:[wake]})
+ bridge.tick()
+ await flush()
+ expect(calls.map(call=>call.path)).toEqual(['/api/coordinators/wake-check'])
+ expect(writes).toHaveLength(1)
+ proxy.output(Buffer.from(apc('f',{sf:'acp',s:2,replay:true,ops:[userPrompt('wake',text)]})))
+ bridge.tick()
+ await flush()
+ expect(calls.filter(call=>call.path==='/window/event')).toEqual([])
+ expect(calls.map(call=>call.path)).toEqual(['/api/coordinators/wake-check'])
+})
+
+test('AGY Tern server aliases render custom stop controls and hide the original MCP tool',()=>{
+ const worker={...w(workerId,'running'),name:'AliasWorker'}
+ const {send,ui,text}=orchestrationView([worker])
+ send(['add','main','acp',null,{id:'main',k:'col'}])
+ const mcpStop={
+  id:'mcpStop',k:'tool',
+  p:{title:'mcp__tern-orchestration_eb856b31__stop_worker',name:'mcp__tern-orchestration_eb856b31__stop_worker',role:'omp.tool.mcp__tern-orchestration_eb856b31__stop_worker',
+   key:'call_stop_alias',collapsible:true,collapsed:true,target:`worker_id="${workerId}"`,targetKind:'text',status:'done',frame:'card'},
+  c:[{id:'mcpStop.result',k:'json',p:{value:{worker_id:workerId,status:'stopped',message:'Active task cancelled'}}}],
+ }
+ send(['add','mcpStop','main',null,mcpStop])
+ expect(ui.props('mcpStop')?.hidden).toBe(true)
+ const row='orch.row.mcpStop'
+ expect(ui.props(row)?.role).toBe('orch.row')
+ expect(text(row+'.verb')).toBe('Stop')
+ expect(text(row+'.target')).toBe('AliasWorker')
+ expect(text(row+'.preview')).toBe('Active task cancelled')
+ expect(text(row+'.badge')).toBe('Stopped')
+ expect(text(row+'.glyph')).toBe('■')
+ const slashStop={
+  id:'slashStop',k:'tool',
+  p:{title:'tern-orchestration_5e690d87/stop_worker',name:'mcp__tern-orchestration_5e690d87__stop_worker',role:'omp.tool.mcp__tern-orchestration_5e690d87__stop_worker',
+   key:'call_slash_stop',collapsible:true,collapsed:true,target:`worker_id="${workerId}", close=true`,targetKind:'text',status:'done',frame:'card'},
+  c:[{id:'slashStop.result',k:'json',p:{value:{worker_id:workerId,status:'closed'}}}],
+ }
+ send(['add','slashStop','main',null,slashStop])
+ expect(ui.props('slashStop')?.hidden).toBe(true)
+ const slashRow='orch.row.slashStop'
+ expect(ui.props(slashRow)?.role).toBe('orch.row')
+ expect(text(slashRow+'.verb')).toBe('Close')
+ expect(text(slashRow+'.target')).toBe('AliasWorker')
+ expect(text(slashRow+'.preview')).toBe('Worker process')
+ expect(text(slashRow+'.badge')).toBe('Closed')
+})
+
+for(const [title,name,role] of [
+ ['mcp__tern-orchestration_eb856b31__delegate_task','mcp__tern-orchestration_eb856b31__delegate_task','omp.tool.mcp__tern-orchestration_eb856b31__delegate_task'],
+ ['tern-orchestration_5e690d87/delegate_task','mcp__tern-orchestration_5e690d87__delegate_task','omp.tool.mcp__tern-orchestration_5e690d87__delegate_task'],
+] as const)test(`AGY Tern alias ${title} delegates once at its tool anchor`,()=>{
+ const worker={...w(workerId,'running'),name:'AliasWorker'}
+ const {send,ui}=orchestrationView([worker])
+ send(['add','main','acp',null,{id:'main',k:'col'}])
+ const delegate={
+  id:'delegate',k:'tool',
+  p:{title,name,role,key:'call_delegate_alias',collapsible:true,collapsed:true,
+   target:'name="AliasWorker", agent="codex", task="Review the change"',targetKind:'text',status:'done',frame:'card'},
+  c:[{id:'delegate.result',k:'json',p:{value:{worker_id:workerId,name:'AliasWorker',agent:'codex'}}}],
+ }
+ send(['add','delegate','main',null,delegate])
+ const wrap='orch.agent.wrap.'+workerId
+ expect(ui.props('delegate')?.hidden).toBe(true)
+ expect(ui.children('main')).toEqual([wrap,'delegate'])
+ expect(ui.nodes.get(wrap)?.parent).toBe('main')
+ expect(ui.props(wrap)?.role).toBe('orch.agent.wrap')
+ expect(ui.props('orch.agent.'+workerId)).toBeDefined()
+})
+
+test('unrelated Tern-like aliases are not claimed as worker controls or delegations',()=>{
+ const worker={...w(workerId,'running'),name:'AliasWorker'}
+ const otherWorkerId='w_cccccccccccccccc'
+ const {send,ui}=orchestrationView([worker])
+ send(['add','main','acp',null,{id:'main',k:'col'}])
+ const foreignStop={
+  id:'foreignStop',k:'tool',
+  p:{title:'mcp__other-orchestration_eb856b31__stop_worker',target:`worker_id="${workerId}"`,status:'done'},
+  c:[{id:'foreignStop.result',k:'json',p:{value:{worker_id:workerId,status:'stopped'}}}],
+ }
+ const foreignDelegate={
+  id:'foreignDelegate',k:'tool',
+  p:{title:'tern-orchestration_eb856b31f/delegate_task',target:'name="AliasWorker", agent="codex", task="Not ours"',targetKind:'text',status:'done'},
+  c:[{id:'foreignDelegate.result',k:'json',p:{value:{worker_id:otherWorkerId}}}],
+ }
+ send(['add','foreignStop','main',null,foreignStop],['add','foreignDelegate','main',null,foreignDelegate])
+ expect(ui.props('foreignStop')?.hidden).not.toBe(true)
+ expect(ui.props('foreignDelegate')?.hidden).not.toBe(true)
+ expect(ui.props('orch.row.foreignStop')).toBeUndefined()
+ expect(ui.nodes.has('orch.agent.wrap.'+otherWorkerId)).toBe(false)
+ expect(ui.children('main')).toEqual(['foreignStop','foreignDelegate'])
+})
+
+for(const [kind,label] of [['receipt','a worker receipt'],['question','an ordinary user question']] as const)test(`real AGY replay keeps aliased stop and delegate rows across the session marker and clears stale rows on switch with ${label}`,()=>{
+ const stopWorkerId=workerId,delegateWorkerId='w_fedcba9876543210'
+ const stopWorker={...w(stopWorkerId,'done'),name:'AliasWorker',summary:'Replayed report.'}
+ const delegateWorker={...w(delegateWorkerId,'running'),name:'DelegatedWorker'}
+ const {workers,ui,take,marker,replay,bridge}=receiptWire([stopWorker,delegateWorker],'agy',true)
+ const stopTool='mcpStop',delegateTool='delegate',wrap='orch.agent.wrap.'+delegateWorkerId
+ const mcpStop={
+  id:stopTool,k:'tool',
+  p:{title:'mcp__tern-orchestration_eb856b31__stop_worker',name:'mcp__tern-orchestration_eb856b31__stop_worker',role:'omp.tool.mcp__tern-orchestration_eb856b31__stop_worker',
+   key:'call_stop_alias',collapsible:true,collapsed:true,target:`worker_id="${stopWorkerId}"`,targetKind:'text',status:'done',frame:'card'},
+  c:[{id:stopTool+'.result',k:'json',p:{value:{worker_id:stopWorkerId,status:'stopped',message:'Active task cancelled'}}}],
+ }
+ const delegate={
+  id:delegateTool,k:'tool',
+  p:{title:'mcp__tern-orchestration_eb856b31__delegate_task',name:'mcp__tern-orchestration_eb856b31__delegate_task',role:'omp.tool.mcp__tern-orchestration_eb856b31__delegate_task',
+   key:'call_delegate_alias',collapsible:true,collapsed:true,
+   target:'name="DelegatedWorker", agent="codex", task="Review the change"',targetKind:'text',status:'done',frame:'card'},
+  c:[{id:delegateTool+'.result',k:'json',p:{value:{worker_id:delegateWorkerId,name:'DelegatedWorker',agent:'codex'}}}],
+ }
+ const text=kind==='receipt'?'Worker '+stopWorkerId+' done: Replayed report.':'Can you review the next change?'
+ replay(1,[composerMount,['add','main','acp',null,replayMain(replayedPromptNode('wake',text),mcpStop,delegate)]])
+ take()
+ const main=ui.children('main')!
+ const stopRow='orch.row.'+stopTool
+ if(kind==='receipt'){
+  expect(ui.props('orch.receipt.wake.0')).toMatchObject({role:'omp.fleet.receipt',ref:stopWorkerId})
+  expect(ui.props('wake')?.hidden).toBe(true)
+ }else{
+  expect(ui.nodes.has('orch.receipt.wake.0')).toBe(false)
+  expect(ui.props('wake')?.hidden).not.toBe(true)
+ }
+ expect(ui.props(stopRow)?.role).toBe('orch.row')
+ expect(ui.text(stopRow+'.verb')).toBe('Stop')
+ expect(ui.text(stopRow+'.glyph')).toBe('■')
+ expect(ui.props(stopTool)?.hidden).toBe(true)
+ expect(ui.props(delegateTool)?.hidden).toBe(true)
+ expect(main.filter(id=>id===wrap)).toEqual([wrap])
+ expect(main.indexOf(wrap)).toBe(main.indexOf(delegateTool)-1)
+ expect(main.indexOf(wrap)).toBeGreaterThan(main.indexOf('wake'))
+ marker('resumed')
+ take()
+ expect(workers).toEqual([])
+ expect(ui.nodes.has(stopRow)).toBe(true)
+ expect(ui.props(stopRow)?.role).toBe('orch.row')
+ expect(ui.text(stopRow+'.verb')).toBe('Stop')
+ expect(ui.text(stopRow+'.glyph')).toBe('■')
+ expect(ui.props(stopTool)?.hidden).toBe(true)
+ expect(ui.props(delegateTool)?.hidden).toBe(true)
+ expect(main.filter(id=>id===wrap)).toEqual([wrap])
+ expect(main.indexOf(wrap)).toBe(main.indexOf(delegateTool)-1)
+ expect(ui.props(wrap)?.role).toBe('orch.agent.wrap')
+ if(kind==='receipt'){
+  expect(ui.nodes.has('orch.receipt.wake.0')).toBe(true)
+  expect(ui.props('wake')?.hidden).toBe(true)
+ }else{
+  expect(ui.nodes.has('orch.receipt.wake.0')).toBe(false)
+  expect(ui.props('wake')?.hidden).not.toBe(true)
+ }
+ bridge!.event({type:'snapshot',workers:[{...stopWorker,name:'AliasWorker final'},delegateWorker]})
+ take()
+ expect(ui.nodes.has(stopRow)).toBe(true)
+ expect(ui.text(stopRow+'.verb')).toBe('Stop')
+ expect(ui.text(stopRow+'.target')).toBe('AliasWorker final')
+ expect(ui.text(stopRow+'.preview')).toBe('Active task cancelled')
+ expect(ui.text(stopRow+'.badge')).toBe('Stopped')
+ expect(ui.props(stopTool)?.hidden).toBe(true)
+ expect(ui.props(delegateTool)?.hidden).toBe(true)
+ expect(ui.nodes.has('orch.row.'+delegateTool)).toBe(false)
+ expect(main.filter(id=>id.startsWith('orch.agent.wrap.'))).toEqual([wrap])
+ expect(main.filter(id=>id===wrap)).toEqual([wrap])
+ expect(main.indexOf(wrap)).toBe(main.indexOf(delegateTool)-1)
+ expect(ui.nodes.get(wrap)?.parent).toBe('main')
+ expect(ui.props(wrap)?.role).toBe('orch.agent.wrap')
+ expect(ui.props('orch.agent.'+delegateWorkerId)).toBeDefined()
+ if(kind==='receipt')expect(ui.text('orch.receipt.wake.0.name')).toBe('AliasWorker final')
+ else expect(ui.nodes.has('orch.receipt.wake.0')).toBe(false)
+ marker('other')
+ const switchOps=take()
+ expect(switchOps).toContainEqual(['del',stopRow])
+ expect(switchOps).toContainEqual(['del',wrap])
+ if(kind==='receipt')expect(switchOps).toContainEqual(['del','orch.receipt.wake.0'])
+ expect(ui.nodes.has(stopRow)).toBe(false)
+ expect(ui.nodes.has(wrap)).toBe(false)
+ if(kind==='receipt')expect(ui.nodes.has('orch.receipt.wake.0')).toBe(false)
+ expect(main.some(id=>id.startsWith('orch.row.')||id.startsWith('orch.agent.wrap.')||id.startsWith('orch.receipt.'))).toBe(false)
 })
