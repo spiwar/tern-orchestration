@@ -4,14 +4,14 @@ import {TspProxy,type TspEvents,acpArgvAgent,acpChildEnv,apc,createInjectionWrit
 import {providerProfile} from '../src/provider-profiles'
 import {mkdirSync,mkdtempSync,realpathSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
-import {delimiter,join,resolve} from 'node:path'
+import {basename,delimiter,join,resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {encodePng,pasteReply} from '../src/composer-media-drop'
 import {imageBlob} from '../src/read-image-preview'
 import {SessionIdentityTracker} from '../src/session-identity'
 import {InspectorIdentity} from '../src/inspector-identity'
 import {TraySession} from '../src/tray-session'
-import type {CoordinatorBinding,NativeAgent,TrayWorkerSnapshot,WorkerView} from '../src/types'
+import type {CoordinatorBinding,NativeAgent,ToolEvent,TrayWorkerSnapshot,WorkerView} from '../src/types'
 import {widgetNode,type WidgetSpec} from '../src/widget-nodes'
 import {fleetJobs} from '../src/fleet-chrome'
 import type {BackgroundJob} from '../src/background-jobs'
@@ -4307,6 +4307,305 @@ const screenDetail=(id:string):WorkerView=>({
  worker:{...w(id,'running'),windowKey:'window',pane:'pane',cwd:'.',mode:'read-only',dismissed:false,createdAt:1,updatedAt:2},
  dispatches:[{id:'d',workerId:id,task:`Task for ${id}`,status:'running',createdAt:1,reported:false}],
  tools:[],transcript:[{id:1,workerId:id,dispatchId:'d',kind:'message',text:`Reply from ${id}`,createdAt:2}],
+})
+type WorkerReadPreviewMode={surface:'acp'|'omp';screen:boolean}
+const workerReadPreviewModes:WorkerReadPreviewMode[]=[
+ {surface:'acp',screen:false},{surface:'acp',screen:true},{surface:'omp',screen:false},{surface:'omp',screen:true},
+]
+async function settleMicrotasks(){for(let i=0;i<32;i++)await Promise.resolve()}
+function workerReadPreviewHarness(mode:WorkerReadPreviewMode,opts:{readOnly?:boolean;missing?:boolean}={}){
+ const dir=mkdtempSync(join(tmpdir(),'tern-worker-read-'))
+ const relative='shots/scan.png',abs=resolve(dir,relative)
+ const bytes=encodePng(new Uint8Array([9,0,0,255,0,9,0,255]),2,1)
+ const blob=imageBlob(bytes,'image/png')!
+ const loads:string[]=[],opened:string[]=[],actions:unknown[]=[],frames:string[]=[]
+ const state={fetches:0}
+ let gate:Promise<void>|undefined
+ const worker=(id:string)=>({...w(id,'running'),cwd:dir})
+ const workers=[worker('a'),worker('b')]
+ const read=(workerId:string,path=relative):ToolEvent=>({
+  id:1,workerId,dispatchId:'d',label:'View Image',kind:'read',target:path,files:[path],locations:[{path}],
+  content:[{type:'content',content:{type:'resource_link',name:path,uri:path}}],output:'original read output',state:'ok',t0:1,t1:2,
+ })
+ const tools:Record<string,ToolEvent[]>={a:[read('a')],b:[read('b','shots/other.png')]}
+ const p=new TspProxy({
+  workers:()=>workers,
+  readOnly:opts.readOnly?()=>true:undefined,
+  workerView:async id=>{state.fetches++;return {...screenDetail(id),worker:{...screenDetail(id).worker,cwd:dir},tools:tools[id]??[]}},
+  loadReadImage:async path=>{
+   loads.push(path)
+   if(gate)await gate
+   return opts.missing?undefined:{kind:'blob',...blob,path,name:basename(path),cachedInBlobDir:false}
+  },
+  openReadImage:path=>opened.push(path),
+  action:(...args)=>actions.push(args),
+ },frame=>frames.push(frame))
+ if(mode.surface==='acp'){
+  if(mode.screen)p.input(inlineHello)
+  acpOps(p,1,[composerMount])
+ }else{
+  if(mode.screen)p.input(inlineHello)
+  ompOpen(p)
+  ompOps(p,1,ompMount)
+ }
+ let uiStart=frames.length,surfaceId=mode.surface==='acp'?'acp':ompSurface
+ const open=async(id='a')=>{
+  uiStart=frames.length
+  await p.openWorkerChat(id)
+  if(mode.screen){
+   const openedFrame=frames.slice(uiStart).find(frame=>frame.startsWith('\x1b_tsp;o;'))
+   expect(openedFrame).toBeDefined()
+   surfaceId=JSON.parse(openedFrame!.slice(8,-2)).id
+   let sequence=0
+   for(const frame of frames.slice(uiStart)){
+    if(!frame.startsWith('\x1b_tsp;f;'))continue
+    const body=JSON.parse(frame.slice(8,-2))
+    if(body.sf===surfaceId&&Number.isSafeInteger(body.s))sequence=Math.max(sequence,body.s)
+   }
+   if(sequence)p.input(Buffer.from(oscAck(sequence,surfaceId)))
+  }else surfaceId=mode.surface==='acp'?'acp':ompSurface
+  return surfaceId
+ }
+ const ui=()=>{
+  const tree=wireTree()
+  for(const frame of frames.slice(uiStart))if(frame.startsWith('\x1b_tsp;f;'))tree.apply(frameOps(frame))
+  return tree
+ }
+ const nodes=()=>[...ui().nodes.entries()].map(([id,node])=>({id,...node}))
+ const texts=()=>nodes().flatMap(node=>typeof node.props.text==='string'?[node.props.text]:[])
+ const findClick=(prefix:string)=>{
+  for(const node of nodes()){
+   const actions=node.props.actions as {click?:unknown}|undefined
+   if(typeof actions?.click==='string'&&actions.click.startsWith(prefix))return{id:node.id,act:actions.click}
+  }
+ }
+ const click=(id:string,act:string)=>{
+  if(mode.surface==='acp'&&!mode.screen)return p.input(Buffer.from(apc('e',{ev:'action',id,act})))
+  return p.input(Buffer.from(oscEvent({sf:surfaceId,ev:'action',id,act})))
+ }
+ const split=(id:string,act:string,value:string,sf=surfaceId)=>{
+  if(mode.surface==='acp'&&!mode.screen)return p.input(Buffer.from(apc('e',{ev:'action',id,act,value,...(sf===surfaceId?{}:{sf})})))
+  return p.input(Buffer.from(oscEvent({sf,ev:'action',id,act,value})))
+ }
+ const toggle=(id:string,collapsed:boolean)=>{
+  if(mode.surface==='acp'&&!mode.screen)return p.input(Buffer.from(apc('e',{ev:'toggle',id,collapsed})))
+  return p.input(Buffer.from(oscEvent({sf:surfaceId,ev:'toggle',id,collapsed})))
+ }
+ const defer=()=>{
+  const pending=Promise.withResolvers<void>()
+  gate=pending.promise
+  return pending.resolve
+ }
+ return{p,dir,abs,blob,bytes,loads,opened,actions,frames,state,open,ui,nodes,texts,findClick,click,split,toggle,defer,close:()=>rmSync(dir,{recursive:true,force:true})}
+}
+
+for(const mode of workerReadPreviewModes)test(`worker ${mode.surface} ${mode.screen?'screen':'inline'} lazily previews Codex read images with blob, hovercard and split open`,async()=>{
+ const h=workerReadPreviewHarness(mode)
+ try{
+  await h.open('a')
+  expect(h.loads).toEqual([])
+  expect(h.nodes().some(node=>node.props.role==='omp.reads.images')).toBe(false)
+  expect(h.texts()).toContain('original read output')
+  const show=h.findClick('orch.read.show=')
+  expect(show).toBeDefined()
+  expect(h.nodes().find(node=>node.id===show!.id)?.props.text).toMatch(/Show image/i)
+  h.click(show!.id,show!.act)
+  await settleMicrotasks()
+  expect(h.loads).toEqual([h.abs])
+  expect(h.state.fetches).toBe(1)
+  expect(h.frames.some(frame=>frame.startsWith('\x1b_tsp;b;')&&frame.includes(Buffer.from(h.bytes).toString('base64')))).toBe(true)
+  const images=h.nodes().filter(node=>node.props.role==='omp.reads.image')
+  expect(images).toHaveLength(1)
+  expect(h.nodes().some(node=>node.props.role==='omp.reads.images')).toBe(true)
+  expect(images[0].props).toMatchObject({blob:h.blob.id,w:2,h:1})
+  expect(images[0].props.hovercard).toMatchObject({p:{role:'omp.reads.peek'}})
+  expect(JSON.stringify(images[0].props.hovercard)).toMatch(/scan\.png.*2[×x]1/)
+  expect(h.texts()).toContain('scan.png · 2×1')
+  const openAction=(images[0].props.actions as {click?:string}|undefined)?.click
+  expect(openAction).toStartWith('orch.read.open=')
+  h.click(images[0].id,openAction!)
+  expect(h.opened).toEqual([h.abs])
+  expect(h.actions).toEqual([])
+ }finally{h.close()}
+})
+
+test('worker read previews isolate stale workers, late async loads and exited targets',async()=>{
+ for(const mode of workerReadPreviewModes){
+  const h=workerReadPreviewHarness(mode)
+  try{
+   await h.open('a')
+   const firstShow=h.findClick('orch.read.show=')!
+   const releaseFirst=h.defer()
+   h.click(firstShow.id,firstShow.act)
+   expect(h.loads).toEqual([h.abs])
+   h.p.exitWorkerChat()
+   const afterExit=h.frames.length
+   releaseFirst()
+   await settleMicrotasks()
+   expect(h.frames.slice(afterExit).filter(frame=>frame.startsWith('\x1b_tsp;f;'))).toEqual([])
+   const loadsAfterExit=h.loads.length
+   h.click(firstShow.id,firstShow.act)
+   await settleMicrotasks()
+   expect(h.loads).toHaveLength(loadsAfterExit)
+   await h.open('a')
+   const secondShow=h.findClick('orch.read.show=')!
+   const releaseSecond=h.defer()
+   h.click(secondShow.id,secondShow.act)
+   expect(h.loads).toEqual([h.abs,h.abs])
+   await h.open('b')
+   const afterSwitch=h.frames.length
+   releaseSecond()
+   await settleMicrotasks()
+   expect(h.frames.slice(afterSwitch).filter(frame=>frame.startsWith('\x1b_tsp;f;'))).toEqual([])
+   expect(h.nodes().some(node=>node.props.role==='omp.reads.image'&&node.props.blob===h.blob.id)).toBe(false)
+   const loadsAfterSwitch=h.loads.length
+   h.click(secondShow.id,secondShow.act)
+   await settleMicrotasks()
+   expect(h.loads).toHaveLength(loadsAfterSwitch)
+   h.click(secondShow.id,`orch.read.open=${secondShow.id}`)
+   expect(h.opened).toEqual([])
+   await h.open('a')
+   const thirdShow=h.findClick('orch.read.show=')!
+   h.click(thirdShow.id,thirdShow.act)
+   await settleMicrotasks()
+   const loaded=h.nodes().find(node=>node.props.role==='omp.reads.image')!
+   const staleOpen=(loaded.props.actions as {click?:string}|undefined)?.click
+   await h.open('b')
+   h.click(loaded.id,staleOpen!)
+   expect(h.opened).toEqual([])
+   expect(h.actions).toEqual([])
+  }finally{h.close()}
+ }
+})
+
+test('worker read previews auto-load on native expand without loading on collapse',async()=>{
+ for(const mode of workerReadPreviewModes){
+  const h=workerReadPreviewHarness(mode)
+  try{
+   await h.open('a')
+   const show=h.findClick('orch.read.show=')!
+   const key=show.act.slice('orch.read.show='.length)
+   expect(h.loads).toEqual([])
+   h.toggle(key,true)
+   await settleMicrotasks()
+   expect(h.loads).toEqual([])
+   expect(h.nodes().some(node=>node.props.role==='omp.reads.image')).toBe(false)
+   h.toggle(key,false)
+   await settleMicrotasks()
+   expect(h.loads).toEqual([h.abs])
+   expect(h.state.fetches).toBe(1)
+   const images=h.nodes().filter(node=>node.props.role==='omp.reads.image')
+   expect(images).toHaveLength(1)
+   expect(images[0].props).toMatchObject({blob:h.blob.id,w:2,h:1})
+  }finally{h.close()}
+ }
+})
+
+test('worker read previews handle split show and open actions with fallback Show intact',async()=>{
+ for(const mode of workerReadPreviewModes){
+  const h=workerReadPreviewHarness(mode)
+  try{
+   await h.open('a')
+   const show=h.findClick('orch.read.show=')!
+   const key=show.act.slice('orch.read.show='.length)
+   expect(show.act).toBe('orch.read.show='+key)
+   h.split(show.id,'orch.read.show',key)
+   await settleMicrotasks()
+   expect(h.loads).toEqual([h.abs])
+   const image=h.nodes().find(node=>node.props.role==='omp.reads.image')!
+   expect(image).toBeDefined()
+   const openAction=(image.props.actions as {click?:string}|undefined)?.click
+   expect(openAction).toBe('orch.read.open='+image.id)
+   h.split(image.id,'orch.read.open',image.id)
+   expect(h.opened).toEqual([h.abs])
+   expect(h.actions).toEqual([])
+  }finally{h.close()}
+ }
+})
+
+test('worker read previews ignore wrong and stale toggle, split show and split open ids',async()=>{
+ for(const mode of workerReadPreviewModes){
+  const h=workerReadPreviewHarness(mode)
+  try{
+   await h.open('a')
+   const show=h.findClick('orch.read.show=')!
+   const key=show.act.slice('orch.read.show='.length)
+   h.toggle('orch.chat.w_missing.tool.99',false)
+   await settleMicrotasks()
+   expect(h.loads).toEqual([])
+   h.split(show.id,'orch.read.show','orch.chat.w_missing.tool.99')
+   await settleMicrotasks()
+   expect(h.loads).toEqual([])
+   h.split('orch.chat.w_missing.pic','orch.read.open','orch.chat.w_missing.pic')
+   expect(h.opened).toEqual([])
+   h.toggle(key,false)
+   await settleMicrotasks()
+   expect(h.loads).toEqual([h.abs])
+   const image=h.nodes().find(node=>node.props.role==='omp.reads.image')!
+   h.split('orch.chat.w_missing.pic','orch.read.open','orch.chat.w_missing.pic')
+   expect(h.opened).toEqual([])
+   await h.open('b')
+   h.split(show.id,'orch.read.show',key)
+   h.toggle(key,false)
+   await settleMicrotasks()
+   expect(h.loads).toEqual([h.abs])
+   h.split(image.id,'orch.read.open',image.id)
+   expect(h.opened).toEqual([])
+   expect(h.actions).toEqual([])
+  }finally{h.close()}
+ }
+})
+
+test('worker read previews retain the original fallback when image loading misses',async()=>{
+ for(const mode of workerReadPreviewModes){
+  const h=workerReadPreviewHarness(mode,{missing:true})
+  try{
+   await h.open('a')
+   const show=h.findClick('orch.read.show=')!
+   h.click(show.id,show.act)
+   await settleMicrotasks()
+   expect(h.loads).toEqual([h.abs])
+   expect(h.nodes().some(node=>node.props.role==='omp.reads.images'||node.props.role==='omp.reads.image')).toBe(false)
+   expect(h.texts()).toContain('original read output')
+  }finally{h.close()}
+ }
+})
+
+test('read-only viewers can show, toggle and split-open worker read images without mutations',async()=>{
+ for(const mode of workerReadPreviewModes){
+  const h=workerReadPreviewHarness(mode,{readOnly:true})
+  try{
+   const aSurface=await h.open('a')
+   const show=h.findClick('orch.read.show=')!
+   h.click(show.id,show.act)
+   await settleMicrotasks()
+   expect(h.loads).toEqual([h.abs])
+   const image=h.nodes().find(node=>node.props.role==='omp.reads.image')!
+   const openAction=(image.props.actions as {click?:string}|undefined)?.click
+   expect(openAction).toBe('orch.read.open='+image.id)
+   h.click(image.id,openAction!)
+   expect(h.opened).toEqual([h.abs])
+   expect(h.actions).toEqual([])
+   const bSurface=await h.open('b')
+   const showB=h.findClick('orch.read.show=')!
+   const keyB=showB.act.slice('orch.read.show='.length)
+   const otherAbs=resolve(h.dir,'shots/other.png')
+   h.toggle(keyB,false)
+   await settleMicrotasks()
+   expect(h.loads).toEqual([h.abs,otherAbs])
+   const imageB=h.nodes().find(node=>node.props.role==='omp.reads.image'&&node.id.startsWith(keyB))!
+   expect(imageB).toBeDefined()
+   const openActionB=(imageB.props.actions as {click?:string}|undefined)?.click
+   expect(openActionB).toBe('orch.read.open='+imageB.id)
+   h.split(imageB.id,'orch.read.open',imageB.id,aSurface!==bSurface?aSurface:'wrong-surface')
+   h.split(image.id,'orch.read.open',imageB.id)
+   h.split(image.id,'orch.read.open='+imageB.id,imageB.id)
+   expect(h.opened).toEqual([h.abs])
+   h.split(imageB.id,'orch.read.open',imageB.id)
+   expect(h.opened).toEqual([h.abs,otherAbs])
+   expect(h.actions).toEqual([])
+  }finally{h.close()}
+ }
 })
 test('worker views resolve existing question-only ACP answers without a wake',async()=>{
  const {p,injected}=setup([{...w(workerId,'running'),name:'InspectorNaming'}],async id=>({

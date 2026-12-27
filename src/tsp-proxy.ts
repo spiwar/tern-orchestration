@@ -32,6 +32,8 @@ import {configureCustomSteeringBridge} from './steering-bridge'
 import {widgetNode,type WidgetSpec} from './widget-nodes'
 import {formatWorkerToolRow} from './tool-display'
 import {ReadGallery,extractReadMediaPaths,loadReadImagePreview,tspBlob,type LoadedReadImage,type StagedBlob} from './read-image-preview'
+import {WorkerReadPreviews} from './worker-read-previews'
+import {ternExe} from './cli'
 import {CLIPBOARD_OSC,ComposerImageBridge} from './composer-image-bridge'
 import {ComposerMediaDrop} from './composer-media-drop'
 import type {ImageRelay} from './image-relay'
@@ -722,7 +724,7 @@ function replyFooter(root:string,turn:WorkerView['dispatches'][number],worker?:W
  }
  return footer
 }
-export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.plan,planRequest,queuedMessages,questions}:WorkerView,readOnly=false,surface:'acp'|'omp'='acp',json=true,forms?:Map<string,WorkerQuestion>):ViewNode[]{
+export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.plan,planRequest,queuedMessages,questions}:WorkerView,readOnly=false,surface:'acp'|'omp'='acp',json=true,forms?:Map<string,WorkerQuestion>,previews?:WorkerReadPreviews):ViewNode[]{
  const id=`orch.chat.${w.id}`,running=w.status==='running'||w.status==='queued',cwd=w.worktreePath||w.cwd||undefined
  const age=Math.max(0,(w.settledAt??Date.now())-(w.startedAt??w.createdAt))
  const badgeTone={queued:'pending',running:'info',done:'success',failed:'error',stopped:'warning'}[w.status]
@@ -759,7 +761,7 @@ export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.pl
   const turn=d.finishedAt==null&&latest&&!running?{...d,finishedAt:w.settledAt}:d
   const timeline=turn.finishedAt==null&&latest&&!running?{...turn,finishedAt:w.updatedAt}:turn
   const turnStart=blocks.length
-  blocks.push(...workerTimeline(root,timeline,tools.filter(e=>e.dispatchId===d.id),entries,surface,json,cwd))
+  blocks.push(...workerTimeline(root,timeline,tools.filter(e=>e.dispatchId===d.id),entries,surface,json,cwd,previews))
   const hasMessage=entries.some(e=>e.kind==='message')
   if(latest&&w.output&&!hasMessage)blocks.push(col(`${root}.reply`,'omp.assistant',[md(`${root}.output`,w.output,cwd)],{chatPart:'reply'}))
   const report=entries.filter(e=>e.kind==='report').at(-1)
@@ -815,6 +817,7 @@ export interface TspEvents extends ComposerEvents{
  nativeAgents?(agents:NativeAgent[]):void
  resumeOutput?(bytes:Uint8Array):void
  loadReadImage?(path:string):Promise<LoadedReadImage|undefined>
+ openReadImage?(path:string):void
  writeChild?(data:string):void
 }
 function actionTarget(act:string,j:any){
@@ -1422,9 +1425,15 @@ export class TspProxy{
  private mountedWidgets=new Map<string,MountedWidget>()
  private widgetsHidden=false
  private readPreviews=new ReadGallery()
+ private pendingWorkerBlobs=new Map<string,StagedBlob>()
  private sentBlobs=new Set<string>()
- private pendingControlFrames:Array<string|{id:string}>=[]
- private blobQueries:Array<'child'|'stale'|{id:string}>=[]
+ private pendingControlFrames:Array<string|{id:string;send?:string;worker?:boolean}>=[]
+ private blobQueries:Array<'child'|'stale'|{id:string;worker?:boolean}>=[]
+ private workerReadPreviews:WorkerReadPreviews
+ private workerReadExpanded=new Set<string>()
+ private workerReadKeys=new Set<string>()
+ private workerReadShows=new Map<string,string>()
+ private workerReadOpens=new Map<string,string>()
  private composerImages=new ComposerImageBridge((blob,cached)=>{
   this.publishBlob(blob,cached)
   this.flushDecorations()
@@ -1656,6 +1665,16 @@ export class TspProxy{
   },
   ()=>this.surfaceKind!=='omp'&&providerProfile(this.sourceAgent).id!=='omp',
   node=>this.explicitChartSpecs(node.id))
+  this.workerReadPreviews=new WorkerReadPreviews({
+   load:path=>(this.events.loadReadImage??loadReadImagePreview)(path),
+   publish:(image,cached)=>{
+    const active=this.activeWorkerId
+    if(!active||this.workerRequest?.id!==active)return
+    this.publishBlob(image,cached,true)
+   },
+   refresh:()=>this.refreshWorkerReadPreviews(),
+   open:path=>this.events.openReadImage?.(path),
+  })
  }
  output(chunk:Uint8Array):Uint8Array{
   this.outBuf=this.outBuf.length?Buffer.concat([this.outBuf,chunk]):Buffer.from(chunk)
@@ -1720,8 +1739,9 @@ export class TspProxy{
   if(this.inApc)return
   for(const frame of this.pendingControlFrames.splice(0)){
    if(typeof frame==='string')this.writeInjected(frame)
+   else if(frame.send!==undefined)this.writeInjected(frame.send)
    else{
-    this.blobQueries.push(frame)
+    this.blobQueries.push(frame.worker?{id:frame.id,worker:true}:{id:frame.id})
     this.writeInjected(apc('q',{q:'blobs',ids:[frame.id]}))
    }
   }
@@ -1872,6 +1892,7 @@ export class TspProxy{
      this.nativeScreens.clear()
      this.nativeScreens.add(j.id)
      this.screen=undefined
+     this.resetWorkerReadPreviews()
     }else if(verb==='x'&&this.nativeScreens.delete(j.id)&&this.workerRequest)void this.refreshWorkerChat()
     out.push(...frames);this.acpWakes?.tick();return
    }
@@ -3561,24 +3582,141 @@ export class TspProxy{
    if(typeof query!=='string'&&(all||!this.liveBlob(query.id)))this.blobQueries[i]='stale'
   }
   if(all)this.pendingControlFrames.length=0
-  else this.pendingControlFrames=this.pendingControlFrames.filter(frame=>typeof frame==='string'||this.liveBlob(frame.id))
+  else this.pendingControlFrames=this.pendingControlFrames.filter(frame=>typeof frame==='string'||frame.send!==undefined||this.liveBlob(frame.id))
+ }
+ private resetWorkerReadPreviews(){
+  this.workerReadPreviews.reset()
+  this.workerReadExpanded.clear()
+  this.workerReadKeys.clear()
+  this.workerReadShows.clear()
+  this.workerReadOpens.clear()
+  this.pendingWorkerBlobs.clear()
+  const dropped:string[]=[]
+  this.pendingControlFrames=this.pendingControlFrames.filter(frame=>{
+   if(typeof frame==='string'||!frame.worker)return true
+   if(frame.send!==undefined)dropped.push(frame.id)
+   return false
+  })
+  for(const id of dropped)this.sentBlobs.delete(id)
+  this.retireBlobQueries(false)
+  for(const query of this.blobQueries)if(typeof query!=='string'&&query.worker&&this.liveBlob(query.id))delete query.worker
+  for(const frame of this.pendingControlFrames)if(typeof frame!=='string'&&frame.send===undefined&&frame.worker&&this.liveBlob(frame.id))delete frame.worker
+ }
+ private refreshWorkerReadPreviews(){
+  const request=this.workerRequest,active=this.activeWorkerId
+  if(!request?.view||!active||request.id!==active)return
+  if(this.screen&&this.screen.workerId!==active)return
+  if(this.donePage||this.nativeScreens.size)return
+  this.pendingView=request.view
+  if(this.screen)this.screen.dirty=true
+  this.flushWorkerChat()
+  if(this.pendingControlFrames.length)this.flushDecorations()
+ }
+ private workerReadPreviewsFor(workerId:string){
+  if(this.helloKinds&&!this.helloKinds.has('image'))return undefined
+  this.workerReadPreviews.begin(workerId)
+  return this.workerReadPreviews
+ }
+ private workerReadSurface(j:any,screen?:WorkerScreen){
+  const mounted=this.screen
+  if(mounted){
+   const onScreen=screen??(j.sf===mounted.id?mounted:undefined)
+   if(onScreen!==mounted||mounted.workerId!==this.workerRequest?.id)return false
+  }else{
+   if(!this.viewingWorkerId||this.viewingWorkerId!==this.workerRequest?.id||!this.workerComposer)return false
+   if(j.sf!==undefined&&j.sf!==this.surfaceId)return false
+  }
+  return !this.donePage&&!this.nativeScreens.size
+ }
+ private handleWorkerReadAction(act:string,j:any,screen?:WorkerScreen){
+  const name=act.split('=',1)[0]
+  if(name!=='orch.read.show'&&name!=='orch.read.open')return false
+  if(!this.workerReadSurface(j,screen))return true
+  const value=act.length>name.length?act.slice(name.length+1):typeof j.value==='string'?j.value:''
+  if(!value)return true
+  const mounted=name==='orch.read.show'?this.workerReadShows:this.workerReadOpens
+  if(mounted.get(String(j.id??''))!==value)return true
+  const normalized=name+'='+value
+  if(name==='orch.read.show')this.workerReadExpanded.add(value)
+  if(!this.workerReadPreviews.handle(normalized)){
+   if(name==='orch.read.show')this.workerReadExpanded.delete(value)
+   return true
+  }
+  return true
+ }
+ private handleWorkerReadToggle(j:any,screen?:WorkerScreen){
+  if(typeof j.id!=='string'||!j.id||typeof j.collapsed!=='boolean')return false
+  if(!this.workerReadSurface(j,screen))return false
+  if(j.collapsed){
+   if(this.workerReadExpanded.delete(j.id))return true
+   return this.workerReadKeys.has(j.id)
+  }
+  this.workerReadExpanded.add(j.id)
+  if(!this.workerReadPreviews.handle('orch.read.show='+j.id)){
+   this.workerReadExpanded.delete(j.id)
+   return false
+  }
+  return true
+ }
+ private syncWorkerReadBlocks(blocks:ViewNode[]){
+  const keys=new Set<string>(),shows=new Map<string,string>(),opens=new Map<string,string>()
+  const walk=(nodes:ViewNode[])=>{
+   for(const node of nodes){
+    const click=node.p?.actions?.click
+    if(typeof click==='string'){
+     if(click.startsWith('orch.read.show='))shows.set(node.id,click.slice('orch.read.show='.length))
+     else if(click.startsWith('orch.read.open='))opens.set(node.id,click.slice('orch.read.open='.length))
+    }
+    const c=node.c
+    if(c){
+     if(this.workerReadExpanded.has(node.id)||c.some(child=>child.id===node.id+'.readShow'||child.id===node.id+'.readImages')){
+      keys.add(node.id)
+      if(this.workerReadExpanded.has(node.id)&&node.p?.collapsible)node.p.collapsed=false
+     }
+     walk(c)
+    }
+   }
+  }
+  walk(blocks)
+  this.workerReadKeys=keys
+  this.workerReadShows=shows
+  this.workerReadOpens=opens
  }
  private resetBlobs(){
   this.resetTurnActivity()
+  this.pendingWorkerBlobs.clear()
   this.retireBlobQueries(true)
   this.sentBlobs.clear()
+  this.workerReadPreviews.reset()
+  this.workerReadExpanded.clear()
+  this.workerReadKeys.clear()
+  this.workerReadShows.clear()
+  this.workerReadOpens.clear()
   return this.readPreviews.reset()
  }
  private markBlobSent(id:string){
   this.sentBlobs.add(id)
+  this.pendingWorkerBlobs.delete(id)
   this.readPreviews.releaseBlob(id)
  }
- private publishBlob({id,bytes,mime}:StagedBlob,cached:boolean){
-  if(this.sentBlobs.has(id))return this.readPreviews.releaseBlob(id)
+ private publishBlob({id,bytes,mime}:StagedBlob,cached:boolean,worker=false){
+  if(this.sentBlobs.has(id)){
+   if(worker)this.pendingWorkerBlobs.delete(id)
+   return this.readPreviews.releaseBlob(id)
+  }
   const matches=(query:string|{id:string})=>typeof query!=='string'&&query.id===id
-  if(this.blobQueries.some(matches)||this.pendingControlFrames.some(matches))return
+  const existing=this.blobQueries.find(matches)??this.pendingControlFrames.find(matches)
+  if(existing){
+   if(typeof existing!=='string'&&!worker)delete existing.worker
+   if(worker)this.pendingWorkerBlobs.set(id,{id,bytes,mime})
+   return
+  }
   if(cached){
-   this.pendingControlFrames.push({id})
+   if(worker)this.pendingWorkerBlobs.set(id,{id,bytes,mime})
+   this.pendingControlFrames.push(worker?{id,worker:true}:{id})
+  }else if(worker){
+   this.pendingControlFrames.push({id,send:tspBlob(bytes,mime,this.apcLimit),worker:true})
+   this.markBlobSent(id)
   }else{
    this.pendingControlFrames.push(tspBlob(bytes,mime,this.apcLimit))
    this.markBlobSent(id)
@@ -3621,6 +3759,8 @@ export class TspProxy{
   if(this.relayIds.has(id))return
   const image=this.composerImages.blob(id)
   if(image)return image
+  const worker=this.pendingWorkerBlobs.get(id)
+  if(worker)return worker
   return this.readPreviews.blob(id)
  }
  private readPreviewOps(){
@@ -3810,6 +3950,7 @@ export class TspProxy{
   this.closeWorkerScreen()
   this.review.reset()
   this.workerRequest=undefined;this.pendingView=undefined;this.pendingExit=false;this.workerHudPlan=undefined
+  this.resetWorkerReadPreviews()
   for(const composer of this.composers.values())composer.dispose()
   this.composers.clear()
   this.workerImages=new WorkerImages()
@@ -4463,6 +4604,7 @@ export class TspProxy{
    this.leaveWorkerInput()
    if(this.workerRequest)this.composers.get(this.workerRequest.id)?.flush()
    this.review.reset()
+   this.resetWorkerReadPreviews()
    this.workerRequest={id,fetching:false,dirty:false}
    const state=this.state(id)
    if(!this.events.readOnly?.())void state.restore()
@@ -4509,6 +4651,7 @@ export class TspProxy{
   this.leaveWorkerInput()
   if(this.workerRequest)this.composers.get(this.workerRequest.id)?.flush()
   this.review.reset()
+  this.resetWorkerReadPreviews()
   this.workerImages.reset()
   this.workerRequest=undefined
   this.pendingView=undefined
@@ -4605,6 +4748,7 @@ export class TspProxy{
  }
  private closeWorkerScreen(){
   if(!this.screen)return
+  this.resetWorkerReadPreviews()
   this.dismissPreview()
   this.review.unmount()
   const frame=apc('x',{id:this.screen.id})
@@ -4680,7 +4824,9 @@ export class TspProxy{
   if(this.pendingView){
    const view=this.pendingView
    this.syncWorkerScreenTodo(ops,screen,view)
-   const blocks=workerChatBlocks(view,readOnly,this.surfaceKind,this.helloKinds?.has('json'),this.state(worker.id).forms)
+   const previews=this.workerReadPreviewsFor(worker.id)
+   const blocks=workerChatBlocks(view,readOnly,this.surfaceKind,this.helloKinds?.has('json'),this.state(worker.id).forms,previews)
+   this.syncWorkerReadBlocks(blocks)
    decorateWorkerReplies(blocks,view.worker.worktreePath||view.worker.cwd,this.helloKinds?.has('web')??true,this.emojiPack)
    updateChildren(ops,'main',screen.chat,blocks)
    screen.chat=blocks
@@ -4753,7 +4899,9 @@ export class TspProxy{
   if(this.pendingView&&this.mainSeen!==false){
    const view=this.pendingView
    this.workerHudPlan=this.effectiveWorkerPlan(view)
-   const blocks=workerChatBlocks(view,this.events.readOnly?.(),this.surfaceKind,this.helloKinds?.has('json'),this.state(worker.id).forms)
+   const previews=this.workerReadPreviewsFor(worker.id)
+   const blocks=workerChatBlocks(view,this.events.readOnly?.(),this.surfaceKind,this.helloKinds?.has('json'),this.state(worker.id).forms,previews)
+   this.syncWorkerReadBlocks(blocks)
    decorateWorkerReplies(blocks,view.worker.worktreePath||view.worker.cwd,this.helloKinds?.has('web')??true,this.emojiPack)
    updateChildren(ops,'main',this.workerChat,blocks)
    this.workerChat=blocks
@@ -5236,9 +5384,13 @@ export class TspProxy{
     this.mediaDrop.nativeMedia=this.composerImages.stableKeys=false
     if(Array.isArray(j.kinds)){
      const web=this.helloKinds?.has('web')??true
+     const image=!this.helloKinds||this.helloKinds.has('image')
      this.helloKinds=new Set(j.kinds)
      this.readPreviews.invalidate()
+     const images=this.helloKinds.has('image')
+     if(image&&!images)this.resetWorkerReadPreviews()
      if(this.helloKinds.has('web')!==web)this.refreshWebCapability()
+     else if(images!==image)this.refreshWorkerReadPreviews()
     }
     this.composerImages.enabled=!this.helloKinds||this.helloKinds.has('image')
     this.syncComposerPreview()
@@ -5250,10 +5402,13 @@ export class TspProxy{
     const query=this.blobQueries.shift()
     if(query===undefined||query==='child')return other
     if(query==='stale')return ''
-    const {id}=query
+    const {id,worker}=query
     const pending=this.liveBlob(id)
     if(pending){
-     if(!Array.isArray(j.have)||!j.have.includes(id))this.pendingControlFrames.push(tspBlob(pending.bytes,pending.mime,this.apcLimit))
+     if(!Array.isArray(j.have)||!j.have.includes(id)){
+      const frame=tspBlob(pending.bytes,pending.mime,this.apcLimit)
+      this.pendingControlFrames.push(worker===true&&!this.readPreviews.blob(id)?{id,send:frame,worker:true}:frame)
+     }
      this.markBlobSent(id)
     }
     if(this.pendingControlFrames.length)this.flushDecorations()
@@ -5475,6 +5630,10 @@ export class TspProxy{
    const worker=this.activeWorkerId
    if(worker&&worker===this.workerRequest?.id&&(!this.screen||screen)&&!this.discardLocalInput&&
     this.review.event(worker,j,!!this.events.readOnly?.()))return true
+   if(j.ev==='toggle'){
+    if(this.handleWorkerReadToggle(j,screen))return true
+    if(typeof j.id==='string'&&j.id.startsWith('orch.chat.'))return true
+   }
    if(screen&&!['edit','undo','redo','send','action','act','select'].includes(j.ev))return true
    if(['ack','hello','theme','visible','features'].includes(j.ev))return false
    if(this.discardLocalInput)return true
@@ -5530,6 +5689,7 @@ export class TspProxy{
    const active=this.activeWorkerId
    if(this.screen&&!screen&&(id.startsWith('orch.worker.')||id.startsWith('orch.composer.')||act.startsWith('orch.worker_')))return true
    if(j.ev==='action'||j.ev==='act'){
+    if(this.handleWorkerReadAction(act,j,screen))return true
     if(act==='agents.open'){
      if(!screen&&this.events.readOnly?.())this.rosterDrain??={frameHubs:new Map()}
      const readOnly=this.rosterReadOnly(state)
@@ -5773,6 +5933,7 @@ export class TspProxy{
   return true
  }
  dispatch(act:string,j:any){
+  if(this.handleWorkerReadAction(act,j,this.screen&&j.sf===this.screen.id?this.screen:undefined))return
   const{name,value:val,ref}=actionTarget(act,j)
   const target=name.startsWith('tray.')||name==='agent.steer'?this.identity.worker(ref):undefined
   const id=target??ref
@@ -6070,11 +6231,21 @@ export async function runTspWrap(argv:string[]){
   widgetEvent:(id,event,data)=>{
    if(!tray.readOnly)void tray.request('/api/widgets/'+encodeURIComponent(id)+'/event',{event,data},true)
   },
-  resumeOutput:bytes=>process.stdout.write(bytes),
-  workerView:async id=>{
-   const result=await tray.request(`/api/workers/${encodeURIComponent(id)}/view`)
-   if(result)try{return await result.json() as WorkerView}catch{}
-  },
+   resumeOutput:bytes=>process.stdout.write(bytes),
+   openReadImage:path=>{
+    const absolute=resolve(path)
+    void (async()=>{
+     try{
+      const proc=Bun.spawn({cmd:[ternExe(),'open','--split','right',absolute],env:process.env,stdin:'ignore',stdout:'ignore',stderr:'pipe',windowsHide:true})
+      const [code,stderr]=await Promise.all([proc.exited,proc.stderr?new Response(proc.stderr).text():Promise.resolve('')])
+      if(code!==0)debug({event:'open-read-image-error',path:absolute,code,stderr:stderr.slice(-1000)})
+     }catch(error){debug({event:'open-read-image-error',path:absolute,error:String(error)})}
+    })()
+   },
+   workerView:async id=>{
+    const result=await tray.request(`/api/workers/${encodeURIComponent(id)}/view`)
+    if(result)try{return await result.json() as WorkerView}catch{}
+   },
   jobs:foreground?.jobs,
   retryWorker:async(id,dispatch_id)=>!!await tray.request('/api/workers/'+encodeURIComponent(id)+'/retry',{dispatch_id},true),
   submitPlan:async(id,input)=>{

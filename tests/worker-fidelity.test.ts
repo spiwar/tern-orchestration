@@ -9,6 +9,8 @@ import {workerChatBlocks} from '../src/tsp-proxy'
 import type {ToolEvent,TranscriptEntry} from '../src/types'
 import {workerDiff} from '../src/worker-diff'
 import {providerUsage} from '../src/worker-output'
+import type {LoadedReadImage} from '../src/read-image-preview'
+import {WorkerReadPreviews} from '../src/worker-read-previews'
 
 let broker:Broker|undefined
 afterEach(async()=>{await broker?.stop();broker=undefined})
@@ -33,6 +35,17 @@ function setup(store=new Store()){
 
 type Block=ReturnType<typeof workerChatBlocks>[number]
 function flatten(nodes:Block[]):Block[]{return nodes.flatMap(n=>[n,...flatten(n.c??[])])}
+function readActions(nodes:Block[]):string[]{
+ const actions:string[]=[]
+ for(const node of flatten(nodes)){
+  const p=node.p??{}
+  for(const value of [p.action,p.click,p.onClick,p.actions?.click]){
+   if(typeof value==='string'&&/^orch\.read\.(?:show|open)=/.test(value))actions.push(value)
+  }
+ }
+ return actions
+}
+async function settle(){for(let i=0;i<4;i++)await Promise.resolve()}
 
 test.each(['cancelled','canceled','interrupted','stopped','aborted'])('%s without exit freezes a running tool',status=>{
  const {send,view,blocks}=setup()
@@ -402,4 +415,157 @@ test('non-compaction system entries render as plain text so PowerShell variables
  const permission=nodes.find(n=>n.p?.text===prompt)
  expect(permission).toMatchObject({k:'text',p:{text:prompt}})
  expect(nodes.find(n=>n.p?.role==='omp.compaction')?.c?.[0]).toMatchObject({k:'md',p:{text:expect.stringContaining('kept **summary**')}})
+})
+
+test('without previews read images keep their original code body and grouping',()=>{
+ const {view,tool}=setup()
+ const single=workerChatBlocks({...view(),tools:[tool(1,'view_image',{target:'shot.png'})]}).find(n=>n.k==='tool')!
+ expect(single.c?.[0]).toMatchObject({k:'code',p:{text:'value 1',path:'shot.png',start:1,numbers:true}})
+ const grouped=workerChatBlocks({...view(),tools:[tool(2,'Read',{target:'a.ts'}),tool(3,'view_image',{target:'shot.png'})]})
+  .find(n=>n.p?.role==='omp.tool.read')!
+ expect(grouped.c?.map(n=>n.p?.head)).toEqual(['a.ts','shot.png'])
+})
+
+test('single view_image previews lazily through WorkerReadPreviews with the worktree cwd and keeps the original tool body as fallback',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'worker-fidelity-'))
+ try{
+  const {store,view,worker,tool}=setup()
+  store.updateWorker(worker.id,{worktreePath:dir})
+  const loads:string[]=[]
+  const published:{id:string;cached:boolean}[]=[]
+  const previews=new WorkerReadPreviews({
+   load:async path=>{
+    loads.push(path)
+    if(!path.endsWith('preview.png'))return undefined
+    const image:LoadedReadImage={id:'blob-preview',mime:'image/png',bytes:new Uint8Array([1,2,3]),kind:'blob',width:320,height:240,
+     name:'preview.png',path,cachedInBlobDir:true}
+    return image
+   },
+   publish:(image,cached)=>published.push({id:image.id,cached}),
+   refresh:()=>{},
+   open:()=>{},
+  })
+  const snapshot={...view(),tools:[tool(1,'view_image',{target:'shots/preview.png'})]}
+  const original=workerChatBlocks(snapshot).find(n=>n.k==='tool')!.c
+  const render=()=>{previews.begin(worker.id);return workerChatBlocks(snapshot,false,'acp',true,undefined,previews)}
+  const initial=render()
+  expect(loads).toEqual([])
+  const initialTool=initial.find(n=>n.k==='tool')!
+  expect(initialTool.c?.[0]).toMatchObject({k:'button',p:{text:'Show image'}})
+  expect(initialTool.c?.[0].p?.actions?.click).toMatch(/^orch\.read\.show=/)
+  expect(initialTool.c?.slice(1)).toEqual(original)
+  const show=readActions(initial).find(action=>action.startsWith('orch.read.show='))!
+  expect(show).toBeDefined()
+  expect(previews.handle(show)).toBe(true)
+  await settle()
+  const shown=render()
+  const gallery=shown.find(n=>n.k==='tool')!.c?.[0]
+  expect(gallery).toMatchObject({k:'row',p:{role:'omp.reads.images',wrap:true}})
+  const image=flatten(shown).find(n=>n.k==='image')!
+  expect(image.p).toMatchObject({role:'omp.reads.image',blob:'blob-preview',w:320,h:240,alt:'preview.png',title:join(dir,'shots','preview.png'),path:join(dir,'shots','preview.png')})
+  expect(image.p?.actions?.click).toBe(`orch.read.open=${image.id}`)
+  expect(loads).toEqual([join(dir,'shots','preview.png')])
+  expect(published).toEqual([{id:'blob-preview',cached:true}])
+
+  const missing=new WorkerReadPreviews({
+   load:async()=>undefined,
+   publish:()=>{},
+   refresh:()=>{},
+   open:()=>{},
+  })
+  const missingSnapshot={...view(),tools:[tool(2,'view_image',{target:'shots/missing.png'})]}
+  const missingOriginal=workerChatBlocks(missingSnapshot).find(n=>n.k==='tool')!.c
+  const missingRender=()=>{missing.begin(worker.id);return workerChatBlocks(missingSnapshot,false,'acp',true,undefined,missing)}
+  const missingInitial=missingRender()
+  expect(missingInitial.find(n=>n.k==='tool')?.c?.slice(1)).toEqual(missingOriginal)
+  const missingShow=readActions(missingInitial).find(action=>action.startsWith('orch.read.show='))!
+  expect(missingShow).toBeDefined()
+  expect(missing.handle(missingShow)).toBe(true)
+  await settle()
+  expect(missingRender().find(n=>n.k==='tool')?.c).toEqual(missingOriginal)
+  expect(flatten(missingRender()).some(n=>n.k==='image')).toBe(false)
+ }finally{
+  rmSync(dir,{recursive:true,force:true})
+ }
+})
+
+test('mixed read groups preview images while preserving non-image fallback sections in order',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'worker-fidelity-'))
+ try{
+  const {store,view,worker,tool}=setup()
+  store.updateWorker(worker.id,{worktreePath:dir})
+  const previews=new WorkerReadPreviews({
+   load:async path=>path.endsWith('preview.png')
+    ?{id:'blob-mixed',mime:'image/png',bytes:new Uint8Array([4,5]),kind:'blob',width:64,height:32,name:'preview.png',path,cachedInBlobDir:false}
+    :undefined,
+   publish:()=>{},
+   refresh:()=>{},
+   open:()=>{},
+  })
+  const tools=[
+   tool(1,'Read',{target:'notes.txt'}),
+   tool(2,'View Image',{target:'shots/preview.png'}),
+   tool(3,'Read',{target:'b.ts'}),
+  ]
+  const snapshot={...view(),tools}
+  const render=()=>{previews.begin(worker.id);return workerChatBlocks(snapshot,false,'acp',true,undefined,previews)}
+  const original=workerChatBlocks(snapshot).find(n=>n.p?.role==='omp.tool.read')!.c!
+  const initial=render()
+  const initialGroup=initial.find(n=>n.p?.role==='omp.tool.read')!
+  expect(initialGroup.c?.[0]).toMatchObject({k:'button',p:{text:'Show image'}})
+  expect(initialGroup.c?.[0].p?.actions?.click).toMatch(/^orch\.read\.show=/)
+  expect(initialGroup.c?.slice(1)).toEqual(original)
+  const show=readActions(initial).find(action=>action.startsWith('orch.read.show='))!
+  expect(show).toBeDefined()
+  expect(previews.handle(show)).toBe(true)
+  await settle()
+  const group=render().find(n=>n.p?.role==='omp.tool.read')!
+  expect(group.c?.[0]).toMatchObject({k:'row',p:{role:'omp.reads.images',wrap:true}})
+  expect(group.c?.slice(1)).toEqual([original[0],original[2]])
+  const sections=group.c?.filter(n=>n.k==='section'&&n.p?.role==='omp.tool.file')??[]
+  expect(sections.map(n=>n.p?.head)).toEqual(['notes.txt','b.ts'])
+  expect(sections[0].c?.[0]).toMatchObject({k:'code',p:{text:'value 1',path:'notes.txt',start:1,numbers:true}})
+  expect(sections[1].c?.[0]).toMatchObject({k:'code',p:{text:'value 3',path:'b.ts',start:1,numbers:true}})
+  const image=flatten(group.c??[]).find(n=>n.k==='image')!
+  expect(image.p).toMatchObject({role:'omp.reads.image',blob:'blob-mixed',title:join(dir,'shots','preview.png'),path:join(dir,'shots','preview.png')})
+ }finally{
+  rmSync(dir,{recursive:true,force:true})
+ }
+})
+
+test('shell, failed and running image reads never preview or group as successful reads',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'worker-fidelity-'))
+ try{
+  const {store,view,worker,tool}=setup()
+  store.updateWorker(worker.id,{worktreePath:dir})
+  const loads:string[]=[]
+  const previews=new WorkerReadPreviews({
+   load:async path=>{loads.push(path);return undefined},
+   publish:()=>{},
+   refresh:()=>{},
+   open:()=>{},
+  })
+  const render=(tools:ToolEvent[])=>{previews.begin(worker.id);return workerChatBlocks({...view(),tools},false,'acp',true,undefined,previews)}
+  const shell=render([tool(1,'view_image',{kind:'execute',exitCode:0,target:'shots/preview.png',output:'noise'})])
+  expect(shell.find(n=>n.k==='tool')?.p?.status).toBe('done')
+  expect(flatten(shell).some(n=>n.k==='image')).toBe(false)
+  expect(shell.find(n=>n.k==='tool')?.c?.[0]).toMatchObject({k:'ansi'})
+  const broken=render([
+   tool(2,'view_image',{state:'err',target:'shots/preview.png'}),
+   tool(3,'view_image',{state:'run',target:'shots/preview.png'}),
+  ])
+  expect(broken.some(n=>n.p?.role==='omp.tool.read')).toBe(false)
+  expect(flatten(broken).some(n=>n.k==='image')).toBe(false)
+  expect(loads).toEqual([])
+  const missing=render([tool(4,'view_image',{target:'shots/preview.png'})])
+  const show=readActions(missing).find(action=>action.startsWith('orch.read.show='))!
+  expect(show).toBeDefined()
+  expect(previews.handle(show)).toBe(true)
+  await settle()
+  const body=render([tool(4,'view_image',{target:'shots/preview.png'})]).find(n=>n.k==='tool')!.c![0]
+  expect(body).toMatchObject({k:'code',p:{text:'value 4',path:'shots/preview.png',start:1,numbers:true}})
+  expect(loads).toEqual([join(dir,'shots','preview.png')])
+ }finally{
+  rmSync(dir,{recursive:true,force:true})
+ }
 })

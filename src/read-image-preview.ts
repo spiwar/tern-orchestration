@@ -29,11 +29,11 @@ let tmpCounter=0
 export type ImageDimensions={width:number;height:number}
 export type StagedBlob={id:string;mime:string;bytes:Uint8Array}
 export type ImageBlob=ImageDimensions&StagedBlob
-type ReadPicture=Omit<StagedBlob,'bytes'>&{name:string;path:string;cachedInBlobDir:boolean}&(
+export type ReadPicture=Omit<StagedBlob,'bytes'>&{name:string;path:string;cachedInBlobDir:boolean}&(
  |(ImageDimensions&{kind:'blob'})
  |{kind:'svg'}
 )
-type ReadMedia={kind:'media';path:string;name:string}
+export type ReadMedia={kind:'media';path:string;name:string}
 export type LoadedReadImage=(ReadPicture&StagedBlob)|ReadMedia
 
 const isSvgPath=(path:string)=>extname(path).toLowerCase()==='.svg'
@@ -130,7 +130,7 @@ function readTargets(source:string){
  return parts
 }
 
-function normalizeCandidatePath(raw:string,cwd?:string){
+export function normalizeCandidatePath(raw:string,cwd?:string){
  let candidate=unquotePath(raw)
  if(!candidate||/[\r\n]/.test(candidate))return undefined
  if(/^file:\/\//i.test(candidate)){
@@ -357,10 +357,10 @@ export function tspBlob(bytes:Uint8Array,mime:string,limit=65_536,chunkId?:strin
 }
 
 type ReadNode=ReadProps&{id:string;parentId:string;k:string;chatPart?:string;blob?:string;path?:string;alt?:string;text?:string;spans?:unknown;status?:string;children:string[]}
-type PreviewNode={id:string;k:string;p?:Record<string,any>;c?:PreviewNode[]}
+export type PreviewNode={id:string;k:string;p?:Record<string,any>;c?:PreviewNode[]}
 type ReadEntry={loaded?:LoadedReadImage|ReadPicture}
 type Gallery={parent:string;before:string|null;node:PreviewNode}
-const pathKey=(path:string)=>process.platform==='win32'?resolve(path).toLowerCase():resolve(path)
+export const pathKey=(path:string)=>process.platform==='win32'?resolve(path).toLowerCase():resolve(path)
 
 function matchesNativePath(paths:ReadonlySet<string>|undefined,key:string,cwd?:string){
  if(!paths?.size)return false
@@ -380,7 +380,7 @@ function nativePath(node:ReadNode,cwd?:string){
  }
 }
 
-function previewItem(id:string,loaded:ReadPicture|ReadMedia,kinds?:Set<string>):PreviewNode|undefined{
+export function previewItem(id:string,loaded:ReadPicture|ReadMedia,kinds?:Set<string>,options?:{caption?:boolean;actions?:{click?:string}}):PreviewNode|undefined{
  if(loaded.kind==='media'){
   if(kinds&&!kinds.has('media'))return
   return {id:id+'.media',k:'media',p:{role:'orch.read.media',path:loaded.path,max:{w:'36ch',h:'12lines'}}}
@@ -395,8 +395,8 @@ function previewItem(id:string,loaded:ReadPicture|ReadMedia,kinds?:Set<string>):
   {k:'image',p:picture},
   {k:'text',p:{text:caption,truncate:'middle'}},
  ]}
- return {id:id+'.pic',k:'image',p:{role:'omp.reads.image',...picture,title:path,path,hovercard},
-  c:[{id:id+'.name',k:'text',p:{text:name,truncate:'middle'}}]}
+ return {id:id+'.pic',k:'image',p:{role:'omp.reads.image',...picture,title:path,path,hovercard,...(options?.actions?{actions:options.actions}:{})},
+  c:[{id:id+'.name',k:'text',p:{text:options?.caption?caption:name,truncate:'middle'}}]}
 }
 
 export class ReadGallery{

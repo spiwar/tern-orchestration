@@ -2,13 +2,17 @@ import type {DispatchRecord,ToolEvent,TranscriptEntry} from './types'
 import {workerToolProps} from './tool-display'
 import {workerDiff} from './worker-diff'
 import {boundedOutput} from './worker-output'
+import type {WorkerReadPreviews} from './worker-read-previews'
 
 type Node={id:string;k:string;p?:Record<string,any>;c?:Node[]}
 type Item={time:number;key:string;tool?:ToolEvent;entry?:TranscriptEntry}
 const fold={collapsible:true,collapsed:true}
 const text=(id:string,value:string,role?:string):Node=>({id,k:'text',p:{text:value,...(role?{role}:{})}})
 const md=(id:string,value:string,cwd?:string,stream=false):Node=>({id,k:'md',p:{text:value,...(cwd?{cwd}:{}),...(stream?{stream}:{})}})
-const read=(tool:ToolEvent)=>tool.kind==='read'||/^read(?:_file|\s+file)?(?:\s|$)/i.test(tool.label)
+const shell=(tool:ToolEvent)=>tool.kind==='execute'||tool.kind==='command'||tool.exitCode!=null
+ ||/^(?:bash|shell|terminal|run|execute|powershell)\b/i.test(tool.label)
+const read=(tool:ToolEvent)=>!shell(tool)&&(tool.kind==='read'
+ ||/^(?:read(?:_file|\s+file)?|view[_\s-]?image)(?:\s|$)/i.test(tool.label))
 const pathOf=(tool:ToolEvent)=>tool.locations?.[0]?.path??tool.files?.[0]??tool.target
 const lineNumber=(n:unknown)=>typeof n==='number'&&Number.isSafeInteger(n)&&n>0?n:undefined
 const string=(x:unknown)=>typeof x==='string'?x:undefined
@@ -105,7 +109,7 @@ function toolBody(key:string,e:ToolEvent,json:boolean,props?:Node['p']):Node[]{
  return fallback()
 }
 
-function toolNode(key:string,e:ToolEvent,surface:'acp'|'omp',json:boolean):Node{
+function toolNode(key:string,e:ToolEvent,surface:'acp'|'omp',json:boolean,previews?:WorkerReadPreviews,cwd?:string):Node{
  const diffs:Node[]=[]
  const counts={added:0,removed:0}
  const badges:{text:string;tone?:string}[]=[]
@@ -123,23 +127,26 @@ function toolNode(key:string,e:ToolEvent,surface:'acp'|'omp',json:boolean):Node{
  if(e.truncated)badges.push({text:'Truncated · '+e.totalChars+' chars',tone:'warning'})
  const status={run:'running',ok:'done',err:'error',cancelled:'cancelled'}[e.state]
  const props=workerToolProps(e,counts)
+ const body=toolBody(key,e,json,props)
+ const preview=previews&&e.state==='ok'&&read(e)?previews.render(key,[{tool:e,fallback:body}],cwd):undefined
  return {id:key,k:'tool',p:{
   ...props,exit:e.exitCode,status,...fold,
   ...(badges.length?{badges}:{}),...(e.state==='cancelled'?{tone:'warning'}:{}),
   ...(e.state==='run'?{age:Math.max(0,Date.now()-e.t0),preview:'children'}:{took:Math.max(0,(e.t1??e.t0)-e.t0)}),
- },c:[...toolBody(key,e,json,props),...diffs]}
+ },c:[...(preview??body),...diffs]}
 }
 
-function readGroup(items:Item[],json:boolean):Node{
+function readGroup(items:Item[],json:boolean,previews?:WorkerReadPreviews,cwd?:string):Node{
  const key=items[0].key
  const rows=items.map(({tool},index)=>{
   const e=tool!,path=pathOf(e)??e.label
   const row=key+'.file.'+(e.id??index)
   return {id:row,k:'section',p:{role:'omp.tool.file',head:path,...fold},c:toolBody(row,e,json)}
  })
+ const body=previews?previews.render(key,items.map(({tool},index)=>({tool:tool!,fallback:[rows[index]]})),cwd)??rows:rows
  const end=Math.max(...items.map(({tool})=>tool!.t1??tool!.t0))
  return {id:key,k:'tool',p:{role:'omp.tool.read',name:'read',title:'Read',target:rows.length+' files',
-  frame:'inline',status:'done',took:Math.max(0,end-items[0].time),...fold},c:rows}
+  frame:'inline',status:'done',took:Math.max(0,end-items[0].time),...fold},c:body}
 }
 
 function assistant(key:string,entry:TranscriptEntry,end?:number,live=false,cwd?:string):Node{
@@ -165,7 +172,7 @@ export function orderedEvents(tools:ToolEvent[],entries:TranscriptEntry[]){
  })
 }
 
-export function workerTimeline(root:string,d:DispatchRecord,tools:ToolEvent[],entries:TranscriptEntry[],surface:'acp'|'omp'='acp',json=true,cwd?:string):Node[]{
+export function workerTimeline(root:string,d:DispatchRecord,tools:ToolEvent[],entries:TranscriptEntry[],surface:'acp'|'omp'='acp',json=true,cwd?:string,previews?:WorkerReadPreviews):Node[]{
  const items:Item[]=orderedEvents(tools,entries).map((e,i)=>'t0'in e
   ?{time:e.t0,tool:e,key:root+'.tool.'+(e.id??i)}
   :{time:e.createdAt,entry:e,key:root+'.entry.'+(e.id??i)})
@@ -198,8 +205,8 @@ export function workerTimeline(root:string,d:DispatchRecord,tools:ToolEvent[],en
    if(successfulRead(tool)&&successfulRead(items[i+1]?.tool)){
     const start=i
     while(successfulRead(items[i+1]?.tool))i++
-    nodes.push(readGroup(items.slice(start,i+1),json))
-   }else nodes.push(toolNode(key,tool,surface,json))
+    nodes.push(readGroup(items.slice(start,i+1),json,previews,cwd))
+   }else nodes.push(toolNode(key,tool,surface,json,previews,cwd))
   }else if(entry?.kind==='message'||entry?.kind==='thought'){
    const end=items[i+1]?.time??d.finishedAt
    nodes.push(assistant(key,entry,end,d.status==='running'&&!d.reported&&end==null,cwd))
