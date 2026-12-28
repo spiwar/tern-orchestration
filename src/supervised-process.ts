@@ -2,7 +2,7 @@ import type {FileSink,Subprocess} from 'bun'
 
 export type TerminationVerdict='exited'|'unverifiable'
 export interface SupervisedProcessOptions{cwd?:string;env?:Record<string,string|undefined>;stderr?:'ignore'|((text:string)=>void)}
-export interface TerminateOptions{graceMs?:number;killMs?:number}
+export interface TerminateOptions{graceMs?:number;killMs?:number;immediate?:boolean}
 
 const windows=process.platform==='win32'
 
@@ -60,10 +60,10 @@ export class SupervisedProcess{
   await within(Promise.all([output,this.stderrDone]),ms)
  }
  terminate(opts:TerminateOptions={}):Promise<TerminationVerdict>{
-  return this.termination??=this.shutdown(opts.graceMs??200,opts.killMs??(windows?10_000:800)).finally(()=>{void this.stderr?.cancel().catch(()=>{})})
+  return this.termination??=this.shutdown(opts.graceMs??200,opts.killMs??(windows?10_000:800),opts.immediate===true).finally(()=>{void this.stderr?.cancel().catch(()=>{})})
  }
- private async shutdown(graceMs:number,killMs:number){
-  if(this.running){
+ private async shutdown(graceMs:number,killMs:number,immediate:boolean){
+  if(this.running&&!immediate){
    try{
     const ended=this.stdin.end()
     if(ended instanceof Promise)void ended.catch(()=>{})
