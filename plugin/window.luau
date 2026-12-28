@@ -2207,7 +2207,7 @@ local function notify_workers(x, cx, lookup)
 	end
 	seen_workers = current
 end
-local chat_pins = {}
+local chat_pins = {panes = {}, workers = {}, pending = {}, tones = {accent = true, info = true, success = true, warning = true, error = true, muted = true, pending = true}}
 local function pin_ranges(ranges)
 	local result = {}
 	for _, r in ipairs(ranges or {}) do
@@ -2222,25 +2222,35 @@ local function apply_pin(cx, pane, pin)
 		id = pin.id, ranges = pin.ranges, surface = pin.surface, look = pin.look, tone = pin.tone,
 		badge = concise(pin.badge, 32), title = concise(pin.title, 200),
 	}
+	local function same_ranges(a, b)
+		if type(a) ~= "table" or type(b) ~= "table" or #a ~= #b then return false end
+		for i = 1, #a do
+			local x, y = a[i], b[i]
+			if type(x) ~= "table" or type(y) ~= "table" or x.node ~= y.node or x.from ~= y.from or x.to ~= y.to or x.of ~= y.of then return false end
+		end
+		return true
+	end
 	local previous = pin.rendered
 	if not previous or previous.look ~= spec.look or previous.tone ~= spec.tone
-		or previous.badge ~= spec.badge or previous.title ~= spec.title then
+		or previous.badge ~= spec.badge or previous.title ~= spec.title
+		or previous.surface ~= spec.surface or not same_ranges(previous.ranges, spec.ranges) then
 		local ok, applied = pcall(function() return cx.session:annotate(pane, spec) end)
 		if not ok or not applied then return end
 		pin.rendered = spec
 	end
 	local key = pane_key(pane)
-	chat_pins[key] = chat_pins[key] or {}
-	chat_pins[key][pin.id] = pin
+	chat_pins.panes[key] = chat_pins.panes[key] or {}
+	chat_pins.panes[key][pin.id] = pin
 end
 local function clear_pin(cx, pane, id)
 	local key = pane_key(pane)
 	pcall(function() cx.session:unannotate(pane, id) end)
-	local pins = chat_pins[key]
-	if not id then chat_pins[key] = nil; return end
+	chat_pins.drop_pending(pane, id)
+	local pins = chat_pins.panes[key]
+	if not id then chat_pins.panes[key] = nil; return end
 	if not pins or not pins[id] then return end
 	pins[id] = nil
-	if not next(pins) then chat_pins[key] = nil end
+	if not next(pins) then chat_pins.panes[key] = nil end
 end
 local worker_badges = {
 	running = {"→ ", "running", "pending"},
@@ -2267,12 +2277,12 @@ local function stamp_worker(cx, pane, pin, entry)
 	apply_pin(cx, pane, pin)
 end
 local function sync_chat_pins(cx)
-	if not cx or not next(chat_pins) then return end
+	if not cx or not next(chat_pins.panes) then return end
 	local by_worker = {}
 	for _, entry in pairs(widget.entries) do
 		if entry.worker and (not entry.history or not by_worker[entry.worker.id]) then by_worker[entry.worker.id] = entry end
 	end
-	for pane, pins in pairs(chat_pins) do
+	for pane, pins in pairs(chat_pins.panes) do
 		for _, pin in pairs(pins) do
 			if pin.kind == "worker" and by_worker[pin.workerId] then stamp_worker(cx, tonumber(pane), pin, by_worker[pin.workerId]) end
 		end
@@ -2416,12 +2426,38 @@ local function passage_offsets(text, quote)
 	end
 	return first - 1, last
 end
-local function audit_pins(cx, pane, event)
+local function audit_pins(cx, pane, event, replay)
 	local ok, tree = pcall(function() return cx.session:surface(pane, {depth = 1, nodes = 5000, max_chars = 64000}) end)
-	if not ok or not tree or not tree.main then return end
+	local surface_id = ok and tree and tree.surface and tree.surface.id
+	local deferred = not ok or not tree or not tree.main
+		or (type(surface_id) == "string" and string.match(surface_id, "^orch%.worker%.screen%."))
+	if not deferred then
+		local shown, parent_seen, parent_visible = false, false, false
+		for _, node in ipairs(type(tree.main.c) == "table" and tree.main.c or {}) do
+			if type(node) == "table" then
+				local id = type(node.id) == "string" and node.id or ""
+				local hidden = type(node.p) == "table" and node.p.hidden == true
+				local worker = string.match(id, "^orch%.agent%.") or string.match(id, "^orch%.chat%.")
+					or string.match(id, "^orch%.worker%.")
+				if worker then
+					if not hidden and (string.match(id, "^orch%.chat%.") or id == "orch.worker.composer"
+						or string.match(id, "^orch%.worker%.input%.")) then
+						shown = true
+					end
+				else
+					parent_seen = true
+					if not hidden then parent_visible = true end
+				end
+			end
+		end
+		deferred = shown and parent_seen and not parent_visible
+	end
+	if deferred then
+		if not replay then chat_pins.defer(cx, pane, event) end
+		return false
+	end
 	local remaining = {}
 	for i, pin in ipairs(event.pins) do remaining[i] = pin end
-	local surface_id = tree.surface and tree.surface.id
 	local budget = {calls = 48}
 	local function fetch(id, opts)
 		local sub_ok, sub = pcall(function() return cx.session:surface(pane, opts or {root = id, nodes = 5000, max_chars = 64000}) end)
@@ -2432,6 +2468,10 @@ local function audit_pins(cx, pane, event)
 	end
 	local function scan(node)
 		if not node or not next(remaining) then return end
+		local node_id = type(node.id) == "string" and node.id or ""
+		if string.match(node_id, "^orch%.agent%.") or string.match(node_id, "^orch%.chat%.")
+			or string.match(node_id, "^orch%.worker%.") then return end
+		if type(node.p) == "table" and node.p.hidden then return end
 		if node ~= tree.main and node.more and node.id and budget.calls > 0 then
 			budget.calls -= 1
 			node = fetch(node.id) or node
@@ -2451,6 +2491,7 @@ local function audit_pins(cx, pane, event)
 				remaining[idx] = nil
 				apply_pin(cx, pane, {
 					id = pin.id, kind = "audit", quote = pin.quote, note = pin.note, workerName = event.workerName,
+					workerOwned = type(pin.id) == "string" and string.match(pin.id, "^wpin:coordinator:") ~= nil,
 					surface = surface_id, ranges = {{node = passage.node, from = from, to = to, of = passage.of}},
 					badge = pin.badge, title = pin.note, look = pin.look or "underline", tone = pin.tone or "warning",
 				})
@@ -2504,6 +2545,289 @@ local function audit_pins(cx, pane, event)
 		end
 	end
 	if next(remaining) then scan(tree.main) end
+	if not replay then
+		for _, pin in ipairs(event.pins) do
+			if type(pin) == "table" and text_value(pin.id) then chat_pins.drop_pending(pane, pin.id) end
+		end
+	end
+	return true
+end
+function chat_pins.clear_worker(cx, pane, worker_id, id)
+	local key = pane_key(pane)
+	local target = tonumber(pane) or pane
+	local scopes = chat_pins.workers[key]
+	if not scopes then return end
+	local function drop(scope, pin_id)
+		pcall(function() cx.session:unannotate(target, pin_id) end)
+		scope.pins[pin_id] = nil
+	end
+	if worker_id then
+		local scope = scopes[worker_id]
+		if not scope then return end
+		if id then
+			if scope.pins[id] then drop(scope, id) end
+		else
+			for pin_id in pairs(scope.pins) do drop(scope, pin_id) end
+		end
+		if not next(scope.pins) then scopes[worker_id] = nil end
+	else
+		for _, scope in pairs(scopes) do
+			for pin_id in pairs(scope.pins) do drop(scope, pin_id) end
+		end
+		scopes = {}
+		chat_pins.workers[key] = nil
+	end
+	if not next(scopes) then chat_pins.workers[key] = nil end
+end
+function chat_pins.apply_worker(cx, ev)
+	if not cx or (ev.windowKey ~= nil and ev.windowKey ~= window_key) then return end
+	local pane = tonumber(ev.pane)
+	local worker_id = text_value(ev.workerId)
+	local surface = text_value(ev.surface)
+	if not pane then return end
+	if ev.closed then
+		tern.timer(0, function(next_cx)
+			if next_cx and not stopped then chat_pins.flush_pending(next_cx) end
+		end)
+	end
+	local pins = ev.pins
+	if type(pins) ~= "table" and ev.closed then pins = {} end
+	if not worker_id or type(pins) ~= "table" then return end
+	local key = pane_key(pane)
+	local binding = local_binding(key)
+	if not binding then return end
+	local function same_ranges(a, b)
+		if type(a) ~= "table" or type(b) ~= "table" or #a ~= #b then return false end
+		for i = 1, #a do
+			local x, y = a[i], b[i]
+			if type(x) ~= "table" or type(y) ~= "table" or x.node ~= y.node or x.from ~= y.from or x.to ~= y.to or x.of ~= y.of then return false end
+		end
+		return true
+	end
+	local function annotate(pin)
+		if #pin.ranges == 0 then return false end
+		local spec = {
+			id = pin.id, ranges = pin.ranges, surface = pin.surface, look = pin.look, tone = pin.tone,
+			badge = concise(pin.badge, 32), title = concise(pin.title, 200),
+		}
+		local previous = pin.rendered
+		if not previous or previous.look ~= spec.look or previous.tone ~= spec.tone
+			or previous.badge ~= spec.badge or previous.title ~= spec.title
+			or previous.surface ~= spec.surface or not same_ranges(previous.ranges, spec.ranges) then
+			local ok, applied = pcall(function() return cx.session:annotate(pane, spec) end)
+			if not ok or not applied then return false end
+			pin.rendered = spec
+		end
+		return true
+	end
+	local incoming, invalid = {}, false
+	for _, pin in ipairs(pins) do
+		if type(pin) ~= "table" or not text_value(pin.id) then
+			invalid = true
+		else
+			local ranges = {}
+			for _, r in ipairs(type(pin.ranges) == "table" and pin.ranges or {}) do
+				if #ranges == 16 then break end
+				local node = type(r) == "table" and text_value(r.node)
+				local from = type(r) == "table" and r.from
+				local to = type(r) == "table" and r.to
+				local of = type(r) == "table" and r.of
+				if node and type(from) == "number" and type(to) == "number" and from >= 0 and to > from
+					and (of == "drawn" or of == "source") then
+					table.insert(ranges, {node = node, from = from, to = to, of = of})
+				else
+					invalid = true
+				end
+			end
+			local pin_surface = text_value(pin.surface) or surface
+			if #ranges == 0 or not pin_surface or (surface and pin_surface ~= surface) then
+				invalid = true
+			else
+				incoming[pin.id] = {
+					id = pin.id, kind = "worker_pin", workerId = worker_id, dispatchId = text_value(ev.dispatchId),
+					workerName = text_value(ev.workerName) or text_value(pin.workerName) or worker_id,
+					surface = pin_surface, ranges = ranges,
+					look = pin.look == "highlight" and "highlight" or "underline",
+					tone = chat_pins.tones[pin.tone] and pin.tone or "info",
+					badge = text_value(pin.badge) or "Pin",
+					title = text_value(pin.title) or text_value(pin.note) or text_value(pin.badge) or "Pin",
+				}
+			end
+		end
+	end
+	if invalid then return end
+	local scopes = chat_pins.workers[key]
+	local existing = scopes and scopes[worker_id] and scopes[worker_id].pins or {}
+	local function claimed(id)
+		if chat_pins.panes[key] and chat_pins.panes[key][id] then return true end
+		if scopes then
+			for other_id, other in pairs(scopes) do
+				if other_id ~= worker_id and other.pins[id] then return true end
+			end
+		end
+		return false
+	end
+	for id in pairs(incoming) do
+		if claimed(id) then return end
+	end
+	for id, pin in pairs(existing) do
+		local replacement = incoming[id]
+		if replacement then
+			replacement.rendered = pin.rendered
+		elseif not claimed(id) then
+			pcall(function() cx.session:unannotate(pane, id) end)
+		end
+	end
+	local kept = {}
+	for id, pin in pairs(incoming) do
+		if annotate(pin) then kept[id] = pin
+		elseif existing[id] then kept[id] = existing[id] end
+	end
+	if next(kept) then
+		scopes = scopes or {}
+		scopes[worker_id] = {dispatchId = text_value(ev.dispatchId), binding = binding, pins = kept}
+		chat_pins.workers[key] = scopes
+	elseif scopes and scopes[worker_id] then
+		scopes[worker_id] = nil
+		if not next(scopes) then chat_pins.workers[key] = nil end
+	end
+end
+function chat_pins.sync_workers(cx)
+	if not cx or not next(chat_pins.workers) then return end
+	for pane, scopes in pairs(chat_pins.workers) do
+		local binding = bindings[pane]
+		for worker_id, scope in pairs(scopes) do
+			if not binding or not same_binding(scope.binding, binding) then
+				chat_pins.clear_worker(cx, tonumber(pane) or pane, worker_id)
+			end
+		end
+	end
+end
+function chat_pins.defer(cx, pane, event)
+	if type(event) ~= "table" or type(event.pins) ~= "table" or #event.pins == 0 then return end
+	local key = pane_key(pane)
+	local binding = bindings[key]
+	local entry = chat_pins.pending[key]
+	if entry and entry.binding and binding and not same_binding(entry.binding, binding) then
+		chat_pins.pending[key] = nil
+		entry = nil
+	end
+	if not entry then
+		entry = {pane = pane, windowKey = window_key, binding = binding, items = {}, index = {}}
+		chat_pins.pending[key] = entry
+	elseif not entry.binding and binding then
+		entry.binding = binding
+	end
+	for _, pin in ipairs(event.pins) do
+		if type(pin) == "table" and text_value(pin.id) then
+			local item = entry.index[pin.id]
+			if not item then
+				item = {id = pin.id}
+				entry.index[pin.id] = item
+				table.insert(entry.items, item)
+			end
+			item.pin = pin
+			item.workerId = text_value(event.workerId)
+			item.workerName = text_value(event.workerName)
+		end
+	end
+end
+function chat_pins.drop_pending(pane, id)
+	local key = pane_key(pane)
+	local entry = chat_pins.pending[key]
+	if not entry then return end
+	if not id then chat_pins.pending[key] = nil; return end
+	local item = entry.index[id]
+	if item then
+		entry.index[id] = nil
+		for i = #entry.items, 1, -1 do
+			if entry.items[i] == item then table.remove(entry.items, i) end
+		end
+	end
+	if #entry.items == 0 then chat_pins.pending[key] = nil end
+end
+function chat_pins.flush_pending(cx)
+	if not cx or not next(chat_pins.pending) then return end
+	local keys = {}
+	for key in pairs(chat_pins.pending) do table.insert(keys, key) end
+	for _, key in ipairs(keys) do
+		local entry = chat_pins.pending[key]
+		if entry then
+			local current = bindings[key]
+			if entry.binding and not same_binding(entry.binding, current) then
+				chat_pins.pending[key] = nil
+			elseif not entry.binding and current then
+				entry.binding = current
+			end
+			if current and chat_pins.pending[key] == entry then
+				local groups, order = {}, {}
+				for _, item in ipairs(entry.items) do
+					local gkey = tostring(item.workerId or "") .. "\0" .. tostring(item.workerName or "")
+					local group = groups[gkey]
+					if not group then
+						group = {type = "annotations", pane = entry.pane, windowKey = entry.windowKey,
+							workerId = item.workerId, workerName = item.workerName, pins = {}, ids = {}}
+						groups[gkey] = group
+						table.insert(order, group)
+					end
+					table.insert(group.pins, item.pin)
+					table.insert(group.ids, item.id)
+				end
+				for _, group in ipairs(order) do
+					if audit_pins(cx, entry.pane, group, true) then
+						for _, id in ipairs(group.ids) do chat_pins.drop_pending(entry.pane, id) end
+					end
+				end
+			end
+		end
+	end
+end
+function chat_pins.sync_annotations(cx, groups)
+	if not cx then return end
+	local live, normalized = {}, {}
+	for _, group in ipairs(type(groups) == "table" and groups or {}) do
+		if type(group) == "table" and (group.windowKey == nil or group.windowKey == window_key)
+			and tonumber(group.pane) and type(group.pins) == "table" then
+			local pane = tonumber(group.pane)
+			local set = live[pane_key(pane)] or {}
+			for _, pin in ipairs(group.pins) do
+				if type(pin) == "table" and type(pin.id) == "string" and string.match(pin.id, "^wpin:coordinator:") then
+					set[pin.id] = {pin = pin, workerName = group.workerName}
+				end
+			end
+			live[pane_key(pane)] = set
+			table.insert(normalized, {pane = pane, group = group})
+		end
+	end
+	for pane, pins in pairs(chat_pins.panes) do
+		local keep = live[pane]
+		for id, pin in pairs(pins) do
+			if pin.kind == "audit" and pin.workerOwned then
+				local current = keep and keep[id]
+				local incoming = current and current.pin
+				if not incoming or (pin.quote or "") ~= (incoming.quote or "") or (pin.badge or "") ~= (incoming.badge or "")
+					or (pin.note or "") ~= (incoming.note or "") or pin.tone ~= (incoming.tone or "warning")
+					or pin.look ~= (incoming.look or "underline") or pin.workerName ~= current.workerName then
+					pcall(function() cx.session:unannotate(tonumber(pane) or pane, id) end)
+					pins[id] = nil
+				end
+			end
+		end
+		if not next(pins) then chat_pins.panes[pane] = nil end
+	end
+	for key, entry in pairs(chat_pins.pending) do
+		for i = #entry.items, 1, -1 do
+			local item = entry.items[i]
+			if type(item.id) == "string" and string.match(item.id, "^wpin:coordinator:") then
+				entry.index[item.id] = nil
+				table.remove(entry.items, i)
+			end
+		end
+		if #entry.items == 0 then chat_pins.pending[key] = nil end
+	end
+	for _, item in ipairs(normalized) do
+		audit_pins(cx, item.pane, item.group)
+	end
 end
 local function pin_actions(cx, pane, pin, scope)
 	local key, items = pane_key(pane), {}
@@ -2520,7 +2844,7 @@ local function pin_actions(cx, pane, pin, scope)
 	table.insert(items, action("clear", "Clear pin"))
 	if pin.kind == "audit" then table.insert(items, action("all", "Clear all pins in chat")) end
 	cx:pick({placeholder = pin.badge, items = items}):next(function(choice, _, next_cx)
-		if not choice or not next_cx or stopped or not chat_pins[key] or chat_pins[key][pin.id] ~= pin then return end
+		if not choice or not next_cx or stopped or not chat_pins.panes[key] or chat_pins.panes[key][pin.id] ~= pin then return end
 		if choice.id == "clear" then clear_pin(next_cx, pane, pin.id)
 		elseif choice.id == "all" then clear_pin(next_cx, pane)
 		elseif choice.id == "panel" then open_panel(next_cx)
@@ -2538,8 +2862,17 @@ end
 tern.on("annotation", function(ev, cx)
 	if ev.act ~= "click" then return false end
 	local key = pane_key(ev.pane)
-	local pin = chat_pins[key] and chat_pins[key][ev.id]
-	if not pin then return false end
+	local pin = chat_pins.panes[key] and chat_pins.panes[key][ev.id]
+	if not pin then
+		local worker_pin
+		for _, scope in pairs(chat_pins.workers[key] or {}) do
+			worker_pin = scope.pins[ev.id]
+			if worker_pin then break end
+		end
+		if not worker_pin then return false end
+		cx:pick({placeholder = worker_pin.badge, items = {{label = worker_pin.workerName or "Worker", detail = worker_pin.title}}})
+		return true
+	end
 	pin_actions(cx, ev.pane, pin, focus_scope(cx))
 	return true
 end)
@@ -2635,6 +2968,14 @@ local function update_snapshot(x, cx)
 	local lookup = agent_lookup(cx)
 	set_widget(x, cx, lookup)
 	sync_chat_pins(cx)
+	if x.type == "snapshot" then
+		for pane in pairs(chat_pins.workers) do chat_pins.clear_worker(cx, tonumber(pane) or pane) end
+		for _, group in ipairs(type(x.workerPins) == "table" and x.workerPins or {}) do chat_pins.apply_worker(cx, group) end
+		chat_pins.sync_annotations(cx, x.workerAnnotations)
+	else
+		chat_pins.sync_workers(cx)
+	end
+	chat_pins.flush_pending(cx)
 	sync_panes(cx, lookup, x.type == "status_snapshot" and old or nil)
 	notify_workers(x, cx, lookup)
 	refresh_panels(cx)
@@ -2698,12 +3039,14 @@ local function open_widget(ev, cx)
 	end
 end
 tern.on("canvas_action", function(ev, cx)
-	local id = widget_canvases[pane_key(ev.pane)]
+	local key = pane_key(ev.pane)
+	local id = widget_canvases[key]
 	if not id then return false end
 	local b = read_broker()
 	if not b then cx:toast("error", "Orchestration broker is unavailable"); return true end
 	broker_request(b, "/api/widgets/" .. url_part(id) .. "/event", {event = "action", data = ev}, function(result, next_cx)
 		if stopped or not next_cx then return end
+		if result.status == 403 or result.status == 409 then widget_canvases[key] = nil end
 		local _, err = broker_result(result)
 		if err then next_cx:toast("error", "Widget action failed", err) end
 	end)
@@ -2717,8 +3060,13 @@ local function handle(line, cx)
 	elseif x.type == "capture_transcript" and cx then capture_transcript(x, cx)
 	elseif x.type == "launch_handoff" and cx then launch_handoff(x, cx)
 	elseif x.type == "open_widget" and cx then open_widget(x, cx)
-	elseif x.type == "annotations" and cx and x.windowKey == window_key and tonumber(x.pane) then audit_pins(cx, tonumber(x.pane), x)
+	elseif x.type == "annotations" and cx and x.windowKey == window_key and tonumber(x.pane) then
+		audit_pins(cx, tonumber(x.pane), x)
+		chat_pins.flush_pending(cx)
 	elseif x.type == "annotations_clear" and cx and x.windowKey == window_key and tonumber(x.pane) then clear_pin(cx, tonumber(x.pane), x.id)
+	elseif x.type == "worker_pins" and cx then chat_pins.apply_worker(cx, x)
+	elseif x.type == "worker_pins_clear" and cx and x.windowKey == window_key and tonumber(x.pane) then
+		chat_pins.clear_worker(cx, tonumber(x.pane), text_value(x.workerId), text_value(x.id))
 	elseif x.type == "status_snapshot" or x.type == "snapshot" then update_snapshot(x, cx) end
 	return true
 end
@@ -3410,6 +3758,7 @@ tern.on("focus", function(_, cx)
 	focus_epoch += 1
 	local pane, info = remember_target(cx)
 	if pane then clear_pane_notices(cx, last_focused_pane, false) end
+	chat_pins.flush_pending(cx)
 	if pane and update_pane_icon(cx, last_focused_pane, info) then render_pane_icons() end
 	if focused_panel then tern.timer(0, refresh_panels) end
 	if widget_page ~= 1 or widget_detail then
@@ -3427,6 +3776,7 @@ end
 tern.on("pane_created", function(ev, cx)
 	local info = sync_event_pane(ev, cx)
 	adopt_pane(cx, pane_key(ev.pane), info)
+	chat_pins.flush_pending(cx)
 end)
 tern.on("agent_state", function(ev, cx)
 	local pane = pane_key(ev.pane)
@@ -3469,7 +3819,9 @@ tern.on("pane_closed", function(ev, cx)
 	local pane = pane_key(ev.pane)
 	clear_pane_notices(cx, pane, true)
 	cancel_adoption(pane)
-	chat_pins[pane] = nil
+	chat_pins.panes[pane] = nil
+	chat_pins.drop_pending(pane, nil)
+	chat_pins.clear_worker(cx, pane)
 	widget_canvases[pane] = nil
 	widget_browsers[pane] = nil
 	for owner, block in pairs(widget_browsers) do
@@ -3619,5 +3971,7 @@ tern.on("unload", function(_, cx)
 	stopped = true
 	for _, worker in pairs(seen_workers or {}) do remove_worker_notice(cx, worker) end
 	reset_adoptions()
-	for pane in pairs(chat_pins) do clear_pin(cx, tonumber(pane)) end
+	for pane in pairs(chat_pins.panes) do clear_pin(cx, tonumber(pane)) end
+	for pane in pairs(chat_pins.workers) do chat_pins.clear_worker(cx, tonumber(pane)) end
+	chat_pins.pending = {}
 end)

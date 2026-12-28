@@ -4,11 +4,9 @@ import {LuauState} from 'luau-web'
 
 const plugin=readFileSync(new URL('../plugin/window.luau',import.meta.url),'utf8')
 const harness=`
-local function noop() end
-local function identity(value) return value end
 local commands, events, notes, requests = {}, {}, {}, {}
-local sheets, css_calls, refreshes = {}, {}, 0
-local pane_notes = {[1] = notes, [2] = {}}
+local tern = {}
+local sheets, css_calls = {}, {}
 local renders, selection, surface, toast, choice, prompt, menu, focused = 0, nil, nil, nil, nil, nil, nil, 1
 local cx
 cx = {
@@ -29,11 +27,11 @@ cx = {
 		annotate = function(_, pane, spec)
 			assert(#spec.ranges > 0 and #spec.ranges <= 16)
 			renders += 1
-			pane_notes[pane][spec.id] = spec
+			tern.pane_notes[pane][spec.id] = spec
 			return true
 		end,
 		unannotate = function(_, pane, id)
-			if id then pane_notes[pane][id] = nil else table.clear(pane_notes[pane]) end
+			if id then tern.pane_notes[pane][id] = nil else table.clear(tern.pane_notes[pane]) end
 			return true
 		end,
 	},
@@ -53,7 +51,7 @@ cx = {
 		return {next = function(_, callback) callback(options.value or "", nil, cx) end}
 	end,
 }
-local replies = {
+tern.replies = {
 	["/api/handoff/options?window_key=win"] = {agents = {
 		{ready = false, name = "Offline"}, {ready = true, source = "native", name = "Native"},
 		{ready = true, name = "Agent", id = "agent"},
@@ -69,27 +67,31 @@ local replies = {
 	["/api/widget/action"] = {ok = true},
 	["/window/event"] = {ok = true},
 }
-local tern = {
-	command = function(c)
-		assert(c.description and #c.description > 0 and not string.find(c.description, "\\n"))
-		commands[c.id] = c.run
-	end,
-	on = function(name, callback) events[name] = callback end,
-	route = {link = function(callback) events.link = callback end},
-	chrome = {widget = function(_, def) events.render = def.render end, refresh = function() refreshes += 1 end},
-	sha256 = function(input) return string.format("%x", input[4]) end,
-	timer = noop, override = function(name, fn) events.override = events.override or {}; events.override[name] = fn end, now = function() return 100 end,
-	css = function(name, css)
-		css_calls[name] = (css_calls[name] or 0) + 1
-		sheets[name] = css
-	end,
-	plugin = {data = ""}, fs = {read = function() return {url = "", hostToken = "host"} end},
-	json = {decode = identity, encode = identity},
-	fetch = function(path, options, callback)
-		requests[path] = options
-		callback({status = 200, body = assert(replies[path], path)}, cx)
-	end,
-}
+tern.noop = function() end
+tern.pane_notes = {[1] = notes, [2] = {}}
+tern.refreshes = 0
+tern.command = function(c)
+	assert(c.description and #c.description > 0 and not string.find(c.description, "\\n"))
+	commands[c.id] = c.run
+end
+tern.on = function(name, callback) events[name] = callback end
+tern.route = {link = function(callback) events.link = callback end}
+tern.chrome = {widget = function(_, def) events.render = def.render end, refresh = function() tern.refreshes += 1 end}
+tern.sha256 = function(input) return string.format("%x", input[4]) end
+tern.timer = tern.noop
+tern.override = function(name, fn) events.override = events.override or {}; events.override[name] = fn end
+tern.now = function() return 100 end
+tern.css = function(name, css)
+	css_calls[name] = (css_calls[name] or 0) + 1
+	sheets[name] = css
+end
+tern.plugin = {data = ""}
+tern.fs = {read = function() return {url = "", hostToken = "host"} end}
+tern.json = {decode = function(value) return value end, encode = function(value) return value end}
+tern.fetch = function(path, options, callback)
+	requests[path] = options
+	callback({status = 200, body = assert(tern.replies[path], path)}, cx)
+end
 `
 const setup=`
 window_key = "win"
@@ -113,10 +115,27 @@ local ranges = {}
 for i = 1, 17 do table.insert(ranges, {node = tostring(i), from = 0, to = 4, of = "drawn", text = "word"}) end
 local passage = {text = "one\\ntwo", source = {surface = "chat", ranges = ranges}}
 `
+function luauError(error:unknown){
+ if(error instanceof Error)return error.message
+ if(error&&typeof error==='object'){
+  const value=error as {message?:unknown;getArg?:unknown}
+  if(typeof value.message==='string')return value.message
+  if(typeof value.getArg==='function'){
+   try{const arg=(value.getArg as (index:number)=>unknown)(1); if(typeof arg==='string'&&arg)return arg}catch{}
+  }
+ }
+ return String(error)
+}
 async function run(script:string){
  const state=await LuauState.createAsync()
  try{
-  await state.loadstring([harness,plugin,'return (function()',setup,script,'end)()'].join('\n'),'window-pins',true)()
+  let fn
+  try{fn=state.loadstring([harness,plugin,'return (function()',setup,script,'end)()'].join('\n'),'window-pins',true)}catch(error){
+   const message=luauError(error)
+   if(/too many local/i.test(message))throw new Error('Luau local limit exceeded (limit is 200 locals per function): '+message)
+   throw new Error('window-pins Luau compile failed: '+message)
+  }
+  try{await fn()}catch(error){throw new Error('window-pins Luau runtime failed: '+luauError(error))}
  }finally{state.destroy()}
 }
 
@@ -155,7 +174,7 @@ local ack_ids
 local agent = {pane = 1, state = "idle", alive = true, omp_session_file = "session-a"}
 agents = {agent}
 tern.now = function() return now end
-tern.timer = function(delay, callback) return {cancel = noop, run = callback} end
+tern.timer = function(delay, callback) return {cancel = tern.noop, run = callback} end
 local function tick(delay)
 	local recheck = assert(recheck_pending["1"])
 	assert(recheck.delay == delay)
@@ -911,7 +930,7 @@ assert(toast == "Focus a session you control" and not requests["/api/window/dele
 local asked
 agents = {{pane = 2, state = "idle"}}
 cx.agents.ask = function(_, pane, text) asked = {pane, text}; return true end
-tern.timer = function() return {cancel = noop} end
+tern.timer = function() return {cancel = tern.noop} end
 local wake = {id = "approval", coordinatorId = "peer", generation = 8, pane = "2", text = "Review request"}
 handle({type = "wake_coordinator", wake = wake}, cx)
 try_flush("2", cx)
@@ -977,7 +996,7 @@ update("")
 local out = requests["/window/event"].body
 assert(out.kind == "pane_adopted" and out.windowKey == "win" and out.ev.previousWindowKey == "")
 local args
-tern.getenv = noop
+tern.getenv = tern.noop
 tern.process = {run = function(argv) args = argv end}
 go_to(read_broker(), focus_scope(cx), cx, "2", "", foreign)
 assert(args[2] == "focus" and args[3] == "2" and args[4] == "--window" and args[5] == "")
@@ -1088,14 +1107,14 @@ local function current(id, tone)
 	assert(card[2].text == "Current tab" and card[3].tone == tone)
 end
 table.clear(css_calls)
-scans, lists, refreshes = 0, 0, 0
+scans, lists, tern.refreshes = 0, 0, 0
 for i = 1, 5 do
 	focus(2)
 	current(2, "muted")
 	focus(1)
 	current(1, "accent")
 end
-assert(not next(css_calls) and probes == 0 and scans == 0 and lists == 0 and refreshes == 0)
+assert(not next(css_calls) and probes == 0 and scans == 0 and lists == 0 and tern.refreshes == 0)
 focus(2)
 attached()
 assert(not next(css_calls) and probes == 0)
@@ -1231,10 +1250,10 @@ local function act(action)
 end
 for _, action in ipairs({"inspect", "stop", "review", "answer", "details"}) do act(action) end
 assert(not menu and not requests["/api/widget/action"] and not widget_detail)
-replies["/api/coordinators/validate"] = {ok = false}
+tern.replies["/api/coordinators/validate"] = {ok = false}
 act("go")
 assert(focused == 1 and requests["/api/coordinators/validate"].body.coordinatorId == "peer")
-replies["/api/coordinators/validate"] = {ok = true}
+tern.replies["/api/coordinators/validate"] = {ok = true}
 act("go")
 assert(focused == 2)
 panes[3] = {pane = 3, block = "tern-orchestration.workers"}
@@ -1263,7 +1282,7 @@ exercise_native_agents()
 `))
 
 test('new agent block delegates native automatic placement and preserves explicit sides and tabs',()=>run(`
-tern.getenv = noop
+tern.getenv = tern.noop
 local settings, calls = {}, {}
 cx.settings = {get = function(_, key) return settings[key] end}
 cx.layout.split = function(_, target, dir, launch)
@@ -1368,7 +1387,7 @@ cx.hosts.switch = function() error("offline") end
 commands.open_panel(cx)
 assert(toast == "Could not switch to the local host for Workers")
 toast = nil
-cx.hosts.switch = noop
+cx.hosts.switch = tern.noop
 commands.open_panel(cx)
 assert(toast == "Could not switch to the local host for Workers")
 `))
@@ -1455,7 +1474,7 @@ assert(click("ppin:m", "Focus peer tab") and focused == 2)
 focused = 1
 commands.clear_pins(cx)
 assert(not next(notes) and not click("ppin:m", "Focus peer tab"))
-replies["/api/sessions"] = {sessions = {{id = "me"}}}
+tern.replies["/api/sessions"] = {sessions = {{id = "me"}}}
 commands.peer_selection(cx)
 assert(toast == "No other live peer sessions")
 `))
@@ -1515,14 +1534,14 @@ audit({a})
 audit({a}, "2")
 surface.surface.id = "other"
 audit({b})
-assert(notes.a.badge == "A" and notes.b.badge == "B" and pane_notes[2].a.badge == "A")
+assert(notes.a.badge == "A" and notes.b.badge == "B" and tern.pane_notes[2].a.badge == "A")
 assert(notes.a.surface == "chat" and notes.b.surface == "other")
 surface.surface.id = "chat"
 audit({b})
 assert(notes.a.badge == "A" and notes.b.badge == "B" and notes.b.surface == "chat")
-assert(pane_notes[2].a.surface == "chat" and not pane_notes[2].b)
+assert(tern.pane_notes[2].a.surface == "chat" and not tern.pane_notes[2].b)
 clear(nil)
-assert(pane_notes[2].a.badge == "A")
+assert(tern.pane_notes[2].a.badge == "A")
 `))
 
 test('failed annotations preserve existing pins and stale actions cannot clear replacements',()=>run(`
@@ -1662,4 +1681,242 @@ surface = {
 }
 handle({type = "annotations", pane = "1", windowKey = "win", pins = {{id = "tail", badge = "Tail", note = "Reached", quote = "Past five thousand children"}}}, cx)
 assert(notes.tail and notes.tail.ranges[1].node == "tail-md" and notes.tail.ranges[1].from == 0 and notes.tail.ranges[1].to == 27)
+`))
+
+const workerHarness=`
+local viewer = {id = "viewer", pane = "3", windowKey = "win", generation = 9, provider = "codex"}
+tern.pane_notes[3] = {}
+local pane_notes = tern.pane_notes
+cx.timers = {}
+local function run_timers()
+	local pending = cx.timers
+	cx.timers = {}
+	for _, item in ipairs(pending) do item.callback(cx) end
+end
+local function snapshot(extra)
+	local x = {type = "snapshot", bindings = {me, peer, viewer}, attached = {}, workers = {}}
+	for key, value in pairs(extra or {}) do x[key] = value end
+	handle(x, cx)
+end
+local function pin(id, extra)
+	local p = {id = id, badge = "Check", note = "Verify claim", tone = "warning", look = "highlight",
+		ranges = {{node = "orch.chat.w1.d1.output", from = 0, to = 5, of = "source"}}}
+	for key, value in pairs(extra or {}) do p[key] = value end
+	return p
+end
+local function worker_pins(pins, extra)
+	local x = {type = "worker_pins", pane = "2", windowKey = "win", workerId = "w1", dispatchId = "d1",
+		surface = "orch.worker.screen.1", workerName = "Alice", pins = pins}
+	for key, value in pairs(extra or {}) do x[key] = value end
+	handle(x, cx)
+end
+tern.timer = function(delay, callback)
+	table.insert(cx.timers, {delay = delay, callback = callback})
+	return {cancel = tern.noop}
+end
+snapshot()
+`
+
+test('worker pins apply exact native ranges on a secondary screen surface and are display-only',()=>run(workerHarness+`
+local scans, original = 0, cx.session.surface
+cx.session.surface = function(...) scans += 1; return original(...) end
+worker_pins({pin("wpin:w1:d1:a", {surface = "orch.worker.screen.1"})})
+assert(scans == 0 and renders == 1)
+local note = pane_notes[2]["wpin:w1:d1:a"]
+assert(note.surface == "orch.worker.screen.1" and note.badge == "Check" and note.title == "Verify claim" and note.tone == "warning" and note.look == "highlight")
+assert(#note.ranges == 1 and note.ranges[1].node == "orch.chat.w1.d1.output" and note.ranges[1].from == 0 and note.ranges[1].to == 5)
+assert(events.annotation({act = "click", pane = 2, id = "wpin:w1:d1:a"}, cx) == true)
+assert(menu and #menu == 1 and menu[1].label == "Alice" and menu[1].detail == "Verify claim" and not menu[1].id and not menu[1].action and not requests["/api/widget/action"] and renders == 1)
+worker_pins({pin("wpin:w1:d1:a", {badge = "Updated", ranges = {{node = "orch.chat.w1.d1.answer", from = 2, to = 9, of = "drawn"}}})})
+assert(renders == 2 and pane_notes[2]["wpin:w1:d1:a"].badge == "Updated" and pane_notes[2]["wpin:w1:d1:a"].ranges[1].node == "orch.chat.w1.d1.answer")
+worker_pins({pin("wpin:w1:d1:a", {badge = "Updated", ranges = {{node = "orch.chat.w1.d1.answer", from = 2, to = 9, of = "drawn"}}})})
+assert(renders == 2)
+worker_pins({pin("wpin:w1:d1:b", {badge = "Second"})})
+assert(not pane_notes[2]["wpin:w1:d1:a"] and pane_notes[2]["wpin:w1:d1:b"].badge == "Second" and renders == 3)
+worker_pins({})
+assert(not next(pane_notes[2]) and not next(pane_notes[1]) and not next(pane_notes[3]))
+worker_pins({pin("wpin:w1:d1:c", {badge = "Restored"})})
+assert(pane_notes[2]["wpin:w1:d1:c"].badge == "Restored" and renders == 4)
+`))
+
+test('worker pins accept inline anchors and reject mismatched surfaces, invalid ranges and sibling collisions',()=>run(workerHarness+`
+worker_pins({pin("wpin:w1:inline", {surface = "main", ranges = {{node = "orch.agent.w1.body", from = 0, to = 4, of = "drawn"}}})}, {pane = "1", surface = "main"})
+assert(pane_notes[1]["wpin:w1:inline"].surface == "main" and pane_notes[1]["wpin:w1:inline"].ranges[1].node == "orch.agent.w1.body")
+worker_pins({pin("wpin:w1:no-top", {surface = "orch.worker.screen.1"})}, {surface = nil})
+assert(pane_notes[2]["wpin:w1:no-top"].surface == "orch.worker.screen.1")
+worker_pins({pin("wrong-window")}, {windowKey = "other"})
+assert(not pane_notes[2]["wrong-window"])
+for _, bad in ipairs({
+	{"bad-surface", {surface = "orch.worker.screen.2"}},
+	{"bad-range", {ranges = {{node = "n", from = 4, to = 4, of = "drawn"}}}},
+	{"bad-of", {ranges = {{node = "n", from = 0, to = 4, of = "other"}}}},
+}) do
+	worker_pins({pin(bad[1], bad[2])}, {pane = "1", surface = "main"})
+	assert(not pane_notes[1][bad[1]], bad[1])
+end
+worker_pins({pin("wpin:w2:inline", {surface = "main", ranges = {{node = "orch.agent.w2.body", from = 0, to = 4, of = "drawn"}}})}, {pane = "1", surface = "main", workerId = "w2"})
+assert(pane_notes[1]["wpin:w1:inline"] and pane_notes[1]["wpin:w2:inline"])
+worker_pins({pin("wpin:w1:inline")}, {pane = "1", surface = "main", workerId = "w2"})
+assert(pane_notes[1]["wpin:w1:inline"] and pane_notes[1]["wpin:w2:inline"])
+worker_pins({pin("wpin:w1:inline")}, {pane = "1", surface = "main", workerId = "w2"})
+assert(pane_notes[1]["wpin:w1:inline"])
+worker_pins({pin("wpin:w1:inline")}, {pane = "1", surface = "main", workerId = "w1"})
+assert(pane_notes[1]["wpin:w1:inline"].ranges[1].node == "orch.chat.w1.d1.output")
+`))
+
+test('worker pins clear by id, worker, pane, close, unload and changed binding, then replay on snapshot',()=>run(workerHarness+`
+worker_pins({pin("wpin:w1:a"), pin("wpin:w1:b")})
+assert(pane_notes[2]["wpin:w1:a"] and pane_notes[2]["wpin:w1:b"])
+handle({type = "worker_pins_clear", pane = "2", windowKey = "other", workerId = "w1", id = "wpin:w1:a"}, cx)
+assert(pane_notes[2]["wpin:w1:a"])
+handle({type = "worker_pins_clear", pane = "2", windowKey = "win", workerId = "w1", id = "wpin:w1:a"}, cx)
+assert(not pane_notes[2]["wpin:w1:a"] and pane_notes[2]["wpin:w1:b"])
+worker_pins({pin("wpin:w1:a"), pin("wpin:w1:b")})
+handle({type = "worker_pins_clear", pane = "2", windowKey = "win", workerId = "w1"}, cx)
+assert(not next(pane_notes[2]))
+worker_pins({pin("wpin:w1:a")})
+snapshot()
+assert(not pane_notes[2]["wpin:w1:a"])
+local before = renders
+snapshot({workerPins = {{pane = "2", windowKey = "win", workerId = "w1", dispatchId = "d1", surface = "orch.worker.screen.1", workerName = "Alice", pins = {pin("wpin:w1:a")}}}})
+assert(renders == before + 1 and pane_notes[2]["wpin:w1:a"])
+worker_pins({pin("wpin:w1:inline", {surface = "main"})}, {pane = "1", surface = "main"})
+assert(pane_notes[1]["wpin:w1:inline"])
+handle({type = "status_snapshot", bindings = {{id = "me", pane = "1", windowKey = "win", generation = 8, provider = "codex"}, peer, viewer}}, cx)
+assert(not pane_notes[1]["wpin:w1:inline"] and pane_notes[2]["wpin:w1:a"])
+worker_pins({pin("wpin:w1:inline", {surface = "main"})}, {pane = "1", surface = "main"})
+assert(pane_notes[1]["wpin:w1:inline"])
+events.pane_closed({pane = 2}, cx)
+assert(not next(pane_notes[2]) and pane_notes[1]["wpin:w1:inline"])
+events.unload({}, cx)
+assert(not next(pane_notes[1]) and not next(pane_notes[2]))
+`))
+
+test('parent worker quotes stay on coordinator prose and skip sibling inline subtrees and worker screens',()=>run(workerHarness+`
+surface = {surface = {id = "chat"}, main = {id = "coord", k = "col", c = {
+	{id = "message", k = "md", p = {text = "Coordinator quote alpha"}},
+	{id = "hidden", k = "md", p = {text = "quote alpha", hidden = true}},
+	{id = "orch.agent.wrap.w2", k = "row", c = {{id = "orch.agent.w2.body", k = "md", p = {text = "sibling quote alpha"}}}},
+	{id = "orch.chat.w3.reply", k = "md", p = {text = "sibling quote alpha"}},
+}}}
+audit({{id = "parent", badge = "Parent", note = "Review", quote = "quote alpha"}})
+assert(pane_notes[1].parent and pane_notes[1].parent.ranges[1].node == "message" and pane_notes[1].parent.ranges[1].from == 12 and pane_notes[1].parent.ranges[1].to == 23)
+surface.surface.id = "orch.worker.screen.4"
+audit({{id = "wrong-surface", badge = "Parent", note = "Review", quote = "quote alpha"}})
+assert(not pane_notes[1]["wrong-surface"])
+surface.surface.id = "chat"
+audit({{id = "wpin:coordinator:w1:old", badge = "Old", note = "Old parent pin", quote = "quote alpha"}})
+assert(pane_notes[1]["wpin:coordinator:w1:old"])
+snapshot({workerAnnotations = {{pane = "1", windowKey = "win", workerId = "w1", workerName = "Parent", pins = {
+	{id = "wpin:coordinator:w1:new", badge = "Parent", note = "Replayed", quote = "quote alpha"},
+}}}})
+assert(not pane_notes[1]["wpin:coordinator:w1:old"] and pane_notes[1]["wpin:coordinator:w1:new"].ranges[1].node == "message" and pane_notes[1]["wpin:coordinator:w1:new"].badge == "Parent")
+`))
+
+test('worker pin updates and clears never disturb coordinator pins or other workers',()=>run(workerHarness+`
+surface = {surface = {id = "chat"}, main = {id = "message", k = "md", p = {text = "Coordinator quote alpha"}}}
+audit({{id = "shared", badge = "Coordinator", note = "Keep", quote = "quote alpha"}})
+assert(pane_notes[1].shared.badge == "Coordinator")
+worker_pins({pin("shared", {surface = "main"})}, {pane = "1", surface = "main"})
+assert(pane_notes[1].shared.badge == "Coordinator" and pane_notes[1].shared.title == "Keep")
+worker_pins({pin("wpin:w1:a")})
+worker_pins({pin("wpin:w2:b")}, {workerId = "w2"})
+handle({type = "worker_pins_clear", pane = "2", windowKey = "win", workerId = "w1"}, cx)
+assert(not pane_notes[2]["wpin:w1:a"] and pane_notes[2]["wpin:w2:b"] and pane_notes[1].shared.badge == "Coordinator")
+events.pane_closed({pane = 2}, cx)
+assert(not next(pane_notes[2]) and pane_notes[1].shared.badge == "Coordinator")
+`))
+
+test('snapshot reconciliation preserves coordinator and report pins while replacing live worker parent pins',()=>run(workerHarness+`
+surface = {surface = {id = "chat"}, main = {id = "message", k = "md", p = {text = "Coordinator quote alpha and report quote beta"}}}
+audit({{id = "coord", badge = "Coordinator", note = "Keep", quote = "Coordinator quote"}})
+handle({type = "annotations", pane = "1", windowKey = "win", workerId = "w1", workerName = "Reporter", pins = {
+	{id = "report:1", badge = "Report", note = "Report note", quote = "report quote"},
+}}, cx)
+audit({{id = "wpin:coordinator:w1:stale", badge = "Stale", note = "Old", quote = "Coordinator quote"}})
+snapshot({workerAnnotations = {{pane = "1", windowKey = "win", workerId = "w1", workerName = "Parent", pins = {
+	{id = "wpin:coordinator:w1:live", badge = "Live", note = "Replayed", quote = "Coordinator quote"},
+}}}})
+assert(pane_notes[1].coord and pane_notes[1].coord.badge == "Coordinator" and pane_notes[1]["report:1"] and pane_notes[1]["report:1"].badge == "Report")
+assert(not pane_notes[1]["wpin:coordinator:w1:stale"] and pane_notes[1]["wpin:coordinator:w1:live"] and pane_notes[1]["wpin:coordinator:w1:live"].badge == "Live")
+`))
+
+test('deferred parent pins survive worker screens, replay on restored surface, and honor clears and stale generations',()=>run(workerHarness+`
+surface = {surface = {id = "orch.worker.screen.4"}, main = {id = "worker", k = "md", p = {text = "Coordinator quote alpha"}}}
+audit({{id = "wpin:coordinator:w1:a", badge = "Parent", note = "Deferred", quote = "Coordinator quote"}}, "1")
+assert(not pane_notes[1]["wpin:coordinator:w1:a"])
+surface.surface.id = "chat"
+events.focus({pane = 1}, cx)
+assert(pane_notes[1]["wpin:coordinator:w1:a"] and pane_notes[1]["wpin:coordinator:w1:a"].badge == "Parent")
+surface.surface.id = "orch.worker.screen.4"
+audit({{id = "wpin:coordinator:w1:b", badge = "Cleared", note = "Should not return", quote = "Coordinator quote"}})
+handle({type = "annotations_clear", pane = "1", windowKey = "win", id = "wpin:coordinator:w1:b"}, cx)
+surface.surface.id = "chat"
+events.focus({pane = 1}, cx)
+assert(not pane_notes[1]["wpin:coordinator:w1:b"])
+surface.surface.id = "orch.worker.screen.4"
+audit({{id = "coord-pending", badge = "Coordinator", note = "Pending", quote = "Coordinator quote"}})
+snapshot({workerAnnotations = {}})
+assert(not pane_notes[1]["coord-pending"])
+surface.surface.id = "chat"
+events.focus({pane = 1}, cx)
+assert(pane_notes[1]["coord-pending"] and pane_notes[1]["coord-pending"].badge == "Coordinator")
+surface.surface.id = "orch.worker.screen.4"
+audit({{id = "coord-stale", badge = "Stale", note = "Old generation", quote = "Coordinator quote"}})
+handle({type = "status_snapshot", bindings = {{id = "me", pane = "1", windowKey = "win", generation = 8, provider = "codex"}, peer, viewer}}, cx)
+surface.surface.id = "chat"
+events.focus({pane = 1}, cx)
+assert(not pane_notes[1]["coord-stale"])
+`))
+
+test('worker exit retries deferred parent pins after the worker surface closes',()=>run(workerHarness+`
+surface = {surface = {id = "orch.worker.screen.4"}, main = {id = "worker", k = "md", p = {text = "Coordinator quote alpha"}}}
+audit({{id = "wpin:coordinator:w1:exit", badge = "Parent", note = "After exit", quote = "Coordinator quote"}}, "1")
+assert(not pane_notes[1]["wpin:coordinator:w1:exit"])
+handle({type = "worker_pins", pane = "1", windowKey = "win", workerId = "w1", closed = true}, cx)
+assert(not pane_notes[1]["wpin:coordinator:w1:exit"])
+surface.surface.id = "chat"
+run_timers()
+assert(pane_notes[1]["wpin:coordinator:w1:exit"] and pane_notes[1]["wpin:coordinator:w1:exit"].badge == "Parent")
+`))
+
+test('parent worker annotations defer during inline worker chat and replay once coordinator prose is restored',()=>run(workerHarness+`
+surface = {surface = {id = "chat"}, main = {id = "coord", k = "col", c = {
+	{id = "message", k = "md", p = {text = "Coordinator quote alpha", hidden = true}},
+	{id = "orch.chat.w1.d1.output", k = "md", p = {text = "Worker quote alpha"}},
+}}}
+audit({{id = "wpin:coordinator:w1:inline", badge = "Parent", note = "Deferred inline", quote = "Coordinator quote alpha"}}, "1")
+assert(not pane_notes[1]["wpin:coordinator:w1:inline"])
+snapshot({workerAnnotations = {{pane = "1", windowKey = "win", workerId = "w1", workerName = "Parent", pins = {
+	{id = "wpin:coordinator:w1:inline", badge = "Parent", note = "Deferred inline", quote = "Coordinator quote alpha"},
+}}}})
+assert(not pane_notes[1]["wpin:coordinator:w1:inline"])
+surface = {surface = {id = "chat"}, main = {id = "coord", k = "col", c = {
+	{id = "message", k = "md", p = {text = "Coordinator quote alpha"}},
+	{id = "orch.agent.wrap.w1", k = "row", p = {hidden = true}},
+	{id = "orch.worker.composer", k = "col", p = {hidden = true}},
+}}}
+events.focus({pane = 1}, cx)
+assert(pane_notes[1]["wpin:coordinator:w1:inline"] and pane_notes[1]["wpin:coordinator:w1:inline"].badge == "Parent" and pane_notes[1]["wpin:coordinator:w1:inline"].ranges[1].node == "message")
+`))
+
+test('snapshot reconciliation clears changed parent pins before resolving updated quotes',()=>run(workerHarness+`
+surface = {surface = {id = "chat"}, main = {id = "message", k = "md", p = {text = "Coordinator quote alpha and replacement quote beta"}}}
+audit({
+	{id = "wpin:coordinator:w1:same", badge = "Same", note = "Keep", quote = "Coordinator quote alpha"},
+	{id = "wpin:coordinator:w1:gone", badge = "Old", note = "Old note", quote = "Coordinator quote alpha"},
+	{id = "wpin:coordinator:w1:moved", badge = "Old", note = "Old note", quote = "Coordinator quote alpha"},
+	{id = "wpin:coordinator:w1:styled", badge = "Old", note = "Old note", quote = "Coordinator quote alpha"},
+})
+assert(pane_notes[1]["wpin:coordinator:w1:same"] and pane_notes[1]["wpin:coordinator:w1:gone"] and pane_notes[1]["wpin:coordinator:w1:moved"] and pane_notes[1]["wpin:coordinator:w1:styled"])
+snapshot({workerAnnotations = {{pane = "1", windowKey = "win", workerId = "w1", workerName = "Parent", pins = {
+	{id = "wpin:coordinator:w1:same", badge = "Same", note = "Keep", quote = "Coordinator quote alpha"},
+	{id = "wpin:coordinator:w1:gone", badge = "New", note = "New note", quote = "no longer present"},
+	{id = "wpin:coordinator:w1:moved", badge = "Moved", note = "Moved note", quote = "replacement quote"},
+	{id = "wpin:coordinator:w1:styled", badge = "Styled", note = "Styled note", tone = "success", look = "highlight", quote = "Coordinator quote alpha"},
+}}}})
+assert(pane_notes[1]["wpin:coordinator:w1:same"].badge == "Same" and not pane_notes[1]["wpin:coordinator:w1:gone"])
+local moved, styled = pane_notes[1]["wpin:coordinator:w1:moved"], pane_notes[1]["wpin:coordinator:w1:styled"]
+assert(moved.badge == "Moved" and moved.title == "Moved note" and moved.ranges[1].from == 28 and moved.ranges[1].to == 45)
+assert(styled.badge == "Styled" and styled.tone == "success" and styled.look == "highlight" and styled.title == "Styled note")
 `))

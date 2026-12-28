@@ -3,6 +3,10 @@ export type WidgetPlacement='inline'|'side'|'auto'
 export interface WidgetSpec {
  id:string
  coordinatorId?:string
+ workerId?:string
+ dispatchId?:string
+ promoted?:boolean
+ generation?:number
  pane:string
  windowKey:string
  kind:WidgetKind

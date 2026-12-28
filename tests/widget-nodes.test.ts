@@ -198,3 +198,66 @@ test('OSC 877 routes split and combined open actions, isolates widget events and
  expect(proxy.input(osc({ev:'comment',id}))).toHaveLength(0)
  expect(events).toHaveLength(6)
 })
+
+test('promoted worker widgets forward activate and other worker events while coordinator widgets stay limited and guards hold',()=>{
+ const events:unknown[][]=[]
+ let readOnly=false
+ const {proxy,main}=setup({readOnly:()=>readOnly,widgetEvent:(...args)=>events.push(args)})
+ main()
+ const promoted={...doc,id:'a_0123456789abcdef',workerId:'w_a',dispatchId:'d1',promoted:true}
+ proxy.mountWidget(promoted)
+ proxy.mountWidget(doc)
+ const promotedId='orch.widget.'+promoted.id+'.body'
+ proxy.input(osc({ev:'activate',id:'orch.widget.notes.body',item:'tab'}))
+ expect(events).toEqual([])
+ const activate={ev:'activate',id:promotedId,item:'tab'}
+ proxy.input(osc(activate))
+ expect(events.at(-1)).toEqual([promoted.id,'activate',activate])
+ const action={ev:'act',id:promotedId,act:'save',value:'draft'}
+ proxy.input(osc(action))
+ expect(events.at(-1)).toEqual([promoted.id,'action',action])
+ readOnly=true
+ proxy.input(osc({ev:'activate',id:promotedId,item:'blocked'}))
+ expect(events).toHaveLength(2)
+ readOnly=false
+ proxy.setWidgets([doc])
+ proxy.input(osc({ev:'activate',id:promotedId,item:'stale'}))
+ expect(events).toHaveLength(2)
+ const other={...doc,id:'a_ffffffffffffffff',workerId:'w_b',dispatchId:'d2',promoted:true}
+ proxy.mountWidget(other)
+ const otherId='orch.widget.'+other.id+'.body'
+ proxy.input(osc({ev:'activate',id:otherId,item:'mounted'}))
+ expect(events.at(-1)?.slice(0,2)).toEqual([other.id,'activate'])
+ proxy.input(osc({ev:'gone',sf:'acp',ids:['orch.widget.'+other.id]}))
+ proxy.input(osc({ev:'activate',id:otherId,item:'gone'}))
+ expect(events).toHaveLength(3)
+})
+
+test('promoted widget placement updates replace stale children and tray update snapshots refresh specs',()=>{
+ const {proxy,main,ops}=setup()
+ const bridge=createTrayBridge({proxy:()=>proxy,pane:'1',onWorkers(){},request:()=>undefined,isReadOnly:()=>false})
+ const kinds=['web','doc']
+ proxy.input(hello(kinds))
+ main()
+ const side={...html,placement:'side' as const}
+ proxy.mountWidget(side)
+ expect(ops()).toEqual([['add',base,'main',null,widgetNode(side)]])
+ const inline={...html,placement:'inline' as const}
+ const beforeInline=ops().length
+ proxy.mountWidget(inline)
+ const inlineOps=ops().slice(beforeInline)
+ expect(inlineOps).toContainEqual(['add',base+'.web',base,null,widgetBodyNode(inline)])
+ expect(inlineOps.some(([op,id])=>(op==='add'||op==='del')&&id===base)).toBe(false)
+ const beforeSide=ops().length
+ bridge.event({type:'update',widgets:[side]})
+ const sideOps=ops().slice(beforeSide)
+ expect(sideOps).toContainEqual(['del',base+'.web'])
+ expect(sideOps.some(([op,id])=>op==='add'&&id===base+'.web')).toBe(false)
+ expect(sideOps.some(([op,id])=>op==='del'&&id===base)).toBe(false)
+ const beforeRestore=ops().length
+ bridge.event({type:'update',widgets:[inline]})
+ const restoreOps=ops().slice(beforeRestore)
+ expect(restoreOps).toContainEqual(['add',base+'.web',base,null,widgetBodyNode(inline)])
+ expect(restoreOps.some(([op,id])=>op==='add'&&id===base)).toBe(false)
+ expect(ops().filter(([op,id])=>op==='add'&&id===base)).toHaveLength(1)
+})

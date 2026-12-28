@@ -8,6 +8,7 @@ import {markdownEmoji,withTemplate} from './helpers/emoji-template'
 import {updateView,type ViewNode} from '../src/fleet-chrome'
 import {workerChatBlocks} from '../src/tsp-proxy'
 import type {QueuedWorkerMessage,TranscriptEntry,ToolEvent,WorkerView} from '../src/types'
+import type {WidgetSpec} from '../src/widget-nodes'
 import {decorateWorkerReplies} from '../src/worker-visuals'
 
 const dirs:string[]=[]
@@ -222,4 +223,70 @@ test('direct reply prose is decorated while thoughts, users, tools, reports and 
  expect(byId.get('report')?.p?.text).toContain(':gigachad:')
  expect(byId.get('other')?.p?.text).toContain(':gigachad:')
  expect(nodes.filter(node=>node.k==='web').map(node=>node.p?.url)).toEqual(['https://example.org/direct','https://example.org/latest'])
+})
+const chartTable=[
+ '| Scene | Before (FPS) | After (FPS) |',
+ '|---|---|---|',
+ '| Rain | 30 | 45 |',
+ '| Sun | 42 | 55 |',
+ '| Night | 37 | 41 |',
+ '| Snow | 50 | 61 |',
+ '| Fog | 21 | 60 |',
+ '| Beach | 36 | 50 |',
+].join('\n')
+const chartSpec={kind:'bars',labels:['Rain','Sun','Night','Snow','Fog','Beach'],series:[{values:[30,42,37,50,21,36]},{values:[45,55,41,61,60,50]}]}
+function chartWidget(extra:Partial<WidgetSpec>={}):WidgetSpec{
+ return {id:'chart-1',pane:'p',windowKey:'w',kind:'chart',title:'FPS',placement:'inline',spec:chartSpec,createdAt:1,workerId:'w_visual',dispatchId:'d1',...extra}
+}
+test('worker autograph skips only matching visible chart widgets from the same dispatch',()=>{
+ const raw=`Performance:\n\n${chartTable}\n`
+ const make=():ViewNode[]=>[{id:'orch.chat.w_visual.d1.entry.1',k:'col',p:{role:'omp.assistant',chatPart:'reply'},c:[{id:'orch.chat.w_visual.d1.entry.1.text',k:'md',p:{text:raw,cwd:'/worktree'}}]}]
+ const decorate=(widgets?:WidgetSpec[],kinds?:ReadonlySet<string>)=>{
+  const blocks=make()
+  decorateWorkerReplies(blocks,'/worktree',true,undefined,{workerId:'w_visual',workers:[],widgets,kinds})
+  return {blocks,text:all(blocks).filter(node=>node.k==='md').map(node=>node.p?.text??'').join('')}
+ }
+ const plain=decorate()
+ expect(plain.text).toContain('```svg\n')
+ expect(plain.text).toContain(chartTable)
+ expect(plain.blocks[0].c![0].p?.text).not.toBe(raw)
+ const repeated=make()
+ decorateWorkerReplies(repeated,'/worktree',true,undefined,{workerId:'w_visual',workers:[],widgets:[],kinds:new Set(['chart'])})
+ const once=repeated[0].c![0].p!.text
+ decorateWorkerReplies(repeated,'/worktree',true,undefined,{workerId:'w_visual',workers:[],widgets:[],kinds:new Set(['chart'])})
+ expect(repeated[0].c![0].p!.text).toBe(once)
+ expect(once).toContain('```svg\n')
+ const deduped=decorate([chartWidget()],new Set(['chart']))
+ expect(deduped.text).toBe(raw)
+ expect(decorate([chartWidget({dispatchId:'d2'})],new Set(['chart'])).text).toContain('```svg\n')
+ expect(decorate([chartWidget({workerId:'w_other'})],new Set(['chart'])).text).toContain('```svg\n')
+ expect(decorate([chartWidget({spec:{...chartSpec,series:[{values:[45,55,41,61,60,50]},{values:[30,42,37,50,21,36]}]}})],new Set(['chart'])).text).toContain('```svg\n')
+ expect(decorate([chartWidget()],new Set(['md'])).text).toContain('```svg\n')
+ const transcript=[entry('message',raw,1)]
+ const integratedView=workerView({transcript,worker:{output:raw}})
+ const integrated=workerChatBlocks(integratedView)
+ decorateWorkerReplies(integrated,'/worktree',true,undefined,{workerId:'w_visual',workers:[],widgets:[chartWidget()],kinds:new Set(['chart'])})
+ expect([transcript[0].text,integratedView.worker.output]).toEqual([raw,raw])
+ expect(all(integrated).filter(node=>node.k==='md').every(node=>!node.p?.text?.includes('```svg'))).toBe(true)
+})
+
+test('fallback output streams until the dispatch settles and then embeds once',()=>{
+ const raw='Before\n<iframe src="https://example.org/fallback"></iframe>\nAfter'
+ const liveView=workerView({
+  worker:{status:'running',output:raw},
+  dispatches:[{id:'d1',workerId:'w_visual',task:'Task',status:'running',createdAt:1,reported:false}],
+ })
+ const live=workerChatBlocks(liveView)
+ const liveReply=live.find(node=>node.id==='orch.chat.w_visual.d1.reply')!
+ expect(liveReply.c!.find(node=>node.k==='md')?.p?.stream).toBe(true)
+ decorateWorkerReplies(live,'/worktree',true,undefined,{workerId:'w_visual',workers:[]})
+ expect(all(live).some(node=>node.k==='web')).toBe(false)
+ expect(all(live).map(node=>node.p?.text??'').join('')).toContain('https://example.org/fallback')
+ const finalView=workerView({worker:{output:raw}})
+ const final=workerChatBlocks(finalView)
+ const finalReply=final.find(node=>node.id==='orch.chat.w_visual.d1.reply')!
+ expect(finalReply.c!.find(node=>node.k==='md')?.p?.stream).toBeUndefined()
+ decorateWorkerReplies(final,'/worktree',true,undefined,{workerId:'w_visual',workers:[]})
+ expect(all(final).filter(node=>node.k==='web').map(node=>node.p?.url)).toEqual(['https://example.org/fallback'])
+ expect([liveView.worker.output,finalView.worker.output]).toEqual([raw,raw])
 })
