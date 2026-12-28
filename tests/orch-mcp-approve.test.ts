@@ -1,9 +1,10 @@
 import {expect,test} from 'bun:test'
 import {AcpGateway,type AcpMiddleware} from '../src/acp-gateway'
-import {isOrchestrationMcpCall,orchMcpAutoApproveMiddleware,orchestrationToolNames,selectLeastPrivilegedAllow} from '../src/orch-mcp-approve'
+import {isOrchestrationMcpCall,isRemoteOrchestrationMcpCall,orchMcpAutoApproveMiddleware,orchestrationToolNames,selectLeastPrivilegedAllow} from '../src/orch-mcp-approve'
 import {providerProfile} from '../src/provider-profiles'
 
 const options=[{kind:'allow_always',optionId:'forever'},{kind:'allow_session',id:'session'},{kind:'allow_once',optionId:'once'}]
+const autoApproveDenied=['list_hosts','remote_exec','remote_job','remote_transfer']
 const request=(toolCall:object,sessionId='s')=>({jsonrpc:'2.0',method:'session/request_permission',id:7,params:{sessionId,toolCall,options}})
 function harness(...middleware:AcpMiddleware[]){
  const agent:any[]=[],client:any[]=[]
@@ -15,7 +16,7 @@ function harness(...middleware:AcpMiddleware[]){
 
 test('all orchestration tools require an explicit orchestration identity across providers',()=>{
  for(const name of ['render_widget','annotate_chat'])expect(isOrchestrationMcpCall('tern-orchestration: '+name,{})).toBe(true)
- for(const name of orchestrationToolNames){
+ for(const name of orchestrationToolNames.filter(name=>!autoApproveDenied.includes(name))){
   for(const title of ['mcp__tern-orchestration__'+name,'mcp__tern_orchestration__'+name,'tern-orchestration: '+name,'tern-orchestration/'+name,'Calling '+name+' from tern-orchestration']){
    expect(isOrchestrationMcpCall(title,{},providerProfile('copilot'))).toBe(true)
    expect(isOrchestrationMcpCall('',{toolCall:{_meta:{claudeCode:{toolName:title}}}})).toBe(true)
@@ -24,6 +25,51 @@ test('all orchestration tools require an explicit orchestration identity across 
  }
  expect(isOrchestrationMcpCall('tern-orchestration: other',{})).toBe(false)
  expect(isOrchestrationMcpCall('',{_meta:{mcp:{server_name:'TERN-ORCHESTRATION',tool_name:'future_tool'}}})).toBe(true)
+ expect(isOrchestrationMcpCall('MCP Tool send_to_worker',{_meta:{mcp:{server_name:'tern-orchestration'}}})).toBe(true)
+})
+
+test('remote tools and unknown server-only calls never auto-approve across cached, sparse, case and provider qualified identities',()=>{
+ const variants=(name:string)=>[name,name.toUpperCase(),name.replace(/(^|_)([a-z])/g,(_,prefix,letter)=>prefix+letter.toUpperCase())]
+ for(const name of autoApproveDenied)for(const tool of variants(name)){
+  for(const title of ['mcp__tern-orchestration__'+tool,'mcp__tern_orchestration__'+tool,'tern-orchestration: '+tool,'tern-orchestration/'+tool,'Calling '+tool+' from tern-orchestration','MCP Tool '+tool]){
+   for(const profile of [undefined,providerProfile('copilot'),providerProfile('devin')])expect(isOrchestrationMcpCall(title,{},profile)).toBe(false)
+   expect(isOrchestrationMcpCall('',{toolCall:{_meta:{claudeCode:{toolName:title}}}})).toBe(false)
+   expect(isOrchestrationMcpCall('',{toolCall:{_meta:{mcp:{server_name:'tern-orchestration',tool_name:tool}}}})).toBe(false)
+   expect(isOrchestrationMcpCall(title,{_meta:{mcp:{server_name:'TERN-ORCHESTRATION'}}})).toBe(false)
+   expect(isOrchestrationMcpCall('',{toolCall:{rawInput:{ServerName:'tern-orchestration',ToolName:tool}}})).toBe(false)
+   expect(isOrchestrationMcpCall('',{toolCall:{toolCallId:'a'}},providerProfile('copilot'),{title:'tern-orchestration: '+tool})).toBe(false)
+   expect(isOrchestrationMcpCall('',{toolCall:{toolCallId:'a'}},providerProfile('copilot'),{rawInput:{ServerName:'tern-orchestration',ToolName:tool}})).toBe(false)
+   expect(isOrchestrationMcpCall('',{toolCall:{toolCallId:'a'},_meta:{mcp:{server_name:'tern-orchestration'}}},providerProfile('copilot'),{toolName:tool})).toBe(false)
+  }
+ }
+ expect(isOrchestrationMcpCall('',{_meta:{mcp:{server_name:'tern-orchestration'}}})).toBe(false)
+ expect(isOrchestrationMcpCall('tern-orchestration: future_tool',{_meta:{mcp:{server_name:'tern-orchestration'}}})).toBe(false)
+ expect(isOrchestrationMcpCall('send_to_worker',{_meta:{mcp:{server_name:'tern-orchestration'}}})).toBe(true)
+ for(const name of autoApproveDenied)for(const tool of variants(name)){
+  expect(isRemoteOrchestrationMcpCall('mcp__tern-orchestration__'+tool,{})).toBe(true)
+  expect(isRemoteOrchestrationMcpCall('',{toolCall:{rawInput:{ServerName:'tern-orchestration',ToolName:tool}}})).toBe(true)
+  expect(isRemoteOrchestrationMcpCall('',{toolCall:{toolCallId:'a'}},{rawInput:{ServerName:'tern-orchestration',ToolName:tool}})).toBe(true)
+  expect(isRemoteOrchestrationMcpCall(tool,{_meta:{mcp:{server_name:'tern-orchestration'}}})).toBe(true)
+ }
+ expect(isRemoteOrchestrationMcpCall('github: remote_exec',{})).toBe(false)
+ expect(isRemoteOrchestrationMcpCall('',{toolCall:{rawInput:{ServerName:'github',ToolName:'remote_exec'}}})).toBe(false)
+ expect(isRemoteOrchestrationMcpCall('tern-orchestration: send_to_worker',{})).toBe(false)
+})
+
+test('remote tool permissions remain pending in the auto-approval middleware',async()=>{
+ const h=harness(orchMcpAutoApproveMiddleware('copilot'))
+ await h.update({rawInput:{ServerName:'tern-orchestration',ToolName:'REMOTE_EXEC'}})
+ h.client.length=0
+ h.agent.length=0
+ const sparse=request({toolCallId:'a'})
+ await h.send(sparse)
+ expect(h.agent).toEqual([])
+ expect(h.client).toEqual([JSON.stringify(sparse)])
+ const explicit={...request({title:'mcp__tern-orchestration__list_hosts'}),id:8}
+ await h.send(explicit)
+ expect(h.agent).toEqual([])
+ expect(h.client.at(-1)).toBe(JSON.stringify(explicit))
+ h.gateway.close()
 })
 
 test('Agy permissions reply only to the agent and use the least privileged option',async()=>{

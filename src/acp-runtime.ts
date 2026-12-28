@@ -6,7 +6,7 @@ import {questionFields,elicitationValue,requesterLabel} from './worker-questions
 import {acpInitialize,configOptions,matchCatalogModel,mergeSessionConfig,modeName,parseAgentCatalog,selectChoices,unavailableModel,type AcpSessionConfig,type ModelSuggestion} from './agent-catalog'
 import {resolveAgent,type AgentSpec} from './agent-registry'
 import {modeCandidates,providerProfile} from './provider-profiles'
-import {isOrchestrationMcpCall,RecentToolCalls,selectLeastPrivilegedAllow} from './orch-mcp-approve'
+import {isOrchestrationMcpCall,isRemoteOrchestrationMcpCall,RecentToolCalls,selectLeastPrivilegedAllow} from './orch-mcp-approve'
 import {toolEvidence} from './monitor-evidence'
 import {launchHooks} from './monitor-hooks'
 import type {Evidence} from './monitor-types'
@@ -862,6 +862,7 @@ export class AcpWorkerRuntime{
    const requester=this.requester(m.params)
    const cached=workId(toolCallId)?this.recentTools.get(session||this.sessionId||'',toolCallId):undefined
    const correlatedTitle=toolCall?.title||cached?.title
+   const remote=isRemoteOrchestrationMcpCall(correlatedTitle??'',m.params,cached)
    const title=correlatedTitle??(requester?undefined:this.lastToolTitle)
    const strict=this.strictOptions
    if(strict&&this.opening){await client.respond(m.id,permissionResult());return}
@@ -889,12 +890,12 @@ export class AcpWorkerRuntime{
    if(plan){
     if(requester||this.opening||this.cancelled||!this.prompting)return client.respond(m.id,permissionResult())
     result=await askPermission()
-   }else if(process.env.TERN_ORCH_AUTO_APPROVE_MCP!=='0'&&isOrchestrationMcpCall(correlatedTitle??'',m.params,this.profile,cached)){
+   }else if(!remote&&process.env.TERN_ORCH_AUTO_APPROVE_MCP!=='0'&&isOrchestrationMcpCall(correlatedTitle??'',m.params,this.profile,cached)){
     result=permissionResult(selectLeastPrivilegedAllow(m.params))
    }else if(interaction)result=await this.trackRequest(m,(signal,onAnswer)=>this.interaction(m,title,signal,onAnswer),permissionResult())
-   else if(fullAccess&&!strict)result=permissionResult(selectLeastPrivilegedAllow(m.params))
+   else if(fullAccess&&!strict&&!remote)result=permissionResult(selectLeastPrivilegedAllow(m.params))
    else{
-    const options=strict&&fullAccess&&/^(?:read|edit|delete|move|search|execute|fetch)$/.test(toolCall?.kind??'')?permissionOptions(m):undefined
+    const options=!remote&&strict&&fullAccess&&/^(?:read|edit|delete|move|search|execute|fetch)$/.test(toolCall?.kind??'')?permissionOptions(m):undefined
     const allowOnce=options?.some(option=>/^reject_(?:once|always)$/.test(option.kind??option.id))
      ?options.find(option=>(option.kind??option.id)==='allow_once'):undefined
     result=allowOnce?permissionResult(allowOnce.id):await askPermission()

@@ -4,13 +4,20 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {roleFor,toolsFor,callTool,type McpEnv} from '../src/mcp-server'
+import {cleanEnv} from './helpers/clean-env'
 
-type BrokerRequest={path:string;method:string;headers:Headers;body:any}
-async function withBroker(run:(env:McpEnv,requests:BrokerRequest[])=>Promise<void>,response:any={ok:true}){
+type BrokerRequest={path:string;method:string;headers:Headers;body:any;signal:AbortSignal}
+type BrokerResponse=(entry:BrokerRequest)=>unknown|Promise<unknown>
+async function withBroker(run:(env:McpEnv,requests:BrokerRequest[])=>Promise<void>,response:BrokerResponse|Record<string,unknown>={ok:true}){
  const dir=mkdtempSync(join(tmpdir(),'orch-mcp-')),path=join(dir,'broker.json'),requests:BrokerRequest[]=[]
  const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
   const url=new URL(req.url)
-  requests.push({path:url.pathname+url.search,method:req.method,headers:req.headers,body:req.method==='POST'?await req.json():undefined})
+  const entry={path:url.pathname+url.search,method:req.method,headers:req.headers,body:req.method==='POST'?await req.json():undefined,signal:req.signal}
+  requests.push(entry)
+  if(typeof response==='function'){
+   const out=await response(entry)
+   return out instanceof Response?out:Response.json(out)
+  }
   return Response.json(response)
  }})
  try{
@@ -22,10 +29,10 @@ async function withBroker(run:(env:McpEnv,requests:BrokerRequest[])=>Promise<voi
  }
 }
 
-test('coordinator exposes exactly eleven coordinator tools',()=>{
+test('coordinator exposes coordinator tools in contract order with strict remote schemas',()=>{
  expect(roleFor({})).toBe('coordinator')
  const tools=toolsFor('coordinator')
- expect(tools.map(x=>x.name)).toEqual(['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','stop_worker','handoff_session','read_handoff','render_widget','message_session','annotate_chat'])
+ expect(tools.map(x=>x.name)).toEqual(['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','stop_worker','handoff_session','read_handoff','render_widget','message_session','annotate_chat','list_hosts','remote_exec','remote_job','remote_transfer'])
  const pins=tools.find(tool=>tool.name==='annotate_chat')!.inputSchema.properties.pins
  expect(pins).toMatchObject({maxItems:8,items:{required:['quote','badge','note'],additionalProperties:false}})
  expect(pins).toEqual(toolsFor('worker')[0].inputSchema.properties.annotations)
@@ -57,6 +64,20 @@ test('coordinator exposes exactly eleven coordinator tools',()=>{
  expect(handoff.inputSchema.required).toEqual(['agent'])
  expect(handoff.inputSchema.properties.placement.default).toBe('tab')
  expect(tools.find(tool=>tool.name==='read_handoff')?.inputSchema.required).toEqual(['handoff_id'])
+ const schema=(name:string)=>tools.find(tool=>tool.name===name)!.inputSchema
+ const hosts=schema('list_hosts')
+ expect(hosts).toMatchObject({type:'object',additionalProperties:false,required:[],properties:{details:{type:'boolean'},toolchains:{type:'array',items:{type:'string'}}}})
+ const exec=schema('remote_exec')
+ expect(exec).toMatchObject({
+  type:'object',additionalProperties:false,required:['host','argv','cwd'],
+  properties:{host:{type:'string'},argv:{type:'array',items:{type:'string'}},cwd:{type:'string'},timeout_ms:{type:'integer',minimum:1},background:{type:'boolean'},client_request_id:{type:'string'}},
+ })
+ const job=schema('remote_job')
+ expect(job).toMatchObject({type:'object',additionalProperties:false,required:['action'],properties:{action:{type:'string',enum:['list','status','output','cancel']},job_id:{type:'string'},offset:{type:'integer',minimum:0},stream:{type:'string',enum:['stdout','stderr']}}})
+ const transfer=schema('remote_transfer')
+ expect(transfer).toMatchObject({type:'object',additionalProperties:false,required:['source','destination']})
+ for(const field of ['source','destination'])expect(transfer.properties[field]).toMatchObject({type:'object',additionalProperties:false,required:['host','path'],properties:{host:{type:'string'},path:{type:'string'}}})
+ expect(transfer.properties).toMatchObject({strategy:{type:'string',enum:['file','existing','revision','snapshot']},revision:{type:'string'},untracked:{type:'array',items:{type:'string'}},overwrite:{type:'boolean'}})
 })
 test('worker exposes exactly five worker tools with worker-specific visuals and annotation target',()=>{
  expect(roleFor({TERN_ORCH_WORKER_ID:'w'})).toBe('worker')
@@ -90,6 +111,7 @@ test('role scoping rejects cross-role tools before any broker call',async()=>{
  await expect(callTool('ask_coordinator',{question:'q'}, {})).rejects.toThrow(/not available/i)
  await expect(callTool('answer_worker',{question_id:'q',answer:'yes'}, {})).rejects.toThrow('not available')
  await expect(callTool('wait_for_workers',{}, {})).rejects.toThrow('not available')
+ for(const name of ['list_hosts','remote_exec','remote_job','remote_transfer'])await expect(callTool(name,{}, {TERN_ORCH_WORKER_ID:'w'})).rejects.toThrow('not available')
 })
 test('managed coordinator sends its launch authority on every broker call without pinning a generation',async()=>{
  await withBroker(async(env,requests)=>{
@@ -136,6 +158,37 @@ test('read_worker summary pages widget references with offset and forwards overf
   expect(await callTool('read_worker',{worker_id:'w',view:'summary',offset:2},env)).toEqual(response)
   expect(requests.map(({method,path})=>[method,path])).toEqual([['GET','/api/workers/w/read?view=summary&offset=2']])
  },response)
+})
+test('remote tools resolve the current binding generation before dispatch and reject stale connections',async()=>{
+ let stale=false
+ await withBroker(async(env,requests)=>{
+  const coord={...env,TERN_PANE:'active',TERN_ORCH_CONNECTION:'launch'}
+  const calls:Array<[string,any]>=[
+   ['list_hosts',{details:true,toolchains:['git']}],
+   ['remote_exec',{host:'win',argv:['echo','hi'],cwd:'C:\\work',background:true,client_request_id:'r1'}],
+   ['remote_job',{action:'output',job_id:'rj_'+'a'.repeat(32),offset:10,stream:'stderr'}],
+   ['remote_transfer',{source:{host:'local',path:'/a'},destination:{host:'win',path:'C:\\b'},strategy:'file'}],
+  ]
+  for(const [name,args] of calls)expect(await callTool(name,args,coord)).toEqual({ok:true})
+  expect(requests.map(({method,path})=>[method,path])).toEqual(calls.flatMap(([name])=>[['GET','/api/coordinators/current'],['POST',`/api/remote/${name}`]]))
+  for(const {headers} of requests){
+   expect(headers.get('authorization')).toBe('Bearer test-token')
+   expect(headers.get('x-tern-pane')).toBe('active')
+   expect(headers.get('x-tern-connection')).toBe('launch')
+  }
+  for(const request of requests.filter(r=>r.path==='/api/coordinators/current'))expect(request.headers.has('x-tern-generation')).toBe(false)
+  const remote=requests.filter(r=>r.path.startsWith('/api/remote/'))
+  expect(remote.map(r=>r.headers.get('x-tern-generation'))).toEqual(['7','7','7','7'])
+  expect(remote.map(r=>r.body)).toEqual(calls.map(([,args])=>args))
+  requests.length=0
+  await callTool('remote_job',{action:'list'},{...coord,TERN_ORCH_GENERATION:'9'})
+  expect(requests.map(({method,path})=>[method,path])).toEqual([['POST','/api/remote/remote_job']])
+  expect(requests[0].headers.get('x-tern-generation')).toBe('9')
+  requests.length=0
+  stale=true
+  await expect(callTool('remote_exec',{host:'win',argv:['x'],cwd:'/tmp'},coord)).rejects.toThrow('stale coordinator attachment')
+  expect(requests.map(({method,path})=>[method,path])).toEqual([['GET','/api/coordinators/current']])
+ },({path}:BrokerRequest)=>path==='/api/coordinators/current'?(stale?Response.json({error:'stale coordinator attachment'},{status:409}):{id:'c1',pane:'active',connection:'launch',generation:7}):{ok:true})
 })
 test('managed coordinator rejects a foreign pane before broker I/O and forwards only explicit generation',async()=>{
  await withBroker(async(env,requests)=>{
@@ -231,4 +284,124 @@ test('serveMcp reports tool failures as MCP isError results instead of JSON-RPC 
   await server.stop(true)
   rmSync(dir,{recursive:true,force:true})
  }
+})
+
+test('stdio MCP cancels in-flight remote calls before dispatch and while awaiting the broker',async()=>{
+ const lookupSeen=Promise.withResolvers<void>(),lookupAborted=Promise.withResolvers<void>(),releaseLookup=Promise.withResolvers<void>()
+ const dispatchSeen=Promise.withResolvers<void>(),dispatchAborted=Promise.withResolvers<void>(),releaseDispatch=Promise.withResolvers<void>()
+ const closeSeen=Promise.withResolvers<void>(),closeAborted=Promise.withResolvers<void>(),releaseClose=Promise.withResolvers<void>()
+ let lookups=0
+ await withBroker(async(env,requests)=>{
+  const cli=fileURLToPath(new URL('../src/cli.ts',import.meta.url))
+  const child=Bun.spawn({cmd:[process.execPath,cli,'mcp'],env:cleanEnv({TERN_ORCH_BROKER:env.TERN_ORCH_BROKER,TERN_PANE:'active',TERN_ORCH_CONNECTION:'launch'}),stdin:'pipe',stdout:'pipe',stderr:'pipe',timeout:5000})
+  const within=<T>(promise:Promise<T>,label:string)=>Promise.race([promise,child.exited.then(()=>{throw new Error(`MCP exited while waiting for ${label}`)})])
+  const replies=new Map<number,any>(),waiters=new Map<number,{promise:Promise<any>;resolve:(value:any)=>void}>()
+  const waitReply=(id:number)=>{
+   if(replies.has(id))return Promise.resolve(replies.get(id))
+   let waiter=waiters.get(id)
+   if(!waiter){const {promise,resolve}=Promise.withResolvers<any>();waiter={promise,resolve};waiters.set(id,waiter)}
+   return waiter.promise
+  }
+  let buf=''
+  const reader=(async()=>{
+   for await(const chunk of child.stdout.pipeThrough(new TextDecoderStream())){
+    buf+=chunk
+    let nl:number
+    while((nl=buf.indexOf('\n'))>=0){
+     const msg=JSON.parse(buf.slice(0,nl))
+     buf=buf.slice(nl+1)
+     if(typeof msg.id==='number'){
+      replies.set(msg.id,msg)
+      waiters.get(msg.id)?.resolve(msg)
+     }
+    }
+   }
+  })()
+  const rpc=(id:number,name:string,args:any)=>({jsonrpc:'2.0',id,method:'tools/call',params:{name,arguments:args}})
+  try{
+   child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:0,method:'initialize',params:{protocolVersion:'2025-11-25'}})+'\n')
+   const reply0=await within(waitReply(0),'initialize reply')
+   expect(reply0.result.serverInfo.name).toBe('tern-orchestration')
+   child.stdin.write(JSON.stringify(rpc(1,'remote_exec',{host:'one',argv:['x'],cwd:'/tmp'}))+'\n')
+   await within(lookupSeen.promise,'first generation lookup')
+   child.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/cancelled',params:{requestId:1}})+'\n')
+   await within(lookupAborted.promise,'first generation lookup abort')
+   releaseLookup.resolve()
+   child.stdin.write(JSON.stringify(rpc(2,'remote_exec',{host:'two',argv:['x'],cwd:'/tmp'}))+'\n')
+   await within(dispatchSeen.promise,'remote dispatch')
+   expect(requests.filter(r=>r.path==='/api/remote/remote_exec').map(r=>r.body.host)).toEqual(['two'])
+   child.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/cancelled',params:{requestId:2}})+'\n')
+   await within(dispatchAborted.promise,'remote dispatch abort')
+   releaseDispatch.resolve()
+   child.stdin.write(JSON.stringify(rpc(3,'remote_job',{action:'list'}))+'\n')
+   const reply3=await within(waitReply(3),'reply for request 3')
+   expect(reply3.result.isError).toBeUndefined()
+   expect([...replies.keys()]).toEqual([0,3])
+   expect(requests.filter(r=>r.path==='/api/remote/remote_exec').map(r=>r.body.host)).toEqual(['two'])
+   expect(requests.filter(r=>r.path==='/api/remote/remote_job')).toHaveLength(1)
+   child.stdin.write(JSON.stringify(rpc(4,'remote_exec',{host:'four',argv:['x'],cwd:'/tmp'}))+'\n')
+   await within(closeSeen.promise,'remote dispatch before stdin close')
+   child.stdin.end()
+   await closeAborted.promise
+   await child.exited
+   await reader.catch(()=>{})
+   expect([...replies.keys()]).toEqual([0,3])
+  }finally{
+   releaseLookup.resolve()
+   releaseDispatch.resolve()
+   releaseClose.resolve()
+   if(child.exitCode===null)child.kill()
+   await child.exited
+   await reader.catch(()=>{})
+  }
+ },async({path,signal,body})=>{
+  if(path==='/api/coordinators/current'){
+   lookups++
+   if(lookups===1){
+    lookupSeen.resolve()
+    if(signal.aborted)lookupAborted.resolve()
+    else signal.addEventListener('abort',()=>lookupAborted.resolve(),{once:true})
+    await releaseLookup.promise
+   }
+   return {id:'c1',pane:'active',connection:'launch',generation:7}
+  }
+  if(path==='/api/remote/remote_exec'){
+   if(body.host==='two'){
+    dispatchSeen.resolve()
+    if(signal.aborted)dispatchAborted.resolve()
+    else signal.addEventListener('abort',()=>dispatchAborted.resolve(),{once:true})
+    await releaseDispatch.promise
+   }else{
+    closeSeen.resolve()
+    if(signal.aborted)closeAborted.resolve()
+    else signal.addEventListener('abort',()=>closeAborted.resolve(),{once:true})
+    await releaseClose.promise
+   }
+   return {ok:true}
+  }
+  return {ok:true}
+ })
+})
+
+test('stdio MCP completes batched tool calls when stdin closes after complete lines',async()=>{
+ await withBroker(async env=>{
+  const cli=fileURLToPath(new URL('../src/cli.ts',import.meta.url))
+  const child=Bun.spawn({cmd:[process.execPath,cli,'mcp'],env:cleanEnv({TERN_ORCH_BROKER:env.TERN_ORCH_BROKER}),stdin:'pipe',stdout:'pipe',stderr:'pipe',timeout:5000})
+  const payloads=[
+   {jsonrpc:'2.0',id:0,method:'initialize',params:{protocolVersion:'2025-11-25'}},
+   {jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'remote_job',arguments:{action:'list'}}},
+   {jsonrpc:'2.0',id:2,method:'tools/call',params:{name:'remote_job',arguments:{action:'list'}}},
+  ]
+  child.stdin.write(payloads.map(payload=>JSON.stringify(payload)+'\n').join(''))
+  child.stdin.end()
+  try{
+   const text=await new Response(child.stdout).text()
+   const replies=text.trim().split('\n').map(line=>JSON.parse(line))
+   expect(replies.map(reply=>reply.id).sort((a,b)=>a-b)).toEqual([0,1,2])
+   expect(replies.every(reply=>!reply.error)).toBe(true)
+  }finally{
+   if(child.exitCode===null)child.kill()
+   await child.exited
+  }
+ },{ok:true})
 })

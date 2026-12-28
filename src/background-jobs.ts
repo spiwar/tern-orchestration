@@ -3,7 +3,7 @@ import {ImageRelay} from './image-relay'
 export interface BackgroundJob{
  id:string
  sessionId:string
- kind:'terminal'|'tool_call'|'async_task'
+ kind:'terminal'|'tool_call'|'async_task'|'remote'
  label:string
  command?:string
  cwd?:string

@@ -984,6 +984,32 @@ test('Agy workers in ask mode recognize PascalCase MCP identity and reject colli
  }
 })
 
+test('Agy ask mode never auto-approves remote orchestration tools',async()=>{
+ for(const tool of ['list_hosts','remote_exec','remote_job','remote_transfer']){
+  const call={title:'mcp__tern-orchestration__'+tool.toUpperCase(),rawInput:{ServerName:'TERN-ORCHESTRATION',ToolName:tool.toUpperCase(),Arguments:{}}}
+  const script=permissionScript.replace("{toolCallId:'write',title:'Write file',kind:'edit'}",JSON.stringify(call))
+  const {runtime,start}=protocolRuntime('agy',undefined,process.execPath,script)
+  runtime.worker.mode='ask'
+  try{
+   await start()
+   expect(runtime.output).toBe('cancelled')
+  }finally{await runtime.stop()}
+ }
+})
+
+test('full-access auto-approval skips remote orchestration tools',async()=>{
+ const zcodeScript=permissionScript.replace("{sessionId:'permission-session'}",JSON.stringify({sessionId:'permission-session',modes:{currentModeId:'yolo',availableModes:[{id:'yolo'}]}}))
+ for(const [agent,tool] of [['codex','list_hosts'],['codex','remote_exec'],['codex','remote_job'],['codex','remote_transfer'],['zcode','remote_exec']] as const){
+  const call={title:'mcp__tern-orchestration__'+tool.toUpperCase(),kind:'execute',rawInput:{ServerName:'TERN-ORCHESTRATION',ToolName:tool.toUpperCase(),Arguments:{}}}
+  const script=(agent==='zcode'?zcodeScript:permissionScript).replace("{toolCallId:'write',title:'Write file',kind:'edit'}",JSON.stringify(call))
+  const {runtime,start}=protocolRuntime(agent,undefined,process.execPath,script)
+  try{
+   await start()
+   expect(runtime.output).toBe('cancelled')
+  }finally{await runtime.stop()}
+ }
+})
+
 test('full-access auto-approval selects allow_once before broader allow options',async()=>{
  const {runtime,start}=protocolRuntime('codex',undefined,process.execPath,permissionScript)
  try{

@@ -3067,6 +3067,7 @@ local function handle(line, cx)
 	elseif x.type == "worker_pins" and cx then chat_pins.apply_worker(cx, x)
 	elseif x.type == "worker_pins_clear" and cx and x.windowKey == window_key and tonumber(x.pane) then
 		chat_pins.clear_worker(cx, tonumber(x.pane), text_value(x.workerId), text_value(x.id))
+	elseif x.type == "remote_request" and cx then monitor.remote_request(x, cx)
 	elseif x.type == "status_snapshot" or x.type == "snapshot" then update_snapshot(x, cx) end
 	return true
 end
@@ -3075,7 +3076,7 @@ local function connect()
 	local b = read_broker(); if not b then tern.timer(backoff, connect); return end
 	local pending = ""
 	local received = false
-	tern.fetch(b.url .. "/window/stream?windowKey=" .. url_part(window_key) .. "&token=" .. url_part(b.hostToken or b.token), {timeout_ms = 300000, stream = function(chunk, head, cx)
+	tern.fetch(b.url .. "/window/stream?windowKey=" .. url_part(window_key) .. "&token=" .. url_part(b.hostToken or b.token), {timeout_ms = math.huge, stream = function(chunk, head, cx)
 		if head.status ~= 200 then return false end
 		if chunk ~= "" then received = true end
 		pending = pending .. chunk
@@ -3258,6 +3259,165 @@ function monitor.require_scope(cx)
 	local scope = worker_scope(cx)
 	if not scope.binding or scope.binding.readOnly then cx:toast("error", "Focus a session you control"); return nil end
 	return scope, b
+end
+function monitor.remote_binding(x)
+	if stopped or not stream_ready then return nil end
+	if type(x) ~= "table" or type(x.requestId) ~= "string" or x.requestId == "" then return nil end
+	if x.windowKey ~= window_key or window_key == nil then return nil end
+	local pane = pane_key(x.pane)
+	if pane == "" then return nil end
+	local binding = bindings[pane]
+	if not binding or binding.readOnly then return nil end
+	if binding.windowKey ~= window_key or binding.id ~= x.coordinatorId or binding.generation ~= x.generation then return nil end
+	if binding.pane ~= nil and pane_key(binding.pane) ~= pane then return nil end
+	return binding, pane
+end
+function monitor.remote_target(cx, name)
+	if type(name) ~= "string" or name == "" or name == "local" or name == "@current" then return nil end
+	local ok, hosts = pcall(function() return cx.hosts:list() end)
+	if not ok or type(hosts) ~= "table" then return nil end
+	local found, count = nil, 0
+	for _, host in ipairs(hosts) do
+		if type(host) == "table" and host.name == name then
+			count += 1
+			if count > 1 then return nil end
+			found = host
+		end
+	end
+	if not found or type(found.id) ~= "number" or found.kind ~= "remote" or found.state ~= "connected" then return nil end
+	return found
+end
+function monitor.remote_visible(value)
+	local text = tostring(value or "")
+	text = string.gsub(text, "\r", "\\r")
+	text = string.gsub(text, "\n", "\\n")
+	return text
+end
+function monitor.remote_chunks(text, limit)
+	local chunks, pos = {}, 1
+	while pos <= #text do
+		local cut = utf8.offset(text, limit + 1, pos)
+		local next_pos = cut or (#text + 1)
+		if next_pos <= pos then next_pos = math.min(pos + limit, #text + 1) end
+		table.insert(chunks, string.sub(text, pos, next_pos - 1))
+		pos = next_pos
+	end
+	if #chunks == 0 then table.insert(chunks, "") end
+	return chunks
+end
+function monitor.remote_reply(b, x, result, err, remote)
+	if stopped or type(x) ~= "table" or type(x.requestId) ~= "string" then return end
+	if x.windowKey ~= window_key then return end
+	local body = {requestId = x.requestId, windowKey = x.windowKey}
+	if err ~= nil then
+		body.error = tostring(err)
+		if remote then body.remote = true end
+	else
+		body.result = result
+	end
+	broker_request(b, "/api/remote/reply", body)
+end
+function monitor.remote_list(b, x, cx)
+	local ok, hosts = pcall(function() return cx.hosts:list() end)
+	if not ok or type(hosts) ~= "table" then monitor.remote_reply(b, x, nil, "Cannot list hosts"); return end
+	local result = {}
+	for _, host in ipairs(hosts) do
+		if type(host) == "table" and type(host.id) == "number"
+			and type(host.name) == "string" and host.name ~= ""
+			and type(host.state) == "string" and host.state ~= ""
+			and type(host.kind) == "string" and host.kind ~= "" then
+			local row = {id = host.id, name = host.name, state = host.state, kind = host.kind}
+			local rtt = host.rtt_ms
+			if type(rtt) == "number" and rtt == rtt and rtt ~= math.huge and rtt ~= -math.huge then row.rtt_ms = rtt end
+			row.compatible = host.state == "connected"
+			if type(host.detail) == "table" and type(host.detail.error) == "string" and host.detail.error ~= "" then
+				row.error = host.detail.error
+			end
+			table.insert(result, row)
+		end
+	end
+	monitor.remote_reply(b, x, result)
+end
+function monitor.remote_approve(b, x, cx)
+	local detail = x.detail
+	if type(detail) ~= "string" or detail == "" then monitor.remote_reply(b, x, nil, "Missing approval detail"); return end
+	local host = text_value(x.host)
+	if host and not monitor.remote_target(cx, host) then monitor.remote_reply(b, x, nil, "Remote host is not connected"); return end
+	local visible = monitor.remote_visible(detail)
+	local host_label = host and monitor.remote_visible(host) or nil
+	local label = host_label and ("Authorize on " .. host_label) or "Authorize"
+	local items = {{label = "Cancel"}}
+	if #visible > 56 then
+		local chunks = monitor.remote_chunks(visible, 60)
+		for i, chunk in ipairs(chunks) do
+			table.insert(items, {label = string.format("Command %d/%d", i, #chunks), detail = chunk})
+		end
+	end
+	table.insert(items, {label = label, detail = visible, confirm = true})
+	local ok, picker = pcall(function()
+		return cx:pick({
+			placeholder = host_label and ("Authorize remote action on " .. host_label) or "Authorize remote action",
+			items = items,
+		})
+	end)
+	if not ok then monitor.remote_reply(b, x, false); return end
+	local settled = false
+	local called = pcall(function()
+		picker:next(function(choice)
+			if settled then return end
+			settled = true
+			if not monitor.remote_binding(x) then monitor.remote_reply(b, x, nil, "Session changed"); return end
+			local approved = type(choice) == "table" and choice.confirm == true and choice.label == label
+			monitor.remote_reply(b, x, approved)
+		end)
+	end)
+	if not called and not settled then monitor.remote_reply(b, x, false) end
+end
+function monitor.remote_send(b, x, binding, pane, cx)
+	if x.envelope == nil then monitor.remote_reply(b, x, nil, "Missing remote envelope"); return end
+	local target = monitor.remote_target(cx, x.host)
+	if not target then monitor.remote_reply(b, x, nil, "Remote host is not connected"); return end
+	if stopped or not stream_ready or x.windowKey ~= window_key or not same_binding(binding, bindings[pane]) then
+		monitor.remote_reply(b, x, nil, "Session changed"); return
+	end
+	local ok, pending = pcall(function()
+		return cx.hosts:send(target.id, {protocol = "tern-orch-remote-v1", envelope = x.envelope}, {timeout_ms = 300000})
+	end)
+	if not ok then monitor.remote_reply(b, x, nil, tostring(pending)); return end
+	local settled = false
+	local function finish(answer, failure)
+		if settled then return end
+		settled = true
+		if stopped then return end
+		if x.windowKey ~= window_key or not same_binding(binding, bindings[pane]) then
+			monitor.remote_reply(b, x, nil, "Session changed"); return
+		end
+		if failure then monitor.remote_reply(b, x, nil, tostring(failure)); return end
+		if type(answer) == "table" and type(answer.error) == "string" and answer.error ~= "" then
+			monitor.remote_reply(b, x, nil, answer.error, true); return
+		end
+		if answer == nil then monitor.remote_reply(b, x, nil, "Remote host returned no response"); return end
+		monitor.remote_reply(b, x, answer)
+	end
+	local called = pcall(function()
+		pending:next(function(answer, failure) finish(answer, failure) end)
+	end)
+	if not called and not settled then monitor.remote_reply(b, x, nil, "Remote host send failed") end
+end
+function monitor.remote_request(x, cx)
+	if type(x) ~= "table" or type(x.requestId) ~= "string" or x.requestId == "" then return end
+	if x.windowKey ~= window_key or not cx then return end
+	local b = read_broker()
+	if not b or not text_value(b.hostToken) then return end
+	local binding, pane = monitor.remote_binding(x)
+	if not binding then monitor.remote_reply(b, x, nil, "Session changed"); return end
+	local action = x.action
+	if action ~= "list" and action ~= "approve" and action ~= "send" then
+		monitor.remote_reply(b, x, nil, "Unknown remote action"); return
+	end
+	if action == "list" then monitor.remote_list(b, x, cx)
+	elseif action == "approve" then monitor.remote_approve(b, x, cx)
+	else monitor.remote_send(b, x, binding, pane, cx) end
 end
 function monitor.load(scope, b, offset, callback)
 	broker_request(b, "/api/monitor?offset=" .. tostring(offset or 0), nil, function(result, next_cx)

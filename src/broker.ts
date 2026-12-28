@@ -36,6 +36,9 @@ import {isToolDetailObject,OmpToolDetails,validOmpToolDetailId} from './omp-tool
 import {Monitor} from './monitor'
 import {sanitizeEvidence} from './monitor-evidence'
 import type {Action,Evidence} from './monitor-types'
+import {RemoteController} from './remote-controller'
+import {RemoteReceiver} from './remote-receiver'
+import {RemoteWire} from './remote-wire'
 const ompToolNames=new Set(toolsFor('coordinator').map(t=>t.name))
 const monitorHostActions:Record<Action['action'],boolean>={configure:true,pause:true,resume:true,disable:true,review:true,dismiss:true,send:true,override:true,interrupt:true}
 const monitorCoordinatorActions:Record<Action['action'],boolean>={configure:false,pause:true,resume:true,disable:false,review:true,dismiss:true,send:true,override:true,interrupt:true}
@@ -216,6 +219,7 @@ export class Broker implements RuntimeHooks{
  readonly sessions:SessionRouter
  runtimes=new Map<string,RuntimeLike>();questions=new Map<string,{resolve:(x:string)=>void;accept?:(x:string)=>boolean;plan?:ReturnType<typeof planPermission>}>()
  traySubs=new Map<string,Set<(x:any)=>void>>();winSubs=new Map<string,Set<(x:any)=>void>>()
+ private hostWinSubs=new Map<string,Set<(x:any)=>void>>()
  ompSubs=new Map<string,Set<(x:any)=>void>>()
  reported=new Set<string>();timers=new Set<ReturnType<typeof setTimeout>>();closed=false
  readonly paneModes=new Map<string,NormalizedPermissionMode>()
@@ -248,6 +252,9 @@ export class Broker implements RuntimeHooks{
  private monitorHandle?:Monitor
  private storeHandle?:Store
  private coordinatorHandle?:Coordinators
+ private remoteWire?:RemoteWire
+ private remoteController?:RemoteController
+ private remoteReceiver?:RemoteReceiver
  private lockHeld=false
  private stopping?:Promise<void>
  private dispatchTokens=new Map<string,string>()
@@ -299,6 +306,9 @@ export class Broker implements RuntimeHooks{
   catch(error){server.stop(true);throw error}
   this.lockHeld=true;this.server=server;this.url=url
   this.storeHandle??=new Store(join(this.opts.dataDir,'orch.sqlite'))
+  this.remoteWire=new RemoteWire(this)
+  this.remoteController=new RemoteController(this,this.remoteWire)
+  this.remoteReceiver=new RemoteReceiver(this)
   this.pruneWorkerHistory()
   writeJsonAtomic(join(this.opts.dataDir,'broker.json'),{url,token:this.token,hostToken:this.hostToken,pid:process.pid,epoch:this.epoch,mcpHttp:this.mcpHttp})
   const recovered=this.store.recoverWorkers()
@@ -332,6 +342,10 @@ export class Broker implements RuntimeHooks{
   this.closed=true;this.sessions.close();this.shutdown.abort()
   try{this.monitorHandle?.close()}catch{}
   this.monitorHandle=undefined
+  try{this.remoteController?.close()}catch{}
+  try{this.remoteWire?.close()}catch{}
+  try{await this.remoteReceiver?.close()}catch{}
+  this.remoteController=undefined;this.remoteWire=undefined;this.remoteReceiver=undefined
   this.nativeAgents.clear()
   this.workerPinCache.clear()
   this.ompToolDetails.clear()
@@ -423,6 +437,32 @@ export class Broker implements RuntimeHooks{
    return json(sendPeerMessage(this,await body(req),binding))
   }
   if(p==='/health'&&req.method==='GET')return json({ok:!this.closed,pid:process.pid,epoch:this.epoch,mcpHttp:this.mcpHttp,...this.store.activity()})
+  const remoteTool=p.match(/^\/api\/remote\/(list_hosts|remote_exec|remote_job|remote_transfer)$/)
+  if(remoteTool){
+   if(req.method!=='POST')throw new RequestError('Method not allowed',405)
+   if(caller.role!=='coordinator')throw new RequestError('coordinator required',403)
+   server?.timeout(req,0)
+   const binding=this.remoteBinding(req),controller=this.remoteController
+   if(!controller)throw new RequestError('remote unavailable',503)
+   try{return json(await controller.tool(binding,remoteTool[1],await body(req),req.signal))}
+   catch(error){throw this.remoteError(error)}
+  }
+  if(p==='/api/remote/reply'||p==='/api/remote/inbound'){
+   if(req.method!=='POST')throw new RequestError('Method not allowed',405)
+   if(caller.role!=='host')throw new RequestError('host token required',403)
+   this.requireWindow(req)
+   if(p==='/api/remote/reply'){
+    const wire=this.remoteWire
+    if(!wire)throw new RequestError('remote unavailable',503)
+    try{wire.reply(await body(req));return json({ok:true})}
+    catch(error){throw this.remoteError(error)}
+   }
+   const receiver=this.remoteReceiver
+   if(!receiver)throw new RequestError('remote unavailable',503)
+   server?.timeout(req,0)
+   try{return json(await receiver.receive(await body(req)))}
+   catch(error){throw this.remoteError(error)}
+  }
   if(p==='/api/monitor'||p==='/api/monitor/current'||p==='/api/monitor/action'||p==='/api/monitor/event'||p==='/api/monitor/status')return await this.monitorRoute(req,u,caller)
   if(p==='/api/broker/shutdown'&&req.method==='POST'){
    if(caller.role!=='host')throw new RequestError('broker shutdown requires the host token',403)
@@ -786,7 +826,7 @@ export class Broker implements RuntimeHooks{
    this.requireWindow(req)
    server?.timeout(req,0)
    const windowKey=u.searchParams.get('windowKey')??''
-   return this.stream(this.winSubs,windowKey,()=>({type:'snapshot',...widgetSnapshot(this),wakes:this.windowWakes(windowKey),workerPins:this.windowWorkerPins(windowKey),workerAnnotations:this.windowWorkerAnnotations(windowKey)}))
+   return this.stream(this.winSubs,windowKey,()=>({type:'snapshot',...widgetSnapshot(this),wakes:this.windowWakes(windowKey),workerPins:this.windowWorkerPins(windowKey),workerAnnotations:this.windowWorkerAnnotations(windowKey)}),undefined,undefined,caller.role==='host'?undefined:x=>x.type!=='remote_request',caller.role==='host')
   }
   if(p==='/window/event'&&req.method==='POST'){
    const x=await body(req)
@@ -862,6 +902,23 @@ export class Broker implements RuntimeHooks{
    return json(this.monitor.event(binding,evidence))
   }
   throw new RequestError('not found',404)
+ }
+ private remoteBinding(req:Request){
+  const pane=req.headers.get('x-tern-pane'),connection=req.headers.get('x-tern-connection'),generation=req.headers.get('x-tern-generation')
+  if(!pane||!connection||!generation)throw new RequestError('coordinator binding headers are required',400)
+  if(!/^\d+$/.test(generation))throw new RequestError('invalid coordinator generation',400)
+  const binding=this.sessions.current(req,true)
+  if(!binding)throw new RequestError('coordinator attachment is required',400)
+  if(binding.generation!==Number(generation))throw new RequestError('stale coordinator attachment',409)
+  if(!binding.sessionId)throw new RequestError('coordinator session required',403)
+  return binding
+ }
+ private remoteError(error:unknown){
+  if(error instanceof RequestError)return error
+  const message=error instanceof Error?error.message:String(error)
+  const status=error&&typeof error==='object'&&'status'in error&&typeof error.status==='number'?error.status:
+   /\b(stale|expired|changed)\b/i.test(message)?409:/read.only|foreign|scope|belong|does not match|forbidden|denied|not allowed|permission/i.test(message)?403:400
+  return new RequestError(message,status)
  }
  private monitorBinding(req:Request,write:boolean){
   const pane=req.headers.get('x-tern-pane'),connection=req.headers.get('x-tern-connection'),generation=req.headers.get('x-tern-generation')
@@ -1559,7 +1616,7 @@ export class Broker implements RuntimeHooks{
     if(current?.readOnly&&x.widget.kind==='html')return {...x,widget:{...x.widget,url:`${this.url}/artifacts/${x.widget.id}`}}
     return x
    }
-   if(x.type==='snapshot'||x.type==='update')return {...x,workers:this.traySnapshot(pane,current?.id),binding:current}
+   if(x.type==='snapshot'||x.type==='update')return {...x,workers:this.traySnapshot(pane,current?.id),binding:current,remoteJobs:current&&current.sessionId&&!current.readOnly?this.remoteController?.jobs(current.id)??[]:[]}
    if(x.type==='worker_dirty'||x.type==='inspect_worker'){
     const worker=this.store.worker(x.workerId)
     if(!worker||worker.coordinatorId!==current?.id||(!current&&worker.pane!==pane))return
@@ -1581,7 +1638,13 @@ export class Broker implements RuntimeHooks{
    }
   })
  }
- stream(map:Map<string,Set<(x:any)=>void>>,key:string,initial:()=>any,project?:(x:any)=>any,dispose?:()=>void){
+ sendWindowRemote(windowKey:string,event:any){
+  const subs=this.hostWinSubs.get(windowKey),send=subs?.size?[...subs].at(-1):undefined
+  if(!send)return false
+  send(event)
+  return true
+ }
+ stream(map:Map<string,Set<(x:any)=>void>>,key:string,initial:()=>any,project?:(x:any)=>any,dispose?:()=>void,accept?:(x:any)=>boolean,hostOnly=false){
   let closed=false,ping:ReturnType<typeof setInterval>|undefined,send:(x:any)=>void=()=>{}
   const subs=map.get(key)??new Set();map.set(key,subs)
   const encoder=new TextEncoder()
@@ -1590,6 +1653,11 @@ export class Broker implements RuntimeHooks{
    if(closed)return
    closed=true;clearInterval(ping);subs.delete(send)
    if(!subs.size)map.delete(key)
+   if(hostOnly){
+    const hosts=this.hostWinSubs.get(key)
+    hosts?.delete(send)
+    if(hosts&&!hosts.size)this.hostWinSubs.delete(key)
+   }
    dispose?.()
   }
   const rs=new ReadableStream({
@@ -1597,6 +1665,7 @@ export class Broker implements RuntimeHooks{
     send=x=>{
      if(closed)return
      if(this.closed){close();c.close();return}
+     if(accept&&!accept(x))return
      const event=project?project(x):x
      if(event===null){close();c.close();return}
      if(event===undefined)return
@@ -1607,6 +1676,10 @@ export class Broker implements RuntimeHooks{
      c.enqueue(encoder.encode(JSON.stringify(event)+'\n'))
     }
     subs.add(send)
+    if(hostOnly){
+     const hosts=this.hostWinSubs.get(key)??new Set()
+     hosts.add(send);this.hostWinSubs.set(key,hosts)
+    }
     send(initial())
     if(!closed){ping=setInterval(()=>send({type:'ping'}),10000);ping.unref()}
    },

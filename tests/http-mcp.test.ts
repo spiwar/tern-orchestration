@@ -200,9 +200,9 @@ test('worker and coordinator MCP tools are scoped to the authenticated role and 
   expect(await send(rpc('ping'))).toEqual({})
   const tools=(await send(rpc('tools/list'))).tools.map((tool:any)=>tool.name)
   if(headers===coord){
-   expect(tools).toHaveLength(11)
    expect(tools).not.toContain('answer_worker')
    expect(tools).toContain('list_agents')
+   expect(tools.slice(-4)).toEqual(['list_hosts','remote_exec','remote_job','remote_transfer'])
    expect(data(await send(call('list_agents')))).toHaveProperty('workers')
    expect((await send(call('report_done'))).isError).toBe(true)
    expect(data(await send(call('render_widget',{kind:'doc',title:'Shared',spec:{text:'Hello'}})))).toMatchObject({ok:true,kind:'doc',title:'Shared'})
@@ -210,6 +210,7 @@ test('worker and coordinator MCP tools are scoped to the authenticated role and 
    expect(tools).toEqual(['report_done','ask_coordinator','report_progress','render_widget','annotate_chat'])
    expect((await send(call('delegate_task',{task:'Forbidden'}))).isError).toBe(true)
    expect((await send(call('list_agents'))).isError).toBe(true)
+   expect((await send(call('remote_exec',{host:'win',argv:['x'],cwd:'/tmp'}))).isError).toBe(true)
   }
  }
  const send=client(url,worker)
@@ -298,7 +299,7 @@ test.each(['legacy','stale'])('tab relay serves MCP via REST for a %s broker adv
   expect(ack.status).toBe(202)
   expect(await ack.text()).toBe('')
   expect(await send(rpc('ping'))).toEqual({})
-  expect((await send(rpc('tools/list'))).tools).toHaveLength(11)
+  expect((await send(rpc('tools/list'))).tools.map((tool:any)=>tool.name).slice(-4)).toEqual(['list_hosts','remote_exec','remote_job','remote_transfer'])
   const bad=await post(url,auth,'{')
   expect(bad.status).toBe(400)
   expect(await bad.json()).toMatchObject({error:{code:-32700}})

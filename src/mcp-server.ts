@@ -12,7 +12,8 @@ export interface McpEnv{
 }
 export const mcpProtocolVersions:readonly string[]=['2025-11-25','2025-06-18','2025-03-26','2024-11-05']
 const workerTools=['report_done','ask_coordinator','report_progress','render_widget','annotate_chat']
-const coordTools=['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','stop_worker','handoff_session','read_handoff','render_widget','message_session','annotate_chat']
+const remoteTools=['list_hosts','remote_exec','remote_job','remote_transfer']
+const coordTools=['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','stop_worker','handoff_session','read_handoff','render_widget','message_session','annotate_chat',...remoteTools]
 export function roleFor(env:McpEnv=process.env){return env.TERN_ORCH_WORKER_ID?'worker':'coordinator'}
 function obj(properties:any={},required:string[]=[]){return{type:'object',properties,required,additionalProperties:false}}
 const str=(description:string,extra:any={})=>({type:'string',description,...extra})
@@ -55,6 +56,7 @@ const workerRenderWidget=obj({
 },['kind','title'])
 const coordAnnotateChat=obj({action:{type:'string',enum:['add','clear'],default:'add'},pins,...pinFields})
 const workerAnnotateChat=obj({action:{type:'string',enum:['add','clear'],default:'add'},pins,...pinFields,target:{type:'string',enum:['self','coordinator'],default:'self',description:'Where to place pins: "self" pins your worker card (default); "coordinator" sends review pins to the coordinator chat.'}})
+const remoteEndpoint=obj({host:str('Host alias: "local" for this controller or a configured remote host name',{minLength:1}),path:str('Absolute path on the endpoint host',{minLength:1})},['host','path'])
 export const schemas:Record<string,any>={
  annotate_chat:coordAnnotateChat,
  render_widget:coordRenderWidget,
@@ -75,6 +77,10 @@ export const schemas:Record<string,any>={
   reply_to:str('Optional peer message ID (msg_...) you are replying to'),
   client_request_id:str('Optional idempotency key for safe retries'),
  },['message']),
+ list_hosts:obj({details:bool('Include system info for each host'),toolchains:{type:'array',items:{type:'string'},description:'Optional toolchain names to probe on hosts with details'}}),
+ remote_exec:obj({host:str('Configured remote host name',{minLength:1}),argv:{type:'array',items:{type:'string'},minItems:1,description:'Command and arguments to execute without a shell'},cwd:str('Absolute working directory on the host',{minLength:1}),timeout_ms:{type:'integer',minimum:1,description:'Optional process timeout in milliseconds'},background:{type:'boolean',default:false,description:'Return immediately with a job id instead of waiting for completion'},client_request_id:str('Idempotency key for safe retries')},['host','argv','cwd']),
+ remote_job:obj({action:{type:'string',enum:['list','status','output','cancel'],description:'Operation to perform'},job_id:str('Remote job id (rj_...) for status, output, or cancel'),offset:{type:'integer',minimum:0,description:'Output offset for the output action'},stream:{type:'string',enum:['stdout','stderr'],description:'Output stream for the output action'}},['action']),
+ remote_transfer:obj({source:remoteEndpoint,destination:remoteEndpoint,strategy:{type:'string',enum:['file','existing','revision','snapshot'],default:'file',description:'Transfer strategy'},revision:str('Commit or revision for existing and revision strategies'),untracked:{type:'array',items:{type:'string'},description:'Selected untracked files to include in a snapshot'},overwrite:{type:'boolean',default:false,description:'Allow overwriting an existing file destination'}},['source','destination']),
 }
 const workerDescriptions:Record<string,string>={
  render_widget:'Render a native Tern widget inline in your worker card for the coordinator and user to inspect. Same eight kinds (chart, table, stats, doc, media, carousel, view) or self-contained HTML. Worker widgets always render inline in your worker view regardless of requested placement. Prefer standalone iframe lines for existing pages, Markdown images or fenced SVG for static visuals.',
@@ -91,6 +97,10 @@ const descriptions:Record<string,string>={
  handoff_session:'Hand off this session to another Tern agent/model in a new tab (or split) with a budgeted transcript, full saved transcript file, live git state, and optional transfer of active workers.',
  read_handoff:'Read pages of a saved full handoff transcript by handoff_id.',
  message_session:'Send an asynchronous message or reply to another live Tern orchestrator session (listed in list_agents sessions). Delivers when the target tab is idle; replies wake this chat automatically.',
+ list_hosts:'List configured remote hosts and connected Tern peers. Set details to include system info and toolchains to probe specific toolchains.',
+ remote_exec:'Run a command on a remote host without a shell. Provide argv, an absolute cwd, and optionally timeout_ms, background, or client_request_id for idempotency. Waits for a foreground job to finish or become unknown.',
+ remote_job:'Inspect or control remote jobs: list, status, output (paged by offset and stream), or cancel.',
+ remote_transfer:'Transfer a file or local Git revision/snapshot between the controller ("local") and one configured remote host. Defaults to a single file transfer with digest verification.',
 }
 export function toolsFor(role:string){
  const worker=role==='worker'
@@ -123,7 +133,7 @@ async function api(env:McpEnv,path:string,body:any={},method='POST',signal?:Abor
  }
  return r.json()
 }
-export async function callTool(name:string,args:any,env:McpEnv=process.env){
+export async function callTool(name:string,args:any,env:McpEnv=process.env,signal?:AbortSignal){
  const role=roleFor(env),allowed=role==='worker'?workerTools:coordTools;if(!allowed.includes(name))throw new Error(`tool ${name} is not available in ${role} role`)
  if(role==='worker'){
   const worker_id=env.TERN_ORCH_WORKER_ID,dispatch_id=args.dispatch_id??env.mcpBroker?.activeDispatchId
@@ -175,6 +185,23 @@ export async function callTool(name:string,args:any,env:McpEnv=process.env){
  }
  if(name==='message_session')return api(env,'/api/sessions/message',args)
  if(name==='annotate_chat')return api(env,'/api/annotations',args)
+ if(remoteTools.includes(name)){
+  try{
+   if(signal?.aborted)throw new Error('request cancelled')
+   let remoteEnv=env
+   if(env.TERN_ORCH_CONNECTION&&env.TERN_ORCH_GENERATION===undefined){
+    const binding=await api(env,'/api/coordinators/current',{},'GET',signal)
+    if(signal?.aborted)throw new Error('request cancelled')
+    if(!Number.isSafeInteger(binding?.generation))throw new Error('coordinator attachment not found')
+    remoteEnv={...env,TERN_ORCH_GENERATION:String(binding.generation)}
+   }
+   if(signal?.aborted)throw new Error('request cancelled')
+   return await api(remoteEnv,`/api/remote/${name}`,args,'POST',signal)
+  }catch(error){
+   if(signal?.aborted)throw new Error('request cancelled')
+   throw error
+  }
+ }
 }
 function result(x:any,compact=false){return{content:[{type:'text',text:typeof x==='string'?x:JSON.stringify(x,null,compact?0:2)}]}}
 export function mcpError(code:number,message:string,id:string|number|null=null){
@@ -203,7 +230,7 @@ export async function handleMcpHttp(payload:string,env:McpEnv){
  const replies=(await Promise.all(messages.map(message=>handleMcpMessage(message,env)))).filter(Boolean)
  return replies.length?Response.json(Array.isArray(input)?replies:replies[0]):new Response(null,{status:202})
 }
-export async function handleMcpMessage(m:any,env:McpEnv=process.env){
+export async function handleMcpMessage(m:any,env:McpEnv=process.env,signal?:AbortSignal){
  if(m?.method===undefined&&(m?.result!==undefined||m?.error!==undefined))return
  if(typeof m?.method!=='string'||(m.jsonrpc!==undefined&&m.jsonrpc!=='2.0'))return mcpError(-32600,'Invalid Request')
  if(m.id===undefined)return
@@ -219,7 +246,7 @@ export async function handleMcpMessage(m:any,env:McpEnv=process.env){
   else if(m.method==='tools/call'){
    const {name,arguments:args}=m.params??{}
    try{
-    res=result(await callTool(name,args??{},env),name==='read_worker'||name==='list_agents'||name==='read_handoff')
+    res=result(await callTool(name,args??{},env,signal),name==='read_worker'||name==='list_agents'||name==='read_handoff')
    }catch(e){
     res={content:[{type:'text',text:e instanceof Error?e.message:String(e)}],isError:true}
    }
@@ -229,21 +256,59 @@ export async function handleMcpMessage(m:any,env:McpEnv=process.env){
  }catch(e){return mcpError(-32000,e instanceof Error?e.message:String(e),m.id)}
 }
 export async function serveMcp(env:McpEnv=process.env){
+ type Pending={controller:AbortController;abortOnClose:boolean;cancelled:boolean}
+ const inFlight=new Map<string|number,Pending>()
+ let established=false,ending=false
  async function respond(m:any){
-  const reply=await handleMcpMessage(m,env)
-  if(reply)process.stdout.write(JSON.stringify(reply)+'\n')
+  const id=m?.id
+  const cancellable=m?.method==='tools/call'&&remoteTools.includes(m.params?.name)&&id!==undefined&&id!==null
+  const entry:Pending|undefined=cancellable?{controller:new AbortController(),abortOnClose:established&&!ending,cancelled:false}:undefined
+  if(entry)inFlight.set(id,entry)
+  try{
+   const reply=await handleMcpMessage(m,env,entry?.controller.signal)
+   if(entry?.cancelled)return
+   if(reply){
+    process.stdout.write(JSON.stringify(reply)+'\n')
+    if(m.method==='initialize'&&!('error' in reply))established=true
+   }
+  }finally{
+   if(entry&&inFlight.get(id)===entry)inFlight.delete(id)
+  }
+ }
+ function handleLine(line:string){
+  line=line.trim()
+  if(!line)return
+  let m:any
+  try{m=JSON.parse(line)}catch{return}
+  if(m?.method==='notifications/cancelled'){
+   const id=m.params?.requestId
+   const entry=id===undefined||id===null?undefined:inFlight.get(id)
+   if(entry){
+    entry.cancelled=true
+    entry.controller.abort(new Error('request cancelled'))
+   }
+   return
+  }
+  void respond(m)
  }
  let buf=''
  process.stdin.on('data',d=>{
   buf+=d.toString()
   let i
   while((i=buf.indexOf('\n'))>=0){
-   const line=buf.slice(0,i).trim()
+   const line=buf.slice(0,i)
    buf=buf.slice(i+1)
-   if(!line)continue
-   let m:any
-   try{m=JSON.parse(line)}catch{continue}
-   void respond(m)
+   handleLine(line)
+  }
+ })
+ process.stdin.on('end',()=>{
+  ending=true
+  const line=buf;buf=''
+  if(line)handleLine(line)
+  for(const entry of inFlight.values()){
+   if(!entry.abortOnClose)continue
+   entry.cancelled=true
+   entry.controller.abort(new Error('request cancelled'))
   }
  })
 }

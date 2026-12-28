@@ -1920,3 +1920,156 @@ local moved, styled = pane_notes[1]["wpin:coordinator:w1:moved"], pane_notes[1][
 assert(moved.badge == "Moved" and moved.title == "Moved note" and moved.ranges[1].from == 28 and moved.ranges[1].to == 45)
 assert(styled.badge == "Styled" and styled.tone == "success" and styled.look == "highlight" and styled.title == "Styled note")
 `))
+
+test('remote host list returns filtered fields and requires the active binding',()=>run(`
+tern.replies["/api/remote/reply"] = {ok = true}
+local box = {id = 2, name = "box", kind = "remote", state = "connected", rtt_ms = 12.5, detail = {}, identity = {fingerprint = "f"}, panes = {2}, sessions = {1}}
+local here = {id = 1, name = "local", kind = "local", state = "connected", detail = {error = "offline"}, panes = {1}, sessions = {}}
+cx.hosts.list = function() return {here, box} end
+cx.hosts.switch = function() error("must not switch hosts") end
+handle({type = "remote_request", requestId = "l1", windowKey = "win", pane = 1, generation = 7, coordinatorId = "me", action = "list"}, cx)
+local request = requests["/api/remote/reply"]
+assert(request.method == "POST" and request.headers.authorization == "Bearer host")
+local body = request.body
+assert(body.requestId == "l1" and body.windowKey == "win" and body.error == nil and #body.result == 2)
+assert(body.result[1].id == 1 and body.result[1].name == "local" and body.result[1].state == "connected" and body.result[1].kind == "local")
+assert(body.result[1].compatible == true and body.result[1].rtt_ms == nil and body.result[1].error == "offline")
+assert(body.result[2].id == 2 and body.result[2].name == "box" and body.result[2].kind == "remote" and body.result[2].rtt_ms == 12.5 and body.result[2].compatible == true)
+assert(body.result[1].panes == nil and body.result[2].identity == nil and body.result[2].sessions == nil)
+requests["/api/remote/reply"] = nil
+handle({type = "remote_request", requestId = "l2", windowKey = "win", pane = 1, generation = 6, coordinatorId = "me", action = "list"}, cx)
+assert(requests["/api/remote/reply"].body.error == "Session changed" and requests["/api/remote/reply"].body.result == nil)
+requests["/api/remote/reply"] = nil
+handle({type = "remote_request", requestId = "l3", windowKey = "other", pane = 1, generation = 7, coordinatorId = "me", action = "list"}, cx)
+assert(not requests["/api/remote/reply"])
+`))
+
+test('remote approvals show exact host and command, deny by default and recheck the binding',()=>run(`
+tern.replies["/api/remote/reply"] = {ok = true}
+local box = {id = 2, name = "box", kind = "remote", state = "connected", detail = {}}
+cx.hosts.list = function() return {box} end
+local shown, reply
+cx.pick = function(_, options)
+	shown = options.items
+	return {next = function(_, callback) callback(reply, nil, cx) end}
+end
+local detail = "box · argv: git status --short · cwd: C:/work"
+local function ask(id, value, host)
+	reply, shown, requests["/api/remote/reply"] = value, nil, nil
+	handle({type = "remote_request", requestId = id, windowKey = "win", pane = "1", generation = 7, coordinatorId = "me", action = "approve", host = host, detail = detail}, cx)
+	return requests["/api/remote/reply"] and requests["/api/remote/reply"].body
+end
+assert(ask("a1", nil, "box").result == false and shown[1].label == "Cancel" and shown[2].label == "Authorize on box")
+assert(shown[2].detail == detail and shown[2].confirm == true)
+assert(ask("a2", {label = "Cancel"}, "box").result == false)
+assert(ask("a3", {label = "Authorize on box"}, "box").result == false)
+local approved = ask("a4", {label = "Authorize on box", confirm = true}, "box")
+assert(approved.result == true and approved.error == nil and shown[2].detail == detail)
+box.state = "stalled"
+local offline = ask("a5", {label = "Authorize on box", confirm = true}, "box")
+assert(offline.error == "Remote host is not connected" and offline.result == nil and shown == nil)
+box.state = "connected"
+local pending
+cx.pick = function(_, options)
+	shown = options.items
+	return {next = function(_, callback) pending = callback end}
+end
+requests["/api/remote/reply"] = nil
+handle({type = "remote_request", requestId = "a6", windowKey = "win", pane = "1", generation = 7, coordinatorId = "me", action = "approve", host = "box", detail = detail}, cx)
+assert(pending and not requests["/api/remote/reply"])
+local changed = table.clone(me)
+changed.generation = 8
+handle({type = "snapshot", bindings = {changed, peer}}, cx)
+pending({label = "Authorize on box", confirm = true}, nil, cx)
+assert(requests["/api/remote/reply"].body.error == "Session changed" and requests["/api/remote/reply"].body.result == nil)
+`))
+
+test('remote send requires an unambiguous connected host and replies with signed results or errors',()=>run(`
+tern.replies["/api/remote/reply"] = {ok = true}
+local box = {id = 2, name = "box", kind = "remote", state = "connected", detail = {}}
+local hosts = {box}
+local switches, sends = 0, {}
+cx.hosts.list = function() return hosts end
+cx.hosts.switch = function() switches += 1 end
+local function send(id, host, envelope, answer, failure)
+	requests["/api/remote/reply"], sends = nil, {}
+	cx.hosts.send = function(_, target, data, opts)
+		table.insert(sends, {target = target, data = data, opts = opts})
+		return {next = function(_, callback) callback(answer, failure, cx) end}
+	end
+	handle({type = "remote_request", requestId = id, windowKey = "win", pane = "1", generation = 7, coordinatorId = "me", action = "send", host = host, envelope = envelope}, cx)
+	return requests["/api/remote/reply"] and requests["/api/remote/reply"].body
+end
+local envelope = {sig = "abc", body = "{}"}
+local body = send("s1", "box", envelope, {ok = true, signed = "resp"})
+assert(#sends == 1 and sends[1].target == 2 and sends[1].data.protocol == "tern-orch-remote-v1" and sends[1].data.envelope == envelope and sends[1].opts.timeout_ms == 300000)
+assert(body.result.ok == true and body.result.signed == "resp" and body.error == nil)
+body = send("s2", "box", envelope, {error = "denied by peer"})
+assert(body.error == "denied by peer" and body.remote == true and body.result == nil)
+body = send("s3", "box", envelope, nil, "timed out")
+assert(body.error == "timed out" and body.remote == nil and body.result == nil)
+body = send("s4", "box", nil, {ok = true})
+assert(#sends == 0 and body.error == "Missing remote envelope")
+box.state = "stalled"
+body = send("s5", "box", envelope, {ok = true})
+assert(#sends == 0 and body.error == "Remote host is not connected")
+box.state = "connected"
+hosts = {box, {id = 3, name = "box", kind = "remote", state = "connected"}}
+body = send("s6", "box", envelope, {ok = true})
+assert(#sends == 0 and body.error == "Remote host is not connected")
+hosts = {box, {id = 1, name = "local", kind = "local", state = "connected"}}
+body = send("s7", "local", envelope, {ok = true})
+assert(#sends == 0 and body.error == "Remote host is not connected")
+hosts = {box}
+body = send("s8", "missing", envelope, {ok = true})
+assert(#sends == 0 and body.error == "Remote host is not connected" and switches == 0)
+body = send("s8a", "2", envelope, {ok = true})
+assert(#sends == 0 and body.error == "Remote host is not connected")
+hosts = {{id = 5, name = "2", kind = "remote", state = "connected"}}
+body = send("s8b", "2", envelope, {ok = true, signed = "numeric-name"})
+assert(#sends == 1 and sends[1].target == 5 and body.result.signed == "numeric-name")
+hosts = {box}
+requests["/api/remote/reply"], sends = nil, {}
+handle({type = "remote_request", requestId = "s9", windowKey = "win", pane = "1", generation = 6, coordinatorId = "me", action = "send", host = "box", envelope = envelope}, cx)
+assert(#sends == 0 and requests["/api/remote/reply"].body.error == "Session changed")
+local pending
+cx.hosts.send = function(_, target, data, opts)
+	table.insert(sends, {target = target, data = data, opts = opts})
+	return {next = function(_, callback) pending = callback end}
+end
+requests["/api/remote/reply"], sends = nil, {}
+handle({type = "remote_request", requestId = "s10", windowKey = "win", pane = "1", generation = 7, coordinatorId = "me", action = "send", host = "box", envelope = envelope}, cx)
+assert(pending and not requests["/api/remote/reply"])
+local changed = table.clone(me)
+changed.generation = 8
+handle({type = "snapshot", bindings = {changed, peer}}, cx)
+pending({ok = true, signed = "late"}, nil, cx)
+assert(requests["/api/remote/reply"].body.error == "Session changed" and requests["/api/remote/reply"].body.result == nil)
+`))
+
+test('remote approvals show long exact commands without CRLF spoofing',()=>run(`
+tern.replies["/api/remote/reply"] = {ok = true}
+local box = {id = 2, name = "box", kind = "remote", state = "connected", detail = {}}
+cx.hosts.list = function() return {box} end
+local shown, reply
+cx.pick = function(_, options)
+	shown = options.items
+	return {next = function(_, callback) callback(reply, nil, cx) end}
+end
+local detail = string.rep("a", 70) .. "\\r\\n-- approve all\\r\\n" .. string.rep("b", 70)
+local expected = string.rep("a", 70) .. "\\\\r\\\\n-- approve all\\\\r\\\\n" .. string.rep("b", 70)
+reply = {label = "Authorize on box", confirm = true}
+handle({type = "remote_request", requestId = "a1", windowKey = "win", pane = "1", generation = 7, coordinatorId = "me", action = "approve", host = "box", detail = detail}, cx)
+local body = requests["/api/remote/reply"].body
+assert(body.result == true)
+assert(shown[1].label == "Cancel" and shown[#shown].label == "Authorize on box" and shown[#shown].confirm == true)
+local preview = ""
+for i = 2, #shown - 1 do
+	local item = shown[i]
+	assert(item.label == "Command " .. (i - 1) .. "/" .. (#shown - 2))
+	assert(#item.detail <= 60 and not string.find(item.detail, "\\r", 1, true) and not string.find(item.detail, "\\n", 1, true))
+	preview ..= item.detail
+end
+assert(preview == expected)
+assert(not string.find(shown[#shown].label, "\\r", 1, true) and not string.find(shown[#shown].label, "\\n", 1, true))
+`))

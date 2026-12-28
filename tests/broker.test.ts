@@ -954,7 +954,7 @@ test('omp tool detail publishes only from a live writable native omp binding and
 test('omp tool detail validates tool names, ids, args and results',async()=>{
  const {b,owner,attach,publish,detail}=await ompToolDetailBroker()
  const valid={tool:'omp',id:'call_1',name:'list_agents',args:{refresh:true},result:{agents:[]}}
- const names=['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','stop_worker','handoff_session','read_handoff','render_widget','message_session','annotate_chat']
+ const names=['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','stop_worker','handoff_session','read_handoff','render_widget','message_session','annotate_chat','list_hosts','remote_exec','remote_job','remote_transfer']
  for(const name of names){
   const input={...valid,id:'call_'+name,name}
   expect((await publish(input)).status).toBe(200)

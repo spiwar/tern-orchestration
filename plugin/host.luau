@@ -231,6 +231,29 @@ local function owns_visuals_skill(current)
 	if not header or string.match(header .. "\n", "^%-%-%-\r?\n") then return false end
 	return string.find("\n" .. header .. "\n", "\n  managed%-by: tern%-orchestration\r?\n") ~= nil
 end
+local reference_files = {"remote-execution.md", "distributed-builds.md", "remote-agents.md"}
+local function sync_references(dir)
+	local source = root .. "/skill/references"
+	local destination = dir .. "/references"
+	local names = reference_files
+	if type(tern.fs.list) == "function" then
+		local listed, entries = pcall(tern.fs.list, source)
+		if listed and type(entries) == "table" and #entries > 0 then names = entries end
+	end
+	for _, name in ipairs(names) do
+		if type(name) == "string" and string.match(name, "^[%w_.-]+%.md$") then
+			local read, text = pcall(tern.fs.read, source .. "/" .. name, 1048576)
+			if read and type(text) == "string" then
+				local path = destination .. "/" .. name
+				local exists = tern.fs.exists(path)
+				if not exists or tern.fs.read(path, 1048576) ~= text then
+					tern.fs.mkdir(destination)
+					tern.fs.write(path, text)
+				end
+			end
+		end
+	end
+end
 local function sync_skill(name, source)
 	local home = tern.getenv(windows and "USERPROFILE" or "HOME")
 	if not home or home == "" then return end
@@ -239,15 +262,18 @@ local function sync_skill(name, source)
 	local function sync(base)
 		local dir = base .. "/skills/" .. name
 		local path = dir .. "/SKILL.md"
-		if tern.fs.exists(path) then
-			local current = tern.fs.read(path, 1048576)
-			if current == text then return end
-			if name == "tern-visuals" and not owns_visuals_skill(current) then return end
-			if disabled then tern.fs.remove(path) end
+		local exists = tern.fs.exists(path)
+		local current = exists and tern.fs.read(path, 1048576) or nil
+		if current ~= text then
+			if name == "tern-visuals" and exists and not owns_visuals_skill(current) then return end
+			if disabled then
+				if exists then tern.fs.remove(path) end
+				return
+			end
+			tern.fs.mkdir(dir)
+			tern.fs.write(path, text)
 		end
-		if disabled then return end
-		tern.fs.mkdir(dir)
-		tern.fs.write(path, text)
+		if name == "tern-orchestration" and not disabled then sync_references(dir) end
 	end
 	sync(home .. "/.agents")
 	local gemini = home .. "/.gemini/config"
@@ -791,6 +817,72 @@ local function broker_info()
 	local url, token = monitor_text(data.url), monitor_text(data.hostToken)
 	if not url or not token then return nil end
 	return {url = url, token = token}
+end
+local function reply_remote(ev, value)
+	local reply = type(ev) == "table" and ev.reply or nil
+	if type(reply) ~= "function" then return end
+	local ok, err = pcall(reply, ev, value)
+	if not ok and type(tern.log) == "table" and type(tern.log.warn) == "function" then
+		pcall(tern.log.warn, "remote bridge", tostring(err))
+	end
+end
+local function reply_remote_error(ev, message)
+	reply_remote(ev, {error = message})
+end
+local function remote_inbound(ev)
+	local data = type(ev) == "table" and ev.data or nil
+	local client = type(ev) == "table" and ev.client or nil
+	if type(client) ~= "number" or client <= 0 or client ~= math.floor(client) or type(ev.window) ~= "string" then
+		reply_remote_error(ev, "Invalid remote message origin")
+		return nil
+	end
+	if type(data) ~= "table" or data.protocol ~= "tern-orch-remote-v1" or type(data.envelope) ~= "table" then
+		reply_remote_error(ev, "Invalid remote message")
+		return nil
+	end
+	local info = broker_info()
+	if not info then
+		reply_remote_error(ev, "Orchestration broker is unavailable")
+		return nil
+	end
+	local encoded, body = pcall(tern.json.encode, {envelope = data.envelope, client = client, window = ev.window})
+	if not encoded or type(body) ~= "string" then
+		reply_remote_error(ev, "Invalid remote message")
+		return nil
+	end
+	local replied = false
+	local function finish(result)
+		if replied then return end
+		replied = true
+		local status = type(result) == "table" and type(result.status) == "number" and result.status or 0
+		local raw = type(result) == "table" and result.body or nil
+		local decoded, response
+		if type(raw) == "table" then
+			decoded, response = true, raw
+		else
+			decoded, response = pcall(tern.json.decode, type(raw) == "string" and raw or "")
+		end
+		if status >= 200 and status < 300 and decoded and type(response) == "table" then
+			reply_remote(ev, response)
+			return
+		end
+		local message = decoded and type(response) == "table" and monitor_text(response.error)
+			or (type(result) == "table" and monitor_text(result.error))
+			or "Broker request failed"
+		reply_remote_error(ev, message)
+	end
+	local headers = {authorization = "Bearer " .. info.token, ["content-type"] = "application/json"}
+	local ok, err = pcall(tern.fetch, info.url .. "/api/remote/inbound", {
+		method = "POST", headers = headers, body = body, timeout_ms = 300000,
+	}, finish)
+	if not ok then finish({status = 0, error = tostring(err)}) end
+	return nil
+end
+local message_registered, message_error = pcall(tern.on, "message", remote_inbound)
+if not message_registered then
+	local message = tostring(message_error)
+	local unsupported = string.find(message, "unknown host event", 1, true) or string.find(message, "unknown event", 1, true)
+	if not unsupported then error(message_error, 0) end
 end
 
 local function new_monitor_state()
