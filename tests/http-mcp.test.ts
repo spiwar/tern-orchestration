@@ -43,7 +43,7 @@ function client(url:string,headers:Record<string,string>){
  }
 }
 const data=(result:any)=>{
- expect(result.isError).toBeUndefined()
+ if(result.isError)throw new Error(result.content?.[0]?.text??'MCP tool error')
  return JSON.parse(result.content[0].text)
 }
 
@@ -205,8 +205,9 @@ test('worker and coordinator MCP tools are scoped to the authenticated role and 
    expect(tools).toContain('list_agents')
    expect(data(await send(call('list_agents')))).toHaveProperty('workers')
    expect((await send(call('report_done'))).isError).toBe(true)
+   expect(data(await send(call('render_widget',{kind:'doc',title:'Shared',spec:{text:'Hello'}})))).toMatchObject({ok:true,kind:'doc',title:'Shared'})
   }else{
-   expect(tools).toEqual(['report_done','ask_coordinator','report_progress'])
+   expect(tools).toEqual(['report_done','ask_coordinator','report_progress','render_widget','annotate_chat'])
    expect((await send(call('delegate_task',{task:'Forbidden'}))).isError).toBe(true)
    expect((await send(call('list_agents'))).isError).toBe(true)
   }
@@ -217,8 +218,13 @@ test('worker and coordinator MCP tools are scoped to the authenticated role and 
  }
  for(const spoof of [{worker_id:second.worker_id},{dispatch_id:second.dispatch_id}]){
   expect((await send(call('report_progress',{...spoof,text:'Wrong worker'}))).isError).toBe(true)
+  expect((await send(call('render_widget',{...spoof,kind:'doc',title:'Wrong',spec:{text:'x'}}))).isError).toBe(true)
+  expect((await send(call('annotate_chat',{...spoof,quote:'Q',badge:'B',note:'N'}))).isError).toBe(true)
  }
  expect(data(await send(call('report_progress',{text:'Working'})))).toEqual({ok:true,dispatch_id:first.dispatch_id})
+ const widget=data(await send(call('render_widget',{kind:'doc',title:'Worker note',placement:'side',spec:{text:'Hi'}})))
+ expect(widget).toEqual({ok:true,widget_id:expect.stringMatching(/^a_[0-9a-f]{16}$/),kind:'doc',title:'Worker note',placement:'inline'})
+ expect(data(await send(call('annotate_chat',{quote:'Worker output',badge:'Check',note:'Review',target:'self'})))).toMatchObject({ok:true})
  const ask=send(call('ask_coordinator',{question:'Ready?',dispatch_id:first.dispatch_id}))
  for(let i=0;i<200&&!b.store.hasPendingQuestion(first.worker_id);i++)await Bun.sleep(10)
  const [question]=b.store.pendingQuestionsForWorker(first.worker_id)
@@ -226,7 +232,28 @@ test('worker and coordinator MCP tools are scoped to the authenticated role and 
  expect(data(await ask)).toEqual({answer:'yes'})
  expect(data(await send(call('report_done',{outcome:'done',subject:'Complete',summary:'Finished'})))).toEqual({ok:true,dispatch_id:first.dispatch_id})
  expect((await post(url,worker,rpc('tools/list'))).status).toBe(401)
+ expect((await post(url,worker,call('render_widget',{kind:'doc',title:'Late',spec:{text:'x'}}))).status).toBe(401)
+ expect((await post(url,worker,call('annotate_chat',{quote:'Q',badge:'B',note:'N'}))).status).toBe(401)
  expect(b.store.worker(second.worker_id)?.status).toBe('running')
+})
+
+test('coordinator MCP reference promotes an active worker widget without duplicating it',async()=>{
+ const tokens=new Map<string,string>()
+ const b=await start((w,_,opts)=>{
+  tokens.set(w.id,opts.dispatchToken!)
+  return {async start(){},async stop(){}}
+ })
+ const binding=b.attachCoordinator({pane:'p',windowKey:'win',connection:'conn',provider:'codex',sessionId:'s'})
+ const first=await b.delegate({task:'Visual'},binding)
+ const url=b.url+'/mcp',worker={...bearer(tokens.get(first.worker_id)!),'x-tern-worker-id':first.worker_id}
+ const coord={...bearer(b.token),'x-tern-pane':binding.pane,'x-tern-connection':binding.connection,'x-tern-generation':String(binding.generation)}
+ const receipt=data(await client(url,worker)(call('render_widget',{kind:'doc',title:'Worker note',spec:{text:'Review'}})))
+ expect(receipt).toEqual({ok:true,widget_id:expect.stringMatching(/^a_[0-9a-f]{16}$/),kind:'doc',title:'Worker note',placement:'inline'})
+ const send=client(url,coord)
+ expect(data(await send(call('render_widget',{kind:'reference',widget_id:receipt.widget_id})))).toEqual({ok:true,widget_id:receipt.widget_id,kind:'doc',title:'Worker note',placement:'inline'})
+ expect(data(await send(call('render_widget',{kind:'reference',widget_id:receipt.widget_id,placement:'side'})))).toEqual({ok:true,widget_id:receipt.widget_id,kind:'doc',title:'Worker note',placement:'side'})
+ expect(b.store.getWidget(receipt.widget_id)).toMatchObject({promoted:true,placement:'side',workerId:first.worker_id,dispatchId:first.dispatch_id})
+ expect((await send(call('render_widget',{kind:'reference',widget_id:'a_0000000000000000'}))).isError).toBe(true)
 })
 
 test.each(['legacy','stale'])('tab relay serves MCP via REST for a %s broker advertisement',async mode=>{

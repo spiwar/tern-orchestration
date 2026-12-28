@@ -115,6 +115,7 @@ export class SessionRouter{
  notifyTransfer(source:CoordinatorBinding|undefined,target:CoordinatorBinding,moved:{workerIds:string[];wakes:WakeRow[]},brief=false){
   if(!moved.workerIds.length&&!moved.wakes.length)return
   if(source?.connection)for(const wake of moved.wakes)this.cancel(source,wake.id)
+  this.b.reconcileTransfer(source,target,moved.workerIds)
   for(const binding of [...(source?this.viewers(source.id):[]),...this.viewers(target.id)])this.b.emitTray(binding.pane)
   this.redrive(target,new Set(moved.workerIds),moved.wakes)
   if(brief&&moved.workerIds.length){

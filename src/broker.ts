@@ -1,8 +1,8 @@
-import {existsSync,mkdirSync,readFileSync,realpathSync} from 'node:fs'
+import {existsSync,mkdirSync,readFileSync,realpathSync,rmSync} from 'node:fs'
 import {join} from 'node:path'
-import {randomBytes,timingSafeEqual} from 'node:crypto'
+import {createHmac,randomBytes,timingSafeEqual} from 'node:crypto'
 import {isDeepStrictEqual} from 'node:util'
-import {ARTIFACT_CSP,buildCanvasNode,isSafeArtifactId,readHtmlArtifact,saveHtmlArtifact,validateWidgetInput,wrapHtmlArtifact} from './artifacts'
+import {ARTIFACT_CSP,buildCanvasNode,isSafeArtifactId,readHtmlArtifact,saveHtmlArtifact,validateWidgetInput,validateWorkerWidgetInput,widgetBridgeScript,wrapHtmlArtifact} from './artifacts'
 import type {NativeAgent,WidgetRecord} from './types'
 import {questionSuffix,Store,type MonitorMessageProvenance,type WakeLink,type WakeRow} from './db'
 import {acquireBrokerLock,releaseBrokerLock,writeJsonAtomic} from './broker-lock'
@@ -16,7 +16,7 @@ import {validateImages} from './worker-images'
 import {captureWorkerThumbnail,workerImagePath} from './worker-thumbnail'
 import {generateWorkerName,sanitizeWorkerName} from './worker-name'
 import {formatWorkerToolRow} from './tool-display'
-import type {AgentCatalogEntry,CatalogModel,Compaction,CoordinatorBinding,DelegateInput,DispatchRecord,FollowUpMode,HandoffInput,HandoffTurn,NormalizedPermissionMode,PeerSession,PendingSteer,PermissionMode,QuestionRecord,ReportDoneInput,ToolEvent,ToolUpdate,TranscriptEntry,TrayWorkerSnapshot,WakeRecord,WorkerImage,WorkerOutcome,WorkerRecord,WorkerView} from './types'
+import type {AgentCatalogEntry,CatalogModel,Compaction,CoordinatorBinding,DelegateInput,DispatchRecord,FollowUpMode,HandoffInput,HandoffTurn,NormalizedPermissionMode,PeerSession,PendingSteer,PermissionMode,QuestionRecord,ReportDoneInput,ToolEvent,ToolUpdate,TranscriptEntry,TrayWorkerSnapshot,WakeRecord,WorkerImage,WorkerOutcome,WorkerPin,WorkerRecord,WorkerView} from './types'
 import {normalizePermissionMode,now,rid} from './types'
 import {fileURLToPath} from 'node:url'
 import {AcpWorkerRuntime,commandInput,isAllowOption,permissionOptions,permissionResult,type RuntimeHooks,type RuntimeStartOptions,type SteerResult} from './acp-runtime'
@@ -30,7 +30,7 @@ import {widgetAction,widgetSnapshot} from './worker-widget'
 import {runtimeRetention} from './runtime-retention'
 import {workspaceDirectory} from './workspace'
 import {folderBasename,listPeerSessions,sendPeerMessage} from './peer-messaging'
-import {annotationId,sanitizeAnnotations} from './annotations'
+import {annotationId,sanitizeAnnotations,workerPinId,workerPinTargets,type WorkerPinTarget} from './annotations'
 import {coordinatorMcpEnv,handleMcpHttp,mcpVersionError,toolsFor,type McpEnv} from './mcp-server'
 import {isToolDetailObject,OmpToolDetails,validOmpToolDetailId} from './omp-tool-details'
 import {Monitor} from './monitor'
@@ -65,6 +65,9 @@ type HandoffReceipt={handoff_id:string;launched:boolean;source_pane?:string;targ
 type CapturedTranscript={turns?:HandoffTurn[];cwd?:string;sourceAgent?:string}
 type Caller={role:'host'}|{role:'coordinator'}|{role:'worker';dispatch:NonNullable<ReturnType<Store['dispatchForToken']>>}
 type Settlement={worker:WorkerRecord;questions:QuestionRecord[];retracted:WakeRow[];wake?:WakeRow;followUp?:DispatchRecord}
+type WorkerPinRange={node:string;from:number;to:number;of:string}
+type WorkerPinView={pane:string;windowKey:string;workerId:string;workerName:string;dispatchId:string;surface?:string;pins:{id:string;badge:string;note:string;tone:WorkerPin['tone'];look:WorkerPin['look'];surface:string;ranges:WorkerPinRange[]}[]}
+type CachedWorkerPinView=WorkerPinView&{coordinatorId:string;connection:string;generation:number}
 class RequestError extends Error{constructor(message:string,readonly status:number){super(message)}}
 function json(x:any,init:ResponseInit={}){return new Response(JSON.stringify(x),{...init,headers:{'content-type':'application/json',...(init.headers||{})}})}
 async function body(req:Request){try{return await req.json()}catch{return{}}}
@@ -133,6 +136,77 @@ function mergeTranscript(entries:TranscriptEntry[],tools?:ToolEvent[]){
  }
  return blocks
 }
+const visualReceiptPrefix='\n[tern-orch-visual] '
+const visualMetaBudget=2000
+type VisualWidgetRef={id:string;title:string;summary?:string}
+type VisualReceipt={widgets:VisualWidgetRef[];annotations:number}
+function visualReceipt(store:Store,workerId:string,dispatchId:string|undefined):VisualReceipt{
+ if(!dispatchId)return{widgets:[],annotations:0}
+ return{widgets:store.workerWidgetRefs(workerId,dispatchId),annotations:store.workerPinCount(workerId,'coordinator',dispatchId)}
+}
+function suppressedVisualReceipts(store:Store,workerId:string,dispatchId:string|undefined):VisualReceipt[]{
+ if(!dispatchId)return[]
+ const states=store.dispatchWakeStates(workerId)
+ const index=states.findIndex(state=>state.id===dispatchId)
+ if(index<0)return[]
+ const receipts:VisualReceipt[]=[]
+ for(let i=index-1;i>=0;i--){
+  if(!states[i].suppressed)break
+  receipts.push(visualReceipt(store,workerId,states[i].id))
+ }
+ return receipts.reverse()
+}
+function mergeVisualReceipts(receipts:readonly VisualReceipt[]):VisualReceipt{
+ const widgets:VisualWidgetRef[]=[],seen=new Set<string>()
+ let annotations=0
+ for(const receipt of receipts){
+  annotations+=receipt.annotations
+  for(const widget of receipt.widgets){
+   if(seen.has(widget.id))continue
+   seen.add(widget.id);widgets.push(widget)
+  }
+ }
+ return{widgets,annotations}
+}
+function fitVisualRef(ref:VisualWidgetRef,available:number):VisualWidgetRef{
+ if(jsonBytes(ref)<=available)return ref
+ if(ref.summary){
+  const fullTitle={id:ref.id,title:ref.title,summary:''}
+  if(jsonBytes(fullTitle)<=available){
+   const summary=fitText(ref.summary,Math.max(0,available-jsonBytes(fullTitle)))
+   return{id:ref.id,title:ref.title,...(summary?{summary}:{})}
+  }
+ }
+ const title=fitText(ref.title,Math.max(0,available-jsonBytes({id:ref.id,title:''})))
+ return{id:ref.id,title}
+}
+function visualPage(receipt:VisualReceipt,offset=0){
+ const total=receipt.widgets.length
+ const start=Math.max(0,Math.min(total,Number.isFinite(offset)?Math.trunc(offset):0))
+ const remaining=receipt.widgets.slice(start)
+ const envelope=(widgets:VisualWidgetRef[],next:number,more:boolean)=>({widgets,annotations:receipt.annotations,widgets_total:total,next_offset:next,has_more:more})
+ if(!remaining.length||jsonBytes(envelope(remaining,total,false))<=visualMetaBudget)
+  return{widgets:remaining,annotations:receipt.annotations,next_offset:start+remaining.length,has_more:false}
+ const widgets:VisualWidgetRef[]=[]
+ for(let i=0;i<remaining.length;i++){
+  const widget=remaining[i]
+  widgets.push(widget)
+  const next=start+widgets.length
+  const overflow=next<total
+  if(jsonBytes(envelope(widgets,next,overflow))<=visualMetaBudget)continue
+  widgets.pop()
+  if(widgets.length)break
+  const available=visualMetaBudget-jsonBytes(envelope([],next,overflow))
+  widgets.push(fitVisualRef(widget,Math.max(0,available)))
+  break
+ }
+ return{widgets,annotations:receipt.annotations,next_offset:start+widgets.length,has_more:start+widgets.length<total}
+}
+function visualMetaText(receipt:VisualReceipt){
+ const page=visualPage(receipt)
+ const meta={widgets:page.widgets,annotations:page.annotations,...(page.has_more?{widgets_total:receipt.widgets.length,next_offset:page.next_offset,has_more:true}:{})}
+ return JSON.stringify(meta)
+}
 
 export class Broker implements RuntimeHooks{
  server?:ReturnType<typeof Bun.serve>;token:string;url=''
@@ -156,6 +230,7 @@ export class Broker implements RuntimeHooks{
  private handoffs=new Map<string,Promise<HandoffReceipt>>()
  private legacyOmp=new Map<string,number>()
  private fallbackRecipients=new Map<string,Set<string>>()
+ private workerPinCache=new Map<string,CachedWorkerPinView>()
  private inFlight=new Map<string,Promise<void>>()
  private stoppedTurns=new WeakSet<Promise<void>>()
  private draining=new Set<string>()
@@ -194,6 +269,28 @@ export class Broker implements RuntimeHooks{
   for(const workerId of moved)this.revalidateMonitorDeliveries(workerId)
   return moved
  }
+ reconcileTransfer(source:CoordinatorBinding|undefined,target:CoordinatorBinding,workerIds:readonly string[]){
+  if(!workerIds.length)return
+  const oldBindings=(source?this.sessions.viewers(source.id):[]).filter(binding=>binding.connection)
+  const newBindings=this.sessions.viewers(target.id).filter(binding=>binding.connection)
+  for(const workerId of workerIds){
+   this.clearWorkerPinViews(workerId)
+   const worker=this.store.worker(workerId)
+   const pins=this.store.workerPins(workerId,'coordinator')
+   if(!pins.length)continue
+   const ids=pins.map(pin=>pin.id)
+   for(const binding of oldBindings)this.emitWorkerParentClear({pane:binding.pane,windowKey:binding.windowKey},ids)
+   if(!worker||worker.dismissed)continue
+   const visible=pins.map(({id,quote,badge,note,tone,look})=>({id,quote,badge,note,tone,look}))
+   for(const binding of newBindings)this.emitMap(this.winSubs,binding.windowKey,{type:'annotations',pane:binding.pane,windowKey:binding.windowKey,workerId,workerName:worker.name,pins:visible})
+  }
+  const seen=new Set<string>()
+  for(const binding of [...oldBindings,...newBindings]){
+   if(seen.has(binding.pane))continue
+   seen.add(binding.pane)
+   this.refreshTrayWidgets(binding)
+  }
+ }
  async start(){
   if(this.server)return this
   const server=Bun.serve({hostname:'127.0.0.1',port:this.opts.port??0,fetch:(r,s)=>this.fetch(r,s)})
@@ -213,8 +310,11 @@ export class Broker implements RuntimeHooks{
   if(this.closed)return
   const busy=new Set(this.inFlight.keys())
   for(const [id,runtime] of this.runtimes)if(runtime.hasBackgroundWork)busy.add(id)
+  const removed:string[]=[]
   try{
-   if(this.store.pruneWorkerHistory(busy))this.scheduleHistoryPrune()
+   const more=this.store.pruneWorkerHistory(busy,removed)
+   for(const id of removed)if(isSafeArtifactId(id))rmSync(join(this.opts.dataDir,'artifacts',id+'.html'),{force:true})
+   if(more)this.scheduleHistoryPrune()
   }catch(error){console.warn('Worker history pruning failed',error)}
  }
  private scheduleHistoryPrune(){
@@ -233,6 +333,7 @@ export class Broker implements RuntimeHooks{
   try{this.monitorHandle?.close()}catch{}
   this.monitorHandle=undefined
   this.nativeAgents.clear()
+  this.workerPinCache.clear()
   this.ompToolDetails.clear()
   for(const id of this.pendingSteers.keys())this.discardSteer(id)
   for(const timer of this.timers)clearTimeout(timer)
@@ -288,7 +389,7 @@ export class Broker implements RuntimeHooks{
   const u=new URL(req.url)
   try{
    if(u.pathname==='/mcp')return await this.mcp(req,server)
-   if(req.method==='GET'&&u.pathname.startsWith('/artifacts/'))return this.artifact(u.pathname.slice('/artifacts/'.length))
+   if(req.method==='GET'&&u.pathname.startsWith('/artifacts/'))return this.artifact(u.pathname.slice('/artifacts/'.length),u.searchParams.get('grant')??undefined)
    const event=u.pathname.match(/^\/api\/widgets\/([^/]+)\/event$/)
    if(req.method==='POST'&&event)return await this.widgetEvent(req,u,event[1])
    const caller=this.caller(req,u)
@@ -329,10 +430,11 @@ export class Broker implements RuntimeHooks{
    return json({ok:true,pid:process.pid,epoch:this.epoch})
   }
   if(p.startsWith('/api/coordinators/'))return await this.sessions.handle(req,p)
-  if(p==='/api/widgets'||p.startsWith('/api/widgets/')){
+   if(p==='/api/widgets'||p.startsWith('/api/widgets/')){
    if(caller.role!=='coordinator')throw new RequestError('coordinator required',403)
    if(p==='/api/widgets'&&req.method==='POST'){
     const binding=this.sessions.current(req,true),input=await body(req)
+    if(input?.kind==='reference')return json(this.referenceWidget(input,binding))
     return json(this.createWidget({...input,pane:this.widgetPane(req,u,input?.pane)},binding))
    }
    const match=p.match(/^\/api\/widgets\/([^/]+)(\/open)?$/)
@@ -426,6 +528,7 @@ export class Broker implements RuntimeHooks{
    if(!this.ompToolDetails.put(binding.id,input.id,input.name,input.args,input.result))throw new RequestError('tool detail too large',413)
    return json({ok:true})
   }
+  if(p==='/api/worker-pins/view'&&req.method==='POST')return json(await this.workerPinsView(req,caller))
   if(p==='/api/annotations'&&req.method==='POST'){
    if(caller.role!=='coordinator')throw new RequestError('coordinator required',403)
    const binding=this.sessions.current(req,true)
@@ -581,8 +684,16 @@ export class Broker implements RuntimeHooks{
    if(!evidence)throw new RequestError('Invalid monitor event',400)
    return json(this.monitorEvent(dispatch.workerId,dispatch.id,evidence))
   }
+  if(p==='/api/worker/annotations'&&req.method==='POST')return json(this.workerAnnotations(req,caller,await body(req)))
   if(p==='/api/worker/report'&&req.method==='POST'){const b=await body(req),{workerId,dispatchId}=this.workerScope(req,caller,b);return json(this.reportDone(workerId,dispatchId,b.report))}
   if(p==='/api/worker/progress'&&req.method==='POST'){const b=await body(req),{workerId,dispatchId}=this.workerScope(req,caller,b);return json(this.progress(workerId,dispatchId,b))}
+  if(p==='/api/worker/widgets'){
+   if(req.method!=='POST')throw new RequestError('method not allowed',405)
+   if(caller.role!=='worker')throw new RequestError('worker capability required',403)
+   const b=await body(req),{workerId,dispatchId}=this.workerScope(req,caller,b)
+   if(!dispatchId||this.store.activeDispatchFor(workerId)?.id!==dispatchId)throw new RequestError('worker capability does not match the active dispatch',403)
+   return json(this.createWorkerWidget(workerId,dispatchId,b))
+  }
   if(p==='/api/worker/ask'&&req.method==='POST'){
    server?.timeout(req,0)
    const b=await body(req),{workerId,dispatchId}=this.workerScope(req,caller,b)
@@ -660,7 +771,7 @@ export class Broker implements RuntimeHooks{
     if(mark)this.sessions.current(req,true)
     return json(this.readWorker(id,Number(u.searchParams.get('offset')??b.offset??0),u.searchParams.get('view')??b.view??'summary',mark))
    }
-   if(act==='view'&&req.method==='GET')return json(this.workerView(id))
+   if(act==='view'&&req.method==='GET')return json(this.workerView(id,binding))
   }
   if((p==='/tray/stream'||p==='/omp/stream')&&req.method==='GET'){
    server?.timeout(req,0)
@@ -675,7 +786,7 @@ export class Broker implements RuntimeHooks{
    this.requireWindow(req)
    server?.timeout(req,0)
    const windowKey=u.searchParams.get('windowKey')??''
-   return this.stream(this.winSubs,windowKey,()=>({type:'snapshot',...widgetSnapshot(this),wakes:this.windowWakes(windowKey)}))
+   return this.stream(this.winSubs,windowKey,()=>({type:'snapshot',...widgetSnapshot(this),wakes:this.windowWakes(windowKey),workerPins:this.windowWorkerPins(windowKey),workerAnnotations:this.windowWorkerAnnotations(windowKey)}))
   }
   if(p==='/window/event'&&req.method==='POST'){
    const x=await body(req)
@@ -959,9 +1070,15 @@ export class Broker implements RuntimeHooks{
    default:throw new RequestError('unknown tool',400)
   }
  }
- private artifact(id:string){
-  const html=readHtmlArtifact(this.opts.dataDir,id)
+ private artifact(id:string,grant?:string){
+  let html=readHtmlArtifact(this.opts.dataDir,id)
   if(html===undefined)return new Response('Not found',{status:404})
+  const widget=isSafeArtifactId(id)?this.store.getWidget(id):undefined
+  if(widget?.workerId&&widget.kind==='html'&&grant&&this.validWidgetGrant(widget,grant)){
+   const bridge=this.widgetBridge(widget),head=/<head\b[^>]*>/i.exec(html)
+   const at=head?head.index+head[0].length:html.indexOf('</head>')
+   if(bridge&&at>=0)html=html.slice(0,at)+bridge+html.slice(at)
+  }
   return new Response(html,{headers:{
    'Content-Type':'text/html; charset=utf-8','Content-Security-Policy':ARTIFACT_CSP,
    'X-Content-Type-Options':'nosniff','Cache-Control':'no-store',
@@ -976,14 +1093,92 @@ export class Broker implements RuntimeHooks{
  private guardWidget(widget:WidgetRecord,req:Request,u:URL,write:boolean,pane?:string){
   const binding=this.sessions.current(req,write)
   const scope=this.widgetPane(req,u,pane)??process.env.TERN_PANE??'pane'
-  if(binding?.id!==widget.coordinatorId||(!binding&&(scope!==widget.pane||this.coordinators.current(scope))))throw new RequestError('widget belongs to another coordinator or pane',403)
+  const owner=widget.workerId?this.store.worker(widget.workerId)?.coordinatorId:widget.coordinatorId
+  if(binding){
+   if(owner!==binding.id)throw new RequestError('widget belongs to another coordinator or pane',403)
+  }else if(widget.workerId||widget.coordinatorId!==undefined||scope!==widget.pane||this.coordinators.current(scope)){
+   throw new RequestError('widget belongs to another coordinator or pane',403)
+  }
   return binding
  }
+ private grantToken(widget:WidgetRecord,ownerId:string,generation:number){
+  return createHmac('sha256',this.token).update(['widget-grant',widget.id,widget.workerId??'',widget.dispatchId??'',ownerId,String(generation),this.epoch].join('|')).digest('hex')
+ }
+ private widgetGrant(widget:WidgetRecord){
+  if(!widget.workerId||widget.kind!=='html'||widget.brokerEpoch!==this.epoch)return
+  if(!widget.dispatchId||this.store.activeDispatchFor(widget.workerId)?.id!==widget.dispatchId)return
+  const worker=this.store.worker(widget.workerId)
+  if(!worker)return
+  if(!worker.coordinatorId){
+   if(widget.generation!==0)return
+   return this.grantToken(widget,'',0)
+  }
+  const owner=this.coordinators.byId(worker.coordinatorId)
+  if(!owner||owner.readOnly||!owner.connection||widget.generation!==owner.generation)return
+  return this.grantToken(widget,owner.id,owner.generation)
+ }
+ private validWidgetGrant(widget:WidgetRecord,grant:string){
+  const expected=this.widgetGrant(widget)
+  if(!expected)return false
+  const a=Buffer.from(grant),b=Buffer.from(expected)
+  return a.length===b.length&&timingSafeEqual(a,b)
+ }
+ private widgetBridge(widget:WidgetRecord){
+  if(!widget.actionToken)return ''
+  return widgetBridgeScript(widget.id,`${this.url}/api/widgets/${widget.id}/event`,widget.actionToken)
+ }
  private publicWidget(widget:WidgetRecord,binding?:CoordinatorBinding){
-  const {actionToken,htmlPath,...visible}=widget
-  if(visible.kind==='html')visible.url=`${this.url}/artifacts/${visible.id}`
+  const {actionToken,htmlPath,brokerEpoch,...visible}=widget
+  if(visible.coordinatorId===undefined)delete visible.coordinatorId
+  if(visible.workerId===undefined)delete visible.workerId
+  if(visible.dispatchId===undefined)delete visible.dispatchId
+  if(visible.promoted===undefined)delete visible.promoted
+  if(visible.generation===undefined)delete visible.generation
+  if(visible.kind==='html'){
+   const grant=binding?.readOnly?undefined:this.widgetGrant(widget)
+   visible.url=`${this.url}/artifacts/${visible.id}${grant?`?grant=${grant}`:''}`
+  }
   if(binding){visible.pane=binding.pane;visible.windowKey=binding.windowKey}
   return visible
+ }
+ referenceWidget(input:unknown,binding?:CoordinatorBinding){
+  if(!binding)throw new RequestError('coordinator connection required',403)
+  const current=this.requireBinding(binding)
+  const request=input&&typeof input==='object'&&!Array.isArray(input)?input as Record<string,unknown>:{}
+  const widgetId=request.widget_id
+  if(typeof widgetId!=='string'||!isSafeArtifactId(widgetId))throw new RequestError('invalid widget_id',400)
+  const widget=this.store.getWidget(widgetId)
+  if(!widget)throw new RequestError('unknown widget',404)
+  if(!widget.workerId)throw new RequestError('reference requires a worker widget',400)
+  const worker=this.store.worker(widget.workerId)
+  if(!worker)throw new RequestError('unknown widget',404)
+  if(worker.coordinatorId!==current.id)throw new RequestError('widget belongs to another coordinator',403)
+  const placement=request.placement===undefined?widget.placement:request.placement
+  if(placement!=='auto'&&placement!=='inline'&&placement!=='side')throw new RequestError('invalid widget placement',400)
+  const changed=!widget.promoted||widget.placement!==placement
+  if(changed)this.store.promoteWidget(widget.id,placement)
+  const promoted=this.store.getWidget(widget.id)??{...widget,promoted:true,placement}
+  if(changed){
+   for(const viewer of this.sessions.viewers(worker.coordinatorId).filter(target=>target.connection))
+    this.emitMap(this.traySubs,viewer.pane,{type:'render_widget',widget:this.publicWidget(promoted,viewer)})
+   if(placement==='side'||(promoted.kind==='html'&&placement==='auto'&&process.platform==='win32'))this.openWidget(this.publicWidget(promoted,current))
+  }
+  return {ok:true,widget_id:promoted.id,kind:promoted.kind,title:promoted.title,placement:promoted.placement,...(promoted.kind==='html'?{url:`${this.url}/artifacts/${promoted.id}`}:{})}
+ }
+ createWorkerWidget(workerId:string,dispatchId:string,input:unknown){
+  const worker=this.store.worker(workerId)
+  if(!worker)throw new RequestError('unknown worker',404)
+  const {html,...fields}=validateWorkerWidgetInput(input,worker)
+  const id='a_'+randomBytes(8).toString('hex'),actionToken=randomBytes(16).toString('hex')
+  const owner=worker.coordinatorId?this.coordinators.byId(worker.coordinatorId):undefined
+  const widget:WidgetRecord={...fields,placement:'inline',id,actionToken,coordinatorId:undefined,workerId,dispatchId,promoted:false,generation:owner?.generation??0,brokerEpoch:this.epoch,pane:worker.pane,windowKey:worker.windowKey,createdAt:now()}
+  if(html!==undefined){
+   widget.url=`${this.url}/artifacts/${id}`
+   widget.htmlPath=saveHtmlArtifact(this.opts.dataDir,id,wrapHtmlArtifact(html,{title:widget.title,widgetId:id}))
+  }
+  this.store.saveWidget(widget)
+  this.workerDirty(workerId)
+  return {ok:true,widget_id:id,kind:widget.kind,title:widget.title,placement:'inline'}
  }
  private openWidget(widget:WidgetRecord){
   this.emitMap(this.winSubs,widget.windowKey,{type:'open_widget',widget,node:widget.kind==='html'?undefined:buildCanvasNode(widget)})
@@ -1021,7 +1216,7 @@ export class Broker implements RuntimeHooks{
   if(!authorized&&!canvas&&bearer!==`Bearer ${this.token}`)throw new RequestError('unauthorized',401)
   const input=await body(req)
   if(canvas&&input?.event!=='action')throw new RequestError('canvas action required',403)
-  if(!authorized&&!canvas)this.guardWidget(widget,req,u,true,input?.pane)
+  const binding=!authorized&&!canvas?this.guardWidget(widget,req,u,true,input?.pane):undefined
   if(typeof input?.event!=='string'||!input.event.trim())throw new RequestError('widget event is required',400)
   const compact=(s:string)=>{
    const line=s.replace(/\s+/g,' ').trim()
@@ -1031,12 +1226,224 @@ export class Broker implements RuntimeHooks{
   const prefix=`[Widget "${compact(widget.title)}" (${id})] ${fitText(compact(input.event),120)}: `
   const summary=compact(data)
   const text=prefix+(summary.length+prefix.length<900?summary:summary.slice(0,898-prefix.length).replace(/[\uD800-\uDBFF]$/,'')+'…')
+  if(widget.workerId)return await this.workerWidgetEvent(widget,text,binding)
   const {coordinatorId,windowKey,pane}=widget
   this.routeWake(this.store.wake({coordinatorId,windowKey,pane,kind:'wake_coordinator',text}),'owner')
   return json({ok:true})
  }
+ private workerWidgetTarget(widget:WidgetRecord,binding?:CoordinatorBinding){
+  const stale=()=>new RequestError('widget interaction is stale',409)
+  if(widget.brokerEpoch!==undefined&&widget.brokerEpoch!==this.epoch)throw stale()
+  const worker=this.store.worker(widget.workerId!)
+  if(!worker||worker.dismissed)throw stale()
+  if(worker.coordinatorId){
+   const owner=this.coordinators.byId(worker.coordinatorId)
+   if(!owner?.connection)throw stale()
+   if(owner.readOnly)throw new RequestError('coordinator attachment is read-only',403)
+   if(binding){
+    if(binding.id!==worker.coordinatorId||binding.generation!==owner.generation||binding.connection!==owner.connection||
+     (widget.generation!==undefined&&binding.generation!==widget.generation))throw stale()
+   }else if(widget.generation!==undefined&&owner.generation!==widget.generation)throw stale()
+  }else{
+   if(binding)throw stale()
+   if(widget.generation!==undefined&&widget.generation!==0)throw stale()
+  }
+  const active=this.store.activeDispatchFor(worker.id)
+  if(!active||active.id!==widget.dispatchId||worker.status!=='running'||worker.interruptedAt!=null||this.interrupting.has(worker.id))throw stale()
+  return {worker,active}
+ }
+ private async workerWidgetEvent(widget:WidgetRecord,text:string,binding?:CoordinatorBinding){
+  let target=this.workerWidgetTarget(widget,binding)
+  if(!this.store.hasPendingQuestion(target.worker.id)){
+   const rt=this.runtimes.get(target.worker.id),turn=this.inFlight.get(target.worker.id)
+   if(rt?.supportsSteer&&rt.steer&&turn){
+    let result:SteerResult=false
+    try{result=await rt.steer(text)}catch{}
+    if(this.closed)throw new RequestError('broker stopped',409)
+    const next=this.workerWidgetTarget(widget,binding)
+    if(next.worker.coordinatorId!==target.worker.coordinatorId||next.active.id!==target.active.id)throw new RequestError('widget interaction is stale',409)
+    target=next
+    if(result==='startedNewTurn'){
+     this.output(target.worker.id,target.active.id,'system',adapterTurnHeader+text)
+     return json({ok:true,delivery:'started'})
+    }
+    if(result){
+     this.output(target.worker.id,target.active.id,'system',steerHeader+text)
+     return json({ok:true,delivery:'injected'})
+    }
+   }
+  }
+  this.store.enqueueWorkerMessage(target.worker.id,text)
+  this.emitWorkerTray(this.store.worker(target.worker.id)!)
+  this.workerDirty(target.worker.id)
+  return json({ok:true,delivery:'queued'})
+ }
  private requireWindow(req:Request){
   if(req.headers.has('x-tern-connection')||new URL(req.url).searchParams.has('connection'))throw new RequestError('window client required',403)
+ }
+ private workerAnnotations(req:Request,caller:Caller,b:any){
+  if(caller.role!=='worker')throw new RequestError('worker capability required',403)
+  if(!b||typeof b!=='object'||Array.isArray(b))throw new RequestError('Invalid annotation request',400)
+  const {workerId}=this.workerScope(req,caller,b)
+  if(this.store.activeDispatchFor(workerId)?.id!==caller.dispatch.id)
+   throw new RequestError('worker capability does not match the active dispatch',403)
+  const worker=this.store.worker(workerId)
+  if(!worker)throw new RequestError('unknown worker',404)
+  const target=this.workerPinTarget(b.target)
+  const single={...b}
+  delete single.action;delete single.pins;delete single.worker_id;delete single.dispatch_id;delete single.target
+  const {action='add',pins:batch}=b
+  const routes=this.workerParentRoutes(worker)
+  if(action==='clear'){
+   if(batch!==undefined||Object.keys(single).some(key=>key!=='id'))throw new RequestError('clear accepts only an optional id',400)
+   const id=single.id===undefined?undefined:workerPinId(workerId,target,single.id)
+   const removed=this.store.clearWorkerPins(workerId,target,id)
+   if(target==='self'){
+    this.clearWorkerPinIds(workerId,removed)
+    this.workerDirty(workerId)
+   }else for(const route of routes)this.emitWorkerParentClear(route,removed)
+   return{ok:true,cleared:id??'all'}
+  }
+  if(action!=='add'||(batch!==undefined&&Object.keys(single).length))throw new RequestError('Expected a single annotation or pins',400)
+  const prefix=`wpin:${target}:${workerId}:`
+  const normalize=(value:any)=>value&&typeof value==='object'&&!Array.isArray(value)&&typeof value.id==='string'&&value.id.startsWith(prefix)?{...value,id:value.id.slice(prefix.length)}:value
+  const pins=sanitizeAnnotations(batch===undefined?[normalize(single)]:Array.isArray(batch)?batch.map(normalize):batch)
+  const dispatchId=caller.dispatch.id
+  const stored:WorkerPin[]=pins.map(pin=>({...pin,id:workerPinId(workerId,target,pin.id),workerId,dispatchId,target,workerName:worker.name}))
+  const existing=target==='coordinator'?new Map<string,WorkerPin>(this.store.workerPins(workerId,target).map(pin=>[pin.id,pin] as [string,WorkerPin])):undefined
+  this.store.saveWorkerPins(stored)
+  if(target==='self'){
+   this.workerDirty(workerId)
+  }else{
+   for(const pin of stored){
+    const previous=existing?.get(pin.id)
+    if(previous&&(previous.dispatchId!==pin.dispatchId||previous.workerName!==pin.workerName||previous.quote!==pin.quote||
+     previous.badge!==pin.badge||previous.note!==pin.note||previous.tone!==pin.tone||previous.look!==pin.look))
+     for(const route of routes)this.emitWorkerParentClear(route,[pin.id])
+   }
+   const visible=stored.map(({id,quote,badge,note,tone,look})=>({id,quote,badge,note,tone,look}))
+   for(const route of routes)this.emitMap(this.winSubs,route.windowKey,{type:'annotations',pane:route.pane,windowKey:route.windowKey,workerId,workerName:worker.name,
+    pins:visible})
+  }
+  return{ok:true,count:stored.length,ids:stored.map(pin=>pin.id)}
+ }
+ private async workerPinsView(req:Request,caller:Caller){
+  if(caller.role!=='coordinator')throw new RequestError('coordinator required',403)
+  const input=await body(req)
+  const binding=this.sessions.current(req,true)
+  if(!binding)throw new RequestError('coordinator connection required',403)
+  if(!input||typeof input!=='object'||Array.isArray(input))throw new RequestError('Invalid worker pin view',400)
+  const {worker_id:workerId,dispatch_id:dispatchId,surface:topSurface,pins:rawPins,closed}=input
+  if(typeof workerId!=='string'||!workerId)throw new RequestError('invalid worker id',400)
+  if(typeof dispatchId!=='string'||!dispatchId)throw new RequestError('dispatch_id is required',400)
+  if(topSurface!==undefined&&(typeof topSurface!=='string'||!topSurface))throw new RequestError('Invalid pin surface',400)
+  if(!Array.isArray(rawPins))throw new RequestError('pins must be an array',400)
+  if(closed!==undefined&&closed!==true)throw new RequestError('Invalid closed flag',400)
+  if(closed&&rawPins.length)throw new RequestError('closed worker pin view must have empty pins',400)
+  this.sessions.guardWorker(binding,workerId)
+  const worker=this.store.worker(workerId)
+  if(!worker||worker.dismissed)throw new RequestError('unknown worker',404)
+  if(this.store.latestDispatchFor(workerId)?.id!==dispatchId)throw new RequestError('stale worker dispatch',409)
+  const stored=new Map(this.store.workerPins(workerId,'self').map(pin=>[pin.id,pin]))
+  const pins:WorkerPinView['pins']=[]
+  for(const raw of rawPins){
+   if(!raw||typeof raw!=='object'||Array.isArray(raw))throw new RequestError('Invalid worker pin view',400)
+   if(typeof raw.id!=='string'||!stored.has(raw.id))continue
+   if(raw.surface!==undefined&&(typeof raw.surface!=='string'||!raw.surface))throw new RequestError('Invalid pin surface',400)
+   const surface=raw.surface??topSurface
+   if(typeof surface!=='string'||!surface)throw new RequestError('pin surface is required',400)
+   if(!Array.isArray(raw.ranges)||raw.ranges.length>16)throw new RequestError('Invalid pin ranges',400)
+   if(!raw.ranges.length)continue
+   const ranges=raw.ranges.map((range:any):WorkerPinRange=>{
+    if(!range||typeof range!=='object'||Array.isArray(range)||typeof range.node!=='string'||!range.node||
+     !Number.isSafeInteger(range.from)||range.from<0||!Number.isSafeInteger(range.to)||range.to<range.from||
+     typeof range.of!=='string'||!range.of)throw new RequestError('Invalid pin ranges',400)
+    return{node:range.node,from:range.from,to:range.to,of:range.of}
+   })
+   const pin=stored.get(raw.id)!
+   pins.push({id:pin.id,badge:pin.badge,note:pin.note,tone:pin.tone,look:pin.look,surface,ranges})
+  }
+  const view:WorkerPinView={pane:binding.pane,windowKey:binding.windowKey,workerId,workerName:worker.name,dispatchId,...(topSurface?{surface:topSurface}:{}),pins}
+  const key=binding.windowKey+'\0'+binding.pane+'\0'+workerId
+  if(pins.length)this.workerPinCache.set(key,{...view,coordinatorId:binding.id,connection:binding.connection,generation:binding.generation})
+  else this.workerPinCache.delete(key)
+  this.emitMap(this.winSubs,binding.windowKey,closed?{type:'worker_pins',...view,closed:true}:{type:'worker_pins',...view})
+  return{ok:true,count:pins.length}
+ }
+ private workerPinTarget(value:unknown):WorkerPinTarget{
+  const target=value??'self'
+  if(typeof target!=='string'||!workerPinTargets.includes(target as WorkerPinTarget))throw new RequestError('Invalid annotation target',400)
+  return target as WorkerPinTarget
+ }
+ private clearWorkerPinViews(workerId:string){
+  let changed=false
+  for(const [key,view] of [...this.workerPinCache]){
+   if(view.workerId!==workerId)continue
+   this.workerPinCache.delete(key)
+   this.emitMap(this.winSubs,view.windowKey,{type:'worker_pins',pane:view.pane,windowKey:view.windowKey,workerId,workerName:view.workerName,dispatchId:view.dispatchId,...(view.surface?{surface:view.surface}:{}),pins:[]})
+   changed=true
+  }
+  return changed
+ }
+ private clearWorkerPinIds(workerId:string,ids:readonly string[]){
+  if(!ids.length)return false
+  const removed=new Set(ids)
+  let changed=false
+  for(const [key,view] of [...this.workerPinCache]){
+   if(view.workerId!==workerId)continue
+   const gone=view.pins.filter(pin=>removed.has(pin.id))
+   if(!gone.length)continue
+   const kept=view.pins.filter(pin=>!removed.has(pin.id))
+   if(kept.length)this.workerPinCache.set(key,{...view,pins:kept})
+   else this.workerPinCache.delete(key)
+   for(const pin of gone)this.emitMap(this.winSubs,view.windowKey,{type:'worker_pins_clear',pane:view.pane,windowKey:view.windowKey,workerId,id:pin.id})
+   changed=true
+  }
+  return changed
+ }
+ private publicWorkerPinView(view:CachedWorkerPinView):WorkerPinView{
+  return{pane:view.pane,windowKey:view.windowKey,workerId:view.workerId,workerName:view.workerName,dispatchId:view.dispatchId,...(view.surface?{surface:view.surface}:{}),pins:view.pins}
+ }
+ private windowWorkerPins(windowKey:string){
+  const out:WorkerPinView[]=[]
+  for(const [key,view] of [...this.workerPinCache]){
+   if(view.windowKey!==windowKey)continue
+   const binding=this.coordinators.byId(view.coordinatorId),worker=this.store.worker(view.workerId)
+   if(!binding?.connection||binding.id!==view.coordinatorId||binding.pane!==view.pane||binding.windowKey!==windowKey||
+    binding.connection!==view.connection||binding.generation!==view.generation||!worker||worker.dismissed||worker.coordinatorId!==binding.id){
+    this.workerPinCache.delete(key);continue
+   }
+   out.push(this.publicWorkerPinView(view))
+  }
+  return out
+ }
+ private windowWorkerAnnotations(windowKey:string){
+  const out:{pane:string;windowKey:string;workerId:string;workerName:string;pins:{id:string;quote:string;badge:string;note:string;tone:WorkerPin['tone'];look:WorkerPin['look']}[]}[]=[]
+  const seen=new Set<string>()
+  for(const summary of this.coordinators.bindings()){
+   if(seen.has(summary.id))continue
+   seen.add(summary.id)
+   for(const binding of this.coordinators.bindingsFor(summary.id)){
+    if(!binding.connection||binding.windowKey!==windowKey)continue
+    const grouped=new Map<string,{pane:string;windowKey:string;workerId:string;workerName:string;pins:{id:string;quote:string;badge:string;note:string;tone:WorkerPin['tone'];look:WorkerPin['look']}[]}>()
+    for(const pin of this.store.coordinatorWorkerPins(binding.id)){
+     const worker=this.store.worker(pin.workerId)
+     if(!worker||worker.dismissed||worker.coordinatorId!==binding.id)continue
+     const group=grouped.get(pin.workerId)??{pane:binding.pane,windowKey:binding.windowKey,workerId:pin.workerId,workerName:pin.workerName,pins:[]}
+     group.pins.push({id:pin.id,quote:pin.quote,badge:pin.badge,note:pin.note,tone:pin.tone,look:pin.look})
+     grouped.set(pin.workerId,group)
+    }
+    out.push(...grouped.values())
+   }
+  }
+  return out
+ }
+ private workerParentRoutes(worker:WorkerRecord){
+  if(!worker.coordinatorId)return [{pane:worker.pane,windowKey:worker.windowKey}]
+  return this.sessions.viewers(worker.coordinatorId).filter(binding=>binding.connection).map(binding=>({pane:binding.pane,windowKey:binding.windowKey}))
+ }
+ private emitWorkerParentClear(route:{pane:string;windowKey:string},ids:string[]){
+  for(const id of ids)this.emitMap(this.winSubs,route.windowKey,{type:'annotations_clear',pane:route.pane,windowKey:route.windowKey,id})
  }
  private workerScope(req:Request,caller:Caller,b:any):{workerId:string;dispatchId?:string}{
   if(caller.role==='host')throw new RequestError('worker routes require a worker capability',403)
@@ -1117,6 +1524,12 @@ export class Broker implements RuntimeHooks{
    return stamped.generation===owner.generation?[stamped]:[]
   })
  }
+ private trayWidgets(binding:CoordinatorBinding|undefined,pane:string,limit=20){
+  return this.store.widgetsFor({coordinatorId:binding?.id,pane},limit,false).reverse().map(widget=>this.publicWidget(widget,binding))
+ }
+ refreshTrayWidgets(binding:CoordinatorBinding){
+  this.emitMap(this.traySubs,binding.pane,{type:'update',widgets:this.trayWidgets(binding,binding.pane,100_000)})
+ }
  private paneStream(pane:string,kind:'tray'|'omp',binding?:CoordinatorBinding){
   const map=kind==='tray'?this.traySubs:this.ompSubs
   const legacyOmp=!binding&&kind==='omp'
@@ -1125,7 +1538,7 @@ export class Broker implements RuntimeHooks{
   return this.stream(map,pane,()=>{
    const snapshot={type:'snapshot'}
    if(kind==='tray'){
-    const widgets=this.store.widgetsFor({coordinatorId:binding?.id,pane},20,false).reverse().map(widget=>this.publicWidget(widget,binding))
+    const widgets=this.trayWidgets(binding,pane)
     if(binding&&this.sessions.acpWakesRequested(binding)){
      const wakes=binding.readOnly?[]:this.store.pendingWakesForCoordinator(binding.id).map(wake=>this.sessions.stamped(wake)).filter(wake=>wake.generation===binding.generation)
      return {...snapshot,widgets,wakes}
@@ -1141,7 +1554,11 @@ export class Broker implements RuntimeHooks{
    if(x.type==='cancel_wake'&&binding&&!binding.readOnly&&x.wake?.coordinatorId===binding.id&&x.wake.generation===binding.generation)return x
    const current=binding&&this.matchingBinding(binding)
    if(binding&&!current)return null
-   if(x.type==='render_widget'&&x.widget.coordinatorId!==current?.id)return
+   if(x.type==='render_widget'){
+    if(x.widget.coordinatorId!==current?.id)return
+    if(current?.readOnly&&x.widget.kind==='html')return {...x,widget:{...x.widget,url:`${this.url}/artifacts/${x.widget.id}`}}
+    return x
+   }
    if(x.type==='snapshot'||x.type==='update')return {...x,workers:this.traySnapshot(pane,current?.id),binding:current}
    if(x.type==='worker_dirty'||x.type==='inspect_worker'){
     const worker=this.store.worker(x.workerId)
@@ -1317,14 +1734,14 @@ export class Broker implements RuntimeHooks{
     error:w.error,task:w.task,summary:w.summary,output:w.output,filesModified:w.filesModified,events:this.store.trayEvents(w.id),planDone:w.plan?.length?w.plan.filter(step=>step.status==='completed').length/w.plan.length:undefined,queuedCount:this.store.queuedWorkerMessages(w.id,false).length||undefined}
   })
  }
- workerView(id:string):WorkerView|undefined{
+ workerView(id:string,binding?:CoordinatorBinding):WorkerView|undefined{
   const worker=this.store.worker(id)
   if(!worker)return
   const tools=this.store.toolsForView(id)
   const questions=this.store.pendingQuestionsForWorker(id)
   const pending=questions.find(q=>this.questions.get(q.id)?.plan)
   const planRequest=pending?{questionId:pending.id,dispatchId:pending.dispatchId,document:this.questions.get(pending.id)!.plan!.document}:undefined
-  return{worker:{...worker,pendingSteer:this.steerSnapshot(id)},planRequest,plan:worker.plan,tools,dispatches:this.store.dispatchesFor(id).map(d=>({...d,images:this.store.dispatchImages(d.id)})),transcript:mergeTranscript(this.store.transcriptFor(id),tools),queuedMessages:this.store.queuedWorkerMessages(id),questions}
+  return{worker:{...worker,pendingSteer:this.steerSnapshot(id)},planRequest,plan:worker.plan,tools,dispatches:this.store.dispatchesFor(id).map(d=>({...d,images:this.store.dispatchImages(d.id)})),transcript:mergeTranscript(this.store.transcriptFor(id),tools),queuedMessages:this.store.queuedWorkerMessages(id),questions,widgets:this.store.workerWidgets(id).map(widget=>this.publicWidget(widget,binding)),annotations:this.store.workerPins(id,'self')}
  }
  requestKey(operation:string,key:string,pane:string,windowKey:string,binding?:CoordinatorBinding){
   return JSON.stringify(binding?[operation,binding.id,key]:[operation,null,pane,windowKey,key])
@@ -1411,6 +1828,7 @@ export class Broker implements RuntimeHooks{
   this.dispatchTokens.delete(workerId)
  }
  startRuntime(workerId:string,dispatchId:string){
+  this.clearWorkerPinViews(workerId)
   const w=this.store.worker(workerId)!,d=this.store.dispatch(dispatchId)!
   this.clearRuntimeTimer(workerId)
   const running=this.store.updateWorker(workerId,{status:'running',startedAt:w.startedAt??now()})
@@ -1488,6 +1906,10 @@ export class Broker implements RuntimeHooks{
  }
  finish(workerId:string,dispatchId:string,status:WorkerOutcome,patch:Partial<WorkerRecord>={},wake?:string){
   this.revalidateMonitorDeliveries(workerId)
+  if(wake!==undefined){
+   const merged=mergeVisualReceipts([...suppressedVisualReceipts(this.store,workerId,dispatchId),visualReceipt(this.store,workerId,dispatchId)])
+   if(merged.widgets.length||merged.annotations)wake+=visualReceiptPrefix+visualMetaText(merged)
+  }
   const reported=this.reported.delete(dispatchId)
   const settled=this.store.db.transaction(():Settlement=>{
    this.store.finishDispatch(dispatchId,status,reported)
@@ -1495,7 +1917,10 @@ export class Broker implements RuntimeHooks{
    const questions=this.store.pendingQuestionsForWorker(workerId).filter(q=>q.dispatchId===dispatchId&&(status!=='done'||!this.questions.has(q.id)))
    const retracted=questions.filter(q=>status!=='failed'||q.kind!=='question').flatMap(q=>this.store.cancelQuestionAndWakes(q))
    if(wake===undefined)return{worker,questions,retracted}
-   if(this.store.hasPendingWorkerMessages(workerId))return{worker,questions,retracted,followUp:this.canDrain(workerId)?this.claimFollowUp(workerId):undefined}
+   if(this.store.hasPendingWorkerMessages(workerId)){
+    this.store.setDispatchWakeSuppressed(dispatchId,true)
+    return{worker,questions,retracted,followUp:this.canDrain(workerId)?this.claimFollowUp(workerId):undefined}
+   }
    return{worker,questions,retracted,wake:this.recordWake(worker.pane,'wake_coordinator',wake,workerId,{dispatchId})}
   }).immediate()
   for(const {id} of settled.questions){
@@ -1987,6 +2412,9 @@ export class Broker implements RuntimeHooks{
   if(!worker)return{ok:false,error:'unknown worker'}
   if(worker.status==='running'||worker.status==='queued')return{ok:false,error:'cannot dismiss active worker'}
   this.discardSteer(id)
+  const parentIds=this.store.workerPins(id,'coordinator').map(pin=>pin.id)
+  for(const route of this.workerParentRoutes(worker))this.emitWorkerParentClear(route,parentIds)
+  this.clearWorkerPinViews(id)
   this.emitWorkerTray(this.store.updateWorker(id,{dismissed:true}))
   return{ok:true}
  }
@@ -2040,6 +2468,8 @@ export class Broker implements RuntimeHooks{
    return{worker_id:id,view,tools,offset,next_offset,has_more:next_offset<events.length,total:events.length}
   }
   const dispatchId=this.store.dispatchesFor(id).at(-1)?.id
+  const visual=mergeVisualReceipts([...suppressedVisualReceipts(this.store,id,dispatchId),visualReceipt(this.store,id,dispatchId)])
+  const visualMeta=visualPage(visual,offset)
   const output=w.output??this.store.transcriptFor(id).filter(e=>e.kind==='message'&&e.dispatchId===dispatchId).map(e=>e.text).join('')
   const output_excerpt=cleanTail(output,fitText(output.trim(),2000,true).length)
   const has_more_output=output.length>output_excerpt.length
@@ -2058,8 +2488,9 @@ export class Broker implements RuntimeHooks{
    tokens:w.tokens??null,context_pct:w.contextPct??null,
    summary:w.summary?fitText(w.summary,800):null,report_path:w.reportPath?fitText(w.reportPath,300):null,
    files_modified,error:w.error?fitText(w.error,220):null,recent_tools:this.store.tools(id,10).map(toolRow),
+   widgets:visualMeta.widgets,annotations:visual.annotations,widgets_total:visual.widgets.length,next_offset:visualMeta.next_offset,
    output_excerpt,total_output_chars:output.length,has_more_output,
-   worker:{id},has_more:has_more_output,total_bytes:Buffer.byteLength(output)
+   worker:{id},has_more:visualMeta.has_more,total_bytes:Buffer.byteLength(output)
   }
  }
  queueWindow(w:Pick<WorkerRecord,'windowKey'>,x:any){

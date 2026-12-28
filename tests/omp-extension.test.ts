@@ -246,9 +246,15 @@ test('native tools, receipts, wake acknowledgement, and widget work with a live 
  expect((await mock.call('read_worker',{worker_id})).details).toMatchObject({worker_id,status:'running'})
  await eventually(()=>!broker.store.pendingWakesForPane('native-pane').some(wake=>wake.id===cancelled.id))
  mock.context.isIdle=()=>true
+ const widgetId='a_'+'1'.repeat(16)
+ broker.store.saveWidget({id:widgetId,workerId:worker_id,dispatchId:dispatch_id,kind:'doc',title:'Notes',summary:'Key points',placement:'inline',pane:'native-pane',windowKey:'native-window',createdAt:Date.now()})
  broker.reportDone(worker_id,dispatch_id,{outcome:'done',subject:'Finished',summary:'Reviewed changes'})
  const [{message,options}]=await eventually(()=>mock.messages.length?mock.messages:undefined)
  expect(message.content).toContain('Reviewed changes')
+ expect(message.content).toContain('\n[tern-orch-visual] ')
+ expect(message.content).toContain(widgetId)
+ expect(message.details.wake.text).toBe(message.content)
+ expect(message.details.wake.dispatchId).toBe(dispatch_id)
  expect(message).toMatchObject({
   customType:'tern-orch-receipt',display:true,
   details:{worker:{name:'Review',status:'done',model:'test-model',toolCount:0}},
@@ -330,7 +336,7 @@ for(const [tool,call,result] of [
 })
 
 test('read_worker renders summary, transcript and tools without dumping page contents',async()=>{
- const {mock,worker_id}=await workerTools()
+ const {broker,mock,worker_id}=await workerTools()
  const read=mock.tools.get('read_worker')
  expect(compactLine(read.renderCall({worker_id,offset:0}))).toBe('Read Review · summary')
  expect(compactLine(read.renderResult(await mock.call('read_worker',{worker_id})))).toBe('Review · summary · running · 0 tools')
@@ -344,6 +350,15 @@ test('read_worker renders summary, transcript and tools without dumping page con
  expect(compactLine(read.renderResult({details:transcript}))).toBe('Review · transcript · 7000 chars · more available')
  const tools={worker_id:'w_unknown',view:'tools',tools:[{name:'shell'}],total:3,has_more:false}
  expect(compactLine(read.renderResult({details:tools}))).toBe('w_unknown · tools · 3 tools')
+ const seen:string[]=[]
+ const original=broker.fetch.bind(broker)
+ broker.fetch=async(req,server)=>{
+  const url=new URL(req.url)
+  if(url.pathname.endsWith('/read'))seen.push(url.search)
+  return original(req,server)
+ }
+ await mock.call('read_worker',{worker_id,view:'summary',offset:2})
+ expect(seen).toEqual(['?view=summary&offset=2'])
 })
 
 test('stop_worker keeps stop and close distinct even when the broker returns only ok',async()=>{
@@ -513,12 +528,15 @@ test('render_widget exposes the coordinator schema and creates widgets for the a
  const pane='widget-pane'
  env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:pane,TERN_WINDOW_KEY:'window'})
  const mock=mockPi(dir,{getSessionFile:()=>undefined,getSessionId:()=>'session'})
- const {properties,additionalProperties}=mock.tools.get('render_widget').parameters
+ const {properties,additionalProperties,anyOf}=mock.tools.get('render_widget').parameters
  expect(additionalProperties).toBe(false)
- expect(Object.keys(properties)).toEqual(['kind','title','summary','placement','height','html','spec'])
- expect(Object.keys(properties).filter(key=>!properties[key].optional)).toEqual(['kind','title'])
- expect(properties.kind.anyOf.map((item:any)=>item.const)).toEqual(['html','chart','table','stats','carousel','doc','media','view'])
+ expect(Object.keys(properties)).toEqual(['kind','title','summary','placement','height','html','spec','widget_id'])
+ expect(properties.widget_id).toMatchObject({optional:true,type:'string',pattern:'^a_[0-9a-f]{16}$'})
  expect(properties.height).toMatchObject({type:'integer',minimum:120,maximum:500})
+ expect(anyOf).toEqual([
+  {properties:{kind:{const:'reference'}},required:['widget_id']},
+  {properties:{kind:{enum:['html','chart','table','stats','carousel','doc','media','view']}},required:['title']},
+ ])
  mock.start()
  await eventually(()=>broker.ompSubs.get(pane)?.size)
  const widget={kind:'doc',title:'Notes',summary:'Edit notes',spec:{text:'Hello'},placement:'inline'}
@@ -531,6 +549,18 @@ test('render_widget exposes the coordinator schema and creates widgets for the a
  const html=await mock.call('render_widget',{kind:'html',title:'Demo',height:240,html:'<p>Demo</p>'})
  expect(html.details.url).toBe(broker.url+'/artifacts/'+html.details.widget_id)
  expect(broker.store.getWidget(html.details.widget_id)).toMatchObject({height:240,placement:'auto'})
+ const renderer=mock.tools.get('render_widget')
+ const delegated=await mock.call('delegate_task',{task:'Visual',name:'Visual'})
+ const workerWidgetId='a_'+'4'.repeat(16)
+ broker.store.saveWidget({id:workerWidgetId,workerId:delegated.details.worker_id,dispatchId:delegated.details.dispatch_id,kind:'doc',title:'Notes',summary:'Key points',placement:'inline',pane,windowKey:'window',createdAt:Date.now()})
+ const referenced=await mock.call('render_widget',{kind:'reference',widget_id:workerWidgetId})
+ expect(referenced.details).toMatchObject({ok:true,widget_id:workerWidgetId,kind:'doc',title:'Notes',placement:'inline'})
+ expect(broker.store.getWidget(workerWidgetId)).toMatchObject({kind:'doc',title:'Notes',summary:'Key points'})
+ expect(compactLine(renderer.renderCall({kind:'reference',widget_id:workerWidgetId}))).toBe('Render reference')
+ expect(compactLine(renderer.renderResult(referenced))).toBe('Render doc · Notes')
+ const promoted=await mock.call('render_widget',{kind:'reference',widget_id:workerWidgetId,placement:'side',title:'ignored',summary:'ignored'})
+ expect(promoted.details).toMatchObject({ok:true,widget_id:workerWidgetId,kind:'doc',title:'Notes',placement:'side'})
+ expect(compactLine(renderer.renderResult(promoted))).toBe('Render doc · Notes · side')
 })
 
 function expectWrappedReceipt(lines:string[],content:string,width:number){
@@ -550,11 +580,15 @@ test('wrapped omp sends direct wakes and exposes worker controls without a widge
  const {worker_id,dispatch_id}=delegated.details
  expect(mock.tools.size).toBe(11)
  expect(mock.tools.get('delegate_task').renderResult(delegated).render(100)).toEqual([`delegate_task worker_id=${worker_id}`])
+ const widgetId='a_'+'2'.repeat(16)
+ broker.store.saveWidget({id:widgetId,workerId:worker_id,dispatchId:dispatch_id,kind:'doc',title:'Notes',summary:'Key points',placement:'inline',pane:'pane',windowKey:'window',createdAt:Date.now()})
  broker.reportDone(worker_id,dispatch_id,{outcome:'done',subject:'Reviewed',summary:'Review complete'})
  const {message,options}=await eventually(()=>mock.messages[0])
  expect(message.customType).toBe('tern-orch-receipt')
  expect(message.content).toStartWith(`Worker ${worker_id} done`)
  expect(message.content).toContain('Review complete')
+ expect(message.content).toContain('\n[tern-orch-visual] ')
+ expect(message.content).toContain(widgetId)
  expect(options).toEqual({triggerTurn:true,deliverAs:'followUp'})
  expectWrappedReceipt(mock.renderers.get('tern-orch-receipt')!(message).render(100),message.content,100)
  mock.commands.get('workers')?.('',mock.context)
@@ -657,11 +691,14 @@ test('omp stream reconnects on connect and heartbeat timeouts and resets the idl
 test('extension replays snapshot wakes once and disconnects on shutdown',async()=>{
  const {broker,dir}=await setup()
  env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:undefined,TERN_WINDOW_PANE:'pane',TERN_WINDOW_KEY:undefined})
- const wake=broker.store.wake({pane:'pane',windowKey:'',kind:'wake_coordinator',text:'Pending completion'})
+ const text='Pending completion\n[tern-orch-visual] '+JSON.stringify({widgets:[{id:'a_123456789abcdef0',title:'Notes',summary:'Key points'}],annotations:1})
+ const wake=broker.store.wake({pane:'pane',windowKey:'',kind:'wake_coordinator',text})
  const mock=mockPi(dir)
  mock.start()
  await eventually(()=>mock.messages.length===1&&broker.store.pendingWakesForPane('pane').length===0)
+ expect(mock.messages[0].message.content).toBe(text)
  expect(mock.messages[0].message.details.wake.id).toBe(wake.id)
+ expect(mock.messages[0].message.details.wake.text).toBe(text)
  broker.store.db.run("UPDATE wakes SET status='pending' WHERE id=?",[wake.id])
  mock.start()
  await eventually(()=>broker.store.pendingWakesForPane('pane').length===0)
@@ -1006,7 +1043,7 @@ test('wrapped omp filters every coordinator detail shape without leaking secrets
   ['delegate_task',{task:'Review',client_request_id:'key'},{worker_id:'w',dispatch_id:'d',worker:{name:'W',status:'done',secret:'leak'},next:'x',secret:'leak'}],
   ['send_to_worker',{worker_id:'w',task:'Follow up',mode:'queue'},{worker_id:'w',message_id:'m',delivery:'queued',reused_session:true,next:'x',secret:'leak'}],
   ['reply_to_worker',{worker_id:'w',question_id:'q',answer:'A'},{ok:true,answer:'A',secret:'leak'}],
-  ['read_worker',{worker_id:'w',view:'summary'},{worker_id:'w',view:'summary',status:'done',summary:'ok',total_chars:40,has_more:true,text:'raw',tools:[{}],output_excerpt:'raw',report_path:'C:/secret',secret:'leak'}],
+  ['read_worker',{worker_id:'w',view:'summary'},{worker_id:'w',view:'summary',status:'done',summary:'ok',widgets:[{id:'a_123456789abcdef0',title:'Notes',summary:'Key points',spec:{secret:'leak'}},null,'invalid'],annotations:2,widgets_total:5,next_offset:1,total_chars:40,has_more:true,text:'raw',tools:[{}],output_excerpt:'raw',report_path:'C:/secret',secret:'leak'}],
   ['stop_worker',{worker_id:'w'},{ok:true,status:'stopped',message:'Stopped',secret:'leak'}],
   ['handoff_session',{agent:'codex',brief:'Continue',next_step:'Check'},{handoff_id:'h',agent:'codex',brief:'Continue',transcript_path:'C:/secret',secret:'leak'}],
   ['read_handoff',{handoff_id:'h'},{handoff_id:'h',total_chars:50,has_more:true,text:'raw',transcript_path:'C:/secret',secret:'leak'}],
@@ -1030,8 +1067,13 @@ test('wrapped omp filters every coordinator detail shape without leaking secrets
  expect(byName.message_session).toMatchObject({args:{message:'Need details'},result:{to:{name:'Project',provider:'codex'}}})
  expect(byName.render_widget.args).toEqual({kind:'html',title:'T'})
  expect(byName.render_widget.result).toEqual({ok:true,widget_id:'a_1',kind:'html',title:'T'})
- expect(byName.read_worker.result).toMatchObject({summary:'ok',total_chars:40,has_more:true})
+ expect(byName.read_worker.result).toMatchObject({summary:'ok',widgets:[{id:'a_123456789abcdef0',title:'Notes',summary:'Key points'}],annotations:2,widgets_total:5,next_offset:1,total_chars:40,has_more:true})
  expect(byName.stop_worker.result).toEqual({ok:true,status:'stopped',message:'Stopped'})
+ const refResult={ok:true,widget_id:'a_'+'3'.repeat(16),kind:'doc',title:'Notes'}
+ current=refResult
+ try{await mock.tools.get('render_widget').execute('call-ref',{kind:'reference',widget_id:refResult.widget_id},undefined,undefined,mock.context)}finally{current=undefined}
+ expect(posts).toHaveLength(cases.length+1)
+ expect(posts.at(-1)).toMatchObject({tool:'omp',id:'call-ref',name:'render_widget',args:{kind:'reference',widget_id:refResult.widget_id},result:refResult})
  for(const [name,keys] of [['handoff_session',['transcript_path']],['read_handoff',['text','transcript_path']],['render_widget',['html','spec']],['message_session',['client_request_id']],['read_worker',['text','tools','output_excerpt','report_path']]] as const)
   for(const key of keys){expect(byName[name].args).not.toHaveProperty(key);expect(byName[name].result).not.toHaveProperty(key)}
 })

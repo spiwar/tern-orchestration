@@ -437,7 +437,7 @@ test('ask_coordinator blocks until reply and read budget paginates large output'
  expect(await b.askCoordinator(workerId,dispatchId,'too late?')).toBe('error: already settled')
  expect(b.store.pendingQuestionsForWorker(workerId)).toEqual([])
  const page=b.readWorker(workerId,0)
- expect(page).toMatchObject({total_bytes:9000,has_more:true})
+ expect(page).toMatchObject({total_bytes:9000,has_more_output:true,has_more:false})
  expect(JSON.stringify(page).length).toBeLessThan(6900)
 })
 test('stop_worker and idempotent client_request_id preserve the original dispatch',async()=>{

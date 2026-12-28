@@ -6,12 +6,12 @@ import {fileURLToPath} from 'node:url'
 import {roleFor,toolsFor,callTool,type McpEnv} from '../src/mcp-server'
 
 type BrokerRequest={path:string;method:string;headers:Headers;body:any}
-async function withBroker(run:(env:McpEnv,requests:BrokerRequest[])=>Promise<void>){
+async function withBroker(run:(env:McpEnv,requests:BrokerRequest[])=>Promise<void>,response:any={ok:true}){
  const dir=mkdtempSync(join(tmpdir(),'orch-mcp-')),path=join(dir,'broker.json'),requests:BrokerRequest[]=[]
  const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
   const url=new URL(req.url)
   requests.push({path:url.pathname+url.search,method:req.method,headers:req.headers,body:req.method==='POST'?await req.json():undefined})
-  return Response.json({ok:true})
+  return Response.json(response)
  }})
  try{
   writeFileSync(path,JSON.stringify({url:server.url.origin,token:'test-token'}))
@@ -30,9 +30,14 @@ test('coordinator exposes exactly eleven coordinator tools',()=>{
  expect(pins).toMatchObject({maxItems:8,items:{required:['quote','badge','note'],additionalProperties:false}})
  expect(pins).toEqual(toolsFor('worker')[0].inputSchema.properties.annotations)
  const widget=tools.find(tool=>tool.name==='render_widget')!.inputSchema
- expect(widget.required).toEqual(['kind','title'])
+ expect(widget.required).toEqual(['kind'])
+ expect(widget.anyOf).toEqual([
+  {properties:{kind:{const:'reference'}},required:['widget_id']},
+  {properties:{kind:{enum:['html','chart','table','stats','carousel','doc','media','view']}},required:['title']},
+ ])
  expect(widget.properties).toMatchObject({
-  kind:{enum:['html','chart','table','stats','carousel','doc','media','view']},title:{type:'string'},summary:{type:'string'},
+  kind:{enum:['html','chart','table','stats','carousel','doc','media','view','reference']},
+  title:{type:'string'},widget_id:{type:'string',pattern:'^a_[0-9a-f]{16}$'},summary:{type:'string'},
   placement:{enum:['auto','inline','side'],default:'auto'},height:{type:'integer',minimum:120,maximum:500},html:{type:'string'},spec:{type:'object'},
  })
  const message=tools.find(tool=>tool.name==='message_session')!.inputSchema
@@ -53,13 +58,23 @@ test('coordinator exposes exactly eleven coordinator tools',()=>{
  expect(handoff.inputSchema.properties.placement.default).toBe('tab')
  expect(tools.find(tool=>tool.name==='read_handoff')?.inputSchema.required).toEqual(['handoff_id'])
 })
-test('worker exposes exactly three worker tools',()=>{
+test('worker exposes exactly five worker tools with worker-specific visuals and annotation target',()=>{
  expect(roleFor({TERN_ORCH_WORKER_ID:'w'})).toBe('worker')
- const tools=toolsFor('worker')
- expect(tools.map(x=>x.name)).toEqual(['report_done','ask_coordinator','report_progress'])
+ const tools=toolsFor('worker'),coordinator=toolsFor('coordinator')
+ expect(tools.map(x=>x.name)).toEqual(['report_done','ask_coordinator','report_progress','render_widget','annotate_chat'])
  const report=tools.find(tool=>tool.name==='report_done')!
  expect(report.inputSchema.required).toEqual(['outcome','subject','summary'])
  expect(report.inputSchema.properties.dispatch_id.type).toBe('string')
+ const widget=tools.find(tool=>tool.name==='render_widget')!,coordWidget=coordinator.find(tool=>tool.name==='render_widget')!
+ expect(widget.inputSchema.required).toEqual(['kind','title'])
+ expect(widget.inputSchema.properties.kind.enum).toEqual(['html','chart','table','stats','carousel','doc','media','view'])
+ expect(widget.inputSchema.properties).not.toHaveProperty('widget_id')
+ expect(widget.description).not.toBe(coordWidget.description)
+ const annotate=tools.find(tool=>tool.name==='annotate_chat')!,coordAnnotate=coordinator.find(tool=>tool.name==='annotate_chat')!
+ expect(annotate.inputSchema.properties.target).toMatchObject({type:'string',enum:['self','coordinator'],default:'self'})
+ expect(annotate.inputSchema.properties.pins).toEqual(coordAnnotate.inputSchema.properties.pins)
+ expect(annotate.description).not.toBe(coordAnnotate.description)
+ expect(coordAnnotate.inputSchema.properties).not.toHaveProperty('target')
 })
 test('coordinator tool schemas leave ACP permissions to the pane',()=>{
  const tools=toolsFor('coordinator')
@@ -67,11 +82,12 @@ test('coordinator tool schemas leave ACP permissions to the pane',()=>{
  expect(tools.find(tool=>tool.name==='send_to_worker')?.inputSchema.properties).toHaveProperty('mode')
 })
 test('role scoping rejects cross-role tools before any broker call',async()=>{
- await expect(callTool('annotate_chat',{}, {TERN_ORCH_WORKER_ID:'w'})).rejects.toThrow('not available')
- await expect(callTool('render_widget',{}, {TERN_ORCH_WORKER_ID:'w'})).rejects.toThrow('not available')
  await expect(callTool('message_session',{message:'hi'}, {TERN_ORCH_WORKER_ID:'w'})).rejects.toThrow('not available')
  await expect(callTool('delegate_task',{}, {TERN_ORCH_WORKER_ID:'w'} as any)).rejects.toThrow('not available')
+ await expect(callTool('list_agents',{}, {TERN_ORCH_WORKER_ID:'w'})).rejects.toThrow(/not available/i)
  await expect(callTool('report_done',{}, {} as any)).rejects.toThrow('not available')
+ await expect(callTool('report_progress',{text:'x'}, {})).rejects.toThrow(/not available/i)
+ await expect(callTool('ask_coordinator',{question:'q'}, {})).rejects.toThrow(/not available/i)
  await expect(callTool('answer_worker',{question_id:'q',answer:'yes'}, {})).rejects.toThrow('not available')
  await expect(callTool('wait_for_workers',{}, {})).rejects.toThrow('not available')
 })
@@ -89,6 +105,7 @@ test('managed coordinator sends its launch authority on every broker call withou
    ['handoff_session',{agent:'codex'},'POST','/api/handoff'],
    ['read_handoff',{handoff_id:'h'},'GET','/api/handoffs/h/read?offset=0'],
    ['render_widget',{kind:'doc',title:'Draft',spec:{text:'Hello'}},'POST','/api/widgets'],
+   ['render_widget',{kind:'reference',widget_id:'a_0123456789abcdef'},'POST','/api/widgets'],
    ['message_session',{to:'renodx-pr',message:'Status?'},'POST','/api/sessions/message'],
    ['annotate_chat',{action:'clear',id:'review'},'POST','/api/annotations'],
   ]
@@ -100,11 +117,25 @@ test('managed coordinator sends its launch authority on every broker call withou
    expect(headers.get('x-tern-connection')).toBe('launch')
    expect(headers.has('x-tern-generation')).toBe(false)
   }
-  expect(requests.find(r=>r.path==='/api/widgets')?.body).toMatchObject({kind:'doc',title:'Draft',spec:{text:'Hello'}})
+  expect(requests.filter(r=>r.path==='/api/widgets').map(r=>r.body)).toEqual([
+   {kind:'doc',title:'Draft',spec:{text:'Hello'},pane:'active',window_key:'window'},
+   {kind:'reference',widget_id:'a_0123456789abcdef',pane:'active',window_key:'window'},
+  ])
   for(const request of requests.filter(r=>r.path==='/api/delegate'||r.path==='/api/handoff'||r.path==='/api/widgets')){
    expect(request.body).toMatchObject({pane:'active',window_key:'window'})
   }
  })
+})
+test('read_worker summary pages widget references with offset and forwards overflow hints',async()=>{
+ const response={
+  worker_id:'w',view:'summary',offset:2,
+  widgets:[{id:'a_0123456789abcdef',title:'Notes',summary:'Key points'}],
+  annotations:1,widgets_total:5,next_offset:3,has_more:true,
+ }
+ await withBroker(async(env,requests)=>{
+  expect(await callTool('read_worker',{worker_id:'w',view:'summary',offset:2},env)).toEqual(response)
+  expect(requests.map(({method,path})=>[method,path])).toEqual([['GET','/api/workers/w/read?view=summary&offset=2']])
+ },response)
 })
 test('managed coordinator rejects a foreign pane before broker I/O and forwards only explicit generation',async()=>{
  await withBroker(async(env,requests)=>{
@@ -125,13 +156,17 @@ test('worker reports do not inherit coordinator authority and legacy delegation 
   await callTool('report_done',{outcome:'done',subject:'done',summary:'done'},worker)
   await callTool('report_progress',{text:'working'},worker)
   await callTool('ask_coordinator',{question:'continue?'},worker)
+  await callTool('render_widget',{kind:'doc',title:'Worker note',placement:'side',spec:{text:'Hi'}},worker)
+  await callTool('annotate_chat',{quote:'Exact',badge:'Check',note:'Details',target:'coordinator'},worker)
   await callTool('delegate_task',{task:'task',pane:'override'},{...env,TERN_PANE:'legacy'})
-  expect(requests.map(r=>r.path)).toEqual(['/api/worker/report','/api/worker/progress','/api/worker/ask','/api/delegate'])
+  expect(requests.map(r=>r.path)).toEqual(['/api/worker/report','/api/worker/progress','/api/worker/ask','/api/worker/widgets','/api/worker/annotations','/api/delegate'])
   for(const {headers} of requests){
    expect(headers.get('authorization')).toBe('Bearer test-token')
    for(const name of ['x-tern-pane','x-tern-connection','x-tern-generation'])expect(headers.has(name)).toBe(false)
   }
-  expect(requests[3].body.pane).toBe('override')
+  expect(requests.find(r=>r.path==='/api/worker/widgets')?.body).toMatchObject({kind:'doc',title:'Worker note',placement:'side',spec:{text:'Hi'},worker_id:'w'})
+  expect(requests.find(r=>r.path==='/api/worker/annotations')?.body).toMatchObject({quote:'Exact',badge:'Check',note:'Details',target:'coordinator',worker_id:'w'})
+  expect(requests.find(r=>r.path==='/api/delegate')?.body.pane).toBe('override')
  })
 })
 test('worker tools prefer the dispatch URL and capability token, which a coordinator never uses',async()=>{
@@ -142,13 +177,19 @@ test('worker tools prefer the dispatch URL and capability token, which a coordin
   await callTool('report_done',{outcome:'done',subject:'done',summary:'done',dispatch_id:'d'},worker)
   await callTool('report_progress',{text:'working'},worker)
   await callTool('ask_coordinator',{question:'continue?'},worker)
+  await callTool('render_widget',{kind:'doc',title:'Worker note',spec:{text:'Hi'},dispatch_id:'d'},worker)
+  await callTool('annotate_chat',{quote:'Exact',badge:'Check',note:'Details',target:'self',dispatch_id:'d'},worker)
+  await expect(callTool('render_widget',{kind:'doc',title:'Spoof',worker_id:'other'},worker)).rejects.toThrow(/worker_id/i)
   await callTool('report_progress',{text:'legacy'},{...env,TERN_ORCH_WORKER_ID:'w',TERN_ORCH_URL:url})
   await callTool('list_agents',{},{...env,...capability})
   expect(requests.map(({path,headers})=>[path.split('?')[0],headers.get('authorization')])).toEqual([
    ['/api/worker/report','Bearer dispatch-capability'],['/api/worker/progress','Bearer dispatch-capability'],['/api/worker/ask','Bearer dispatch-capability'],
+   ['/api/worker/widgets','Bearer dispatch-capability'],['/api/worker/annotations','Bearer dispatch-capability'],
    ['/api/worker/progress','Bearer test-token'],['/api/agents','Bearer test-token'],
   ])
   expect(requests[0].body).toMatchObject({worker_id:'w',dispatch_id:'d'})
+  expect(requests[3].body).toMatchObject({kind:'doc',title:'Worker note',spec:{text:'Hi'},worker_id:'w',dispatch_id:'d'})
+  expect(requests[4].body).toMatchObject({quote:'Exact',badge:'Check',note:'Details',target:'self',worker_id:'w',dispatch_id:'d'})
  })
 })
 test('serveMcp reports tool failures as MCP isError results instead of JSON-RPC transport errors',async()=>{

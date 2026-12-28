@@ -22,7 +22,7 @@ interface Worker {
  summary?:string
  error?:string
 }
-interface Wake {id:string; kind:string; text:string; workerId?:string; questionId?:string; coordinatorId?:string; generation?:number}
+interface Wake {id:string; kind:string; text:string; workerId?:string; dispatchId?:string; questionId?:string; coordinatorId?:string; generation?:number}
 interface Receipt {wake:Wake; worker?:Worker}
 type StreamEvent=
  | {type:'snapshot'; workers:Worker[]; wakes:Wake[]; binding?:Binding}
@@ -716,7 +716,7 @@ let beforeAgentStartRegistered=false
  const text=(description:string)=>Type.String({description})
  const optional=Type.Optional
  const choice=(values:string[],description:string)=>Type.Union(values.map(value=>Type.Literal(value)),{description})
- const object=(properties:Record<string,unknown>)=>Type.Object(properties,{additionalProperties:false})
+ const object=(properties:Record<string,unknown>,options:Record<string,unknown>={})=>Type.Object(properties,{additionalProperties:false,...options})
  const workerId=text('Worker ID')
  const task=text('Task for the worker')
  const question={
@@ -725,6 +725,7 @@ let beforeAgentStartRegistered=false
   worker_id:optional(workerId),
  }
  const offset=optional(Type.Integer({minimum:0,description:'Use next_offset to read the next page.'}))
+ const readOffset=optional(Type.Integer({minimum:0,description:'Use next_offset to read the next page. In summary view, offset indexes widget references; in transcript view, UTF-16 code units; in tools view, rows.'}))
  const target=(args:Record<string,any>,action:string)=>'/api/workers/'+encodeURIComponent(args.worker_id??'x')+'/'+action
  const scope={pane,window_key:windowKey}
  let workers:Worker[]=[]
@@ -769,8 +770,11 @@ let beforeAgentStartRegistered=false
     return {args:detailPick(args,['worker_id','task','mode']),result:detailPick(result,['worker_id','dispatch_id','message_id','delivery','status','steer_fallback','queued_count','waiting_tool'])}
    case 'reply_to_worker':
     return {args:detailPick(args,['worker_id','question_id','answer']),result:detailPick(result,['ok','worker_id','question_id','status','answer'])}
-   case 'read_worker':
-    return {args:detailPick(args,['worker_id','view','offset']),result:detailPick(result,['worker_id','view','offset','status','tool_count','total','total_chars','has_more','next_offset','summary','error','name','agent','model','effort','elapsed_ms'])}
+   case 'read_worker':{
+    const payload=detailPick(result,['worker_id','view','offset','status','tool_count','total','total_chars','has_more','next_offset','widgets_total','summary','error','name','agent','model','effort','elapsed_ms','annotations'])
+    if(Array.isArray(result.widgets))payload.widgets=catalogRows(result.widgets).map(widget=>detailPick(widget,['id','title','summary']))
+    return {args:detailPick(args,['worker_id','view','offset']),result:payload}
+   }
    case 'stop_worker':
     return {args:detailPick(args,['worker_id','close']),result:detailPick(result,['ok','worker_id','status','close','message'])}
    case 'handoff_session':
@@ -778,7 +782,7 @@ let beforeAgentStartRegistered=false
    case 'read_handoff':
     return {args:detailPick(args,['handoff_id','offset']),result:detailPick(result,['handoff_id','source_agent','target_agent','offset','total_chars','next_offset','has_more'])}
    case 'render_widget':
-    return {args:detailPick(args,['kind','title','summary','placement','height']),result:detailPick(result,['ok','widget_id','kind','title','placement'])}
+    return {args:detailPick(args,['kind','widget_id','title','summary','placement','height']),result:detailPick(result,['ok','widget_id','kind','title','placement'])}
    case 'message_session':{
     const to=detailObject(result.to),payload=detailPick(result,['ok','message_id','thread_id','hop','max_hops'])
     if(to)payload.to=detailPick(to,['name','provider','model'])
@@ -931,8 +935,8 @@ let beforeAgentStartRegistered=false
  )
  register('reply_to_worker','Reply to worker','Answer a question from a worker.',object(question),reply,replyRenderers('Reply to','Replied to'),confirmation)
 
- register('read_worker','Read worker','Read the summary, transcript, or tool history of a worker.',object({
-  worker_id:workerId,view:optional(choice(['summary','transcript','tools'],'Worker output to read.')),offset,
+ register('read_worker','Read worker','Read the summary, transcript, or tool history of a worker. Summary view pages widget references via offset.',object({
+  worker_id:workerId,view:optional(choice(['summary','transcript','tools'],'Worker output to read.')),offset:readOffset,
  }), (args,_ctx,request,signal)=>request(target(args,'read')+'?'+query({
   view:args.view??'summary',offset:String(args.offset??0),
  }),undefined,signal),workerRenderers(
@@ -981,15 +985,21 @@ let beforeAgentStartRegistered=false
   d=>toolLine(readTitle(d),quantity(d.total_chars??d.text?.length,'char'),d.has_more?'more available':undefined),
  ))
 
- register('render_widget','Render widget','Render a native Tern widget (chart, table, stats, doc, media, carousel, view) or self-contained HTML for agent feedback, file-free interaction or a side panel. Prefer standalone iframe lines for existing pages, Markdown images or fenced SVG for static visuals. Supply JSON-encoded spec for native widgets or self-contained html for interactive HTML.',object({
-  kind:choice(['html','chart','table','stats','carousel','doc','media','view'],'Widget kind'),
-  title:Type.String({description:'Short widget title',minLength:1,maxLength:200}),
+ register('render_widget','Render widget','Render a native Tern widget (chart, table, stats, doc, media, carousel, view) or self-contained HTML for agent feedback, file-free interaction or a side panel. To reuse an existing widget without duplicating it, pass kind "reference" and its widget_id (title not required). Prefer standalone iframe lines for existing pages, Markdown images or fenced SVG for static visuals.',object({
+  kind:choice(['html','chart','table','stats','carousel','doc','media','view','reference'],'Widget kind, or "reference" to show an existing widget by widget_id.'),
+  title:optional(Type.String({description:'Short widget title (required unless kind is "reference")',minLength:1,maxLength:200})),
   summary:optional(Type.String({description:'Brief text alternative',maxLength:500})),
   placement:optional(Type.Union(['auto','inline','side'].map(value=>Type.Literal(value)),{default:'auto'})),
   height:optional(Type.Integer({minimum:120,maximum:500,description:'Inline HTML height in pixels (default 360).'})),
-  html:optional(text('Self-contained HTML/CSS/JS. Use window.ternWidget.send(event, data) for feedback.')),
+  html:optional(text('For html, supply self-contained HTML/CSS/JS using Tern theme variables. Use window.ternWidget.send(event, data) for feedback.')),
   spec:optional(Type.String({description:'JSON-encoded spec object for native widgets: chart {"kind":"bars"|"spark"|"line"|"area"|"donut" with "series", "scatter" with "points", "heatmap" with "cells"}, table {"cols","rows"}, stats {"items"}, carousel {"slides"}, doc {"text"}, media {"path"}, or TSP view {"k","p","c"}.'})),
- }), (args,_ctx,request,signal)=>request('/api/widgets',{...args,...scope},signal),toolRenderers('Render widget',
+  widget_id:optional(Type.String({description:'Existing widget id to reference when kind is "reference"',pattern:'^a_[0-9a-f]{16}$'})),
+ },{anyOf:[
+  {properties:{kind:{const:'reference'}},required:['widget_id']},
+  {properties:{kind:{enum:['html','chart','table','stats','carousel','doc','media','view']}},required:['title']},
+ ]}), (args,_ctx,request,signal)=>request('/api/widgets',args.kind==='reference'
+  ?{kind:'reference',widget_id:args.widget_id,placement:args.placement,...scope}
+  :{...args,...scope},signal),toolRenderers('Render widget',
   args=>toolLine('Render '+(args.kind||'widget'),preview(args.title),preview(args.summary)),
   d=>toolLine('Render '+(d.kind||'widget'),preview(d.title),d.placement==='side'&&!d.inline?'side':undefined,
    wrapped&&d.widget_id?'widget_id='+d.widget_id:undefined),

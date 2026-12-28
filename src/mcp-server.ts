@@ -11,7 +11,7 @@ export interface McpEnv{
  [k:string]:any
 }
 export const mcpProtocolVersions:readonly string[]=['2025-11-25','2025-06-18','2025-03-26','2024-11-05']
-const workerTools=['report_done','ask_coordinator','report_progress']
+const workerTools=['report_done','ask_coordinator','report_progress','render_widget','annotate_chat']
 const coordTools=['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','stop_worker','handoff_session','read_handoff','render_widget','message_session','annotate_chat']
 export function roleFor(env:McpEnv=process.env){return env.TERN_ORCH_WORKER_ID?'worker':'coordinator'}
 function obj(properties:any={},required:string[]=[]){return{type:'object',properties,required,additionalProperties:false}}
@@ -26,17 +26,38 @@ const pinFields={
  look:{type:'string',enum:pinLooks,default:'underline'},
 }
 const pins={type:'array',minItems:1,maxItems:8,items:obj(pinFields,['quote','badge','note']),description:'Pin review notes to exact quotes in the coordinator chat.'}
+const widgetContent={
+ summary:str('Brief text alternative',{maxLength:500}),
+ placement:{type:'string',enum:['auto','inline','side'],default:'auto'},
+ height:{type:'integer',minimum:120,maximum:500,description:'Inline HTML height in pixels (default 360).'},
+ html:str('For html, supply self-contained HTML/CSS/JS using Tern theme variables. Use window.ternWidget.send(event, data) for feedback.'),
+ spec:{type:'object',description:'Native spec: chart {kind: bars|spark|line|area|donut with series, scatter with points, heatmap with cells}, table {cols, rows}, stats {items}, carousel {slides}, doc {text}, media {path}, or TSP view {k, p, c}.'},
+}
+const coordRenderWidget={
+ type:'object',
+ properties:{
+  kind:{type:'string',enum:[...WIDGET_KINDS,'reference'],description:'Widget kind, or "reference" to show an existing widget by widget_id.'},
+  title:str('Short widget title (required unless kind is "reference")',{minLength:1,maxLength:200}),
+  widget_id:str('Existing widget id to reference when kind is "reference"',{pattern:'^a_[0-9a-f]{16}$'}),
+  ...widgetContent,
+ },
+ required:['kind'],
+ additionalProperties:false,
+ anyOf:[
+  {properties:{kind:{const:'reference'}},required:['widget_id']},
+  {properties:{kind:{enum:WIDGET_KINDS}},required:['title']},
+ ],
+}
+const workerRenderWidget=obj({
+ kind:{type:'string',enum:WIDGET_KINDS,description:'Widget kind'},
+ title:str('Short widget title',{minLength:1,maxLength:200}),
+ ...widgetContent,
+},['kind','title'])
+const coordAnnotateChat=obj({action:{type:'string',enum:['add','clear'],default:'add'},pins,...pinFields})
+const workerAnnotateChat=obj({action:{type:'string',enum:['add','clear'],default:'add'},pins,...pinFields,target:{type:'string',enum:['self','coordinator'],default:'self',description:'Where to place pins: "self" pins your worker card (default); "coordinator" sends review pins to the coordinator chat.'}})
 export const schemas:Record<string,any>={
- annotate_chat:obj({action:{type:'string',enum:['add','clear'],default:'add'},pins,...pinFields}),
- render_widget:obj({
-  kind:{type:'string',enum:WIDGET_KINDS},
-  title:str('Short widget title',{minLength:1,maxLength:200}),
-  summary:str('Brief text alternative',{maxLength:500}),
-  placement:{type:'string',enum:['auto','inline','side'],default:'auto'},
-  height:{type:'integer',minimum:120,maximum:500,description:'Inline HTML height in pixels (default 360).'},
-  html:str('For html, supply self-contained HTML/CSS/JS using Tern theme variables. Use window.ternWidget.send(event, data) for feedback.'),
-  spec:{type:'object',description:'Native spec: chart {kind: bars|spark|line|area|donut with series, scatter with points, heatmap with cells}, table {cols, rows}, stats {items}, carousel {slides}, doc {text}, media {path}, or TSP view {k, p, c}.'},
- },['kind','title']),
+ annotate_chat:coordAnnotateChat,
+ render_widget:coordRenderWidget,
  report_done:obj({annotations:pins,outcome:{type:'string',enum:['done','succeeded','failed','stopped'],description:'Terminal outcome for the active dispatch. succeeded is an alias for done.'},subject:str('Short outcome subject'),summary:str('Result summary in 3–5 sentences and at most 800 characters'),files_modified:{type:'array',items:{type:'string'},description:'Files modified'},report_path:str('Optional full report path'),dispatch_id:str('Current dispatch ID from the task prompt. Pass it explicitly for follow-ups.')},['outcome','subject','summary']),
  ask_coordinator:obj({question:str('Question that blocks this worker until the coordinator answers'),options:{type:'array',items:{type:'string'},description:'Optional answer choices'},dispatch_id:str('Optional dispatch id')},['question']),
  report_progress:obj({text:str('Brief progress update'),dispatch_id:str('Optional dispatch id')},['text']),
@@ -44,7 +65,7 @@ export const schemas:Record<string,any>={
  delegate_task:obj({task:str('Task to delegate to a live worker agent'),name:str('Short CamelCase worker name (<=32 characters). Auto-generated if omitted.'),agent:str('Tern ACP agent ID. If omitted, use the unique ready agent matching the model, or default to codex.'),model:str('Model ID or name advertised by list_agents'),effort:str('Reasoning effort advertised by list_agents'),cwd:str('Working directory; defaults to the coordinator cwd'),isolation:{type:'string',enum:['current','worktree'],description:'Run in current directory or isolated git worktree'},pane:str('Tern pane'),client_request_id:str('Idempotency key for safe retries')},['task']),
  send_to_worker:obj({worker_id:str('Worker id'),task:str('Follow-up task'),mode:{type:'string',enum:['queue','steer','steer_after_tool','interrupt'],default:'queue',description:'Queue coalesces follow-ups into the next turn. Steer delivers mid-turn when supported and queues otherwise. Steer_after_tool tries native steering, otherwise interrupts once current tools finish. Interrupt cancels the current turn immediately.'}},['worker_id','task']),
  reply_to_worker:obj({worker_id:str('Worker id'),question_id:str('Question id from the worker'),answer:str('Answer to deliver')},['question_id','answer']),
- read_worker:obj({worker_id:str('Worker id'),view:{type:'string',enum:['summary','transcript','tools'],default:'summary',description:'Worker summary, plain-text transcript, or tool history'},offset:{type:'integer',minimum:0,default:0,description:'Use next_offset for the next page. Counts UTF-16 code units in transcript view and rows in tools view.'}},['worker_id']),
+ read_worker:obj({worker_id:str('Worker id'),view:{type:'string',enum:['summary','transcript','tools'],default:'summary',description:'Worker summary with paged widget references, plain-text transcript, or tool history'},offset:{type:'integer',minimum:0,default:0,description:'Use next_offset for the next page. Counts widget references in summary view, UTF-16 code units in transcript view, and rows in tools view.'}},['worker_id']),
  stop_worker:obj({worker_id:str('Worker id'),close:bool('Close the worker process entirely rather than only cancelling the active turn')},['worker_id']),
  handoff_session:obj({agent:str('Target agent ID: codex, claude, copilot, agy, omp, vibe, or a custom Tern ACP agent'),model:str('Optional target model ID, e.g. gpt-5.4, opus'),effort:{type:'string',enum:['auto','minimal','low','medium','high','xhigh','max','off'],description:'Optional reasoning/thinking effort'},placement:{type:'string',enum:['tab','split'],default:'tab',description:'Open the target agent in a new Tern tab (default) or split'},brief:str('Optional concise departing notes (decisions made, open risks) to include ahead of transcript history'),next_step:str('Optional instruction for what the target agent should do next'),transfer_workers:bool('Move active and recent orchestration workers from this pane to the new tab tray (default true)')},['agent']),
  read_handoff:obj({handoff_id:str('Handoff ID from a [Tern Handoff ...] header'),offset:{type:'integer',minimum:0,default:0,description:'Use next_offset to read the next page of the saved full transcript'}},['handoff_id']),
@@ -55,21 +76,28 @@ export const schemas:Record<string,any>={
   client_request_id:str('Optional idempotency key for safe retries'),
  },['message']),
 }
+const workerDescriptions:Record<string,string>={
+ render_widget:'Render a native Tern widget inline in your worker card for the coordinator and user to inspect. Same eight kinds (chart, table, stats, doc, media, carousel, view) or self-contained HTML. Worker widgets always render inline in your worker view regardless of requested placement. Prefer standalone iframe lines for existing pages, Markdown images or fenced SVG for static visuals.',
+ annotate_chat:'Add review pins to your worker card (target "self", default) or the coordinator chat (target "coordinator") using quote, badge and note or a pins array. Use action clear with an id to remove one pin or omit id to clear all.',
+}
+const workerSchemas:Record<string,any>={...schemas,render_widget:workerRenderWidget,annotate_chat:workerAnnotateChat}
 const descriptions:Record<string,string>={
  annotate_chat:'Add review pins to this chat using quote, badge and note or a pins array. Use action clear with an id to remove one pin or omit id to clear all.',
- render_widget:'Render a native Tern widget (chart, table, stats, doc, media, carousel, view) or self-contained HTML for agent feedback, file-free interaction or a side panel. Prefer standalone iframe lines for existing pages, Markdown images or fenced SVG for static visuals.',
+ render_widget:'Render a native Tern widget (chart, table, stats, doc, media, carousel, view) or self-contained HTML for agent feedback, file-free interaction or a side panel. To reuse an existing widget without duplicating it, pass kind "reference" and its widget_id (title not required). Prefer standalone iframe lines for existing pages, Markdown images or fenced SVG for static visuals.',
  list_agents:'List external Tern ACP agents, their models and efforts, this conversation’s workers, and other live peer sessions. Filter by agent for its full catalog. Continue with next_offset. If catalog_status is refreshing, read again without refresh.',
  delegate_task:'Delegate asynchronously to an external Tern ACP agent and return immediately so the user can keep chatting. Completions wake this chat automatically. Prefer native subagents when available, unless the user asks for a specific external agent or provider, a model not offered natively, or Tern orchestration.',
  send_to_worker:'Continue or iterate on an existing worker in any state (running, done, or closed), reusing its session and context instead of spawning a new worker. Prefer this for follow-ups, review fixes, or debug iterations on the same files or topic.',
- read_worker:'Read a compact worker summary, a page of plain-text transcript, or a page of tool history.',
+ read_worker:'Read a compact worker summary with paged widget references, a page of plain-text transcript, or a page of tool history.',
  handoff_session:'Hand off this session to another Tern agent/model in a new tab (or split) with a budgeted transcript, full saved transcript file, live git state, and optional transfer of active workers.',
  read_handoff:'Read pages of a saved full handoff transcript by handoff_id.',
  message_session:'Send an asynchronous message or reply to another live Tern orchestrator session (listed in list_agents sessions). Delivers when the target tab is idle; replies wake this chat automatically.',
 }
 export function toolsFor(role:string){
- const names=role==='worker'?workerTools:coordTools
+ const worker=role==='worker'
+ const names=worker?workerTools:coordTools
  return names.map(name=>({
-  name,description:descriptions[name]??`tern-orchestration ${name}`,inputSchema:schemas[name],
+  name,description:(worker?workerDescriptions[name]:undefined)??descriptions[name]??`tern-orchestration ${name}`,
+  inputSchema:worker?workerSchemas[name]:schemas[name],
   ...(name==='list_agents'||name==='read_handoff'?{annotations:{readOnlyHint:true}}:{}),
  }))
 }
@@ -102,7 +130,9 @@ export async function callTool(name:string,args:any,env:McpEnv=process.env){
   if(args.worker_id!==undefined&&args.worker_id!==worker_id)throw new Error('worker_id does not match the worker capability')
   if(name==='report_done')return api(env,'/api/worker/report',{worker_id,dispatch_id,report:args})
   if(name==='report_progress')return api(env,'/api/worker/progress',{...args,worker_id,dispatch_id})
-  return api(env,'/api/worker/ask',{...args,worker_id,dispatch_id})
+  if(name==='ask_coordinator')return api(env,'/api/worker/ask',{...args,worker_id,dispatch_id})
+  if(name==='render_widget')return api(env,'/api/worker/widgets',{...args,worker_id,dispatch_id})
+  return api(env,'/api/worker/annotations',{...args,worker_id,dispatch_id})
  }
  const pane=env.TERN_PANE||env.TERN_WINDOW_PANE||'pane'
  if(env.TERN_ORCH_CONNECTION&&args.pane!==undefined&&args.pane!==pane)throw new Error('tool pane does not match the coordinator pane')
@@ -123,7 +153,10 @@ export async function callTool(name:string,args:any,env:McpEnv=process.env){
    if(ms>=500)console.warn(`list_agents: MCP waited ${ms}ms (refresh=${args.refresh===true}, timeout=${signal.aborted})`)
   }
  }
- if(name==='render_widget')return api(env,'/api/widgets',{...args,pane,window_key:env.TERN_WINDOW_KEY??''})
+ if(name==='render_widget'){
+  const body=args.kind==='reference'?{kind:'reference',widget_id:args.widget_id,...(args.placement!==undefined?{placement:args.placement}:{})}:{...args}
+  return api(env,'/api/widgets',{...body,pane,window_key:env.TERN_WINDOW_KEY??''})
+ }
  if(name==='delegate_task'){
   const r=await api(env,'/api/delegate',{...args,mode:undefined,wait:undefined,timeout_ms:undefined,pane:args.pane??pane,window_key:env.TERN_WINDOW_KEY??'',cwd:args.cwd??env.mcpBroker?.cwd??process.cwd()})
   return {...r,next:'Worker spawned as a live agent card in your Tern tray. End your turn so the user can keep chatting. Completion will wake this chat automatically.'}

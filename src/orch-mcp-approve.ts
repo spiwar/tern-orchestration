@@ -2,7 +2,7 @@ import type {AcpMessage,AcpMiddleware} from './acp-gateway'
 import {toolsFor} from './mcp-server'
 import {providerProfile,type ProviderProfile} from './provider-profiles'
 
-export const orchestrationToolNames=['coordinator','worker'].flatMap(role=>toolsFor(role).map(tool=>tool.name))
+export const orchestrationToolNames=[...new Set(['coordinator','worker'].flatMap(role=>toolsFor(role).map(tool=>tool.name)))]
 const knownTools=new Set(orchestrationToolNames)
 const mcpName=/^mcp__tern[-_]orchestration__(\w+)$/i
 const qualifiedName=/^([\w.-]+)[:/]\s*([\w.-]+)$/
