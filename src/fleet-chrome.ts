@@ -205,12 +205,13 @@ export function jobsStrip(jobs:FleetJob[],enabled:boolean){
 function jobTabTone(status:FleetJob['status']){
  return status==='failed'?'error':status==='done'?'success':status==='running'?'accent':'muted'
 }
-export function jobsOverlay(jobs:FleetJob[],selected:FleetJob,follow:boolean,output:string,canCancel:boolean){
+export function jobsOverlay(jobs:FleetJob[],selected:FleetJob,follow:boolean,output:string,canCancel:boolean|((job:FleetJob)=>boolean),notice?:{text:string;tone?:string}){
  const id='orch.jobs',progress=parseJobProgress(output)
+ const canCancelJob=(job:FleetJob)=>typeof canCancel==='function'?canCancel(job):canCancel
  const items=jobs.map(j=>({
   id:j.ref,label:oneLine(j.label),badge:j.exitCode==null?j.status:'exit '+j.exitCode,tone:jobTabTone(j.status),
   title:j.command??j.label,
-  ...(j.cancellable&&j.endedAt==null&&canCancel?{close:'Cancel '+oneLine(j.label)}:{}),
+  ...(j.cancellable&&j.endedAt==null&&canCancelJob(j)?{close:'Cancel '+oneLine(j.label)}:{}),
  }))
  return {id:'orch.overlay.jobs',k:'overlay',p:{role:'omp.overlay.jobs',size:'full',modal:true},c:[
   col(id+'.body','',[
@@ -226,8 +227,9 @@ export function jobsOverlay(jobs:FleetJob[],selected:FleetJob,follow:boolean,out
     row(id+'.controls','omp.jobs.controls',[
      txt(id+'.status','omp.jobs.status',selected.status+(selected.exitCode==null?'':' · exit '+selected.exitCode)),
      elapsed(id+'.time',selected.startedAt,selected.endedAt),
-     ...(selected.cancellable&&selected.endedAt==null&&canCancel?[btn(id+'.cancel','Cancel job','orch.jobs.cancel='+selected.ref)]:[]),
+     ...(selected.cancellable&&selected.endedAt==null&&canCancelJob(selected)?[btn(id+'.cancel','Cancel job','orch.jobs.cancel='+selected.ref)]:[]),
     ]),
+    ...(notice?[txt(id+'.notice','',notice.text,{tone:notice.tone??'error'})]:[]),
     ...(progress?[col(id+'.widget','omp.jobs.widget',[jobWidgetNode(id+'.widget.body',selected.label,progress)])]:[]),
     {id:id+'.output',k:'code',p:{role:'omp.jobs.output',text:output,follow,scroll:true}}
    ],{grow:1})
@@ -242,7 +244,8 @@ type FleetEvents={
  workers():TrayWorkerSnapshot[]
  readOnly?():boolean
  jobs?():BackgroundJob[]
- cancelJob?(job:FleetJob):void
+ cancelJob?(job:FleetJob):void|Promise<{ok:boolean;error?:string}|void>
+ canCancelJob?(job:FleetJob):boolean
  retryWorker?(id:string,dispatch:string):Promise<boolean>
  sendWorker?(id:string,text:string,mode:'steer'|'queue'):unknown
 }
@@ -270,6 +273,7 @@ export class FleetChrome{
  address?:Address
  private selected?:string
  private paused?:string
+ private cancel?:{ref:string;pending?:boolean;error?:string}
  private retry?:Retry
  private mounted=new Map<string,ViewNode>()
  private jobsAnchor?:string|null
@@ -285,7 +289,7 @@ export class FleetChrome{
  reset(ops:any[],transcript=true){
   this.tapeOpen=false
   this.follow=true
-  this.selected=this.paused=this.address=this.retry=undefined
+  this.selected=this.paused=this.cancel=this.address=this.retry=undefined
   this.jobsAnchor=undefined
   this.forgetJobs(ops)
   for(const node of this.mounted.values())ops.push(['del',node.id])
@@ -358,8 +362,11 @@ export class FleetChrome{
   this.mount(ops,'orch.overlay.tape','layer',this.tapeOpen?tapeNode(this.events.workers(),jobs,this.follow,!this.writable,previous?.p?.start):undefined)
   if(previous&&this.tapeOpen&&!ops.some(op=>op[1]==='orch.tape'))ops.push(['set','orch.tape',{now:Date.now()}])
   const job=jobs.find(j=>j.ref===this.selected)
-  if(!job){this.selected=undefined;this.paused=undefined}
-  this.mount(ops,'orch.overlay.jobs','layer',job?jobsOverlay(jobs,job,this.paused===undefined,this.paused??job.output,this.writable&&!!this.events.cancelJob):undefined)
+  if(!job){this.selected=undefined;this.paused=undefined;this.cancel=undefined}
+  else if(this.cancel&&this.cancel.ref!==job.ref)this.cancel=undefined
+  const canCancel=(candidate:FleetJob)=>this.writable&&!!this.events.cancelJob&&(this.events.canCancelJob?.(candidate)??true)&&candidate.cancellable&&candidate.endedAt==null&&!(this.cancel?.pending&&this.cancel.ref===candidate.ref)
+  const notice=job&&this.cancel?.ref===job.ref?(this.cancel.error?{text:this.cancel.error,tone:'error'}:this.cancel.pending?{text:'Cancelling…',tone:'muted'}:undefined):undefined
+  this.mount(ops,'orch.overlay.jobs','layer',job?jobsOverlay(jobs,job,this.paused===undefined,this.paused??job.output,canCancel,notice):undefined)
   const r=this.retry
   this.mount(ops,'orch.retry','layer',r?{id:'orch.retry',k:'overlay',p:{modal:true},c:[
    col('orch.retry.body','',[
@@ -402,11 +409,31 @@ export class FleetChrome{
    this.follow=true
    this.selected=job.ref
    this.paused=undefined
-  }else if(name==='orch.jobs.close')this.selected=undefined
+   this.cancel=undefined
+  }else if(name==='orch.jobs.close'){this.selected=undefined;this.cancel=undefined}
   else if(name==='orch.jobs.follow')this.paused=this.paused===undefined?this.jobs.find(j=>j.ref===this.selected)?.output:undefined
   else if(name==='orch.jobs.cancel'){
    const job=this.jobs.find(j=>j.ref===id&&(this.selected===id||value==='tab'))
-   if(this.writable&&job?.cancellable&&job.endedAt==null)this.events.cancelJob?.(job)
+   if(job&&this.writable&&job.cancellable&&job.endedAt==null&&this.events.cancelJob&&(!this.events.canCancelJob||this.events.canCancelJob(job))){
+    if(this.cancel?.pending&&this.cancel.ref===job.ref){this.refresh();return true}
+    const state={ref:job.ref,pending:true} as {ref:string;pending?:boolean;error?:string}
+    this.cancel=state
+    const settle=(result:unknown)=>{
+     if(this.cancel!==state)return
+     const failed=result===false||!!result&&typeof result==='object'&&'ok' in result&&result.ok===false
+     if(failed){
+      const error=result&&typeof result==='object'&&'error' in result&&typeof result.error==='string'&&result.error.trim()?result.error.trim():'Cancel failed'
+      state.pending=false
+      state.error=error
+     }else this.cancel=undefined
+     this.refresh()
+    }
+    try{
+     const result=this.events.cancelJob(job)
+     if(result instanceof Promise)void result.then(settle,error=>settle({ok:false,error:error instanceof Error&&error.message?error.message:'Cancel failed'}))
+     else settle(result)
+    }catch(error){settle({ok:false,error:error instanceof Error&&error.message?error.message:'Cancel failed'})}
+   }
   }else if(name==='agent.steer'){
    if(this.writable&&w&&this.events.sendWorker&&id!==this.address?.id)this.address={id,draft:{text:'',cursor:0},undo:[]}
   }else if(name==='composer.to.clear')this.address=undefined

@@ -217,7 +217,7 @@ test('Only an active, specifically cancellable job with a handler can be cancell
  const cancelled:string[]=[]
  let readOnly=false
  const second=job({id:'second',label:'cargo test',command:'cargo test',output:'second output',cancellable:true})
- const {ops,act,p}=setup([],{jobs:()=>[job({cancellable:true}),second],cancelJob:j=>cancelled.push(j.id),readOnly:()=>readOnly})
+ const {ops,act,p}=setup([],{jobs:()=>[job({cancellable:true}),second],cancelJob:j=>{cancelled.push(j.id)},readOnly:()=>readOnly})
  act('tray.open=terminal')
  const view=JSON.stringify(ops())
  expect(view).toContain('Cancel job')

@@ -1,5 +1,5 @@
 import {FleetChrome,btn,col,doneGroup,donePageOps,doneRef,fleetJobs,isLive,modelLine,oneLine,row,txt,updateChildren,updateView,workerActions,type FleetJob,type ProviderDone,type ViewNode} from './fleet-chrome'
-import {foregroundJobs,type BackgroundJob} from './background-jobs'
+import {foregroundJobs,outputLimit,type BackgroundJob} from './background-jobs'
 import {InspectorIdentity} from './inspector-identity'
 import {jobWidgetNode,parseJobProgress} from './job-progress'
 export {tapeNode} from './fleet-chrome'
@@ -44,7 +44,7 @@ import type {ImageRelay} from './image-relay'
 import {WorkerComposer,workerKeyText,type ComposerEvents} from './worker-composer'
 import {WorkerQuestion} from './worker-questions'
 import {startFastWinStdin} from './win-stdin'
-import {acpToolIdentity,deliveryLabel,incompleteArgument,ToolDisplay,toolDetailQuery,type CoordinatorCall,type ToolDetailQuery} from './tool-display'
+import {acpToolIdentity,deliveryLabel,incompleteArgument,isRemoteTool,ToolDisplay,toolDetailQuery,type CoordinatorCall,type ToolDetailQuery} from './tool-display'
 export type {ToolDetailQuery} from './tool-display'
 import {parsePeerMessageWake,type ParsedPeerMessage} from './peer-messaging'
 import {createModelDecorationState,decorateModelPickerOps,formatModelLabel,modelProviderIcon,resetModelDecorationState} from './model-icons'
@@ -59,6 +59,7 @@ const PASTE_START='\x1b[200~',PASTE_END='\x1b[201~'
 const MEDIA_PASTE_PROBE=16384
 const MAX_CLIPBOARD_PACKET=256*1024
 const activeToolStatus=(status:unknown)=>status==='running'||status==='pending'||status==='in_progress'
+type Props=Record<string,any>
 export function apc(verb:string,body:any){return `\x1b_tsp;${verb};${JSON.stringify(body)}${ST}`}
 export function trayFrame(s:number,ops:any[],sf='acp'){return tspOutput('f',{sf,s,ops},`orch${s}`,65_536)}
 function tspOutput(verb:string,message:object,id:string,limit:number){
@@ -275,13 +276,68 @@ function countLabel(n:number,label:string){
 function charLabel(length:number){
  return length>=1000?(length/1000).toFixed(1)+'k chars':countLabel(length,'char')
 }
+function rawField(value:unknown){
+ return typeof value==='string'?value:''
+}
+function arrayArg(value:unknown){
+ return Array.isArray(value)?value.filter((item):item is string=>typeof item==='string'):undefined
+}
+function commandText(argv:unknown){
+ const parts=arrayArg(argv)
+ return parts?parts.map(part=>/[\s"'`]/.test(part)?JSON.stringify(part):part).join(' '):rawField(argv).trim()
+}
+function byteLabel(bytes:number){
+ return bytes>=1024*1024?(bytes/(1024*1024)).toFixed(1)+' MB':bytes>=1024?(bytes/1024).toFixed(1)+' KB':bytes+' B'
+}
+function remoteState(value:unknown,settled?:boolean,result?:Props){
+ const state=stringField(value)
+ if(state)return state
+ const exit=result?.exitCode
+ if(result?.error||result?.ok===false||typeof exit==='number'&&Number.isFinite(exit)&&exit!==0)return 'failed'
+ return settled?'done':'running'
+}
+function remoteStateTone(state:string){
+ if(state==='done')return 'success'
+ if(state==='failed'||state==='timed_out')return 'error'
+ if(state==='cancelled'||state==='canceled')return 'muted'
+ if(state==='running')return 'accent'
+ return 'warning'
+}
+function remoteStateLabel(state:string){
+ return state==='timed_out'?'timeout':state==='canceled'?'cancelled':state
+}
+function hostText(host:Props){
+ const id=host.id!=null?String(host.id):''
+ return stringField(host.name)||(id?'host '+id:'host')
+}
+ function hostStateTone(host:Props){
+  const state=stringField(host.state).toLowerCase()
+  if(host.error||(stringField(host.kind)!=='local'&&host.compatible===false)||['error','failed','offline','disconnected','unavailable'].includes(state))return 'error'
+  if(['connected','ready','online','attached','ok','done'].includes(state))return 'success'
+  if(['connecting','pending','asking','unknown'].includes(state))return 'warning'
+  return 'accent'
+ }
+ function hostInfoText(host:Props){
+  const info=host.info&&typeof host.info==='object'&&!Array.isArray(host.info)?host.info as Record<string,unknown>:undefined
+  if(!info)return ''
+  return Object.entries(info).map(([key,value])=>key+': '+(typeof value==='string'?value:JSON.stringify(value))).join(' · ')
+ }
+function jobOutput(job:Props){
+ const stdout=rawField(job.stdout),stderr=rawField(job.stderr),error=stringField(job.error)
+ const parts:string[]=[]
+ if(stdout.trim())parts.push(stdout.trimEnd())
+ if(stderr.trim())parts.push((stdout.trim()?'stderr:\n':'')+stderr.trimEnd())
+ if(error&&!stderr.includes(error))parts.push('error: '+error)
+ return parts.join('\n')
+}
 type RowWorker={id:string;name:string;agent:string}
 type RowState={call:CoordinatorCall;worker?:RowWorker;widget?:WidgetSpec;hidden:boolean;open:boolean;native?:boolean}
 function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded,native}:RowState):ViewNode|undefined{
  if(call.failed)return
  const {tool,args,result,settled}=call
  const r=result??{}
- if(r.ok===false||r.error&&!(tool==='read_worker'&&r.status))return
+ const remote=isRemoteTool(tool)
+ if(!remote&&(r.ok===false||r.error&&!(tool==='read_worker'&&r.status)))return
  if(tool==='message_session'){
   const message=stringField(args.message)
   if(!message)return
@@ -430,6 +486,154 @@ function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded,nat
     ])
    })))
    if(native&&!target&&!details.length)return
+   break
+  }
+  case 'list_hosts':{
+   icon('list')
+   verb='Hosts'
+   const hosts=Array.isArray(r.hosts)?r.hosts.filter((host):host is Props=>!!host&&typeof host==='object'):undefined
+   const toolchains=arrayArg(args.toolchains)
+   if(!hosts){
+    const error=stringField(r.error)
+    if(error){label('failed','error');preview=oneLine(error);body(error)}
+    else if(toolchains?.length)meta='toolchains: '+toolchains.join(', ')
+    if(native&&!error)return
+    break
+   }
+   meta=[countLabel(hosts.length,'host'),toolchains?.length?'toolchains: '+toolchains.join(', '):undefined].filter(Boolean).join(' · ')
+   if(!hosts.length){preview='No hosts';break}
+   const lines=hosts.map(host=>[
+    hostText(host),stringField(host.state)||'unknown',stringField(host.kind),
+    Number.isFinite(host.rtt_ms)?host.rtt_ms+' ms':undefined,
+    stringField(host.kind)!=='local'&&host.compatible===false?'incompatible':undefined,stringField(host.error),
+    hostInfoText(host),
+   ].filter(Boolean).join(' · '))
+   const issue=hosts.find(host=>hostStateTone(host)==='error')
+   preview=issue?oneLine([hostText(issue),stringField(issue.error)||stringField(issue.state)].filter(Boolean).join(' · ')):hosts.map(hostText).join(', ')
+   body(lines.join('\n'))
+   details.push(row(id+'.hosts','orch.chips',hosts.map((host,i)=>badge(id+'.host.'+i,
+    hostText(host)+' · '+(stringField(host.state)||'unknown'),hostStateTone(host))),{wrap:true}))
+   break
+  }
+  case 'remote_exec':{
+   icon('terminal')
+   verb='Run'
+   const host=stringField(r.host)||stringField(args.host)||'remote'
+   target=host
+   const state=remoteState(r.state??args.state,settled,r)
+   label(remoteStateLabel(state),remoteStateTone(state))
+   const jobId=stringField(r.job_id)||stringField(args.job_id)
+   const exit=Number.isFinite(r.exitCode)?r.exitCode:undefined
+   meta=exit!==undefined?'exit '+exit:''
+   const cwd=stringField(r.cwd)||stringField(args.cwd)
+   const command=commandText(r.argv??args.argv)
+   const output=jobOutput(r)
+   const fallback=stringField(r.error)||(exit!==undefined?'exit '+exit:remoteStateLabel(state))
+   preview=output?oneLine(output):command||fallback
+   if(output||settled)body([
+    jobId?'job: '+jobId:undefined,cwd?'cwd: '+cwd:undefined,
+    command?'$ '+command:undefined,output||fallback,
+   ].filter(Boolean).join('\n'))
+   break
+  }
+  case 'remote_job':{
+   const action=stringField(args.action)||(Array.isArray(r.jobs)?'list':r.text!==undefined||r.next_offset!==undefined||r.has_more!==undefined?'output':'status')
+   icon(action==='output'?'file':'terminal')
+   if(action==='list'){
+    verb='Jobs'
+    const jobs=Array.isArray(r.jobs)?r.jobs.filter((job):job is Props=>!!job&&typeof job==='object'):undefined
+    if(!jobs){
+     const error=stringField(r.error)
+     if(error){label('failed','error');preview=oneLine(error);body(error)}
+     if(native&&!error)return
+     break
+    }
+    const running=jobs.filter(job=>remoteState(job.state,true,job)==='running').length
+    meta=[countLabel(jobs.length,'job'),running?running+' running':undefined].filter(Boolean).join(' · ')
+    if(!jobs.length){preview='No jobs';break}
+    preview=jobs.map(job=>[stringField(job.host)||'host',remoteStateLabel(remoteState(job.state,true,job))].join(' · ')).join(', ')
+    body(jobs.map(job=>{
+     const state=remoteState(job.state,true,job)
+     return [stringField(job.job_id),stringField(job.host),remoteStateLabel(state),
+      Number.isFinite(job.exitCode)?'exit '+job.exitCode:undefined,commandText(job.argv)].filter(Boolean).join(' · ')
+    }).join('\n'))
+    details.push(row(id+'.jobs','orch.chips',jobs.map((job,i)=>{
+     const state=remoteState(job.state,true,job)
+     return badge(id+'.job.'+i,[stringField(job.host)||'host',remoteStateLabel(state)].join(' · '),remoteStateTone(state))
+    }),{wrap:true}))
+    break
+   }
+   if(action==='output'){
+    verb='Output'
+    const host=stringField(r.host)||stringField(args.host)||'remote'
+    target=host
+    const stream=stringField(r.stream)||stringField(args.stream)
+    const offset=Number.isFinite(r.offset)?r.offset:Number.isFinite(args.offset)?args.offset:undefined
+    const nextOffset=Number.isFinite(r.next_offset)?r.next_offset:undefined
+    const jobId=stringField(r.job_id)||stringField(args.job_id)
+    meta=[stream,offset!==undefined?'offset '+offset:undefined].filter(Boolean).join(' · ')
+    const text=rawField(r.text),error=stringField(r.error)
+    if(!text&&error){label('failed','error');preview=oneLine(error);body([jobId?'job: '+jobId:undefined,error].filter(Boolean).join('\n'));break}
+    const dropped=Number.isFinite(r.dropped_bytes)&&r.dropped_bytes>0?r.dropped_bytes:undefined
+    const truncated=r.truncated===true||dropped!==undefined
+    preview=oneLine(text)||'No output'
+    if(text||jobId)body([jobId?'job: '+jobId:undefined,text?text.trimEnd():undefined].filter(Boolean).join('\n'))
+    if(r.has_more===true||truncated)label([
+     r.has_more===true?(nextOffset!==undefined?'more · '+nextOffset:'more'):undefined,
+     truncated?(dropped!==undefined?'truncated · '+byteLabel(dropped):'truncated'):undefined,
+    ].filter(Boolean).join(' · '),'accent')
+    else if(text)label(charLabel(text.length))
+    break
+   }
+   verb=action==='cancel'?'Cancel':'Status'
+   const host=stringField(r.host)||stringField(args.host)||'remote'
+   target=host
+   const state=remoteState(r.state??args.state,settled,r)
+   label(remoteStateLabel(state),remoteStateTone(state))
+   const jobId=stringField(r.job_id)||stringField(args.job_id)
+   const exit=Number.isFinite(r.exitCode)?r.exitCode:undefined
+   meta=exit!==undefined?'exit '+exit:''
+   const cwd=stringField(r.cwd)||stringField(args.cwd)
+   const command=commandText(r.argv??args.argv)
+   const output=jobOutput(r)
+   const fallback=stringField(r.error)||(exit!==undefined?'exit '+exit:remoteStateLabel(state))
+   preview=output?oneLine(output):command||fallback
+   if(output||settled)body([
+    jobId?'job: '+jobId:undefined,cwd?'cwd: '+cwd:undefined,
+    command?'$ '+command:undefined,output||fallback,
+   ].filter(Boolean).join('\n'))
+   break
+  }
+  case 'remote_transfer':{
+   icon('swap')
+   verb='Transfer'
+   const source=args.source&&typeof args.source==='object'?args.source as Props:undefined
+   const destination=args.destination&&typeof args.destination==='object'?args.destination as Props:undefined
+   const srcHost=stringField(source?.host),dstHost=stringField(destination?.host)
+   target=[srcHost||(source?'local':undefined),dstHost||(destination?'local':undefined)].filter(Boolean).join(' → ')||stringField(r.host)||'remote'
+   const strategy=stringField(r.strategy)||stringField(args.strategy)
+   const revision=stringField(r.revision)||stringField(args.revision)
+   const transferId=stringField(r.transfer_id)
+   const bytes=Number.isFinite(r.bytes)?r.bytes:undefined
+   const files=Array.isArray(r.files)?r.files.length:Number.isFinite(r.files)?r.files:undefined
+   meta=[strategy,bytes!==undefined?byteLabel(bytes):undefined,files!==undefined?countLabel(files,'file'):undefined].filter(Boolean).join(' · ')
+   const failed=r.ok===false||!!stringField(r.error)
+   const state=failed?'failed':transferId||settled?'done':'running'
+   label(remoteStateLabel(state),remoteStateTone(state))
+   const srcPath=stringField(source?.path),dstPath=stringField(destination?.path)||stringField(r.path)
+   preview=failed?oneLine(stringField(r.error)):''
+   const lines=[
+    transferId?'transfer: '+transferId:undefined,
+    source?['from',srcHost,srcPath].filter(Boolean).join(' '):undefined,
+    destination||r.path?['to',dstHost,dstPath].filter(Boolean).join(' '):undefined,
+    strategy?'strategy: '+strategy:undefined,revision?'revision: '+revision:undefined,
+    bytes!==undefined?'bytes: '+bytes:undefined,
+    stringField(r.sha256)?'sha256: '+stringField(r.sha256):undefined,
+    files!==undefined?'files: '+files:undefined,
+    stringField(r.error)?'error: '+stringField(r.error):undefined,
+   ].filter(Boolean)
+   if(lines.length)body(lines.join('\n'))
+   if(native&&!details.length&&!preview)return
    break
   }
   default:return
@@ -917,7 +1121,8 @@ export interface TspEvents extends ComposerEvents{
  sendWorker?(id:string,text:string,mode:FollowUpMode,images?:WorkerImage[]):unknown
  submitPlan?(id:string,input:PlanDecision):Promise<boolean>
  jobs?():BackgroundJob[]
- cancelJob?(job:FleetJob):void
+ cancelJob?(job:FleetJob):void|Promise<{ok:boolean;error?:string}|void>
+ canCancelJob?(job:FleetJob):boolean
  retryWorker?(id:string,dispatch:string):Promise<boolean>
  widgetOpen?(id:string):void
  widgetEvent?(id:string,event:string,data:any):void
@@ -1073,6 +1278,30 @@ const donePagePrefix='orch.done.screen.'
 type DoneEntry={ref:string;label:string;detail?:string;source?:DockNode;item?:string;createdAt?:number}
 type DonePage={id:string;entries:DoneEntry[];index:number;drawn:number;sequence:number;acked:number}
 const receiptPattern=/^Worker (w_[a-f0-9]+) ((?:done|failed|stopped)(?=[:.](?:\s|$))|asks(?=:(?:\s|$))|finished(?= dispatch d_[a-f0-9]+ without report_done\.(?:\s|$)))([\s\S]*)$/
+const remoteReceiptPattern=/^\[Remote job (rj_[a-f0-9]+) ([a-z_]+) on ([^\]\r\n]+)\](?:\s*([\s\S]*))?$/
+function remoteReceiptNode(id:string,match:RegExpMatchArray,hidden:boolean,open:boolean):ViewNode{
+ const [,jobId,rawState,host,rawRest='']=match
+ const state=rawState.toLowerCase()
+ const status=state==='done'?'done':state==='failed'||state==='timed_out'?'failed':state==='cancelled'||state==='canceled'?'stopped':'asked'
+ const tone=status==='done'?'success':status==='failed'?'error':status==='stopped'?'muted':'warning'
+ const label=remoteStateLabel(state)
+ const rest=rawRest.trim()
+ const exit=rest.match(/^exit\s+(-?\d+|none)\b/i)?.[1]
+ const line=exit!==undefined?(exit.toLowerCase()==='none'?'exit none':'exit '+exit):label
+ const details=['job: '+jobId,rest].filter(Boolean).join('\n')
+ return col(id,'omp.fleet.receipt',[
+  row(id+'.head','orch.line',[
+   {id:id+'.icon',k:'icon',p:{role:'orch.ico',name:'terminal'}},
+   txt(id+'.name','omp.fleet.receipt.name',host),
+   txt(id+'.verb','omp.fleet.receipt.verb',label,{tone}),
+   txt(id+'.line','omp.fleet.receipt.line',oneLine(line)),
+   row(id+'.acts','orch.right',[disclosure(id,open)]),
+  ],{actions:{click:'orch.receipt.toggle='+id}}),
+  col(id+'.detail',open?'orch.receipt.detail.open':'orch.receipt.detail',[
+   txt(id+'.body','orch.body',details),
+  ]),
+ ],{ref:jobId,status,hidden})
+}
 function peerFooterStart(block:string){
  const footer=/\r?\n\r?\n(?:Reply with message_session\(\{[^\r\n]*?\breply_to:\s*"(msg_[a-f0-9]+)"[^\r\n]*\}\) only if a substantive answer is needed — do not send courtesy acknowledgments\.|Final message in this thread \(exchange limit reached\); do not reply\.)$/.exec(block)
  if(footer&&(!footer[1]||block.startsWith('Peer message '+footer[1]+' ')))return footer.index
@@ -1084,7 +1313,7 @@ function wakeBlocks(text:string){
   const end=match.index!,next=end+match[0].length
   const peer=text.startsWith('Peer message msg_',start)
   if(peer&&peerFooterStart(text.slice(start,end))===undefined)continue
-  if(!receiptPattern.test(text.slice(next))&&!/^Peer message msg_[a-f0-9]+ /.test(text.slice(next))){
+  if(!receiptPattern.test(text.slice(next))&&!remoteReceiptPattern.test(text.slice(next))&&!/^Peer message msg_[a-f0-9]+ /.test(text.slice(next))){
    if(peer)return []
    continue
   }
@@ -1099,12 +1328,13 @@ const ompEncodedMarker='[tern-orch-b64]'
 const ompEncodedEnd='[/tern-orch-b64]'
 function decodeOmpReceipt(raw:string){
  if(raw.startsWith(ompReceiptMarker))return {text:raw.slice(ompReceiptMarker.length),encoded:false}
+ if(remoteReceiptPattern.test(raw))return {text:raw,encoded:false}
  if(!raw.startsWith(ompEncodedMarker)||!raw.endsWith(ompEncodedEnd))return
  const payload=raw.slice(ompEncodedMarker.length,-ompEncodedEnd.length).replace(/\s+/g,'')
  if(!payload||!/^[A-Za-z0-9_-]+$/.test(payload))return
  const text=Buffer.from(payload,'base64url').toString('utf8')
  if(Buffer.from(text,'utf8').toString('base64url')!==payload)return
- if(!receiptPattern.test(text)&&!parsePeerMessageWake(text))return
+ if(!receiptPattern.test(text)&&!remoteReceiptPattern.test(text)&&!parsePeerMessageWake(text))return
  return {text,encoded:true}
 }
 function nodeContent(props:Record<string,unknown>){
@@ -2230,6 +2460,12 @@ export class TspProxy{
       receipts.push(receiptNode(id,wake,worker,hidden,!!prompt.expanded?.has(id),!!this.events.readOnly?.()))
       continue
      }
+     const remote=block.match(remoteReceiptPattern)
+     if(remote){
+      const id='orch.receipt.'+safeKey(root)+'.'+i
+      receipts.push(remoteReceiptNode(id,remote,hidden,!!prompt.expanded?.has(id)))
+      continue
+     }
      const peer=parsePeerMessageWake(block)
      if(!peer){receipts.length=0;break}
      peer.body=block.slice(0,peerFooterStart(block)).replace(/^[^\r\n]+\r?\n\r?\n/,'')
@@ -2473,6 +2709,10 @@ export class TspProxy{
    case 'read_handoff':return !!stringField(args.handoff_id)
    case 'render_widget':return !!(stringField(args.kind)||stringField(args.title)||stringField(args.summary))
    case 'annotate_chat':return args.action==='clear'||Array.isArray(args.pins)||!!stringField(args.quote)
+   case 'list_hosts':return Array.isArray(result?.hosts)||!!stringField(args.toolchains)||args.details===true
+   case 'remote_exec':return !!(stringField(args.host)||stringField(args.job_id)||Array.isArray(args.argv)||stringField(result?.job_id))
+   case 'remote_job':return !!(stringField(args.action)||stringField(args.job_id)||Array.isArray(result?.jobs)||result?.text!==undefined)
+   case 'remote_transfer':return !!(args.source&&typeof args.source==='object'||args.destination&&typeof args.destination==='object'||stringField(result?.transfer_id))
   }
   return false
  }
@@ -5891,7 +6131,7 @@ export class TspProxy{
   return j.ev==='send'&&this.composerInputId&&(j.sf===undefined||j.sf===this.surfaceId||
    typeof j.sf==='string'&&j.sf.startsWith(workerScreenPrefix))&&
    (j.id===this.composerInputId||typeof j.id==='string'&&/^orch\.(?:worker|to)\.input\./.test(j.id))&&
-   typeof j.text==='string'&&(receiptPattern.test(j.text)||parsePeerMessageWake(j.text)||parseHandoffHeader(j.text))
+   typeof j.text==='string'&&(receiptPattern.test(j.text)||remoteReceiptPattern.test(j.text)||parsePeerMessageWake(j.text)||parseHandoffHeader(j.text))
  }
  private rewriteAckFrame(frame:string,osc:boolean){
   const other=this.discardPasteEnd===undefined?frame:''
@@ -6648,9 +6888,38 @@ export function acpArgvAgent(argv:string[]){
  }
  return session?.split(':')[0]||undefined
 }
+function remoteJobsFrom(value:unknown):BackgroundJob[]|undefined{
+ if(!Array.isArray(value))return
+ const jobs:BackgroundJob[]=[],seen=new Set<string>()
+ for(const raw of value){
+  if(!raw||typeof raw!=='object')continue
+  if(!('kind' in raw)||raw.kind!=='remote'||!('id' in raw)||typeof raw.id!=='string'||!/^(?:rj_[0-9a-f]{32}|rt_[0-9a-f]+(?:_\d+)?)$/.test(raw.id))continue
+  if(!('sessionId' in raw)||typeof raw.sessionId!=='string'||!raw.sessionId||!('label' in raw)||typeof raw.label!=='string'||!raw.label.trim()||!('output' in raw)||typeof raw.output!=='string')continue
+  if(!('startedAt' in raw)||typeof raw.startedAt!=='number'||!Number.isFinite(raw.startedAt)||!('status' in raw))continue
+  const status=raw.status
+  if(status!=='running'&&status!=='paused'&&status!=='done'&&status!=='failed'&&status!=='stopped'&&status!=='unlisted')continue
+  const active=status==='running'||status==='paused'
+  const endedAt=active?undefined:'endedAt' in raw&&typeof raw.endedAt==='number'&&Number.isFinite(raw.endedAt)?raw.endedAt:raw.startedAt
+  const key='remote\0'+raw.id
+  if(seen.has(key))continue
+  seen.add(key)
+  const command='command' in raw&&typeof raw.command==='string'&&raw.command?raw.command.slice(0,2048):undefined
+  const cwd='cwd' in raw&&typeof raw.cwd==='string'&&raw.cwd?raw.cwd:undefined
+  const exitCode='exitCode' in raw&&typeof raw.exitCode==='number'&&Number.isInteger(raw.exitCode)?raw.exitCode:undefined
+  const cancellable='cancellable' in raw&&raw.cancellable===true
+  jobs.push({
+   id:raw.id,sessionId:raw.sessionId,kind:'remote',label:raw.label.trim().slice(0,200),
+   ...(command?{command}:{}),...(cwd?{cwd}:{}),startedAt:raw.startedAt,
+   ...(endedAt!=null?{endedAt}:{}),...(exitCode!=null?{exitCode}:{}),
+   status,output:raw.output.slice(-outputLimit),cancellable:active&&cancellable,
+  })
+ }
+ return jobs
+}
 export function createTrayBridge(o:{
  pane:string;sourceAgent?:string;proxy:()=>TspProxy;
  onWorkers:(workers:TrayWorkerSnapshot[])=>void;
+ onRemoteJobs?:(jobs:BackgroundJob[])=>void;
  request:(path:string,body:any,write?:boolean)=>Promise<any>|undefined;
  setMode?:(mode:NormalizedPermissionMode)=>void;
  setModel?:(model:string)=>void;
@@ -6658,7 +6927,7 @@ export function createTrayBridge(o:{
 }){
  const isOmp=o.sourceAgent?providerProfile(o.sourceAgent).id==='omp':false
  const managedAcp=!!(o.pane&&o.sourceAgent&&!isOmp)
- let syncedWritable=false,switching=false
+ let syncedWritable=false,switching=false,remoteKey=''
  let snapshot=Promise.withResolvers<boolean>()
  let attached:TspProxy|undefined
  const wakes=managedAcp?new AcpWakes({
@@ -6713,6 +6982,8 @@ export function createTrayBridge(o:{
    syncedWritable=false
    wakes?.reset(transcript)
    o.onWorkers([])
+   remoteKey=''
+   o.onRemoteJobs?.([])
    const resetTranscript=transcript&&(isOmp||switching)
    switching=false
    o.proxy().resetSession(resetTranscript)
@@ -6725,7 +6996,16 @@ export function createTrayBridge(o:{
    if(m.type==='snapshot')snapshot.resolve(true)
    if((m.type==='snapshot'||m.type==='update')&&Array.isArray(m.widgets))proxy.setWidgets(m.widgets)
    if(m.type==='render_widget'&&m.widget)proxy.mountWidget(m.widget)
-   if(m.workers){o.onWorkers(m.workers);proxy.workersUpdated(!!o.pane)}
+   let jobsChanged=false
+   if(m.type==='snapshot'||m.type==='update'){
+    const next=Array.isArray(m.remoteJobs)?remoteJobsFrom(m.remoteJobs):m.type==='snapshot'?[]:undefined
+    if(next){
+     const key=JSON.stringify(next)
+     if(key!==remoteKey&&(remoteKey!==''||next.length>0)){remoteKey=key;o.onRemoteJobs?.(next);jobsChanged=true}
+    }
+   }
+   if(m.workers){o.onWorkers(m.workers);jobsChanged=true}
+   if(jobsChanged)proxy.workersUpdated(!!o.pane)
    if(!o.isReadOnly()&&(m.type==='snapshot'||!syncedWritable)){
     syncedWritable=true
     if(!o.setMode)proxy.syncMode()
@@ -6785,10 +7065,15 @@ export async function runTspWrap(argv:string[]){
  let resizePort=0;(async()=>{const r=(p.stderr as ReadableStream<Uint8Array>).getReader();const dec=new TextDecoder();let s='';for(;;){const x=await r.read();if(x.done)break;s+=dec.decode(x.value);const m=s.match(/TERN_ORCH_RESIZE_PORT=(\d+)/);if(m)resizePort=Number(m[1]);if(/error|traceback|winerror/i.test(s))debug({event:'stderr',text:s.slice(-4000)})}})().catch(e=>debug({event:'stderr-error',error:String(e)}))
  const udp=createSocket('udp4')
  const sendResize=(cols:number,rows:number)=>{if(resizePort)udp.send(`${cols},${rows}\n`,resizePort,'127.0.0.1')}
- let workers:TrayWorkerSnapshot[]=[]
+ let workers:TrayWorkerSnapshot[]=[],remoteJobs:BackgroundJob[]=[]
+ const jobs=()=>{
+  const active=foreground?.jobs()??[]
+  return remoteJobs.length?[...active,...remoteJobs]:active
+ }
  const bridge=createTrayBridge({
   pane,sourceAgent,proxy:()=>proxy,
   onWorkers:next=>{workers=next},
+  onRemoteJobs:next=>{remoteJobs=next},
   request:(path,body,write)=>tray.request(path,body,write),
   setMode:mode=>tray.setMode(mode),
   setModel:model=>tray.setModel(model),
@@ -6820,7 +7105,15 @@ export async function runTspWrap(argv:string[]){
     const result=await tray.request(`/api/workers/${encodeURIComponent(id)}/view`)
     if(result)try{return await result.json() as WorkerView}catch{}
    },
-  jobs:foreground?.jobs,
+  jobs,
+  cancelJob:async job=>{
+   if(job.kind!=='remote')return {ok:false,error:'Only remote jobs can be cancelled'}
+   const current=remoteJobs.find(item=>item.id===job.id)
+   if(!current||fleetJobs([],[current])[0]?.ref!==job.ref||!current.cancellable||current.endedAt!=null)return {ok:false,error:'Remote job is no longer active'}
+   const result=await tray.remoteJob(current.id)
+   return result.ok?{ok:true}:{ok:false,error:result.error}
+  },
+  canCancelJob:job=>job.kind==='remote'&&remoteJobs.some(item=>fleetJobs([],[item])[0]?.ref===job.ref&&item.cancellable&&item.endedAt==null),
   retryWorker:async(id,dispatch_id)=>!!await tray.request('/api/workers/'+encodeURIComponent(id)+'/retry',{dispatch_id},true),
   submitPlan:async(id,input)=>{
    const response=await tray.request(`/api/workers/${encodeURIComponent(id)}/plan`,input)

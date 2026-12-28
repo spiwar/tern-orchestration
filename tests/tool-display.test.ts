@@ -843,6 +843,28 @@ test('Tern ACP partial identity patches hydrate custom rows while errors keep na
  expect(queries).toEqual([])
 })
 
+test('remote tools classify across ACP and wrapped native forms with parsed arguments',()=>{
+ const args={host:'alpha',argv:['git','status'],cwd:'/repo'}
+ for(const source of [
+  {title:'mcp__tern-orchestration__remote_exec',target:JSON.stringify(args)},
+  {title:'tern-orchestration/remote_exec',target:'host="alpha", argv=["git","status"], cwd="/repo"'},
+  {title:'call_mcp_tool',target:'ServerName="tern-orchestration", ToolName="remote_exec", Arguments='+JSON.stringify(args)},
+ ]){
+  expect(acpToolIdentity(source).coordinator).toMatchObject({tool:'remote_exec',args})
+ }
+ expect(acpToolIdentity({role:'omp.tool.remote_exec',name:'remote_exec',title:'remote_exec',target:'remote_exec intent',key:'call_1'}).coordinator)
+  .toMatchObject({tool:'remote_exec'})
+ expect(normalizeToolProps({title:'tern-orchestration/remote_exec',target:'host="alpha", argv=["git","status"], cwd="/repo"'}))
+  .toMatchObject({name:'mcp',title:'Run remote',target:'alpha',meta:['tern-orchestration']})
+ expect(toolDetailQuery({tool:'remote_exec',args,settled:true,nativeKey:'call_1'})).toEqual({tool:'omp',id:'call_1',name:'remote_exec'})
+ expect(toolDetailQuery({tool:'remote_exec',args,settled:true})).toBeUndefined()
+ expect(normalizeToolProps({title:'tern-orchestration/remote_job',target:JSON.stringify({action:'output',job_id:'rj_1',stream:'stderr',offset:10})}))
+  .toMatchObject({title:'Read job output',target:'stderr · offset 10'})
+ expect(normalizeToolProps({title:'tern-orchestration/remote_transfer',target:JSON.stringify({
+  source:{host:'local',path:'C:/a'},destination:{host:'alpha',path:'/b'},strategy:'snapshot',
+ })})).toMatchObject({title:'Transfer files',target:'local · alpha · snapshot'})
+})
+
 test('native omp concise tools still apply their key for detail queries and fallback rows',async()=>{
  const queries:unknown[]=[]
  const view=proxyView('omp',{toolDetail:async query=>{

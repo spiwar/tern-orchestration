@@ -750,6 +750,18 @@ let beforeAgentStartRegistered=false
   return picked
  }
 
+ function bounded(value:unknown,limit=16*1024){
+  return typeof value==='string'&&value.length>limit?value.slice(0,limit)+'…':value
+ }
+
+ function jobDetail(value:unknown){
+  const job=detailPick(value,['job_id','host','argv','cwd','state','startedAt','endedAt','exitCode','timeout_ms','error','truncated','dropped_bytes'])
+  const source=detailObject(value)
+  if(typeof source?.stdout==='string')job.stdout=bounded(source.stdout)
+  if(typeof source?.stderr==='string')job.stderr=bounded(source.stderr)
+  return job
+ }
+
  function toolDetailPayload(name:string,args:Fields,result:Fields){
   switch(name){
    case 'list_agents':{
@@ -792,6 +804,29 @@ let beforeAgentStartRegistered=false
     const payload=detailPick(args,['action','quote','badge','note','id','tone','look'])
     if(Array.isArray(args.pins))payload.pins=args.pins.map(pin=>detailPick(pin,['id','quote','badge','note','tone','look']))
     return {args:payload,result:detailPick(result,['ok','count','ids','cleared'])}
+   }
+   case 'list_hosts':{
+    const payload:Fields={}
+    if(Array.isArray(result.hosts))payload.hosts=result.hosts.map(host=>detailPick(host,['id','name','state','kind','rtt_ms','compatible','error','info']))
+    return {args:detailPick(args,['details','toolchains']),result:payload}
+   }
+   case 'remote_exec':
+    return {args:detailPick(args,['host','argv','cwd','timeout_ms','background','client_request_id']),result:jobDetail(result)}
+   case 'remote_job':{
+    const payload:Fields={}
+    if(Array.isArray(result.jobs))payload.jobs=result.jobs.map(jobDetail)
+    else if(typeof result.text==='string')payload.text=bounded(result.text)
+    if(!Array.isArray(result.jobs))Object.assign(payload,detailPick(result,['job_id','host','stream','offset','next_offset','has_more','truncated','dropped_bytes']))
+    if(!Array.isArray(result.jobs)&&typeof result.text!=='string')Object.assign(payload,jobDetail(result))
+    return {args:detailPick(args,['action','job_id','offset','stream']),result:payload}
+   }
+   case 'remote_transfer':{
+    const payload=detailPick(result,['host','transfer_id','bytes','sha256','path','strategy','revision','files'])
+    const source=detailPick(args.source,['host','path']),destination=detailPick(args.destination,['host','path'])
+    const pickedArgs=detailPick(args,['strategy','revision','untracked','overwrite'])
+    if(Object.keys(source).length)pickedArgs.source=source
+    if(Object.keys(destination).length)pickedArgs.destination=destination
+    return {args:pickedArgs,result:payload}
    }
   }
   return {args:detailPick(args,[]),result:detailPick(result,[])}
@@ -1045,16 +1080,238 @@ let beforeAgentStartRegistered=false
   ...pinFields,quote:optional(pinFields.quote),badge:optional(pinFields.badge),note:optional(pinFields.note),
  }), (args,_ctx,request,signal)=>request('/api/annotations',args,signal),toolRenderers('Annotate chat',annotationLine,annotationLine))
 
+ function block(lines:string[],compact:boolean,limit=160){
+  const shown=lines.slice(0,limit)
+  return {
+   render(width?:number){
+    const size=Number.isFinite(width)&&width&&width>0?Math.max(16,Math.floor(width)):160
+    return shown.map(line=>oneLine(line,size))
+   },
+   invalidate(){},
+   isTranscriptBlockCompact:()=>compact,
+  }
+ }
+
+ function expandedLines(summary:string,lines:string[],expanded:boolean|undefined,limit=32){
+  return expanded?block(lines,false,limit):component(summary)
+ }
+
+ function hostName(host:Fields){
+  return String(host.name??(host.id!=null?'host '+host.id:'host'))
+ }
+
+ function hostSummary(host:Fields){
+  const rtt=typeof host.rtt_ms==='number'?host.rtt_ms+'ms':undefined
+  return [hostName(host),host.state??'unknown',host.kind,rtt,host.compatible===false?'incompatible':undefined].filter(Boolean).join(' · ')
+ }
+
+ function hostExpanded(host:Fields){
+  const info=detailObject(host.info)
+  const parts=[hostSummary(host)]
+  if(host.error)parts.push('error: '+host.error)
+  if(info&&Object.keys(info).length){
+   const pairs=Object.entries(info).map(([key,value])=>key+': '+(typeof value==='string'?value:JSON.stringify(value)))
+   parts.push(pairs.join(' · '))
+  }
+  return parts.join(' · ')
+ }
+
+ function bytesLabel(bytes:number){
+  if(bytes<1024)return bytes+' B'
+  if(bytes<1024*1024)return (bytes/1024).toFixed(1).replace(/\.0$/,'')+' KB'
+  return (bytes/1024/1024).toFixed(1).replace(/\.0$/,'')+' MB'
+ }
+
+ function outputLines(text:unknown,limit=16*1024){
+  if(typeof text!=='string'||!text)return []
+  const clipped=text.length>limit
+  const lines=(clipped?text.slice(0,limit):text).split(/\r?\n/).filter(line=>line.trim())
+  if(clipped)lines.push('… output truncated; use remote_job({action:"output"}) for more')
+  return lines
+ }
+
+ function jobLines(job:Fields){
+  const lines=['job: '+(job.job_id??'?')+' · host: '+(job.host??'?')]
+  if(Array.isArray(job.argv))lines.push('argv: '+job.argv.join(' '))
+  if(job.cwd)lines.push('cwd: '+job.cwd)
+  const timing=typeof job.startedAt==='number'&&typeof job.endedAt==='number'?' · '+elapsed(job.endedAt-job.startedAt):''
+  lines.push('state: '+(job.state??'unknown')+(job.exitCode!=null?' · exit '+job.exitCode:'')+timing)
+  if(job.error)lines.push('error: '+job.error)
+  if(job.stdout)lines.push('stdout:',...outputLines(job.stdout))
+  if(job.stderr)lines.push('stderr:',...outputLines(job.stderr))
+  return lines
+ }
+
+ function jobSummary(job:Fields,label='Job'){
+  const parts=[label,job.job_id,job.host,job.state]
+  if(job.exitCode!=null)parts.push('exit '+job.exitCode)
+  if(job.error)parts.push(preview(job.error))
+  return parts.filter(Boolean).join(' · ')
+ }
+
+ register('list_hosts','List hosts','List configured remote hosts and connected Tern peers. Set details to include system info and toolchains to probe specific toolchains.',object({
+  details:optional(Type.Boolean({description:'Include system info for each host'})),
+  toolchains:optional(Type.Array(Type.String({description:'Toolchain name to probe.'}),{description:'Optional toolchain names to probe on hosts with details'})),
+ }), (args,_ctx,request,signal)=>request('/api/remote/list_hosts',args,signal),{
+  renderCall:(args:Fields={})=>toolLine('List hosts',args.details?'details':undefined,
+   Array.isArray(args.toolchains)&&args.toolchains.length?args.toolchains.join(', '):undefined),
+  renderResult:(response:ToolResult,options?:{expanded?:boolean})=>{
+   const d=resultFields(response)
+   if(!d||response.isError||d.ok===false||d.error){
+    const text=response.content?.[0]?.text?.trim()
+    const reason=preview(d?.error)||(!text?.startsWith('{')&&!text?.startsWith('[')&&preview(text))
+    return toolLine('List hosts',reason||'failed')
+   }
+   const hosts=Array.isArray(d.hosts)?d.hosts.filter(host=>host&&typeof host==='object') as Fields[]:[]
+   const summary=toolLine('List hosts',hosts.length?quantity(hosts.length,'host'):'no hosts',
+    preview(hosts.slice(0,3).map(host=>hostName(host)+' '+(host.state??'unknown')).join(', ')))
+   return expandedLines(summary.render()[0],hosts.length?hosts.map(hostExpanded):['No remote hosts configured'],options?.expanded,24)
+  },
+ })
+
+ const remoteExecCall=(args:Fields={})=>toolLine('Run on '+(args.host||'host'),
+  preview(Array.isArray(args.argv)?args.argv.join(' '):undefined),args.background?'background':undefined)
+
+ register('remote_exec','Run remote command','Run a command on a remote host without a shell. Provide argv, an absolute cwd, and optionally timeout_ms, background, or client_request_id for idempotency. Waits for a foreground job to finish or become unknown.',object({
+  host:Type.String({description:'Configured remote host name',minLength:1}),
+  argv:Type.Array(Type.String({description:'Command argument.'}),{minItems:1,description:'Command and arguments to execute without a shell'}),
+  cwd:Type.String({description:'Absolute working directory on the host',minLength:1}),
+  timeout_ms:optional(Type.Integer({minimum:1,description:'Optional process timeout in milliseconds'})),
+  background:optional(Type.Boolean({description:'Return immediately with a job id instead of waiting for completion',default:false})),
+  client_request_id:optional(Type.String({description:'Idempotency key for safe retries'})),
+ }), (args,_ctx,request,signal)=>request('/api/remote/remote_exec',args,signal),{
+  renderCall:remoteExecCall,
+  renderResult:(response:ToolResult,options?:{expanded?:boolean})=>{
+   const d=resultFields(response)
+   if(!d||response.isError||d.ok===false||d.error){
+    const text=response.content?.[0]?.text?.trim()
+    const reason=preview(d?.error)||(!text?.startsWith('{')&&!text?.startsWith('[')&&preview(text))
+    return toolLine('Run on '+(d?.host||'host'),reason||'failed')
+   }
+   const summary=toolLine('Run on '+(d.host||'host'),d.state,
+    d.exitCode!=null?'exit '+d.exitCode:undefined,preview(d.error||d.stderr||d.stdout))
+   const lines=jobLines(d)
+   return expandedLines(summary.render()[0],lines,options?.expanded,Math.max(32,lines.length))
+  },
+ })
+
+ function remoteJobAction(args:Fields){
+  const action=args.action??'status'
+  if(action==='list')return toolLine('List jobs')
+  const job=args.job_id||'job'
+  if(action==='output')return toolLine('Output '+job,args.stream,args.offset>0?'offset '+args.offset:undefined)
+  if(action==='cancel')return toolLine('Cancel '+job)
+  return toolLine('Status '+job)
+ }
+
+ function remoteJobOutput(d:Fields,expanded:boolean|undefined){
+  const dropped=typeof d.dropped_bytes==='number'&&Number.isFinite(d.dropped_bytes)&&d.dropped_bytes>0?d.dropped_bytes:undefined
+  const truncated=d.truncated===true||dropped!==undefined
+  const summary=toolLine('Output '+(d.job_id||'job'),d.host,d.stream,d.has_more?'more available':undefined,
+   truncated?(dropped!==undefined?'truncated · '+bytesLabel(dropped):'truncated'):undefined,preview(d.text)||'empty')
+  const lines=['job: '+(d.job_id??'?')+' · host: '+(d.host??'?'),'stream: '+(d.stream??'stdout')+' · offset '+(d.offset??0)+'..'+(d.next_offset??0)]
+  const text=typeof d.text==='string'?d.text:''
+  const shown=outputLines(text)
+  lines.push(...(shown.length?shown:['(no output)']))
+  if(truncated)lines.push('truncated: true'+(dropped!==undefined?' · dropped_bytes: '+dropped:''))
+  if(d.has_more)lines.push('more available — call remote_job({action:"output",job_id:"'+(d.job_id??'')+'",offset:'+(d.next_offset??0)+(d.stream?',stream:"'+d.stream+'"':'')+'})')
+  return expandedLines(summary.render()[0],lines,expanded,Math.max(28,lines.length))
+ }
+
+ register('remote_job','Remote job','Inspect or control remote jobs: list, status, output (paged by offset and stream), or cancel.',object({
+  action:choice(['list','status','output','cancel'],'Operation to perform'),
+  job_id:optional(Type.String({description:'Remote job id (rj_...) for status, output, or cancel'})),
+  offset:optional(Type.Integer({minimum:0,description:'Output offset for the output action'})),
+  stream:optional(choice(['stdout','stderr'],'Output stream for the output action')),
+ }), (args,_ctx,request,signal)=>request('/api/remote/remote_job',args,signal),{
+  renderCall:(args:Fields={})=>remoteJobAction(args),
+  renderResult:(response:ToolResult,options?:{expanded?:boolean})=>{
+   const d=resultFields(response)
+   if(!d||response.isError||d.ok===false||d.error){
+    const text=response.content?.[0]?.text?.trim()
+    const reason=preview(d?.error)||(!text?.startsWith('{')&&!text?.startsWith('[')&&preview(text))
+    return toolLine('Remote job',reason||'failed')
+   }
+   if(Array.isArray(d.jobs)){
+    const jobs=d.jobs.filter(job=>job&&typeof job==='object') as Fields[]
+    const summary=toolLine('List jobs',jobs.length?quantity(jobs.length,'job'):'no jobs',
+     preview(jobs.slice(0,3).map(job=>(job.host??'host')+' '+(job.state??'unknown')).join(', ')))
+    const lines=jobs.length?jobs.map(job=>jobSummary(job)):['No remote jobs']
+    return expandedLines(summary.render()[0],lines,options?.expanded,24)
+   }
+   if(typeof d.text==='string'||d.next_offset!==undefined||d.has_more!==undefined)return remoteJobOutput(d,options?.expanded)
+   const summary=toolLine('Job '+(d.job_id||'job'),d.host,d.state,d.exitCode!=null?'exit '+d.exitCode:undefined,preview(d.error))
+   const lines=jobLines(d)
+   return expandedLines(summary.render()[0],lines,options?.expanded,Math.max(32,lines.length))
+  },
+ })
+
+ function transferEnd(end:unknown){
+  const value=detailObject(end)
+  return value&&(value.host||value.path)?(value.host??'local')+':'+(value.path??''):'?'
+ }
+
+ register('remote_transfer','Transfer','Transfer a file or local Git revision/snapshot between the controller ("local") and one configured remote host. Defaults to a single file transfer with digest verification.',object({
+  source:object({
+   host:Type.String({description:'Host alias: "local" for this controller or a configured remote host name',minLength:1}),
+   path:Type.String({description:'Absolute path on the endpoint host',minLength:1}),
+  }),
+  destination:object({
+   host:Type.String({description:'Host alias: "local" for this controller or a configured remote host name',minLength:1}),
+   path:Type.String({description:'Absolute path on the endpoint host',minLength:1}),
+  }),
+  strategy:optional(choice(['file','existing','revision','snapshot'],'Transfer strategy')),
+  revision:optional(Type.String({description:'Commit or revision for existing and revision strategies'})),
+  untracked:optional(Type.Array(Type.String({description:'Untracked path.'}),{description:'Selected untracked files to include in a snapshot'})),
+  overwrite:optional(Type.Boolean({description:'Allow overwriting an existing file destination',default:false})),
+ }), (args,_ctx,request,signal)=>request('/api/remote/remote_transfer',args,signal),{
+  renderCall:(args:Fields={})=>toolLine('Transfer',transferEnd(args.source)+' → '+transferEnd(args.destination),
+   args.strategy??'file',Array.isArray(args.untracked)&&args.untracked.length?quantity(args.untracked.length,'untracked'):undefined),
+  renderResult:(response:ToolResult,options?:{expanded?:boolean})=>{
+   const d=resultFields(response)
+   if(!d||response.isError||d.ok===false||d.error){
+    const text=response.content?.[0]?.text?.trim()
+    const reason=preview(d?.error)||(!text?.startsWith('{')&&!text?.startsWith('[')&&preview(text))
+    return toolLine('Transfer',reason||'failed')
+   }
+   const files=typeof d.files==='number'?d.files:Array.isArray(d.files)?d.files.length:undefined
+   const summary=toolLine('Transfer to '+(d.host||'host'),d.strategy,
+    typeof d.bytes==='number'?bytesLabel(d.bytes):undefined,
+    files?quantity(files,'file'):undefined,preview(d.path))
+   const lines=[
+    'host: '+(d.host??'?'),
+    'transfer: '+(d.transfer_id??'?'),
+    'path: '+(d.path??'?'),
+    'strategy: '+(d.strategy??'file')+(d.revision?' · revision '+d.revision:''),
+    typeof d.bytes==='number'?'bytes: '+d.bytes+' ('+bytesLabel(d.bytes)+')':undefined,
+    d.sha256?'sha256: '+d.sha256:undefined,
+    ...(typeof d.files==='number'?['files: '+d.files]:
+     Array.isArray(d.files)&&d.files.length?['files:',...d.files.slice(0,12).map(file=>'  '+file),...(d.files.length>12?['  … '+(d.files.length-12)+' more']:[])]:[]),
+   ].filter((line):line is string=>typeof line==='string')
+   return expandedLines(summary.render()[0],lines,options?.expanded)
+  },
+ })
+
  const delivered=new Set<string>()
+
+ function remoteReceipt(content:string){
+  const match=content.match(/^\[Remote job (\S+) (\w+) on ([^\]]+)\]\s*/)
+  if(!match)return component(content,1200)
+  const [,job_id,state,host]=match
+  const summary=content.slice(match[0].length).trim()
+  const icon=state==='done'?'✓':state==='failed'||state==='timed_out'?'▲':state==='cancelled'?'■':'•'
+  return component([icon+' Remote job '+job_id,state,host].join(' · ')+(summary?' — '+summary:''),1200)
+ }
 
  pi.registerMessageRenderer(receiptType,(message:{content:string;details?:Receipt})=>{
   const {content}=message
-  if(wrapped&&/^(?:Worker w_[a-f0-9]+ |Peer message msg_[a-f0-9]+ )/.test(content)){
+  if(wrapped&&/^(?:Worker w_[a-f0-9]+ |Peer message msg_[a-f0-9]+ |\[Remote job )/.test(content)){
    return wrappedReceipt(content)
   }
   if(!wrapped&&content.startsWith('Peer message msg_')){
    return component(peerLine(content),1200)
   }
+  if(!wrapped&&content.startsWith('[Remote job '))return remoteReceipt(content)
   if(!content.startsWith('Worker w_'))return component(content,1200)
   return workerReceipt(content,message.details?.worker)
  })

@@ -232,7 +232,7 @@ export function fleetMentions(text:string,workers:readonly TrayWorkerSnapshot[],
     href:'job://'+ref,
     status,
     preferred:label||ref,
-    fallback:'proc://'+ref,
+    fallback:job.kind==='remote'&&/^(?:rj_[0-9a-f]{32}|rt_[0-9a-f]+(?:_\d+)?)$/.test(job.id)?'proc://'+job.id:'proc://'+ref,
     occurrences:[],
    }
    jobEntriesByRef.set(ref,entry)

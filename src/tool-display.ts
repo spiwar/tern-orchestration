@@ -115,7 +115,10 @@ const toolTitles:Record<string,string>={
  stop_worker:'Stop worker',render_widget:'Render widget',report_done:'Report done',ask_coordinator:'Ask coordinator',
  handoff_session:'Hand off session',read_handoff:'Read handoff',reply_to_worker:'Reply to worker',
  message_session:'Message session',annotate_chat:'Annotate chat',
+ list_hosts:'List hosts',remote_exec:'Run remote',remote_job:'Remote job',remote_transfer:'Transfer files',
 }
+const remoteTools:Record<string,true>={list_hosts:true,remote_exec:true,remote_job:true,remote_transfer:true}
+export function isRemoteTool(tool:string){return Object.hasOwn(remoteTools,tool)}
 const ternServerAlias=/^tern-orchestration_[0-9a-f]{8}$/
 function isTernServer(server:string){return server==='tern-orchestration'||ternServerAlias.test(server)}
 function canonicalServer(server:string){return isTernServer(server)?'tern-orchestration':server}
@@ -171,7 +174,7 @@ function mcpTarget(target:string){
 }
 type WorkerResolver=(id:string)=>string|undefined
 const workerTools=new Set(['send_to_worker','reply_to_worker','read_worker','stop_worker'])
-const coordinatorTools=new Set([...workerTools,'delegate_task','message_session','handoff_session','list_agents','read_handoff','render_widget','annotate_chat'])
+const coordinatorTools=new Set([...workerTools,'delegate_task','message_session','handoff_session','list_agents','read_handoff','render_widget','annotate_chat','list_hosts','remote_exec','remote_job','remote_transfer'])
 function jsonObject(value:unknown):Props|undefined{
  if(typeof value==='string'&&value.trimStart().startsWith('{')){
   try{value=JSON.parse(value)}catch{return}
@@ -259,13 +262,19 @@ export function toolDetailQuery({tool,args,result,settled,failed,nativeKey}:Coor
   }
  }
 }
+function remoteArg(value:unknown){
+ if(typeof value!=='string'||!/^\s*[\[{]/.test(value))return value
+ try{return JSON.parse(value)}catch{return value}
+}
 function coordinatorArgs(call:McpCall,props:Props){
  const raw=jsonObject(props.rawInput)
+ let args:Props
  if(call.wrapper){
-  const {ServerName,ToolName,Arguments,...args}=call.wrapper
-  return {...args,...jsonObject(Arguments)}
- }
- return {...workerArgs(props.target),...(jsonObject(raw?.arguments)??raw)}
+  const {ServerName,ToolName,Arguments,...rest}=call.wrapper
+  args={...rest,...jsonObject(Arguments)}
+ }else args={...workerArgs(props.target),...(jsonObject(raw?.arguments)??raw)}
+ if(isRemoteTool(call.tool))for(const key of Object.keys(args))args[key]=remoteArg(args[key])
+ return args
 }
 export function acpToolIdentity(props:Props){
  const call=toolCall(props)
@@ -273,10 +282,29 @@ export function acpToolIdentity(props:Props){
   ?{tool:call.tool,args:coordinatorArgs(call,props)}:undefined
  return {delegate:coordinator?.tool==='delegate_task',workerControl:isWorkerCall(call),coordinator}
 }
+function remoteHost(value:unknown){
+ const endpoint=jsonObject(value)
+ return endpoint&&typeof endpoint.host==='string'?endpoint.host:undefined
+}
 function coordinatorHeading(tool:string,args:Props,result?:Props){
  const model=formatModelLabel(result?.model??args.model,result?.effort??args.effort)
  let title=toolTitles[tool],target:string|undefined
  switch(tool){
+  case 'list_hosts':
+   target=Array.isArray(args.toolchains)&&args.toolchains.length?args.toolchains.join(', '):undefined
+   break
+  case 'remote_exec':
+   target=typeof args.host==='string'?args.host:''
+   break
+  case 'remote_job':{
+   const action=typeof args.action==='string'?args.action:''
+   title=action==='list'?'List jobs':action==='status'?'Job status':action==='output'?'Read job output':action==='cancel'?'Cancel job':title
+   target=[typeof args.stream==='string'?args.stream:undefined,Number.isSafeInteger(args.offset)&&args.offset>0?'offset '+args.offset:undefined].filter(Boolean).join(' · ')
+   break
+  }
+  case 'remote_transfer':
+   target=[remoteHost(args.source),remoteHost(args.destination),typeof args.strategy==='string'?args.strategy:undefined].filter(Boolean).join(' · ')
+   break
   case 'message_session':
    title=args.reply_to?'Replied to':'Sent to'
    target=[result?.to?.name||args.to||'peer',preview(args.message)].filter(Boolean).join(' · ')

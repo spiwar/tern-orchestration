@@ -203,7 +203,7 @@ test('native tools, receipts, wake acknowledgement, and widget work with a live 
  const {broker,dir}=await setup()
  env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'native-pane',TERN_WINDOW_PANE:'unused-pane',TERN_WINDOW_KEY:'native-window',TERN_ORCH_TSP_WRAPPED:undefined})
  const mock=mockPi(dir)
- expect(mock.tools.size).toBe(11)
+ expect(mock.tools.size).toBe(15)
  for(const tool of mock.tools.values()){
   expect(tool.renderCall).toBeFunction()
   expect(tool.renderResult).toBeFunction()
@@ -272,6 +272,110 @@ test('native tools, receipts, wake acknowledgement, and widget work with a live 
  expect(mock.notices).toEqual(['Review · codex · test-model · done · 0 tools — Reviewed changes'])
  broker.dismissWorker(worker_id)
  await eventually(()=>mock.widgets.at(-1)===undefined)
+})
+
+test('remote native tools expose strict schemas, action cards, expanded output, and wake receipts',async()=>{
+ const {broker,dir}=await setup()
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'remote-pane',TERN_WINDOW_KEY:'remote-window',TERN_ORCH_TSP_WRAPPED:undefined})
+ const mock=mockPi(dir)
+ const remote=['list_hosts','remote_exec','remote_job','remote_transfer']
+ expect([...mock.tools.keys()].slice(-4)).toEqual(remote)
+ const mcp=toolsFor('coordinator').filter(tool=>remote.includes(tool.name))
+ for(const name of remote){
+  const tool=mock.tools.get(name),schema=mcp.find(item=>item.name===name)!
+  expect(tool.description).toBe(schema.description)
+  expect(Object.keys(tool.parameters.properties)).toEqual(Object.keys(schema.inputSchema.properties))
+  expect(tool.parameters.additionalProperties).toBe(false)
+ }
+ const transfer=mock.tools.get('remote_transfer')
+ expect(transfer.parameters.properties.source.additionalProperties).toBe(false)
+ expect(transfer.parameters.properties.destination.additionalProperties).toBe(false)
+
+ const list=mock.tools.get('list_hosts')
+ expect(compactLine(list.renderCall({details:true,toolchains:['git','bun']}))).toBe('List hosts · details · git, bun')
+ expect(compactLine(list.renderCall({}))).toBe('List hosts')
+ const hosts={hosts:[
+  {id:1,name:'win',state:'running',kind:'windows',rtt_ms:12,compatible:true,info:{os:'Windows',toolchains:['git']}},
+  {id:2,name:'mac',state:'offline',kind:'darwin',error:'unreachable'},
+ ]}
+ expect(compactLine(list.renderResult({details:hosts}))).toBe('List hosts · 2 hosts · win running, mac offline')
+ expect(compactLine(list.renderResult({details:{hosts:[]}}))).toBe('List hosts · no hosts')
+ expect(compactLine(list.renderResult({details:{ok:false,error:'Access denied'}}))).toBe('List hosts · Access denied')
+ const expandedHosts=list.renderResult({details:hosts},{expanded:true})
+ expect(expandedHosts.isTranscriptBlockCompact()).toBe(false)
+ const hostLines:string[]=expandedHosts.render(200)
+ expect(hostLines).toHaveLength(2)
+ expect(hostLines[0]).toContain('win · running · windows · 12ms')
+ expect(hostLines[0]).toContain('toolchains')
+ expect(hostLines[1]).toContain('mac · offline · darwin')
+ expect(hostLines[1]).toContain('error: unreachable')
+
+ const exec=mock.tools.get('remote_exec')
+ expect(compactLine(exec.renderCall({host:'win',argv:['git','status'],cwd:'C:/repo',background:true}))).toBe('Run on win · git status · background')
+ const job={job_id:'rj_'+'a'.repeat(32),host:'win',argv:['git','status'],cwd:'C:/repo',state:'done',startedAt:1000,endedAt:2500,exitCode:0,stdout:'ok\n',stderr:''}
+ expect(compactLine(exec.renderResult({details:job}))).toBe('Run on win · done · exit 0 · ok')
+ expect(compactLine(exec.renderResult({details:{ok:false,error:'not allowed'}}))).toBe('Run on host · not allowed')
+ const longJob={...job,stdout:Array.from({length:30},(_,i)=>'line '+i).join('\n')}
+ const execLines:string[]=exec.renderResult({details:longJob},{expanded:true}).render(200)
+ expect(execLines.some(line=>line.includes('argv: git status'))).toBe(true)
+ expect(execLines.some(line=>line.includes('cwd: C:/repo'))).toBe(true)
+ expect(execLines.some(line=>line.includes('exit 0'))).toBe(true)
+ expect(execLines.some(line=>line.includes('line 29'))).toBe(true)
+ const hugeJob={...job,stdout:'x'.repeat(16*1024+100)}
+ const hugeLines:string[]=exec.renderResult({details:hugeJob},{expanded:true}).render(200)
+ expect(hugeLines.at(-1)).toContain('use remote_job({action:"output"}) for more')
+
+ const jobTool=mock.tools.get('remote_job')
+ expect(compactLine(jobTool.renderCall({action:'list'}))).toBe('List jobs')
+ expect(compactLine(jobTool.renderCall({action:'status',job_id:job.job_id}))).toBe('Status '+job.job_id)
+ expect(compactLine(jobTool.renderCall({action:'output',job_id:job.job_id,stream:'stderr',offset:20}))).toBe('Output '+job.job_id+' · stderr · offset 20')
+ expect(compactLine(jobTool.renderCall({action:'cancel',job_id:job.job_id}))).toBe('Cancel '+job.job_id)
+ expect(compactLine(jobTool.renderResult({details:{jobs:[job,{...job,job_id:'rj_'+'b'.repeat(32),host:'mac',state:'running'}]}}))).toBe('List jobs · 2 jobs · win done, mac running')
+ expect(compactLine(jobTool.renderResult({details:job}))).toBe('Job '+job.job_id+' · win · done · exit 0')
+ const output={job_id:job.job_id,host:'win',stream:'stdout',offset:0,next_offset:4096,has_more:true,text:'line1\nline2'}
+ expect(compactLine(jobTool.renderResult({details:output}))).toBe('Output '+job.job_id+' · win · stdout · more available · line1 line2')
+ const outputLines:string[]=jobTool.renderResult({details:output},{expanded:true}).render(200)
+ expect(outputLines.some(line=>line.includes('offset 0..4096'))).toBe(true)
+ expect(outputLines.some(line=>line.includes('line2'))).toBe(true)
+ expect(outputLines.at(-1)).toContain('offset:4096')
+ const paged={job_id:job.job_id,host:'win',stream:'stdout',offset:0,next_offset:16*1024,has_more:true,truncated:true,dropped_bytes:2048,text:Array.from({length:60},(_,i)=>'page '+i).join('\n')}
+ expect(compactLine(jobTool.renderResult({details:paged}))).toContain('more available · truncated · 2 KB')
+ const pagedLines:string[]=jobTool.renderResult({details:paged},{expanded:true}).render(200)
+ expect(pagedLines.some(line=>line.includes('offset 0..16384'))).toBe(true)
+ expect(pagedLines.some(line=>line.includes('page 59'))).toBe(true)
+ expect(pagedLines.some(line=>line.includes('truncated: true · dropped_bytes: 2048'))).toBe(true)
+ expect(pagedLines.at(-1)).toContain('offset:16384')
+ expect(compactLine(jobTool.renderResult({details:{ok:false,error:'denied'}}))).toBe('Remote job · denied')
+
+ const transferTool=mock.tools.get('remote_transfer')
+ expect(compactLine(transferTool.renderCall({source:{host:'local',path:'C:/repo'},destination:{host:'win',path:'C:/dest'},strategy:'revision'}))).toBe('Transfer · local:C:/repo → win:C:/dest · revision')
+ const transferred={host:'win',transfer_id:'t_1',bytes:2048,sha256:'abc123',path:'C:/dest',strategy:'revision',revision:'main',files:2}
+ expect(compactLine(transferTool.renderResult({details:transferred}))).toBe('Transfer to win · revision · 2 KB · 2 files · C:/dest')
+ const transferLines:string[]=transferTool.renderResult({details:transferred},{expanded:true}).render(200)
+ expect(transferLines.some(line=>line.includes('transfer: t_1'))).toBe(true)
+ expect(transferLines.some(line=>line.includes('sha256: abc123'))).toBe(true)
+ expect(transferLines.some(line=>line.includes('files: 2'))).toBe(true)
+ expect(compactLine(transferTool.renderResult({details:{...transferred,files:['a.ts','b.ts']}}))).toBe('Transfer to win · revision · 2 KB · 2 files · C:/dest')
+
+ const wakeText='[Remote job '+job.job_id+' done on win] exit 0 · 3 files changed'
+ const receipt=mock.renderers.get('tern-orch-receipt')!
+ expect(compactLine(receipt({content:wakeText,details:{wake:{id:'w1',kind:'wake_coordinator',text:wakeText}}},{expanded:false},{}))).toBe('✓ Remote job '+job.job_id+' · done · win — exit 0 · 3 files changed')
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'remote-pane',TERN_WINDOW_KEY:'remote-window',TERN_ORCH_TSP_WRAPPED:'1'})
+ const wrapped=mockPi(dir).renderers.get('tern-orch-receipt')!
+ expectWrappedReceipt(wrapped({content:wakeText,details:{wake:{id:'w1',kind:'wake_coordinator',text:wakeText}}},{expanded:false},{}).render(100),wakeText,100)
+
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'remote-pane',TERN_WINDOW_KEY:'remote-window',TERN_ORCH_TSP_WRAPPED:undefined})
+ mock.start()
+ await eventually(()=>broker.ompSubs.get('remote-pane')?.size||undefined)
+ const queued=broker.queueWake('remote-pane','wake_coordinator',wakeText)
+ const {message,options}=await eventually(()=>mock.messages[0])
+ expect(message.content).toBe(wakeText)
+ expect(message.details.wake).toMatchObject({id:queued.id,text:wakeText})
+ expect(options).toEqual({triggerTurn:true,deliverAs:'followUp'})
+ await eventually(()=>{
+  const row=broker.store.db.query('SELECT status FROM wakes WHERE id=?').get(queued.id) as {status:string}|undefined
+  return row?.status==='delivered'
+ })
 })
 
 async function workerTools(){
@@ -578,7 +682,7 @@ test('wrapped omp sends direct wakes and exposes worker controls without a widge
  await eventually(()=>broker.ompSubs.get('pane')?.size||undefined)
  const delegated=await mock.call('delegate_task',{task:'Review',model:'test-model'})
  const {worker_id,dispatch_id}=delegated.details
- expect(mock.tools.size).toBe(11)
+ expect(mock.tools.size).toBe(15)
  expect(mock.tools.get('delegate_task').renderResult(delegated).render(100)).toEqual([`delegate_task worker_id=${worker_id}`])
  const widgetId='a_'+'2'.repeat(16)
  broker.store.saveWidget({id:widgetId,workerId:worker_id,dispatchId:dispatch_id,kind:'doc',title:'Notes',summary:'Key points',placement:'inline',pane:'pane',windowKey:'window',createdAt:Date.now()})
@@ -1050,6 +1154,9 @@ test('wrapped omp filters every coordinator detail shape without leaking secrets
   ['render_widget',{kind:'html',title:'T',html:'<p>Secret</p>',spec:'{"secret":1}'},{ok:true,widget_id:'a_1',kind:'html',title:'T',url:'http://secret',secret:'leak'}],
   ['message_session',{to:'Project',message:'Need details',client_request_id:'key'},{ok:true,message_id:'m',to:{id:'c',name:'Project',provider:'codex',cwd:'C:/secret'},next:'x',secret:'leak'}],
   ['annotate_chat',{action:'add',pins:[{id:'p',quote:'Q',badge:'B',note:'N',secret:'leak'}]},{ok:true,count:1,ids:['p'],secret:'leak'}],
+  ['list_hosts',{details:true,toolchains:['git']},{hosts:[{id:1,name:'alpha',state:'connected',kind:'remote',compatible:true,info:{os:'linux',toolchains:{git:'/usr/bin/git'}}},{id:2,name:'beta',state:'offline',kind:'remote',error:'down',secret:'leak'}],secret:'leak'}],
+  ['remote_exec',{host:'alpha',argv:['git','status'],cwd:'/repo'},{job_id:'rj_'+'a'.repeat(32),host:'alpha',argv:['git','status'],cwd:'/repo',state:'done',exitCode:0,stdout:'x'.repeat(16*1024),stderr:'',secret:'leak'}],
+  ['remote_job',{action:'output',job_id:'rj_'+'a'.repeat(32),stream:'stdout',offset:0},{job_id:'rj_'+'a'.repeat(32),host:'alpha',stream:'stdout',offset:0,next_offset:16*1024,has_more:true,text:'y'.repeat(16*1024),truncated:true,dropped_bytes:2048,secret:'leak'}],
  ]
  for(const [name,args,raw] of cases){
   current=raw
@@ -1069,6 +1176,9 @@ test('wrapped omp filters every coordinator detail shape without leaking secrets
  expect(byName.render_widget.result).toEqual({ok:true,widget_id:'a_1',kind:'html',title:'T'})
  expect(byName.read_worker.result).toMatchObject({summary:'ok',widgets:[{id:'a_123456789abcdef0',title:'Notes',summary:'Key points'}],annotations:2,widgets_total:5,next_offset:1,total_chars:40,has_more:true})
  expect(byName.stop_worker.result).toEqual({ok:true,status:'stopped',message:'Stopped'})
+ expect(byName.list_hosts.result).toEqual({hosts:[{id:1,name:'alpha',state:'connected',kind:'remote',compatible:true,info:{os:'linux',toolchains:{git:'/usr/bin/git'}}},{id:2,name:'beta',state:'offline',kind:'remote',error:'down'}]})
+ expect(byName.remote_exec.result).toMatchObject({stdout:'x'.repeat(16*1024)})
+ expect(byName.remote_job.result).toMatchObject({text:'y'.repeat(16*1024),next_offset:16*1024,has_more:true,truncated:true,dropped_bytes:2048})
  const refResult={ok:true,widget_id:'a_'+'3'.repeat(16),kind:'doc',title:'Notes'}
  current=refResult
  try{await mock.tools.get('render_widget').execute('call-ref',{kind:'reference',widget_id:refResult.widget_id},undefined,undefined,mock.context)}finally{current=undefined}

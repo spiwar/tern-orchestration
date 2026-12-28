@@ -287,6 +287,29 @@ export class TraySession{
   return this.sendRequest(path,body,ordered,false)
  }
 
+ async remoteJob(job_id:string):Promise<{ok:true;job?:unknown}|{ok:false;error:string}>{
+  const endpoint=this.endpoint,binding=this.binding,signal=this.scope.signal
+  if(!this.managed||!endpoint||!binding||this.closing||signal.aborted)return {ok:false,error:'Remote jobs unavailable'}
+  if(binding.readOnly)return {ok:false,error:'Read-only session'}
+  if(typeof job_id!=='string'||!/^rj_[0-9a-f]{32}$/.test(job_id))return {ok:false,error:'Invalid remote job'}
+  try{
+   const response=await fetch(endpoint.url+'/api/remote/remote_job',{
+    method:'POST',headers:{...this.headers(endpoint,binding),'content-type':'application/json'},
+    body:JSON.stringify({action:'cancel',job_id}),
+    signal:AbortSignal.any([signal,AbortSignal.timeout(130_000)]),
+   })
+   if(signal.aborted||!this.bindingCurrent(binding))return {ok:false,error:'Connection changed'}
+   const data:unknown=await response.json().catch(()=>undefined)
+   const error=data&&typeof data==='object'&&'error' in data&&typeof data.error==='string'&&data.error.trim()?data.error.trim():undefined
+   if(!response.ok||error)return {ok:false,error:error??`Remote job failed (${response.status})`}
+   if(!data||typeof data!=='object'||!('job_id' in data)||data.job_id!==job_id)return {ok:false,error:'Invalid remote job response'}
+   return {ok:true,job:data}
+  }catch(error){
+   if(signal.aborted||!this.bindingCurrent(binding))return {ok:false,error:'Connection changed'}
+   return {ok:false,error:error instanceof Error&&error.message?error.message:'Remote job failed'}
+  }
+ }
+
  private sendRequest(path:string,body:object|undefined,ordered:boolean,includeErrors:boolean){
   const endpoint=this.endpoint,binding=this.binding,signal=this.scope.signal
   if(!endpoint||this.closing||signal.aborted||(this.managed&&(!binding||(body!==undefined&&binding.readOnly))))return
