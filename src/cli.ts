@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import {defaultSettingsPath, resolveAgent, resolveClaudeCli} from './agent-registry'
 import type {ShellHookOptions} from './shell-hook'
-import {existsSync,mkdirSync,copyFileSync,readFileSync,writeFileSync,renameSync,rmSync} from 'node:fs'
+import {existsSync,mkdirSync,copyFileSync,readFileSync,writeFileSync,renameSync,rmSync,readdirSync} from 'node:fs'
 import {join,dirname} from 'node:path'
 import {homedir} from 'node:os'
 import {fileURLToPath} from 'node:url'
@@ -41,6 +41,16 @@ function ownedSkill(name:string,file:string){
  const frontmatter=readFileSync(file,'utf8').match(/^---\r?\n([\s\S]*?)\r?\n---/)
  return !!frontmatter&&/^  managed-by: tern-orchestration\r?$/m.test(frontmatter[1])
 }
+function copyReferences(sourceDir:string,dir:string){
+ const references=join(sourceDir,'references')
+ if(!existsSync(references))return
+ const target=join(dir,'references')
+ for(const entry of readdirSync(references,{withFileTypes:true})){
+  if(!entry.isFile())continue
+  mkdirSync(target,{recursive:true})
+  copyFileSync(join(references,entry.name),join(target,entry.name))
+ }
+}
 function defaultOmpDir(){return process.env.PI_CODING_AGENT_DIR||join(homedir(),'.omp','agent')}
 function ompExtensionPath(ompDir:string){return join(ompDir,'extensions','tern-orchestration.ts')}
 export async function install(settingsPath=defaultSettingsPath(),skipLink=false,skipSkill=false,ompDir=defaultOmpDir(),shellHookOptions?:ShellHookOptions){
@@ -56,6 +66,7 @@ export async function install(settingsPath=defaultSettingsPath(),skipLink=false,
    if(name==='tern-visuals'&&process.env.TERN_ORCH_VISUALS==='0'){rmSync(file,{force:true});continue}
    mkdirSync(dir,{recursive:true})
    copyFileSync(join(root,source,'SKILL.md'),file)
+   copyReferences(join(root,source),dir)
   }
  }
  if(existsSync(ompDir)){
