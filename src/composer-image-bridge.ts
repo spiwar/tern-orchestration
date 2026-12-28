@@ -1,4 +1,4 @@
-import {imageBlob,MAX_BLOB_BYTES,stageImageBlob,type ImageBlob} from './read-image-preview'
+import {displayImageBlob,imageBlob,MAX_BLOB_BYTES,stageImageBlob,type ImageBlob} from './read-image-preview'
 import type {ImageRelay} from './image-relay'
 import {ComposerImageLinks} from './composer-image-links'
 
@@ -11,13 +11,18 @@ const PREVIEW_ACTION='orch.image.preview'
 const PREVIEW_ACTIONS={click:PREVIEW_ACTION}
 const CHIP_ICON='\uf03e'
 const MAX_ENCODED=4*Math.ceil(MAX_BLOB_BYTES/3)
+const ANNOTATE_SIDE=4096
+const transportImages=new WeakMap<ImageBlob,ImageBlob>()
+export function linkDisplayTransport(display:ImageBlob,transport:ImageBlob){
+ transportImages.set(display,transport)
+}
 type Node={id:string;k:string;p?:Record<string,any>;c?:Node[]}
 type Pill={id:string;key:string;parent:string;props:Record<string,any>}
 type DockEntry=[string,{parent:string;k:string;props:Record<string,any>}]
 export type MediaChip={kind:'image'|'video'|'audio';name:string;meta:string;path?:string}
 type Attachment={pill:Pill;image?:ImageBlob;media?:MediaChip;editable:boolean;heading:string;label:string;href?:string;linkKey?:string;preview:boolean}
 type LegacySlot=Attachment&{native:false;thumb:string}
-type NativeSlot=Attachment&{native:true;pictureId?:string;sizeId?:string;sizeText?:string;sizeApplied?:string;endId?:string;replayed?:boolean}
+type NativeSlot=Attachment&{native:true;pictureId?:string;pictureBlob?:string;sizeId?:string;sizeText?:string;sizeApplied?:string;endId?:string;replayed?:boolean}
 type Slot=LegacySlot|NativeSlot
 type Paste={mime:string;parts:Buffer[];size:number}
 type Pending={mime:string;image?:ImageBlob;media?:MediaChip}
@@ -51,6 +56,10 @@ function isMedia({props}:Pill){
 
 function isImageChip(media?:MediaChip){
  return !media||media.kind==='image'
+}
+
+function editableImage(image?:ImageBlob){
+ return !!image&&image.width<=ANNOTATE_SIDE&&image.height<=ANNOTATE_SIDE&&image.bytes.byteLength<=MAX_BLOB_BYTES
 }
 
 function decode(data:string){
@@ -94,7 +103,7 @@ function chip(slot:LegacySlot):Node{
  ]}
 }
 
-function patchNative(ops:any[],slot:NativeSlot,old?:Slot,node?:Node){
+function patchNative(ops:any[],slot:NativeSlot,old?:Slot,node?:Node,reset=false){
  const {pill:{id,props},pictureId,sizeId,media,editable,image,replayed}=slot
  const imageChip=!!image&&isImageChip(media)
  if(imageChip)for(let i=ops.length-1;i>=0;i--){
@@ -152,7 +161,7 @@ function patchNative(ops:any[],slot:NativeSlot,old?:Slot,node?:Node){
   }
  }
  if(pictureId){
-  if(replayed&&imageChip)patch(pictureId,{blob:image.id,w:image.width,h:image.height},true)
+  if(!reset&&image&&imageChip&&(replayed||!editableImage(image)&&slot.pictureBlob!==image.id))patch(pictureId,{blob:image.id,w:image.width,h:image.height},true)
   if(editable)patch(pictureId,annotateProps,!old?.native||!old.editable||old.pictureId!==pictureId)
   else if(old?.editable&&!node)ops.push(['set',pictureId,{title:null,actions:null}])
  }
@@ -222,7 +231,7 @@ export class ComposerImageBridge{
   this.preview=undefined
   this.pendingLinks.clear()
   this.linkCache.clear()
-  const ids=[...this.slots.map(slot=>slot.image?.id),...this.pending.map(pending=>pending.image?.id),...(this.replay?.items.map(item=>item.image.id)??[])]
+  const ids=[...this.slots.map(slot=>slot.image),...this.pending.map(pending=>pending.image),...(this.replay?.items.map(item=>item.image)??[])]
   this.slots=[]
   this.added.clear()
   this.pending=[]
@@ -295,18 +304,26 @@ export class ComposerImageBridge{
 
  private liveIds(){
   const ids=new Set<string>()
-  for(const slot of this.slots)if(slot.image)ids.add(slot.image.id)
-  for(const pending of this.pending)if(pending.image)ids.add(pending.image.id)
-  if(this.replay)for(const item of this.replay.items)ids.add(item.image.id)
+  const add=(image?:ImageBlob)=>{
+   if(!image)return
+   ids.add(image.id)
+   const transport=transportImages.get(image)
+   if(transport)ids.add(transport.id)
+  }
+  for(const slot of this.slots)add(slot.image)
+  for(const pending of this.pending)add(pending.image)
+  if(this.replay)for(const item of this.replay.items)add(item.image)
   return ids
  }
 
- private releaseIds(ids:(string|undefined)[]){
+ private releaseIds(images:(ImageBlob|undefined)[]){
   if(!this.relay)return
   const live=this.liveIds()
-  for(const id of ids){
-   if(!id||live.has(id))continue
-   this.relay.release(id)
+  for(const image of images){
+   if(!image||live.has(image.id))continue
+   this.relay.release(image.id)
+   const transport=transportImages.get(image)
+   if(transport&&!live.has(transport.id))this.relay.release(transport.id)
   }
  }
 
@@ -337,7 +354,7 @@ export class ComposerImageBridge{
   if(status==='DONE'&&completed){
     const bytes=Buffer.concat(completed.parts)
     const mime=sniffImage(bytes)??completed.mime
-    const image=imageBlob(bytes,mime)
+    const image=displayImageBlob(bytes,mime)
     this.pending.push({mime,image})
    }
  }
@@ -440,7 +457,7 @@ export class ComposerImageBridge{
    const href=linkKey?this.linkCache.get(linkKey):undefined
    if(pill.native){
     const endId=end??children.find(([,node])=>node.k==='icon'&&node.props.actions?.click)?.[0]
-    return {pill,image,media,editable:false,native:true,pictureId:picture?.[0],sizeId:size?.[0],sizeText:size?.[1].props.text,endId,replayed,heading,label,href,linkKey,preview:false}
+    return {pill,image,media,editable:false,native:true,pictureId:picture?.[0],pictureBlob:picture?.[1].props.blob,sizeId:size?.[0],sizeText:size?.[1].props.text,endId,replayed,heading,label,href,linkKey,preview:false}
    }
    const thumb=old&&!old.native&&old.image===image?old.thumb:PREFIX+(++this.serial)
    return {pill,image,media,thumb,editable:false,native:false,heading,label,href,linkKey,preview:false}
@@ -449,15 +466,15 @@ export class ComposerImageBridge{
   let editable=this.annotate
   for(let i=slots.length-1;i>=0;i--){
    const slot=slots[i],old=byKey.get(slot.pill.key)
-   editable=editable&&!!slot.image&&isImageChip(slot.media)&&(!slot.native||!!slot.endId)
-   slot.editable=editable
+   editable=editable&&!!slot.image&&isImageChip(slot.media)&&(!slot.native||!!slot.endId)&&(editableImage(slot.image)||editableImage(slot.image?transportImages.get(slot.image):undefined))
+   slot.editable=editable&&editableImage(slot.image)
    slot.preview=this._previewEnabled&&!!slot.image&&isImageChip(slot.media)
    const node=this.added.get(slot.pill.id)
    if(slot.native){
     patchNative(ops,slot,old,node)
    }else if(node){
     if(slot.image)Object.assign(node,chip(slot))
-   }else if((slot.image||old?.image)&&(old?.native||!old||old.thumb!==slot.thumb||old.editable!==editable||old.preview!==slot.preview)){
+   }else if((slot.image||old?.image)&&(old?.native||!old||old.thumb!==slot.thumb||old.editable!==slot.editable||old.preview!==slot.preview)){
     this.replace(ops,slot,slots[i+1]?.pill.id??null)
    }else if(old&&!old.native&&slot.image&&(old.heading!==slot.heading||old.label!==slot.label||old.href!==slot.href)){
     ops.push(['set',slot.pill.id,{head:headProp(slot),...(slot.label?{title:slot.label}:{})}])
@@ -483,7 +500,7 @@ export class ComposerImageBridge{
     }
    }
   }
-  const gone=previous.map(slot=>slot.image?.id)
+  const gone=previous.map(slot=>slot.image)
   if(!slots.length&&previous.length){
    this.reset(ops)
    this.releaseIds(gone)
@@ -526,11 +543,12 @@ export class ComposerImageBridge{
   const suffix=this.slots.slice(index)
   const items=suffix.map(s=>{
    const full=s.image!
-   return {image:full,wire:this.relay?.pack(full)??full,media:s.media}
+   const wire=transportImages.get(full)??full
+   return {image:full,wire:this.relay?.pack(wire)??wire,media:s.media}
   })
   this.replay={size:this.slots.length,originals:new Set(suffix.map(s=>s.pill.key)),items,replacements:new Map()}
   this.stage(image)
-  this.releaseIds([previous?.id])
+  this.releaseIds([previous])
   slot.linkKey=this.linkKey(image)
   slot.href=this.linkCache.get(slot.linkKey)
   const ops:any[]=[['set',slot.pill.id,headPatch(slot)]]
@@ -558,10 +576,10 @@ export class ComposerImageBridge{
  reset(ops?:any[]){
   this.dismissPreview(ops)
   if(ops)for(const [i,slot] of this.slots.entries()){
-   if(slot.native)patchNative(ops,{...slot,media:undefined,editable:false},slot)
+   if(slot.native)patchNative(ops,{...slot,media:undefined,editable:false},slot,undefined,true)
    else if(slot.image)this.replace(ops,{...slot,image:undefined},this.slots[i+1]?.pill.id??null)
   }
-  const ids=[...this.slots.map(slot=>slot.image?.id),...this.pending.map(pending=>pending.image?.id),...(this.replay?.items.map(item=>item.image.id)??[])]
+  const ids=[...this.slots.map(slot=>slot.image),...this.pending.map(pending=>pending.image),...(this.replay?.items.map(item=>item.image)??[])]
   this.generation++
   this.linkCache.clear()
   this.pendingLinks.clear()

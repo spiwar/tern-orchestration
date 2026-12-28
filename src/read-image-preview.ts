@@ -10,7 +10,10 @@ const ST='\x1b\\'
 export const MAX_BLOB_BYTES=16*1024*1024
 export const MAX_SVG_BYTES=256*1024
 export const MAX_MEDIA_BYTES=64*1024*1024
-const MAX_RASTER_SIDE=4096
+export const MAX_RASTER_SIDE=4096
+const MAX_DISPLAY_SIDE=16384
+const MAX_DISPLAY_SOURCE_PIXELS=64<<20
+const MAX_DISPLAY_WHOLE_PIXELS=16<<20
 const MAX_PREVIEW_SIDE=2048
 const SVG_MIME='image/svg+xml'
 const IMAGE_MIMES:Record<string,string>={
@@ -261,6 +264,13 @@ export function imageBlob(bytes:Uint8Array,mime:string,dims=parseImageDimensions
  return {...dims,id:createHash('sha256').update(bytes).digest('hex'),bytes,mime}
 }
 
+export function displayImageBlob(bytes:Uint8Array,mime:string,dims=parseImageDimensions(bytes,mime)):ImageBlob|undefined{
+ if(!dims||bytes.byteLength>MAX_BLOB_BYTES)return
+ const pixels=mime==='image/png'||mime==='image/jpeg'?MAX_DISPLAY_SOURCE_PIXELS:MAX_DISPLAY_WHOLE_PIXELS
+ if(dims.width>MAX_DISPLAY_SIDE||dims.height>MAX_DISPLAY_SIDE||dims.width*dims.height>pixels)return
+ return {...dims,id:createHash('sha256').update(bytes).digest('hex'),bytes,mime}
+}
+
 export async function stageImageBlob({id,bytes}:StagedBlob,blobDir=process.env.TERN_BLOB_DIR){
  if(!blobDir||!existsSync(blobDir))return false
  const dest=join(blobDir,id)
@@ -332,7 +342,7 @@ export async function loadReadImagePreview(
  try{bytes=await readFile(path)}catch{return undefined}
  const dims=parseImageDimensions(bytes,mime)
  if(!dims)return undefined
- const blob=imageBlob(bytes,mime,dims)??await transcode(path)
+ const blob=displayImageBlob(bytes,mime,dims)??await transcode(path)
  if(!blob)return undefined
  return {kind:'blob',...blob,name,path,cachedInBlobDir:await stageImageBlob(blob,blobDir)}
 }

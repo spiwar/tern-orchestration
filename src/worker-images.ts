@@ -1,4 +1,4 @@
-import {extractReadImagePath,imageBlob,loadReadImagePreview,MAX_BLOB_BYTES,type ImageBlob} from './read-image-preview'
+import {extractReadImagePath,imageBlob,loadReadImagePreview,MAX_BLOB_BYTES,MAX_RASTER_SIDE,transcodePreviewBlob,type ImageBlob} from './read-image-preview'
 import type {WorkerImage} from './types'
 
 function decode(data:unknown){
@@ -73,7 +73,17 @@ export class WorkerImages{
    this.notice='Enter a single PNG, JPEG, GIF or WebP path (≤16 MiB, ≤4096 px).'
    return
   }
-  return this.attach(worker,image,publish,image.name)
+  let blob:ImageBlob={id:image.id,mime:image.mime,bytes:image.bytes,width:image.width,height:image.height}
+  if(image.width>MAX_RASTER_SIDE||image.height>MAX_RASTER_SIDE){
+   const preview=await transcodePreviewBlob(image.path)
+   if(!active())return
+   if(!preview){
+    this.notice='Enter a single PNG, JPEG, GIF or WebP path (≤16 MiB, ≤4096 px).'
+    return
+   }
+   blob=preview
+  }
+  return this.attach(worker,blob,publish,image.name)
  }
  private attach(worker:string,blob:ImageBlob|undefined,publish:(image:ImageBlob)=>void,name?:string){
   const images=this.drafts.get(worker)??[]

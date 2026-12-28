@@ -4,8 +4,9 @@ import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,truncateSync,writeF
 import {homedir,tmpdir} from 'node:os'
 import {basename,join} from 'node:path'
 import {pathToFileURL} from 'node:url'
-import {extractReadImagePath,extractReadMediaPaths,imageBlob,loadReadImagePreview,parseImageDimensions,tspBlob} from '../src/read-image-preview'
+import {displayImageBlob,extractReadImagePath,extractReadMediaPaths,imageBlob,loadReadImagePreview,MAX_BLOB_BYTES,parseImageDimensions,tspBlob,type ImageBlob} from '../src/read-image-preview'
 import {TspProxy,apc} from '../src/tsp-proxy'
+import {WorkerImages,validateImages} from '../src/worker-images'
 
 const dirs:string[]=[]
 function tmpDir(){
@@ -168,7 +169,7 @@ describe('read-image-preview helpers',()=>{
   expect(extractReadImagePath({title:'Read',target:clip},dir)).toBeUndefined()
  })
 
- test('stages valid images in TERN_BLOB_DIR and downscales oversized rasters to blobs instead of media',async()=>{
+ test('stages valid images in TERN_BLOB_DIR and keeps display originals while downscaling oversized files',async()=>{
   const dir=tmpDir(),blobDir=tmpDir()
   const banner=join(dir,'SilverPalace-RenoDX.png')
   const bytes=pngBytes(3840,2160)
@@ -186,28 +187,164 @@ describe('read-image-preview helpers',()=>{
   }
 
   const huge=join(dir,'panorama.png')
-  writeFileSync(huge,pngBytes(5000,1000))
+  const hugeBytes=pngBytes(5000,1000)
+  writeFileSync(huge,hugeBytes)
   const preview=imageBlob(jpegBytes(2048,410),'image/jpeg')!
   const transcoded:string[]=[]
   const loadedHuge=await loadReadImagePreview(huge,blobDir,async path=>{
    transcoded.push(path)
    return preview
   })
-  expect(transcoded).toEqual([huge])
-  expect(loadedHuge).toEqual({kind:'blob',...preview,name:'panorama.png',path:huge,cachedInBlobDir:true})
-  expect(existsSync(join(blobDir,preview.id))).toBe(true)
+  expect(transcoded).toEqual([])
+  const hugeId=createHash('sha256').update(hugeBytes).digest('hex')
+  expect(loadedHuge).toEqual({kind:'blob',id:hugeId,mime:'image/png',bytes:hugeBytes,width:5000,height:1000,name:'panorama.png',path:huge,cachedInBlobDir:true})
+  expect(existsSync(join(blobDir,hugeId))).toBe(true)
 
   const bigBytes=join(dir,'4k-uncompressed.png')
   writeFileSync(bigBytes,pngBytes(3840,2160))
   truncateSync(bigBytes,22*1024*1024)
-  const loadedBig=await loadReadImagePreview(bigBytes,blobDir,async ()=>preview)
+  const bigTranscoded:string[]=[]
+  const loadedBig=await loadReadImagePreview(bigBytes,blobDir,async path=>{
+   bigTranscoded.push(path)
+   return preview
+  })
+  expect(bigTranscoded).toEqual([bigBytes])
   expect(loadedBig).toEqual({kind:'blob',...preview,name:'4k-uncompressed.png',path:bigBytes,cachedInBlobDir:true})
+  expect(existsSync(join(blobDir,preview.id))).toBe(true)
   expect(await loadReadImagePreview(bigBytes,blobDir,async ()=>undefined)).toBeUndefined()
-  expect(await loadReadImagePreview(huge,blobDir,async ()=>undefined)).toBeUndefined()
+
+  const invalidSide=join(dir,'too-wide.png')
+  writeFileSync(invalidSide,pngBytes(16385,100))
+  const invalidTranscoded:string[]=[]
+  expect(await loadReadImagePreview(invalidSide,blobDir,async path=>{
+   invalidTranscoded.push(path)
+   return preview
+  })).toEqual({kind:'blob',...preview,name:'too-wide.png',path:invalidSide,cachedInBlobDir:true})
+  expect(invalidTranscoded).toEqual([invalidSide])
+  expect(await loadReadImagePreview(invalidSide,blobDir,async ()=>undefined)).toBeUndefined()
 
   const fake=join(dir,'fake.png')
   writeFileSync(fake,'definitely not a png')
   expect(await loadReadImagePreview(fake,blobDir,async ()=>preview)).toBeUndefined()
+ })
+
+ test('displayImageBlob follows native shrink bounds while imageBlob stays strict',()=>{
+  const allowed:[Uint8Array,string,number,number][]=[
+   [pngBytes(4097,100),'image/png',4097,100],
+   [pngBytes(1440,8000),'image/png',1440,8000],
+   [pngBytes(5000,1000),'image/png',5000,1000],
+   [pngBytes(16384,100),'image/png',16384,100],
+   [pngBytes(8192,8192),'image/png',8192,8192],
+   [jpegBytes(8192,8192),'image/jpeg',8192,8192],
+   [webpVp8xBytes(4096,4096),'image/webp',4096,4096],
+   [gifBytes(4096,4096),'image/gif',4096,4096],
+   [webpVp8xBytes(16384,1),'image/webp',16384,1],
+  ]
+  for(const [bytes,mime,width,height] of allowed){
+   const blob=displayImageBlob(bytes,mime)
+   expect(blob).toMatchObject({width,height,mime})
+   expect(blob?.bytes).toBe(bytes)
+   if(width<=4096&&height<=4096)expect(imageBlob(bytes,mime)?.id).toBe(blob?.id)
+   else expect(imageBlob(bytes,mime)).toBeUndefined()
+  }
+  const rejected:[Uint8Array,string][]=[
+   [pngBytes(16385,1),'image/png'],
+   [pngBytes(1,16385),'image/png'],
+   [pngBytes(8193,8192),'image/png'],
+   [pngBytes(16384,4097),'image/png'],
+   [jpegBytes(8193,8192),'image/jpeg'],
+   [webpVp8xBytes(5000,5000),'image/webp'],
+   [webpVp8xBytes(4097,4096),'image/webp'],
+   [webpVp8xBytes(16385,1),'image/webp'],
+   [gifBytes(4097,4096),'image/gif'],
+   [gifBytes(16385,1),'image/gif'],
+  ]
+  for(const [bytes,mime] of rejected)expect(displayImageBlob(bytes,mime)).toBeUndefined()
+  const oversized=new Uint8Array(MAX_BLOB_BYTES+1)
+  oversized.set(pngBytes(100,100))
+  expect(displayImageBlob(oversized,'image/png')).toBeUndefined()
+  expect(displayImageBlob(pngBytes(4096,4096),'image/png')).toBeDefined()
+  expect(imageBlob(pngBytes(4096,4096),'image/png')).toBeDefined()
+ })
+
+ test('loadReadImagePreview uses display bounds for originals and falls back for invalid rasters and oversized files',async()=>{
+  const dir=tmpDir(),blobDir=tmpDir()
+  const preview=imageBlob(jpegBytes(2048,410),'image/jpeg')!
+  const originals=[
+   ['side-png.png',pngBytes(4097,100),'image/png',4097,100],
+   ['tall.png',pngBytes(1440,8000),'image/png',1440,8000],
+   ['screenshot.png',pngBytes(5000,1000),'image/png',5000,1000],
+   ['wide.png',pngBytes(16384,100),'image/png',16384,100],
+   ['max-png.png',pngBytes(8192,8192),'image/png',8192,8192],
+   ['max-jpeg.jpg',jpegBytes(8192,8192),'image/jpeg',8192,8192],
+   ['max-webp.webp',webpVp8xBytes(4096,4096),'image/webp',4096,4096],
+   ['max-gif.gif',gifBytes(4096,4096),'image/gif',4096,4096],
+  ] as const
+  let transcodes=0
+  for(const [name,bytes,mime,width,height] of originals){
+   const path=join(dir,name)
+   writeFileSync(path,bytes)
+   const loaded=await loadReadImagePreview(path,blobDir,async()=>{transcodes++;return preview})
+   expect(loaded).toMatchObject({kind:'blob',mime,width,height,name,path,cachedInBlobDir:true})
+   if(loaded?.kind==='blob')expect(loaded.id).toBe(createHash('sha256').update(bytes).digest('hex'))
+  }
+  expect(transcodes).toBe(0)
+  const fallbacks=[
+   ['side.png',pngBytes(16385,100)],
+   ['pixels.png',pngBytes(8193,8192)],
+   ['webp-pixels.webp',webpVp8xBytes(5000,5000)],
+   ['gif-pixels.gif',gifBytes(4097,4096)],
+  ] as const
+  for(const [name,bytes] of fallbacks){
+   const path=join(dir,name)
+   writeFileSync(path,bytes)
+   const called:string[]=[]
+   const loaded=await loadReadImagePreview(path,blobDir,async p=>{called.push(p);return preview})
+   expect(called).toEqual([path])
+   expect(loaded).toEqual({kind:'blob',...preview,name,path,cachedInBlobDir:true})
+   expect(await loadReadImagePreview(path,blobDir,async()=>undefined)).toBeUndefined()
+  }
+  const hugeWebp=join(dir,'huge.webp')
+  writeFileSync(hugeWebp,webpVp8xBytes(2048,2048))
+  truncateSync(hugeWebp,MAX_BLOB_BYTES+1)
+  const called:string[]=[]
+  expect(await loadReadImagePreview(hugeWebp,blobDir,async p=>{called.push(p);return preview}))
+   .toEqual({kind:'blob',...preview,name:'huge.webp',path:hugeWebp,cachedInBlobDir:true})
+  expect(called).toEqual([hugeWebp])
+ })
+
+ test('display-only dimensions stay rejected by strict attachment, upload and worker capture validation',()=>{
+  const cases:[Uint8Array,string,number,number][]=[
+   [pngBytes(4097,100),'image/png',4097,100],
+   [pngBytes(1440,8000),'image/png',1440,8000],
+   [pngBytes(5000,1000),'image/png',5000,1000],
+   [pngBytes(8192,8192),'image/png',8192,8192],
+   [jpegBytes(8192,8192),'image/jpeg',8192,8192],
+   [webpVp8xBytes(16384,1),'image/webp',16384,1],
+   [gifBytes(8192,1),'image/gif',8192,1],
+  ]
+  for(const [bytes,mime,width,height] of cases){
+   expect(displayImageBlob(bytes,mime)).toBeDefined()
+   expect(imageBlob(bytes,mime)).toBeUndefined()
+   expect(()=>validateImages([{id:'x',name:'x',mime,width,height,data:Buffer.from(bytes).toString('base64')}])).toThrow('Invalid worker image')
+  }
+  const strict=pngBytes(4096,4096)
+  expect(validateImages([{id:'ok',name:'ok.png',mime:'image/png',width:4096,height:4096,data:Buffer.from(strict).toString('base64')}])).toHaveLength(1)
+  const capture=(bytes:Uint8Array)=>{
+   const images=new WorkerImages(),published:ImageBlob[]=[]
+   const mime=Buffer.from('image/png').toString('base64')
+   images.capture('w',`type=read:status=DATA:mime=${mime};${Buffer.from(bytes).toString('base64')}`,blob=>published.push(blob))
+   images.capture('w','type=read:status=DONE',blob=>published.push(blob))
+   return {images,published}
+  }
+  const accepted=capture(pngBytes(4096,4096))
+  expect(accepted.images.drafts.get('w')).toHaveLength(1)
+  expect(accepted.published).toHaveLength(1)
+  expect(accepted.images.notice).toBe('')
+  const rejected=capture(pngBytes(4097,100))
+  expect(rejected.images.drafts.get('w')).toBeUndefined()
+  expect(rejected.published).toHaveLength(0)
+  expect(rejected.images.notice).toBe('Unsupported or oversized image')
  })
 
  test('chunks TSP b verb with mime only on the first chunk',()=>{
@@ -803,5 +940,51 @@ describe('TspProxy Read image previews',()=>{
   ]})))
   await Bun.sleep(15)
   expect(calls).toBe(0)
+ })
+
+ test('tall and wide gallery originals render without transcoding and yield to native images',async()=>{
+  const dir=tmpDir(),blobDir=tmpDir()
+  const tallPath=join(dir,'tall.png'),widePath=join(dir,'wide.png')
+  const tallBytes=pngBytes(1440,8000),wideBytes=pngBytes(5000,1000)
+  writeFileSync(tallPath,tallBytes)
+  writeFileSync(widePath,wideBytes)
+  const tallId=createHash('sha256').update(tallBytes).digest('hex')
+  const wideId=createHash('sha256').update(wideBytes).digest('hex')
+  let transcodes=0
+  const tall=await loadReadImagePreview(tallPath,blobDir,async()=>{transcodes++;return undefined})
+  const wide=await loadReadImagePreview(widePath,blobDir,async()=>{transcodes++;return undefined})
+  expect(tall?.kind).toBe('blob')
+  expect(wide?.kind).toBe('blob')
+  expect(transcodes).toBe(0)
+  const injected:string[]=[]
+  const mounted=Promise.withResolvers<void>()
+  const proxy=new TspProxy({workers:()=>[],action:()=>{},loadReadImage:async path=>path===tallPath?tall:wide},frame=>{
+   injected.push(frame)
+   const ops=parseFrames([frame]).filter(f=>f.verb==='f').flatMap(f=>JSON.parse(f.rest).ops)
+   if(ops.some(op=>op[0]==='add'&&op[1]==='orch.read.img.read.gallery'))mounted.resolve()
+  })
+  proxy.currentCwd=dir
+  proxy.output(Buffer.from(apc('o',{id:'acp',role:'acp'})))
+  proxy.input(Buffer.from(apc('r',{r:'hello',kinds:['image'],credits:32})))
+  proxy.output(Buffer.from(apc('f',{sf:'acp',s:1,ops:[
+   ['add','main','acp',null,{id:'main',k:'col',c:[
+    {id:'read',k:'tool',p:{title:'Read',target:'tall.png, wide.png',status:'running'},c:[{id:'body',k:'col',c:[]}]},
+   ]}],
+  ]})))
+  await mounted.promise
+  const galleryOps=parseFrames(injected.splice(0)).filter(f=>f.verb==='f').flatMap(f=>JSON.parse(f.rest).ops)
+  const gallery=galleryOps.find(op=>op[0]==='add'&&op[1]==='orch.read.img.read.gallery')?.[4]
+  expect(gallery).toBeDefined()
+  expect(gallery.c.map((node:any)=>node.p.role)).toEqual(['omp.reads.images'])
+  expect(gallery.c[0].c.map((node:any)=>[node.p.alt,node.p.w,node.p.h,node.p.blob])).toEqual([
+   ['tall.png',1440,8000,tallId],
+   ['wide.png',5000,1000,wideId],
+  ])
+  const nativeOut=Buffer.from(proxy.output(Buffer.from(apc('f',{sf:'acp',s:2,ops:[
+   ['add','native','body',null,{id:'native',k:'image',p:{role:'omp.reads.image',path:tallPath,blob:'native-copy'}}],
+  ]})))).toString()
+  const nativeOps=parseFrames([...injected.splice(0),nativeOut]).filter(f=>f.verb==='f').flatMap(f=>JSON.parse(f.rest).ops)
+  expect(nativeOps).toContainEqual(['del','orch.read.img.read.pic'])
+  expect(nativeOps).not.toContainEqual(['del','orch.read.item.1.read.pic'])
  })
 })

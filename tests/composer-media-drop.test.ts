@@ -60,6 +60,10 @@ function clipboard(clipboardTimeoutMs?:number,relay?:{pack:(image:ImageBlob)=>Im
  return {drop,writes,warnings,captures,expects,packed,forward,event:event.promise,sent:sent.promise}
 }
 
+function widePng(width=4200,height=100){
+ return encodePng(new Uint8Array(width*height*4).fill(120),width,height)
+}
+
 function largeGif(){
  const chunks=[Buffer.from('GIF89a','latin1'),Buffer.from([2,0,2,0,0x81,0,0]),Buffer.alloc(12,1),Buffer.from([0x21,0xfe])]
  const block=Buffer.alloc(255,1)
@@ -931,6 +935,74 @@ test.skipIf(!ffmpeg)('resized raw clipboard images pack the fitted image and for
   expect(expects[0].chip).toBeUndefined()
   expect(expects[0].wireMime).toBe('image/png')
   expect(captures).toEqual(['type=read:status=ERROR'])
+  expect(warnings).toEqual([])
+ }finally{drop.reset()}
+},15000)
+
+test.skipIf(!ffmpeg)('display-only dropped screenshots preview the original while packing and pasting the fitted transport image',async()=>{
+ const {media}=fixture()
+ const path=join(media,'wide.png'),original=widePng()
+ writeFileSync(path,original)
+ const relay=relayPack(1)
+ const {drop,writes,warnings,expects,packed,event,sent}=clipboard(undefined,{pack:relay.pack})
+ try{
+  expect(drop.paste(quote(path))).toBe('')
+  expect(drop.keys('\r')).toBe('')
+  await event
+  drop.childRead(drop.localRead+':id=r1')
+  await sent
+  const prepared=await prepareMedia(path,'image',{gateway:true})
+  expect(prepared.display).toMatchObject({width:4200,height:100})
+  expect(Buffer.from(prepared.display!.bytes).equals(original)).toBe(true)
+  expect(packed).toHaveLength(1)
+  expect(packed[0].id).toBe(imageBlob(prepared.bytes,prepared.mime)!.id)
+  expect(parseImageDimensions(packed[0].bytes,packed[0].mime)!.width).toBeLessThanOrEqual(4096)
+  expect(relay.carriers).toHaveLength(1)
+  expect(replyData(writes[1]).equals(relay.carriers[0].bytes)).toBe(true)
+  expect(expects).toHaveLength(1)
+  expect(expects[0].image).toMatchObject({width:4200,height:100})
+  expect(Buffer.from(expects[0].image.bytes).equals(original)).toBe(true)
+  expect(expects[0].chip).toEqual({kind:'image',name:'wide.png',meta:'4200×100',path})
+  expect(expects[0].wireMime).toBe('image/png')
+  expect(warnings).toEqual([])
+ }finally{drop.reset()}
+})
+
+test.skipIf(!ffmpeg)('display-only clipboard screenshots preview the original while the relay original stays fitted',async()=>{
+ const relay=relayPack(1)
+ const {drop,writes,warnings,expects,packed,forward,sent}=clipboard(undefined,{pack:relay.pack})
+ const original=widePng(),wire=pasteReply('image/png',original,'r8')
+ try{
+  expect(forward(wire)).toBe(packet('OK:id=r8'))
+  expect(drop.keys('\r')).toBe('')
+  await sent
+  expect(writes).toHaveLength(2)
+  expect(writes[1]).toBe('\r')
+  expect(packed).toHaveLength(1)
+  expect(parseImageDimensions(packed[0].bytes,packed[0].mime)!.width).toBeLessThanOrEqual(4096)
+  expect(relay.carriers).toHaveLength(1)
+  expect(replyData(writes[0]).equals(relay.carriers[0].bytes)).toBe(true)
+  expect(expects).toHaveLength(1)
+  expect(expects[0].image).toMatchObject({width:4200,height:100})
+  expect(Buffer.from(expects[0].image.bytes).equals(original)).toBe(true)
+  expect(expects[0].wireMime).toBe('image/png')
+  expect(warnings).toEqual([])
+ }finally{drop.reset()}
+},15000)
+
+test.skipIf(!ffmpeg)('screenshots beyond display limits fall back to the fitted transport preview',async()=>{
+ const relay=relayPack(1)
+ const {drop,warnings,expects,packed,forward,sent}=clipboard(undefined,{pack:relay.pack})
+ const original=widePng(16385,10),wire=pasteReply('image/png',original,'r9')
+ try{
+  expect(forward(wire)).toBe(packet('OK:id=r9'))
+  expect(drop.keys('\r')).toBe('')
+  await sent
+  expect(packed).toHaveLength(1)
+  expect(parseImageDimensions(packed[0].bytes,packed[0].mime)!.width).toBeLessThanOrEqual(4096)
+  expect(expects).toHaveLength(1)
+  expect(expects[0].image).toBe(packed[0])
+  expect(expects[0].image.width).toBeLessThanOrEqual(4096)
   expect(warnings).toEqual([])
  }finally{drop.reset()}
 },15000)

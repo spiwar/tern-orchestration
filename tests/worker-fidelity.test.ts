@@ -1,6 +1,6 @@
 import {afterEach,expect,test} from 'bun:test'
 import {createHash} from 'node:crypto'
-import {mkdtempSync,rmSync} from 'node:fs'
+import {mkdtempSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {AcpWorkerRuntime} from '../src/acp-runtime'
@@ -10,7 +10,7 @@ import {workerChatBlocks} from '../src/tsp-proxy'
 import type {ToolEvent,TranscriptEntry,WorkerThumbnail} from '../src/types'
 import {workerDiff} from '../src/worker-diff'
 import {providerUsage} from '../src/worker-output'
-import type {LoadedReadImage} from '../src/read-image-preview'
+import {loadReadImagePreview,type LoadedReadImage} from '../src/read-image-preview'
 import {WorkerReadPreviews} from '../src/worker-read-previews'
 
 let broker:Broker|undefined
@@ -532,6 +532,71 @@ test('mixed read groups preview images while preserving non-image fallback secti
   expect(sections[1].c?.[0]).toMatchObject({k:'code',p:{text:'value 3',path:'b.ts',start:1,numbers:true}})
   const image=flatten(group.c??[]).find(n=>n.k==='image')!
   expect(image.p).toMatchObject({role:'omp.reads.image',blob:'blob-mixed',title:join(dir,'shots','preview.png'),path:join(dir,'shots','preview.png')})
+ }finally{
+  rmSync(dir,{recursive:true,force:true})
+ }
+})
+
+test('mixed tall, wide and oversized reads preview originals without transcoding and keep text fallbacks',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'worker-fidelity-'))
+ try{
+  const {store,view,worker,tool}=setup()
+  store.updateWorker(worker.id,{worktreePath:dir})
+  const png=(width:number,height:number)=>{
+   const buf=Buffer.alloc(33)
+   Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]).copy(buf,0)
+   buf.writeUInt32BE(13,8);buf.write('IHDR',12,'ascii')
+   buf.writeUInt32BE(width,16);buf.writeUInt32BE(height,20)
+   return new Uint8Array(buf)
+  }
+  const files={
+   'tall.png':png(1440,8000),
+   'wide.png':png(5000,1000),
+   'max.png':png(4097,100),
+   'oversized.png':png(16385,100),
+  }
+  for(const [name,bytes] of Object.entries(files))writeFileSync(join(dir,name),bytes)
+  let transcodes=0,loaded=0
+  const {promise:allLoaded,resolve:resolveLoaded}=Promise.withResolvers<void>()
+  const load=async(path:string)=>{
+   const image=await loadReadImagePreview(path,dir,async()=>{transcodes++;return undefined})
+   if(++loaded===4)resolveLoaded()
+   return image
+  }
+  const previews=new WorkerReadPreviews({
+   load,
+   publish:()=>{},
+   stage:async()=>false,
+   refresh:()=>{},
+   open:()=>{},
+  })
+  const tools=[
+   tool(1,'Read',{target:'notes.txt'}),
+   tool(2,'View Image',{target:'tall.png'}),
+   tool(3,'Read',{target:'wide.png'}),
+   tool(4,'Read',{target:'max.png'}),
+   tool(5,'Read',{target:'oversized.png'}),
+  ]
+  const snapshot={...view(),tools}
+  const render=()=>{previews.begin(worker.id);return workerChatBlocks(snapshot,false,'acp',true,undefined,previews)}
+  const initial=render()
+  const show=readActions(initial).find(action=>action.startsWith('orch.read.show='))!
+  expect(show).toBeDefined()
+  expect(previews.handle(show)).toBe(true)
+  await allLoaded
+  await settle()
+  const shown=render()
+  const group=shown.find(n=>n.p?.role==='omp.tool.read')!
+  const images=flatten(group.c??[]).filter(n=>n.k==='image')
+  expect(images.map(n=>[n.p?.alt,n.p?.w,n.p?.h])).toEqual([
+   ['tall.png',1440,8000],
+   ['wide.png',5000,1000],
+   ['max.png',4097,100],
+  ])
+  expect(images.every(n=>typeof n.p?.blob==='string'&&n.p.blob.length===64)).toBe(true)
+  expect(transcodes).toBe(1)
+  const sections=group.c?.filter(n=>n.k==='section'&&n.p?.role==='omp.tool.file')??[]
+  expect(sections.map(n=>n.p?.head)).toEqual(['notes.txt','oversized.png'])
  }finally{
   rmSync(dir,{recursive:true,force:true})
  }

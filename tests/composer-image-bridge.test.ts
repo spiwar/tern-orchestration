@@ -5,8 +5,8 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {fileURLToPath,pathToFileURL} from 'node:url'
 import {TspProxy,apc} from '../src/tsp-proxy'
-import {MAX_BLOB_BYTES,imageBlob,parseImageDimensions,type ImageBlob} from '../src/read-image-preview'
-import {ComposerImageBridge} from '../src/composer-image-bridge'
+import {MAX_BLOB_BYTES,displayImageBlob,imageBlob,parseImageDimensions,type ImageBlob} from '../src/read-image-preview'
+import {ComposerImageBridge,linkDisplayTransport} from '../src/composer-image-bridge'
 import type {ImageRelay} from '../src/image-relay'
 import {encodePng,prepareMedia} from '../src/composer-media-drop'
 import {extractManifest,mediaTool,runMediaTool} from '../src/media-attachments'
@@ -29,6 +29,13 @@ function png(w:number,h:number,size=33){
  const buf=Buffer.alloc(size)
  Buffer.from('89504e470d0a1a0a0000000d49484452','hex').copy(buf)
  buf.writeUInt32BE(w,16);buf.writeUInt32BE(h,20)
+ return buf
+}
+
+function webp(w:number,h:number,size=40){
+ const buf=Buffer.alloc(size)
+ buf.write('RIFF',0,'latin1');buf.write('WEBP',8,'latin1');buf.write('VP8X',12,'latin1')
+ buf.writeUIntLE(w-1,24,3);buf.writeUIntLE(h-1,27,3)
  return buf
 }
 
@@ -501,12 +508,21 @@ test('reset and close cancel staging, discard partial pastes and invalidate old 
  }
 })
 
-test('bad headers, excessive dimensions and unsupported kinds leave native pills intact',()=>{
+test('tall and wide screenshots display while invalid, excessive and oversized WebP attachments stay pills',()=>{
  const {input,add}=setup()
- input(transfer(Buffer.from('invalid'))+transfer(png(4097,100))+transfer(png(9,10)))
+ const wide=png(4097,100),tall=png(1440,8000),small=png(9,10)
+ input(transfer(Buffer.from('invalid'))+transfer(wide)+transfer(tall)+transfer(png(16385,1))+transfer(webp(5000,5000))+transfer(small))
  expect(add()).toEqual(pill(0))
- expect(add(1)).toEqual(pill(1))
- expect(add(2).c[0].p.blob).toBe(sha(png(9,10)))
+ expect(add(1).c[0].p).toMatchObject({blob:sha(wide),w:4097,h:100,max:{w:'12ch',h:'4lines'},fit:'contain'})
+ expect(add(1).c[0].p.actions).toBeUndefined()
+ expect(add(1).c[1].c[0].p.text).toBe('4097×100')
+ expect(add(2).c[0].p).toMatchObject({blob:sha(tall),w:1440,h:8000,max:{w:'12ch',h:'4lines'},fit:'contain'})
+ expect(add(2).c[0].p.actions).toBeUndefined()
+ expect(add(2).c[1].c[0].p.text).toBe('1440×8000')
+ expect(add(3)).toEqual(pill(3))
+ expect(add(4,'image/webp')).toEqual(pill(4,'image/webp'))
+ expect(add(5).c[0].p.blob).toBe(sha(small))
+ expect(add(5).c[0].p.actions.click).toBe('annotate')
  const old=setup([], 'acp',['attachment'])
  old.input(transfer(png(8,9)))
  expect(old.add()).toEqual(pill(0))
@@ -533,7 +549,7 @@ test('invalid annotation, incomplete capture and unsupported suffix never remove
  input(transfer(png(8,9)).slice(0,-read('DONE',bel).length))
  expect(input(change(id,bytes))).toBe('')
  input(read('EIO'))
- input(transfer(png(9000,90)))
+ input(transfer(png(16385,1)))
  expect(add(1)).toEqual(pill(1))
  expect(input(change(id,bytes))).toBe('')
  frame(['del',pill(1).id])
@@ -615,7 +631,7 @@ test.skipIf(!mediaTool('ffmpeg'))('a JPEG with late SOF after APP and COM segmen
  expect(child).toHaveLength(2)
  const fitted=Buffer.concat([...child[0].matchAll(/status=DATA:mime=[^;]+;([A-Za-z0-9+/=]+)/g)].map(m=>Buffer.from(m[1],'base64')))
  expect(parseImageDimensions(fitted,'image/jpeg')).toEqual({width:4096,height:4})
- expect(add(0,'image/jpeg').c[0].p).toMatchObject({blob:sha(fitted),w:4096,h:4})
+ expect(add(0,'image/jpeg').c[0].p).toMatchObject({blob:sha(bytes),w:8192,h:8})
  const path=join(dir!,'wide.jpg')
  const large=padded(220)
  expect(large.length).toBeGreaterThan(MAX_BLOB_BYTES)
@@ -625,7 +641,7 @@ test.skipIf(!mediaTool('ffmpeg'))('a JPEG with late SOF after APP and COM segmen
  expect(extractManifest(file.bytes,file.mime)?.manifest).toMatchObject({width:8192,height:8,size:large.length,path})
 })
 
-test.skipIf(!mediaTool('ffmpeg'))('a wide clipboard image keeps its offered MIME key while previews use the fitted format',async()=>{
+test.skipIf(!mediaTool('ffmpeg'))('a wide clipboard image keeps its offered MIME key while previews keep the original and transport stays fitted',async()=>{
  const {input,child,add}=dropSetup()
  const bytes=encodePng(new Uint8Array(8192*4*4),8192,4)
  const mime='image/webp'
@@ -635,7 +651,8 @@ test.skipIf(!mediaTool('ffmpeg'))('a wide clipboard image keeps its offered MIME
  expect(child).toHaveLength(2)
  expect(child[0]).toContain('DATA:mime='+b64(mime))
  const fitted=Buffer.concat([...child[0].matchAll(/status=DATA:mime=[^;]+;([A-Za-z0-9+/=]+)/g)].map(m=>Buffer.from(m[1],'base64')))
- expect(add().c[0].p).toMatchObject({blob:sha(fitted),w:4096,h:2})
+ expect(parseImageDimensions(fitted,'image/png')).toEqual({width:4096,height:2})
+ expect(add().c[0].p).toMatchObject({blob:sha(bytes),w:8192,h:4})
  const next=png(4,5)
  expect(input(transfer(next))).toBe(transfer(next))
  expect(add(1).c[0].p.blob).toBe(sha(next))
@@ -987,6 +1004,160 @@ test('preview actions require overlay support and a mounted layer, and non-image
  expect(other.event(video.id,'action','orch.image.preview',null,false)).toBeUndefined()
  expect(other.previewOpen).toBe(false)
  other.close()
+})
+
+test('display-only screenshots cannot be edited or replayed into model payloads while following small images still can',()=>{
+ const {input,add}=setup(['annotate'])
+ const wide=png(4097,100),tall=png(1440,8000),edited=png(5,6)
+ input(transfer(tall)+transfer(png(3,4)))
+ const first=add(0),second=add(1)
+ expect(first.c[0].p.actions).toBeUndefined()
+ expect(second.c[0].p.actions.click).toBe('annotate')
+ expect(input(change(first.c[0].id,edited))).toBe('')
+ const wire=input(change(second.c[0].id,edited))
+ expect(wire).toContain(edited.toString('base64'))
+ expect(wire).not.toContain(tall.toString('base64'))
+ const suffix=setup(['annotate'])
+ suffix.input(transfer(png(3,4))+transfer(wide))
+ const nodes=[pill(0),pill(1)]
+ const mounted=ops(suffix.frame(['set',chips,{hidden:false}],...nodes.map(node=>['add',node.id,chips,null,node])))
+ const head=mounted.find(op=>op[0]==='add'&&op[1]===nodes[0].id)![4],tail=mounted.find(op=>op[0]==='add'&&op[1]===nodes[1].id)![4]
+ expect(head.c[0].p.actions).toBeUndefined()
+ expect(tail.c[0].p.actions).toBeUndefined()
+ expect(suffix.input(change(head.c[0].id,edited))).toBe('')
+ expect(suffix.injected.join('')).not.toContain('type=read:status=OK:pw=')
+ const only=setup(['annotate'])
+ only.input(transfer(wide))
+ const card=only.add(0)
+ expect(only.input(change(card.c[0].id,edited))).toBe('')
+ expect(only.injected.join('')).not.toContain('type=read:status=OK:pw=')
+})
+
+test('linked display-only transports keep earlier annotations strict while replaying the fitted transport',()=>{
+ const relay=relayStub()
+ const bridge=new ComposerImageBridge(()=>{},()=>{})
+ bridge.relay=relay
+ bridge.annotate=true
+ const display=displayImageBlob(png(1440,8000),'image/png')!
+ const transport=imageBlob(png(6,7),'image/png')!
+ linkDisplayTransport(display,transport)
+ const small=imageBlob(png(3,4),'image/png')!
+ bridge.expect(small,{kind:'image',name:'small.png',meta:'3×4'},'image/png')
+ bridge.expect(display,{kind:'image',name:'tall.png',meta:'1440×8000'},'image/png')
+ const raw=[pill(0),pill(1)],added=raw.map(n=>structuredClone(n))
+ for(const node of added)bridge.addedNode(node)
+ bridge.sync(mount(...raw),[])
+ const [head,tail]=added
+ expect(head.c[0].p.actions.click).toBe('annotate')
+ expect(tail.c[0].p.actions).toBeUndefined()
+ const edited=png(9,10),editedBlob=imageBlob(edited,'image/png')!
+ expect(bridge.event(tail.c[0].id,'change','',{mime:'image/png',data:edited.toString('base64'),w:9,h:10},false)).toBe(true)
+ const wire=bridge.event(head.c[0].id,'change','',{mime:'image/png',data:edited.toString('base64'),w:9,h:10},false)
+ expect(typeof wire).toBe('string')
+ expect(relay.packed.map(image=>image.id)).toEqual([editedBlob.id,transport.id])
+ expect(relay.packed.some(image=>image.id===display.id)).toBe(false)
+ expect(wire).not.toContain(Buffer.from(display.bytes).toString('base64'))
+ bridge.reset()
+ expect(relay.released).toContain(transport.id)
+ bridge.close()
+})
+
+test('repeated sync keeps a linked display-only legacy chip stable',()=>{
+ const bridge=new ComposerImageBridge(()=>{},()=>{})
+ bridge.annotate=true
+ const display=displayImageBlob(png(1440,8000),'image/png')!
+ const transport=imageBlob(png(6,7),'image/png')!
+ linkDisplayTransport(display,transport)
+ bridge.expect(display,{kind:'image',name:'tall.png',meta:'1440×8000'},'image/png')
+ const raw=[pill(0)],added=raw.map(n=>structuredClone(n))
+ bridge.addedNode(added[0])
+ const first:any[]=[]
+ bridge.sync(mount(...raw),first)
+ expect(added[0].c[0].p.actions).toBeUndefined()
+ expect(first.some(op=>op[0]==='del'||op[0]==='add')).toBe(false)
+ const second:any[]=[]
+ bridge.sync(mount(...raw),second)
+ expect(second).toEqual([])
+ bridge.close()
+})
+
+test('shared fitted transport stays live until the last linked display image is removed',()=>{
+ const relay=relayStub()
+ const bridge=new ComposerImageBridge(()=>{},()=>{})
+ bridge.relay=relay
+ const displayA=displayImageBlob(png(1440,8000),'image/png')!
+ const displayB=displayImageBlob(png(4097,100),'image/png')!
+ const transport=imageBlob(png(6,7),'image/png')!
+ linkDisplayTransport(displayA,transport)
+ linkDisplayTransport(displayB,transport)
+ bridge.expect(displayA,{kind:'image',name:'tall.png',meta:'1440×8000'},'image/png')
+ bridge.expect(displayB,{kind:'image',name:'wide.png',meta:'4097×100'},'image/png')
+ const raw=[pill(0),pill(1)],added=raw.map(n=>structuredClone(n))
+ for(const node of added)bridge.addedNode(node)
+ bridge.sync(mount(...raw),[])
+ const afterFirst:any[]=[]
+ bridge.sync(mount(raw[1]),afterFirst)
+ expect(relay.released).toContain(displayA.id)
+ expect(relay.released).not.toContain(transport.id)
+ const afterSecond:any[]=[]
+ bridge.sync(mount(),afterSecond)
+ expect(relay.released).toContain(transport.id)
+ bridge.close()
+})
+
+test('native display-only screenshots show the original blob and preview without annotation while relay originals stay intact',async()=>{
+ const relay=relayStub(),published:ImageBlob[]=[]
+ const bridge=new ComposerImageBridge(blob=>published.push(blob),()=>{})
+ bridge.relay=relay
+ bridge.annotate=true
+ bridge.previewEnabled=true
+ bridge.layerAvailable=true
+ process.env.TERN_BLOB_DIR=dir=mkdtempSync(join(tmpdir(),'tern-display-'))
+ const bytes=png(1440,8000,70000),image=displayImageBlob(bytes,'image/png')!
+ expect(image).toBeDefined()
+ const card=nativeChip(0)
+ card.c[0].p.blob=sha(png(1,1))
+ bridge.expect(image,{kind:'image',name:'tall.png',meta:'1440×8000'},'image/png')
+ bridge.addedNode(card)
+ bridge.sync(mount(card),[])
+ expect(card.c[0].p).toMatchObject({blob:image.id,w:1440,h:8000})
+ expect(card.c[0].p.actions).toBeUndefined()
+ expect(card.c[1].p.text).toBe('1440×8000')
+ expect(relay.packed).toEqual([])
+ await until(()=>published.length)
+ expect(published[0]).toBe(image)
+ expect(bridge.blob(image.id)).toBe(image)
+ expect(bridge.event(card.id,'action','orch.image.preview',null,false)).toBe(true)
+ const overlay:any[]=[]
+ bridge.sync(mount(card),overlay)
+ expect(bridge.previewOpen).toBe(true)
+ expect(bridge.event('orch.composer.chipPreview.image','change','',{mime:'image/png',data:png(3,4).toString('base64'),w:3,h:4},false)).toBe(true)
+ expect(relay.packed).toEqual([])
+ bridge.reset()
+ expect(relay.released).toContain(image.id)
+ bridge.close()
+})
+
+test('tall and wide display-only previews open in the layer without annotation actions',()=>{
+ const {bridge,flat}=previewBridge()
+ const tall=png(1440,8000),wide=png(4097,100)
+ const tallImage=displayImageBlob(tall,'image/png')!,wideImage=displayImageBlob(wide,'image/png')!
+ bridge.expect(tallImage,{kind:'image',name:'tall.png',meta:'1440×8000'},'image/png')
+ bridge.expect(wideImage,{kind:'image',name:'wide.png',meta:'4097×100'},'image/png')
+ const raw=[pill(0),pill(1)],added=raw.map(n=>structuredClone(n))
+ for(const node of added)bridge.addedNode(node)
+ bridge.sync(mount(...raw),[])
+ const [first,second]=added
+ expect(first.c[0].p.actions).toBeUndefined()
+ expect(second.c[0].p.actions).toBeUndefined()
+ expect(first.p.actions).toEqual({click:'orch.image.preview'})
+ expect(second.p.actions).toEqual({click:'orch.image.preview'})
+ expect(bridge.event(first.id,'action','orch.image.preview',null,false)).toBe(true)
+ const node=flat().find(op=>op[0]==='add'&&op[1]==='orch.composer.chipPreview')![4]
+ expect(node.p).toMatchObject({head:'\uf03e #1',meta:'1440×8000'})
+ expect(node.c[0].p).toEqual({blob:tallImage.id,w:1440,h:8000,alt:'tall.png',max:{w:'80ch',h:'24lines'}})
+ expect(node.c[0].p.actions).toBeUndefined()
+ bridge.close()
 })
 
 test('annotating from the preview updates the card and popover while edited images never link the original file',async()=>{

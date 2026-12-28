@@ -4,10 +4,10 @@ import {homedir,tmpdir} from 'node:os'
 import {basename,extname,join,posix,win32} from 'node:path'
 import {fileURLToPath,pathToFileURL} from 'node:url'
 import {deflateSync} from 'node:zlib'
-import {CLIPBOARD_OSC,sniffImage,type MediaChip} from './composer-image-bridge'
+import {CLIPBOARD_OSC,linkDisplayTransport,sniffImage,type MediaChip} from './composer-image-bridge'
 import {MAX_AUDIO_SECONDS,audioMime,embedManifest,formatBytes,formatDuration,mediaKind,mediaTool,probeMedia,runMediaTool,type MediaKind,type MediaManifest,type MediaProbe} from './media-attachments'
 import {pngChunk} from './png'
-import {MAX_BLOB_BYTES,imageBlob,parseImageDimensions,type ImageBlob} from './read-image-preview'
+import {displayImageBlob,MAX_BLOB_BYTES,imageBlob,parseImageDimensions,type ImageBlob} from './read-image-preview'
 
 export {sniffImage}
 
@@ -203,7 +203,7 @@ export async function contactSheet(path:string,durationSec:number|undefined,sign
  })
 }
 
-export interface PreparedMedia{bytes:Buffer;mime:string;chip:MediaChip}
+export interface PreparedMedia{bytes:Buffer;mime:string;chip:MediaChip;display?:ImageBlob}
 export interface PrepareOptions{gateway:boolean;signal?:AbortSignal}
 
 const dims=(w?:number,h?:number)=>w&&h?`${w}×${h}`:undefined
@@ -243,8 +243,13 @@ async function prepareImage(path:string,name:string,size:number,gateway:boolean,
  const jpegFirst=jpegFirstPng(original,mime,size0)
  const fitted=fitsImage(size,size0)?{bytes:original,mime}:await fitImage(path,name,mime,signal,jpegFirst)
  const manifest:MediaManifest={v:1,kind:'image',path,name,size,mime,width:size0.width,height:size0.height}
+ let display:ImageBlob|undefined
+ if((size0.width>MAX_SIDE||size0.height>MAX_SIDE)&&size<=MAX_BLOB_BYTES){
+  const bytes=original.length===size?original:Buffer.from(await Bun.file(path).slice(0,size).arrayBuffer())
+  display=displayImageBlob(bytes,mime,size0)
+ }
  return {bytes:gateway?embedManifest(fitted.bytes,fitted.mime,manifest)??fitted.bytes:fitted.bytes,mime:fitted.mime,
-  chip:{kind:'image',name,meta:dims(size0.width,size0.height)??'',path}}
+  chip:{kind:'image',name,meta:dims(size0.width,size0.height)??'',path},...(display?{display}:{})}
 }
 
 async function prepareAudio(path:string,name:string,size:number,gateway:boolean,signal:AbortSignal,mime=audioMime(path),known?:MediaProbe):Promise<PreparedMedia>{
@@ -323,7 +328,7 @@ export interface MediaDropHost{
  gateway():boolean
  cwd():string|undefined
 }
-type Transfer={mime:string;bytes:Uint8Array;expect?:{image:ImageBlob;chip?:MediaChip;pack?:boolean};done:(ok:boolean)=>void}
+type Transfer={mime:string;bytes:Uint8Array;expect?:{image:ImageBlob;display?:ImageBlob;chip?:MediaChip;pack?:boolean};done:(ok:boolean)=>void}
 
 const packetBody=(frame:string)=>frame.slice(CLIPBOARD_OSC.length,frame.endsWith(ST)?-2:-1)
 const packetCost=(frame:string)=>Math.max(128,frame.length)
@@ -339,6 +344,9 @@ class ClipboardImage{
  private reason?:string
  private mime?:string
  private jpegFirst=false
+ private dims?:{width:number;height:number}
+ private full?:Buffer
+ private display?:ImageBlob
  private header=''
  done:string
 
@@ -396,13 +404,18 @@ class ClipboardImage{
    this.reason='Clipboard image has an unsupported or invalid header'
    return
   }
-  let dims=parseImageDimensions(head,mime)
+  let dims=parseImageDimensions(head,mime),full:Buffer|undefined
   if(this.size<=CARRIER_LIMIT){
-   if(!dims&&mime==='image/jpeg'&&this.size>head.length)dims=parseImageDimensions(this.head(this.size),mime)
+   if(!dims&&mime==='image/jpeg'&&this.size>head.length){
+    full=this.bytes()
+    dims=parseImageDimensions(full,mime)
+   }
    if(dims&&fitsImage(this.size,dims))return
+   if(full&&this.size<=MAX_BLOB_BYTES)this.full=full
   }
   if(mime==='image/png')this.jpegFirst=!!dims&&jpegFirstPng(head,mime,dims)
   this.mime=mime
+  this.dims=dims
  }
 
  get resize(){return !!this.mime}
@@ -422,11 +435,13 @@ class ClipboardImage{
    if(image){
     const packed=host.pack(image)
     host.capture?.('type=read:status=ERROR')
+    const shown=fitted?this.display??image:image
+    if(shown!==image)linkDisplayTransport(shown,image)
     if(packed!==image){
-     host.expect(image,undefined,packed.mime)
+     host.expect(shown,undefined,packed.mime)
      return pasteData(this.header,Buffer.from(packed.bytes.buffer,packed.bytes.byteOffset,packed.bytes.byteLength))+this.done
     }
-    host.expect(image,undefined,image.mime)
+    host.expect(shown,undefined,image.mime)
     return (fitted?pasteData(this.header,fitted.bytes):this.frames.join(''))+this.done
    }
   }
@@ -442,10 +457,25 @@ class ClipboardImage{
 
  async fit(signal:AbortSignal){
   const mime=this.mime!
-  this.decode()
+  let bytes=this.full
+  this.full=undefined
+  if(bytes)this.frames=[]
+  else{
+   this.decode()
+   const known=this.dims
+   if(this.size<=MAX_BLOB_BYTES&&(!known||known.width>MAX_SIDE||known.height>MAX_SIDE)){
+    bytes=this.bytes()
+    this.parts=[]
+   }
+  }
+  if(bytes){
+   const sniffed=sniffImage(bytes)
+   const dims=sniffed&&parseImageDimensions(bytes,sniffed)
+   if(dims&&(dims.width>MAX_SIDE||dims.height>MAX_SIDE))this.display=displayImageBlob(bytes,sniffed,dims)
+  }
   return withTempDir('tern-orch-clipboard-',async dir=>{
    const path=join(dir,'clipboard.'+mime.split('/')[1])
-   await writeFile(path,this.parts,{signal})
+   await writeFile(path,bytes??this.parts,{signal})
    this.parts=[]
    return fitImage(path,'Clipboard image',mime,signal,this.jpegFirst)
   })
@@ -695,7 +725,7 @@ export class ComposerMediaDrop{
      const prepared=await preparing
      if(generation!==this.generation)return
      const image=imageBlob(prepared.bytes,prepared.mime)
-     if(await this.transfer(prepared.mime,prepared.bytes,image&&{image,chip:prepared.chip,pack:item.kind==='image'}))continue
+     if(await this.transfer(prepared.mime,prepared.bytes,image&&{image,display:prepared.display,chip:prepared.chip,pack:item.kind==='image'}))continue
     }catch(error){reason=error instanceof Error?error.message:String(error)}
     if(generation!==this.generation)return
     const fallback=item.kind==='image'?`[Image not attached] ${pathToFileURL(item.path).href}`:item.raw
@@ -724,12 +754,13 @@ export class ComposerMediaDrop{
   if(!current)return
   let bytes=current.bytes,wireMime:string|undefined
   if(current.expect){
-   const {image,chip,pack}=current.expect
+   const {image,display,chip,pack}=current.expect
    if(pack&&this.host.pack){
     const packed=this.host.pack(image)
     if(packed!==image){bytes=packed.bytes;wireMime=packed.mime}
    }
-   this.host.expect(image,chip,wireMime)
+   if(display&&display!==image)linkDisplayTransport(display,image)
+   this.host.expect(display??image,chip,wireMime??(display&&display!==image?image.mime:undefined))
   }
   this.host.writeChild(pasteReply(current.mime,bytes,frame.match(/:id=([A-Za-z0-9_+.-]+)/)?.[1]))
   current.done(true)
