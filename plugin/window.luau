@@ -573,24 +573,49 @@ local function handoff_options(b, scope, agent, callback)
 	broker_request(b, path, nil, callback, handoff_headers(scope))
 end
 local function pick_handoff_model(b, input, options, scope, cx, save_defaults)
+	local function efforts_for(model)
+		local key = string.lower(string.match(text_value(model) or "", "^%s*(.-)%s*$") or "")
+		if key ~= "" then
+			for _, rows in ipairs({options.models or {}, options.recent_models or {}}) do
+				for _, row in ipairs(rows) do
+					local id = text_value(row.id) or text_value(row.model)
+					local name = text_value(row.name)
+					if (id and string.lower(id) == key) or (name and string.lower(name) == key) then
+						if type(row.efforts) == "table" then return row.efforts end
+					end
+				end
+			end
+		end
+		local fallback = options.efforts
+		return type(fallback) == "table" and fallback or {}
+	end
+	local function continue_handoff(next_cx)
+		if save_defaults then save_defaults(input, next_cx); return end
+		next_cx:prompt({placeholder = "Optional next step (Enter to continue where you left off)", action = "handoff"}):next(function(step, _, step_cx)
+			if step == nil or not focus_unchanged(scope, step_cx) then return end
+			input.next_step = text_value(step)
+			broker_request(b, "/api/handoff", input, function(result, result_cx)
+				local receipt = handoff_response(result, result_cx)
+				if not receipt then return end
+				if receipt.launched then result_cx:toast("success", "Handed off to " .. input.agent)
+				else result_cx:toast("error", "Handoff saved", "The target agent tab could not be opened") end
+			end, handoff_headers(scope))
+		end)
+	end
 	local function pick_effort(model, model_cx)
 		input.model = text_value(model)
+		local choices = efforts_for(model)
+		if #choices == 0 then
+			input.effort = nil
+			continue_handoff(model_cx)
+			return
+		end
 		local efforts = {{label = "Default"}}
-		for _, effort in ipairs(options.efforts or {}) do table.insert(efforts, {label = effort, value = effort}) end
+		for _, effort in ipairs(choices) do table.insert(efforts, {label = effort, value = effort}) end
 		model_cx:pick({items = efforts, placeholder = "Reasoning effort"}):next(function(choice, _, effort_cx)
 			if not choice or not effort_cx then return end
 			input.effort = choice.value
-			if save_defaults then save_defaults(input, effort_cx); return end
-			effort_cx:prompt({placeholder = "Optional next step (Enter to continue where you left off)", action = "handoff"}):next(function(step, _, step_cx)
-				if step == nil or not focus_unchanged(scope, step_cx) then return end
-				input.next_step = text_value(step)
-				broker_request(b, "/api/handoff", input, function(result, result_cx)
-					local receipt = handoff_response(result, result_cx)
-					if not receipt then return end
-					if receipt.launched then result_cx:toast("success", "Handed off to " .. input.agent)
-					else result_cx:toast("error", "Handoff saved", "The target agent tab could not be opened") end
-				end, handoff_headers(scope))
-			end)
+			continue_handoff(effort_cx)
 		end)
 	end
 	local models = {{label = "Default", detail = "Agent's configured model"}}

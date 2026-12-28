@@ -4,7 +4,7 @@ import {tmpdir} from 'node:os'
 import {delimiter, dirname, join, resolve} from 'node:path'
 import {discoverAgents, providerIcon, resolveAgent, resolveClaudeCli} from '../src/agent-registry'
 import {providerProfile} from '../src/provider-profiles'
-import {probeAgentCatalog} from '../src/agent-catalog'
+import {parseAgentCatalog,probeAgentCatalog} from '../src/agent-catalog'
 import {createBroker} from '../src/broker'
 import {Store} from '../src/db'
 import {callTool} from '../src/mcp-server'
@@ -13,6 +13,68 @@ import {settledWorker} from './helpers/settled-worker'
 let scratch: string | undefined
 function tempDir() {return scratch = mkdtempSync(join(tmpdir(), 'tern-agents-'))}
 afterEach(()=>{if(scratch)rmSync(scratch,{recursive:true,force:true});scratch=undefined})
+
+test('Antigravity catalog scopes efforts to each model from legacy variants',()=>{
+ const configOptions=[
+  {id:'model',category:'model',currentValue:'gemini-4-neon',options:[
+   {value:'gemini-4-neon',name:'Gemini Neon'},
+   {value:'gemini-4-carbon',name:'Gemini Carbon'},
+   {value:'orchestrator-neon',name:'Orchestrator (Neon)'},
+  ]},
+  {id:'thought_level',category:'thought_level',currentValue:'high',options:[
+   {value:'low',name:'low'},{value:'high',name:'high'},{value:'xhigh',name:'xhigh'},
+  ]},
+ ]
+ const legacy={currentModelId:'gemini-4-neon-high',availableModels:[
+  {modelId:'gemini-4-neon-high',name:'Gemini Neon (High)'},
+  {modelId:'gemini-4-neon-low',name:'Gemini Neon (Low)'},
+  {modelId:'gemini-4-neon-xhigh',name:'Gemini Neon (XHigh)'},
+  {modelId:'gemini-4-carbon-low',name:'Gemini Carbon (Low)'},
+  {modelId:'gemini-4-carbon-high',name:'Gemini Carbon (High)'},
+  {modelId:'orchestrator-neon',name:'Orchestrator (Neon)'},
+ ]}
+ const entry=parseAgentCatalog('agy',{},{configOptions,models:legacy})
+ expect(entry.models).toEqual([
+  {id:'gemini-4-neon',name:'Gemini Neon',efforts:['low','high','xhigh']},
+  {id:'gemini-4-carbon',name:'Gemini Carbon',efforts:['low','high']},
+  {id:'orchestrator-neon',name:'Orchestrator (Neon)',efforts:[]},
+ ])
+ expect(entry.efforts).toEqual(['low','high','xhigh'])
+ const carbonCurrent=parseAgentCatalog('agy',{},{
+  configOptions:configOptions.map(option=>option.id==='model'?{...option,currentValue:'gemini-4-carbon'}:option),
+  models:legacy,
+ })
+ expect(carbonCurrent.models.find(model=>model.id==='gemini-4-carbon')?.efforts).toEqual(['low','high','xhigh'])
+ const sparse=parseAgentCatalog('agy',{},{
+  configOptions,
+  models:{currentModelId:'gemini-4-neon',availableModels:[
+   {modelId:'different-id',name:'Gemini Carbon'},
+   {modelId:'gemini-4-neon-unknown',name:'Gemini Neon (Unknown)'},
+  ]},
+ })
+ expect(sparse.models.find(model=>model.id==='gemini-4-carbon')?.efforts).toEqual([])
+ expect(sparse.models.find(model=>model.id==='orchestrator-neon')?.efforts).toEqual(['low','high','xhigh'])
+})
+
+test('Antigravity catalog omits per-model efforts without legacy metadata and other providers keep none',()=>{
+ const configOptions=[
+  {id:'model',category:'model',currentValue:'gemini-4-neon',options:[
+   {value:'gemini-4-neon',name:'Gemini Neon'},
+   {value:'gemini-4-carbon',name:'Gemini Carbon'},
+  ]},
+  {id:'thought_level',category:'thought_level',currentValue:'high',options:[
+   {value:'low',name:'low'},{value:'high',name:'high'},{value:'xhigh',name:'xhigh'},
+  ]},
+ ]
+ const missing=parseAgentCatalog('agy',{},{configOptions})
+ expect(missing.models).toEqual([
+  {id:'gemini-4-neon',name:'Gemini Neon'},
+  {id:'gemini-4-carbon',name:'Gemini Carbon'},
+ ])
+ expect(missing.efforts).toEqual(['low','high','xhigh'])
+ const codex=parseAgentCatalog('codex',{},{configOptions,models:{availableModels:[{modelId:'gpt-5.4'}]}})
+ expect(codex.models.every(model=>model.efforts===undefined)).toBe(true)
+})
 
 test('provider icons resolve aliases and normalize custom agent IDs',()=>{
  for(const [ids,icon] of [

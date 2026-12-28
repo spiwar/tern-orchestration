@@ -36,20 +36,82 @@ export function mergeSessionConfig(previous:AcpSessionConfig,next:AcpSessionConf
  }
 }
 
+const agyLadder=['off','minimal','low','medium','high','xhigh','max']
+function agyRank(id:string){return agyLadder.indexOf(id)}
+function agyLevelName(name:string,id:string){
+ if(!name.endsWith(')'))return id
+ const trimmed=name.slice(0,-1),at=trimmed.lastIndexOf(' (')
+ return at<0?id:trimmed.slice(at+2)
+}
+
 export function parseAgentCatalog(agentId:string,init:any,res:AcpSessionConfig):AgentCatalogEntry{
  const models=new Map<string,CatalogModel>()
  const addModel=(id:string|undefined,name?:string)=>{
   if(!id)return
   const key=id.toLowerCase(),old=models.get(key)
-  models.set(key,{id:old?.id??id,...(old?.name||name?{name:old?.name||name}:{})})
+  models.set(key,{id:old?.id??id,...(old?.name||name?{name:old?.name||name}:{}),...(old?.efforts!==undefined?{efforts:old.efforts}:{})})
+ }
+ const modelOption=configOptions(res,'model')[0]
+ const legacy=res.models?.availableModels??[]
+ const agy=/^(?:agy|antigravity)$/i.test(agentId.trim())
+ const agyBase=agy&&modelOption?selectChoices(modelOption):[]
+ const legacyId=(model:{modelId?:string;id?:string})=>model.modelId??model.id
+ const legacyName=(model:{modelId?:string;id?:string;name?:string})=>model.name??legacyId(model)??''
+ const directMatch=(model:{modelId?:string;id?:string;name?:string})=>{
+  const id=legacyId(model)
+  if(!id)return
+  const name=legacyName(model).toLowerCase()
+  return agyBase.find(choice=>choice.value===id||(choice.name??'').toLowerCase()===name)
+ }
+ const legacyBase=(model:{modelId?:string;id?:string;name?:string})=>{
+  const id=legacyId(model)
+  if(!id||!agyBase.length)return false
+  if(directMatch(model))return true
+  const at=id.lastIndexOf('-')
+  return at>0&&agyBase.some(choice=>choice.value===id.slice(0,at))
  }
  for(const option of configOptions(res,'model'))for(const choice of selectChoices(option))addModel(choice.value,choice.name)
- for(const model of res.models?.availableModels??[])addModel(model.modelId??model.id,model.name)
+ for(const model of legacy)if(!agy||!legacyBase(model))addModel(legacyId(model),model.name)
  const efforts=configOptions(res,'effort').flatMap(option=>selectChoices(option).map(choice=>choice.value))
  const modes=[...(res.modes?.availableModes??[]).map(mode=>mode.id),...configOptions(res,'mode').flatMap(option=>selectChoices(option).map(choice=>choice.value))]
- return {agentId,models:[...models.values()],efforts:[...new Set(efforts)],modes:[...new Set(modes)],capabilities:{
+ const entry:AgentCatalogEntry={agentId,models:[...models.values()],efforts:[...new Set(efforts)],modes:[...new Set(modes)],capabilities:{
   loadSession:!!init?.agentCapabilities?.loadSession,fork:!!init?.agentCapabilities?.sessionCapabilities?.fork,
  },updatedAt:Date.now()}
+ if(agy&&agyBase.length&&legacy.length){
+  const effortOption=configOptions(res,'effort')[0]
+  const effortChoices=effortOption?selectChoices(effortOption):[]
+  const effortCurrent=effortOption?.currentValue??effortOption?.value
+  const sessionSteps=effortChoices.length>1&&effortCurrent&&effortChoices.some(choice=>choice.value===effortCurrent)?effortChoices:[]
+  const byModel=new Map<string,{value:string;name:string}[]>()
+  for(const model of legacy){
+   const id=legacyId(model)
+   if(!id)continue
+   const name=legacyName(model)
+   const direct=directMatch(model)
+   if(direct){if(!byModel.has(direct.value))byModel.set(direct.value,[]);continue}
+   const at=id.lastIndexOf('-')
+   if(at<=0||at===id.length-1)continue
+   const base=id.slice(0,at),level=id.slice(at+1)
+   if(!agyBase.some(choice=>choice.value===base))continue
+   const known=sessionSteps.find(step=>step.value===level)
+   const levelName=known?(known.name??known.value):agyRank(level)>=0?agyLevelName(name,level):undefined
+   if(levelName===undefined)continue
+   const steps=byModel.get(base)??[]
+   steps.push({value:level,name:levelName})
+   byModel.set(base,steps)
+  }
+  const current=modelOption?.currentValue??modelOption?.value
+  if(current)byModel.delete(current)
+  for(const steps of byModel.values())steps.sort((a,b)=>{
+   const ra=agyRank(a.value),rb=agyRank(b.value)
+   return (ra<0?agyLadder.length:ra)-(rb<0?agyLadder.length:rb)
+  })
+  for(const model of entry.models){
+   const steps=byModel.get(model.id)??sessionSteps
+   model.efforts=steps.length>1?steps.map(step=>step.value):[]
+  }
+ }
+ return entry
 }
 
 export function matchCatalogModel(requested:string,models:CatalogModel[]):CatalogModel|undefined{

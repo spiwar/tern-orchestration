@@ -7,7 +7,7 @@ import {BrokerAlreadyRunningError,brokerHealth,ensureBroker,stopBroker} from '..
 import type {RuntimeStartOptions} from '../src/acp-runtime'
 import {Store} from '../src/db'
 import {generateWorkerName,sanitizeWorkerName} from '../src/worker-name'
-import type {CoordinatorBinding} from '../src/types'
+import type {CoordinatorBinding,HandoffInput} from '../src/types'
 import {cleanEnv} from './helpers/clean-env'
 
 class FakeRuntime implements RuntimeLike{static instances:FakeRuntime[]=[];sessionId='same-session';starts:string[]=[];constructor(public w:any,public h:any){FakeRuntime.instances.push(this)}async start(d:any,prompt:string){this.starts.push(prompt);setTimeout(()=>this.h.promptDone({...this.w,acpSessionId:this.sessionId},d,'raw saved output'),5)}async stop(){}}
@@ -1046,4 +1046,67 @@ test('omp tool detail store enforces byte and count limits and clears on shutdow
   headers:{authorization:'Bearer '+reopened.token,'x-tern-pane':rebind.pane,'x-tern-connection':rebind.connection,'x-tern-generation':String(rebind.generation)},
  }))
  expect(response.status).toBe(404)
+})
+
+test('handoff options and worker defaults scope efforts to the selected model and validate explicit choices',async()=>{
+ dir=mkdtempSync(join(tmpdir(),'orch-br-'))
+ const b=broker=new Broker({dataDir:dir,quietGraceMs:5,agentOverrides:[
+  {id:'agy',name:'agy',source:'custom',ready:true,command:process.execPath,args:['-e','process.exit(0)']},
+  {id:'other',name:'other',source:'custom',ready:true,command:process.execPath,args:['-e','process.exit(0)']},
+ ],runtimeFactory:factory()})
+ await b.start()
+ b.catalog({agentId:'agy',models:[
+  {id:'neon',name:'Neon',efforts:['xhigh']},
+  {id:'carbon',name:'Carbon',efforts:['high']},
+  {id:'orchestrator',name:'Orchestrator',efforts:[]},
+  {id:'legacy',name:'Legacy'},
+ ],efforts:['low','medium','high','xhigh'],modes:[],capabilities:{},updatedAt:1})
+ b.catalog({agentId:'other',models:[{id:'plain'}],efforts:['low','high'],modes:[],capabilities:{},updatedAt:1})
+ const owner=b.attachCoordinator({pane:'pane',connection:'conn',provider:'codex',sessionId:'s',cwd:dir,windowKey:'win'})
+ const headers={authorization:`Bearer ${b.hostToken}`,'x-tern-widget':'1','x-tern-pane':'pane','x-tern-generation':String(owner.generation)}
+ const options=async(agent:string,defaults=false)=>{
+  const query=`?agent=${agent}&window_key=win${defaults?'&defaults=1':''}`
+  return (await b.fetch(new Request(`${b.url}/api/handoff/options${query}`,{headers}))).json()
+ }
+ const expectedModels=[
+  {id:'neon',name:'Neon',efforts:['xhigh']},
+  {id:'carbon',name:'Carbon',efforts:['high']},
+  {id:'orchestrator',name:'Orchestrator',efforts:[]},
+  {id:'legacy',name:'Legacy'},
+ ]
+ for(const defaults of [false,true]){
+  const agy=await options('agy',defaults)
+  expect(agy.models).toEqual(expectedModels)
+  expect(agy.efforts).toEqual(['low','medium','high','xhigh'])
+  expect(agy.recent_models).toEqual([
+   {agent:'agy',model:'neon',name:'Neon',efforts:['xhigh']},
+   {agent:'agy',model:'carbon',name:'Carbon',efforts:['high']},
+   {agent:'agy',model:'orchestrator',name:'Orchestrator',efforts:[]},
+   {agent:'agy',model:'legacy',name:'Legacy'},
+  ])
+ }
+ const other=await options('other')
+ expect(other.models).toEqual([{id:'plain'}])
+ expect(other.efforts).toEqual(['low','high'])
+ const setDefaults=(selection:object)=>b.fetch(new Request(`${b.url}/api/worker-defaults`,{
+  method:'POST',headers,body:JSON.stringify({pane:'pane',window_key:'win',...selection}),
+ }))
+ expect((await setDefaults({agent:'agy',model:'neon',effort:'xhigh'})).status).toBe(200)
+ expect((await setDefaults({agent:'agy',model:'carbon',effort:'high'})).status).toBe(200)
+ expect((await setDefaults({agent:'agy',model:'carbon',effort:'xhigh'})).status).toBe(400)
+ expect((await setDefaults({agent:'agy',model:'orchestrator'})).status).toBe(200)
+ expect((await setDefaults({agent:'agy',model:'orchestrator',effort:'high'})).status).toBe(400)
+ expect((await setDefaults({agent:'agy',model:'legacy',effort:'low'})).status).toBe(200)
+ expect((await setDefaults({agent:'agy',model:'legacy',effort:'unknown'})).status).toBe(400)
+ expect((await setDefaults({agent:'agy',model:'missing'})).status).toBe(400)
+ expect((await setDefaults({agent:'other',model:'plain',effort:'low'})).status).toBe(200)
+ expect((await setDefaults({agent:'other',model:'plain',effort:'xhigh'})).status).toBe(400)
+ const handoff=(input:HandoffInput)=>b.handoffSession({cwd:dir,transcript:[{role:'user',text:'Continue'}],...input},owner)
+ await expect(handoff({agent:'agy',model:'carbon',effort:'xhigh'})).rejects.toThrow('Effort "xhigh" is not available for model "carbon" on agent "agy".')
+ await expect(handoff({agent:'agy',model:'orchestrator',effort:'high'})).rejects.toThrow('Effort "high" is not available for model "orchestrator" on agent "agy".')
+ expect(await handoff({agent:'agy',model:'neon',effort:'xhigh'})).toMatchObject({agent:'agy',model:'neon',effort:'xhigh',launched:false})
+ expect(await handoff({agent:'agy',model:'orchestrator'})).toMatchObject({agent:'agy',model:'orchestrator',launched:false})
+ expect((await handoff({agent:'agy',model:'orchestrator'})).effort).toBeUndefined()
+ expect(await handoff({agent:'agy',model:'custom-model',effort:'xhigh'})).toMatchObject({agent:'agy',model:'custom-model',effort:'xhigh'})
+ expect(await handoff({agent:'other',model:'plain',effort:'xhigh'})).toMatchObject({agent:'other',model:'plain',effort:'xhigh'})
 })

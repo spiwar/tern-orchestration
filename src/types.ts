@@ -32,7 +32,7 @@ export function normalizePermissionMode(mode:unknown):NormalizedPermissionMode|u
   case 'ask':case 'agent':return 'ask'
  }
 }
-export type CatalogModel={id:string;name?:string}
+export type CatalogModel={id:string;name?:string;efforts?:string[]}
 export type AgentCatalogEntry={agentId:string;models:CatalogModel[];efforts:string[];modes:string[];capabilities:{loadSession?:boolean;fork?:boolean};updatedAt:number}
 export type PlanStep={content:string;status:'pending'|'in_progress'|'completed';priority?:string}
 export type ToolDiff={path:string;oldText?:string;newText?:string}

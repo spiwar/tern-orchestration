@@ -16,7 +16,7 @@ import {validateImages} from './worker-images'
 import {captureWorkerThumbnail,workerImagePath} from './worker-thumbnail'
 import {generateWorkerName,sanitizeWorkerName} from './worker-name'
 import {formatWorkerToolRow} from './tool-display'
-import type {AgentCatalogEntry,Compaction,CoordinatorBinding,DelegateInput,DispatchRecord,FollowUpMode,HandoffInput,HandoffTurn,NormalizedPermissionMode,PeerSession,PendingSteer,PermissionMode,QuestionRecord,ReportDoneInput,ToolEvent,ToolUpdate,TranscriptEntry,TrayWorkerSnapshot,WakeRecord,WorkerImage,WorkerOutcome,WorkerRecord,WorkerView} from './types'
+import type {AgentCatalogEntry,CatalogModel,Compaction,CoordinatorBinding,DelegateInput,DispatchRecord,FollowUpMode,HandoffInput,HandoffTurn,NormalizedPermissionMode,PeerSession,PendingSteer,PermissionMode,QuestionRecord,ReportDoneInput,ToolEvent,ToolUpdate,TranscriptEntry,TrayWorkerSnapshot,WakeRecord,WorkerImage,WorkerOutcome,WorkerRecord,WorkerView} from './types'
 import {normalizePermissionMode,now,rid} from './types'
 import {fileURLToPath} from 'node:url'
 import {AcpWorkerRuntime,commandInput,isAllowOption,permissionOptions,permissionResult,type RuntimeHooks,type RuntimeStartOptions,type SteerResult} from './acp-runtime'
@@ -453,8 +453,10 @@ export class Broker implements RuntimeHooks{
    if(!agent)this.workerDefaults.delete(source.id)
    else{
     const catalog=this.store.agentCatalog(agent)[0]
-    if(!this.agentSpecs(agent).some(a=>a.ready)||model&&!catalog?.models.some(m=>m.id===model)||
-      effort&&!(catalog?.efforts??effortsForAgent(agent))?.includes(effort))throw new RequestError('Worker option unavailable',400)
+    const selected=model?catalog?.models.find(m=>m.id===model):undefined
+    const efforts=selected?.efforts??catalog?.efforts??effortsForAgent(agent)
+    if(!this.agentSpecs(agent).some(a=>a.ready)||model&&!selected||effort&&!efforts?.includes(effort))
+      throw new RequestError('Worker option unavailable',400)
     this.workerDefaults.set(source.id,{agent,model,effort})
    }
    return json({ok:true})
@@ -465,18 +467,19 @@ export class Broker implements RuntimeHooks{
     :this.sessions.current(req,false)
    const agent=u.searchParams.get('agent')??undefined
    const cached=agent?this.store.agentCatalog(agent)[0]:undefined
-   const recent_models:{agent:string;model:string;name?:string;effort?:string}[]=this.store.recentModels(agent,binding?.id)
+   const recent_models:{agent:string;model:string;name?:string;effort?:string;efforts?:string[]}[]=this.store.recentModels(agent,binding?.id)
    if(cached){
     const recent=new Map(recent_models.map(row=>[row.model.toLowerCase(),row]))
-    for(const {id,name} of cached.models){
+    for(const {id,name,efforts} of cached.models){
      let row=recent.get(id.toLowerCase())
      if(!row){row={agent:cached.agentId,model:id};recent_models.push(row)}
      if(name&&name!==id)row.name=name
+     if(efforts!==undefined)row.efforts=efforts
     }
    }
    return json({
     agents:handoffAgents(this.opts),recent_models,
-    ...(u.searchParams.has('defaults')?{models:cached?.models??[]}:{}),
+    models:cached?.models??[],
     efforts:cached?.efforts??(agent?effortsForAgent(agent):undefined),
    })
   }
@@ -2164,14 +2167,17 @@ export class Broker implements RuntimeHooks{
   const handoffId=rid('h')
   const launch=[...this.winSubs.get(sourceWindowKey)??[]].at(-1)
   const mode=normalizePermissionMode(input.mode)??this.paneModes.get(sourcePane)??(source?this.coordinators.modeOf(source.id):undefined)??'ask'
-  let model=input.model
+  let model=input.model,matched:CatalogModel|undefined
   if(model){
    const models=this.store.agentCatalog(target.id)[0]?.models??[]
    const match=matchCatalogModel(model,models)
    if(!match&&models.filter(candidate=>matchCatalogModel(model!,[candidate])).length>1)
     throw new RequestError(`Ambiguous model "${model}" for ${target.id}. Use the full model ID.`,400)
+   matched=match
    model=match?.id??model
   }
+  if(input.effort&&matched&&matched.efforts!==undefined&&!matched.efforts.includes(input.effort))
+   throw new RequestError(`Effort "${input.effort}" is not available for model "${matched.id}" on agent "${target.id}".`,400)
   const sourceModel=source?.model??this.paneModels.get(sourcePane)
   const packet=buildHandoffPacket({
    handoffId,dataDir:this.opts.dataDir,sourceAgent,targetAgent:target.id,cwd,sourceModel,targetModel:model,
