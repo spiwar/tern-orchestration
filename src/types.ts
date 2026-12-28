@@ -1,4 +1,6 @@
 import type {BackgroundJob} from './background-jobs'
+import type {WidgetSpec} from './widget-nodes'
+import type {AnnotationInput} from './annotations'
 
 export type WidgetKind = 'html' | 'chart' | 'table' | 'stats' | 'carousel' | 'doc' | 'media' | 'view'
 export type WidgetPlacement = 'inline' | 'side' | 'auto'
@@ -17,6 +19,11 @@ export interface WidgetRecord {
  spec?: Record<string, any>
  actionToken?: string
  createdAt: number
+ workerId?: string
+ dispatchId?: string
+ promoted?: boolean
+ generation?: number
+ brokerEpoch?: string
 }
 export type WorkerStatus='queued'|'running'|'done'|'failed'|'stopped';
 export type NativeAgent={id:string;name:string;status:'running'|'queued';model?:string;doing?:string;startedAt?:number;toolCount?:number}
@@ -43,6 +50,7 @@ export interface PeerMessageRecord{id:string;threadId:string;hop:number;fromCoor
 export interface MessageSessionInput{to?:string;message:string;reply_to?:string;client_request_id?:string}
 export type WorkerImage={id:string;name:string;mime:string;data:string;width:number;height:number}
 export type WorkerThumbnail={id:string;mime:string;width:number;height:number;sourceHash:string;path:string}
+export type WorkerPin=Required<AnnotationInput>&{workerId:string;dispatchId:string;target:'self'|'coordinator';workerName:string}
 export type PlanRequest={questionId:string;dispatchId:string;document:string}
 export interface WorkerRecord{supportsImages?:boolean;id:string;name:string;windowKey:string;pane:string;task:string;agent:string;model?:string;effort?:string;mode:PermissionMode;status:WorkerStatus;dismissed:boolean;createdAt:number;updatedAt:number;startedAt?:number;settledAt?:number;interruptedAt?:number;summary?:string;output?:string;error?:string;reportPath?:string;filesModified:string[];toolCount:number;tokens?:number;contextPct?:number;currentDoing?:string;acpSessionId?:string;executedModel?:string;executedEffort?:string;worktreePath?:string;worktreeBranch?:string;cwd:string;plan?:PlanStep[];currentMode?:string;sessionTitle?:string;coordinatorId?:string}
 export type DispatchUsage={tokens?:number;inputTokens?:number;outputTokens?:number;cost?:number;currency?:string}
@@ -71,7 +79,7 @@ export interface TranscriptEntry{id?:number;afterToolId?:number;workerId:string;
 export type QueuedWorkerMessage={images?:WorkerImage[];id:string;workerId:string;task:string;status:'queued'|'delivered'|'cancelled';createdAt:number;deliveredAt?:number;dispatchId?:string}
 export type FollowUpMode='queue'|'steer'|'steer_after_tool'|'interrupt'
 export type PendingSteer={state:'waiting_for_tool'|'interrupting';tool?:string}
-export interface WorkerView{planRequest?:PlanRequest;worker:WorkerRecord&{pendingSteer?:PendingSteer};dispatches:DispatchRecord[];tools:ToolEvent[];transcript:TranscriptEntry[];plan?:PlanStep[];queuedMessages?:QueuedWorkerMessage[];questions?:QuestionRecord[]}
+export interface WorkerView{planRequest?:PlanRequest;worker:WorkerRecord&{pendingSteer?:PendingSteer};dispatches:DispatchRecord[];tools:ToolEvent[];transcript:TranscriptEntry[];plan?:PlanStep[];queuedMessages?:QueuedWorkerMessage[];questions?:QuestionRecord[];widgets?:WidgetSpec[];annotations?:WorkerPin[]}
 export interface WakeRecord{id:string;windowKey:string;pane:string;workerId?:string;coordinatorId?:string;kind:string;text:string;status:'pending'|'delivered'|'cancelled';createdAt:number;deliveredAt?:number}
 export interface ReportDoneInput{outcome:WorkerOutcome;subject:string;summary:string;files_modified?:string[];report_path?:string;annotations?:import('./annotations').AnnotationInput[]}
 export interface DelegateInput{task:string;pane?:string;cwd?:string;agent?:string;model?:string;effort?:string;mode?:PermissionMode;isolation?:'worktree'|'current';client_request_id?:string;name?:string;window_key?:string;quiet_grace_ms?:number}

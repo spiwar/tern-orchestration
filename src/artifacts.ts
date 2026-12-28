@@ -1,6 +1,6 @@
-import {mkdirSync,readFileSync,renameSync,rmSync,writeFileSync} from 'node:fs'
-import {join} from 'node:path'
-import type {WidgetKind,WidgetPlacement,WidgetRecord} from './types'
+import {mkdirSync,readFileSync,realpathSync,renameSync,rmSync,writeFileSync} from 'node:fs'
+import {basename,dirname,isAbsolute,join,relative,resolve,sep} from 'node:path'
+import type {WidgetKind,WidgetPlacement,WidgetRecord,WorkerRecord} from './types'
 
 export const WIDGET_KINDS=['html','chart','table','stats','carousel','doc','media','view'] as const
 export const ARTIFACT_CSP="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'self'; frame-ancestors 'self' http://127.0.0.1:* http://localhost:*; base-uri 'none'; form-action 'none'"
@@ -54,12 +54,15 @@ input[type="range"]::-moz-range-thumb{width:15px;height:15px;border-radius:50%;b
 </style>`
 
 function scriptValue(value:string){return JSON.stringify(value).replaceAll('<','\\u003c')}
-export function wrapHtmlArtifact(html:string,{title,widgetId,actionUrl,actionToken}:{title:string;widgetId:string;actionUrl?:string;actionToken?:string}):string{
- const bridge=actionUrl&&actionToken?`<script>window.ternWidget = {id:${scriptValue(widgetId)},send(event,data){
+export function widgetBridgeScript(widgetId:string,actionUrl:string,actionToken:string):string{
+ return `<script>window.ternWidget = {id:${scriptValue(widgetId)},send(event,data){
  const url=new URL(${scriptValue(actionUrl)},location.href)
  if(url.hostname==="127.0.0.1"&&location.hostname===url.hostname)url.port=location.port
  return fetch(url.href,{method:"POST",headers:{"content-type":"application/json","x-tern-widget-token":${scriptValue(actionToken)}},body:JSON.stringify({event,data})})
-}}</script>`:''
+}}</script>`
+}
+export function wrapHtmlArtifact(html:string,{title,widgetId,actionUrl,actionToken}:{title:string;widgetId:string;actionUrl?:string;actionToken?:string}):string{
+ const bridge=actionUrl&&actionToken?widgetBridgeScript(widgetId,actionUrl,actionToken):''
  const escaped=title.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
  const tags=new Set<string>()
  const source=html.replace(/^\s*<!doctype\s+html\b[^>]*>/i,'')
@@ -159,6 +162,143 @@ export function validateWidgetInput(input:any):WidgetInput{
  if(!validSpec(kind,normalized))throw new Error(`invalid ${kind} spec`)
  if(Buffer.byteLength(JSON.stringify(normalized))>256*1024)throw new Error('spec exceeds 256 KB')
  return {...common,spec:normalized}
+}
+
+type WorkerContext={root?:string;base?:string}
+const WORKER_DROPPED:Record<string,true>={hovercard:true,composerPart:true,chatPart:true}
+function canonicalPath(path:string){
+ let current=resolve(path),rest:string[]=[]
+ while(true){
+  try{return join(realpathSync(current),...rest.reverse())}catch{}
+  const parent=dirname(current)
+  if(parent===current)return resolve(path)
+  rest.push(basename(current));current=parent
+ }
+}
+function workerRoot(worker:WorkerRecord|undefined){
+ const raw=worker?.worktreePath||worker?.cwd
+ if(typeof raw!=='string'||!raw.trim()||raw.includes('\0'))return
+ return resolve(raw)
+}
+function insideRoot(root:string,target:string){
+ const rel=relative(root,target)
+ return rel===''||rel!=='..'&&!rel.startsWith('..'+sep)&&!isAbsolute(rel)
+}
+function workerPath(root:string|undefined,raw:unknown,base:string|undefined,label:string,strict:boolean){
+ if(typeof raw!=='string'||!raw.trim()||/[\u0000-\u001f\u007f]/.test(raw)||raw.trim().startsWith('~')||
+  /^[A-Za-z][A-Za-z0-9+.-]*:/.test(raw)&&!/^[A-Za-z]:[\\/]/.test(raw)){
+  if(strict)throw new Error(`${label} must stay inside the worker workspace`)
+  return
+ }
+ if(!root){
+  if(strict)throw new Error('worker workspace is unavailable')
+  return
+ }
+ const resolved=isAbsolute(raw)?resolve(raw):resolve(base??root,raw)
+ const canonical=canonicalPath(resolved)
+ if(!insideRoot(canonicalPath(root),canonical)){
+  if(strict)throw new Error(`${label} must stay inside the worker workspace`)
+  return
+ }
+ return canonical
+}
+function workerHref(value:unknown,ctx:WorkerContext){
+ if(typeof value!=='string')return
+ const raw=value.trim()
+ if(!raw||/[\u0000-\u001f\u007f]/.test(raw))return
+ if(raw.startsWith('#')||/^(?:https?:|mailto:)/i.test(raw))return raw
+ let target=raw
+ if(/^file:\/\//i.test(raw)){
+  target=raw.slice(7)
+  if(process.platform==='win32'&&/^\/[A-Za-z]:/.test(target))target=target.slice(1)
+ }else if(/^[A-Za-z][A-Za-z0-9+.-]*:/.test(raw)&&!/^[A-Za-z]:[\\/]/.test(raw))return
+ const hash=target.indexOf('#')
+ const pathPart=hash>=0?target.slice(0,hash):target
+ const suffix=hash>=0?target.slice(hash):''
+ const insidePath=workerPath(ctx.root,pathPart,ctx.base,'widget path',false)
+ return insidePath===undefined?undefined:insidePath+suffix
+}
+function sanitizeData(value:any,ctx:WorkerContext):any{
+ if(Array.isArray(value))return value.map(item=>sanitizeData(item,ctx))
+ if(!value||typeof value!=='object')return value
+ const proto=Object.getPrototypeOf(value)
+ if(proto!==Object.prototype&&proto!==null)return value
+ const span=typeof value.t==='string'&&('href' in value||'s' in value||'cite' in value)
+ const cite='href' in value&&('title' in value||'snippet' in value||'site' in value||'n' in value)
+ const out:Record<string,any>={}
+ for(const [key,val] of Object.entries(value)){
+  if((span||cite)&&key==='href'&&typeof val==='string'){
+   const safe=workerHref(val,ctx)
+   if(safe!==undefined)out[key]=safe
+   continue
+  }
+  out[key]=sanitizeData(val,ctx)
+ }
+ return out
+}
+function sanitizeWorkerNode(node:any,ctx:WorkerContext):any{
+ const kind=node.k
+ let local=ctx
+ if(kind==='md'){
+  if(!ctx.root)throw new Error('worker workspace is unavailable')
+  const raw=node.p&&typeof node.p==='object'&&!Array.isArray(node.p)?node.p.cwd:undefined
+  let base=ctx.root
+  if(raw!==undefined&&raw!=='')base=workerPath(ctx.root,raw,ctx.root,'widget cwd',true)!
+  local={...ctx,base}
+ }
+ const out:Record<string,any>={...node}
+ if(node.p&&typeof node.p==='object'&&!Array.isArray(node.p)){
+  const p:Record<string,any>={}
+  for(const [key,val] of Object.entries(node.p)){
+   if(WORKER_DROPPED[key])continue
+   if(kind==='md'&&key==='run')continue
+   if(kind==='md'&&key==='cwd'){p.cwd=local.base;continue}
+   if(kind==='media'&&key==='path'){
+    if(typeof val==='string'&&val.trim())p.path=workerPath(ctx.root,val,ctx.base,'media path',true)!
+    else if(typeof val==='string')p.path=val
+    continue
+   }
+   if(kind==='media'&&key==='rev'){
+    if(val!==undefined){
+     if(typeof val!=='string'||!val.trim()||/[\u0000-\u001f\u007f]/.test(val)||val.includes(':')||val.includes('..')||val.includes('\\')||val.trim().startsWith('-'))throw new Error('invalid media revision')
+     p.rev=val.trim()
+    }
+    continue
+   }
+   if(key==='href'||key==='url'||key==='src'){
+    if(typeof val==='string'){
+     const safe=workerHref(val,local)
+     if(safe!==undefined)p[key]=safe
+    }else p[key]=sanitizeData(val,local)
+    continue
+   }
+   p[key]=sanitizeData(val,local)
+  }
+  if(kind==='md'){
+   if(p.cwd===undefined||p.cwd==='')p.cwd=ctx.root
+   p.run=false
+  }
+  out.p=p
+ }
+ if(Array.isArray(node.c))out.c=node.c.map((child:any)=>sanitizeWorkerNode(child,ctx))
+ return out
+}
+export function validateWorkerWidgetInput(input:any,worker:WorkerRecord){
+ const validated=validateWidgetInput(input)
+ if(validated.kind==='html')return validated
+ const rawRoot=workerRoot(worker)
+ const ctx:WorkerContext={root:rawRoot?canonicalPath(rawRoot):undefined}
+ ctx.base=ctx.root
+ const source=validated.spec??{}
+ let spec:Record<string,any>
+ if(validated.kind==='view')spec=sanitizeWorkerNode(source,ctx)
+ else if(validated.kind==='media')spec=sanitizeWorkerNode({k:'media',p:source},ctx).p
+ else if(validated.kind==='carousel'){
+  const {slides,...props}=source
+  const clean=sanitizeWorkerNode({k:'carousel',p:props},ctx).p
+  spec={...clean,slides:Array.isArray(slides)?slides.map((slide:any)=>sanitizeWorkerNode(slide,ctx)):slides}
+ }else spec=sanitizeWorkerNode({k:validated.kind,p:source},ctx).p
+ return {...validated,spec}
 }
 
 export function saveHtmlArtifact(dataDir:string,id:string,wrappedHtml:string):string{

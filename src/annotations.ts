@@ -3,6 +3,16 @@ import {rid} from './types'
 export const pinTones=['error','warning','info','success','accent'] as const
 export const pinLooks=['underline','highlight'] as const
 export const pinIdPattern=/^[A-Za-z0-9_.:-]{1,64}$/
+export const workerPinTargets=['self','coordinator'] as const
+export type WorkerPinTarget=typeof workerPinTargets[number]
+export function workerPinId(workerId:string,target:WorkerPinTarget,id:string){
+ if(typeof workerId!=='string'||!workerId||workerId.includes(':'))throw new Error('Invalid worker id')
+ if(typeof id!=='string'||!id)throw new Error('Invalid annotation id')
+ const prefix=`wpin:${target}:${workerId}:`
+ if(id.startsWith(prefix)){annotationId(id.slice(prefix.length));return id}
+ annotationId(id)
+ return prefix+id
+}
 export interface AnnotationInput{
  id?:string
  quote:string

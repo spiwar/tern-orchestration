@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {questionSuffix,Store} from '../src/db'
 import {Coordinators} from '../src/coordinators'
+import type {WidgetRecord,WorkerPin} from '../src/types'
 
 test('store persists workers, dispatches, tools, questions, wakes and idempotency',()=>{
  const s=new Store()
@@ -303,6 +304,31 @@ test('pruning tool history removes thumbnails and orphaned bytes while shared by
   expect(views.some(t=>t.id===oldShared.event.id||t.id===oldUnique.event.id)).toBe(false)
   expect(views.find(t=>t.id===kept.event.id)?.thumbnail).toEqual(shared)
  }finally{s.close()}
+})
+
+test('opening an older database migrates widget columns and creates worker pins',()=>{
+ const dir=mkdtempSync(join(tmpdir(),'orch-db-visual-')),path=join(dir,'orch.sqlite')
+ try{
+  const legacy=new Database(path)
+  try{
+   legacy.exec(`CREATE TABLE widgets(id TEXT PRIMARY KEY,coordinatorId TEXT,pane TEXT NOT NULL,windowKey TEXT NOT NULL,kind TEXT NOT NULL,title TEXT NOT NULL,summary TEXT,placement TEXT NOT NULL,height INTEGER,url TEXT,htmlPath TEXT,specJson TEXT,actionToken TEXT,createdAt INTEGER NOT NULL);
+INSERT INTO widgets(id,coordinatorId,pane,windowKey,kind,title,placement,specJson,createdAt) VALUES ('old',NULL,'p','w','doc','Old','inline','{"text":"hello"}',5);`)
+  }finally{legacy.close()}
+  const s=new Store(path)
+  try{
+   expect(s.getWidget('old')).toMatchObject({id:'old',title:'Old',spec:{text:'hello'},workerId:undefined,promoted:undefined,generation:undefined,brokerEpoch:undefined})
+   expect(s.widgetsFor({pane:'p'}).map(w=>w.id)).toEqual(['old'])
+   const widget:WidgetRecord={id:'new',pane:'@coordinator:unused',windowKey:'win',kind:'chart',title:'new',placement:'side',spec:{values:[1]},createdAt:6,workerId:'worker',dispatchId:'dispatch'}
+   s.saveWidget(widget)
+   expect(s.getWidget('new')).toMatchObject({workerId:'worker',dispatchId:'dispatch',placement:'inline'})
+   s.promoteWidget('new','side')
+   expect(s.getWidget('new')).toMatchObject({promoted:true,placement:'side'})
+   expect(s.workerWidgets('worker')[0].placement).toBe('inline')
+   const pin:WorkerPin={workerId:'worker',target:'self',id:'worker:self:p',dispatchId:'dispatch',workerName:'worker',quote:'quoted text',badge:'note',note:'details',tone:'warning',look:'underline'}
+   s.saveWorkerPins([pin])
+   expect(s.workerPins('worker','self').map(p=>p.id)).toEqual(['worker:self:p'])
+  }finally{s.close()}
+ }finally{rmSync(dir,{recursive:true,force:true})}
 })
 
 test('opening an older database creates thumbnail tables and removes captures with deleted tools',()=>{

@@ -3,7 +3,7 @@ import {Database} from 'bun:sqlite'
 import {createHash} from 'node:crypto'
 import {boundedOutput,toolDetails} from './worker-output'
 import type {AnnotationInput} from './annotations'
-import type {AgentCatalogEntry,DispatchUsage,DispatchRecord,HandoffRecord,HandoffState,PeerMessageRecord,QueuedWorkerMessage,QuestionRecord,ToolEvent,ToolUpdate,TranscriptEntry,WakeRecord,WidgetRecord,WorkerRecord,WorkerThumbnail} from './types'
+import type {AgentCatalogEntry,DispatchUsage,DispatchRecord,HandoffRecord,HandoffState,PeerMessageRecord,QueuedWorkerMessage,QuestionRecord,ToolEvent,ToolUpdate,TranscriptEntry,WakeRecord,WidgetPlacement,WidgetRecord,WorkerPin,WorkerRecord,WorkerThumbnail} from './types'
 import {now,rid} from './types'
 
 export const coordinatorAddressPrefix='@coordinator:'
@@ -118,10 +118,12 @@ export class CoordinatorLeases{
 
 type WorkerRow=Omit<WorkerRecord,'agent'|'dismissed'|'filesModified'|'plan'>&{agent:string|null;dismissed:number|null;filesModified:string|null;plan:string|null;pruned:number}
 type QuestionRow=Omit<QuestionRecord,'options'|'kind'|'fields'>&{options:string|null;kind:QuestionRecord['kind']|null;fields:string|null}
-type WidgetRow=Omit<WidgetRecord,'spec'>&{specJson:string|null}
-function rowWidget({specJson,...row}:WidgetRow):WidgetRecord{
- return {...row,coordinatorId:row.coordinatorId??undefined,summary:row.summary??undefined,height:row.height??undefined,
-  url:row.url??undefined,htmlPath:row.htmlPath??undefined,actionToken:row.actionToken??undefined,spec:specJson?JSON.parse(specJson):undefined}
+type WidgetRow=Omit<WidgetRecord,'spec'|'workerId'|'dispatchId'|'promoted'|'generation'|'brokerEpoch'>&{specJson:string|null;workerId:string|null;dispatchId:string|null;promoted:number|null;promotedPlacement:string|null;generation:number|null;brokerEpoch:string|null}
+function rowWidget({specJson,promotedPlacement,...row}:WidgetRow):WidgetRecord{
+ return {...row,placement:row.workerId&&row.promoted&&promotedPlacement?promotedPlacement as WidgetPlacement:row.placement,
+  coordinatorId:row.coordinatorId??undefined,summary:row.summary??undefined,height:row.height??undefined,
+  url:row.url??undefined,htmlPath:row.htmlPath??undefined,actionToken:row.actionToken??undefined,spec:specJson?JSON.parse(specJson):undefined,
+  workerId:row.workerId??undefined,dispatchId:row.dispatchId??undefined,promoted:row.promoted?true:undefined,generation:row.generation??undefined,brokerEpoch:row.brokerEpoch??undefined}
 }
 const dispatchFields='id,workerId,task,status,createdAt,finishedAt,followUpOf,clientRequestId,reported'
 const hashToken=(token:string)=>createHash('sha256').update(token).digest('hex')
@@ -136,7 +138,7 @@ export class Store{
   this.db.exec(`CREATE TABLE IF NOT EXISTS workers(id TEXT PRIMARY KEY,name TEXT,windowKey TEXT,pane TEXT,task TEXT,model TEXT,effort TEXT,mode TEXT,status TEXT,dismissed INTEGER,createdAt INTEGER,updatedAt INTEGER,startedAt INTEGER,settledAt INTEGER,summary TEXT,output TEXT,error TEXT,reportPath TEXT,filesModified TEXT,toolCount INTEGER,tokens INTEGER,contextPct REAL,currentDoing TEXT,acpSessionId TEXT,executedModel TEXT,executedEffort TEXT,worktreePath TEXT,worktreeBranch TEXT,cwd TEXT,agent TEXT DEFAULT 'codex');
 CREATE TABLE IF NOT EXISTS session_forks(provider TEXT NOT NULL,parentSessionId TEXT NOT NULL,childSessionId TEXT NOT NULL,PRIMARY KEY(provider,childSessionId));
 CREATE INDEX IF NOT EXISTS fork_parent ON session_forks(provider,parentSessionId);
-CREATE TABLE IF NOT EXISTS dispatches(id TEXT PRIMARY KEY,workerId TEXT,task TEXT,status TEXT,createdAt INTEGER,finishedAt INTEGER,followUpOf TEXT,clientRequestId TEXT,reported INTEGER,assignment TEXT);
+CREATE TABLE IF NOT EXISTS dispatches(id TEXT PRIMARY KEY,workerId TEXT,task TEXT,status TEXT,createdAt INTEGER,finishedAt INTEGER,followUpOf TEXT,clientRequestId TEXT,reported INTEGER,assignment TEXT,wakeSuppressed INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS dispatches_worker_created ON dispatches(workerId,createdAt);
 CREATE TABLE IF NOT EXISTS worker_messages(id TEXT PRIMARY KEY,workerId TEXT,task TEXT,status TEXT,createdAt INTEGER,deliveredAt INTEGER,dispatchId TEXT);
 CREATE TABLE IF NOT EXISTS monitor_deliveries(messageId TEXT PRIMARY KEY,workerId TEXT NOT NULL,decisionId TEXT NOT NULL,coordinatorId TEXT NOT NULL,generation INTEGER NOT NULL,epoch TEXT NOT NULL,dispatchId TEXT NOT NULL,brokerEpoch TEXT NOT NULL,createdAt INTEGER NOT NULL);
@@ -154,9 +156,10 @@ CREATE INDEX IF NOT EXISTS transcript_worker ON transcript_entries(workerId,id);
 CREATE INDEX IF NOT EXISTS transcript_system_dispatch ON transcript_entries(workerId,dispatchId) WHERE kind='system';
 CREATE TABLE IF NOT EXISTS chat_annotations(id TEXT PRIMARY KEY,coordinatorId TEXT NOT NULL,pane TEXT NOT NULL,quote TEXT NOT NULL,badge TEXT NOT NULL,note TEXT NOT NULL,tone TEXT NOT NULL,look TEXT NOT NULL,createdAt INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS wakes(id TEXT PRIMARY KEY,windowKey TEXT,pane TEXT,workerId TEXT,kind TEXT,text TEXT,status TEXT,createdAt INTEGER,deliveredAt INTEGER);
-CREATE TABLE IF NOT EXISTS widgets(id TEXT PRIMARY KEY,coordinatorId TEXT,pane TEXT NOT NULL,windowKey TEXT NOT NULL,kind TEXT NOT NULL,title TEXT NOT NULL,summary TEXT,placement TEXT NOT NULL,height INTEGER,url TEXT,htmlPath TEXT,specJson TEXT,actionToken TEXT,createdAt INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS widgets(id TEXT PRIMARY KEY,coordinatorId TEXT,pane TEXT NOT NULL,windowKey TEXT NOT NULL,kind TEXT NOT NULL,title TEXT NOT NULL,summary TEXT,placement TEXT NOT NULL,height INTEGER,url TEXT,htmlPath TEXT,specJson TEXT,actionToken TEXT,createdAt INTEGER NOT NULL,workerId TEXT,dispatchId TEXT,promoted INTEGER NOT NULL DEFAULT 0,promotedPlacement TEXT,generation INTEGER,brokerEpoch TEXT);
 CREATE INDEX IF NOT EXISTS widgets_owner ON widgets(coordinatorId,createdAt);
 CREATE INDEX IF NOT EXISTS widgets_pane ON widgets(pane,createdAt) WHERE coordinatorId IS NULL;
+CREATE TABLE IF NOT EXISTS worker_pins(workerId TEXT NOT NULL,target TEXT NOT NULL,id TEXT NOT NULL,dispatchId TEXT NOT NULL,workerName TEXT NOT NULL,quote TEXT NOT NULL,badge TEXT NOT NULL,note TEXT NOT NULL,tone TEXT NOT NULL,look TEXT NOT NULL,createdAt INTEGER NOT NULL,PRIMARY KEY(workerId,target,id));
 CREATE TABLE IF NOT EXISTS idempotency_keys(key TEXT PRIMARY KEY,response TEXT,createdAt INTEGER);
 CREATE TABLE IF NOT EXISTS agent_catalog(agentId TEXT PRIMARY KEY,models TEXT,efforts TEXT,modes TEXT,capabilities TEXT,updatedAt INTEGER);
 CREATE TABLE IF NOT EXISTS coordinators(id TEXT PRIMARY KEY,provider TEXT NOT NULL,sessionId TEXT,launchConnection TEXT,cwd TEXT,generation INTEGER NOT NULL DEFAULT 0,mode TEXT,model TEXT);
@@ -168,7 +171,7 @@ CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY,sourcePane TEXT,sourceWi
   this.db.transaction(()=>{
    for(const [table,column,definition] of [
     ['tool_events','output','TEXT'],['tool_events','kind','TEXT'],['tool_events','diffs','TEXT'],['tool_events','cwd','TEXT'],['tool_events','exitCode','INTEGER'],
-    ['tool_events','details','TEXT'],['dispatches','usage','TEXT'],['dispatches','assignment','TEXT'],['transcript_entries','compaction','TEXT'],['transcript_entries','afterToolId','INTEGER'],
+    ['tool_events','details','TEXT'],['dispatches','usage','TEXT'],['dispatches','assignment','TEXT'],['dispatches','wakeSuppressed','INTEGER NOT NULL DEFAULT 0'],['transcript_entries','compaction','TEXT'],['transcript_entries','afterToolId','INTEGER'],
     ['transcript_entries','report','TEXT'],['workers','agent',"TEXT DEFAULT 'codex'"],
     ['workers','supportsImages','INTEGER'],['worker_messages','images','TEXT'],['workers','plan','TEXT'],['workers','currentMode','TEXT'],['workers','sessionTitle','TEXT'],
     ['workers','coordinatorId','TEXT'],['workers','interruptedAt','INTEGER'],['workers','pruned','INTEGER NOT NULL DEFAULT 0'],
@@ -177,6 +180,7 @@ CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY,sourcePane TEXT,sourceWi
     ['handoffs','state','TEXT'],['handoffs','error','TEXT'],
     ['workers','turnEpoch','INTEGER NOT NULL DEFAULT 0'],['dispatches','tokenHash','TEXT'],['dispatches','tokenRevokedAt','INTEGER'],
     ['wakes','questionId','TEXT'],['wakes','dispatchId','TEXT'],['coordinators','mode','TEXT'],['coordinators','model','TEXT'],
+    ['widgets','workerId','TEXT'],['widgets','dispatchId','TEXT'],['widgets','promoted','INTEGER NOT NULL DEFAULT 0'],['widgets','promotedPlacement','TEXT'],['widgets','generation','INTEGER'],['widgets','brokerEpoch','TEXT'],
    ]){
     if(!this.db.query<{name:string},[]>(`PRAGMA table_info(${table})`).all().some(info=>info.name===column)){
      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`)
@@ -208,6 +212,8 @@ CREATE INDEX IF NOT EXISTS wakes_dispatch ON wakes(dispatchId) WHERE dispatchId 
 CREATE INDEX IF NOT EXISTS dispatches_token ON dispatches(tokenHash) WHERE tokenHash IS NOT NULL;
 CREATE INDEX IF NOT EXISTS monitor_deliveries_coordinator ON monitor_deliveries(coordinatorId,decisionId);
 CREATE INDEX IF NOT EXISTS monitor_deliveries_worker ON monitor_deliveries(workerId);
+CREATE INDEX IF NOT EXISTS widgets_worker ON widgets(workerId,createdAt);
+CREATE INDEX IF NOT EXISTS worker_pins_worker ON worker_pins(workerId,target,createdAt);
 CREATE INDEX IF NOT EXISTS tool_thumbnails_hash ON tool_thumbnails(hash);
 CREATE INDEX IF NOT EXISTS tool_thumbnails_worker_hash ON tool_thumbnails(workerId,hash);
 CREATE TRIGGER IF NOT EXISTS tool_thumbnails_delete AFTER DELETE ON tool_thumbnails BEGIN
@@ -284,8 +290,9 @@ END;`)
  workersForCoordinator(coordinatorId:string,includeDismissed=false){
   return this.db.query<WorkerRow,[string,number]>('SELECT * FROM workers WHERE coordinatorId=? AND (? OR NOT COALESCE(dismissed,0))').all(coordinatorId,+includeDismissed).map(r=>this.rowWorker(r))
  }
- pruneWorkerHistory(busy:ReadonlySet<string>=new Set()){
-  return this.db.transaction(()=>{
+ pruneWorkerHistory(busy:ReadonlySet<string>=new Set(),removedWidgetIds?:string[]){
+  const removed:string[]=[]
+  const more=this.db.transaction(()=>{
    const batchSize=128
    type Candidate={id:string;transcript_entries:number|null;tool_events:number|null}
    const candidates=this.db.query<Candidate,[string,number]>(`SELECT id,
@@ -314,9 +321,17 @@ END;`)
     if(!remaining)break
     completed.push(worker.id)
    }
-   if(completed.length)this.db.query('UPDATE workers SET pruned=1 WHERE id IN (SELECT value FROM json_each(?))').run(JSON.stringify(completed))
+   if(completed.length){
+    const ids=JSON.stringify(completed)
+    this.db.query('UPDATE workers SET pruned=1 WHERE id IN (SELECT value FROM json_each(?))').run(ids)
+    removed.push(...this.db.query<{id:string},[string]>('SELECT id FROM widgets WHERE workerId IS NOT NULL AND COALESCE(promoted,0)=0 AND workerId IN (SELECT value FROM json_each(?))').all(ids).map(row=>row.id))
+    this.db.query('DELETE FROM widgets WHERE workerId IS NOT NULL AND COALESCE(promoted,0)=0 AND workerId IN (SELECT value FROM json_each(?))').run(ids)
+    this.db.query('DELETE FROM worker_pins WHERE workerId IN (SELECT value FROM json_each(?))').run(ids)
+   }
    return !remaining||candidates.length===batchSize
   }).immediate()
+  if(removed.length)removedWidgetIds?.push(...removed)
+  return more
  }
  recoverWorkers():{workerId:string}[]{
   const queued=this.db.transaction(()=>{
@@ -380,6 +395,13 @@ INSERT OR IGNORE INTO coordinators(id,provider)
    this.db.run('UPDATE dispatches SET status=?,finishedAt=?,reported=?,tokenRevokedAt=COALESCE(tokenRevokedAt,?) WHERE id=?',[status,t,reported?1:0,t,id])
    this.db.run('UPDATE workers SET turnEpoch=turnEpoch+1 WHERE id=(SELECT workerId FROM dispatches WHERE id=?)',[id])
   }).immediate()
+ }
+ setDispatchWakeSuppressed(id:string,suppressed:boolean){
+  this.db.run('UPDATE dispatches SET wakeSuppressed=? WHERE id=?',[suppressed?1:0,id])
+ }
+ dispatchWakeStates(workerId:string){
+  return this.db.query<{id:string;wakeSuppressed:number},[string]>('SELECT id,wakeSuppressed FROM dispatches WHERE workerId=? ORDER BY createdAt,rowid').all(workerId)
+   .map(row=>({id:row.id,suppressed:!!row.wakeSuppressed}))
  }
  dispatchForToken(token:string){
   return this.db.query<Pick<DispatchRecord,'id'|'workerId'|'status'>&{tokenRevokedAt:number|null},[string]>(`SELECT id,workerId,status,tokenRevokedAt
@@ -815,18 +837,83 @@ INSERT OR IGNORE INTO coordinators(id,provider)
    entry.agentId.toLowerCase(),JSON.stringify(entry.models),JSON.stringify(entry.efforts),JSON.stringify(entry.modes),JSON.stringify(entry.capabilities),entry.updatedAt,
   ])
  }
+ private widgetOwner(w:WidgetRecord):WidgetRecord{
+  if(!w.workerId)return w
+  const worker=this.worker(w.workerId)
+  return {...w,coordinatorId:worker?.coordinatorId,pane:worker?.pane??w.pane,windowKey:worker?.windowKey??w.windowKey}
+ }
  saveWidget(w:WidgetRecord){
-  this.db.run('INSERT INTO widgets (id,coordinatorId,pane,windowKey,kind,title,summary,placement,height,url,htmlPath,specJson,actionToken,createdAt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-   [w.id,w.coordinatorId??null,w.pane,w.windowKey,w.kind,w.title,w.summary??null,w.placement,w.height??null,w.url??null,w.htmlPath??null,w.spec?JSON.stringify(w.spec):null,w.actionToken??null,w.createdAt])
+  this.db.run('INSERT INTO widgets (id,coordinatorId,pane,windowKey,kind,title,summary,placement,height,url,htmlPath,specJson,actionToken,createdAt,workerId,dispatchId,promoted,promotedPlacement,generation,brokerEpoch) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+   [w.id,w.coordinatorId??null,w.pane,w.windowKey,w.kind,w.title,w.summary??null,w.workerId?'inline':w.placement,w.height??null,w.url??null,w.htmlPath??null,w.spec?JSON.stringify(w.spec):null,w.actionToken??null,w.createdAt,w.workerId??null,w.dispatchId??null,w.promoted?1:0,w.workerId&&w.promoted?w.placement:null,w.generation??null,w.brokerEpoch??null])
  }
  getWidget(id:string):WidgetRecord|undefined{
   const row=this.db.query<WidgetRow,[string]>('SELECT * FROM widgets WHERE id=?').get(id)
-  return row?rowWidget(row):undefined
+  return row?this.widgetOwner(rowWidget(row)):undefined
  }
  widgetsFor({coordinatorId,pane}:{coordinatorId?:string;pane?:string},limit=20,includeSide=true):WidgetRecord[]{
-  const owner=coordinatorId?'coordinatorId=?':'coordinatorId IS NULL AND pane=?'
-  return this.db.query<WidgetRow,[string,number]>(`SELECT * FROM widgets WHERE ${owner}${includeSide?'':" AND placement!='side'"} ORDER BY createdAt DESC,rowid DESC LIMIT ?`)
-   .all(coordinatorId||pane||'',Math.max(0,limit)).map(rowWidget)
+  const side=includeSide?'':" AND COALESCE(w.promotedPlacement,w.placement)!='side'"
+  if(coordinatorId){
+   return this.db.query<WidgetRow,[string,number]>(`SELECT w.* FROM widgets w WHERE ((w.workerId IS NULL AND w.coordinatorId=?1)
+    OR (w.workerId IS NOT NULL AND COALESCE(w.promoted,0)=1 AND EXISTS (SELECT 1 FROM workers wk WHERE wk.id=w.workerId AND wk.coordinatorId=?1)))${side}
+    ORDER BY w.createdAt DESC,w.rowid DESC LIMIT ?2`).all(coordinatorId,Math.max(0,limit)).map(row=>this.widgetOwner(rowWidget(row)))
+  }
+  return this.db.query<WidgetRow,[string,number]>(`SELECT w.* FROM widgets w WHERE w.workerId IS NULL AND w.coordinatorId IS NULL AND w.pane=?${side} ORDER BY w.createdAt DESC,w.rowid DESC LIMIT ?`)
+   .all(pane||'',Math.max(0,limit)).map(rowWidget)
+ }
+ workerWidgetRefs(workerId:string,dispatchId?:string):{id:string;title:string;summary?:string}[]{
+  const rows=dispatchId===undefined
+   ? this.db.query<{id:string;title:string;summary:string|null},[string]>('SELECT id,title,summary FROM widgets WHERE workerId=? ORDER BY createdAt,rowid').all(workerId)
+   : this.db.query<{id:string;title:string;summary:string|null},[string,string]>('SELECT id,title,summary FROM widgets WHERE workerId=? AND dispatchId=? ORDER BY createdAt,rowid').all(workerId,dispatchId)
+  return rows.map(row=>({id:row.id,title:row.title,...(row.summary?{summary:row.summary}:{})}))
+ }
+ workerWidgets(workerId:string,dispatchId?:string):WidgetRecord[]{
+  const rows=dispatchId===undefined
+   ? this.db.query<WidgetRow,[string]>('SELECT * FROM widgets WHERE workerId=? ORDER BY createdAt,rowid').all(workerId)
+   : this.db.query<WidgetRow,[string,string]>('SELECT * FROM widgets WHERE workerId=? AND dispatchId=? ORDER BY createdAt,rowid').all(workerId,dispatchId)
+  const worker=this.worker(workerId)
+  return rows.map(row=>{
+   const widget=rowWidget(row)
+   return {...widget,placement:'inline',coordinatorId:worker?.coordinatorId,pane:worker?.pane??widget.pane,windowKey:worker?.windowKey??widget.windowKey}
+  })
+ }
+ promoteWidget(id:string,placement:WidgetPlacement){
+  this.db.run('UPDATE widgets SET promoted=1,promotedPlacement=?,coordinatorId=(SELECT coordinatorId FROM workers WHERE id=widgets.workerId) WHERE id=? AND workerId IS NOT NULL',[placement,id])
+ }
+ saveWorkerPins(pins:readonly WorkerPin[]){
+  if(!pins.length)return
+  const save=this.db.query(`INSERT INTO worker_pins(workerId,target,id,dispatchId,workerName,quote,badge,note,tone,look,createdAt)
+   VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(workerId,target,id) DO UPDATE SET dispatchId=excluded.dispatchId,
+   workerName=excluded.workerName,quote=excluded.quote,badge=excluded.badge,note=excluded.note,tone=excluded.tone,look=excluded.look`)
+  this.db.transaction(()=>{
+   const createdAt=now()
+   for(const pin of pins)save.run(pin.workerId,pin.target,pin.id,pin.dispatchId,pin.workerName,pin.quote,pin.badge,pin.note,pin.tone,pin.look,createdAt)
+  }).immediate()
+ }
+ workerPinCount(workerId:string,target:WorkerPin['target'],dispatchId?:string){
+  const row=dispatchId===undefined
+   ? this.db.query<{count:number},[string,string]>('SELECT COUNT(*) AS count FROM worker_pins WHERE workerId=? AND target=?').get(workerId,target)
+   : this.db.query<{count:number},[string,string,string]>('SELECT COUNT(*) AS count FROM worker_pins WHERE workerId=? AND target=? AND dispatchId=?').get(workerId,target,dispatchId)
+  return row?.count??0
+ }
+ workerPins(workerId:string,target:WorkerPin['target'],dispatchId?:string):WorkerPin[]{
+  const select='SELECT workerId,target,id,dispatchId,workerName,quote,badge,note,tone,look FROM worker_pins WHERE workerId=? AND target=?'
+  const rows=dispatchId===undefined
+   ? this.db.query<WorkerPin,[string,string]>(`${select} ORDER BY createdAt,rowid`).all(workerId,target)
+   : this.db.query<WorkerPin,[string,string,string]>(`${select} AND dispatchId=? ORDER BY createdAt,rowid`).all(workerId,target,dispatchId)
+  return rows
+ }
+ clearWorkerPins(workerId:string,target:WorkerPin['target'],id?:string):string[]{
+  return this.db.transaction(()=>{
+   const removed=id===undefined
+    ? this.db.query<{id:string},[string,string]>('SELECT id FROM worker_pins WHERE workerId=? AND target=? ORDER BY createdAt,rowid').all(workerId,target)
+    : this.db.query<{id:string},[string,string,string]>('SELECT id FROM worker_pins WHERE workerId=? AND target=? AND id=? ORDER BY createdAt,rowid').all(workerId,target,id)
+   if(removed.length)this.db.run('DELETE FROM worker_pins WHERE workerId=? AND target=? AND id IN (SELECT value FROM json_each(?))',[workerId,target,JSON.stringify(removed.map(row=>row.id))])
+   return removed.map(row=>row.id)
+  }).immediate()
+ }
+ coordinatorWorkerPins(coordinatorId:string):WorkerPin[]{
+  return this.db.query<WorkerPin,[string]>(`SELECT p.workerId,p.target,p.id,p.dispatchId,w.name AS workerName,p.quote,p.badge,p.note,p.tone,p.look
+   FROM worker_pins p JOIN workers w ON w.id=p.workerId WHERE w.coordinatorId=? AND p.target='coordinator' ORDER BY p.createdAt,p.rowid`).all(coordinatorId)
  }
  saveAnnotations(coordinatorId:string,pane:string,pins:readonly Required<AnnotationInput>[]){
   const save=this.db.query(`INSERT INTO chat_annotations(id,coordinatorId,pane,quote,badge,note,tone,look,createdAt)
