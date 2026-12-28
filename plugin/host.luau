@@ -528,9 +528,9 @@ local worker_tabs = {
 	{id = "monitor", label = "Monitor"},
 }
 local worker_states = {
-	Running = {status = "running", tone = "accent"},
+	Running = {status = "running", tone = "pending"},
 	Queued = {status = "pending", tone = "muted"},
-	Waiting = {status = "pending", tone = "pending"},
+	Waiting = {status = "pending", tone = "warning"},
 	Interrupted = {status = "aborted", tone = "warning"},
 	Done = {status = "done", tone = "success"},
 	Failed = {status = "failed", tone = "error"},
@@ -1861,7 +1861,7 @@ local function worker_panel_view(state, cx)
 		return {main = ui.col(main)}
 	end
 	table.insert(main, ui.stats({
-		{label = "Running", value = tostring(data.running), tone = data.running > 0 and "accent" or nil},
+		{label = "Running", value = tostring(data.running), tone = data.running > 0 and "pending" or nil},
 		{label = "Done", value = tostring(data.done), sub = "Recent history"},
 	}))
 	local active_count = 0

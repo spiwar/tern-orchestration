@@ -892,7 +892,7 @@ local function row_id(value)
 end
 local status_names = {running = "Running", queued = "Queued", done = "Done", failed = "Failed", stopped = "Stopped"}
 local status_colors = {
-	Running = "var(--t2)",
+	Running = "var(--live-ink, var(--live))",
 	Queued = "var(--t3)",
 	Waiting = "var(--warn-ink)",
 	Interrupted = "var(--warn-ink)",
@@ -1017,7 +1017,7 @@ local function set_widget(x, cx, lookup)
 		}
 		if not history and not w.interrupted then
 			row.meter = worker_meter(w)
-			if row.meter then row.tone = w.waiting and "warn" or w.status == "failed" and "error" or "accent" end
+			if row.meter then row.tone = w.waiting and "warn" or w.status == "failed" and "error" or w.status == "running" and "live" or "accent" end
 		end
 		local entry = {
 			row = row, worker = w, owner = owner, name = name, interrupted = w.interrupted,
@@ -1385,6 +1385,8 @@ sync_widget_card_css = function(focused)
 	display: inline-flex;
 	justify-content: flex-end;
 }]],
+		normal .. '[data-tone="live"] .wgc-plugin-v { color: var(--live-ink, var(--live)); }',
+		normal .. '[data-tone="live"] .wgc-plugin-meter { --wgc-fill: var(--live); }',
 	}
 	local function model_icon_css(icon_key, spec)
 		local oversize = icon_key == "provider:gemini"
@@ -2241,7 +2243,7 @@ local function clear_pin(cx, pane, id)
 	if not next(pins) then chat_pins[key] = nil end
 end
 local worker_badges = {
-	running = {"→ ", "running", "accent"},
+	running = {"→ ", "running", "pending"},
 	waiting = {"! ", "input", "warning"},
 	interrupted = {"! ", "paused", "warning"},
 	done = {"✓ ", "done", "success"},
@@ -3579,6 +3581,12 @@ tern.css("orch-widgets", [[
 	white-space: normal;
 	text-align: left;
 }
+#widgetbar .wg[data-plugin="tern-orchestration"][data-tone="live"],
+.wg-pv .wg[data-plugin="tern-orchestration"][data-tone="live"],
+.wg-ghost .wg[data-plugin="tern-orchestration"][data-tone="live"] {
+	color: var(--live-ink, var(--live));
+	--wg-fill: var(--live);
+}
 ]])
 local function render_worker_widget(pane)
 	local active = widget.active
@@ -3593,7 +3601,7 @@ local function render_worker_widget(pane)
 		elseif active == 0 then
 			text = "Workers · Detached"
 		end
-		tone = widget.warn and "warn" or "accent"
+		tone = widget.warn and "warn" or active > 0 and "live" or "accent"
 	end
 	return {
 		text = text,
