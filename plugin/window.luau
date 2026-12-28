@@ -696,6 +696,7 @@ local function default_omp_agent(cx)
 	return lower == "" or lower == "omp" or lower == "omp.exe"
 end
 local function open_wrapped_omp(cx, placement)
+	if placement == "auto" then return false end
 	local launch = {command = "omp"}
 	local focused = cx.session:focused()
 	if placement == "new_tab" or not focused then
@@ -712,7 +713,7 @@ tern.override("new_agent_block", function(cx)
 	local placement = setting_string(cx, "agent_placement") or "split"
 	if placement == "replace" or placement == "replace_if_alone" then return false end
 	if placement == "split" or placement == "beside" then
-		placement = setting_string(cx, "new_splits") or "right"
+		placement = setting_string(cx, "new_splits") or "auto"
 	end
 	return open_wrapped_omp(cx, placement)
 end)

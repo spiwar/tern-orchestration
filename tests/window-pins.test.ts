@@ -78,7 +78,7 @@ local tern = {
 	route = {link = function(callback) events.link = callback end},
 	chrome = {widget = function(_, def) events.render = def.render end, refresh = function() refreshes += 1 end},
 	sha256 = function(input) return string.format("%x", input[4]) end,
-	timer = noop, override = noop, now = function() return 100 end,
+	timer = noop, override = function(name, fn) events.override = events.override or {}; events.override[name] = fn end, now = function() return 100 end,
 	css = function(name, css)
 		css_calls[name] = (css_calls[name] or 0) + 1
 		sheets[name] = css
@@ -1260,6 +1260,51 @@ live({worker})
 assert(events.render({pane = 2}).text == "1 live" and #payload.recent == 0)
 end
 exercise_native_agents()
+`))
+
+test('new agent block delegates native automatic placement and preserves explicit sides and tabs',()=>run(`
+tern.getenv = noop
+local settings, calls = {}, {}
+cx.settings = {get = function(_, key) return settings[key] end}
+cx.layout.split = function(_, target, dir, launch)
+	table.insert(calls, {kind = "split", target = target, dir = dir, command = launch.command})
+	return 3
+end
+cx.layout.new_tab = function(_, launch)
+	table.insert(calls, {kind = "new_tab", command = launch.command})
+	return 3
+end
+local new_agent_block = events.override.new_agent_block
+assert(new_agent_block)
+for _, pane in ipairs({1, 2}) do
+	focused = pane
+	settings, calls = {}, {}
+	assert(new_agent_block(cx) == false and #calls == 0)
+	settings = {new_splits = "auto"}
+	assert(new_agent_block(cx) == false and #calls == 0)
+end
+for _, pane in ipairs({1, 2}) do
+	focused = pane
+	settings = {new_splits = "right"}
+	calls = {}
+	assert(new_agent_block(cx) == true)
+	assert(#calls == 1 and calls[1].kind == "split" and calls[1].target == pane and calls[1].dir == "right" and calls[1].command == "omp")
+	settings = {new_splits = "below"}
+	calls = {}
+	assert(new_agent_block(cx) == true)
+	assert(#calls == 1 and calls[1].kind == "split" and calls[1].target == pane and calls[1].dir == "down" and calls[1].command == "omp")
+end
+focused = 1
+settings = {agent_placement = "new_tab"}
+calls = {}
+assert(new_agent_block(cx) == true)
+assert(#calls == 1 and calls[1].kind == "new_tab" and calls[1].command == "omp")
+settings = {agent_placement = "replace_if_alone"}
+assert(new_agent_block(cx) == false)
+tern.getenv = function(name) return name == "TERN_ORCH_NO_WRAP_AGENTS" and "omp" or nil end
+settings = {new_splits = "right"}
+calls = {}
+assert(new_agent_block(cx) == false and #calls == 0)
 `))
 
 test('remote Workers commands switch to the local host and keep snapshots and actions there',()=>run(`
