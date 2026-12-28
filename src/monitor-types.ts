@@ -1,0 +1,9 @@
+export type Mode='observe'|'advise'|'steer'|'enforce'
+export type Rule='test-tampering'|'benchmark-mismatch'|'premature-completion'|'retries'|'conflicting-edits'|'drift'
+export type Config={scope:'session'|'worker'|'fleet';workerId?:string;mode:Mode;cadence:'manual'|'completion'|'checkpoints'|'continuous';backend:'local'|'http'|'acp';model:string;agent?:string;effort?:string;endpoint?:string;keyEnv?:string;maxCalls?:number;maxTokens?:number;maxCost?:number;inputRate?:number;outputRate?:number;rules?:Rule[]}
+export type Evidence={kind:'intent'|'assignment'|'tool'|'completion'|'interrupted'|'compaction'|'permission'|'override';text?:string;tool?:string;path?:string;status?:string;key?:string;workerId?:string;dispatchId?:string;operation?:string;at?:number}
+export type Usage={calls:number;tokens:number;cost:number|null;latencyMs:number;costUnknown?:boolean;tokensUnknown?:boolean}
+export type Finding={rule:Rule;message:string;evidence:string}
+export type Decision=Finding & {id:string;coordinatorId:string;workerId?:string;dispatchId?:string;operation?:string;revision:number;generation:number;at:number;model:string;action:string;usage:Usage}
+export type Snapshot={coordinatorId:string;generation:number;pane:string;provider:string;workers:{id:string;name:string}[];state:string;coverage:string;config?:Config;usage:Usage;history:Decision[];pendingCount?:number;error?:string;calibration?:unknown;delivery?:string}
+export type Action={action:'configure'|'pause'|'resume'|'disable'|'review'|'dismiss'|'send'|'override'|'interrupt';coordinatorId:string;generation:number;config?:Config;id?:string;text?:string;confirmed?:boolean}

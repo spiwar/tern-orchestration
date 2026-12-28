@@ -4,7 +4,7 @@ import {randomBytes,timingSafeEqual} from 'node:crypto'
 import {isDeepStrictEqual} from 'node:util'
 import {ARTIFACT_CSP,buildCanvasNode,isSafeArtifactId,readHtmlArtifact,saveHtmlArtifact,validateWidgetInput,wrapHtmlArtifact} from './artifacts'
 import type {NativeAgent,WidgetRecord} from './types'
-import {questionSuffix,Store,type WakeLink,type WakeRow} from './db'
+import {questionSuffix,Store,type MonitorMessageProvenance,type WakeLink,type WakeRow} from './db'
 import {acquireBrokerLock,releaseBrokerLock,writeJsonAtomic} from './broker-lock'
 import {compactWake,fallbackWake,workerPreamble} from './preamble'
 import {createWorktree,removeWorktree} from './worktree'
@@ -33,7 +33,18 @@ import {folderBasename,listPeerSessions,sendPeerMessage} from './peer-messaging'
 import {annotationId,sanitizeAnnotations} from './annotations'
 import {coordinatorMcpEnv,handleMcpHttp,mcpVersionError,toolsFor,type McpEnv} from './mcp-server'
 import {isToolDetailObject,OmpToolDetails,validOmpToolDetailId} from './omp-tool-details'
+import {Monitor} from './monitor'
+import {sanitizeEvidence} from './monitor-evidence'
+import type {Action,Evidence} from './monitor-types'
 const ompToolNames=new Set(toolsFor('coordinator').map(t=>t.name))
+const monitorHostActions:Record<Action['action'],boolean>={configure:true,pause:true,resume:true,disable:true,review:true,dismiss:true,send:true,override:true,interrupt:true}
+const monitorCoordinatorActions:Record<Action['action'],boolean>={configure:false,pause:true,resume:true,disable:false,review:true,dismiss:true,send:true,override:true,interrupt:true}
+function isMonitorInstruction(text:string|undefined){
+ return !!text&&text.trimStart().startsWith('[Monitor]')
+}
+function followUpTask(tasks:string[]){
+ return tasks.length===1?tasks[0]:`Follow-up instructions queued while you were working:\n\n${tasks.map((text,index)=>`${index+1}. ${text}`).join('\n\n')}`
+}
 
 type BoundarySteer=PendingSteer&{abort:AbortController;turn:Promise<void>;messages:Set<string>}
 export interface RuntimeLike{
@@ -159,6 +170,7 @@ export class Broker implements RuntimeHooks{
  private shutdown=new AbortController()
  private catalogProbes=new Map<string,Promise<void>>()
  private catalogErrors=new Map<string,string>()
+ private monitorHandle?:Monitor
  private storeHandle?:Store
  private coordinatorHandle?:Coordinators
  private lockHeld=false
@@ -175,8 +187,13 @@ export class Broker implements RuntimeHooks{
   return this.storeHandle
  }
  get coordinators(){return this.coordinatorHandle??=new Coordinators(this.store)}
+ get monitor(){return this.monitorHandle??=new Monitor(this)}
  attachCoordinator(input:Parameters<Coordinators['attach']>[0]):CoordinatorBinding{return this.sessions.attach(input)}
- transferOwnership(sourceId:string,targetId:string,brief:boolean,workerIds?:readonly string[]):string[]{return this.sessions.transfer(sourceId,targetId,brief,workerIds)}
+ transferOwnership(sourceId:string,targetId:string,brief:boolean,workerIds?:readonly string[]):string[]{
+  const moved=this.sessions.transfer(sourceId,targetId,brief,workerIds)
+  for(const workerId of moved)this.revalidateMonitorDeliveries(workerId)
+  return moved
+ }
  async start(){
   if(this.server)return this
   const server=Bun.serve({hostname:'127.0.0.1',port:this.opts.port??0,fetch:(r,s)=>this.fetch(r,s)})
@@ -187,7 +204,9 @@ export class Broker implements RuntimeHooks{
   this.storeHandle??=new Store(join(this.opts.dataDir,'orch.sqlite'))
   this.pruneWorkerHistory()
   writeJsonAtomic(join(this.opts.dataDir,'broker.json'),{url,token:this.token,hostToken:this.hostToken,pid:process.pid,epoch:this.epoch,mcpHttp:this.mcpHttp})
-  for(const {workerId} of this.store.recoverWorkers())this.drainQueuedMessages(workerId)
+  const recovered=this.store.recoverWorkers()
+  this.revalidateMonitorDeliveries()
+  for(const {workerId} of recovered)this.drainQueuedMessages(workerId)
   return this
  }
  private pruneWorkerHistory(){
@@ -211,6 +230,8 @@ export class Broker implements RuntimeHooks{
  stop(){return this.stopping??=this.halt()}
  private async halt(){
   this.closed=true;this.sessions.close();this.shutdown.abort()
+  try{this.monitorHandle?.close()}catch{}
+  this.monitorHandle=undefined
   this.nativeAgents.clear()
   this.ompToolDetails.clear()
   for(const id of this.pendingSteers.keys())this.discardSteer(id)
@@ -301,6 +322,7 @@ export class Broker implements RuntimeHooks{
    return json(sendPeerMessage(this,await body(req),binding))
   }
   if(p==='/health'&&req.method==='GET')return json({ok:!this.closed,pid:process.pid,epoch:this.epoch,mcpHttp:this.mcpHttp,...this.store.activity()})
+  if(p==='/api/monitor'||p==='/api/monitor/current'||p==='/api/monitor/action'||p==='/api/monitor/event'||p==='/api/monitor/status')return await this.monitorRoute(req,u,caller)
   if(p==='/api/broker/shutdown'&&req.method==='POST'){
    if(caller.role!=='host')throw new RequestError('broker shutdown requires the host token',403)
    setTimeout(()=>void this.stop().then(this.opts.onShutdown),0)
@@ -541,6 +563,21 @@ export class Broker implements RuntimeHooks{
    }
    return json({ok:true})
   }
+  if(p==='/api/worker/monitor'&&req.method==='POST'){
+   if(caller.role!=='worker')throw new RequestError('worker capability required',403)
+   const {dispatch}=caller
+   if(dispatch.tokenRevokedAt!==null||dispatch.status!=='running'||!this.store.worker(dispatch.workerId)||
+    this.store.activeDispatchFor(dispatch.workerId)?.id!==dispatch.id)
+    throw new RequestError('worker capability does not match the active dispatch',403)
+   const b=await body(req)
+   if(!b||typeof b!=='object'||Array.isArray(b))throw new RequestError('Invalid monitor event',400)
+   if(b.worker_id!==undefined&&b.worker_id!==dispatch.workerId||b.dispatch_id!==undefined&&b.dispatch_id!==dispatch.id)
+    throw new RequestError('worker capability does not match the active dispatch',403)
+   if(b.kind!=='permission')throw new RequestError('Worker monitor events must be permission evidence',400)
+   const evidence=sanitizeEvidence({...b,kind:'permission',workerId:dispatch.workerId,dispatchId:dispatch.id})
+   if(!evidence)throw new RequestError('Invalid monitor event',400)
+   return json(this.monitorEvent(dispatch.workerId,dispatch.id,evidence))
+  }
   if(p==='/api/worker/report'&&req.method==='POST'){const b=await body(req),{workerId,dispatchId}=this.workerScope(req,caller,b);return json(this.reportDone(workerId,dispatchId,b.report))}
   if(p==='/api/worker/progress'&&req.method==='POST'){const b=await body(req),{workerId,dispatchId}=this.workerScope(req,caller,b);return json(this.progress(workerId,dispatchId,b))}
   if(p==='/api/worker/ask'&&req.method==='POST'){
@@ -658,6 +695,192 @@ export class Broker implements RuntimeHooks{
    })
   }
   return json({error:'not found'},{status:404})
+ }
+ private async monitorRoute(req:Request,u:URL,caller:Caller){
+  const p=u.pathname
+  if(p==='/api/monitor'){
+   if(caller.role!=='host')throw new RequestError('Monitor sessions require the host token',403)
+   if(req.method==='GET'){
+    const offset=Number(u.searchParams.get('offset')??0)
+    if(!Number.isSafeInteger(offset)||offset<0)throw new RequestError('Invalid monitor offset',400)
+    return json({sessions:this.monitor.sessions(offset)})
+   }
+   if(req.method!=='POST')throw new RequestError('Method not allowed',405)
+   const input=await body(req)
+   if(!input||typeof input!=='object'||Array.isArray(input)||typeof input.action!=='string'||monitorHostActions[input.action as Action['action']]!==true)throw new RequestError('Invalid monitor action',400)
+   return json(await this.monitor.action(input as Action))
+  }
+  if(caller.role!=='coordinator')throw new RequestError('Monitor requires an attached coordinator session',403)
+  const binding=this.monitorBinding(req,p==='/api/monitor/action'||p==='/api/monitor/event')
+  if(p==='/api/monitor/current'){
+   if(req.method!=='GET')throw new RequestError('Method not allowed',405)
+   const offset=Number(u.searchParams.get('offset')??0)
+   if(!Number.isSafeInteger(offset)||offset<0)throw new RequestError('Invalid monitor offset',400)
+   return json(this.monitor.snapshot(binding,offset))
+  }
+  if(p==='/api/monitor/status'){
+   if(req.method!=='GET')throw new RequestError('Method not allowed',405)
+   return json(this.monitor.status(binding))
+  }
+  if(p==='/api/monitor/action'){
+   if(req.method!=='POST')throw new RequestError('Method not allowed',405)
+   const input=await body(req)
+   if(!input||typeof input!=='object'||Array.isArray(input)||typeof input.action!=='string'||monitorCoordinatorActions[input.action as Action['action']]!==true)
+    throw new RequestError('Monitor action is not available to coordinators',403)
+   if(input.coordinatorId!==undefined&&input.coordinatorId!==binding.id)throw new RequestError('monitor action coordinator does not match binding',403)
+   if(input.generation!==undefined&&input.generation!==binding.generation)throw new RequestError('stale monitor generation',409)
+   if((input.action==='override'||input.action==='interrupt')&&input.confirmed!==true)
+    throw new RequestError('Monitor override and interrupt require confirmation',400)
+   this.requireBinding(binding)
+   const result=await this.monitor.action({...input,coordinatorId:binding.id,generation:binding.generation} as Action)
+   this.requireBinding(binding)
+   return json({...this.monitor.snapshot(binding),delivery:result.delivery})
+  }
+  if(p==='/api/monitor/event'){
+   if(req.method!=='POST')throw new RequestError('Method not allowed',405)
+   const input=await body(req)
+   if(!input||typeof input!=='object'||Array.isArray(input))throw new RequestError('Invalid monitor event',400)
+   const sessionId=input.sessionId
+   if(sessionId!==undefined&&typeof sessionId!=='string')throw new RequestError('Invalid monitor session',400)
+   if(sessionId!==undefined&&sessionId!==binding.sessionId)throw new RequestError('monitor event session does not match binding',403)
+   const evidence=this.monitorEvidence(input,binding)
+   if(!evidence)throw new RequestError('Invalid monitor event',400)
+   return json(this.monitor.event(binding,evidence))
+  }
+  throw new RequestError('not found',404)
+ }
+ private monitorBinding(req:Request,write:boolean){
+  const pane=req.headers.get('x-tern-pane'),connection=req.headers.get('x-tern-connection'),generation=req.headers.get('x-tern-generation')
+  if(!pane||!connection||!generation)throw new RequestError('coordinator binding headers are required',400)
+  if(!/^\d+$/.test(generation))throw new RequestError('invalid coordinator generation',400)
+  const binding=this.sessions.current(req,write)
+  if(!binding)throw new RequestError('coordinator attachment is required',400)
+  if(binding.generation!==Number(generation))throw new RequestError('stale coordinator attachment',409)
+  return binding
+ }
+ private monitorEvidence(input:any,binding:CoordinatorBinding){
+  const {sessionId,...raw}=input
+  if(typeof raw.workerId==='string'&&!raw.workerId)throw new RequestError('Invalid monitor worker',400)
+  if(typeof raw.dispatchId==='string'&&!raw.dispatchId)throw new RequestError('Invalid monitor dispatch',400)
+  if(raw.workerId!==undefined&&typeof raw.workerId!=='string')throw new RequestError('Invalid monitor worker',400)
+  if(raw.dispatchId!==undefined&&typeof raw.dispatchId!=='string')throw new RequestError('Invalid monitor dispatch',400)
+  if(raw.workerId!==undefined){
+   this.sessions.guardWorker(binding,raw.workerId)
+   if(!this.store.worker(raw.workerId))throw new RequestError('worker does not belong to this coordinator',403)
+  }
+  if(raw.dispatchId!==undefined){
+   const dispatch=this.store.dispatch(raw.dispatchId)
+   if(!dispatch||(raw.workerId!==undefined&&dispatch.workerId!==raw.workerId)||!this.store.worker(dispatch.workerId))
+    throw new RequestError('dispatch does not belong to this coordinator',403)
+   if(raw.workerId===undefined)this.sessions.guardWorker(binding,dispatch.workerId)
+  }
+  return sanitizeEvidence(raw)
+ }
+ private monitorActive(coordinatorId:string){
+  if(this.monitorHandle)return true
+  try{return !!this.storeHandle?.db.query<{one:number},[string]>('SELECT 1 AS one FROM monitor_policies WHERE coordinatorId=?').get(coordinatorId)}catch{return false}
+ }
+ private monitorPolicyState(coordinatorId:string){
+  try{
+   return this.storeHandle?.db.query<{paused:number;epoch:string;generation:number},[string]>(
+    'SELECT paused,epoch,generation FROM monitor_policies WHERE coordinatorId=?'
+   ).get(coordinatorId)
+  }catch{return undefined}
+ }
+ private monitorDecisionState(id:string){
+  try{
+   return this.storeHandle?.db.query<{coordinatorId:string;dispatchId:string|null;action:string},[string]>(
+    'SELECT coordinatorId,dispatchId,action FROM monitor_decisions WHERE id=?'
+   ).get(id)
+  }catch{return undefined}
+ }
+ private monitorProvenanceValid(p:MonitorMessageProvenance,workerId:string):boolean{
+  if(this.closed||!p||typeof p.decisionId!=='string'||!p.decisionId||typeof p.coordinatorId!=='string'||!p.coordinatorId||
+   typeof p.dispatchId!=='string'||!p.dispatchId||typeof p.epoch!=='string'||typeof p.brokerEpoch!=='string')return false
+  if(p.brokerEpoch!==this.epoch)return false
+  const worker=this.store.worker(workerId)
+  if(!worker||worker.dismissed||worker.coordinatorId!==p.coordinatorId)return false
+  const binding=this.coordinators.byId(p.coordinatorId)
+  if(!binding||!binding.connection||binding.readOnly||binding.generation!==p.generation)return false
+  const policy=this.monitorPolicyState(p.coordinatorId)
+  if(!policy||policy.paused||policy.epoch!==p.epoch||policy.generation!==p.generation)return false
+  const decision=this.monitorDecisionState(p.decisionId)
+  if(!decision||decision.coordinatorId!==p.coordinatorId||decision.dispatchId!==p.dispatchId)return false
+  if(!['pending','sending','queued','interrupting'].includes(decision.action))return false
+  if(this.store.latestDispatchFor(workerId)?.id!==p.dispatchId)return false
+  return true
+ }
+ private cancelQueuedMonitorDelivery(row:{workerId:string;messageId:string}):boolean{
+  const taken=this.store.takeQueuedWorkerMessage(row.workerId,row.messageId)
+  this.store.deleteMonitorDelivery(row.messageId)
+  if(!taken)return false
+  const pending=this.pendingSteers.get(row.workerId)
+  if(pending?.messages.delete(row.messageId)&&!pending.messages.size)this.clearSteer(row.workerId)
+  const worker=this.store.worker(row.workerId)
+  if(worker){this.emitWorkerTray(worker);this.workerDirty(row.workerId)}
+  return true
+ }
+ revalidateMonitorDeliveries(workerId?:string):number{
+  if(this.closed)return 0
+  let cancelled=0
+  for(const row of this.store.monitorDeliveries(workerId)){
+   if(this.monitorProvenanceValid(row,row.workerId))continue
+   if(this.cancelQueuedMonitorDelivery(row))cancelled++
+  }
+  return cancelled
+ }
+ cancelMonitorDeliveries(coordinatorId:string,decisionIds?:readonly string[]):number{
+  if(this.closed||typeof coordinatorId!=='string'||!coordinatorId)return 0
+  let cancelled=0
+  for(const row of this.store.monitorDeliveriesForCoordinator(coordinatorId,decisionIds)){
+   if(this.cancelQueuedMonitorDelivery(row))cancelled++
+  }
+  return cancelled
+ }
+ monitorEnforcing(workerId:string):boolean{
+  if(this.closed||typeof workerId!=='string'||!workerId)return false
+  const store=this.storeHandle
+  if(!store)return false
+  const worker=store.worker(workerId)
+  if(!worker?.coordinatorId)return false
+  const dispatch=store.activeDispatchFor(workerId)
+  if(!dispatch)return false
+  const binding=this.coordinators.byId(worker.coordinatorId)
+  if(!binding||!this.monitorActive(binding.id))return false
+  try{
+   const status=this.monitor.status(binding)
+   return status.enabled===true&&status.mode==='enforce'
+  }catch{return false}
+ }
+ monitorEvent(workerId:string,dispatchId:string,event:Evidence):{block:boolean;reason?:string}{
+  if(this.closed||typeof workerId!=='string'||typeof dispatchId!=='string'||!workerId||!dispatchId)return{block:false}
+  const store=this.storeHandle
+  if(!store)return{block:false}
+  const worker=store.worker(workerId),dispatch=store.dispatch(dispatchId)
+  if(!worker||!dispatch||dispatch.workerId!==workerId)return{block:false}
+  if(!worker.coordinatorId)return{block:false}
+  const binding=this.coordinators.byId(worker.coordinatorId)
+  if(!binding||!this.monitorActive(binding.id))return{block:false}
+  const evidence=sanitizeEvidence({...event,workerId,dispatchId})
+  if(!evidence)return{block:false}
+  if(evidence.kind!=='permission'&&evidence.kind!=='tool'&&isMonitorInstruction(evidence.text))return{block:false}
+  try{
+   const result=this.monitor.event(binding,evidence)
+   return result.block?{block:true,...(result.reason?{reason:result.reason}:{})}:{block:false}
+  }catch(error){console.warn('Monitor event failed',error);return{block:false}}
+ }
+ private recordMonitorWorkerEvent(worker:WorkerRecord,dispatchId:string,evidence:Evidence){
+  if(this.closed||!worker.coordinatorId)return
+  if(evidence.kind==='assignment'&&!evidence.text)return
+  const store=this.storeHandle
+  if(!store)return
+  const dispatch=store.dispatch(dispatchId)
+  if(!dispatch||dispatch.workerId!==worker.id)return
+  const binding=this.coordinators.byId(worker.coordinatorId)
+  if(!binding||!this.monitorActive(binding.id))return
+  const sanitized=sanitizeEvidence({...evidence,workerId:worker.id,dispatchId})
+  if(!sanitized)return
+  try{this.monitor.event(binding,sanitized)}catch(error){console.warn('Monitor event failed',error)}
  }
  private ompToolDetail(params:URLSearchParams,coordinatorId:string){
   const id=params.get('id'),name=params.get('name')
@@ -1159,7 +1382,7 @@ export class Broker implements RuntimeHooks{
   const receipt=this.store.db.transaction(()=>{
    const name=sanitizeWorkerName(input.name)??generateWorkerName(this.workerNames(pane,windowKey,binding))
    const w=this.store.createWorker({id:workerId,name,windowKey,task:input.task,pane,cwd,agent,model,effort:input.effort,mode,status:'queued',worktreePath,worktreeBranch,coordinatorId:binding?.id})
-   const d=this.store.createDispatch({workerId:w.id,task:input.task,clientRequestId:input.client_request_id,token:this.nextDispatchToken(w.id)})
+   const d=this.store.createDispatch({workerId:w.id,task:input.task,clientRequestId:input.client_request_id,token:this.nextDispatchToken(w.id),assignment:isMonitorInstruction(input.task)?'':undefined})
    const receipt={worker_id:w.id,dispatch_id:d.id,status:'running' as const}
    if(key)this.store.putIdempotent(key,receipt)
    return receipt
@@ -1187,7 +1410,9 @@ export class Broker implements RuntimeHooks{
  startRuntime(workerId:string,dispatchId:string){
   const w=this.store.worker(workerId)!,d=this.store.dispatch(dispatchId)!
   this.clearRuntimeTimer(workerId)
-  this.store.updateWorker(workerId,{status:'running',startedAt:w.startedAt??now()})
+  const running=this.store.updateWorker(workerId,{status:'running',startedAt:w.startedAt??now()})
+  const assignment=this.store.dispatchAssignment(dispatchId)??(isMonitorInstruction(d.task)?'':d.task)
+  this.recordMonitorWorkerEvent(running,dispatchId,{kind:'assignment',status:'running',text:assignment,at:now()})
   const {promise,resolve}=Promise.withResolvers<void>()
   this.inFlight.set(workerId,promise.finally(()=>{
    this.inFlight.delete(workerId)
@@ -1259,6 +1484,7 @@ export class Broker implements RuntimeHooks{
   }).join('\n')
  }
  finish(workerId:string,dispatchId:string,status:WorkerOutcome,patch:Partial<WorkerRecord>={},wake?:string){
+  this.revalidateMonitorDeliveries(workerId)
   const reported=this.reported.delete(dispatchId)
   const settled=this.store.db.transaction(():Settlement=>{
    this.store.finishDispatch(dispatchId,status,reported)
@@ -1274,6 +1500,9 @@ export class Broker implements RuntimeHooks{
    this.questions.delete(id)
   }
   for(const retracted of settled.retracted)this.retractWake(retracted)
+  this.recordMonitorWorkerEvent(settled.worker,dispatchId,status==='stopped'
+   ?{kind:'interrupted',status,text:patch.summary??'Worker interrupted',at:now()}
+   :{kind:'completion',status,text:patch.summary??patch.error??(status==='failed'?'Worker failed':'Worker completed'),at:now()})
   this.emitWorkerTray(settled.worker)
   if(settled.wake)this.routeWake(settled.wake)
   if(settled.followUp)this.launchFollowUp(workerId,settled.followUp)
@@ -1521,23 +1750,29 @@ export class Broker implements RuntimeHooks{
   if(source?.id!==dispatchId||!this.runtimes.has(id)&&!this.opts.runtimeFactory&&!this.agentSpecs(this.store.worker(id)!.agent).some(a=>a.ready))
    throw new RequestError('Retry unavailable for this dispatch',409)
   const dispatch=this.store.db.transaction(()=>{
-   const next=this.claimFollowUp(id,source.task)!
+   const next=this.claimFollowUp(id,source.task,this.store.dispatchAssignment(source.id))!
    this.store.putIdempotent(key,{worker_id:id,dispatch_id:next.id})
    return next
   }).immediate()
   this.launchFollowUp(id,dispatch)
   return {worker_id:id,dispatch_id:dispatch.id}
  }
- async sendToWorker(workerId:string,task:string,mode:FollowUpMode='queue',binding?:CoordinatorBinding,attachments?:WorkerImage[]){
+ async sendToWorker(workerId:string,task:string,mode:FollowUpMode='queue',binding?:CoordinatorBinding,attachments?:WorkerImage[],monitor?:MonitorMessageProvenance){
   const worker=this.store.worker(workerId)
   if(!worker)return{error:'unknown worker'}
   if(typeof task!=='string')throw new Error('Invalid worker task')
   const images=attachments===undefined?[]:validateImages(attachments,this.store.queuedWorkerMessages(workerId).flatMap(m=>m.images??[]))
   if(images.length&&worker.supportsImages!==true)throw new Error('Worker does not support image input')
   if(!task.trim()&&!images.length)throw new Error('A task or image is required')
+  if(monitor&&!this.monitorProvenanceValid(monitor,workerId))return{error:'monitor intervention is stale'}
   const rt=this.runtimes.get(workerId)
   const busy=this.workerBusy(workerId)
   let steerFallback=false
+  const enqueue=(text:string,img?:WorkerImage[])=>{
+   const message=this.store.enqueueWorkerMessage(workerId,text,img)
+   if(monitor)this.store.recordMonitorDelivery(message.id,workerId,monitor)
+   return message
+  }
   if((mode==='steer'||mode==='steer_after_tool')&&busy){
    const turn=this.inFlight.get(workerId),active=this.store.activeDispatchFor(workerId)
    if(!images.length&&turn&&active&&!this.interrupting.has(workerId)&&rt?.supportsSteer&&rt.steer){
@@ -1554,6 +1789,7 @@ export class Broker implements RuntimeHooks{
     }
     if(this.stoppedTurns.has(turn))return{error:'follow-up cancelled'}
    }
+   if(monitor&&!this.monitorProvenanceValid(monitor,workerId))return{error:'monitor intervention is stale'}
    if(binding){
     this.requireBinding(binding)
     this.sessions.guardWorker(binding,workerId)
@@ -1561,7 +1797,7 @@ export class Broker implements RuntimeHooks{
    steerFallback=mode==='steer'
   }
   if(mode==='interrupt'){
-   const message=this.store.enqueueWorkerMessage(workerId,task,images)
+   const message=enqueue(task,images)
    this.emitWorkerTray(worker)
    this.workerDirty(workerId)
    if(this.interrupting.has(workerId))return this.queuedReceipt(workerId,message.id)
@@ -1570,7 +1806,7 @@ export class Broker implements RuntimeHooks{
    return this.deliverQueued(workerId,message.id,false)
   }
   if(this.workerBusy(workerId)||this.store.hasPendingQuestion(workerId)){
-   const message=this.store.enqueueWorkerMessage(workerId,task,images)
+   const message=enqueue(task,images)
    this.emitWorkerTray(worker)
    this.workerDirty(workerId)
    if(mode==='steer_after_tool'&&!this.interrupting.has(workerId)){
@@ -1581,8 +1817,8 @@ export class Broker implements RuntimeHooks{
    }
    return this.queuedReceipt(workerId,message.id,steerFallback)
   }
-  if(images.length)this.store.enqueueWorkerMessage(workerId,task,images)
-  const dispatch=this.drainQueuedMessages(workerId,images.length?undefined:task)!
+  if(images.length||monitor)enqueue(task,images)
+  const dispatch=this.drainQueuedMessages(workerId,images.length||monitor?undefined:task)!
   return{worker_id:workerId,dispatch_id:dispatch.id,delivery:'started' as const,reused_session:true,next:workerCompletion}
  }
  private workerBusy(workerId:string){
@@ -1666,9 +1902,9 @@ export class Broker implements RuntimeHooks{
  }
  private deliverQueued(workerId:string,messageId:string,interrupted:boolean){
   if(this.closed)return{error:'broker stopped'}
-  const pending=this.store.queuedWorkerMessages(workerId,false).some(message=>message.id===messageId)
   const dispatch=this.drainQueuedMessages(workerId)
-  if(!pending)return{error:'follow-up cancelled'}
+  const message=this.store.workerMessage(workerId,messageId)
+  if(!message||message.status==='cancelled')return{error:'follow-up cancelled'}
   if(!dispatch)return this.queuedReceipt(workerId,messageId)
   return{worker_id:workerId,dispatch_id:dispatch.id,delivery:interrupted?'interrupted' as const:'started' as const,reused_session:true,next:workerCompletion}
  }
@@ -1676,13 +1912,21 @@ export class Broker implements RuntimeHooks{
   return !this.closed&&!this.draining.has(workerId)&&!this.workerBusy(workerId)&&
    (task!==undefined||(this.store.hasPendingWorkerMessages(workerId)&&!this.store.hasPendingQuestion(workerId)))
  }
- private claimFollowUp(workerId:string,task?:string){
-  const tasks=this.store.queuedWorkerMessages(workerId,false).map(message=>message.task)
+ private claimFollowUp(workerId:string,task?:string,assignmentOverride?:string){
+  const queued=this.store.queuedWorkerMessages(workerId,false)
+  const monitorIds=new Set(this.store.monitorDeliveriesForWorker(workerId).map(row=>row.messageId))
+  const tasks=queued.map(message=>message.task)
   if(task!==undefined)tasks.push(task)
   if(!tasks.length)return
-  const instruction=tasks.length===1?tasks[0]:`Follow-up instructions queued while you were working:\n\n${tasks.map((text,index)=>`${index+1}. ${text}`).join('\n\n')}`
+  const instruction=followUpTask(tasks)
+  const assignmentTasks=queued.filter(message=>!monitorIds.has(message.id)&&!isMonitorInstruction(message.task)).map(message=>message.task)
+  if(task!==undefined){
+   const direct=assignmentOverride??(isMonitorInstruction(task)?'':task)
+   if(direct)assignmentTasks.push(direct)
+  }
+  const assignment=assignmentTasks.length?followUpTask(assignmentTasks):''
   const prev=this.store.dispatchesFor(workerId).at(-1)
-  const d=this.store.createDispatch({workerId,task:instruction,followUpOf:prev?.id,token:this.nextDispatchToken(workerId)})
+  const d=this.store.createDispatch({workerId,task:instruction,followUpOf:prev?.id,token:this.nextDispatchToken(workerId),assignment:assignment===instruction?undefined:assignment})
   this.store.claimQueuedWorkerMessages(workerId,d.id,false)
   this.store.updateWorker(workerId,{status:'running',dismissed:false,settledAt:undefined,currentDoing:undefined,output:undefined,error:undefined,reportPath:undefined,filesModified:[]})
   return d
@@ -1696,6 +1940,8 @@ export class Broker implements RuntimeHooks{
   }finally{this.draining.delete(workerId)}
  }
  private drainQueuedMessages(workerId:string,task?:string){
+  if(!this.canDrain(workerId,task))return
+  this.revalidateMonitorDeliveries(workerId)
   if(!this.canDrain(workerId,task))return
   const dispatch=this.store.db.transaction(()=>this.claimFollowUp(workerId,task)).immediate()
   if(dispatch)this.launchFollowUp(workerId,dispatch)
@@ -2026,6 +2272,7 @@ export class Broker implements RuntimeHooks{
     this.store.updateHandoffState(handoffId,'committed',{targetPane,targetWindowKey,workersTransferred:[],targetCoordinatorId:destination?.id})
     committed=true
    }
+   for(const workerId of workersTransferred)this.revalidateMonitorDeliveries(workerId)
    const complete={...receipt,launched:true,source_pane:sourcePane||undefined,target_pane:targetPane,workers_transferred:workersTransferred}
    this.store.db.transaction(()=>{
     this.store.updateHandoffState(handoffId,'delivered',{targetPane,targetWindowKey,workersTransferred,targetCoordinatorId:destination?.id,error:null})
@@ -2095,8 +2342,8 @@ export class Broker implements RuntimeHooks{
   for(const pane of this.workerPanes(worker))this.emitPaneUpdate(pane)
   this.notifyStatus()
  }
- private emitPaneUpdate(pane:string){
-  const event={type:'update'}
+ private emitPaneUpdate(pane:string,monitor=false){
+  const event=monitor?{type:'update',monitor:true}:{type:'update'}
   this.emitMap(this.traySubs,pane,event)
   this.emitMap(this.ompSubs,pane,event)
  }
@@ -2108,7 +2355,7 @@ export class Broker implements RuntimeHooks{
  }
  emitTray(pane:string){
   this.nativeAgentsFor(pane)
-  this.emitPaneUpdate(pane)
+  this.emitPaneUpdate(pane,true)
   this.notifyStatus()
  }
  notifyStatus(){

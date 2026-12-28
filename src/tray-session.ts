@@ -1,10 +1,20 @@
 import {setTimeout as sleep} from 'node:timers/promises'
 import {normalizePermissionMode,type CoordinatorBinding,type NativeAgent,type NormalizedPermissionMode,type PermissionMode,type TrayWorkerSnapshot} from './types'
+import type {Action,Snapshot} from './monitor-types'
 
 type Route={pane:string;windowKey:string;connection:string;provider?:string}
 type Endpoint={url:string;token:string}
 type TrayWake={id?:string;pane?:string;coordinatorId?:string;generation?:number;text?:string}
-type TrayMessage={type:string;workers?:TrayWorkerSnapshot[];binding?:CoordinatorBinding;workerId?:string;requestId?:string;wakes?:TrayWake[];wake?:TrayWake}
+type TrayMessage={type:string;workers?:TrayWorkerSnapshot[];binding?:CoordinatorBinding;workerId?:string;requestId?:string;wakes?:TrayWake[];wake?:TrayWake;monitor?:Snapshot|null|boolean}
+export type MonitorActionResult={ok:true;snapshot?:Snapshot;delivery?:string}|{ok:false;error:string;stale?:boolean}
+
+function monitorDelivery(snapshot:Snapshot|undefined,id?:string){
+ const direct=typeof snapshot?.delivery==='string'?snapshot.delivery.trim():''
+ if(direct==='queued'||direct==='injected'||direct==='interrupted'||direct==='unavailable')return direct
+ if(!snapshot||!id)return
+ const action=(snapshot.history??[]).find(item=>item?.id===id)?.action
+ return action==='queued'||action==='injected'||action==='interrupted'||action==='unavailable'?action:undefined
+}
 
 class TrayBindingError extends Error{}
 
@@ -29,6 +39,15 @@ export class TraySession{
  private listening?:Promise<void>
  private closing?:Promise<void>
  private ordered=Promise.resolve<Response|undefined>(undefined)
+ private monitor?:Snapshot
+ private monitorKey=''
+ private monitorBusy=false
+ private monitorQueued=false
+ private monitorGeneration=0
+ private monitorVersion=0
+ private monitorActionSeq=0
+ private monitorAppliedSeq=0
+ private monitorActions=new Map<string,Promise<MonitorActionResult>>()
 
  constructor(private route:Route,private broker:()=>Promise<Endpoint>,private cwd:()=>string,
   private reset:(transcript:boolean)=>void,private event:(message:TrayMessage)=>void,private onError:(error:unknown)=>void,
@@ -103,6 +122,7 @@ export class TraySession{
  private clear(transcript:boolean){
   this.cancelExpiry()
   this.hasTray=false
+  this.clearMonitorState()
   this.abortRequests()
   this.reset(transcript)
  }
@@ -114,10 +134,142 @@ export class TraySession{
   if(old&&(old.id!==binding.id||old.sessionId!==binding.sessionId||old.generation!==binding.generation||old.readOnly!==binding.readOnly)){
    if(old.sessionId&&old.sessionId!==binding.sessionId)this.nativeAgents=undefined
    this.clear(old.sessionId!==binding.sessionId||old.id!==binding.id)
-  }
+  }else if(old&&old.connection!==binding.connection)this.clearMonitorState()
   if(this.scope.signal.aborted)this.scope=new AbortController()
   if(binding.windowKey!==this.route.windowKey)this.route={...this.route,windowKey:binding.windowKey}
   this.binding=binding
+ }
+ private bindingCurrent(binding:CoordinatorBinding){
+  const current=this.binding
+  return !!current&&current.id===binding.id&&current.pane===binding.pane&&current.connection===binding.connection&&
+   current.sessionId===binding.sessionId&&current.generation===binding.generation
+ }
+ private clearMonitorState(emit=true){
+  const had=!!this.monitor||!!this.monitorKey
+  this.monitorGeneration++
+  this.monitorVersion++
+  this.monitor=undefined
+  this.monitorKey=''
+  this.monitorBusy=false
+  this.monitorQueued=false
+  this.monitorActions.clear()
+  if(had&&emit)this.event({type:'monitor',monitor:null})
+ }
+ private emitMonitor(snapshot?:Snapshot){
+  const key=snapshot?JSON.stringify(snapshot):''
+  if(key===this.monitorKey)return
+  this.monitorVersion++
+  this.monitorKey=key
+  this.monitor=snapshot
+  this.event({type:'monitor',monitor:snapshot??null})
+ }
+ private scheduleMonitorRefresh(endpoint:Endpoint,signal:AbortSignal){
+  if(!this.managed||!this.binding||this.closing||signal.aborted)return
+  void this.refreshMonitor(endpoint,signal)
+ }
+ private async refreshMonitor(endpoint:Endpoint,signal:AbortSignal){
+  const binding=this.binding
+  if(!this.managed||!binding||this.closing||signal.aborted)return
+  if(this.monitorBusy){this.monitorQueued=true;return}
+  const generation=this.monitorGeneration
+  const version=this.monitorVersion
+  const fresh=()=>!signal.aborted&&!this.closing&&generation===this.monitorGeneration&&version===this.monitorVersion&&this.bindingCurrent(binding)
+  this.monitorBusy=true
+  try{
+   const headers=this.headers(endpoint,binding)
+   const statusResponse=await fetch(endpoint.url+'/api/monitor/status',{headers,signal:AbortSignal.any([signal,AbortSignal.timeout(2000)])}).catch(()=>undefined)
+   if(!fresh())return
+   if(!statusResponse||!statusResponse.ok){
+    if(statusResponse&&[401,403,409].includes(statusResponse.status))this.clearMonitorState()
+    return
+   }
+   const status=await statusResponse.json().catch(()=>undefined) as {enabled?:boolean;mode?:string}|undefined
+   if(!fresh())return
+   if(status?.enabled!==true&&!status?.mode){this.emitMonitor(undefined);return}
+   const currentResponse=await fetch(endpoint.url+'/api/monitor/current',{headers,signal:AbortSignal.any([signal,AbortSignal.timeout(2000)])}).catch(()=>undefined)
+   if(!fresh())return
+   if(!currentResponse||!currentResponse.ok){
+    if(currentResponse&&[401,403,409].includes(currentResponse.status))this.clearMonitorState()
+    return
+   }
+   const snapshot=await currentResponse.json().catch(()=>undefined) as Snapshot|undefined
+   if(!fresh())return
+   if(!snapshot||snapshot.coordinatorId!==binding.id||snapshot.generation!==binding.generation)return
+   this.emitMonitor(snapshot)
+  }finally{
+   if(generation===this.monitorGeneration)this.monitorBusy=false
+   if(this.monitorQueued&&!signal.aborted&&!this.closing&&generation===this.monitorGeneration){
+    this.monitorQueued=false
+    this.scheduleMonitorRefresh(endpoint,signal)
+   }
+  }
+ }
+ monitorAction(action:'pause'|'resume'|'review'|'dismiss'|'send',input?:{id?:string;text?:string}){
+  const endpoint=this.endpoint,binding=this.binding,snapshot=this.monitor
+  if(!this.managed||!endpoint||!binding||!snapshot||binding.readOnly||this.closing||this.scope.signal.aborted)return false
+  if(snapshot.coordinatorId!==binding.id||snapshot.generation!==binding.generation)return false
+  if(!['pause','resume','review','dismiss','send'].includes(action))return false
+  const payload:Action={action,coordinatorId:binding.id,generation:binding.generation}
+  if(action==='review'&&/^paus/i.test(snapshot.state??''))return false
+  if(action==='dismiss'||action==='send'){
+    const id=typeof input?.id==='string'?input.id.trim():''
+    if(!id)return false
+    const decision=(snapshot.history??[]).find(item=>item?.id===id)
+    if(decision){
+     if(decision.action!=='pending'||decision.coordinatorId!==binding.id||decision.generation!==binding.generation)return false
+    }else if(action==='dismiss')return false
+    payload.id=id
+    if(action==='send'){
+     const text=typeof input?.text==='string'?input.text.trim():''
+     if(!text)return false
+     payload.text=text
+    }
+   }
+  const key=[action,binding.id,binding.generation,payload.id??''].join(':')
+  const pending=this.monitorActions.get(key)
+  if(pending)return pending
+  const signal=this.scope.signal
+  const seq=++this.monitorActionSeq
+  const operation=this.performMonitorAction(endpoint,binding,payload,signal,seq).finally(()=>{
+   if(this.monitorActions.get(key)===operation)this.monitorActions.delete(key)
+  })
+  this.monitorActions.set(key,operation)
+  return operation
+ }
+
+ private async performMonitorAction(endpoint:Endpoint,binding:CoordinatorBinding,payload:Action,signal:AbortSignal,seq:number):Promise<MonitorActionResult>{
+  const staleBinding=()=>this.closing||signal.aborted||!this.bindingCurrent(binding)
+  if(staleBinding())return {ok:false,error:'Monitor binding changed',stale:true}
+  const generation=this.monitorGeneration
+  const staleAll=()=>staleBinding()||generation!==this.monitorGeneration
+  try{
+   const headers=this.headers(endpoint,binding)
+   const result=await fetch(endpoint.url+'/api/monitor/action',{
+    method:'POST',headers:{...headers,'content-type':'application/json'},body:JSON.stringify(payload),
+    signal:AbortSignal.any([signal,AbortSignal.timeout(payload.action==='review'?130000:6000)]),
+   })
+   if(staleAll())return {ok:false,error:'Monitor binding changed',stale:true}
+   const data=await result.json().catch(()=>undefined) as (Snapshot&{error?:string})|undefined
+   if(staleAll())return {ok:false,error:'Monitor binding changed',stale:true}
+   if(!result.ok){
+    const error=typeof data?.error==='string'&&data.error.trim()?data.error.trim():`Monitor action failed (${result.status})`
+    if(result.status===409)return {ok:false,error,stale:true}
+    return {ok:false,error}
+   }
+   const snapshot=data
+   if(!snapshot||snapshot.coordinatorId!==binding.id||snapshot.generation!==binding.generation)
+    return {ok:false,error:'Monitor action returned an invalid snapshot'}
+   if(seq>this.monitorAppliedSeq){
+    this.monitorAppliedSeq=seq
+    this.emitMonitor(snapshot)
+    return {ok:true,snapshot,delivery:monitorDelivery(snapshot,payload.id)}
+   }
+   return {ok:true,delivery:monitorDelivery(snapshot,payload.id)}
+  }catch(error){
+   if(staleAll())return {ok:false,error:'Monitor binding changed',stale:true}
+   const message=error instanceof Error&&error.message?error.message:'network error'
+   return {ok:false,error:`Monitor action failed: ${message}`}
+  }
  }
 
  private matchesWake(wake:TrayWake|undefined,binding=this.binding){
@@ -257,6 +409,7 @@ export class TraySession{
           if(this.model)void this.syncModel().then(ok=>{if(!ok)stream.abort()})
          }
          if(message.type==='snapshot'||wasReadOnly&&!this.readOnly)void this.publishNativeAgents()
+         if(wasReadOnly&&!this.readOnly&&message.type==='update'&&message.monitor!==true)this.scheduleMonitorRefresh(endpoint,this.scope.signal)
         }else if(message.type==='snapshot'||message.type==='update'){
          if(!this.binding)throw new TrayBindingError('tray binding missing')
         }else if(message.workers)throw new TrayBindingError('tray binding missing')
@@ -276,8 +429,9 @@ export class TraySession{
         delay=250
        }
        this.event(message)
+       if(this.managed&&(message.type==='snapshot'||message.type==='update'&&message.monitor===true))this.scheduleMonitorRefresh(endpoint,this.scope.signal)
       }
-     }
+      }
     }finally{clearTimeout(timeout)}
    }catch(error){
     if(!signal.aborted){
@@ -304,6 +458,7 @@ export class TraySession{
   if(this.closing)return this.closing
   this.cancelExpiry()
   this.target.controller.abort()
+  this.clearMonitorState(false)
   this.abortRequests()
   return this.closing=this.detach(retire)
  }

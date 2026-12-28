@@ -2,6 +2,7 @@ import type {Broker} from './broker'
 import type {Coordinators} from './coordinators'
 import {questionMail,questionSuffix,type WakeRow} from './db'
 import {normalizePermissionMode,now,type CoordinatorBinding,type NormalizedPermissionMode,type WakeRecord} from './types'
+import {isMonitorWake} from './monitor-delivery'
 
 type Attachment=Parameters<Coordinators['attach']>[0]&{mode?:NormalizedPermissionMode;acpWakes?:boolean}
 type Actor={pane:string;connection:string;generation?:number}
@@ -324,8 +325,28 @@ export class SessionRouter{
  }
 
  private cancelPending(previous:CoordinatorBinding){
-  for(const wake of this.b.store.pendingWakesForCoordinator(previous.id))this.cancel(previous,wake.id)
+  for(const wake of this.b.store.pendingWakesForCoordinator(previous.id)){
+   if(isMonitorWake(wake))this.b.store.markWakeForCoordinator(previous.id,wake.id,'cancelled')
+   this.cancel(previous,wake.id)
+  }
   this.sent.delete(previous.generation)
+ }
+
+ cancelMonitorWakes(coordinatorId:string,decisionIds?:readonly string[]):number{
+  if(this.closed)return 0
+  const filter=decisionIds?new Set(decisionIds.map(id=>id.startsWith('monitor:')?id:`monitor:${id}`)):undefined
+  const pending=this.b.store.pendingWakesForCoordinator(coordinatorId).filter(wake=>isMonitorWake(wake)&&(!filter||filter.has(wake.id)))
+  if(!pending.length)return 0
+  const binding=this.b.coordinators.byId(coordinatorId)
+  let cancelled=0
+  for(const wake of pending){
+   if(!this.b.store.markWakeForCoordinator(coordinatorId,wake.id,'cancelled'))continue
+   cancelled++
+   if(binding?.connection)this.cancel(binding,wake.id)
+   for(const delivery of this.sent.values())delivery.ids.delete(wake.id)
+  }
+  if(cancelled)this.b.notifyStatus()
+  return cancelled
  }
 
  private changed(previous:CoordinatorBinding|undefined,next:CoordinatorBinding|undefined){
@@ -369,13 +390,20 @@ export class SessionRouter{
    store.cancelQuestionAndWakes(q)
    return false
   })
-  const pending=moved?moved.filter(wake=>store.pendingWake(wake.id)):store.pendingWakesForCoordinator(binding.id)
+  let dropped=false
+  const pending=(moved?moved.filter(wake=>store.pendingWake(wake.id)):store.pendingWakesForCoordinator(binding.id)).filter(wake=>{
+   if(!isMonitorWake(wake))return true
+   store.markWakeForCoordinator(binding.id,wake.id,'cancelled')
+   dropped=true
+   return false
+  })
   for(const wake of pending)this.deliver(binding,moved?{...wake,pane:binding.pane,windowKey:binding.windowKey,coordinatorId:binding.id}:wake)
   for(const q of questions){
    if(pending.some(wake=>wake.workerId===q.workerId&&questionMail(wake,q.id)))continue
    const choices=q.options?.length?' Options: '+q.options.join(', ')+'.':''
    this.b.queueWake(binding.pane,'wake_coordinator',`Worker ${q.workerId} asks: ${q.question.slice(0,500)}${choices}${questionSuffix(q.id)}`,q.workerId,{questionId:q.id,dispatchId:q.dispatchId})
   }
+  if(dropped)this.b.notifyStatus()
  }
 
  private note(binding:CoordinatorBinding,id:string){

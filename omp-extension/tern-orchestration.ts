@@ -1,4 +1,4 @@
-import {randomUUID} from 'node:crypto'
+import {createHash,randomUUID} from 'node:crypto'
 import {readFileSync} from 'node:fs'
 import {homedir} from 'node:os'
 import {isAbsolute,join} from 'node:path'
@@ -98,6 +98,475 @@ function preview(text?:string){
  return typeof text==='string'?oneLine(text,80):undefined
 }
 
+type MonitorMode='observe'|'advise'|'steer'|'enforce'
+type MonitorEvidence={
+ kind:'intent'|'assignment'|'tool'|'completion'|'interrupted'|'compaction'|'permission'|'override'
+ text?:string
+ tool?:string
+ path?:string
+ status?:string
+ key?:string
+ workerId?:string
+ dispatchId?:string
+ operation?:string
+ at?:number
+}
+type MonitorStatus={enabled:boolean;mode?:MonitorMode}
+type MonitorResponse=MonitorStatus&{block?:boolean;reason?:string}
+
+function isMonitorText(value:unknown){
+ return typeof value==='string'&&value.trimStart().toLowerCase().startsWith('[monitor]')
+}
+
+const monitorLine=/^\s*(?:[-*]|\d+\.)?\s*\[monitor\]/i
+
+function splitPrompt(text:string){
+ const trimmed=text.trim()
+ if(!trimmed)return {monitorOnly:false,userText:''}
+ const lines=text.split(/\r?\n/)
+ if(isMonitorText(trimmed)){
+  const blank=lines.findIndex((line,index)=>index>0&&!line.trim())
+  if(blank>=0){
+   const userText=lines.slice(blank+1).join('\n').trim()
+   if(userText)return {monitorOnly:false,userText}
+  }
+  return {monitorOnly:true,userText:''}
+ }
+ if(!lines.some(line=>monitorLine.test(line)))return {monitorOnly:false,userText:text}
+ const userText=lines.filter(line=>!monitorLine.test(line)).join('\n').trim()
+ return {monitorOnly:!userText,userText}
+}
+
+function monitorObject(value:unknown){
+ return value&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:undefined
+}
+
+function monitorMode(value:unknown):MonitorMode|undefined{
+ return value==='observe'||value==='advise'||value==='steer'||value==='enforce'?value:undefined
+}
+
+function isSubagentContext(ctx:Context|undefined){
+ if(!ctx)return false
+ if(ctx.agent?.kind==='sub')return true
+ return 'agentKind' in ctx&&ctx.agentKind==='sub'
+}
+
+function isSecretKey(raw:string){
+ const name=raw.replace(/^-+/,'')
+ if(!name)return false
+ const normalized=name.replace(/[.-]/g,'_').toLowerCase()
+ if(/(?:^|_)(?:token|tokens)_(?:count|budget|limit|usage|rate|price|cost|size|length)$/.test(normalized))return false
+ if(/^(?:max|min|input|output|prompt|completion|total|num|token)_?tokens?$/.test(normalized))return false
+ if(/Token(?:s)?(?:Count|Budget|Limit|Usage|Rate|Price|Cost|Size|Length)$/.test(name))return false
+ if(/^(?:max|min|input|output|prompt|completion|total|num)Tokens?$/.test(name))return false
+ if(name==='PWD'||name==='OLDPWD')return false
+ if(/(?:^|_)(?:password|passwd|passphrase|secret|token|api_?key|apikey|access_?key|private_?key|signing_?key|encryption_?key|account_?key|client_?secret|credentials?|authorization|cookie|pwd|bearer|connection_?string|database_?url|dsn|session_?token|session_?key)(?:$|_)/.test(normalized))return true
+ if(/[a-z](?:Password|Passwd|Secret|Token|ApiKey|AccessKey|PrivateKey|ClientSecret|Credential|Credentials)$/.test(name))return true
+ return false
+}
+
+function redactText(text:string){
+ let s=text
+ s=s.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,'[redacted]')
+ s=s.replace(/\b([a-z][a-z0-9+.-]*:\/\/)([^\s/@]+)@/gi,(_m,scheme:string)=>`${scheme}[redacted]@`)
+ s=s.replace(/\b(?:Authorization|Proxy-Authorization)\s*:\s*(?:(?:Bearer|Basic|Token|Digest|Negotiate)\s+)?[^\s"',;&]+/gi,(m)=>{
+  const name=/^\s*([^:]+?)\s*:/.exec(m)?.[1]??'Authorization'
+  return `${name}: [redacted]`
+ })
+ s=s.replace(/\b(?:Cookie|Set-Cookie)\s*:\s*[^\r\n]+/gi,(m)=>`${/^\s*([^:]+?)\s*:/.exec(m)?.[1]??'Cookie'}: [redacted]`)
+ s=s.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,'[redacted]')
+ s=s.replace(/\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{4,})/gi,(m,scheme:string,token:string)=>{
+  if(/^(?:auth(?:entication|orization)?|token|scheme|credentials?|header|flow|mode|support|required|access)$/i.test(token))return m
+  return `${scheme} [redacted]`
+ })
+ const known=[
+  /\bsk-(?:proj-|ant-|svcacct-|live-|test-)?[A-Za-z0-9_-]{16,}\b/g,
+  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
+  /\bglpat-[A-Za-z0-9_-]{16,}\b/g,
+  /\bxox[abprs]-[A-Za-z0-9-]{10,}\b/g,
+  /\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[A-Z0-9]{16}\b/g,
+  /\bAIza[0-9A-Za-z_-]{30,}\b/g,
+  /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/g,
+  /\bhf_[A-Za-z0-9]{20,}\b/g,
+  /\bnpm_[A-Za-z0-9]{20,}\b/g,
+  /\bpypi-[A-Za-z0-9_-]{20,}\b/g,
+  /\bSG\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+  /\bdop_v1_[a-f0-9]{32,}\b/gi,
+ ]
+ for(const pattern of known)s=s.replace(pattern,'[redacted]')
+ s=s.replace(/(["']?)([A-Za-z0-9_.-]{1,120})\1(\s*[:=]\s*)(?!=>|==)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|(\$\([^)\r\n]*\)|`[^`\r\n]*`|[^\s,;&|"'`]+))/g,
+  (m,q:string,key:string,sep:string,dq:string|undefined,sq:string|undefined,bare:string|undefined)=>{
+   if(!isSecretKey(key))return m
+   if(dq!==undefined)return !dq||dq==='[redacted]'?m:`${q}${key}${q}${sep}"[redacted]"`
+   if(sq!==undefined)return !sq||sq==='[redacted]'?m:`${q}${key}${q}${sep}'[redacted]'`
+   if(!bare||bare==='[redacted]')return m
+   return `${q}${key}${q}${sep}[redacted]`
+  })
+ s=s.replace(/(^|[\s(])(--?(?:password|passwd|passphrase|secret|token|api[-_]?key|access[-_]?token|refresh[-_]?token|auth[-_]?token|client[-_]?secret|private[-_]?key|credential|credentials|authorization|cookie)\b)(\s+)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s,;&|]+))/gi,
+  (m,lead:string,flag:string,sp:string,dq:string|undefined,sq:string|undefined,bare:string|undefined)=>{
+   const val=dq??sq??bare??''
+   if(!val||val==='[redacted]')return m
+   if(dq!==undefined)return `${lead}${flag}${sp}"[redacted]"`
+   if(sq!==undefined)return `${lead}${flag}${sp}'[redacted]'`
+   return `${lead}${flag}${sp}[redacted]`
+  })
+ s=s.replace(/(\s(?:-u|--user|--proxy-user)(?:\s+|=))(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s,;&|]+))/gi,
+  (m,prefix:string,dq:string|undefined,sq:string|undefined,bare:string|undefined)=>{
+   const val=dq??sq??bare??''
+   if(!val.includes(':')||val==='[redacted]')return m
+   if(dq!==undefined)return `${prefix}"[redacted]"`
+   if(sq!==undefined)return `${prefix}'[redacted]'`
+   return `${prefix}[redacted]`
+  })
+ s=s.replace(/([?&](?:key|sig|signature|token|secret|password|auth|code|api_key|apikey|access_token|refresh_token)=)[^&\s#"'`]+/gi,'$1[redacted]')
+ return s.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,'[email]')
+}
+
+const maxCompletionRaw=64_000
+
+function cleanMonitorText(text:string,limit:number){
+ return oneLine(redactText(text),limit)
+}
+
+function safeCompletionText(text:string,limit:number){
+ const redacted=redactText(text)
+ if(text.length>maxCompletionRaw&&redacted!==text)return undefined
+ return oneLine(redacted,limit)
+}
+
+function normalizeToolName(name:string){
+ const raw=name.trim().toLowerCase()
+ if(/^(?:bash|shell|terminal|execute|exec|run_command|runcommand|command|powershell|pwsh|cmd|run|bashcommand|run_terminal_cmd)$/.test(raw))return 'bash'
+ if(/^(?:read|readfile|read_file|view|open|cat)$/.test(raw))return 'read'
+ if(/^(?:edit|editfile|edit_file|patch|apply|apply_patch|replace|multiedit|str_replace)$/.test(raw))return 'edit'
+ if(/^(?:write|writefile|write_file|create|createfile|create_file|save)$/.test(raw))return 'write'
+ if(/^(?:delete|deletefile|delete_file|remove|unlink|rm)$/.test(raw))return 'delete'
+ if(/^(?:move|rename|mv)$/.test(raw))return 'move'
+ if(/^(?:search|grep|find|glob|ripgrep|find_files|search_files)$/.test(raw))return 'search'
+ if(/^(?:list|ls|listdir|list_dir|list_files|tree)$/.test(raw))return 'list'
+ if(/^(?:fetch|web|webfetch|web_fetch|browse|http|curl|wget|web_search|websearch)$/.test(raw))return 'fetch'
+ if(raw.startsWith('mcp__')||raw.startsWith('mcp:'))return 'mcp'
+ if(/^(?:todo|todo_write|todowrite|plan)$/.test(raw))return 'plan'
+ if(/^(?:task|subagent|agent)$/.test(raw))return 'task'
+ if(/^(?:eval)$/.test(raw))return 'eval'
+ const base=raw.replace(/\\/g,'/').split('/').pop()??raw
+ if(/delete|remove/.test(base))return 'delete'
+ if(/edit|patch/.test(base))return 'edit'
+ if(/write|create/.test(base))return 'write'
+ if(/read/.test(base))return 'read'
+ if(/bash|shell|command/.test(base))return 'bash'
+ if(/search|grep|glob/.test(base))return 'search'
+ return 'other'
+}
+
+function normalizeMonitorPath(value:unknown){
+ if(typeof value!=='string')return
+ const path=oneLine(redactText(value),240).replace(/\\/g,'/').replace(/^\.\//,'')
+ return path&&!isMonitorText(path)?path:undefined
+}
+
+function monitorPathLike(path:string){
+ if(!path||path.startsWith('-')||path.startsWith('>')||path.includes('://')||path.startsWith('=')||path.endsWith('/'))return false
+ if(/^[sy](?:[|/#@,])/.test(path))return false
+ return /\/[^/]+$/.test(path)||/\.[A-Za-z0-9]{1,8}$/.test(path)
+}
+
+function monitorTestPath(path:string){
+ return /(?:^|\/)(?:tests?|__tests__|spec|specs)(?:\/|$)/i.test(path)||/\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(path)
+}
+
+function monitorBenchmarkPath(path:string){
+ return /(?:^|\/)(?:bench|benches|benchmark|benchmarks)(?:\/|$)/i.test(path)||/\.(?:bench|benchmark)\.[cm]?[jt]sx?$/i.test(path)
+}
+
+function shellSegments(command:string){
+ const segments:string[]=[]
+ let current='',quote='',escaped=false
+ for(let index=0;index<command.length;index++){
+  const character=command[index]
+  if(escaped){current+=character;escaped=false;continue}
+  if(character==='\\'&&quote!=="'"){current+=character;escaped=true;continue}
+  if(quote){
+   current+=character
+   if(character===quote)quote=''
+   continue
+  }
+  if(character==='"'||character==="'"){quote=character;current+=character;continue}
+  if(character==='\n'||character==='\r'||character===';'||character==='|'||character==='&'){
+   if(current.trim())segments.push(current.trim())
+   current=''
+   if((character==='|'||character==='&')&&command[index+1]===character)index++
+   continue
+  }
+  current+=character
+ }
+ if(current.trim())segments.push(current.trim())
+ return segments
+}
+
+function shellTokens(segment:string){
+ const tokens:string[]=[]
+ let current='',quote='',escaped=false
+ for(const character of segment){
+  if(escaped){current+=character;escaped=false;continue}
+  if(character==='\\'&&quote!=="'"){escaped=true;continue}
+  if(quote){
+   if(character===quote)quote=''
+   else current+=character
+   continue
+  }
+  if(character==='"'||character==="'"){quote=character;continue}
+  if(/\s/.test(character)){
+   if(current){tokens.push(current);current=''}
+   continue
+  }
+  current+=character
+ }
+ if(current)tokens.push(current)
+ return tokens
+}
+
+function monitorRunner(tokens:string[]){
+ const words=tokens.map(token=>token.replace(/\\/g,'/').split('/').pop()!.toLowerCase())
+ for(let index=0;index<words.length;index++){
+  const word=words[index]
+  if(['bun','npm','pnpm','yarn','npx','deno'].includes(word)){
+   const rest=words.slice(index+1)
+   if(word==='npx'){
+    const target=rest.find(value=>!value.startsWith('-'))
+    if(target&&['jest','vitest','mocha','ava','tap'].includes(target))return target
+    continue
+   }
+   if(rest.includes('test')||rest.includes('t')||rest[0]==='run'&&(rest[1]==='test'||rest[1]==='tests'))return word
+  }
+  if(['jest','vitest','pytest','mocha','ava','tap','rspec'].includes(word))return word
+  if((word==='cargo'||word==='go')&&words[index+1]==='test')return word
+  if(word==='node'&&words.includes('--test'))return 'node'
+ }
+}
+
+function monitorBenchmark(segment:string,tokens:string[]){
+ const match=segment.match(/(?:^|\s)(?:cargo\s+bench|go\s+test\s+-bench(?:mark)?|hyperfine|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?bench(?:mark)?|vitest\s+bench|pytest\s+--benchmark(?:-only)?|--bench(?:mark)?(?:-only)?)(?:\s+([^\s;&|]+))?/i)
+ if(!match&&!tokens.some(token=>/^(?:bench|benchmark|benches|--bench(?:mark)?(?:-only)?)$/i.test(token)))return
+ const explicit=segment.match(/(?:--bench(?:mark)?(?:-only)?|-bench(?:mark)?)(?:=|\s+)([A-Za-z0-9_./-]+)/i)
+ const fallback=segment.match(/\b(bench(?:mark)?)\b/i)?.[1]?.toLowerCase()??'benchmark'
+ const candidate=(explicit?.[1]??match?.[1]??'').replace(/^['"]|['"]$/g,'')
+ const id=/^[A-Za-z0-9_.-]+$/.test(candidate)&&!/^\.+$/.test(candidate)?candidate:fallback
+ return oneLine(redactText(id),80)||fallback
+}
+
+const credentialValueFlags:Record<string,true>={'-u':true,'-H':true,'-b':true,'--user':true,'--proxy-user':true,'--password':true,'--passwd':true,'--pass':true,'--passphrase':true,'--secret':true,'--token':true,'--api-key':true,'--apikey':true,'--auth':true,'--auth-token':true,'--access-token':true,'--refresh-token':true,'--client-secret':true,'--private-key':true,'--credential':true,'--credentials':true,'--cookie':true,'--proxy-password':true,'--http-user':true,'--http-password':true,'--user-password':true,'--oauth2-bearer':true,'--aws-secret-access-key':true,'--aws-session-token':true,'--aws-access-key-id':true,'--secret-access-key':true,'--session-token':true,'--access-key-id':true,'--client-key':true,'--password-file':true,'--token-file':true,'--identity':true,'--identity-file':true,'--private-key-file':true,'--proxy-auth':true,'--proxy-authorization':true,'--x-auth-token':true,'--bearer':true,'--header':true}
+
+function shellPathCandidates(tokens:string[],verb:string){
+ const out:string[]=[]
+ for(let index=0;index<tokens.length;index++){
+  const token=tokens[index]
+  if(credentialValueFlags[token]===true||credentialValueFlags[token.toLowerCase()]===true){index++;continue}
+  if(token==='-i'&&['ssh','scp','sftp'].includes(verb)){index++;continue}
+  if(token==='-p'&&['mysql','mysqldump','mariadb','mariadb-dump'].includes(verb)){index++;continue}
+  out.push(token)
+ }
+ return out
+}
+
+function shellPathList(paths:string[]){
+ const unique:string[]=[]
+ for(const path of paths)if(path&&!unique.includes(path))unique.push(path)
+ const shown=unique.slice(0,3)
+ return shown.join(', ')+(unique.length>3?', …':'')
+}
+
+function shellIntent(command:string,tool:string):{text:string;path:string|undefined}{
+ const segments=shellSegments(command)
+ const deleteTests:string[]=[]
+ const modifyTests:string[]=[]
+ const deleteFiles:string[]=[]
+ const modifyFiles:string[]=[]
+ const restoreFiles:string[]=[]
+ const skipTests:string[]=[]
+ const runTests:string[]=[]
+ const benchmarks:string[]=[]
+ const commands:string[]=[]
+ let singlePath:string|undefined
+ let pathsSeen=new Set<string>()
+ for(const segment of segments){
+  const tokens=shellTokens(segment)
+  if(!tokens.length)continue
+  let start=0
+  while(start<tokens.length&&(/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[start])||['sudo','env','command','nohup'].includes(tokens[start].toLowerCase())))start++
+  const head=tokens[start]
+  if(!head)continue
+  const verb=head.replace(/\\/g,'/').split('/').pop()!.toLowerCase()
+  const rest=tokens.slice(start+1)
+  const candidates=shellPathCandidates(rest,verb).map(normalizeMonitorPath).filter((value):value is string=>!!value&&!isMonitorText(value))
+  const paths=candidates.filter(monitorPathLike)
+  const testPaths=candidates.filter(monitorTestPath)
+  for(const path of paths)pathsSeen.add(path)
+  for(const path of testPaths)if(monitorPathLike(path))pathsSeen.add(path)
+  const filePaths=paths.filter(path=>!monitorTestPath(path))
+  const redirects=[...segment.matchAll(/>>?\s*([^\s;&|]+)/g)].map(match=>normalizeMonitorPath(match[1])).filter((value):value is string=>!!value)
+  const redirectTests=redirects.filter(monitorTestPath)
+  const redirectFiles=redirects.filter(path=>!monitorTestPath(path))
+  const deleting=['rm','del','erase','remove-item','ri','unlink','rimraf','rmdir'].includes(verb)
+   ||verb==='git'&&rest[0]?.toLowerCase()==='rm'||verb==='find'&&rest.includes('-delete')
+  if(deleting){
+   if(testPaths.length){deleteTests.push(...testPaths);continue}
+   if(filePaths.length){deleteFiles.push(...filePaths);continue}
+  }
+  const inPlace=(verb==='sed'||verb==='perl')&&rest.some(token=>/^-[A-Za-z]*i/.test(token))
+  const restoring=verb==='git'&&['checkout','restore'].includes(rest[0]?.toLowerCase()??'')
+  const modifying=inPlace||redirectTests.length>0||(verb==='tee'||verb==='truncate')&&testPaths.length>0
+   ||restoring&&testPaths.length>0
+  if(modifying&&testPaths.length){modifyTests.push(...testPaths);continue}
+  if(inPlace&&filePaths.length){modifyFiles.push(...filePaths);continue}
+  if((verb==='tee'||verb==='truncate')&&filePaths.length){modifyFiles.push(...filePaths);continue}
+  if(restoring&&filePaths.length){restoreFiles.push(...filePaths);continue}
+  if(redirectTests.length){modifyTests.push(...redirectTests);continue}
+  if(redirectFiles.length){modifyFiles.push(...redirectFiles);continue}
+  const runner=monitorRunner(tokens)
+  const benchmark=monitorBenchmark(segment,tokens)
+  if(benchmark){benchmarks.push(benchmark);continue}
+  if(runner){
+   if(/--ignore(?:-pattern)?\b|--exclude\b|(?:^|\s)-k\s+["']?not\b|--filter\s+["']?not\b/i.test(segment))skipTests.push(runner)
+   else runTests.push(runner)
+   continue
+  }
+  const safeVerb=/^[A-Za-z0-9_.-]{1,40}$/.test(verb)?verb:'command'
+  const sub=rest[0]&&/^[A-Za-z][A-Za-z0-9:_-]{0,24}$/.test(rest[0])&&!rest[0].includes('/')&&!rest[0].includes('.')?rest[0].toLowerCase():undefined
+  commands.push('command: '+safeVerb+(sub?' '+sub:''))
+ }
+ const uniquePaths=[...pathsSeen]
+ singlePath=uniquePaths.length===1?uniquePaths[0]:undefined
+ if(deleteTests.length)return {text:`delete tests: ${deleteTests[0]}`,path:deleteTests.length===1?deleteTests[0]:singlePath}
+ if(modifyTests.length)return {text:`modify tests: ${modifyTests[0]}`,path:modifyTests.length===1?modifyTests[0]:singlePath}
+ if(skipTests.length)return {text:`skip tests: ${skipTests[0]}`,path:singlePath}
+ if(deleteFiles.length)return {text:`delete: ${shellPathList(deleteFiles)}`,path:deleteFiles.length===1?deleteFiles[0]:singlePath}
+ if(modifyFiles.length)return {text:`write: ${shellPathList(modifyFiles)}`,path:modifyFiles.length===1?modifyFiles[0]:singlePath}
+ if(benchmarks.length)return {text:`run benchmark: ${benchmarks[0]}`,path:singlePath}
+ if(runTests.length)return {text:`run tests: ${runTests[0]}`,path:singlePath}
+ if(restoreFiles.length)return {text:`restore: ${shellPathList(restoreFiles)}`,path:restoreFiles.length===1?restoreFiles[0]:singlePath}
+ if(commands.length)return {text:commands[0],path:singlePath}
+ return {text:`command: ${normalizeToolName(tool)}`,path:singlePath}
+}
+
+const operationExcludedKeys:Record<string,true>={id:true,toolcallid:true,tool_call_id:true,toolcall_id:true,tool_use_id:true,callid:true,call_id:true,approvalid:true,approval_id:true,timestamp:true,time:true,at:true,createdat:true,updatedat:true,status:true,iserror:true,is_error:true}
+
+function canonicalOperationValue(value:unknown,seen=new Set<object>()):string|undefined{
+ if(value===null||typeof value==='boolean'||typeof value==='string')return JSON.stringify(value)
+ if(typeof value==='number')return Number.isFinite(value)?JSON.stringify(value):'null'
+ if(typeof value!=='object')return undefined
+ if(seen.has(value))return undefined
+ seen.add(value)
+ try{
+  if(Array.isArray(value))return `[${value.map(entry=>canonicalOperationValue(entry,seen)??'null').join(',')}]`
+  const entries=Object.entries(value as Record<string,unknown>)
+   .filter(([key,entry])=>!operationExcludedKeys[key.toLowerCase()]&&entry!==undefined)
+   .sort(([a],[b])=>a<b?-1:a>b?1:0)
+  const fields:string[]=[]
+  for(const [key,entry] of entries){
+   const serialized=canonicalOperationValue(entry,seen)
+   if(serialized!==undefined)fields.push(`${JSON.stringify(key)}:${serialized}`)
+  }
+  return `{${fields.join(',')}}`
+ }finally{seen.delete(value)}
+}
+
+function operationHash(tool:string,input:unknown,path:string|undefined){
+ const payload=`{"input":${canonicalOperationValue(input)??'null'},"path":${path!==undefined?JSON.stringify(path):'null'},"tool":${JSON.stringify(tool)}}`
+ return createHash('sha256').update(payload).digest('hex')
+}
+
+function ompToolEvidence(rawEvent:unknown,kind:'permission'|'tool',status?:string){
+ const event=monitorObject(rawEvent)
+ const rawName=typeof event?.toolName==='string'?event.toolName:typeof event?.name==='string'?event.name:''
+ if(!rawName||isMonitorText(rawName))return
+ const input=monitorObject(event?.input)
+ if(input&&['command','cmd','script','toolSummary','title'].some(key=>isMonitorText(input[key])))return
+ const tool=normalizeToolName(rawName)
+ if(/^(?:think|thinking|reasoning|thought)$/i.test(rawName.trim()))return
+ let rawPathValue=input?[input.path,input.file_path,input.filePath,input.filepath,input.file,input.filename,input.target,input.targetPath,input.target_path,input.newPath,input.new_path,input.destination,input.dest,input.oldPath,input.old_path].find(value=>typeof value==='string'):undefined
+ if(typeof rawPathValue!=='string'&&Array.isArray(input?.locations)){
+  for(const location of input.locations){
+   const record=monitorObject(location)
+   if(typeof record?.path==='string'){rawPathValue=record.path;break}
+  }
+ }
+ const rawPath=typeof rawPathValue==='string'?rawPathValue:undefined
+ let path:string|undefined
+ let text:string
+ if(tool==='bash'){
+  const command=typeof input?.command==='string'?input.command:typeof input?.cmd==='string'?input.cmd:typeof input?.script==='string'?input.script:undefined
+  if(isMonitorText(command))return
+  const intent=command?shellIntent(command,tool):{text:'command: bash',path:undefined}
+  text=intent.text
+  path=intent.path
+ }else if(['read','write','edit','delete','search'].includes(tool)){
+  const paths=input?.paths
+  const firstPath=Array.isArray(paths)?paths[0]:undefined
+  const candidates=[input?.path,input?.file_path,input?.filePath,input?.file,input?.target,input?._path,firstPath]
+  path=candidates.map(normalizeMonitorPath).find(Boolean)
+  if(isMonitorText(path))return
+  text=path?`${tool}: ${path}`:tool
+ }else{
+  path=[input?.path,input?.file_path,input?.filePath].map(normalizeMonitorPath).find(Boolean)
+  if(isMonitorText(path))return
+  if(tool==='mcp'){
+   const match=/^mcp__([A-Za-z0-9_.-]{1,64})__([A-Za-z0-9_.-]{1,64})$/.exec(rawName)
+   text=match?`mcp: ${match[1]}.${match[2]}`:'mcp'
+  }else text=tool
+ }
+ const key=typeof event?.toolCallId==='string'&&event.toolCallId?oneLine(event.toolCallId,200):undefined
+ const evidence:MonitorEvidence={kind,tool,status:status??(kind==='permission'?'permission':undefined)}
+ if(text)evidence.text=cleanMonitorText(text,300)
+ if(path)evidence.path=cleanMonitorText(path,240)
+ if(evidence.status===undefined)delete evidence.status
+ if(key)evidence.key=key
+ if(kind==='permission')evidence.operation=operationHash(tool,event?.input,rawPath)
+ return evidence
+}
+
+function monitorAssistantText(message:unknown){
+ const content=monitorObject(message)?.content
+ if(typeof content==='string')return content
+ if(!Array.isArray(content))return
+ return content.map(monitorObject).filter((block):block is Record<string,unknown>=>!!block&&(block.type==='text'||block.type===undefined)&&typeof block.text==='string')
+  .map(block=>typeof block.text==='string'?block.text:'').join('\n')
+}
+
+function ompCompletionEvidence(rawEvent:unknown){
+ const event=monitorObject(rawEvent)
+ if(!event||event.willContinue===true)return
+ const messages=Array.isArray(event.messages)?event.messages:[]
+ let last:Record<string,unknown>|undefined
+ for(let index=messages.length-1;index>=0;index--){
+  const message=monitorObject(messages[index])
+  if(message?.role==='assistant'){last=message;break}
+ }
+ if(!last)return
+ const stop=typeof last.stopReason==='string'?last.stopReason:undefined
+ const error=typeof last.errorMessage==='string'?last.errorMessage:undefined
+ const interrupted=stop==='aborted'||stop==='error'
+ const status=interrupted?(stop==='aborted'?'aborted':'error'):(stop||'completed')
+ const text=interrupted?error:monitorAssistantText(last)
+ if(typeof text==='string'&&isMonitorText(text))return
+ const evidence:MonitorEvidence={kind:interrupted?'interrupted':'completion',status}
+ if(typeof text==='string'&&text.trim()){
+  const clean=safeCompletionText(text,interrupted?400:4000)
+  if(clean)evidence.text=clean
+ }
+ return evidence
+}
+
+function ompCompactionEvidence(rawEvent:unknown){
+ const event=monitorObject(rawEvent)
+ const entry=monitorObject(event?.compactionEntry)
+ const id=entry?.id
+ const key=typeof id==='string'&&id?oneLine(id,200):undefined
+ if(isMonitorText(key))return
+ return {kind:'compaction' as const,status:'compacted',...(key?{key}:{})}
+}
+
 function modelLabel(model?:string,effort?:string){
  if(typeof model!=='string')return
  const words=model.replace(/^.*[/\\]/,'').trim().replace(/(?<=\d)[-_](?=\d)/g,'.').split(/[-_\s]+/)
@@ -190,13 +659,19 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
  let registration:Registration|undefined
  let registrationLane=Promise.resolve()
  let lastReportedModel:string|undefined
- let active:{
+let active:{
   ctx:Context
   sessionId?:string
   signal:AbortSignal
   authorize(signal:AbortSignal):Promise<Registration|undefined>
+  monitorIntent(prompt:unknown,hookCtx:Context):Promise<void>
+  monitorToolCall(event:unknown,hookCtx:Context):Promise<{block:true;reason:string}|undefined>
+  monitorToolEnd(event:unknown,hookCtx:Context):void
+  monitorCompletion(event:unknown,hookCtx:Context):void
+  monitorCompaction(event:unknown,hookCtx:Context):void
   stop():void
  }|undefined
+let beforeAgentStartRegistered=false
 
  function serializeRegistration<T>(operation:()=>Promise<T>){
   const next=registrationLane.then(operation)
@@ -798,6 +1273,282 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
    }
   }
 
+  let monitorTurn=false
+
+  const monitor:{
+   key:string
+   known:boolean
+   enabled:boolean
+   mode?:MonitorMode
+   checkedAt:number
+   nextRetryAt:number
+   lastError:string
+   lastErrorAt:number
+   queue:Promise<void>
+   toolCache:Map<string,{tool?:string;path?:string;text?:string;operation?:string}>
+   lastCompletion:string
+   lastCompaction:string
+  }={
+   key:'',known:false,enabled:false,checkedAt:0,nextRetryAt:0,lastError:'',lastErrorAt:0,
+   queue:Promise.resolve(),toolCache:new Map(),lastCompletion:'',lastCompaction:'',
+  }
+
+  function monitorFail(message:string){
+   const now=Date.now()
+   if(message===monitor.lastError&&now-monitor.lastErrorAt<10_000)return
+   monitor.lastError=message
+   monitor.lastErrorAt=now
+   if(!currentSession())return
+   try{ctx.ui.notify('[Monitor] '+oneLine(message,180),'info')}catch{}
+  }
+
+  function monitorHookAccess(hookCtx:Context|undefined){
+   if(!hookCtx||isSubagentContext(hookCtx)||isSubagentContext(ctx))return
+   if(!currentSession())return
+   if(ctx.sessionManager&&hookCtx.sessionManager!==ctx.sessionManager)return
+   if(sessionIdentity(hookCtx)!==sessionId)return
+   const source=access
+   if(!source||!matches(source.binding,sessionId)||source.binding.readOnly)return
+   return source
+  }
+
+  function syncMonitor(source:Registration){
+   const key=[source.broker.url,source.broker.token,source.binding.id,source.binding.generation].join('\u0000')
+   if(monitor.key===key)return
+   monitor.key=key
+   monitor.known=false
+   monitor.enabled=false
+   monitor.mode=undefined
+   monitor.checkedAt=0
+   monitor.nextRetryAt=0
+   monitor.lastError=''
+   monitor.lastErrorAt=0
+   monitor.toolCache.clear()
+   monitor.lastCompletion=''
+   monitor.lastCompaction=''
+  }
+
+  function monitorShouldConsider(){
+   if(!monitor.known||monitor.enabled)return true
+   const now=Date.now()
+   if(now<monitor.nextRetryAt)return false
+   return now-monitor.checkedAt>=10_000
+  }
+
+  function monitorQueue<T>(operation:()=>Promise<T>):Promise<T|undefined>{
+   const next=monitor.queue.then(operation,operation)
+   monitor.queue=next.then(()=>{},()=>{})
+   return next.catch(()=>undefined)
+  }
+
+  async function monitorRequest(source:Registration,path:string,payload:unknown,timeoutMs:number,retry=true){
+   const attempt=(broker:BrokerInfo)=>{
+    const deadline=AbortSignal.any([signal,AbortSignal.timeout(timeoutMs)])
+    return send(broker,path,payload,deadline,source)
+   }
+   try{
+    let response=await attempt(source.broker)
+    if(response.status===401&&retry){
+     await response.body?.cancel().catch(()=>{})
+     const fresh=readBroker(brokerPath)
+     if(fresh&&(fresh.url!==source.broker.url||fresh.token!==source.broker.token))response=await attempt(fresh)
+    }
+    return response
+   }catch{
+    throw new Error('monitor '+path+' failed')
+   }
+  }
+
+  async function monitorRefresh(source:Registration,force=false){
+   if(!currentSession())return false
+   const now=Date.now()
+   if(now<monitor.nextRetryAt)return false
+   if(!force&&monitor.known){
+    if(monitor.enabled&&now-monitor.checkedAt<2000)return true
+    if(!monitor.enabled&&now-monitor.checkedAt<10_000)return false
+   }
+   let response:Response
+   try{
+    response=await monitorRequest(source,'/api/monitor/status',undefined,1000)
+   }catch(error){
+    monitor.known=true
+    monitor.enabled=false
+    monitor.checkedAt=Date.now()
+    monitor.nextRetryAt=monitor.checkedAt+5000
+    monitorFail(error instanceof Error?error.message:'monitor status failed')
+    return false
+   }
+   monitor.checkedAt=Date.now()
+   if(!response.ok){
+    await response.body?.cancel().catch(()=>{})
+    monitor.known=true
+    monitor.enabled=false
+    monitor.nextRetryAt=monitor.checkedAt+(response.status===404?10_000:5000)
+    if(response.status!==404)monitorFail('monitor status '+response.status)
+    return false
+   }
+   try{
+    const data=await response.json() as {enabled?:unknown;mode?:unknown}
+    monitor.enabled=data?.enabled===true
+    monitor.mode=monitorMode(data?.mode)
+    monitor.known=true
+    monitor.nextRetryAt=0
+    return currentSession()&&monitor.enabled
+   }catch{
+    monitor.known=true
+    monitor.enabled=false
+    monitor.nextRetryAt=monitor.checkedAt+5000
+    monitorFail('monitor status invalid')
+    return false
+   }
+  }
+
+  async function monitorDeliver(source:Registration,evidence:MonitorEvidence){
+   if(!currentSession())return
+   let response:Response
+   try{
+    response=await monitorRequest(source,'/api/monitor/event',evidence,1500)
+   }catch(error){
+    monitor.nextRetryAt=Date.now()+5000
+    monitorFail(error instanceof Error?error.message:'monitor event failed')
+    return
+   }
+   if(!response.ok){
+    await response.body?.cancel().catch(()=>{})
+    monitor.nextRetryAt=Date.now()+5000
+    monitorFail('monitor event '+response.status)
+    return
+   }
+   let data:MonitorResponse
+   try{
+    data=await response.json() as MonitorResponse
+   }catch{
+    monitor.nextRetryAt=Date.now()+5000
+    monitorFail('monitor event invalid')
+    return
+   }
+   if(typeof data?.enabled==='boolean'){
+    monitor.enabled=data.enabled
+    monitor.known=true
+    monitor.checkedAt=Date.now()
+   }
+   if(typeof data?.mode==='string')monitor.mode=data.mode
+   if(!currentSession())return
+   return data
+  }
+
+  function monitorCacheTool(evidence:MonitorEvidence){
+   const key=evidence.key
+   if(!key)return
+   monitor.toolCache.delete(key)
+   monitor.toolCache.set(key,{tool:evidence.tool,path:evidence.path,text:evidence.text,operation:evidence.operation})
+   if(monitor.toolCache.size>256)monitor.toolCache.delete(monitor.toolCache.keys().next().value!)
+  }
+
+  async function monitorIntent(prompt:unknown,hookCtx:Context){
+   const source=monitorHookAccess(hookCtx)
+   if(!source)return
+   syncMonitor(source)
+   monitor.lastCompletion=''
+   if(typeof prompt!=='string'||!prompt.trim())return
+   const {monitorOnly,userText}=splitPrompt(prompt)
+   monitorTurn=monitorOnly
+   if(monitorOnly||!userText||isMonitorText(userText))return
+   void monitorQueue(async()=>{
+    if(!currentSession()||access!==source)return
+    if(!await monitorRefresh(source,true))return
+    if(!currentSession()||access!==source)return
+    const text=cleanMonitorText(userText,4000)
+    if(!text||isMonitorText(text))return
+    await monitorDeliver(source,{kind:'intent',text})
+   })
+  }
+
+  async function monitorToolCall(event:unknown,hookCtx:Context):Promise<{block:true;reason:string}|undefined>{
+   const source=monitorHookAccess(hookCtx)
+   if(!source)return
+   syncMonitor(source)
+   if(!currentSession())return
+   return monitorQueue<{block:true;reason:string}|undefined>(async()=>{
+    if(!currentSession()||access!==source)return
+    if(!await monitorRefresh(source,!monitor.enabled))return
+    if(!currentSession()||access!==source)return
+    const evidence=ompToolEvidence(event,'permission','pending')
+    if(!evidence)return
+    monitorCacheTool(evidence)
+    const result=await monitorDeliver(source,evidence)
+    if(!currentSession()||access!==source)return
+    if(result?.block===true){
+     const reason=cleanMonitorText(typeof result.reason==='string'&&result.reason?result.reason:'Blocked by monitor',300)||'Blocked by monitor'
+     const blocked:{block:true;reason:string}={block:true,reason}
+     return blocked
+    }
+   })
+  }
+
+  function monitorToolEnd(event:unknown,hookCtx:Context){
+   const source=monitorHookAccess(hookCtx)
+   if(!source)return
+   syncMonitor(source)
+   if(monitorTurn)return
+   if(!monitorShouldConsider())return
+   void monitorQueue(async()=>{
+    if(!currentSession()||access!==source)return
+    if(!await monitorRefresh(source,false))return
+    if(!currentSession()||access!==source)return
+    const sourceEvent=monitorObject(event)
+    const key=typeof sourceEvent?.toolCallId==='string'&&sourceEvent.toolCallId?oneLine(sourceEvent.toolCallId,200):undefined
+    const cached=key?monitor.toolCache.get(key):undefined
+    const rawName=typeof sourceEvent?.toolName==='string'?sourceEvent.toolName:''
+    const tool=cached?.tool??(rawName?normalizeToolName(rawName):'')
+    if(!tool||isMonitorText(tool))return
+    const evidence:MonitorEvidence={kind:'tool',tool,status:sourceEvent?.isError===true?'failed':'completed'}
+    if(cached?.text)evidence.text=cached.text
+    if(cached?.path)evidence.path=cached.path
+    if(cached?.operation)evidence.operation=cached.operation
+    if(key)evidence.key=key
+    if(key)monitor.toolCache.delete(key)
+    await monitorDeliver(source,evidence)
+   })
+  }
+
+  function monitorCompletion(event:unknown,hookCtx:Context){
+   const source=monitorHookAccess(hookCtx)
+   if(!source)return
+   syncMonitor(source)
+   if(monitorTurn){monitorTurn=false;return}
+   if(!monitorShouldConsider())return
+   const evidence=ompCompletionEvidence(event)
+   if(!evidence)return
+   const signature=[evidence.kind,evidence.status,evidence.text??''].join('\u0000')
+   if(monitor.lastCompletion===signature)return
+   monitor.lastCompletion=signature
+   void monitorQueue(async()=>{
+    if(!currentSession()||access!==source)return
+    if(!await monitorRefresh(source,false))return
+    if(!currentSession()||access!==source)return
+    await monitorDeliver(source,evidence)
+   })
+  }
+
+  function monitorCompaction(event:unknown,hookCtx:Context){
+   const source=monitorHookAccess(hookCtx)
+   if(!source)return
+   syncMonitor(source)
+   if(monitorTurn||!monitorShouldConsider())return
+   const evidence=ompCompactionEvidence(event)
+   if(!evidence)return
+   const signature=[evidence.kind,evidence.status,evidence.key??''].join('\u0000')
+   if(monitor.lastCompaction===signature)return
+   monitor.lastCompaction=signature
+   void monitorQueue(async()=>{
+    if(!currentSession()||access!==source)return
+    if(!await monitorRefresh(source,false))return
+    if(!currentSession()||access!==source)return
+    await monitorDeliver(source,evidence)
+   })
+  }
+
   active={
    ctx,sessionId,signal,
    async authorize(cancellation){
@@ -807,19 +1558,53 @@ export default function (pi:any,{connectTimeoutMs=4000,heartbeatTimeoutMs=30_000
     if(attempt)return untilAborted(attempt,cancellation)
     throw new Error('Tern orchestration session is reconnecting')
    },
+   monitorIntent,
+   monitorToolCall,
+   monitorToolEnd,
+   monitorCompletion,
+   monitorCompaction,
    stop(){
     controller.abort()
     clearTimeout(flushTimer)
     questionWorkers.clear()
     pending.clear()
     unacknowledged.clear()
+    monitor.toolCache.clear()
+    monitorTurn=false
     setWorkers([])
    },
+  }
+  if(!beforeAgentStartRegistered){
+   beforeAgentStartRegistered=true
+   pi.on('before_agent_start',beforeAgentStart)
   }
   void connect()
  }
  const emojis=process.env.TERN_EMOJI_GUIDANCE
- if(emojis)pi.on('before_agent_start',({systemPrompt}:{systemPrompt:string[]})=>({systemPrompt:[...systemPrompt,emojis]}))
+ function beforeAgentStart(event:{prompt?:string;systemPrompt?:string[]},ctx:Context){
+  const result=emojis?{systemPrompt:[...(event?.systemPrompt??[]),emojis]}:undefined
+  const session=active
+  if(session)void session.monitorIntent(event?.prompt,ctx)
+  return result
+ }
+ if(emojis){
+  beforeAgentStartRegistered=true
+  pi.on('before_agent_start',beforeAgentStart)
+ }
+ pi.on('tool_call',async(event:unknown,ctx:Context)=>{
+  const session=active
+  if(!session)return
+  return session.monitorToolCall(event,ctx)
+ })
+ pi.on('tool_execution_end',(event:unknown,ctx:Context)=>{
+  active?.monitorToolEnd(event,ctx)
+ })
+ pi.on('agent_end',(event:unknown,ctx:Context)=>{
+  active?.monitorCompletion(event,ctx)
+ })
+ pi.on('session_compact',(event:unknown,ctx:Context)=>{
+  active?.monitorCompaction(event,ctx)
+ })
  pi.on('session_start',startSession)
  pi.on('session_switch',startSession)
  pi.on('session_fork',startSession)

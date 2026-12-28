@@ -1,6 +1,8 @@
 import {BackgroundJobs,jobPublisher,type BackgroundJob} from './background-jobs'
 import {publishFork,validFork,type ForkEdge} from './session-lineage'
 import {spawn,type ChildProcess} from 'node:child_process'
+import {monitorGatewayConfigured,monitorGatewayMiddleware,monitorGatewayStatus} from './monitor-gateway'
+import {coverage,launchHooks} from './monitor-hooks'
 import {randomUUID} from 'node:crypto'
 import type {Readable,Writable} from 'node:stream'
 
@@ -494,19 +496,78 @@ export async function runAcpGateway(command:string[],opts:AcpGatewayRunOptions={
  if(!command[0])throw new Error('ACP gateway requires an agent command')
  const {input=process.stdin,output=process.stdout,stderr=process.stderr}=opts
  const windows=process.platform==='win32'
- const {TERN_ORCH_JOB_SINK,TERN_ORCH_MCP_URL,TERN_ORCH_MCP_TOKEN,...env}=opts.env??process.env
- const child=spawn(command[0],command.slice(1),{cwd:opts.cwd,env,stdio:'pipe',detached:!windows,windowsHide:true})
+ const provider=opts.provider?.toLowerCase()
+ const baseEnv=opts.env??process.env
+ const {TERN_ORCH_JOB_SINK,TERN_ORCH_MCP_URL,TERN_ORCH_MCP_TOKEN,...env}=baseEnv
+ const monitorEnabled=monitorGatewayConfigured(baseEnv)
+ const initialStatus=monitorEnabled&&provider==='claude'?await monitorGatewayStatus(baseEnv):undefined
+ const initialEnforcing=initialStatus?.enabled===true&&initialStatus.mode==='enforce'
+ const hook=initialEnforcing&&provider?launchHooks(provider,{kind:'coordinator',env,cliPath:env.TERN_ORCH_CLI,bunExe:env.TERN_ORCH_BUN}):undefined
+ if(hook&&!hook.installed&&hook.note)stderr.write(`acp-gateway: monitor hooks: ${hook.note}\n`)
+ let degradedReported=false
+ const reportDegraded=(reason:string)=>{
+  if(degradedReported)return
+  degradedReported=true
+  stderr.write(`acp-gateway: monitor coverage degraded: ${coverage(provider??'',{degraded:true})} (${reason})\n`)
+ }
+ if(initialEnforcing&&provider==='claude'){
+  if(hook?.installed)stderr.write(`acp-gateway: monitor coverage: ${hook.coverage}\n`)
+  else reportDegraded('pre-tool hook not installed; relaunch required')
+ }
+ const childEnv:NodeJS.ProcessEnv={...env,...hook?.env}
+ if(hook?.installed&&childEnv.TERN_ORCH_GENERATION===undefined&&initialStatus?.binding){
+  childEnv.TERN_ORCH_GENERATION=initialStatus.binding.generation
+ }
+ const monitorEnv=childEnv.TERN_ORCH_GENERATION!==undefined&&baseEnv.TERN_ORCH_GENERATION===undefined
+  ?{...baseEnv,TERN_ORCH_GENERATION:childEnv.TERN_ORCH_GENERATION}
+  :baseEnv
+ const child=spawn(command[0],command.slice(1),{cwd:opts.cwd,env:childEnv,stdio:'pipe',detached:!windows,windowsHide:true})
  const {stdin:agentIn,stdout:agentOut,stderr:agentErr}=child
  let finished=false
+ let statusCheck:Promise<void>|undefined
+ const checkCoverage=()=>{
+  if(!monitorEnabled||provider!=='claude'||hook?.installed)return Promise.resolve()
+  if(statusCheck)return statusCheck
+  statusCheck=(async()=>{
+   const status=await monitorGatewayStatus(baseEnv)
+   if(status?.enabled===true&&status.mode==='enforce'){
+    reportDegraded('enforce enabled mid-session; relaunch required for pre-tool hooks')
+   }
+  })().catch(()=>{}).finally(()=>{statusCheck=undefined})
+  return statusCheck
+ }
+ const coverageMiddleware:AcpMiddleware={
+  async onClientRequest(message){
+   if(!monitorEnabled||provider!=='claude'||hook?.installed)return
+   if(typeof message.method!=='string'||!/^session\/(new|load|fork|resume|prompt)$/.test(message.method))return
+   await checkCoverage()
+  },
+ }
+ const hookMiddleware:AcpMiddleware|undefined=hook?.applySessionParams?{
+  onClientRequest(message){
+   if(!hook?.applySessionParams||typeof message.method!=='string'||!isObject(message.params))return
+   if(!/^session\/(new|load|fork|resume)$/.test(message.method))return
+   const params=hook.applySessionParams(message.method,message.params)
+   if(params!==message.params)return {...message,params}
+  },
+ }:undefined
+ const monitor=monitorEnabled?monitorGatewayMiddleware(provider??'',monitorEnv,{
+  onError:message=>stderr.write(`acp-gateway: monitor: ${message}\n`),
+ }):undefined
+ const middleware=[
+  coverageMiddleware,
+  ...(hookMiddleware?[hookMiddleware]:[]),
+  ...(monitor?[monitor]:[]),
+  ...(opts.middleware??[]),
+ ]
  const gateway=new AcpGateway({
-  middleware:opts.middleware,facts:opts.facts,
+  middleware,facts:opts.facts,
   sendToAgent:value=>{if(!finished&&!agentIn.destroyed&&!agentIn.writableEnded&&!agentIn.write(encode(value)))input.pause()},
   sendToClient:value=>{if(!finished&&!output.destroyed&&!output.writableEnded&&!output.write(encode(value)))agentOut.pause()},
  })
  if(TERN_ORCH_JOB_SINK)gateway.facts.onJobs=jobPublisher(TERN_ORCH_JOB_SINK)
  const publications=new Set<Promise<void>>()
  const previous=gateway.facts.onFork
- const provider=opts.provider?.toLowerCase()
  const broker=opts.env?.TERN_ORCH_BROKER??process.env.TERN_ORCH_BROKER
  if(provider&&broker)gateway.facts.onFork=edge=>{
   previous?.(edge)
@@ -577,6 +638,7 @@ export async function runAcpGateway(command:string[],opts:AcpGatewayRunOptions={
   for(const timer of [killTimer,forceKillTimer,idleTimer,capTimer])clearTimeout(timer)
   gateway.close()
   if(exitCode===undefined)killProcessTree(child,true)
+  hook?.cleanup()
   process.off('SIGINT',onSignal).off('SIGTERM',onSignal).off('exit',onProcessExit)
   input.off('data',onInput).off('end',onInputEnd).off('close',onInputEnd)
   output.off('drain',resumeAgent).off('error',killAgent)
