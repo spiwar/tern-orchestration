@@ -13,6 +13,7 @@ import type {WorkerUsage} from './worker-output'
 import {lineageRoute} from './session-lineage'
 import {planPermission,type PlanDecision} from './plan-review'
 import {validateImages} from './worker-images'
+import {captureWorkerThumbnail,workerImagePath} from './worker-thumbnail'
 import {generateWorkerName,sanitizeWorkerName} from './worker-name'
 import {formatWorkerToolRow} from './tool-display'
 import type {AgentCatalogEntry,Compaction,CoordinatorBinding,DelegateInput,DispatchRecord,FollowUpMode,HandoffInput,HandoffTurn,NormalizedPermissionMode,PeerSession,PendingSteer,PermissionMode,QuestionRecord,ReportDoneInput,ToolEvent,ToolUpdate,TranscriptEntry,TrayWorkerSnapshot,WakeRecord,WorkerImage,WorkerOutcome,WorkerRecord,WorkerView} from './types'
@@ -149,6 +150,9 @@ export class Broker implements RuntimeHooks{
  private draining=new Set<string>()
  private interrupting=new Set<string>()
  private pendingSteers=new Map<string,BoundarySteer>()
+ private thumbnailJobs=new Set<number>()
+ private thumbnailQueue:{workerId:string;toolId:number;path:string}[]=[]
+ private thumbnailRunning=0
  private workerDefaults=new Map<string,Pick<DelegateInput,'agent'|'model'|'effort'>>()
  private transcriptCaptures=new Map<string,{pane:string;binding?:CoordinatorBinding;resolve:(x:CapturedTranscript)=>void}>()
  private handoffLaunches=new Map<string,(x:HandoffLaunch)=>void>()
@@ -213,6 +217,8 @@ export class Broker implements RuntimeHooks{
   for(const timer of this.timers)clearTimeout(timer)
   for(const {resolve} of this.questions.values())resolve('error: broker stopped')
   this.questions.clear()
+  this.thumbnailQueue.length=0
+  this.thumbnailJobs.clear()
   for(const {resolve} of this.transcriptCaptures.values())resolve({})
   this.transcriptCaptures.clear()
   for(const resolve of this.handoffLaunches.values())resolve({ok:false,error:'broker stopped'})
@@ -556,6 +562,20 @@ export class Broker implements RuntimeHooks{
    this.emitWorkerTray(worker)
    this.workerDirty(id)
    return json(message)
+  }
+  const thumb=p.match(/^\/api\/workers\/([^/]+)\/thumbnail$/)
+  if(thumb){
+   if(req.method!=='GET')return json({error:'method not allowed'},{status:405,headers:{Allow:'GET'}})
+   const id=decodeURIComponent(thumb[1])
+   const binding=this.sessions.current(req,false)
+   this.checkPane(binding,undefined)
+   this.sessions.guardWorker(binding,id)
+   if(!this.store.worker(id))return json({error:'unknown worker'},{status:404})
+   const hash=u.searchParams.get('hash')??''
+   if(!/^[0-9a-f]{64}$/.test(hash))throw new RequestError('invalid or missing hash',400)
+   const bytes=this.store.toolThumbnail(id,hash)
+   if(!bytes)return json({error:'thumbnail not found'},{status:404})
+   return new Response(Buffer.from(bytes.buffer as ArrayBuffer,bytes.byteOffset,bytes.byteLength),{headers:{'Content-Type':'application/octet-stream','Cache-Control':'private, max-age=31536000, immutable','X-Content-Type-Options':'nosniff'}})
   }
   const m=p.match(/^\/api\/workers\/([^/]+)\/(\w+)$/)
   if(m){
@@ -1316,6 +1336,36 @@ export class Broker implements RuntimeHooks{
   this.store.recordToolActivity(workerId,event.dispatchId,inserted,formatWorkerToolRow(event).activity)
   this.scheduleTray(workerId)
   this.workerDirty(workerId)
+  this.queueWorkerThumbnail(w,event)
+ }
+ private queueWorkerThumbnail(worker:WorkerRecord,event:ToolEvent){
+  if(event.state!=='ok'||event.id===undefined)return
+  if(this.thumbnailJobs.has(event.id))return
+  const path=workerImagePath(event,worker.worktreePath||worker.cwd)
+  if(!path)return
+  if(this.store.hasToolThumbnail(event.id))return
+  this.thumbnailJobs.add(event.id)
+  this.thumbnailQueue.push({workerId:worker.id,toolId:event.id,path})
+  this.drainWorkerThumbnails()
+ }
+ private drainWorkerThumbnails(){
+  while(this.thumbnailRunning<2&&this.thumbnailQueue.length){
+   const job=this.thumbnailQueue.shift()!
+   this.thumbnailRunning++
+   void this.runThumbnailJob(job)
+    .catch(error=>console.warn('Worker thumbnail capture failed',error))
+    .finally(()=>{
+     this.thumbnailJobs.delete(job.toolId)
+     this.thumbnailRunning--
+     if(!this.closed)this.drainWorkerThumbnails()
+    })
+  }
+ }
+ private async runThumbnailJob(job:{workerId:string;toolId:number;path:string}){
+  if(this.closed)return
+  const captured=await captureWorkerThumbnail(job.path).catch(()=>undefined)
+  if(!captured||this.closed)return
+  if(this.store.saveToolThumbnail(job.workerId,job.toolId,captured.thumbnail,captured.bytes))this.workerDirty(job.workerId)
  }
  output(workerId:string,dispatchId:string,kind:'message'|'thought'|'system',text:string,compaction?:Compaction){
   if(!dispatchId||!text||this.closed)return
@@ -1328,6 +1378,7 @@ export class Broker implements RuntimeHooks{
   const timer=setTimeout(()=>{
    this.timers.delete(timer)
    this.dirtyWorkers.delete(workerId)
+   if(this.closed)return
    const worker=this.store.worker(workerId)
    if(worker)for(const pane of this.workerPanes(worker))this.emitMap(this.traySubs,pane,{type:'worker_dirty',workerId})
   },150)

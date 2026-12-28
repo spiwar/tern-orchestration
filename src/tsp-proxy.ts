@@ -5,7 +5,7 @@ import {jobWidgetNode,parseJobProgress} from './job-progress'
 export {tapeNode} from './fleet-chrome'
 import {WorkerReview,type PlanDecision} from './plan-review'
 import {asBlob,thumbnails,WorkerImages} from './worker-images'
-import type {FollowUpMode,HandoffToolSummary,HandoffTurn,NativeAgent,NormalizedPermissionMode,PlanStep,TrayWorkerSnapshot,WorkerImage,WorkerStatus,WorkerView} from './types'
+import type {FollowUpMode,HandoffToolSummary,HandoffTurn,NativeAgent,NormalizedPermissionMode,PlanStep,TrayWorkerSnapshot,WorkerImage,WorkerStatus,WorkerView,WorkerThumbnail} from './types'
 import {isDeepStrictEqual} from 'node:util'
 import {usageFooter,workerTimeline} from './worker-transcript'
 import {createSocket} from 'node:dgram'
@@ -31,7 +31,7 @@ import {decorateWorkerReplies} from './worker-visuals'
 import {configureCustomSteeringBridge} from './steering-bridge'
 import {widgetNode,type WidgetSpec} from './widget-nodes'
 import {formatWorkerToolRow} from './tool-display'
-import {ReadGallery,extractReadMediaPaths,loadReadImagePreview,tspBlob,type LoadedReadImage,type StagedBlob} from './read-image-preview'
+import {MAX_BLOB_BYTES,ReadGallery,extractReadMediaPaths,loadReadImagePreview,tspBlob,type LoadedReadImage,type StagedBlob} from './read-image-preview'
 import {WorkerReadPreviews} from './worker-read-previews'
 import {ternExe} from './cli'
 import {CLIPBOARD_OSC,ComposerImageBridge} from './composer-image-bridge'
@@ -865,6 +865,7 @@ export interface TspEvents extends ComposerEvents{
  nativeAgents?(agents:NativeAgent[]):void
  resumeOutput?(bytes:Uint8Array):void
  loadReadImage?(path:string):Promise<LoadedReadImage|undefined>
+ loadThumbnail?(workerId:string,thumbnail:WorkerThumbnail):Promise<Uint8Array|undefined>
  openReadImage?(path:string):void
  writeChild?(data:string):void
 }
@@ -1507,6 +1508,8 @@ export class TspProxy{
  private childWrites:string[]=[]
  private appendToInput?:(data:string)=>boolean
  private mediaToastId?:string
+ private screenToastId?:string
+ private screenToastOps:any[][]=[]
  private mediaToastSerial=0
  private nonImagePreviews=new WeakSet<StagedBlob>()
  private mediaDrop=new ComposerMediaDrop({
@@ -1713,8 +1716,11 @@ export class TspProxy{
   },
   ()=>this.surfaceKind!=='omp'&&providerProfile(this.sourceAgent).id!=='omp',
   node=>this.explicitChartSpecs(node.id))
+  const loadThumbnail=this.events.loadThumbnail
   this.workerReadPreviews=new WorkerReadPreviews({
    load:path=>(this.events.loadReadImage??loadReadImagePreview)(path),
+   ...(loadThumbnail?{loadThumbnail:(workerId,thumbnail)=>loadThumbnail(workerId,thumbnail)}:{}),
+   unavailable:path=>this.mediaToast('Original image changed or unavailable',basename(path)),
    publish:(image,cached)=>{
     const active=this.activeWorkerId
     if(!active||this.workerRequest?.id!==active)return
@@ -3622,6 +3628,15 @@ export class TspProxy{
  }
  private mediaToast(text:string,sub?:string){
   if(!this.composerSeen||this.helloKinds&&!this.helloKinds.has('toast'))return
+  if(this.screen){
+   const ops:any[]=this.screenToastId?[['del',this.screenToastId]]:[]
+   const id=this.screenToastId='orch.screen.toast.'+(++this.mediaToastSerial)
+   ops.push(['add',id,'dock',null,{id,k:'toast',p:{text,...(sub?{sub}:{}),tone:'warning'}}])
+   this.screenToastOps.push(...ops)
+   this.screen.dirty=true
+   this.flushWorkerChat()
+   return
+  }
   const ops:any[]=this.mediaToastId?[['del',this.mediaToastId]]:[]
   const id=this.mediaToastId='orch.media.toast.'+(++this.mediaToastSerial)
   ops.push(['add',id,'dock',null,{id,k:'toast',p:{text,...(sub?{sub}:{}),tone:'warning'}}])
@@ -3709,7 +3724,7 @@ export class TspProxy{
    return this.workerReadKeys.has(j.id)
   }
   this.workerReadExpanded.add(j.id)
-  if(!this.workerReadPreviews.handle('orch.read.show='+j.id)){
+  if(!this.workerReadPreviews.handle('orch.read.show='+j.id)&&!this.workerReadKeys.has(j.id)){
    this.workerReadExpanded.delete(j.id)
    return false
   }
@@ -4805,6 +4820,8 @@ export class TspProxy{
  }
  private closeWorkerScreen(){
   if(!this.screen)return
+  this.screenToastId=undefined
+  this.screenToastOps.length=0
   this.resetWorkerReadPreviews()
   this.dismissPreview()
   this.review.unmount()
@@ -4891,6 +4908,7 @@ export class TspProxy{
   }
   this.review.draw(ops,readOnly,updateView,workerInputId(worker.id))
   this.syncAgentSheet(ops,this.events.workers(),screen.tray,screen)
+  if(this.screenToastOps.length)ops.push(...this.screenToastOps.splice(0))
   if(ops.length)this.writeInjected(tspOutput('f',{sf:screen.id,s:++screen.sequence,ops},`worker${screen.sequence}`,this.apcLimit))
  }
  private removeWorkerComposer(ops:any[]){
@@ -5542,6 +5560,8 @@ export class TspProxy{
   const sf=j.sf??j.id
   if(this.screen&&sf===this.screen.id){
    this.review.unmount()
+   this.screenToastId=undefined
+   this.screenToastOps.length=0
    this.screen=undefined
    this.exitWorkerChat()
    this.injectOps([...this.receiptVisibilityOps(false),...this.inlineAgentOps()])
@@ -6174,6 +6194,16 @@ export function createTrayBridge(o:{
   attached=proxy
   proxy.setAcpWakes(wakes)
  }
+ const loadThumbnail=async(workerId:string,thumbnail:WorkerThumbnail)=>{
+  if(!workerId||typeof thumbnail?.id!=='string'||!/^[0-9a-f]{64}$/.test(thumbnail.id))return
+  if(typeof thumbnail.mime!=='string'||!/^image\/[a-z0-9.+-]+$/i.test(thumbnail.mime))return
+  const response=await o.request(`/api/workers/${encodeURIComponent(workerId)}/thumbnail?hash=${thumbnail.id}`,undefined)
+  if(!response?.ok)return
+  let bytes:Uint8Array
+  try{bytes=new Uint8Array(await response.arrayBuffer())}catch{return}
+  if(!bytes.byteLength||bytes.byteLength>MAX_BLOB_BYTES)return
+  return bytes
+ }
  return {
   tick(){attach();wakes?.tick()},
   observed(text:string){attach();wakes?.observed(text);wakes?.tick()},
@@ -6185,6 +6215,7 @@ export function createTrayBridge(o:{
    const response=await o.request('/api/tool-detail?'+params,undefined)
    if(response?.ok)return await response.json() as Record<string,unknown>
   },
+  loadThumbnail,
   switchSession(){switching=true;attach();o.proxy().resetMediaDrop()},
   modeChanged(mode:NormalizedPermissionMode){
    if(o.setMode)o.setMode(mode)
@@ -6289,6 +6320,7 @@ export async function runTspWrap(argv:string[]){
    if(!tray.readOnly)void tray.request('/api/widgets/'+encodeURIComponent(id)+'/event',{event,data},true)
   },
    resumeOutput:bytes=>process.stdout.write(bytes),
+   loadThumbnail:bridge.loadThumbnail,
    openReadImage:path=>{
     const absolute=resolve(path)
     void (async()=>{

@@ -3,7 +3,7 @@ import {Database} from 'bun:sqlite'
 import {createHash} from 'node:crypto'
 import {boundedOutput,toolDetails} from './worker-output'
 import type {AnnotationInput} from './annotations'
-import type {AgentCatalogEntry,DispatchUsage,DispatchRecord,HandoffRecord,HandoffState,PeerMessageRecord,QueuedWorkerMessage,QuestionRecord,ToolEvent,ToolUpdate,TranscriptEntry,WakeRecord,WidgetRecord,WorkerRecord} from './types'
+import type {AgentCatalogEntry,DispatchUsage,DispatchRecord,HandoffRecord,HandoffState,PeerMessageRecord,QueuedWorkerMessage,QuestionRecord,ToolEvent,ToolUpdate,TranscriptEntry,WakeRecord,WidgetRecord,WorkerRecord,WorkerThumbnail} from './types'
 import {now,rid} from './types'
 
 export const coordinatorAddressPrefix='@coordinator:'
@@ -143,6 +143,8 @@ CREATE INDEX IF NOT EXISTS worker_messages_pending ON worker_messages(workerId,c
 CREATE TABLE IF NOT EXISTS tool_events(id INTEGER PRIMARY KEY AUTOINCREMENT,toolCallId TEXT,workerId TEXT,dispatchId TEXT,label TEXT,state TEXT,t0 INTEGER,t1 INTEGER,target TEXT,files TEXT,output TEXT);
 CREATE INDEX IF NOT EXISTS tool_events_worker ON tool_events(workerId,id);
 CREATE INDEX IF NOT EXISTS tool_events_activity ON tool_events(workerId,MAX(t0,COALESCE(t1,t0)));
+CREATE TABLE IF NOT EXISTS tool_thumbnails(toolId INTEGER PRIMARY KEY,hash TEXT NOT NULL,workerId TEXT NOT NULL,mime TEXT NOT NULL,width INTEGER NOT NULL,height INTEGER NOT NULL,sourceHash TEXT NOT NULL,path TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS thumbnail_blobs(hash TEXT PRIMARY KEY,bytes BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS questions(id TEXT PRIMARY KEY,workerId TEXT,dispatchId TEXT,question TEXT,options TEXT,status TEXT,answer TEXT,createdAt INTEGER,answeredAt INTEGER);
 CREATE TABLE IF NOT EXISTS transcript_entries(id INTEGER PRIMARY KEY AUTOINCREMENT,workerId TEXT,dispatchId TEXT,kind TEXT,text TEXT,createdAt INTEGER,report TEXT);
 CREATE INDEX IF NOT EXISTS transcript_worker ON transcript_entries(workerId,id);
@@ -200,7 +202,15 @@ CREATE INDEX IF NOT EXISTS wakes_coordinator_pending ON wakes(coordinatorId,crea
 CREATE INDEX IF NOT EXISTS questions_worker_pending ON questions(workerId) WHERE status='pending';
 CREATE INDEX IF NOT EXISTS wakes_question ON wakes(questionId) WHERE questionId IS NOT NULL;
 CREATE INDEX IF NOT EXISTS wakes_dispatch ON wakes(dispatchId) WHERE dispatchId IS NOT NULL;
-CREATE INDEX IF NOT EXISTS dispatches_token ON dispatches(tokenHash) WHERE tokenHash IS NOT NULL`)
+CREATE INDEX IF NOT EXISTS dispatches_token ON dispatches(tokenHash) WHERE tokenHash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS tool_thumbnails_hash ON tool_thumbnails(hash);
+CREATE INDEX IF NOT EXISTS tool_thumbnails_worker_hash ON tool_thumbnails(workerId,hash);
+CREATE TRIGGER IF NOT EXISTS tool_thumbnails_delete AFTER DELETE ON tool_thumbnails BEGIN
+ DELETE FROM thumbnail_blobs WHERE hash=OLD.hash AND NOT EXISTS (SELECT 1 FROM tool_thumbnails WHERE hash=OLD.hash);
+END;
+CREATE TRIGGER IF NOT EXISTS tool_events_thumbnails_delete AFTER DELETE ON tool_events BEGIN
+ DELETE FROM tool_thumbnails WHERE toolId=OLD.id;
+END;`)
   }).immediate()
  }
  resolveRoute(coordinatorId:string|null|undefined,fallbackPane:string,fallbackWindowKey:string){
@@ -484,6 +494,22 @@ INSERT OR IGNORE INTO coordinators(id,provider)
   const {outputMode,...event}=e
   return{inserted:true,event:{...event,diffs,output,...details,state,id:Number(insert.lastInsertRowid)}}
  }
+ saveToolThumbnail(workerId:string,toolId:number,thumbnail:WorkerThumbnail,bytes:Uint8Array):boolean{
+  return this.db.transaction(()=>{
+   if(!this.db.query("SELECT 1 FROM tool_events WHERE id=? AND workerId=? AND state='ok'").get(toolId,workerId))return false
+   const linked=this.db.run('INSERT OR IGNORE INTO tool_thumbnails(toolId,hash,workerId,mime,width,height,sourceHash,path) VALUES (?,?,?,?,?,?,?,?)',
+    [toolId,thumbnail.id,workerId,thumbnail.mime,thumbnail.width,thumbnail.height,thumbnail.sourceHash,thumbnail.path])
+   if(!linked.changes)return false
+   this.db.run('INSERT OR IGNORE INTO thumbnail_blobs(hash,bytes) VALUES (?,?)',[thumbnail.id,bytes])
+   return true
+  }).immediate()
+ }
+ toolThumbnail(workerId:string,id:string):Uint8Array|undefined{
+  const row=this.db.query<{bytes:Uint8Array},[string,string]>(`SELECT b.bytes FROM thumbnail_blobs b
+   WHERE b.hash=? AND EXISTS (SELECT 1 FROM tool_thumbnails t WHERE t.hash=b.hash AND t.workerId=?) LIMIT 1`).get(id,workerId)
+  return row?row.bytes:undefined
+ }
+ hasToolThumbnail(toolId:number){return this.db.query('SELECT 1 FROM tool_thumbnails WHERE toolId=? LIMIT 1').get(toolId)!==null}
  trayWorkers(pane:string,coordinatorId?:string){
   type Row=WorkerRow&{dispatchId:string|null;usage:string|null;lastTool:number|null;followUpAt:number|null}
   return this.db.query<Row,[string|null,string]>(`SELECT w.*,d.id AS dispatchId,d.usage,CASE WHEN d.followUpOf IS NOT NULL THEN d.createdAt END AS followUpAt,
@@ -505,7 +531,16 @@ INSERT OR IGNORE INTO coordinators(id,provider)
   const {event}=this.rowTool(r)
   return event.output?{...event,...boundedOutput(event.output,event.totalChars,2000)}:event
  })}
- toolsForView(workerId:string){return this.db.query('SELECT * FROM tool_events WHERE workerId=? ORDER BY t0 DESC,id DESC LIMIT 200').all(workerId).reverse().map(r=>this.rowTool(r).event)}
+ toolsForView(workerId:string){
+  type Row=Record<string,unknown>&{thumbnailHash:string|null;thumbnailMime:string|null;thumbnailWidth:number|null;thumbnailHeight:number|null;thumbnailSourceHash:string|null;thumbnailPath:string|null}
+  return this.db.query<Row,[string]>(`SELECT e.*,t.hash AS thumbnailHash,t.mime AS thumbnailMime,t.width AS thumbnailWidth,t.height AS thumbnailHeight,
+   t.sourceHash AS thumbnailSourceHash,t.path AS thumbnailPath FROM tool_events e LEFT JOIN tool_thumbnails t ON t.toolId=e.id
+   WHERE e.workerId=? ORDER BY e.t0 DESC,e.id DESC LIMIT 200`).all(workerId).reverse().map(row=>{
+   const {thumbnailHash,thumbnailMime,thumbnailWidth,thumbnailHeight,thumbnailSourceHash,thumbnailPath,...rest}=row
+   const event=this.rowTool(rest).event
+   return thumbnailHash?{...event,thumbnail:{id:thumbnailHash,mime:thumbnailMime!,width:thumbnailWidth!,height:thumbnailHeight!,sourceHash:thumbnailSourceHash!,path:thumbnailPath!}}:event
+  })
+ }
  transcript(e:Omit<TranscriptEntry,'id'>){
   this.db.run(`INSERT INTO transcript_entries(workerId,dispatchId,kind,text,createdAt,report,compaction,afterToolId)
    VALUES (?,?,?,?,?,?,?,(SELECT COALESCE(MAX(id),0) FROM tool_events WHERE workerId=?))`,

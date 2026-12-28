@@ -16,6 +16,53 @@ const read=(tool:ToolEvent)=>!shell(tool)&&(tool.kind==='read'
 const pathOf=(tool:ToolEvent)=>tool.locations?.[0]?.path??tool.files?.[0]??tool.target
 const lineNumber=(n:unknown)=>typeof n==='number'&&Number.isSafeInteger(n)&&n>0?n:undefined
 const string=(x:unknown)=>typeof x==='string'?x:undefined
+const object=(value:unknown):value is Record<string,unknown>=>!!value&&typeof value==='object'
+const resourceLink=(value:unknown):boolean=>object(value)&&value.type==='resource_link'
+const resourceLinkJson=(text:string)=>{
+ const trimmed=text.trim()
+ if(!trimmed||!/^[\[{]/.test(trimmed))return false
+ try{
+  const parsed=JSON.parse(trimmed)
+  return resourceLink(parsed)||(Array.isArray(parsed)&&parsed.length>0&&parsed.every(resourceLink))
+ }catch{return false}
+}
+const stripResourceLinks=(text:string)=>{
+ if(!text||resourceLinkJson(text))return ''
+ const lines=text.split(/\r?\n/)
+ if(!lines.some(line=>resourceLinkJson(line)))return text
+ return lines.filter(line=>!resourceLinkJson(line)).join('\n')
+}
+const contentText=(value:unknown,out:string[])=>{
+ if(!Array.isArray(value))return
+ for(const block of value){
+  const inner=object(block)&&'content'in block?block.content:block
+  if(resourceLink(inner))continue
+  if(typeof inner==='string'){if(inner.trim())out.push(inner);continue}
+  if(!object(inner))continue
+  if(Array.isArray(inner.content))contentText(inner.content,out)
+  else if(typeof inner.text==='string'&&inner.text.trim())out.push(inner.text)
+ }
+}
+const readText=(e:ToolEvent,data:unknown,value?:string)=>{
+ const pieces:string[]=[]
+ contentText(e.content,pieces)
+ if(!pieces.length&&object(data)&&!resourceLink(data)){
+  contentText(data.content,pieces)
+  if(!pieces.length){
+   const direct=typeof data.text==='string'?data.text:typeof data.content==='string'?data.content:undefined
+   if(direct&&!resourceLinkJson(direct))pieces.push(direct)
+  }
+ }
+ if(!pieces.length&&value){
+  const text=stripResourceLinks(value)
+  if(text.trim())pieces.push(text)
+ }
+ return pieces.join('\n').trim()
+}
+const resourceCaption=(e:ToolEvent,data?:unknown)=>{
+ const link=(object(data)&&resourceLink(data)?data:undefined)??(Array.isArray(e.content)?e.content.map(block=>object(block)&&'content'in block?block.content:block).find((block):block is Record<string,unknown>=>object(block)&&resourceLink(block)):undefined)
+ return string(link?.name)??string(link?.uri)??pathOf(e)
+}
 
 function parsed(value:unknown){
  if(typeof value!=='string'||!/^\s*[\[{]/.test(value))return
@@ -84,8 +131,14 @@ function toolBody(key:string,e:ToolEvent,json:boolean,props?:Node['p']):Node[]{
  if(read(e)){
   const path=string(data?.path)??pathOf(e)
   const start=lineNumber(data?.startLine??data?.start_line??e.startLine??e.locations?.[0]?.line)??1
-  const body=string(data?.text??data?.content)??value
-  if(!body||data?.binary||body.includes('\0'))return fallback()
+  const body=readText(e,data,value)
+  if(!body||data?.binary||body.includes('\0')){
+   if(e.thumbnail){
+    const caption=resourceCaption(e,data)
+    return caption?[{id:key+'.file',k:'text',p:{text:caption,role:'omp.tool.file'}}]:[]
+   }
+   return fallback()
+  }
   return [{id:key+'.read',k:'code',p:{text:body,path,start,numbers:true}}]
  }
  if(data?.stdout!=null||data?.stderr!=null||data?.combinedOutput!=null||data?.combined_output!=null)return fallback()
@@ -139,9 +192,11 @@ function toolNode(key:string,e:ToolEvent,surface:'acp'|'omp',json:boolean,previe
 function readGroup(items:Item[],json:boolean,previews?:WorkerReadPreviews,cwd?:string):Node{
  const key=items[0].key
  const rows=items.map(({tool},index)=>{
-  const e=tool!,path=pathOf(e)??e.label
+  const e=tool!,path=pathOf(e)??(e.thumbnail?resourceCaption(e,payload(e)):undefined)??e.label
   const row=key+'.file.'+(e.id??index)
-  return {id:row,k:'section',p:{role:'omp.tool.file',head:path,...fold},c:toolBody(row,e,json)}
+  const body=toolBody(row,e,json)
+  const content=e.thumbnail&&body.length===1&&body[0].k==='text'&&body[0].p?.role==='omp.tool.file'?[]:body
+  return {id:row,k:'section',p:{role:'omp.tool.file',head:path,...fold},c:content}
  })
  const body=previews?previews.render(key,items.map(({tool},index)=>({tool:tool!,fallback:[rows[index]]})),cwd)??rows:rows
  const end=Math.max(...items.map(({tool})=>tool!.t1??tool!.t0))

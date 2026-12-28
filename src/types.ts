@@ -42,6 +42,7 @@ export interface PeerSession{id:string;name:string;provider:string;model?:string
 export interface PeerMessageRecord{id:string;threadId:string;hop:number;fromCoordinatorId:string;toCoordinatorId:string;replyTo?:string;body:string;createdAt:number}
 export interface MessageSessionInput{to?:string;message:string;reply_to?:string;client_request_id?:string}
 export type WorkerImage={id:string;name:string;mime:string;data:string;width:number;height:number}
+export type WorkerThumbnail={id:string;mime:string;width:number;height:number;sourceHash:string;path:string}
 export type PlanRequest={questionId:string;dispatchId:string;document:string}
 export interface WorkerRecord{supportsImages?:boolean;id:string;name:string;windowKey:string;pane:string;task:string;agent:string;model?:string;effort?:string;mode:PermissionMode;status:WorkerStatus;dismissed:boolean;createdAt:number;updatedAt:number;startedAt?:number;settledAt?:number;interruptedAt?:number;summary?:string;output?:string;error?:string;reportPath?:string;filesModified:string[];toolCount:number;tokens?:number;contextPct?:number;currentDoing?:string;acpSessionId?:string;executedModel?:string;executedEffort?:string;worktreePath?:string;worktreeBranch?:string;cwd:string;plan?:PlanStep[];currentMode?:string;sessionTitle?:string;coordinatorId?:string}
 export type DispatchUsage={tokens?:number;inputTokens?:number;outputTokens?:number;cost?:number;currency?:string}
@@ -55,8 +56,8 @@ export type ToolDetails={
  locations?:{path:string;line?:number;endLine?:number}[]
  startLine?:number
 }
-export interface ToolEvent extends ToolDetails{id?:number;toolCallId?:string;workerId:string;dispatchId:string;label:string;state:'run'|'ok'|'err'|'cancelled';t0:number;t1?:number;target?:string;files?:string[];output?:string;kind?:string;diffs?:ToolDiff[];cwd?:string;exitCode?:number}
-export type ToolUpdate=Omit<ToolEvent,'id'|'state'>&{state?:ToolEvent['state'];outputMode?:'snapshot'|'delta'}
+export interface ToolEvent extends ToolDetails{id?:number;toolCallId?:string;workerId:string;dispatchId:string;label:string;state:'run'|'ok'|'err'|'cancelled';t0:number;t1?:number;target?:string;files?:string[];output?:string;kind?:string;diffs?:ToolDiff[];cwd?:string;exitCode?:number;thumbnail?:WorkerThumbnail}
+export type ToolUpdate=Omit<ToolEvent,'id'|'state'|'thumbnail'>&{state?:ToolEvent['state'];outputMode?:'snapshot'|'delta'}
 export type QuestionValue=string|number|boolean
 export type QuestionField={
  id:string;title:string;description?:string;type:string;required:boolean;multi:boolean

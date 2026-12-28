@@ -2,7 +2,8 @@ import {test,expect,vi,spyOn} from 'bun:test'
 import {wrappedReceipt} from '../omp-extension/tern-orchestration'
 import {TspProxy,type TspEvents,acpArgvAgent,acpChildEnv,apc,createInjectionWriter,createTrayBridge,inlineAgentNode,parseOsc7Path,stripShimsFromPath,tapeNode,trayFrame,trayNode,workerChatBlocks} from '../src/tsp-proxy'
 import {providerProfile} from '../src/provider-profiles'
-import {mkdirSync,mkdtempSync,realpathSync,rmSync,writeFileSync} from 'node:fs'
+import {mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync} from 'node:fs'
+import {createHash} from 'node:crypto'
 import {tmpdir} from 'node:os'
 import {basename,delimiter,join,resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
@@ -11,7 +12,7 @@ import {imageBlob} from '../src/read-image-preview'
 import {SessionIdentityTracker} from '../src/session-identity'
 import {InspectorIdentity} from '../src/inspector-identity'
 import {TraySession} from '../src/tray-session'
-import type {CoordinatorBinding,NativeAgent,ToolEvent,TrayWorkerSnapshot,WorkerView} from '../src/types'
+import type {CoordinatorBinding,NativeAgent,ToolEvent,TrayWorkerSnapshot,WorkerView,WorkerThumbnail} from '../src/types'
 import {widgetNode,type WidgetSpec} from '../src/widget-nodes'
 import {fleetJobs} from '../src/fleet-chrome'
 import type {BackgroundJob} from '../src/background-jobs'
@@ -4788,9 +4789,392 @@ test('read-only viewers can show, toggle and split-open worker read images witho
    expect(h.opened).toEqual([h.abs])
    h.split(imageB.id,'orch.read.open',imageB.id)
    expect(h.opened).toEqual([h.abs,otherAbs])
-   expect(h.actions).toEqual([])
-  }finally{h.close()}
+  expect(h.actions).toEqual([])
+ }finally{h.close()}
+}
+})
+async function settleThumbnails(){
+ for(let i=0;i<8;i++){
+  for(let j=0;j<8;j++)await Promise.resolve()
+  const {promise,resolve}=Promise.withResolvers<void>()
+  setImmediate(resolve)
+  await promise
  }
+}
+async function waitForThumbnail(check:()=>boolean,attempts=100){
+ for(let i=0;i<attempts;i++){
+  if(check())return true
+  await settleThumbnails()
+ }
+ return check()
+}
+function nodeClick(node:{props:Record<string,unknown>}){
+ const actions=node.props.actions
+ return actions&&typeof actions==='object'&&'click'in actions&&typeof actions.click==='string'?actions.click:undefined
+}
+function workerThumbnailHarness(mode:WorkerReadPreviewMode,opts:{readOnly?:boolean;legacy?:boolean;grouped?:boolean;missingOriginal?:boolean;wrongThumbnail?:boolean}={}){
+ const dir=mkdtempSync(join(tmpdir(),'tern-worker-thumb-'))
+ const firstRelative='shots/scan.png',firstAbs=resolve(dir,firstRelative)
+ const secondRelative='shots/other.png',secondAbs=resolve(dir,secondRelative)
+ const original=encodePng(new Uint8Array([9,0,0,255,0,9,0,255]),2,1)
+ const secondOriginal=encodePng(new Uint8Array([0,9,0,255,0,0,9,255]),2,1)
+ const thumbBytes=encodePng(new Uint8Array([7,0,0,255]),1,1)
+ const secondThumbBytes=encodePng(new Uint8Array([0,7,0,255]),1,1)
+ const thumbBlob=imageBlob(thumbBytes,'image/png')!
+ const secondThumbBlob=imageBlob(secondThumbBytes,'image/png')!
+ const thumbnail:WorkerThumbnail={id:thumbBlob.id,mime:'image/png',width:2,height:1,sourceHash:createHash('sha256').update(original).digest('hex'),path:firstAbs}
+ const secondThumbnail:WorkerThumbnail={id:secondThumbBlob.id,mime:'image/png',width:2,height:1,sourceHash:createHash('sha256').update(secondOriginal).digest('hex'),path:secondAbs}
+ const thumbBytesById=new Map([[thumbnail.id,thumbBytes],[secondThumbnail.id,secondThumbBytes]])
+ if(!opts.missingOriginal){
+  mkdirSync(join(dir,'shots'),{recursive:true})
+  writeFileSync(firstAbs,original)
+  writeFileSync(secondAbs,secondOriginal)
+ }
+ const originalLoads:string[]=[],thumbLoads:{workerId:string;thumbnail:WorkerThumbnail}[]=[],opened:string[]=[],actions:unknown[]=[],frames:string[]=[]
+ let gate:Promise<void>|undefined
+ const worker=(id:string)=>({...w(id,'running'),cwd:dir})
+ const workers=[worker('a'),worker('b')]
+ const read=(workerId:string,path:string,id:number):ToolEvent=>({
+  id,workerId,dispatchId:'d',label:'View Image',kind:'read',target:path,files:[path],locations:[{path}],
+  content:[{type:'content',content:{type:'resource_link',name:path,uri:path}}],output:'original read output',state:'ok',t0:1,t1:2,
+ })
+ const buildTools=(withThumbnail:boolean,workerId:string):ToolEvent[]=>{
+  if(workerId==='b'){
+   const tool=read(workerId,secondRelative,1)
+   if(withThumbnail)tool.thumbnail=secondThumbnail
+   return [tool]
+  }
+  const first=read(workerId,firstRelative,1)
+  if(withThumbnail)first.thumbnail=thumbnail
+  if(!opts.grouped)return [first]
+  const second=read(workerId,secondRelative,2)
+  if(withThumbnail)second.thumbnail=secondThumbnail
+  return [first,second]
+ }
+ const tools:Record<string,ToolEvent[]>={a:buildTools(!opts.legacy,'a'),b:buildTools(!opts.legacy,'b')}
+ const p=new TspProxy({
+  workers:()=>workers,
+  readOnly:opts.readOnly?()=>true:undefined,
+  workerView:async id=>({...screenDetail(id),worker:{...screenDetail(id).worker,cwd:dir},tools:tools[id]??[]}),
+  loadReadImage:async path=>{originalLoads.push(path);return {kind:'blob',...imageBlob(original,'image/png')!,path,name:basename(path),cachedInBlobDir:false}},
+  loadThumbnail:async(workerId,item)=>{
+   thumbLoads.push({workerId,thumbnail:item})
+   if(gate&&workerId==='a')await gate
+   return opts.wrongThumbnail?new Uint8Array([1,2,3]):thumbBytesById.get(item.id)
+  },
+  openReadImage:path=>opened.push(path),
+  action:(...args)=>actions.push(args),
+ },frame=>frames.push(frame))
+ if(mode.surface==='acp'){
+  if(mode.screen)p.input(inlineHello)
+  acpOps(p,1,[composerMount])
+ }else{
+  if(mode.screen)p.input(inlineHello)
+  ompOpen(p)
+  ompOps(p,1,ompMount)
+ }
+ let uiStart=frames.length,surfaceId=mode.surface==='acp'?'acp':ompSurface
+ const ackedScreens=new Map<string,number>()
+ const ack=()=>{
+  if(!mode.screen)return
+  const latest=new Map<string,number>()
+  for(const frame of frames){
+   if(!frame.startsWith('\x1b_tsp;f;'))continue
+   const body=JSON.parse(frame.slice(8,-2))
+   if(typeof body.sf==='string'&&body.sf.startsWith('orch.worker.screen.')&&Number.isSafeInteger(body.s))latest.set(body.sf,Math.max(latest.get(body.sf)??0,body.s))
+  }
+  for(const [sf,s] of latest){
+   if(s<=(ackedScreens.get(sf)??0))continue
+   ackedScreens.set(sf,s)
+   p.input(Buffer.from(oscAck(s,sf)))
+  }
+ }
+ const open=async(id='a')=>{
+  uiStart=frames.length
+  await p.openWorkerChat(id)
+  if(mode.screen){
+   const openedFrame=frames.slice(uiStart).find(frame=>frame.startsWith('\x1b_tsp;o;'))
+   expect(openedFrame).toBeDefined()
+   surfaceId=JSON.parse(openedFrame!.slice(8,-2)).id
+   ack()
+  }else surfaceId=mode.surface==='acp'?'acp':ompSurface
+  return surfaceId
+ }
+ const ui=()=>{
+  const tree=wireTree()
+  for(const frame of frames.slice(uiStart))if(frame.startsWith('\x1b_tsp;f;'))tree.apply(frameOps(frame))
+  return tree
+ }
+ const nodes=()=>[...ui().nodes.entries()].map(([id,node])=>({id,...node}))
+ const click=(id:string,act:string)=>{
+  if(mode.surface==='acp'&&!mode.screen)return p.input(Buffer.from(apc('e',{ev:'action',id,act})))
+  return p.input(Buffer.from(oscEvent({sf:surfaceId,ev:'action',id,act})))
+ }
+ const toggle=(id:string,collapsed:boolean)=>{
+  if(mode.surface==='acp'&&!mode.screen)return p.input(Buffer.from(apc('e',{ev:'toggle',id,collapsed})))
+  return p.input(Buffer.from(oscEvent({sf:surfaceId,ev:'toggle',id,collapsed})))
+ }
+ const defer=()=>{
+  const pending=Promise.withResolvers<void>()
+  gate=pending.promise
+  return pending.resolve
+ }
+ const dirty=(id='a')=>p.workerDirty(id)
+ const setThumbnails=(id='a')=>{tools[id]=buildTools(true,id)}
+ const pushes=(bytes:Uint8Array)=>frames.filter(frame=>frame.startsWith('\x1b_tsp;b;')&&frame.includes(Buffer.from(bytes).toString('base64')))
+ return{p,dir,abs:firstAbs,secondAbs,thumbnail,secondThumbnail,thumbBytes,secondThumbBytes,originalLoads,thumbLoads,opened,actions,frames,open,ack,ui,nodes,click,toggle,defer,dirty,setThumbnails,pushes,close:()=>rmSync(dir,{recursive:true,force:true})}
+}
+for(const mode of workerReadPreviewModes)test(`worker ${mode.surface} ${mode.screen?'screen':'inline'} shows cached read thumbnails automatically without toggles or original loads`,async()=>{
+ const previous=process.env.TERN_BLOB_DIR
+ delete process.env.TERN_BLOB_DIR
+ const h=workerThumbnailHarness(mode)
+ try{
+  await h.open('a')
+  await settleThumbnails()
+  expect(h.originalLoads).toEqual([])
+  expect(h.thumbLoads).toEqual([{workerId:'a',thumbnail:h.thumbnail}])
+  const images=h.nodes().filter(node=>node.props.role==='omp.reads.image')
+  expect(images).toHaveLength(1)
+  expect(images[0].props.blob).toBe(h.thumbnail.id)
+  expect(h.nodes().some(node=>node.props.role==='omp.reads.images')).toBe(true)
+  const openAction=nodeClick(images[0])
+  expect(openAction).toStartWith('orch.read.open=')
+  expect(h.pushes(h.thumbBytes)).toHaveLength(1)
+  const tool=h.nodes().find(node=>node.k==='tool'&&node.id.includes('.tool.'))!
+  expect(tool.props.collapsed).toBe(true)
+  h.dirty('a')
+  h.dirty('a')
+  await settleThumbnails()
+  h.toggle(tool.id,false)
+  await settleThumbnails()
+  expect(h.pushes(h.thumbBytes)).toHaveLength(1)
+  expect(h.originalLoads).toEqual([])
+  expect(h.thumbLoads).toHaveLength(1)
+  expect(h.nodes().filter(node=>node.props.role==='omp.reads.image')).toHaveLength(1)
+ }finally{h.close();if(previous===undefined)delete process.env.TERN_BLOB_DIR;else process.env.TERN_BLOB_DIR=previous}
+})
+for(const mode of workerReadPreviewModes)for(const grouped of [false,true])for(const shown of [false,true])test(`worker ${mode.surface} ${mode.screen?'screen':'inline'} ${grouped?'grouped':'single'} legacy reads ${shown?'expanded':'collapsed'} gain thumbnails on workerDirty without original loads`,async()=>{
+ const previous=process.env.TERN_BLOB_DIR
+ delete process.env.TERN_BLOB_DIR
+ const h=workerThumbnailHarness(mode,{legacy:true,grouped})
+ try{
+  await h.open('a')
+  await settleThumbnails()
+  expect(h.originalLoads).toEqual([])
+  expect(h.thumbLoads).toEqual([])
+  if(shown){
+   const show=h.nodes().find(node=>nodeClick(node)?.startsWith('orch.read.show='))!
+   const showClick=nodeClick(show)
+   expect(showClick).toBeDefined()
+   h.click(show.id,showClick!)
+   await waitForThumbnail(()=>h.originalLoads.length===(grouped?2:1))
+   await settleThumbnails()
+  }else expect(h.nodes().some(node=>node.props.role==='omp.reads.images')).toBe(false)
+  h.ack()
+  await settleThumbnails()
+  h.ack()
+  await settleThumbnails()
+  const originalLoadsBefore=h.originalLoads.length
+  expect(h.originalLoads).toEqual(shown?(grouped?[h.abs,h.secondAbs]:[h.abs]):[])
+  h.setThumbnails('a')
+  h.dirty('a')
+  const expectedIds=[h.thumbnail.id,h.secondThumbnail.id].slice(0,grouped?2:1).sort()
+  const readImages=()=>h.nodes().filter(node=>node.props.role==='omp.reads.image')
+  for(let i=0;i<100;i++){
+   h.ack()
+   const images=readImages()
+   if(images.length===expectedIds.length&&images.map(node=>String(node.props.blob)).sort().join()===expectedIds.join())break
+   await settleThumbnails()
+  }
+  const images=readImages()
+  expect(images.map(node=>node.props.blob).sort()).toEqual(expectedIds)
+  expect(h.originalLoads).toHaveLength(originalLoadsBefore)
+  expect(h.thumbLoads).toHaveLength(grouped?2:1)
+  const tool=h.nodes().find(node=>node.k==='tool'&&node.id.includes('.tool.'))!
+  h.ack()
+  await settleThumbnails()
+  h.toggle(tool.id,false)
+  await settleThumbnails()
+  h.ack()
+  await settleThumbnails()
+  expect(h.originalLoads).toHaveLength(originalLoadsBefore)
+  expect(h.thumbLoads).toHaveLength(grouped?2:1)
+  expect(readImages().map(node=>node.props.blob).sort()).toEqual(expectedIds)
+  const before=h.frames.length
+  h.dirty('a')
+  h.dirty('a')
+  await settleThumbnails()
+  h.ack()
+  await settleThumbnails()
+  expect(h.frames.slice(before).filter(frame=>frame.startsWith('\x1b_tsp;b;'))).toEqual([])
+ }finally{h.close();if(previous===undefined)delete process.env.TERN_BLOB_DIR;else process.env.TERN_BLOB_DIR=previous}
+})
+test('worker thumbnails stage into Tern blob cache once and are not retained after the cache reply',async()=>{
+ const previous=process.env.TERN_BLOB_DIR
+ const h=workerThumbnailHarness({surface:'acp',screen:false})
+ const blobs=join(h.dir,'blobs')
+ try{
+  mkdirSync(blobs)
+  process.env.TERN_BLOB_DIR=blobs
+  await h.open('a')
+  await waitForThumbnail(()=>h.nodes().some(node=>node.props.role==='omp.reads.image'))
+  expect(readFileSync(join(blobs,h.thumbnail.id))).toEqual(Buffer.from(h.thumbBytes))
+  expect(h.pushes(h.thumbBytes)).toEqual([])
+  expect(h.frames.some(frame=>frame.startsWith('\x1b_tsp;q;')&&frame.includes(h.thumbnail.id))).toBe(true)
+  expect(h.p['pendingWorkerBlobs'].size).toBe(1)
+  h.p.input(Buffer.from(apc('r',{r:'blobs',have:[h.thumbnail.id]})))
+  await settleThumbnails()
+  expect(h.p['pendingWorkerBlobs'].size).toBe(0)
+  expect(h.pushes(h.thumbBytes)).toEqual([])
+  expect(h.originalLoads).toEqual([])
+  h.dirty('a')
+  await settleThumbnails()
+  expect(h.pushes(h.thumbBytes)).toEqual([])
+ }finally{h.close();if(previous===undefined)delete process.env.TERN_BLOB_DIR;else process.env.TERN_BLOB_DIR=previous}
+})
+test('worker thumbnail loads ignore stale worker switches and late workerDirty updates',async()=>{
+ const previous=process.env.TERN_BLOB_DIR
+ delete process.env.TERN_BLOB_DIR
+ const h=workerThumbnailHarness({surface:'acp',screen:false})
+ try{
+  const release=h.defer()
+  await h.open('a')
+  expect(h.thumbLoads).toEqual([{workerId:'a',thumbnail:h.thumbnail}])
+  await h.open('b')
+  await waitForThumbnail(()=>h.nodes().some(node=>node.props.role==='omp.reads.image'&&node.props.blob===h.secondThumbnail.id))
+  await settleThumbnails()
+  expect(h.originalLoads).toEqual([])
+  const settled=h.frames.length
+  release()
+  await settleThumbnails()
+  expect(h.pushes(h.thumbBytes)).toEqual([])
+  expect(h.frames.slice(settled).filter(frame=>frame.startsWith('\x1b_tsp;f;')||frame.startsWith('\x1b_tsp;b;'))).toEqual([])
+  expect(h.nodes().filter(node=>node.props.role==='omp.reads.image').map(node=>node.props.blob)).toEqual([h.secondThumbnail.id])
+  h.dirty('a')
+  await settleThumbnails()
+  expect(h.frames.slice(settled).filter(frame=>frame.startsWith('\x1b_tsp;f;')||frame.startsWith('\x1b_tsp;b;'))).toEqual([])
+  expect(h.originalLoads).toEqual([])
+ }finally{h.close();if(previous===undefined)delete process.env.TERN_BLOB_DIR;else process.env.TERN_BLOB_DIR=previous}
+})
+test('worker thumbnails wait for image capability and load once it is negotiated',async()=>{
+ const previous=process.env.TERN_BLOB_DIR
+ delete process.env.TERN_BLOB_DIR
+ const h=workerThumbnailHarness({surface:'acp',screen:false})
+ try{
+  h.p.input(Buffer.from(apc('r',{r:'hello',kinds:['md','col'],credits:100})))
+  await h.open('a')
+  await settleThumbnails()
+  expect(h.thumbLoads).toEqual([])
+  expect(h.originalLoads).toEqual([])
+  expect(h.nodes().some(node=>node.props.role==='omp.reads.images'||node.props.role==='omp.reads.image')).toBe(false)
+  h.p.input(Buffer.from(apc('r',{r:'hello',kinds:['md','col','image'],credits:100})))
+  await waitForThumbnail(()=>h.nodes().some(node=>node.props.role==='omp.reads.image'))
+  expect(h.thumbLoads).toHaveLength(1)
+  expect(h.originalLoads).toEqual([])
+ }finally{h.close();if(previous===undefined)delete process.env.TERN_BLOB_DIR;else process.env.TERN_BLOB_DIR=previous}
+})
+for(const mode of workerReadPreviewModes)test(`worker ${mode.surface} ${mode.screen?'screen':'inline'} read-only thumbnail opens preserve originals and toast unavailable ones`,async()=>{
+ const previous=process.env.TERN_BLOB_DIR
+ delete process.env.TERN_BLOB_DIR
+ try{
+  const available=workerThumbnailHarness(mode,{readOnly:true})
+  try{
+   await available.open('a')
+   await waitForThumbnail(()=>available.nodes().some(node=>node.props.role==='omp.reads.image'))
+   available.ack()
+   await settleThumbnails()
+   const image=available.nodes().find(node=>node.props.role==='omp.reads.image')!
+   const openAction=nodeClick(image)
+   expect(openAction).toBe('orch.read.open='+image.id)
+   available.click(image.id,openAction!)
+   await waitForThumbnail(()=>available.opened.length===1)
+   expect(available.opened).toEqual([available.abs])
+   expect(available.actions).toEqual([])
+   expect(available.originalLoads).toEqual([])
+  }finally{available.close()}
+  const missing=workerThumbnailHarness(mode,{readOnly:true,missingOriginal:true})
+  try{
+   await missing.open('a')
+   await waitForThumbnail(()=>missing.nodes().some(node=>node.props.role==='omp.reads.image'))
+   missing.ack()
+   await settleThumbnails()
+   const image=missing.nodes().find(node=>node.props.role==='omp.reads.image')!
+   const openAction=nodeClick(image)
+   expect(openAction).toBe('orch.read.open='+image.id)
+   missing.click(image.id,openAction!)
+   await waitForThumbnail(()=>missing.nodes().some(node=>node.k==='toast'))
+   const toast=missing.nodes().find(node=>node.k==='toast')!
+   expect(toast.props.text).toBe('Original image changed or unavailable')
+   expect(toast.props.sub).toBe(basename(missing.abs))
+   expect(JSON.stringify(toast.props)).not.toContain(missing.dir)
+   expect(missing.opened).toEqual([])
+   expect(missing.actions).toEqual([])
+   expect(missing.originalLoads).toEqual([])
+  }finally{missing.close()}
+ }finally{if(previous===undefined)delete process.env.TERN_BLOB_DIR;else process.env.TERN_BLOB_DIR=previous}
+})
+test('production worker thumbnail GET validates hash/mime and returns bounded bytes without paths',async()=>{
+ const thumbBytes=encodePng(new Uint8Array([7,0,0,255]),1,1)
+ const hash=createHash('sha256').update(thumbBytes).digest('hex')
+ const calls:{path:string;body:unknown}[]=[]
+ let response:Response|undefined
+ const p=new TspProxy({workers:()=>[],action(){}},()=>{})
+ const bridge=createTrayBridge({pane:'pane',sourceAgent:'codex',proxy:()=>p,onWorkers(){},isReadOnly:()=>false,
+  request:(path:string,body:unknown)=>{calls.push({path,body});return Promise.resolve(response)}})
+ const thumbnail:WorkerThumbnail={id:hash,mime:'image/png',width:800,height:600,sourceHash:'a'.repeat(64),path:'C:\\private\\original.png'}
+ response=new Response(thumbBytes,{status:200})
+ expect(await bridge.loadThumbnail('w_a b',thumbnail)).toEqual(thumbBytes)
+ expect(calls).toEqual([{path:`/api/workers/${encodeURIComponent('w_a b')}/thumbnail?hash=${hash}`,body:undefined}])
+ expect(calls[0].path).not.toContain('private')
+ response=new Response(new Uint8Array(),{status:200})
+ expect(await bridge.loadThumbnail('w',thumbnail)).toBeUndefined()
+ response=new Response('missing',{status:404})
+ expect(await bridge.loadThumbnail('w',thumbnail)).toBeUndefined()
+ calls.length=0
+ expect(await bridge.loadThumbnail('w',{...thumbnail,id:'not-a-hash'})).toBeUndefined()
+ expect(await bridge.loadThumbnail('w',{...thumbnail,mime:'text/html'})).toBeUndefined()
+ expect(calls).toEqual([])
+})
+test('worker thumbnail controller rejects bytes that do not match the hash',async()=>{
+ const previous=process.env.TERN_BLOB_DIR
+ delete process.env.TERN_BLOB_DIR
+ const h=workerThumbnailHarness({surface:'acp',screen:false},{wrongThumbnail:true})
+ try{
+  await h.open('a')
+  await waitForThumbnail(()=>h.thumbLoads.length>0,20)
+  await settleThumbnails()
+  expect(h.thumbLoads).toEqual([{workerId:'a',thumbnail:h.thumbnail}])
+  expect(h.nodes().some(node=>node.props.role==='omp.reads.image'||node.props.role==='omp.reads.images')).toBe(false)
+  expect(h.pushes(h.thumbBytes)).toEqual([])
+  expect(h.originalLoads).toEqual([])
+ }finally{h.close();if(previous===undefined)delete process.env.TERN_BLOB_DIR;else process.env.TERN_BLOB_DIR=previous}
+})
+for(const mode of workerReadPreviewModes.filter(mode=>mode.screen))test(`worker ${mode.surface} screen toast waits for pending credit and renders after ACK`,async()=>{
+ const previous=process.env.TERN_BLOB_DIR
+ delete process.env.TERN_BLOB_DIR
+ const h=workerThumbnailHarness(mode,{missingOriginal:true})
+ try{
+  const surfaceId=await h.open('a')
+  await waitForThumbnail(()=>h.nodes().some(node=>node.props.role==='omp.reads.image'),20)
+  h.ack()
+  await settleThumbnails()
+  h.p.input(Buffer.from(apc('r',{r:'hello',features:['inline','tray','dock'],credits:1})))
+  const image=h.nodes().find(node=>node.props.role==='omp.reads.image')!
+  const before=h.frames.length
+  h.p.input(Buffer.from(oscEvent({sf:surfaceId,ev:'edit',id:'orch.worker.input.a',text:'x',from:0,to:0,cursor:1})))
+  expect(h.frames.length).toBe(before+1)
+  const blocked=h.frames.length
+  h.click(image.id,nodeClick(image)!)
+  await waitForThumbnail(()=>h.p['screenToastOps'].length>0,20)
+  expect(h.frames.length).toBe(blocked)
+  expect(h.nodes().some(node=>node.k==='toast')).toBe(false)
+  h.ack()
+  expect(h.frames.length).toBe(blocked+1)
+  const toast=h.nodes().find(node=>node.k==='toast')!
+  expect(toast.props).toMatchObject({text:'Original image changed or unavailable',sub:basename(h.abs)})
+  expect(JSON.stringify(toast.props)).not.toContain(h.dir)
+  expect(h.frames.at(-1)).toContain('orch.screen.toast.')
+ }finally{h.close();if(previous===undefined)delete process.env.TERN_BLOB_DIR;else process.env.TERN_BLOB_DIR=previous}
 })
 test('worker views resolve existing question-only ACP answers without a wake',async()=>{
  const {p,injected}=setup([{...w(workerId,'running'),name:'InspectorNaming'}],async id=>({

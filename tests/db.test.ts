@@ -214,3 +214,119 @@ INSERT INTO handoffs(id,sourcePane,sourceWindowKey,targetAgent,placement,cwd,tra
   }finally{s.close()}
  }finally{rmSync(dir,{recursive:true,force:true})}
 })
+
+test('tool thumbnails persist across restart, share bytes and stay scoped to the owning worker and tool',()=>{
+ const dir=mkdtempSync(join(tmpdir(),'orch-db-')),path=join(dir,'orch.sqlite')
+ const thumbnail={id:'a'.repeat(64),mime:'image/png',width:800,height:600,sourceHash:'b'.repeat(64),path:join(tmpdir(),'shot.png')}
+ const bytes=new Uint8Array([1,2,3,4])
+ try{
+  let s=new Store(path)
+  let workerId='',firstId:number|undefined
+  try{
+   const worker=s.createWorker({task:'work',pane:'p',cwd:'.',status:'done'})
+   workerId=worker.id
+   const other=s.createWorker({task:'other',pane:'p',cwd:'.',status:'done'})
+   const dispatch=s.createDispatch({workerId:worker.id,task:'work'})
+   const first=s.upsertTool({toolCallId:'call-1',workerId:worker.id,dispatchId:dispatch.id,label:'Read',state:'ok',t0:1,t1:2,target:thumbnail.path})
+   firstId=first.event.id
+   const second=s.upsertTool({toolCallId:'call-2',workerId:worker.id,dispatchId:dispatch.id,label:'Read',state:'ok',t0:3,t1:4,target:thumbnail.path})
+   expect(s.saveToolThumbnail(other.id,first.event.id!,thumbnail,bytes)).toBe(false)
+   expect(s.saveToolThumbnail(worker.id,999999,thumbnail,bytes)).toBe(false)
+   expect(s.hasToolThumbnail(first.event.id!)).toBe(false)
+   const running=s.upsertTool({toolCallId:'call-run',workerId:worker.id,dispatchId:dispatch.id,label:'Read',state:'run',t0:5,target:thumbnail.path})
+   expect(s.saveToolThumbnail(worker.id,running.event.id!,thumbnail,bytes)).toBe(false)
+   expect(s.hasToolThumbnail(running.event.id!)).toBe(false)
+   expect(s.saveToolThumbnail(worker.id,first.event.id!,thumbnail,bytes)).toBe(true)
+   expect(s.saveToolThumbnail(worker.id,first.event.id!,{...thumbnail,id:'c'.repeat(64)},new Uint8Array([9]))).toBe(false)
+   expect(s.saveToolThumbnail(worker.id,second.event.id!,thumbnail,new Uint8Array([9]))).toBe(true)
+   expect(Array.from(s.toolThumbnail(worker.id,thumbnail.id)!)).toEqual([1,2,3,4])
+   expect(s.toolThumbnail(other.id,thumbnail.id)).toBeUndefined()
+   expect(s.hasToolThumbnail(second.event.id!)).toBe(true)
+   expect(s.db.query<{count:number},[]>('SELECT COUNT(*) AS count FROM thumbnail_blobs').get()?.count).toBe(1)
+  }finally{s.close()}
+  s=new Store(path)
+  try{
+   const views=s.toolsForView(workerId)
+   expect(views.map(t=>t.thumbnail)).toEqual([thumbnail,thumbnail,undefined])
+   expect(views[0].id).toBe(firstId)
+   expect(s.tools(workerId).every(t=>!('thumbnail' in t))).toBe(true)
+   expect(s.trayEvents(workerId).every(t=>!('thumbnail' in t))).toBe(true)
+   expect(JSON.stringify(s.tools(workerId))).not.toContain('thumbnail')
+   expect(Array.from(s.toolThumbnail(workerId,thumbnail.id)!)).toEqual([1,2,3,4])
+  }finally{s.close()}
+ }finally{rmSync(dir,{recursive:true,force:true})}
+})
+
+test('untrusted tool updates cannot attach, replace or drop captured thumbnails',()=>{
+ const s=new Store()
+ try{
+  const worker=s.createWorker({task:'work',pane:'p',cwd:'.'})
+  const dispatch=s.createDispatch({workerId:worker.id,task:'work'})
+  const forged={id:'f'.repeat(64),mime:'image/png',width:1,height:1,sourceHash:'s',path:join(tmpdir(),'x.png')}
+  const untrustedAdd={toolCallId:'c1',workerId:worker.id,dispatchId:dispatch.id,label:'Read',state:'ok' as const,t0:1,target:forged.path,thumbnail:forged}
+  const tool=s.upsertTool(untrustedAdd)
+  expect(s.toolsForView(worker.id)[0]).not.toHaveProperty('thumbnail')
+  const thumbnail={id:'a'.repeat(64),mime:'image/png',width:10,height:20,sourceHash:'b'.repeat(64),path:join(tmpdir(),'x.png')}
+  expect(s.saveToolThumbnail(worker.id,tool.event.id!,thumbnail,new Uint8Array([5,6]))).toBe(true)
+  const untrustedUpdate={toolCallId:'c1',workerId:worker.id,dispatchId:dispatch.id,label:'Read',state:'ok' as const,t0:1,t1:5,thumbnail:{...thumbnail,id:'e'.repeat(64)}}
+  s.upsertTool(untrustedUpdate)
+  expect(s.toolsForView(worker.id)[0].thumbnail).toEqual(thumbnail)
+  expect(Array.from(s.toolThumbnail(worker.id,thumbnail.id)!)).toEqual([5,6])
+  expect(s.toolThumbnail(worker.id,'e'.repeat(64))).toBeUndefined()
+ }finally{s.close()}
+})
+
+test('pruning tool history removes thumbnails and orphaned bytes while shared bytes survive',()=>{
+ const s=new Store()
+ try{
+  const worker=s.createWorker({task:'work',pane:'p',cwd:'.',status:'done',settledAt:1})
+  const dispatch=s.createDispatch({workerId:worker.id,task:'work'})
+  s.finishDispatch(dispatch.id,'done',true)
+  const shared={id:'a'.repeat(64),mime:'image/png',width:10,height:10,sourceHash:'b'.repeat(64),path:join(tmpdir(),'a.png')}
+  const unique={id:'c'.repeat(64),mime:'image/png',width:5,height:5,sourceHash:'d'.repeat(64),path:join(tmpdir(),'b.png')}
+  const oldShared=s.upsertTool({toolCallId:'old-shared',workerId:worker.id,dispatchId:dispatch.id,label:'Read',state:'ok',t0:1,target:shared.path})
+  const oldUnique=s.upsertTool({toolCallId:'old-unique',workerId:worker.id,dispatchId:dispatch.id,label:'Read',state:'ok',t0:2,target:unique.path})
+  for(let i=0;i<33;i++)s.addTool({toolCallId:'extra-'+i,workerId:worker.id,dispatchId:dispatch.id,label:'Grep',state:'ok',t0:50+i})
+  const kept=s.upsertTool({toolCallId:'kept',workerId:worker.id,dispatchId:dispatch.id,label:'Read',state:'ok',t0:200,target:shared.path})
+  expect(s.saveToolThumbnail(worker.id,oldShared.event.id!,shared,new Uint8Array([1]))).toBe(true)
+  expect(s.saveToolThumbnail(worker.id,oldUnique.event.id!,unique,new Uint8Array([2]))).toBe(true)
+  expect(s.saveToolThumbnail(worker.id,kept.event.id!,shared,new Uint8Array([1]))).toBe(true)
+  for(let i=0;i<40;i++)s.createWorker({task:'other',pane:'p',cwd:'.',status:'done',settledAt:1000+i})
+  s.pruneWorkerHistory()
+  expect(s.hasToolThumbnail(oldShared.event.id!)).toBe(false)
+  expect(s.hasToolThumbnail(oldUnique.event.id!)).toBe(false)
+  expect(s.hasToolThumbnail(kept.event.id!)).toBe(true)
+  expect(Array.from(s.toolThumbnail(worker.id,shared.id)!)).toEqual([1])
+  expect(s.toolThumbnail(worker.id,unique.id)).toBeUndefined()
+  expect(s.db.query<{count:number},[]>('SELECT COUNT(*) AS count FROM thumbnail_blobs').get()?.count).toBe(1)
+  const views=s.toolsForView(worker.id)
+  expect(views.some(t=>t.id===oldShared.event.id||t.id===oldUnique.event.id)).toBe(false)
+  expect(views.find(t=>t.id===kept.event.id)?.thumbnail).toEqual(shared)
+ }finally{s.close()}
+})
+
+test('opening an older database creates thumbnail tables and removes captures with deleted tools',()=>{
+ const dir=mkdtempSync(join(tmpdir(),'orch-db-')),path=join(dir,'orch.sqlite')
+ const shot=join(tmpdir(),'x.png')
+ try{
+  const legacy=new Database(path)
+  try{
+   legacy.exec(`CREATE TABLE workers(id TEXT PRIMARY KEY,name TEXT,windowKey TEXT,pane TEXT,task TEXT,model TEXT,effort TEXT,mode TEXT,status TEXT,dismissed INTEGER,createdAt INTEGER,updatedAt INTEGER,startedAt INTEGER,settledAt INTEGER,summary TEXT,output TEXT,error TEXT,reportPath TEXT,filesModified TEXT,toolCount INTEGER,tokens INTEGER,contextPct REAL,currentDoing TEXT,acpSessionId TEXT,executedModel TEXT,executedEffort TEXT,worktreePath TEXT,worktreeBranch TEXT,cwd TEXT,agent TEXT DEFAULT 'codex');
+CREATE TABLE tool_events(id INTEGER PRIMARY KEY AUTOINCREMENT,toolCallId TEXT,workerId TEXT,dispatchId TEXT,label TEXT,state TEXT,t0 INTEGER,t1 INTEGER,target TEXT,files TEXT,output TEXT);
+INSERT INTO workers(id,name,windowKey,pane,task,status,createdAt,updatedAt,cwd) VALUES ('old','old','win','pane','Old task','done',1,2,'.');`)
+   legacy.run('INSERT INTO tool_events(workerId,dispatchId,label,state,t0,target,files) VALUES (?,?,?,?,?,?,?)',['old','d','Read','ok',1,shot,'[]'])
+  }finally{legacy.close()}
+  const s=new Store(path)
+  try{
+   expect(s.toolsForView('old')).toMatchObject([{id:1,label:'Read'}])
+   expect(s.toolsForView('old')[0]).not.toHaveProperty('thumbnail')
+   const thumbnail={id:'a'.repeat(64),mime:'image/png',width:10,height:20,sourceHash:'b'.repeat(64),path:shot}
+   expect(s.saveToolThumbnail('old',1,thumbnail,new Uint8Array([7]))).toBe(true)
+   expect(s.hasToolThumbnail(1)).toBe(true)
+   s.db.run('DELETE FROM tool_events WHERE id=1')
+   expect(s.hasToolThumbnail(1)).toBe(false)
+   expect(s.toolThumbnail('old',thumbnail.id)).toBeUndefined()
+   expect(s.db.query('SELECT COUNT(*) AS count FROM thumbnail_blobs').get()).toEqual({count:0})
+  }finally{s.close()}
+ }finally{rmSync(dir,{recursive:true,force:true})}
+})

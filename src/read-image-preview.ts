@@ -9,7 +9,7 @@ import {mediaTool,runMediaTool} from './media-attachments'
 const ST='\x1b\\'
 export const MAX_BLOB_BYTES=16*1024*1024
 export const MAX_SVG_BYTES=256*1024
-const MAX_MEDIA_BYTES=64*1024*1024
+export const MAX_MEDIA_BYTES=64*1024*1024
 const MAX_RASTER_SIDE=4096
 const MAX_PREVIEW_SIDE=2048
 const SVG_MIME='image/svg+xml'

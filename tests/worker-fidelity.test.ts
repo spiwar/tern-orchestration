@@ -1,4 +1,5 @@
 import {afterEach,expect,test} from 'bun:test'
+import {createHash} from 'node:crypto'
 import {mkdtempSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
@@ -6,7 +7,7 @@ import {AcpWorkerRuntime} from '../src/acp-runtime'
 import {Broker} from '../src/broker'
 import {Store} from '../src/db'
 import {workerChatBlocks} from '../src/tsp-proxy'
-import type {ToolEvent,TranscriptEntry} from '../src/types'
+import type {ToolEvent,TranscriptEntry,WorkerThumbnail} from '../src/types'
 import {workerDiff} from '../src/worker-diff'
 import {providerUsage} from '../src/worker-output'
 import type {LoadedReadImage} from '../src/read-image-preview'
@@ -442,6 +443,7 @@ test('single view_image previews lazily through WorkerReadPreviews with the work
     return image
    },
    publish:(image,cached)=>published.push({id:image.id,cached}),
+   stage:async()=>false,
    refresh:()=>{},
    open:()=>{},
   })
@@ -470,6 +472,7 @@ test('single view_image previews lazily through WorkerReadPreviews with the work
   const missing=new WorkerReadPreviews({
    load:async()=>undefined,
    publish:()=>{},
+   stage:async()=>false,
    refresh:()=>{},
    open:()=>{},
   })
@@ -499,6 +502,7 @@ test('mixed read groups preview images while preserving non-image fallback secti
     ?{id:'blob-mixed',mime:'image/png',bytes:new Uint8Array([4,5]),kind:'blob',width:64,height:32,name:'preview.png',path,cachedInBlobDir:false}
     :undefined,
    publish:()=>{},
+   stage:async()=>false,
    refresh:()=>{},
    open:()=>{},
   })
@@ -542,6 +546,7 @@ test('shell, failed and running image reads never preview or group as successful
   const previews=new WorkerReadPreviews({
    load:async path=>{loads.push(path);return undefined},
    publish:()=>{},
+   stage:async()=>false,
    refresh:()=>{},
    open:()=>{},
   })
@@ -565,6 +570,222 @@ test('shell, failed and running image reads never preview or group as successful
   const body=render([tool(4,'view_image',{target:'shots/preview.png'})]).find(n=>n.k==='tool')!.c![0]
   expect(body).toMatchObject({k:'code',p:{text:'value 4',path:'shots/preview.png',start:1,numbers:true}})
   expect(loads).toEqual([join(dir,'shots','preview.png')])
+ }finally{
+  rmSync(dir,{recursive:true,force:true})
+ }
+})
+
+test.each(['acp','omp'] as const)('%s auto-loads single and grouped thumbnail reads with original dimensions and sanitized details',async surface=>{
+ const dir=mkdtempSync(join(tmpdir(),'worker-fidelity-'))
+ try{
+  const {store,view,worker,tool}=setup()
+  store.updateWorker(worker.id,{worktreePath:dir})
+  const loads:string[]=[],thumbLoads:{workerId:string;id:string}[]=[]
+  const bytes=new Map<string,Uint8Array>()
+  const thumb=(rel:string,width:number,height:number,raw:Uint8Array):WorkerThumbnail=>{
+   const id=createHash('sha256').update(raw).digest('hex')
+   bytes.set(id,raw)
+   return {id,mime:'image/png',width,height,sourceHash:'source-'+id.slice(0,12),path:join(dir,...rel.split('/'))}
+  }
+  const single=thumb('shots/single.png',1600,900,new Uint8Array([1,2,3]))
+  const grouped=thumb('shots/grouped.png',640,480,new Uint8Array([4,5,6]))
+  const previews=new WorkerReadPreviews({
+   load:async path=>{loads.push(path);return undefined},
+   publish:()=>{},
+   stage:async()=>false,
+   refresh:()=>{},
+   open:()=>{},
+   loadThumbnail:async (workerId,thumbnail)=>{thumbLoads.push({workerId,id:thumbnail.id});return bytes.get(thumbnail.id)},
+  })
+  const imageTool=(id:number,rel:string,thumbnail:WorkerThumbnail,overrides:Partial<ToolEvent>={}):ToolEvent=>tool(id,'View Image '+rel,{
+   kind:'read',target:rel,files:[rel],locations:[{path:rel}],
+   content:[
+    {type:'content',content:{type:'resource_link',name:rel,uri:rel}},
+    {type:'content',content:{type:'text',text:'detail '+id}},
+   ],
+   output:JSON.stringify({type:'resource_link',name:rel,uri:rel})+'\ndetail '+id,
+   thumbnail,...overrides,
+  })
+  const render=(tools:ToolEvent[])=>{previews.begin(worker.id);return workerChatBlocks({...view(),tools},false,surface,true,undefined,previews)}
+  const flush=async()=>{for(let i=0;i<16;i++)await Promise.resolve()}
+  const singleTool=imageTool(1,'shots/single.png',single)
+  const pending=render([singleTool])
+  expect(JSON.stringify(pending)).not.toContain('resource_link')
+  expect(flatten(pending).some(n=>n.k==='code'&&n.p?.text==='detail 1'&&n.p?.path==='shots/single.png')).toBe(true)
+  await flush()
+  const singleReady=render([singleTool])
+  const singleNode=singleReady.find(n=>n.k==='tool')!
+  expect(singleNode.p).toMatchObject({status:'done',took:5,collapsed:true})
+  expect(singleNode.p?.preview).toBeUndefined()
+  expect(singleNode.c?.[0]).toMatchObject({k:'row',p:{role:'omp.reads.images',wrap:true}})
+  const singleImage=flatten(singleReady).find(n=>n.k==='image')!
+  expect(singleImage.p).toMatchObject({role:'omp.reads.image',blob:single.id,w:1600,h:900,alt:'single.png',title:single.path,path:single.path})
+  expect(singleImage.c?.[0].p?.text).toBe('single.png · 1600×900')
+  expect(flatten(singleReady).filter(n=>n.k==='image')).toHaveLength(1)
+  expect(flatten(singleReady).some(n=>n.k==='code'&&n.p?.text==='detail 1'&&n.p?.path==='shots/single.png')).toBe(true)
+  expect(JSON.stringify(singleReady)).not.toContain('resource_link')
+  expect(loads).toEqual([])
+  expect(thumbLoads).toContainEqual({workerId:worker.id,id:single.id})
+
+  thumbLoads.length=0
+  const groupTools=[
+   tool(2,'Read',{target:'notes.txt',output:'notes body'}),
+   imageTool(3,'shots/grouped.png',grouped),
+   tool(4,'Read',{target:'b.ts',output:'b body'}),
+  ]
+  render(groupTools)
+  await flush()
+  const groupedReady=render(groupTools)
+  const group=groupedReady.find(n=>n.p?.role==='omp.tool.read')!
+  expect(group.p).toMatchObject({status:'done',collapsed:true})
+  expect(group.p?.preview).toBeUndefined()
+  expect(group.c?.[0]).toMatchObject({k:'row',p:{role:'omp.reads.images',wrap:true}})
+  const groupImage=flatten(group.c??[]).find(n=>n.k==='image')!
+  expect(groupImage.p).toMatchObject({role:'omp.reads.image',blob:grouped.id,w:640,h:480,alt:'grouped.png',title:grouped.path,path:grouped.path})
+  expect(groupImage.c?.[0].p?.text).toBe('grouped.png · 640×480')
+  const sections=group.c?.filter(n=>n.k==='section'&&n.p?.role==='omp.tool.file')??[]
+  expect(sections.map(n=>n.p?.head)).toEqual(['notes.txt','shots/grouped.png','b.ts'])
+  expect(flatten(group.c??[]).filter(n=>n.k==='image')).toHaveLength(1)
+  const texts=flatten(group.c??[]).map(n=>n.p?.text).filter((value):value is string=>typeof value==='string').join('\n')
+  expect(texts).toContain('notes body')
+  expect(texts).toContain('b body')
+  expect(texts).toContain('detail 3')
+  expect(JSON.stringify(group)).not.toContain('resource_link')
+  expect(loads).toEqual([])
+ }finally{
+  rmSync(dir,{recursive:true,force:true})
+ }
+})
+
+test.each(['acp','omp'] as const)('%s keeps sanitized thumbnail fallback when bytes are unavailable and preserves failed and running reads',async surface=>{
+ const dir=mkdtempSync(join(tmpdir(),'worker-fidelity-'))
+ try{
+  const {store,view,worker,tool}=setup()
+  store.updateWorker(worker.id,{worktreePath:dir})
+  const loads:string[]=[]
+  let thumbCalls=0
+  const missing:WorkerThumbnail={id:createHash('sha256').update(new Uint8Array([7,8,9])).digest('hex'),mime:'image/png',width:800,height:600,sourceHash:'missing-source',path:join(dir,'shots','missing.png')}
+  const previews=new WorkerReadPreviews({
+   load:async path=>{loads.push(path);return undefined},
+   publish:()=>{},
+   stage:async()=>false,
+   refresh:()=>{},
+   open:()=>{},
+   loadThumbnail:async()=>{thumbCalls++;return undefined},
+  })
+  const read=(id:number,rel:string,overrides:Partial<ToolEvent>={}):ToolEvent=>tool(id,'View Image '+rel,{
+   kind:'read',target:rel,files:[rel],locations:[{path:rel}],
+   content:[
+    {type:'content',content:{type:'resource_link',name:rel,uri:rel}},
+    {type:'content',content:{type:'text',text:'fallback '+id}},
+   ],
+   output:JSON.stringify({type:'resource_link',name:rel,uri:rel})+'\nfallback '+id,
+   thumbnail:missing,...overrides,
+  })
+  const render=(tools:ToolEvent[])=>{previews.begin(worker.id);return workerChatBlocks({...view(),tools},false,surface,true,undefined,previews)}
+  const flush=async()=>{for(let i=0;i<16;i++)await Promise.resolve()}
+  const single=read(1,'shots/missing.png')
+  render([single])
+  await flush()
+  const singleOut=render([single])
+  const singleNode=singleOut.find(n=>n.k==='tool')!
+  expect(singleNode.p).toMatchObject({status:'done',took:5})
+  expect(flatten(singleNode.c??[]).some(n=>n.k==='code'&&n.p?.text==='fallback 1'&&n.p?.path==='shots/missing.png')).toBe(true)
+  expect(flatten(singleOut).some(n=>n.k==='image')).toBe(false)
+  expect(JSON.stringify(singleOut)).not.toContain('resource_link')
+  render([single])
+  await flush()
+  render([single])
+  expect(thumbCalls).toBe(1)
+
+  const groupTools=[
+   tool(2,'Read',{target:'notes.txt',output:'notes body'}),
+   read(3,'shots/missing.png'),
+   tool(4,'Read',{target:'b.ts',output:'b body'}),
+  ]
+  render(groupTools)
+  await flush()
+  const grouped=render(groupTools)
+  const group=grouped.find(n=>n.p?.role==='omp.tool.read')!
+  const sections=group.c?.filter(n=>n.k==='section'&&n.p?.role==='omp.tool.file')??[]
+  expect(sections.map(n=>n.p?.head)).toEqual(['notes.txt','shots/missing.png','b.ts'])
+  expect(flatten(group.c??[]).some(n=>n.k==='image')).toBe(false)
+  expect(JSON.stringify(group)).not.toContain('resource_link')
+  expect(flatten(group.c??[]).some(n=>n.k==='code'&&n.p?.text==='fallback 3')).toBe(true)
+
+  const bareLink=JSON.stringify({type:'resource_link',name:'shots/bare.png',uri:'shots/bare.png'})
+  const bare=read(7,'shots/bare.png',{
+   content:[{type:'content',content:{type:'resource_link',name:'shots/bare.png',uri:'shots/bare.png'}}],
+   output:bareLink,
+  })
+  const bareOut=render([bare])
+  expect(flatten(bareOut).map(n=>n.p?.text).filter((value):value is string=>typeof value==='string')).toContain('shots/bare.png')
+  expect(flatten(bareOut).some(n=>n.k==='image')).toBe(false)
+  expect(JSON.stringify(bareOut)).not.toContain('resource_link')
+
+  const before=thumbCalls
+  const failed=read(5,'shots/failed.png',{state:'err',output:'read failed',content:[{type:'content',content:{type:'text',text:'read failed'}}]})
+  const running=read(6,'shots/running.png',{state:'run',t1:undefined,output:'reading'})
+  const broken=render([failed,running])
+  await flush()
+  expect(thumbCalls).toBe(before)
+  expect(loads).toEqual([])
+  expect(flatten(broken).some(n=>n.k==='image')).toBe(false)
+  const failedNode=broken.find(n=>n.id.endsWith('.tool.5'))!
+  expect(failedNode.p).toMatchObject({status:'error',took:5})
+  expect(failedNode.c?.[0]).toMatchObject({k:'code',p:{text:'read failed'}})
+  const runningNode=broken.find(n=>n.id.endsWith('.tool.6'))!
+  expect(runningNode.p).toMatchObject({status:'running',preview:'children'})
+  expect(runningNode.p?.took).toBeUndefined()
+  expect(runningNode.p?.age).toBeGreaterThanOrEqual(0)
+  expect(JSON.stringify(broken)).not.toContain('resource_link')
+ }finally{
+  rmSync(dir,{recursive:true,force:true})
+ }
+})
+
+test.each(['acp','omp'] as const)('%s keeps thumbnail-free reads on the lazy Show path when loadThumbnail is available',async surface=>{
+ const dir=mkdtempSync(join(tmpdir(),'worker-fidelity-'))
+ try{
+  const {store,view,worker,tool}=setup()
+  store.updateWorker(worker.id,{worktreePath:dir})
+  const loads:string[]=[]
+  let thumbCalls=0
+  const previews=new WorkerReadPreviews({
+   load:async path=>{
+    loads.push(path)
+    return path.endsWith('legacy.png')
+     ?{id:'blob-legacy',mime:'image/png',bytes:new Uint8Array([1]),kind:'blob',width:320,height:240,name:'legacy.png',path,cachedInBlobDir:false}
+     :undefined
+   },
+   publish:()=>{},
+   stage:async()=>false,
+   refresh:()=>{},
+   open:()=>{},
+   loadThumbnail:async()=>{thumbCalls++;return undefined},
+  })
+  const legacy=tool(1,'View Image shots/legacy.png',{
+   kind:'read',target:'shots/legacy.png',files:['shots/legacy.png'],locations:[{path:'shots/legacy.png'}],
+   content:[{type:'content',content:{type:'resource_link',name:'shots/legacy.png',uri:'shots/legacy.png'}}],
+   output:'legacy text',
+  })
+  const render=()=>{previews.begin(worker.id);return workerChatBlocks({...view(),tools:[legacy]},false,surface,true,undefined,previews)}
+  const flush=async()=>{for(let i=0;i<16;i++)await Promise.resolve()}
+  const initial=render()
+  const initialTool=initial.find(n=>n.k==='tool')!
+  expect(initialTool.c?.[0]).toMatchObject({k:'button',p:{text:'Show image'}})
+  expect(initialTool.c?.[0].p?.actions?.click).toMatch(/^orch\.read\.show=/)
+  expect(flatten(initial).some(n=>n.k==='image')).toBe(false)
+  expect(thumbCalls).toBe(0)
+  expect(loads).toEqual([])
+  const show=readActions(initial).find(action=>action.startsWith('orch.read.show='))!
+  expect(previews.handle(show)).toBe(true)
+  await flush()
+  const shown=render()
+  const image=flatten(shown).find(n=>n.k==='image')!
+  expect(image.p).toMatchObject({role:'omp.reads.image',blob:'blob-legacy',w:320,h:240,title:join(dir,'shots','legacy.png'),path:join(dir,'shots','legacy.png')})
+  expect(loads).toEqual([join(dir,'shots','legacy.png')])
+  expect(thumbCalls).toBe(0)
  }finally{
   rmSync(dir,{recursive:true,force:true})
  }
