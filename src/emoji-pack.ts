@@ -1,5 +1,5 @@
 import {closeSync,constants,fstatSync,openSync,readFileSync,readSync,readdirSync,realpathSync,statSync} from 'node:fs'
-import {extname,isAbsolute,join,relative,sep,win32} from 'node:path'
+import {dirname,extname,isAbsolute,join,relative,sep,win32} from 'node:path'
 
 type Emoji={name:string;path:string}
 export type EmojiPack=ReadonlyMap<string,Emoji>
@@ -8,7 +8,7 @@ const shortcode=/^[a-z0-9][a-z0-9_-]{1,31}$/
 const image=/\.(?:webp|png|svg|jpe?g|gif|avif|heif|heic)$/i
 const maxImageBytes=512*1024
 const maxTagBytes=1024*1024
-const images=new WeakMap<Emoji,{root:string;src?:string|null}>()
+const images=new WeakMap<Emoji,{root:string;template?:string;src?:string|null}>()
 
 function packFile(root:string,file:string){
  if(win32.isAbsolute(file)||file.split(/[\\/]/).includes('..')||file.includes(':'))return
@@ -29,6 +29,23 @@ function readManifest(root:string):Record<string,{file?:unknown;aliases?:unknown
  return {}
 }
 
+function imageTemplate(){
+ const launcher=process.env.TERN_EMOJI_LAUNCHER
+ if(!launcher||!isAbsolute(launcher))return
+ try{
+  const root=realpathSync.native(dirname(launcher))
+  const path=packFile(root,'emoji-image.json')
+  const bytes=path&&readBounded(root,path,4096)
+  if(!bytes)return
+  const template:unknown=JSON.parse(bytes.toString('utf8'))
+  if(typeof template!=='string')return
+  const match=/^!\[\{token\}\]\(data:image\/svg\+xml,((?:%[\da-fA-F]{2}|[\w.~-])+)\{src\}((?:%[\da-fA-F]{2}|[\w.~-])+)\)$/.exec(template)
+  if(!match)return
+  const xml=decodeURIComponent(match[1]+'{src}'+match[2])
+  if(/^<svg\b[^<>]*><image\b[^<>]*\shref="\{src\}"[^<>]*\/><\/svg>$/.test(xml)&&!/\son\w+\s*=|[\r\n]/i.test(xml))return template
+ }catch{}
+}
+
 export function loadEmojiPack(dir=process.env.TERN_EMOJI_PACK):EmojiPack|undefined{
  if(!dir||!isAbsolute(dir))return
  let root:string,files:string[]
@@ -37,6 +54,7 @@ export function loadEmojiPack(dir=process.env.TERN_EMOJI_PACK):EmojiPack|undefin
   files=readdirSync(root).sort()
  }catch{return}
  const pack=new Map<string,Emoji>()
+ const template=imageTemplate()
  const claimed=new Set<string>()
  const aliases=new Map<string,Emoji>()
  for(const [name,item] of Object.entries(readManifest(root))){
@@ -44,7 +62,7 @@ export function loadEmojiPack(dir=process.env.TERN_EMOJI_PACK):EmojiPack|undefin
   const path=packFile(root,item.file)
   if(!path||!image.test(path))continue
   const emoji={name,path}
-  images.set(emoji,{root})
+  images.set(emoji,{root,template})
   pack.set(name,emoji)
   claimed.add(path)
   if(Array.isArray(item.aliases))for(const alias of item.aliases){
@@ -58,7 +76,7 @@ export function loadEmojiPack(dir=process.env.TERN_EMOJI_PACK):EmojiPack|undefin
   const path=packFile(root,file)
   if(!path||!image.test(path)||claimed.has(path))continue
   const emoji={name,path}
-  images.set(emoji,{root})
+  images.set(emoji,{root,template})
   pack.set(name,emoji)
  }
  for(const [alias,emoji] of aliases)if(!pack.has(alias))pack.set(alias,emoji)
@@ -90,13 +108,13 @@ function imageFormat(bytes:Buffer){
  if(/^<svg[\s/>]/i.test(text))return 'svg+xml'
 }
 
-function readImage(root:string,path:string){
+function readBounded(root:string,path:string,limit:number){
  try{
   if(packFile(root,relative(root,path))!==path)return null
   const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK)
   try{
    const file=fstatSync(fd,{bigint:true})
-   if(!file.isFile()||file.size<=0n||file.size>BigInt(maxImageBytes))return null
+   if(!file.isFile()||file.size<=0n||file.size>BigInt(limit))return null
    const current=statSync(path,{bigint:true})
    if(current.dev!==file.dev||current.ino!==file.ino||realpathSync.native(path)!==path)return null
    const bytes=Buffer.allocUnsafe(Number(file.size))
@@ -107,9 +125,7 @@ function readImage(root:string,path:string){
     offset+=count
    }
    if(fstatSync(fd).size!==bytes.length)return null
-   const mime=imageFormat(bytes)
-   if(!mime)return null
-   return `data:image/${mime};base64,${bytes.toString('base64')}`
+   return bytes
   }finally{closeSync(fd)}
  }catch{return null}
 }
@@ -117,9 +133,14 @@ function readImage(root:string,path:string){
 function imageTag(emoji:Emoji,token:string){
  const entry=images.get(emoji)
  if(!entry)return
- if(entry.src===undefined)entry.src=readImage(entry.root,emoji.path)
+ if(entry.src===undefined){
+  const bytes=readBounded(entry.root,emoji.path,maxImageBytes)
+  const mime=bytes&&imageFormat(bytes)
+  entry.src=bytes&&mime?`data:image/${mime};base64,${bytes.toString('base64')}`:null
+ }
  const src=entry.src
  if(!src)return
+ if(entry.template)return entry.template.replace('{token}',token).replace('{src}',src)
  return `<img src="${src}" width="20" height="20" alt="${token}">`
 }
 

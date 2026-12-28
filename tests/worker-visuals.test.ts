@@ -4,6 +4,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {loadEmojiPack} from '../src/emoji-pack'
+import {markdownEmoji,withTemplate} from './helpers/emoji-template'
 import {updateView,type ViewNode} from '../src/fleet-chrome'
 import {workerChatBlocks} from '../src/tsp-proxy'
 import type {QueuedWorkerMessage,TranscriptEntry,ToolEvent,WorkerView} from '../src/types'
@@ -34,14 +35,21 @@ function entry(kind:TranscriptEntry['kind'],text:string,id=1,extra:Partial<Trans
 function all(nodes:ViewNode[]):ViewNode[]{
  return nodes.flatMap(node=>[node,...all(node.c??[])])
 }
-function emojiTag(bytes:Buffer){
- return `<img src="data:image/png;base64,${bytes.toString('base64')}" width="20" height="20" alt=":gigachad:">`
-}
+test('streaming worker replies use the launcher template before settlement',()=>{
+ const dir=tempDir(),bytes=Buffer.from('89504e470d0a1a0a','hex')
+ writeFileSync(join(dir,'gigachad.png'),bytes)
+ const pack=withTemplate(dir,()=>loadEmojiPack(dir))
+ for(const stream of [true,false]){
+  const child={id:'body',k:'md',p:{stream,text:'ok :gigachad:'}}
+  decorateWorkerReplies([{id:'reply',k:'col',p:{role:'omp.assistant'},c:[child]}],dir,true,pack)
+  expect(child.p.text).toBe('ok '+markdownEmoji(bytes,'png'))
+ }
+})
 
 test('worker chat decorates only direct assistant prose and the latest fallback while preserving transcript and worktree cwd',()=>{
  const dir=tempDir(),bytes=Buffer.from('89504e470d0a1a0a','hex')
  writeFileSync(join(dir,'gigachad.png'),bytes)
- const pack=loadEmojiPack(dir),tag=emojiTag(bytes),worktree='/repo/.worktrees/wt1'
+ const pack=withTemplate(dir,()=>loadEmojiPack(dir)),tag=markdownEmoji(bytes,'png'),worktree='/repo/.worktrees/wt1'
  const rawMessage=`:gigachad:\n<iframe src="https://example.org/demo" title="Compare" height="800"></iframe>\nAfter`
  const rawThought=`:gigachad:\n<iframe src="https://example.org/thought"></iframe>`
  const rawTask=`:gigachad:\n<iframe src="https://example.org/task"></iframe>`
@@ -84,7 +92,7 @@ test('worker chat decorates only direct assistant prose and the latest fallback 
 test('latest fallback output gets emoji and inline pages when a dispatch has no message entry',()=>{
  const dir=tempDir(),bytes=Buffer.from('89504e470d0a1a0a','hex')
  writeFileSync(join(dir,'gigachad.png'),bytes)
- const pack=loadEmojiPack(dir),tag=emojiTag(bytes),worktree='/repo/.worktrees/wt1'
+ const pack=withTemplate(dir,()=>loadEmojiPack(dir)),tag=markdownEmoji(bytes,'png'),worktree='/repo/.worktrees/wt1'
  const raw=`:gigachad:\n<iframe src="https://example.org/fallback" title="Fallback"></iframe>\nDone`
  const blocks=workerChatBlocks(workerView({worker:{output:raw}}))
  decorateWorkerReplies(blocks,worktree,true,pack)

@@ -1,5 +1,6 @@
 import {test,expect,vi,spyOn} from 'bun:test'
 import {wrappedReceipt} from '../omp-extension/tern-orchestration'
+import {markdownEmoji,withTemplate} from './helpers/emoji-template'
 import {TspProxy,type TspEvents,acpArgvAgent,acpChildEnv,apc,createInjectionWriter,createTrayBridge,inlineAgentNode,parseOsc7Path,stripShimsFromPath,tapeNode,trayFrame,trayNode,workerChatBlocks} from '../src/tsp-proxy'
 import {providerProfile} from '../src/provider-profiles'
 import {mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync} from 'node:fs'
@@ -3318,8 +3319,7 @@ function withEmojiProxy(check:(proxy:TspProxy,tag:string)=>void,image:Buffer=pix
   const file=join(dir,'gigachad.webp')
   writeFileSync(file,image)
   process.env.TERN_EMOJI_PACK=dir
-  const tag=`<img src="data:image/webp;base64,${image.toString('base64')}" width="20" height="20" alt=":gigachad:">`
-  check(setup([]).p,tag)
+  check(withTemplate(dir,()=>setup([]).p),markdownEmoji(image,'webp'))
  }finally{
   if(previous===undefined)delete process.env.TERN_EMOJI_PACK
   else process.env.TERN_EMOJI_PACK=previous
@@ -3767,7 +3767,7 @@ test('worker chat decoration expands emoji and pages in inline and screen chats 
  try{
   writeFileSync(join(dir,'gigachad.webp'),pixelWebp)
   process.env.TERN_EMOJI_PACK=dir
-  const tag=`<img src="data:image/webp;base64,${pixelWebp.toString('base64')}" width="20" height="20" alt=":gigachad:">`
+  const tag=markdownEmoji(pixelWebp,'webp')
   const src='<iframe src="https://example.org/demo" title="Demo"></iframe>'
   const raw=`:gigachad:\n${src}\nAfter`
   const worker={...w('w_visual','running'),name:'Visual',worktreePath:'/work/tree'}
@@ -3778,7 +3778,7 @@ test('worker chat decoration expands emoji and pages in inline and screen chats 
   const collect=(nodes:any[]):any[]=>nodes.flatMap(node=>[node,...collect(node.c??[])])
   const run=async(features?:string[])=>{
    const frames:string[]=[]
-   const p=new TspProxy({workers:()=>[worker],workerView:async()=>detail,action(){}},s=>{if(s.startsWith('\x1b_tsp;f;'))frames.push(s)})
+   const p=withTemplate(dir,()=>new TspProxy({workers:()=>[worker],workerView:async()=>detail,action(){}},s=>{if(s.startsWith('\x1b_tsp;f;'))frames.push(s)}))
    if(features)p.input(Buffer.from(apc('r',{r:'hello',features,credits:10})))
    acpOps(p,1,[composerMount,['add','main','acp',null,{id:'main',k:'col'}]])
    frames.length=0
@@ -3832,7 +3832,7 @@ test('large assistant emoji preserve base64 padding across TSP chunks without ex
   expect(chunks.every(chunk=>Buffer.byteLength(chunk)+2<=65_536)).toBe(true)
   expect(frames).not.toContain('tern-proxy-emoji-')
   const shown=tspFrameBody(frames).ops[0][4].p.text
-  expect(shown).toContain('==" width="20"')
+  expect(shown).toContain('==%22')
   expect(shown).toBe('ok '+tag)
   expect(p.captureTranscript()).toMatchObject([{role:'assistant',text:raw}])
  },image)
@@ -3893,7 +3893,7 @@ test('native emoji display leaves prompts, thoughts, news and tool subtrees alon
  const shown=added.find(op=>op[1]==='reply')![4]
  expect(shown.c[0].p.text).toBe('ok '+tag)
  expect(shown.c.slice(1)).toEqual(reply.c.slice(1))
- expect(JSON.stringify(added).match(/<img /g)).toHaveLength(1)
+ expect(JSON.stringify(added).match(/!\[:gigachad:\]\(/g)).toHaveLength(1)
  const changes=['user.text','prompt.text','result','reason','story','plain'].map(id=>['text',id,'append',' '+raw])
  expect(ompOps(p,2,changes)).toEqual(changes)
  expect(p.captureTranscript().at(-1)).toMatchObject({role:'assistant',text:raw+'\n'+raw+' '+raw,tools:[{output:raw+' '+raw}]})

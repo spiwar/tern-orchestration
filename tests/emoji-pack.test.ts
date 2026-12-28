@@ -2,7 +2,10 @@ import {afterEach,expect,test} from 'bun:test'
 import {mkdirSync,mkdtempSync,rmSync,symlinkSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {expandEmojiMarkdown,loadEmojiPack} from '../src/emoji-pack'
+import {expandEmojiMarkdown,loadEmojiPack as loadPack} from '../src/emoji-pack'
+import {fixtureTemplate,markdownEmoji,withLauncher,withTemplate} from './helpers/emoji-template'
+
+const loadEmojiPack=(dir:string)=>withLauncher(undefined,()=>loadPack(dir))
 
 const dirs:string[]=[]
 function tempDir(){
@@ -40,6 +43,35 @@ const samples:Record<string,Buffer>={
 function tag(name:string,type:string,data=samples[type]){
  return `<img src="data:image/${type};base64,${data.toString('base64')}" width="20" height="20" alt=":${name}:">`
 }
+
+test('launcher template is read once per pack, preserving aliases, MIME and Markdown exclusions',()=>{
+ const dir=tempDir(),plugin=tempDir()
+ manifest(dir,{win:{file:'win.png',aliases:['yay']}})
+ writeFileSync(join(dir,'win.png'),samples.webp)
+ writeFileSync(join(dir,'fake.png'),'not an image')
+ const pack=withTemplate(plugin,()=>loadPack(dir))
+ rmSync(join(plugin,'emoji-image.json'))
+ const raw='`:win:` [link](https://example.org/:win:) :fake:'
+ expect(expandEmojiMarkdown(raw+' :yay:',pack)).toBe(raw+' '+markdownEmoji(samples.webp,'webp',':yay:'))
+ expect(expandEmojiMarkdown(':win:',pack)).toBe(markdownEmoji(samples.webp,'webp',':win:'))
+})
+
+test('missing, relative, malformed, unsafe or oversized templates retain legacy HTML',()=>{
+ const dir=tempDir(),plugin=tempDir()
+ writeFileSync(join(dir,'win.png'),bytes)
+ const legacy=(launcher:string)=>expect(withLauncher(launcher,()=>expandEmojiMarkdown(':win:',loadPack(dir)))).toBe(tag('win','png'))
+ const launcher=join(plugin,'launch.ts')
+ legacy(launcher)
+ for(const data of ['{','{}',JSON.stringify(fixtureTemplate)+' '.repeat(4096),...[
+  fixtureTemplate.replace('{token}','token'),fixtureTemplate.replace('{src}','{src}{src}'),
+  fixtureTemplate.replace('{src}','{src} title'),fixtureTemplate.replace('{src}','{src})[link](x'),
+  fixtureTemplate.replace('svg+xml','html'),fixtureTemplate.replace('%3Cimage','%3Cscript'),
+ ].map(value=>JSON.stringify(value))]){
+  writeFileSync(join(plugin,'emoji-image.json'),data)
+  legacy(launcher)
+ }
+ withTemplate(plugin,()=>legacy('relative/launch.ts'))
+})
 
 test('manifest names, aliases and discovered images embed the original bytes with the matching MIME type',()=>{
  const dir=tempDir()
