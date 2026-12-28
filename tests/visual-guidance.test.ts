@@ -9,7 +9,7 @@ import {workerPreamble} from '../src/preamble'
 
 const shims=resolve('shims')
 
-test('base visual guidance includes inline and coordinator formatting guidance',()=>{
+test('base visual guidance includes the shared presentation hierarchy and ACP extras',()=>{
  const before=process.env.TERN_ORCH_VISUALS,previousHint=process.env.TERN_EMOJI_GUIDANCE
  try{
   process.env.TERN_ORCH_VISUALS='1'
@@ -17,9 +17,11 @@ test('base visual guidance includes inline and coordinator formatting guidance',
   const guidance=visualGuidance()
   expect(guidance.length).toBeGreaterThan(0)
   expect(guidance).not.toContain('\r')
-  for(const term of ['svg','mermaid','TikZ','render_widget','<iframe','agent://','proc://','tern-visuals'])expect(guidance).toContain(term)
+  expect(visualGuidance(process.env,{worker:true})).toBe(guidance)
+  for(const term of ['svg','mermaid','TikZ','render_widget','<iframe','agent://','proc://','tern-visuals','skill://tern-visuals','AutoGraph','TERN_ORCH_AUTOGRAPH=0','TERN_ORCH_EMBEDS=0','TERN_ORCH_VISUALS=0'])expect(guidance).toContain(term)
   for(const token of ['var(--fg)','var(--muted)','var(--border)','var(--surface)','var(--accent)','var(--success)','var(--warning)','var(--error)','var(--c1)','var(--c6)'])expect(guidance).toContain(token)
-  expect(guidance).toContain('In ACP coordinator')
+  expect(guidance).toContain('In ACP prose')
+  for(const term of ['In ACP coordinator prose','coordinator-only','target "coordinator"'])expect(guidance).not.toContain(term)
  }finally{
   if(previousHint!==undefined)process.env.TERN_EMOJI_GUIDANCE=previousHint
   if(before===undefined)delete process.env.TERN_ORCH_VISUALS
@@ -27,7 +29,7 @@ test('base visual guidance includes inline and coordinator formatting guidance',
  }
 })
 
-test('worker dispatches include only worker-safe inline Tern formatting and emoji guidance',()=>{
+test('worker dispatches include shared visual guidance plus operational widget and annotation metadata',()=>{
  const before=process.env.TERN_ORCH_VISUALS,previousHint=process.env.TERN_EMOJI_GUIDANCE
  try{
   process.env.TERN_ORCH_VISUALS='1'
@@ -39,7 +41,7 @@ test('worker dispatches include only worker-safe inline Tern formatting and emoj
    expect(workerGuidance).toContain('::::tabs')
    expect(workerGuidance).toContain('<iframe')
    expect(prompt).toContain(workerGuidance)
-   for(const term of ['render_widget','annotate_chat','agent://','proc://','fleet','In ACP coordinator'])expect(prompt).not.toContain(term)
+   for(const term of ['delegate_task','list_agents','send_to_worker','read_worker','stop_worker','handoff_session','message_session','fleet'])expect(prompt).not.toContain(term)
    expect(prompt).toEndWith('Task:\n'+task.task)
    if(textOnly){
     expect(prompt).toContain('text-only')
@@ -47,15 +49,22 @@ test('worker dispatches include only worker-safe inline Tern formatting and emoj
     expect(prompt).toContain('Report directly in your final answer')
     expect(prompt).not.toContain('read-only')
     expect(prompt).not.toContain('report_done')
+    expect(prompt).not.toContain('Use render_widget for native widgets')
+    expect(prompt).not.toContain('Use annotate_chat for review pins')
+    expect(prompt).not.toContain('target "coordinator"')
    }else{
     expect(prompt).toContain('Do this task yourself')
     expect(prompt).toContain('Optional report_done annotations must quote the coordinator\'s exact chat text.')
+    expect(prompt).toContain('Use render_widget for native widgets')
+    expect(prompt).toContain('Use annotate_chat for review pins')
+    expect(prompt).toContain('target "self"')
+    expect(prompt).toContain('target "coordinator"')
    }
   }
   process.env.TERN_EMOJI_GUIDANCE=hostHint
   const emojiPrompt=workerPreamble({workerId:'w_test',dispatchId:'d_test',task:'Compare both screenshots.'})
   expect(emojiPrompt).toContain(':win:')
-  expect(emojiPrompt).not.toContain('render_widget')
+  expect(emojiPrompt).toContain('::::tabs')
   process.env.TERN_ORCH_VISUALS='0'
   const muted=workerPreamble({workerId:'w_test',dispatchId:'d_test',task:'Compare both screenshots.'})
   expect(muted).not.toContain('::::tabs')

@@ -18,12 +18,6 @@ function visualInstructions(){
  return text
 }
 
-function stripCoordinator(text:string){
- const lines=text.split(/\r?\n/)
- const cut=lines.findIndex(line=>/^In ACP coordinator\b/.test(line))
- return (cut===-1?lines:lines.slice(0,cut)).join('\n').trimEnd()
-}
-
 function hasCopilotRoot(dirs:string){
  const same=(a:string,b:string)=>process.platform==='win32'?resolve(a).toLowerCase()===resolve(b).toLowerCase():resolve(a)===resolve(b)
  return dirs.split(',').some(path=>path.trim()&&same(path.trim(),copilotRoot))
@@ -39,8 +33,7 @@ function stripCopilotRoot(env:NodeJS.ProcessEnv){
 }
 
 export function visualGuidance(env:NodeJS.ProcessEnv=process.env,opts?:{worker?:boolean}){
- const source=env.TERN_ORCH_VISUALS==='0'?'':visualInstructions()
- const visuals=opts?.worker?stripCoordinator(source):source
+ const visuals=env.TERN_ORCH_VISUALS==='0'?'':visualInstructions()
  const emojis=env.TERN_EMOJI_GUIDANCE
  if(!emojis)return visuals
  if(!visuals||!opts?.worker&&env.TERN_ORCH_VISUAL_HINT==='1'&&hasCopilotRoot(env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS??''))return emojis

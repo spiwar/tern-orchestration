@@ -319,6 +319,17 @@ test('Copilot emoji guidance uses MCP when configured and falls back to prompt w
  expect(dedupOpened.params.mcpServers[0].headers).toEqual([{name:'Authorization',value:'Bearer tab-token'},{name:'x-tern-visual-hint',value:'0'}])
 })
 
+test('Copilot without directory instructions receives the shared visual prompt',async()=>{
+ const env={TERN_ORCH_VISUALS:'1',TERN_EMOJI_GUIDANCE:'',COPILOT_CUSTOM_INSTRUCTIONS_DIRS:undefined}
+ const h=gatewayHarness([visualMiddleware('copilot',()=>visualGuidance(env),{env})])
+ await h.fromClient({id:0,method:'initialize',params:{protocolVersion:1}})
+ await h.fromAgent({id:0,result:{agentCapabilities:{sessionCapabilities:{systemPrompt:{}}}}})
+ await h.fromClient({id:1,method:'session/new',params:{cwd:'.'}})
+ const text=h.agent.at(-1)!.params.systemPrompt.content.map((block:{text:string})=>block.text).join('\n')
+ expect(text).toBe(visualGuidance(env))
+ expect(text).toContain('skill://tern-visuals')
+})
+
 test('single-process visual+copilot gateway sets TERN_ORCH_COPILOT_BRIDGED and prevents double-bridging',async()=>{
  const dir=makeTempDir()
  const fixture=join(dir,'copilot-visual-acp.ts')

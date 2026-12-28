@@ -9,18 +9,28 @@ import {Store} from '../src/db'
 import {callTool} from '../src/mcp-server'
 import {defaultProfile,handoffMode,isTextOnlyMode,providerProfile,providerProfiles} from '../src/provider-profiles'
 import {inlineAgentNode,workerChatBlocks} from '../src/tsp-proxy'
+import {visualGuidance} from '../src/visual-guidance'
 import {settledWorker} from './helpers/settled-worker'
 
 const fixture=fileURLToPath(new URL('./helpers/parity-acp.ts',import.meta.url))
-let dir:string|undefined,broker:Broker|undefined
+let dir:string|undefined,broker:Broker|undefined,previousVisuals:string|undefined,visualEnvChanged=false
 afterEach(async()=>{
  try{await broker?.stop()}finally{
   if(dir)rmSync(dir,{recursive:true,force:true})
   dir=undefined;broker=undefined
  }
+ if(visualEnvChanged){
+  if(previousVisuals===undefined)delete process.env.TERN_ORCH_VISUALS
+  else process.env.TERN_ORCH_VISUALS=previousVisuals
+  visualEnvChanged=false
+  previousVisuals=undefined
+ }
 })
 
 async function setup(agents:Record<string,Record<string,string>>={codex:{},agy:{},copilot:{}}){
+ previousVisuals=process.env.TERN_ORCH_VISUALS
+ visualEnvChanged=true
+ process.env.TERN_ORCH_VISUALS='1'
  const dataDir=dir=mkdtempSync(join(tmpdir(),'orch-parity-'))
  const settingsPath=join(dataDir,'settings.json')
  const agentOverrides=Object.entries(agents).map(([id,env])=>({
@@ -270,7 +280,7 @@ test('Devin can report in Code mode but a matching title on another server still
 })
 
 test.each(['devin','zcode'])('%s distinguishes a direct tool approval from user input',async agent=>{
- const {b}=await setup({[agent]:{}})
+ const {b,calls}=await setup({[agent]:{}})
  const direct=await b.delegate({agent,mode:'full-access',task:'Approve tool'})
  expect(await settledWorker(b,direct.dispatch_id)).toMatchObject({status:'done',output:'{"outcome":{"outcome":"selected","optionId":"once"}}'})
  const delegated=await b.delegate({agent,mode:'full-access',task:'Ask question'})
@@ -283,6 +293,11 @@ test.each(['devin','zcode'])('%s distinguishes a direct tool approval from user 
  expect(permission.question).toContain('Write foo.txt')
  b.replyToWorker(permission.id,'deny')
  expect(await settledWorker(b,restricted.dispatch_id)).toMatchObject({status:'done',output:'{"outcome":{"outcome":"cancelled"}}'})
+ if(agent==='devin'){
+  const prompt=calls(agent).filter(call=>call.method==='session/prompt').at(-1)?.params.prompt[0].text
+  expect(prompt).toContain(visualGuidance(process.env,{worker:true}))
+  expect(prompt).not.toContain('report_done')
+ }
 })
 
 test.each(['agy','copilot'])('%s stores plan, diffs, normalized tools, mode and compaction, then clears the plan',async agent=>{
@@ -295,6 +310,13 @@ test.each(['agy','copilot'])('%s stores plan, diffs, normalized tools, mode and 
  const view=b.workerView(r.worker_id)!
  expect(view.worker).toMatchObject({mode:'read-only',currentMode:'agent',sessionTitle:'Provider-generated title'})
  expect(view.plan).toEqual([{content:'Draft',status:'completed',priority:'high'},{content:'Review',status:'in_progress'}])
+ expect(view.widgets).toEqual([])
+ expect(view.annotations).toEqual([])
+ const entry=calls(agent).find(call=>call.method==='session/new')?.params.mcpServers?.find((server:{name?:string})=>server.name==='tern-orchestration')
+ expect(entry?.env).toEqual(expect.arrayContaining([
+  {name:'TERN_ORCH_WORKER_ID',value:r.worker_id},
+  {name:'TERN_ORCH_DISPATCH_ID',value:r.dispatch_id},
+ ]))
  const snapshot=b.traySnapshot('p')[0]
  expect(snapshot).toMatchObject({planDone:0.5,mode:'agent'})
  expect(inlineAgentNode({...snapshot,status:'running'},undefined,false).c?.[1].p?.stats.done).toBe(0.5)
@@ -345,6 +367,7 @@ test.each(['load','','fail'])('closed follow-ups use session/load when supported
  if(resume)expect(load[0].params).toMatchObject({sessionId:'parity-session',cwd:process.cwd(),mcpServers:[{name:'tern-orchestration'}]})
  expect(receipt.filter(call=>call.method==='session/new')).toHaveLength(resume==='load'?1:2)
  const prompt=receipt.filter(call=>call.method==='session/prompt').at(-1).params.prompt[0].text
+ expect(prompt).toContain(visualGuidance(process.env,{worker:true}))
  if(resume==='load')expect(prompt).not.toContain('Prior work')
  else expect(prompt).toContain('Prior work (saved reference only):\n- done: Initial task\n  Result: Existing worker result.')
  expect(b.store.transcriptFor(first.worker_id).map(entry=>entry.text)).not.toContain('Replayed history.')

@@ -13,6 +13,7 @@ ${o.task}`
 Use the tern-orchestration MCP tools for all coordination.
 Do this task yourself; do not spawn subagents unless the task asks.
 ALWAYS call report_done exactly once when your task is complete, including read-only analysis and research. Pass dispatch_id: "${o.dispatchId}" for this dispatch, a short subject, and a summary of 3–5 concise sentences (at most 800 characters): what you did, what you found or verified, and what is left or any caveats. Use outcome: "failed" only if you could not finish the task; finished work that uncovered bugs or failing checks is still "done" — list the issues in summary. Include report_path and files_modified only for real files written or changed. Optional report_done annotations must quote the coordinator's exact chat text.
+Use render_widget for native widgets; widget references accompany your completion report automatically. Use annotate_chat for review pins: target "self" (default) pins your worker view; target "coordinator" adds live pins to the parent chat silently, without waking you or answering approvals.
 If blocked and need a human/coordinator decision, call ask_coordinator({dispatch_id,question,options}) and use the returned answer.
 Do not dump large raw logs into MCP responses.
 ${visuals}Task:

@@ -31,7 +31,7 @@ const httpStandard={...standard,mcpCapabilities:{http:true}}
 const stdioServer={name:'tern-orchestration',command:'bun',args:['run','cli.ts','mcp'],env:[]}
 const authHeader={name:'Authorization',value:'Bearer tab-token'}
 
-test.each(['codex','claude','custom'])('%s appends once on every supported open, never in a user turn',agent=>{
+test.each(['codex','claude','custom','omp'])('%s appends once on every supported open, never in a user turn',agent=>{
  const {params,bridge,sent}=start(agent)
  const original={cwd:'/work',mcpServers:[{name:'tools'}],systemPrompt:{mode:'append',content:[{type:'text',text:'Existing guidance'}]}}
  let previous=original
@@ -105,10 +105,21 @@ test('Antigravity omits lazy MCP tool guidance when tern-orchestration is absent
 })
 
 test('other providers do not receive lazy MCP tool guidance',()=>{
- for(const agent of ['codex','claude','custom']){
-  const {params}=start(agent,standard)
+ for(const agent of ['codex','claude','custom','omp','copilot']){
+  const {params}=start(agent,standard,{})
   const next=params('session/new',{mcpServers:[{name:'tern-orchestration'}]})
   expect(next.systemPrompt.content.at(-1).text).toBe(hint)
+ }
+})
+
+test('worker and coordinator visual guidance share one prompt across providers',()=>{
+ const env={TERN_ORCH_VISUALS:'1'}
+ const expected=visualGuidance(env,{worker:true})
+ for(const [agent,caps] of [['codex',standard],['claude',standard],['custom',standard],['omp',standard],['agy',agy],['copilot',standard]] as const){
+  const {params}=startGuidance(agent,()=>visualGuidance(env,{worker:true}),caps,env)
+  const next=params('session/new',{cwd:'work'})
+  const text=caps===agy?next._meta.antigravity.systemPrompt.append:next.systemPrompt.content.at(-1).text
+  expect(text).toBe(expected)
  }
 })
 
