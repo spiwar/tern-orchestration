@@ -476,6 +476,8 @@ tern.on("spawn", function(spec)
 	return spec
 end)
 tern.on("reopen", function(ev)
+	local name = basename(ev.shell or "")
+	if name == "wsl" or name == "wsl.exe" then return nil end
 	if bypass({}) then return nil end
 	if string.find(ev.command, "tsp-wrap", 1, true) then return nil end
 	local shell = shell_kind(ev.shell) or (windows and "powershell" or "sh")

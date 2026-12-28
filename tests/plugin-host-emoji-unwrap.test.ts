@@ -224,6 +224,20 @@ local rewritten = events.reopen(ev)
 assert(rewritten == [[& 'orch-bun' 'run' 'C:\Plugins\Orch\src\cli.ts' 'tsp-wrap' '--' 'C:\Tern App\tern.com' 'acp' '--restore' 'agy:it''s mine']], tostring(rewritten))
 `,windows))
 
+test('WSL reopen keeps native resume and fork commands for typed and explicit launches',()=>run(String.raw`
+for _, shell in ipairs({"wsl", "wsl.exe", [[C:\Windows\System32\wsl.exe]], "C:/Windows/System32/WSL.EXE", "/usr/bin/wsl"}) do
+	for _, command in ipairs({
+		[[omp --resume '/sessions/s.jsonl']],
+		[[omp --fork '/work/project/with space.jsonl']],
+		[[omp --session-id x --resume '/work/project/with space.jsonl']],
+	}) do
+		assert(events.reopen({shell = shell, agent = "omp", session = "/work/project/with space.jsonl", command = command}) == nil, shell .. ": " .. command)
+	end
+end
+local rewritten = events.reopen({shell = "cmd.exe", agent = "omp", command = [[omp --resume "C:\sessions\one.jsonl"]]})
+assert(rewritten == [["orch-bun" "run" "C:\Plugins\Orch\src\cli.ts" "tsp-wrap" "--" "omp.exe" "--resume" "C:\sessions\one.jsonl"]], tostring(rewritten))
+`,windows))
+
 test('ordinary agents and login shells keep the orchestration launch path',()=>run(String.raw`
 local plain = events.spawn({program = "sh", args = {"-c", "tern acp agy"}, env = {TERN_EXE = real}})
 same(plain.args, {"run", cli, "tsp-wrap", "--", real, "acp", "agy"})
@@ -233,4 +247,17 @@ env.TERN_ACP = "/Plugins Here/tern-emojis/shims/tern"
 env.TERN_PATH_PREPEND = "/Plugins Here/tern-emojis/shims:/tools"
 untouched("bash", {"-l"}, env)
 assert(env.TERN_ACP == "/plugins/orch/shims/tern" and env.TERN_PATH_PREPEND == "/plugins/orch/shims:/tools")
+`))
+
+test('native agent blocks keep shell wrapping through the spawn hook',()=>run(String.raw`
+for _, case in ipairs({
+	{"sh", {"-c", "omp"}, {"run", cli, "tsp-wrap", "--", "omp"}},
+	{"bash", {"-lc", "omp --resume '/sessions/s.jsonl'"}, {"run", cli, "tsp-wrap", "--", "omp", "--resume", "/sessions/s.jsonl"}},
+	{"pwsh.exe", {"-NoProfile", "-Command", "omp --resume '/sessions/s.jsonl'"}, {"run", cli, "tsp-wrap", "--", "omp", "--resume", "/sessions/s.jsonl"}},
+}) do
+	local spec = events.spawn({program = case[1], args = case[2], env = environment()})
+	assert(spec.program == inherited.TERN_ORCH_BUN, spec.program)
+	same(spec.args, case[3])
+	assert(spec.env.TERN_ORCH_TSP_WRAPPED == "1")
+end
 `))
