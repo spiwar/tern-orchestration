@@ -4822,6 +4822,8 @@ function workerThumbnailHarness(mode:WorkerReadPreviewMode,opts:{readOnly?:boole
  const secondThumbBytes=encodePng(new Uint8Array([0,7,0,255]),1,1)
  const thumbBlob=imageBlob(thumbBytes,'image/png')!
  const secondThumbBlob=imageBlob(secondThumbBytes,'image/png')!
+ const originalBlobId=imageBlob(original,'image/png')!.id
+ const secondOriginalBlobId=imageBlob(secondOriginal,'image/png')!.id
  const thumbnail:WorkerThumbnail={id:thumbBlob.id,mime:'image/png',width:2,height:1,sourceHash:createHash('sha256').update(original).digest('hex'),path:firstAbs}
  const secondThumbnail:WorkerThumbnail={id:secondThumbBlob.id,mime:'image/png',width:2,height:1,sourceHash:createHash('sha256').update(secondOriginal).digest('hex'),path:secondAbs}
  const thumbBytesById=new Map([[thumbnail.id,thumbBytes],[secondThumbnail.id,secondThumbBytes]])
@@ -4922,7 +4924,23 @@ function workerThumbnailHarness(mode:WorkerReadPreviewMode,opts:{readOnly?:boole
  const dirty=(id='a')=>p.workerDirty(id)
  const setThumbnails=(id='a')=>{tools[id]=buildTools(true,id)}
  const pushes=(bytes:Uint8Array)=>frames.filter(frame=>frame.startsWith('\x1b_tsp;b;')&&frame.includes(Buffer.from(bytes).toString('base64')))
- return{p,dir,abs:firstAbs,secondAbs,thumbnail,secondThumbnail,thumbBytes,secondThumbBytes,originalLoads,thumbLoads,opened,actions,frames,open,ack,ui,nodes,click,toggle,defer,dirty,setThumbnails,pushes,close:()=>rmSync(dir,{recursive:true,force:true})}
+ const imageBlobs=()=>{
+  const blobs:string[]=[]
+  for(const frame of frames){
+   if(!frame.startsWith('\x1b_tsp;f;'))continue
+   for(const op of frameOps(frame)){
+    const root=op[0]==='add'?op[4]:op[0]==='set'?op[2]:undefined
+    const walk=(node:any)=>{
+     if(!node||typeof node!=='object')return
+     if(node.p?.role==='omp.reads.image'&&typeof node.p.blob==='string')blobs.push(node.p.blob)
+     if(Array.isArray(node.c))for(const child of node.c)walk(child)
+    }
+    walk(root)
+   }
+  }
+  return blobs
+ }
+ return{p,dir,abs:firstAbs,secondAbs,original,secondOriginal,originalBlobId,secondOriginalBlobId,thumbnail,secondThumbnail,thumbBytes,secondThumbBytes,originalLoads,thumbLoads,opened,actions,frames,open,ack,ui,nodes,click,toggle,defer,dirty,setThumbnails,pushes,imageBlobs,close:()=>rmSync(dir,{recursive:true,force:true})}
 }
 for(const mode of workerReadPreviewModes)test(`worker ${mode.surface} ${mode.screen?'screen':'inline'} shows cached read thumbnails automatically without toggles or original loads`,async()=>{
  const previous=process.env.TERN_BLOB_DIR
@@ -4930,16 +4948,18 @@ for(const mode of workerReadPreviewModes)test(`worker ${mode.surface} ${mode.scr
  const h=workerThumbnailHarness(mode)
  try{
   await h.open('a')
-  await settleThumbnails()
+  await waitForThumbnail(()=>h.nodes().some(node=>node.props.role==='omp.reads.image'&&node.props.blob===h.originalBlobId))
   expect(h.originalLoads).toEqual([])
   expect(h.thumbLoads).toEqual([{workerId:'a',thumbnail:h.thumbnail}])
+  expect(h.imageBlobs()[0]).toBe(h.thumbnail.id)
   const images=h.nodes().filter(node=>node.props.role==='omp.reads.image')
   expect(images).toHaveLength(1)
-  expect(images[0].props.blob).toBe(h.thumbnail.id)
+  expect(images[0].props.blob).toBe(h.originalBlobId)
   expect(h.nodes().some(node=>node.props.role==='omp.reads.images')).toBe(true)
   const openAction=nodeClick(images[0])
   expect(openAction).toStartWith('orch.read.open=')
   expect(h.pushes(h.thumbBytes)).toHaveLength(1)
+  expect(h.pushes(h.original)).toHaveLength(1)
   const tool=h.nodes().find(node=>node.k==='tool'&&node.id.includes('.tool.'))!
   expect(tool.props.collapsed).toBe(true)
   h.dirty('a')
@@ -4948,6 +4968,7 @@ for(const mode of workerReadPreviewModes)test(`worker ${mode.surface} ${mode.scr
   h.toggle(tool.id,false)
   await settleThumbnails()
   expect(h.pushes(h.thumbBytes)).toHaveLength(1)
+  expect(h.pushes(h.original)).toHaveLength(1)
   expect(h.originalLoads).toEqual([])
   expect(h.thumbLoads).toHaveLength(1)
   expect(h.nodes().filter(node=>node.props.role==='omp.reads.image')).toHaveLength(1)
@@ -4978,16 +4999,19 @@ for(const mode of workerReadPreviewModes)for(const grouped of [false,true])for(c
   expect(h.originalLoads).toEqual(shown?(grouped?[h.abs,h.secondAbs]:[h.abs]):[])
   h.setThumbnails('a')
   h.dirty('a')
-  const expectedIds=[h.thumbnail.id,h.secondThumbnail.id].slice(0,grouped?2:1).sort()
+  const expectedThumbs=[h.thumbnail.id,h.secondThumbnail.id].slice(0,grouped?2:1)
+  const expectedIds=[h.originalBlobId,h.secondOriginalBlobId].slice(0,grouped?2:1).sort()
   const readImages=()=>h.nodes().filter(node=>node.props.role==='omp.reads.image')
   for(let i=0;i<100;i++){
    h.ack()
    const images=readImages()
-   if(images.length===expectedIds.length&&images.map(node=>String(node.props.blob)).sort().join()===expectedIds.join())break
+   if(images.length===expectedIds.length&&images.map(node=>String(node.props.blob)).sort().join()===expectedIds.join()&&
+    expectedThumbs.every(id=>h.imageBlobs().includes(id)))break
    await settleThumbnails()
   }
   const images=readImages()
   expect(images.map(node=>node.props.blob).sort()).toEqual(expectedIds)
+  expect(expectedThumbs.every(id=>h.imageBlobs().includes(id))).toBe(true)
   expect(h.originalLoads).toHaveLength(originalLoadsBefore)
   expect(h.thumbLoads).toHaveLength(grouped?2:1)
   const tool=h.nodes().find(node=>node.k==='tool'&&node.id.includes('.tool.'))!
@@ -5017,19 +5041,45 @@ test('worker thumbnails stage into Tern blob cache once and are not retained aft
   mkdirSync(blobs)
   process.env.TERN_BLOB_DIR=blobs
   await h.open('a')
-  await waitForThumbnail(()=>h.nodes().some(node=>node.props.role==='omp.reads.image'))
+  await waitForThumbnail(()=>h.nodes().some(node=>node.props.role==='omp.reads.image'&&node.props.blob===h.originalBlobId))
+  const queries=()=>h.frames.filter(frame=>frame.startsWith('\x1b_tsp;q;')).map(frame=>JSON.parse(frame.slice('\x1b_tsp;q;'.length,-2)).ids[0])
+  await waitForThumbnail(()=>queries().includes(h.thumbnail.id)&&queries().includes(h.originalBlobId))
   expect(readFileSync(join(blobs,h.thumbnail.id))).toEqual(Buffer.from(h.thumbBytes))
+  expect(readFileSync(join(blobs,h.originalBlobId))).toEqual(Buffer.from(h.original))
   expect(h.pushes(h.thumbBytes)).toEqual([])
-  expect(h.frames.some(frame=>frame.startsWith('\x1b_tsp;q;')&&frame.includes(h.thumbnail.id))).toBe(true)
-  expect(h.p['pendingWorkerBlobs'].size).toBe(1)
-  h.p.input(Buffer.from(apc('r',{r:'blobs',have:[h.thumbnail.id]})))
+  expect(h.pushes(h.original)).toEqual([])
+  expect(h.p['pendingWorkerBlobs'].size).toBe(2)
+  for(const id of queries())h.p.input(Buffer.from(apc('r',{r:'blobs',have:[id]})))
   await settleThumbnails()
   expect(h.p['pendingWorkerBlobs'].size).toBe(0)
   expect(h.pushes(h.thumbBytes)).toEqual([])
+  expect(h.pushes(h.original)).toEqual([])
   expect(h.originalLoads).toEqual([])
   h.dirty('a')
   await settleThumbnails()
   expect(h.pushes(h.thumbBytes)).toEqual([])
+  expect(h.pushes(h.original)).toEqual([])
+ }finally{h.close();if(previous===undefined)delete process.env.TERN_BLOB_DIR;else process.env.TERN_BLOB_DIR=previous}
+})
+test('staged worker originals replace corrupt cache entries and fall back to b only on a miss',async()=>{
+ const previous=process.env.TERN_BLOB_DIR
+ const h=workerThumbnailHarness({surface:'acp',screen:false})
+ const blobs=join(h.dir,'blobs')
+ try{
+  mkdirSync(blobs)
+  writeFileSync(join(blobs,h.originalBlobId),'corrupt')
+  process.env.TERN_BLOB_DIR=blobs
+  await h.open('a')
+  await waitForThumbnail(()=>h.nodes().some(node=>node.props.role==='omp.reads.image'&&node.props.blob===h.originalBlobId))
+  const queries=()=>h.frames.filter(frame=>frame.startsWith('\x1b_tsp;q;')).map(frame=>JSON.parse(frame.slice('\x1b_tsp;q;'.length,-2)).ids[0])
+  await waitForThumbnail(()=>queries().includes(h.thumbnail.id)&&queries().includes(h.originalBlobId))
+  expect(readFileSync(join(blobs,h.originalBlobId))).toEqual(Buffer.from(h.original))
+  expect([...h.p['pendingWorkerBlobs'].values()].every(entry=>entry.bytes===undefined)).toBe(true)
+  for(const id of queries())h.p.input(Buffer.from(apc('r',{r:'blobs',have:id===h.thumbnail.id?[id]:[]})))
+  await waitForThumbnail(()=>h.pushes(h.original).length===1)
+  expect(h.pushes(h.original)).toHaveLength(1)
+  expect(h.pushes(h.thumbBytes)).toEqual([])
+  expect(h.p['pendingWorkerBlobs'].size).toBe(0)
  }finally{h.close();if(previous===undefined)delete process.env.TERN_BLOB_DIR;else process.env.TERN_BLOB_DIR=previous}
 })
 test('worker thumbnail loads ignore stale worker switches and late workerDirty updates',async()=>{
@@ -5041,15 +5091,18 @@ test('worker thumbnail loads ignore stale worker switches and late workerDirty u
   await h.open('a')
   expect(h.thumbLoads).toEqual([{workerId:'a',thumbnail:h.thumbnail}])
   await h.open('b')
-  await waitForThumbnail(()=>h.nodes().some(node=>node.props.role==='omp.reads.image'&&node.props.blob===h.secondThumbnail.id))
+  await waitForThumbnail(()=>h.nodes().some(node=>node.props.role==='omp.reads.image'&&node.props.blob===h.secondOriginalBlobId))
   await settleThumbnails()
   expect(h.originalLoads).toEqual([])
+  expect(h.pushes(h.thumbBytes)).toEqual([])
+  expect(h.pushes(h.original)).toEqual([])
+  expect(h.imageBlobs()[0]).toBe(h.secondThumbnail.id)
   const settled=h.frames.length
   release()
   await settleThumbnails()
   expect(h.pushes(h.thumbBytes)).toEqual([])
   expect(h.frames.slice(settled).filter(frame=>frame.startsWith('\x1b_tsp;f;')||frame.startsWith('\x1b_tsp;b;'))).toEqual([])
-  expect(h.nodes().filter(node=>node.props.role==='omp.reads.image').map(node=>node.props.blob)).toEqual([h.secondThumbnail.id])
+  expect(h.nodes().filter(node=>node.props.role==='omp.reads.image').map(node=>node.props.blob)).toEqual([h.secondOriginalBlobId])
   h.dirty('a')
   await settleThumbnails()
   expect(h.frames.slice(settled).filter(frame=>frame.startsWith('\x1b_tsp;f;')||frame.startsWith('\x1b_tsp;b;'))).toEqual([])
@@ -5068,7 +5121,7 @@ test('worker thumbnails wait for image capability and load once it is negotiated
   expect(h.originalLoads).toEqual([])
   expect(h.nodes().some(node=>node.props.role==='omp.reads.images'||node.props.role==='omp.reads.image')).toBe(false)
   h.p.input(Buffer.from(apc('r',{r:'hello',kinds:['md','col','image'],credits:100})))
-  await waitForThumbnail(()=>h.nodes().some(node=>node.props.role==='omp.reads.image'))
+  await waitForThumbnail(()=>h.nodes().some(node=>node.props.role==='omp.reads.image'&&node.props.blob===h.originalBlobId))
   expect(h.thumbLoads).toHaveLength(1)
   expect(h.originalLoads).toEqual([])
  }finally{h.close();if(previous===undefined)delete process.env.TERN_BLOB_DIR;else process.env.TERN_BLOB_DIR=previous}

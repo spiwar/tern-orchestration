@@ -708,8 +708,8 @@ test.each(['acp','omp'] as const)('%s auto-loads single and grouped thumbnail re
   expect(singleNode.p?.preview).toBeUndefined()
   expect(singleNode.c?.[0]).toMatchObject({k:'row',p:{role:'omp.reads.images',wrap:true}})
   const singleImage=flatten(singleReady).find(n=>n.k==='image')!
-  expect(singleImage.p).toMatchObject({role:'omp.reads.image',blob:single.id,w:1600,h:900,alt:'single.png',title:single.path,path:single.path})
-  expect(singleImage.c?.[0].p?.text).toBe('single.png · 1600×900')
+  expect(singleImage.p).toMatchObject({role:'omp.reads.image',blob:single.id,w:1600,h:900,alt:'single.png (preview only)',title:single.path,path:single.path})
+  expect(singleImage.c?.[0].p?.text).toBe('single.png · 1600×900 · preview only')
   expect(flatten(singleReady).filter(n=>n.k==='image')).toHaveLength(1)
   expect(flatten(singleReady).some(n=>n.k==='code'&&n.p?.text==='detail 1'&&n.p?.path==='shots/single.png')).toBe(true)
   expect(JSON.stringify(singleReady)).not.toContain('resource_link')
@@ -730,8 +730,8 @@ test.each(['acp','omp'] as const)('%s auto-loads single and grouped thumbnail re
   expect(group.p?.preview).toBeUndefined()
   expect(group.c?.[0]).toMatchObject({k:'row',p:{role:'omp.reads.images',wrap:true}})
   const groupImage=flatten(group.c??[]).find(n=>n.k==='image')!
-  expect(groupImage.p).toMatchObject({role:'omp.reads.image',blob:grouped.id,w:640,h:480,alt:'grouped.png',title:grouped.path,path:grouped.path})
-  expect(groupImage.c?.[0].p?.text).toBe('grouped.png · 640×480')
+  expect(groupImage.p).toMatchObject({role:'omp.reads.image',blob:grouped.id,w:640,h:480,alt:'grouped.png (preview only)',title:grouped.path,path:grouped.path})
+  expect(groupImage.c?.[0].p?.text).toBe('grouped.png · 640×480 · preview only')
   const sections=group.c?.filter(n=>n.k==='section'&&n.p?.role==='omp.tool.file')??[]
   expect(sections.map(n=>n.p?.head)).toEqual(['notes.txt','shots/grouped.png','b.ts'])
   expect(flatten(group.c??[]).filter(n=>n.k==='image')).toHaveLength(1)

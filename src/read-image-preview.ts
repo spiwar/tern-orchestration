@@ -1,6 +1,6 @@
 import {createHash} from 'node:crypto'
-import {existsSync} from 'node:fs'
-import {mkdtemp,open,readFile,rename,rm,stat,unlink,writeFile} from 'node:fs/promises'
+import {constants,existsSync} from 'node:fs'
+import {lstat,mkdtemp,open,rename,rm,stat,unlink,writeFile} from 'node:fs/promises'
 import {homedir,tmpdir} from 'node:os'
 import {basename,extname,isAbsolute,join,resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
@@ -271,18 +271,68 @@ export function displayImageBlob(bytes:Uint8Array,mime:string,dims=parseImageDim
  return {...dims,id:createHash('sha256').update(bytes).digest('hex'),bytes,mime}
 }
 
+type ReadOptions={signal?:AbortSignal;cache?:boolean;exact?:boolean}
+
+export function readBoundedFile(path:string,limit:number,options:{digestOnly:true}):Promise<string|undefined>
+export function readBoundedFile(path:string,limit:number,options?:ReadOptions):Promise<Uint8Array|undefined>
+export async function readBoundedFile(path:string,limit:number,{signal,cache,exact,digestOnly}:ReadOptions&{digestOnly?:boolean}={}):Promise<string|Uint8Array|undefined>{
+ if(signal?.aborted)return
+ const validSize=(size:number)=>exact?size===limit:size>0&&size<=limit
+ let handle
+ try{
+  const before=cache?await lstat(path):await stat(path)
+  if(!before.isFile()||!validSize(before.size))return
+  handle=await open(path,cache?constants.O_RDONLY|(constants.O_NOFOLLOW??0):'r')
+  const info=await handle.stat()
+  if(!info.isFile()||!validSize(info.size))return
+  if(cache&&info.size!==before.size)return
+  const hash=digestOnly?createHash('sha256'):undefined
+  const bytes=new Uint8Array(hash?64*1024:info.size)
+  let offset=0
+  while(offset<info.size){
+   if(signal?.aborted)return
+   const length=Math.min(bytes.byteLength,info.size-offset)
+   const {bytesRead}=await handle.read(bytes,hash?0:offset,length,offset)
+   if(bytesRead<=0)return
+   hash?.update(bytes.subarray(0,bytesRead))
+   offset+=bytesRead
+  }
+  if(signal?.aborted)return
+  if((await handle.read(new Uint8Array(1),0,1,info.size)).bytesRead>0)return
+  return hash?hash.digest('hex'):bytes
+ }catch{return}
+ finally{await handle?.close().catch(()=>{})}
+}
+
+async function matchesStaged(path:string,bytes:Uint8Array){
+ const existing=await readBoundedFile(path,bytes.byteLength,{cache:true,exact:true})
+ return !!existing&&Buffer.from(existing.buffer,existing.byteOffset,existing.byteLength).equals(bytes)
+}
+
 export async function stageImageBlob({id,bytes}:StagedBlob,blobDir=process.env.TERN_BLOB_DIR){
  if(!blobDir||!existsSync(blobDir))return false
  const dest=join(blobDir,id)
- if(existsSync(dest))return true
+ if(await matchesStaged(dest,bytes))return true
+ let existing
+ try{existing=await lstat(dest)}catch{}
+ if(existing&&(!existing.isFile()||existing.isSymbolicLink()))return false
  const tmp=join(blobDir,`${id}.tmp.${process.pid}.${++tmpCounter}`)
  try{
-  await writeFile(tmp,bytes)
-  await rename(tmp,dest)
+  await writeFile(tmp,bytes,{flag:'wx'})
+  try{await rename(tmp,dest)}
+  catch{
+   if(await matchesStaged(dest,bytes))return true
+   let current
+   try{current=await lstat(dest)}catch{}
+   if(current&&(!current.isFile()||current.isSymbolicLink()))return false
+   if(current)await rm(dest,{force:true})
+   await rename(tmp,dest)
+  }
   return true
  }catch{
+  return matchesStaged(dest,bytes)
+ }finally{
   try{await unlink(tmp)}catch{}
-  return existsSync(dest)
  }
 }
 
@@ -296,8 +346,8 @@ export async function transcodePreviewBlob(path:string):Promise<ImageBlob|undefi
    try{
     await runMediaTool('ffmpeg',['-i',path,'-frames:v','1','-vf',scale,'-q:v',quality,out])
    }catch{return undefined}
-   let bytes:Uint8Array
-   try{bytes=await readFile(out)}catch{continue}
+   const bytes=await readBoundedFile(out,MAX_BLOB_BYTES)
+   if(!bytes)continue
    const blob=imageBlob(bytes,'image/jpeg')
    if(blob)return blob
   }
@@ -318,9 +368,8 @@ export async function loadReadImagePreview(
  if(!info.isFile()||info.size<=0)return undefined
  const name=basename(path)
  if(svg){
-  if(info.size>MAX_SVG_BYTES)return undefined
-  let bytes:Uint8Array
-  try{bytes=await readFile(path)}catch{return undefined}
+  const bytes=await readBoundedFile(path,MAX_SVG_BYTES)
+  if(!bytes)return undefined
   if(!/<svg\b/i.test(Buffer.from(bytes).toString('utf8')))return undefined
   const blob:StagedBlob={id:createHash('sha256').update(bytes).digest('hex'),mime:SVG_MIME,bytes}
   return {kind:'svg',...blob,name,path,cachedInBlobDir:await stageImageBlob(blob,blobDir)}
@@ -338,8 +387,8 @@ export async function loadReadImagePreview(
   if(!preview)return undefined
   return {kind:'blob',...preview,name,path,cachedInBlobDir:await stageImageBlob(preview,blobDir)}
  }
- let bytes:Uint8Array
- try{bytes=await readFile(path)}catch{return undefined}
+ const bytes=await readBoundedFile(path,MAX_BLOB_BYTES)
+ if(!bytes)return undefined
  const dims=parseImageDimensions(bytes,mime)
  if(!dims)return undefined
  const blob=displayImageBlob(bytes,mime,dims)??await transcode(path)
@@ -390,23 +439,31 @@ function nativePath(node:ReadNode,cwd?:string){
  }
 }
 
-export function previewItem(id:string,loaded:ReadPicture|ReadMedia,kinds?:Set<string>,options?:{caption?:boolean;actions?:{click?:string}}):PreviewNode|undefined{
+export function previewItem(id:string,loaded:ReadPicture|ReadMedia,kinds?:Set<string>,options?:{caption?:boolean;actions?:{click?:string};hoverBlob?:string;previewOnly?:boolean}):PreviewNode|undefined{
  if(loaded.kind==='media'){
   if(kinds&&!kinds.has('media'))return
   return {id:id+'.media',k:'media',p:{role:'orch.read.media',path:loaded.path,max:{w:'36ch',h:'12lines'}}}
  }
  if(kinds&&!kinds.has('image'))return
  const {name,path}=loaded
+ const preview=!!options?.previewOnly
+ const alt=preview?`${name} (preview only)`:name
  const picture=loaded.kind==='blob'
-  ?{blob:loaded.id,w:loaded.width,h:loaded.height,alt:name}
-  :{blob:loaded.id,alt:name}
- const caption=loaded.kind==='blob'?`${name} · ${loaded.width}×${loaded.height}`:name
+  ?{blob:loaded.id,w:loaded.width,h:loaded.height,alt}
+  :{blob:loaded.id,alt}
+ const hoverPicture=options?.hoverBlob
+  ? loaded.kind==='blob'
+   ?{blob:options.hoverBlob,w:loaded.width,h:loaded.height,alt:preview?alt:name}
+   :{blob:options.hoverBlob,alt:preview?alt:name}
+  : picture
+ const baseCaption=loaded.kind==='blob'?`${name} · ${loaded.width}×${loaded.height}`:name
+ const caption=preview?`${baseCaption} · preview only`:baseCaption
  const hovercard={k:'col',p:{role:'omp.reads.peek'},c:[
-  {k:'image',p:picture},
+  {k:'image',p:hoverPicture},
   {k:'text',p:{text:caption,truncate:'middle'}},
  ]}
  return {id:id+'.pic',k:'image',p:{role:'omp.reads.image',...picture,title:path,path,hovercard,...(options?.actions?{actions:options.actions}:{})},
-  c:[{id:id+'.name',k:'text',p:{text:options?.caption?caption:name,truncate:'middle'}}]}
+  c:[{id:id+'.name',k:'text',p:{text:options?.caption||preview?caption:name,truncate:'middle'}}]}
 }
 
 export class ReadGallery{

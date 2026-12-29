@@ -4,6 +4,7 @@ import {mkdirSync,mkdtempSync,rmSync,unlinkSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {basename,join} from 'node:path'
 import {pathToFileURL} from 'node:url'
+import {encodePng} from '../src/composer-media-drop'
 import type {LoadedReadImage,StagedBlob} from '../src/read-image-preview'
 import type {ToolEvent,WorkerThumbnail} from '../src/types'
 import {WorkerReadPreviews} from '../src/worker-read-previews'
@@ -32,6 +33,11 @@ function thumbnail(path:string,bytes:Uint8Array,sourceHash:string,width=640,heig
  return {id:sha256(bytes),mime:'image/webp',width,height,sourceHash,path}
 }
 
+function imageRead(metadata:WorkerThumbnail,overrides:Partial<ToolEvent>={}):ToolEvent{
+ const name=basename(metadata.path)
+ return tool({kind:'read',label:'View Image '+name,target:name,thumbnail:metadata,...overrides})
+}
+
 const settle=async()=>{for(let i=0;i<8;i++)await Promise.resolve()}
 
 const flushIo=async()=>{
@@ -45,6 +51,9 @@ const flushIo=async()=>{
 
 type ExtraOptions={
  loadThumbnail?:(workerId:string,thumbnail:WorkerThumbnail)=>Promise<Uint8Array|undefined>
+ loadOriginal?:(thumbnail:WorkerThumbnail,signal?:AbortSignal)=>Promise<StagedBlob|undefined>
+ defaultOriginal?:boolean
+ publish?:(image:StagedBlob,cached:boolean)=>void
  unavailable?:(path:string)=>void
  stage?:(image:StagedBlob)=>Promise<boolean>
 }
@@ -53,6 +62,7 @@ function harness(load:(path:string)=>Promise<LoadedReadImage|undefined>,extra:Ex
  const calls={
   loads:[] as string[],
   thumbnailLoads:[] as {workerId:string;thumbnail:WorkerThumbnail}[],
+  originalLoads:[] as {thumbnail:WorkerThumbnail;signal?:AbortSignal}[],
   stages:[] as StagedBlob[],
   publishes:[] as {image:StagedBlob;cached:boolean}[],
   refreshes:0,
@@ -69,16 +79,21 @@ function harness(load:(path:string)=>Promise<LoadedReadImage|undefined>,extra:Ex
  }
  const previews=new WorkerReadPreviews({
   load:async path=>{calls.loads.push(path);return load(path)},
-  ...(extra.loadThumbnail?{loadThumbnail:async(workerId,t)=>{
+   ...(extra.loadThumbnail?{loadThumbnail:async(workerId,t)=>{
    calls.thumbnailLoads.push({workerId,thumbnail:t})
    return extra.loadThumbnail!(workerId,t)
   }}:{}),
+  ...(extra.loadOriginal?{loadOriginal:async(t,signal)=>{
+   calls.originalLoads.push({thumbnail:t,signal})
+   return extra.loadOriginal!(t,signal)
+  }}:extra.defaultOriginal?{}:{loadOriginal:async()=>undefined}),
   stage:async image=>{
    calls.stages.push(image)
    return extra.stage?extra.stage(image):false
   },
-  publish:(image,cached)=>{
+   publish:(image,cached)=>{
    calls.publishes.push({image,cached})
+   extra.publish?.(image,cached)
    check()
   },
   refresh:()=>{
@@ -333,11 +348,11 @@ describe('WorkerReadPreviews',()=>{
    expect(body[0]).toMatchObject({id:key+'.readImages',k:'row',p:{role:'omp.reads.images',wrap:true}})
    const image=body[0].c![0]
    expect(image.id).toBe(key+'.readImage.0.pic')
-   expect(image.p).toMatchObject({role:'omp.reads.image',blob:metadata.id,w:640,h:480,alt:'shot.png',path:original,title:original})
-   expect(image.c?.[0].p?.text).toBe('shot.png · 640×480')
+   expect(image.p).toMatchObject({role:'omp.reads.image',blob:metadata.id,w:640,h:480,alt:'shot.png (preview only)',path:original,title:original})
+   expect(image.c?.[0].p?.text).toBe('shot.png · 640×480 · preview only')
    expect(image.p?.hovercard).toMatchObject({k:'col',p:{role:'omp.reads.peek'}})
-   expect(image.p?.hovercard?.c?.[0].p).toMatchObject({blob:metadata.id,w:640,h:480})
-   expect(image.p?.hovercard?.c?.[1].p?.text).toBe('shot.png · 640×480')
+   expect(image.p?.hovercard?.c?.[0].p).toMatchObject({blob:metadata.id,w:640,h:480,alt:'shot.png (preview only)'})
+   expect(image.p?.hovercard?.c?.[1].p?.text).toBe('shot.png · 640×480 · preview only')
    expect(body.slice(1).map(node=>node.id)).toEqual([fallback[0].id])
    expect(calls.loads).toEqual([])
    expect(calls.thumbnailLoads).toHaveLength(1)
@@ -674,5 +689,377 @@ describe('WorkerReadPreviews',()=>{
   previews.begin('w')
   const ready=previews.render(key,entries,cwd)!
   expect(ready[0].c?.map(node=>node.p?.blob)).toEqual([metadata.id])
+ })
+
+ test('upgrades ready thumbnails to exact originals with thumbnail hover, staged publish-before-swap, and hash-safe clicks',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'worker-read-previews-'))
+  try{
+   const cwd=join(dir,'work'),original=join(cwd,'shot.png')
+   mkdirSync(cwd,{recursive:true})
+   const originalBytes=new Uint8Array([10,20,30,40])
+   writeFileSync(original,originalBytes)
+   const originalId=sha256(originalBytes)
+   const thumbBytes=new Uint8Array([5,6,7])
+   const metadata=thumbnail(original,thumbBytes,originalId,640,480)
+   const key='orch.chat.w.d.tool.90'
+   const read=imageRead(metadata)
+   let previewsRef:WorkerReadPreviews|undefined
+   const duringPublish:string[]=[]
+   const {previews,calls,waitFor}=harness(()=>Promise.resolve(undefined),{
+    loadThumbnail:async()=>thumbBytes,
+    loadOriginal:async(thumbnail,signal)=>{
+     expect(thumbnail).toEqual(metadata)
+     expect(signal).toBeInstanceOf(AbortSignal)
+     return {id:originalId,mime:'image/png',bytes:originalBytes}
+    },
+    stage:async image=>image.id===originalId,
+    publish:image=>{
+     if(image.id!==originalId)return
+     const body=previewsRef!.render(key,[{tool:read,fallback:[]}],cwd)
+     duringPublish.push(body?.[0]?.c?.[0]?.p?.blob)
+    },
+   })
+   previewsRef=previews
+   previews.begin('w')
+   previews.render(key,[{tool:read,fallback:[{id:'fb',k:'text'}]}],cwd)
+   await waitFor(()=>calls.publishes.length===2&&calls.refreshes>=2)
+   expect(calls.originalLoads).toHaveLength(1)
+   expect(calls.stages).toEqual([
+    {id:metadata.id,mime:'image/webp',bytes:thumbBytes},
+    {id:originalId,mime:'image/png',bytes:originalBytes},
+   ])
+   expect(calls.publishes).toEqual([
+    {image:{id:metadata.id,mime:'image/webp',bytes:thumbBytes},cached:false},
+    {image:{id:originalId,mime:'image/png',bytes:originalBytes},cached:true},
+   ])
+   expect(duringPublish).toEqual([metadata.id])
+   previews.begin('w')
+   const body=previews.render(key,[{tool:read,fallback:[]}],cwd)!
+   const image=body[0].c![0]
+   expect(image.p).toMatchObject({blob:originalId,w:640,h:480,alt:'shot.png',path:original,title:original})
+   expect(image.p?.hovercard?.c?.[0].p).toMatchObject({blob:metadata.id,w:640,h:480,alt:'shot.png'})
+   expect(image.p?.hovercard?.c?.[1].p?.text).toBe('shot.png · 640×480')
+   expect(image.c?.[0].p?.text).toBe('shot.png · 640×480')
+   expect(JSON.stringify(body)).not.toContain('preview only')
+   expect(previews.handle(image.p!.actions.click)).toBe(true)
+   await waitFor(()=>calls.opens.length===1)
+   expect(calls.opens).toEqual([original])
+   previews.begin('w')
+   previews.render(key,[{tool:read,fallback:[]}],cwd)
+   expect(calls.originalLoads).toHaveLength(1)
+   expect(calls.publishes).toHaveLength(2)
+  }finally{rmSync(dir,{recursive:true,force:true})}
+ })
+
+ test('labels thumbnails preview only while originals are pending or unavailable and does not label exact SVG thumbnails',async()=>{
+  const cwd=join(process.cwd(),'work'),path=join(cwd,'shot.png')
+  const thumbBytes=new Uint8Array([1,2,3])
+  const metadata=thumbnail(path,thumbBytes,'a'.repeat(64),640,480)
+  const pending=Promise.withResolvers<StagedBlob|undefined>()
+  const key='orch.chat.w.d.tool.91'
+  const read=imageRead(metadata)
+  const {previews,calls,waitFor}=harness(()=>Promise.resolve(undefined),{
+   loadThumbnail:async()=>thumbBytes,
+   loadOriginal:()=>pending.promise,
+  })
+  previews.begin('w')
+  previews.render(key,[{tool:read,fallback:[{id:'fb',k:'text'}]}],cwd)
+  await waitFor(()=>calls.publishes.length===1&&calls.refreshes>=1)
+  previews.begin('w')
+  let body=previews.render(key,[{tool:read,fallback:[]}],cwd)!
+  let image=body[0].c![0]
+  expect(image.p).toMatchObject({blob:metadata.id,w:640,h:480,alt:'shot.png (preview only)'})
+  expect(image.p?.hovercard?.c?.[0].p).toMatchObject({blob:metadata.id,alt:'shot.png (preview only)'})
+  expect(image.p?.hovercard?.c?.[1].p?.text).toBe('shot.png · 640×480 · preview only')
+  expect(image.c?.[0].p?.text).toBe('shot.png · 640×480 · preview only')
+  pending.resolve(undefined)
+  await flushIo()
+  expect(calls.publishes).toHaveLength(1)
+  previews.begin('w')
+  body=previews.render(key,[{tool:read,fallback:[]}],cwd)!
+  image=body[0].c![0]
+  expect(image.p).toMatchObject({alt:'shot.png (preview only)'})
+  expect(image.c?.[0].p?.text).toBe('shot.png · 640×480 · preview only')
+  expect(calls.originalLoads).toHaveLength(1)
+
+  const svgBytes=new TextEncoder().encode('<svg/>')
+  const svgHash=sha256(svgBytes)
+  const svgMetadata={id:svgHash,mime:'image/svg+xml',width:100,height:50,sourceHash:svgHash,path:join(cwd,'icon.svg')}
+  const svgRead=imageRead(svgMetadata)
+  const svgHarness=harness(()=>Promise.resolve(undefined),{loadThumbnail:async()=>svgBytes})
+  svgHarness.previews.begin('w')
+  svgHarness.previews.render(key,[{tool:svgRead,fallback:[{id:'fb',k:'text'}]}],cwd)
+  await svgHarness.waitFor(()=>svgHarness.calls.publishes.length===1&&svgHarness.calls.refreshes>=1)
+  svgHarness.previews.begin('w')
+  const svgBody=svgHarness.previews.render(key,[{tool:svgRead,fallback:[]}],cwd)!
+  const svgImage=svgBody[0].c![0]
+  expect(svgImage.p).toMatchObject({blob:svgHash,w:100,h:50,alt:'icon.svg'})
+  expect(svgImage.c?.[0].p?.text).toBe('icon.svg · 100×50')
+  expect(svgHarness.calls.originalLoads).toEqual([])
+  expect(svgHarness.calls.publishes).toHaveLength(1)
+ })
+
+ test('deduplicates original upgrades by sourceHash instead of thumbnail id across distinct paths and originals',async()=>{
+  const cwd=join(process.cwd(),'work')
+  const a=join(cwd,'a.png'),b=join(cwd,'b.png'),c=join(cwd,'c.png'),d=join(cwd,'d.png')
+  const originalOne=new Uint8Array([1,2,3]),originalTwo=new Uint8Array([4,5,6])
+  const sourceOne=sha256(originalOne),sourceTwo=sha256(originalTwo)
+  const thumbA=new Uint8Array([7,8]),thumbB=new Uint8Array([9,10])
+  const metaA=thumbnail(a,thumbA,sourceOne,100,50)
+  const metaB=thumbnail(b,thumbB,sourceOne,100,50)
+  const metaC=thumbnail(c,thumbA,sourceTwo,200,100)
+  const metaD=thumbnail(d,thumbA,sourceOne,100,50)
+  const key='orch.chat.w.d.tool.92'
+  const entries:Entry[]=[
+   {tool:imageRead(metaA),fallback:[]},
+   {tool:imageRead(metaB),fallback:[]},
+   {tool:imageRead(metaC),fallback:[]},
+   {tool:imageRead(metaD),fallback:[]},
+  ]
+  const bytesById=new Map([[metaA.id,thumbA],[metaB.id,thumbB]])
+  const {previews,calls,waitFor}=harness(()=>Promise.resolve(undefined),{
+   loadThumbnail:async(workerId,t)=>bytesById.get(t.id),
+   loadOriginal:async thumbnail=>thumbnail.sourceHash===sourceOne
+    ?{id:sourceOne,mime:'image/png',bytes:originalOne}
+    :{id:sourceTwo,mime:'image/png',bytes:originalTwo},
+  })
+  previews.begin('w')
+  previews.render(key,entries,cwd)
+  await waitFor(()=>calls.publishes.length===4&&calls.refreshes>=1)
+  expect(calls.originalLoads.map(call=>call.thumbnail.sourceHash).sort()).toEqual([sourceOne,sourceTwo].sort())
+  previews.begin('w')
+  const body=previews.render(key,entries,cwd)!
+  const row=body[0]
+  expect(row.c?.map(node=>node.p?.path)).toEqual([a,b,c,d])
+  expect(row.c?.map(node=>node.p?.blob)).toEqual([sourceOne,sourceOne,sourceTwo,sourceOne])
+  expect(row.c?.map(node=>node.p?.hovercard?.c?.[0].p?.blob)).toEqual([metaA.id,metaB.id,metaA.id,metaA.id])
+  expect(JSON.stringify(body)).not.toContain('preview only')
+  expect(calls.originalLoads).toHaveLength(2)
+  expect(calls.publishes).toHaveLength(4)
+ })
+
+ test('bounds original upgrade concurrency while upgrading every ready thumbnail',async()=>{
+  const cwd=join(process.cwd(),'work')
+  const count=20
+  const entries:Entry[]=[]
+  const bytesByHash=new Map<string,Uint8Array>()
+  const bytesById=new Map<string,Uint8Array>()
+  for(let i=0;i<count;i++){
+   const bytes=new Uint8Array([i+1,7,9,11])
+   const sourceHash=sha256(bytes)
+   const thumbBytes=new Uint8Array([i+1,50,60])
+   const meta=thumbnail(join(cwd,'shots','shot-'+i+'.png'),thumbBytes,sourceHash,320,200)
+   bytesByHash.set(sourceHash,bytes)
+   bytesById.set(meta.id,thumbBytes)
+   entries.push({tool:imageRead(meta),fallback:[{id:'fb-'+i,k:'text'}]})
+  }
+  const key='orch.chat.w.d.tool.93'
+  const pending:Array<{hash:string;resolve:(blob:StagedBlob|undefined)=>void}>=[]
+  let active=0,maxActive=0
+  const {previews,calls,waitFor}=harness(()=>Promise.resolve(undefined),{
+   loadThumbnail:async(workerId,t)=>bytesById.get(t.id),
+   loadOriginal:thumbnail=>{
+    active++
+    maxActive=Math.max(maxActive,active)
+    const {promise,resolve}=Promise.withResolvers<StagedBlob|undefined>()
+    pending.push({hash:thumbnail.sourceHash,resolve:blob=>{active--;resolve(blob)}})
+    return promise
+   },
+  })
+  previews.begin('w')
+  previews.render(key,entries,cwd)
+  await waitFor(()=>pending.length===2)
+  expect(maxActive).toBe(2)
+  for(let done=0;done<count;done++){
+   if(!pending.length)await waitFor(()=>pending.length>0)
+   const item=pending.shift()!
+   const bytes=bytesByHash.get(item.hash)!
+   item.resolve({id:item.hash,mime:'image/png',bytes})
+   await flushIo()
+   expect(maxActive).toBeLessThanOrEqual(2)
+  }
+  await waitFor(()=>calls.publishes.length===count*2)
+  expect(maxActive).toBe(2)
+  expect(calls.originalLoads).toHaveLength(count)
+  expect(calls.thumbnailLoads).toHaveLength(count)
+  expect(calls.stages).toHaveLength(count*2)
+  expect(calls.publishes).toHaveLength(count*2)
+ })
+
+ test('aborts and ignores original upgrades for stale groups, reset, and worker switches',async()=>{
+  const cwd=join(process.cwd(),'work'),path=join(cwd,'shot.png')
+  const thumbBytes=new Uint8Array([3,3,3])
+  const metadata=thumbnail(path,thumbBytes,'b'.repeat(64),320,200)
+  const originalBytes=new Uint8Array([4,5,6])
+  const blob={id:sha256(originalBytes),mime:'image/png',bytes:originalBytes}
+  const pending:Array<{resolve:(blob:StagedBlob|undefined)=>void;signal?:AbortSignal}>=[]
+  const {previews,calls,waitFor}=harness(()=>Promise.resolve(undefined),{
+   loadThumbnail:async()=>thumbBytes,
+   loadOriginal:(thumbnail,signal)=>{
+    const {promise,resolve}=Promise.withResolvers<StagedBlob|undefined>()
+    pending.push({resolve,signal})
+    return promise
+   },
+  })
+  const key='orch.chat.w.d.tool.94'
+  const read=imageRead(metadata)
+  previews.begin('w')
+  previews.render(key,[{tool:read,fallback:[]}],cwd)
+  await waitFor(()=>pending.length===1)
+  expect(pending[0].signal?.aborted).toBe(false)
+  previews.render(key,[],cwd)
+  expect(pending[0].signal?.aborted).toBe(true)
+  const publishesAfterStale=calls.publishes.length
+  const refreshesAfterStale=calls.refreshes
+  pending[0].resolve(blob)
+  await flushIo()
+  expect(calls.publishes).toHaveLength(publishesAfterStale)
+  expect(calls.refreshes).toBe(refreshesAfterStale)
+
+  previews.render(key,[{tool:read,fallback:[]}],cwd)
+  await waitFor(()=>pending.length===2)
+  previews.reset()
+  expect(pending[1].signal?.aborted).toBe(true)
+  const publishesAfterReset=calls.publishes.length
+  const refreshesAfterReset=calls.refreshes
+  pending[1].resolve(blob)
+  await flushIo()
+  expect(calls.publishes).toHaveLength(publishesAfterReset)
+  expect(calls.refreshes).toBe(refreshesAfterReset)
+
+  previews.begin('w')
+  previews.render(key,[{tool:read,fallback:[]}],cwd)
+  await waitFor(()=>pending.length===3)
+  previews.begin('other')
+  expect(pending[2].signal?.aborted).toBe(true)
+  const publishesAfterSwitch=calls.publishes.length
+  const refreshesAfterSwitch=calls.refreshes
+  pending[2].resolve(blob)
+  await flushIo()
+  expect(calls.publishes).toHaveLength(publishesAfterSwitch)
+  expect(calls.refreshes).toBe(refreshesAfterSwitch)
+ })
+
+ test('rejects original upgrades whose bytes do not match the blob id',async()=>{
+  const cwd=join(process.cwd(),'work'),path=join(cwd,'shot.png')
+  const thumbBytes=new Uint8Array([2,2,2])
+  const metadata=thumbnail(path,thumbBytes,'c'.repeat(64),320,200)
+  const originalBytes=new Uint8Array([1,2,3]),wrongBytes=new Uint8Array([4,5,6])
+  const key='orch.chat.w.d.tool.95'
+  const read=imageRead(metadata)
+  const {previews,calls,waitFor}=harness(()=>Promise.resolve(undefined),{
+   loadThumbnail:async()=>thumbBytes,
+   loadOriginal:async()=>({id:sha256(originalBytes),mime:'image/png',bytes:wrongBytes}),
+  })
+  previews.begin('w')
+  previews.render(key,[{tool:read,fallback:[]}],cwd)
+  await waitFor(()=>calls.publishes.length===1&&calls.refreshes>=1)
+  await flushIo()
+  expect(calls.publishes).toHaveLength(1)
+  expect(calls.stages).toHaveLength(1)
+  expect(calls.originalLoads).toHaveLength(1)
+  previews.begin('w')
+  const body=previews.render(key,[{tool:read,fallback:[]}],cwd)!
+  expect(body[0].c?.[0].p).toMatchObject({blob:metadata.id,alt:'shot.png (preview only)'})
+  previews.begin('w')
+  previews.render(key,[{tool:read,fallback:[]}],cwd)
+  await flushIo()
+  expect(calls.originalLoads).toHaveLength(1)
+ })
+
+ test('preserves actual original concurrency across rapid worker switches',async()=>{
+  const cwd=join(process.cwd(),'work')
+  const count=4
+  const entries:Entry[]=[]
+  const bytesByHash=new Map<string,Uint8Array>()
+  const bytesById=new Map<string,Uint8Array>()
+  const hashes:string[]=[]
+  for(let i=0;i<count;i++){
+   const bytes=new Uint8Array([20+i,7,9])
+   const hash=sha256(bytes)
+   const thumbBytes=new Uint8Array([40+i,50])
+   const meta=thumbnail(join(cwd,'shots','shot-'+i+'.png'),thumbBytes,hash,320,200)
+   hashes.push(hash)
+   bytesByHash.set(hash,bytes)
+   bytesById.set(meta.id,thumbBytes)
+   entries.push({tool:imageRead(meta),fallback:[]})
+  }
+  const key='orch.chat.w.d.tool.96'
+  let currentWorker='a'
+  const pending:Array<{worker:string;hash:string;done:boolean;resolve:(blob:StagedBlob|undefined)=>void}>=[]
+  let active=0,maxActive=0
+  const {previews,calls}=harness(()=>Promise.resolve(undefined),{
+   loadThumbnail:async(workerId,t)=>bytesById.get(t.id),
+   loadOriginal:thumbnail=>{
+    active++
+    maxActive=Math.max(maxActive,active)
+    const {promise,resolve}=Promise.withResolvers<StagedBlob|undefined>()
+    pending.push({worker:currentWorker,hash:thumbnail.sourceHash,done:false,resolve:blob=>{active--;resolve(blob)}})
+    return promise
+   },
+  })
+  const show=async(worker:string)=>{
+   currentWorker=worker
+   previews.begin(worker)
+   previews.render(key,entries,cwd)
+   await flushIo()
+  }
+  await show('a')
+  expect(pending).toHaveLength(2)
+  await show('b')
+  expect(pending).toHaveLength(2)
+  expect(pending.every(item=>item.worker==='a')).toBe(true)
+  await show('c')
+  expect(pending).toHaveLength(2)
+  expect(pending.every(item=>item.worker==='a')).toBe(true)
+  expect(maxActive).toBe(2)
+  for(const item of pending){
+   item.done=true
+   item.resolve({id:item.hash,mime:'image/png',bytes:bytesByHash.get(item.hash)!})
+  }
+  await flushIo()
+  expect(pending.filter(item=>!item.done)).toHaveLength(2)
+  expect(pending.filter(item=>!item.done).every(item=>item.worker==='c')).toBe(true)
+  expect(pending.filter(item=>item.worker==='b')).toEqual([])
+  for(let round=0;round<2;round++){
+   const live=pending.filter(item=>!item.done)
+   expect(live).toHaveLength(2)
+   expect(live.every(item=>item.worker==='c')).toBe(true)
+   for(const item of live){
+    item.done=true
+    item.resolve({id:item.hash,mime:'image/png',bytes:bytesByHash.get(item.hash)!})
+   }
+   await flushIo()
+  }
+  expect(pending.filter(item=>!item.done)).toHaveLength(0)
+  expect(maxActive).toBe(2)
+  expect(active).toBe(0)
+  const originalPublishes=calls.publishes.filter(publish=>publish.image.mime==='image/png')
+  expect(originalPublishes).toHaveLength(4)
+  expect(new Set(originalPublishes.map(publish=>publish.image.id))).toEqual(new Set(hashes))
+  expect(calls.originalLoads).toHaveLength(6)
+ })
+
+ test('defaults original upgrades to verified loadWorkerOriginal reads',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'worker-read-previews-'))
+  try{
+   const cwd=join(dir,'work'),original=join(cwd,'shot.png')
+   mkdirSync(cwd,{recursive:true})
+   const originalBytes=new Uint8Array(encodePng(new Uint8Array(4*3*4).fill(180),4,3))
+   writeFileSync(original,originalBytes)
+   const sourceHash=sha256(originalBytes)
+   const thumbBytes=new Uint8Array([8,8,8])
+   const metadata=thumbnail(original,thumbBytes,sourceHash,4,3)
+   const key='orch.chat.w.d.tool.97'
+   const read=imageRead(metadata)
+   const {previews,calls,waitFor}=harness(()=>Promise.resolve(undefined),{loadThumbnail:async()=>thumbBytes,defaultOriginal:true})
+   previews.begin('w')
+   previews.render(key,[{tool:read,fallback:[]}],cwd)
+   await waitFor(()=>calls.publishes.length===2&&calls.refreshes>=2)
+   expect(calls.publishes[1]).toEqual({image:{id:sourceHash,mime:'image/png',bytes:originalBytes},cached:false})
+   previews.begin('w')
+   const body=previews.render(key,[{tool:read,fallback:[]}],cwd)!
+   expect(body[0].c?.[0].p).toMatchObject({blob:sourceHash,alt:'shot.png'})
+  }finally{rmSync(dir,{recursive:true,force:true})}
  })
 })

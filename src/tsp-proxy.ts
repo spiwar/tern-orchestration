@@ -15,7 +15,9 @@ import type {FollowUpMode,HandoffToolSummary,HandoffTurn,NativeAgent,NormalizedP
 import {isDeepStrictEqual} from 'node:util'
 import {usageFooter,workerTimeline} from './worker-transcript'
 import {createSocket} from 'node:dgram'
+import {createHash} from 'node:crypto'
 import {appendFileSync,existsSync} from 'node:fs'
+import {readFile} from 'node:fs/promises'
 import {basename,dirname,join,posix,resolve,win32} from 'node:path'
 import {homedir} from 'node:os'
 import {fileURLToPath} from 'node:url'
@@ -1746,6 +1748,7 @@ function localSlashCommand(text:string){
  const name=trimmed.slice(1).split(/\s/,1)[0]
  return localSlashCommands[name]===true
 }
+type PendingWorkerBlob={id:string;mime:string;bytes?:Uint8Array;staged?:boolean;reading?:boolean}
 export class TspProxy{
  inApc=false;composerSeen=false;outS=0;outToChildS=new Map<number,number>();trayActive=false;dirty=false;peekRef:string|null=null
  surfaceId='acp'
@@ -1803,7 +1806,8 @@ export class TspProxy{
  private mountedWidgets=new Map<string,MountedWidget>()
  private widgetsHidden=false
  private readPreviews=new ReadGallery()
- private pendingWorkerBlobs=new Map<string,StagedBlob>()
+ private pendingWorkerBlobs=new Map<string,PendingWorkerBlob>()
+ private workerBlobGeneration=0
  private sentBlobs=new Set<string>()
  private pendingControlFrames:Array<string|{id:string;send?:string;worker?:boolean}>=[]
  private blobQueries:Array<'child'|'stale'|{id:string;worker?:boolean}>=[]
@@ -4072,6 +4076,7 @@ export class TspProxy{
   else this.pendingControlFrames=this.pendingControlFrames.filter(frame=>typeof frame==='string'||frame.send!==undefined||this.liveBlob(frame.id))
  }
  private resetWorkerReadPreviews(){
+  this.workerBlobGeneration++
   this.workerReadPreviews.reset()
   this.workerReadExpanded.clear()
   this.workerReadKeys.clear()
@@ -4171,6 +4176,7 @@ export class TspProxy{
  }
  private resetBlobs(){
   this.resetTurnActivity()
+  this.workerBlobGeneration++
   this.pendingWorkerBlobs.clear()
   this.retireBlobQueries(true)
   this.sentBlobs.clear()
@@ -4191,15 +4197,16 @@ export class TspProxy{
    if(worker)this.pendingWorkerBlobs.delete(id)
    return this.readPreviews.releaseBlob(id)
   }
+  if(worker&&this.pendingWorkerBlobs.get(id)?.reading)return
   const matches=(query:string|{id:string})=>typeof query!=='string'&&query.id===id
   const existing=this.blobQueries.find(matches)??this.pendingControlFrames.find(matches)
   if(existing){
    if(typeof existing!=='string'&&!worker)delete existing.worker
-   if(worker)this.pendingWorkerBlobs.set(id,{id,bytes,mime})
+   if(worker)this.pendingWorkerBlobs.set(id,cached?{id,mime,staged:true}:{id,mime,bytes})
    return
   }
   if(cached){
-   if(worker)this.pendingWorkerBlobs.set(id,{id,bytes,mime})
+   if(worker)this.pendingWorkerBlobs.set(id,{id,mime,staged:true})
    this.pendingControlFrames.push(worker?{id,worker:true}:{id})
   }else if(worker){
    this.pendingControlFrames.push({id,send:tspBlob(bytes,mime,this.apcLimit),worker:true})
@@ -4237,6 +4244,32 @@ export class TspProxy{
    }
   }
  }
+ private readStagedWorkerBlob(id:string,pending:PendingWorkerBlob){
+  const blobDir=process.env.TERN_BLOB_DIR
+  if(!blobDir||pending.reading)return
+  if(!/^[a-f0-9]{64}$/.test(id)){
+   this.pendingWorkerBlobs.delete(id)
+   return
+  }
+  pending.reading=true
+  const generation=this.workerBlobGeneration,active=this.activeWorkerId
+  void readFile(join(blobDir,id)).then(bytes=>{
+   if(generation!==this.workerBlobGeneration||this.pendingWorkerBlobs.get(id)!==pending)return
+   if(!bytes.byteLength||bytes.byteLength>MAX_BLOB_BYTES||createHash('sha256').update(bytes).digest('hex')!==id){
+    this.pendingWorkerBlobs.delete(id)
+    return
+   }
+   if(this.activeWorkerId!==active){
+    this.pendingWorkerBlobs.delete(id)
+    return
+   }
+   this.pendingControlFrames.push({id,send:tspBlob(bytes,pending.mime,this.apcLimit),worker:true})
+   this.markBlobSent(id)
+   this.flushDecorations()
+  },()=>{
+   if(generation===this.workerBlobGeneration&&this.pendingWorkerBlobs.get(id)===pending)this.pendingWorkerBlobs.delete(id)
+  })
+ }
  private liveBlob(id:string){
   const original=this.relay?.original(id)??this.relay?.originalById(id)
   if(original){
@@ -4246,9 +4279,9 @@ export class TspProxy{
   if(this.relayIds.has(id))return
   const image=this.composerImages.blob(id)
   if(image)return image
-  const worker=this.pendingWorkerBlobs.get(id)
-  if(worker)return worker
-  return this.readPreviews.blob(id)
+  const preview=this.readPreviews.blob(id)
+  if(preview)return preview
+  return this.pendingWorkerBlobs.get(id)
  }
  private readPreviewOps(){
   return this.readPreviews.sync(this.mainChildIds,this.mainNodes,this.currentCwd,!!this.viewingWorkerId,
@@ -6309,10 +6342,14 @@ export class TspProxy{
     const pending=this.liveBlob(id)
     if(pending){
      if(!Array.isArray(j.have)||!j.have.includes(id)){
-      const frame=tspBlob(pending.bytes,pending.mime,this.apcLimit)
-      this.pendingControlFrames.push(worker===true&&!this.readPreviews.blob(id)?{id,send:frame,worker:true}:frame)
-     }
-     this.markBlobSent(id)
+      if('bytes'in pending&&pending.bytes){
+       const frame=tspBlob(pending.bytes,pending.mime,this.apcLimit)
+       this.pendingControlFrames.push(worker===true&&!this.readPreviews.blob(id)?{id,send:frame,worker:true}:frame)
+       this.markBlobSent(id)
+      }else if(worker===true&&'staged'in pending&&pending.staged){
+       this.readStagedWorkerBlob(id,pending)
+      }else this.markBlobSent(id)
+     }else this.markBlobSent(id)
     }
     if(this.pendingControlFrames.length)this.flushDecorations()
     return ''

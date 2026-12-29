@@ -1,10 +1,10 @@
 import {afterEach,describe,expect,test} from 'bun:test'
 import {createHash} from 'node:crypto'
-import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,truncateSync,writeFileSync} from 'node:fs'
+import {existsSync,lstatSync,mkdirSync,mkdtempSync,readFileSync,rmSync,symlinkSync,truncateSync,writeFileSync} from 'node:fs'
 import {homedir,tmpdir} from 'node:os'
 import {basename,join} from 'node:path'
 import {pathToFileURL} from 'node:url'
-import {displayImageBlob,extractReadImagePath,extractReadMediaPaths,imageBlob,loadReadImagePreview,MAX_BLOB_BYTES,parseImageDimensions,tspBlob,type ImageBlob} from '../src/read-image-preview'
+import {displayImageBlob,extractReadImagePath,extractReadMediaPaths,imageBlob,loadReadImagePreview,MAX_BLOB_BYTES,parseImageDimensions,previewItem,stageImageBlob,tspBlob,type ImageBlob} from '../src/read-image-preview'
 import {TspProxy,apc} from '../src/tsp-proxy'
 import {WorkerImages,validateImages} from '../src/worker-images'
 
@@ -345,6 +345,60 @@ describe('read-image-preview helpers',()=>{
   expect(rejected.images.drafts.get('w')).toBeUndefined()
   expect(rejected.published).toHaveLength(0)
   expect(rejected.images.notice).toBe('Unsupported or oversized image')
+ })
+
+ test('previewItem keeps the thumbnail in the hover while preview-only images are labeled in alt, caption and child text',()=>{
+  const loaded={kind:'blob' as const,id:'original-id',mime:'image/png',width:640,height:480,name:'shot.png',path:'/tmp/shot.png',cachedInBlobDir:true}
+  const upgraded=previewItem('x',loaded,undefined,{caption:true,hoverBlob:'thumb-id'})
+  expect(upgraded?.p).toMatchObject({blob:'original-id',w:640,h:480,alt:'shot.png'})
+  expect(upgraded?.p?.hovercard.c[0].p).toMatchObject({blob:'thumb-id',w:640,h:480,alt:'shot.png'})
+  expect(upgraded?.p?.hovercard.c[1].p?.text).toBe('shot.png · 640×480')
+  expect(upgraded?.c?.[0].p?.text).toBe('shot.png · 640×480')
+  const previewOnly=previewItem('y',loaded,undefined,{hoverBlob:'thumb-id',previewOnly:true})
+  expect(previewOnly?.p).toMatchObject({blob:'original-id',alt:'shot.png (preview only)'})
+  expect(previewOnly?.p?.hovercard.c[0].p).toMatchObject({blob:'thumb-id',alt:'shot.png (preview only)'})
+  expect(previewOnly?.p?.hovercard.c[1].p?.text).toBe('shot.png · 640×480 · preview only')
+  expect(previewOnly?.c?.[0].p?.text).toBe('shot.png · 640×480 · preview only')
+ })
+
+ test('stageImageBlob replaces corrupt preexisting cache entries instead of trusting them',async()=>{
+  const dir=tmpDir()
+  const bytes=pngBytes(100,50)
+  const id=createHash('sha256').update(bytes).digest('hex')
+  const dest=join(dir,id)
+  writeFileSync(dest,'corrupt')
+  expect(await stageImageBlob({id,mime:'image/png',bytes},dir)).toBe(true)
+  expect(new Uint8Array(readFileSync(dest))).toEqual(bytes)
+  expect(await stageImageBlob({id,mime:'image/png',bytes},dir)).toBe(true)
+  expect(new Uint8Array(readFileSync(dest))).toEqual(bytes)
+ })
+
+ test('stageImageBlob refuses non-regular cache paths and does not trust symlinked content',async()=>{
+  const dir=tmpDir()
+  const bytes=pngBytes(100,50)
+  const id=createHash('sha256').update(bytes).digest('hex')
+  const dest=join(dir,id)
+  const target=join(dir,'target')
+  writeFileSync(target,bytes)
+  mkdirSync(dest)
+  expect(await stageImageBlob({id,mime:'image/png',bytes},dir)).toBe(false)
+  expect(existsSync(dest)).toBe(true)
+  rmSync(dest,{recursive:true})
+  try{symlinkSync(target,dest)}catch{return}
+  expect(await stageImageBlob({id,mime:'image/png',bytes},dir)).toBe(false)
+  expect(new Uint8Array(readFileSync(target))).toEqual(bytes)
+  expect(lstatSync(dest).isSymbolicLink()).toBe(true)
+ })
+
+ test('stageImageBlob rejects oversized existing cache entries by size before reading and replaces them',async()=>{
+  const dir=tmpDir()
+  const bytes=pngBytes(100,50)
+  const id=createHash('sha256').update(bytes).digest('hex')
+  const dest=join(dir,id)
+  writeFileSync(dest,'')
+  truncateSync(dest,MAX_BLOB_BYTES+1)
+  expect(await stageImageBlob({id,mime:'image/png',bytes},dir)).toBe(true)
+  expect(new Uint8Array(readFileSync(dest))).toEqual(bytes)
  })
 
  test('chunks TSP b verb with mime only on the first chunk',()=>{

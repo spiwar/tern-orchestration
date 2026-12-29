@@ -1,14 +1,14 @@
 import {afterAll,describe,expect,test} from 'bun:test'
-import {createHash} from 'node:crypto'
+import {createCipheriv,createHash} from 'node:crypto'
 import {mkdtempSync,rmSync} from 'node:fs'
-import {mkdir,readFile,rm,truncate,writeFile} from 'node:fs/promises'
+import {mkdir,readFile,rm,symlink,truncate,writeFile} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {encodePng} from '../src/composer-media-drop'
-import {MAX_MEDIA_BYTES,MAX_SVG_BYTES} from '../src/read-image-preview'
+import {MAX_BLOB_BYTES,MAX_MEDIA_BYTES,MAX_SVG_BYTES,parseImageDimensions} from '../src/read-image-preview'
 import type {ToolEvent} from '../src/types'
-import {captureWorkerThumbnail,originalImageAvailable,workerImagePath} from '../src/worker-thumbnail'
+import {captureWorkerThumbnail,loadWorkerOriginal,originalImageAvailable,workerImagePath} from '../src/worker-thumbnail'
 
 const root=mkdtempSync(join(tmpdir(),'tern-thumb-'))
 let counter=0
@@ -28,12 +28,48 @@ function pngBytes(width:number,height:number,color:(x:number,y:number)=>readonly
  return encodePng(rgba,width,height)
 }
 
-function noisePng(width:number,height:number){
- let seed=0x9e3779b9
- return pngBytes(width,height,()=>{
-  seed=(Math.imul(seed,1664525)+1013904223)>>>0
-  return [seed>>>24,(seed>>>16)&255,(seed>>>8)&255]
- })
+function noisePng(width:number,height:number,randomAlpha=false){
+ const cipher=createCipheriv('aes-128-ctr',Buffer.from('tern-thumbnail!!','ascii'),Buffer.alloc(16))
+ const rgba=cipher.update(Buffer.alloc(width*height*4))
+ cipher.final()
+ if(!randomAlpha){
+  for(let i=3;i<rgba.length;i+=4) rgba[i]=255
+ }
+ return encodePng(rgba,width,height)
+}
+
+const crcTable=(()=>{
+ const table=new Uint32Array(256)
+ for(let n=0;n<256;n++){
+  let c=n
+  for(let k=0;k<8;k++)c=c&1?0xedb88320^(c>>>1):c>>>1
+  table[n]=c>>>0
+ }
+ return table
+})()
+function crc32(bytes:Uint8Array){
+ let c=0xffffffff
+ for(const byte of bytes)c=crcTable[(c^byte)&255]^(c>>>8)
+ return (c^0xffffffff)>>>0
+}
+function padPng(base:Uint8Array,target:number){
+ const data=Buffer.concat([Buffer.from('Comment\0'),Buffer.alloc(target-base.byteLength-12-8,0x41)])
+ const length=Buffer.alloc(4)
+ length.writeUInt32BE(data.length)
+ const type=Buffer.from('tEXt')
+ const crc=Buffer.alloc(4)
+ crc.writeUInt32BE(crc32(Buffer.concat([type,data])))
+ return Buffer.concat([base.subarray(0,base.length-12),length,type,data,crc,base.subarray(base.length-12)])
+}
+
+async function withBlobDir<T>(dir:string|undefined,fn:()=>Promise<T>):Promise<T>{
+ const previous=process.env.TERN_BLOB_DIR
+ if(dir===undefined)delete process.env.TERN_BLOB_DIR
+ else process.env.TERN_BLOB_DIR=dir
+ try{return await fn()}finally{
+  if(previous===undefined)delete process.env.TERN_BLOB_DIR
+  else process.env.TERN_BLOB_DIR=previous
+ }
 }
 
 function tool(overrides:Partial<ToolEvent>={}):ToolEvent{
@@ -219,6 +255,132 @@ describe('captureWorkerThumbnail',()=>{
   expect(await captureWorkerThumbnail(good+'\0')).toBeUndefined()
   if(process.platform==='win32')expect(await captureWorkerThumbnail(join(root,'NUL.png'))).toBeUndefined()
   expect(await captureWorkerThumbnail(good)).toBeDefined()
+ })
+})
+
+describe('loadWorkerOriginal',()=>{
+ test('returns verified displayable originals including 4K PNGs and skips SVG or redundant upgrades',async()=>{
+  const file=temp('4k.png')
+  const original=pngBytes(3840,2160,()=>[30,90,150])
+  await writeFile(file,original)
+  const captured=await captureWorkerThumbnail(file)
+  expect(captured).toBeDefined()
+  const thumbnail=captured!.thumbnail
+  await withBlobDir(undefined,async()=>{
+   const loaded=await loadWorkerOriginal(thumbnail)
+   expect(loaded).toBeDefined()
+   expect(loaded!.id).toBe(sha(original))
+   expect(loaded!.mime).toBe('image/png')
+   expect(Buffer.compare(Buffer.from(loaded!.bytes),original)).toBe(0)
+   expect(parseImageDimensions(loaded!.bytes,'image/png')).toEqual({width:3840,height:2160})
+   expect(await loadWorkerOriginal({...thumbnail,width:100,height:100})).toBeUndefined()
+   expect(await loadWorkerOriginal({...thumbnail,id:thumbnail.sourceHash})).toBeUndefined()
+   const svg=temp('icon.svg')
+   await writeFile(svg,'<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"/>')
+   const svgCaptured=await captureWorkerThumbnail(svg)
+   expect(await loadWorkerOriginal(svgCaptured!.thumbnail)).toBeUndefined()
+   expect(await loadWorkerOriginal({...thumbnail,path:'relative.png'})).toBeUndefined()
+   expect(await loadWorkerOriginal({...thumbnail,path:pathToFileURL(file).href})).toBeUndefined()
+   expect(await loadWorkerOriginal({...thumbnail,path:'\\\\server\\share\\a.png'})).toBeUndefined()
+   expect(await loadWorkerOriginal({...thumbnail,path:'\\\\?\\C:\\a.png'})).toBeUndefined()
+   expect(await loadWorkerOriginal({...thumbnail,path:temp('missing.png')})).toBeUndefined()
+   expect(await loadWorkerOriginal({...thumbnail,sourceHash:'abc'})).toBeUndefined()
+   await rm(file)
+   expect(await loadWorkerOriginal(thumbnail)).toBeUndefined()
+  })
+ })
+
+ test('rejects changed and deleted originals instead of substituting file contents',async()=>{
+  const file=temp('changed.png')
+  const original=pngBytes(80,60,()=>[200,10,10])
+  await writeFile(file,original)
+  const captured=await captureWorkerThumbnail(file)
+  expect(captured).toBeDefined()
+  await withBlobDir(undefined,async()=>{
+   expect(await loadWorkerOriginal(captured!.thumbnail)).toBeDefined()
+   await writeFile(file,pngBytes(80,60,()=>[10,200,10]))
+   expect(await loadWorkerOriginal(captured!.thumbnail)).toBeUndefined()
+   await rm(file)
+   expect(await loadWorkerOriginal(captured!.thumbnail)).toBeUndefined()
+  })
+ })
+
+ test('reads verified content-addressed cache and falls back past mismatched entries',async()=>{
+  const blobs=temp('blobs')
+  await mkdir(blobs)
+  const file=temp('cached.png')
+  const original=pngBytes(96,72,()=>[12,34,56])
+  await writeFile(file,original)
+  const captured=await captureWorkerThumbnail(file)
+  expect(captured).toBeDefined()
+  const thumbnail=captured!.thumbnail
+  const cached=join(blobs,thumbnail.sourceHash)
+  await withBlobDir(blobs,async()=>{
+   await writeFile(cached,original)
+   await rm(file)
+   const hit=await loadWorkerOriginal(thumbnail)
+   expect(hit).toMatchObject({id:thumbnail.sourceHash,mime:'image/png'})
+   expect(Buffer.compare(Buffer.from(hit!.bytes),original)).toBe(0)
+   expect(await loadWorkerOriginal({...thumbnail,path:'relative.png'})).toBeUndefined()
+   await writeFile(cached,pngBytes(8,8,()=>[1,2,3]))
+   expect(await loadWorkerOriginal(thumbnail)).toBeUndefined()
+   await writeFile(file,original)
+   const fallback=await loadWorkerOriginal(thumbnail)
+   expect(fallback).toMatchObject({id:thumbnail.sourceHash,mime:'image/png'})
+   expect(Buffer.compare(Buffer.from(fallback!.bytes),original)).toBe(0)
+   await writeFile(file,pngBytes(96,72,()=>[90,80,70]))
+   expect(await loadWorkerOriginal(thumbnail)).toBeUndefined()
+   await writeFile(cached,original)
+   await rm(file)
+   expect((await loadWorkerOriginal(thumbnail))?.id).toBe(thumbnail.sourceHash)
+  })
+ })
+
+ test('does not follow a symlink in the content-addressed cache',async()=>{
+  const blobs=temp('blobs-link')
+  await mkdir(blobs)
+  const file=temp('linked.png')
+  const original=pngBytes(40,30)
+  await writeFile(file,original)
+  const captured=await captureWorkerThumbnail(file)
+  expect(captured).toBeDefined()
+  const thumbnail=captured!.thumbnail
+  const secret=temp('secret.png')
+  await writeFile(secret,original)
+  let linked=true
+  try{await symlink(secret,join(blobs,thumbnail.sourceHash),'file')}catch{linked=false}
+  if(!linked)return
+  await withBlobDir(blobs,async()=>{
+   await rm(file)
+   expect(await loadWorkerOriginal(thumbnail)).toBeUndefined()
+  })
+ })
+
+ test('rejects files beyond the read bound and delegates oversized PNGs to losslessPreview',async()=>{
+  await withBlobDir(undefined,async()=>{
+   const huge=temp('huge.png')
+   const valid=pngBytes(20,20)
+   await writeFile(huge,valid)
+   await truncate(huge,MAX_MEDIA_BYTES+1)
+   expect(await loadWorkerOriginal({id:'a'.repeat(64),mime:'image/webp',width:20,height:20,sourceHash:sha(valid),path:huge})).toBeUndefined()
+
+   const padded=temp('padded.png')
+   const paddedBytes=padPng(pngBytes(64,64,()=>[10,20,30]),MAX_BLOB_BYTES+4096)
+   expect(paddedBytes.byteLength).toBeGreaterThan(MAX_BLOB_BYTES)
+   expect(paddedBytes.byteLength).toBeLessThanOrEqual(MAX_MEDIA_BYTES)
+   await writeFile(padded,paddedBytes)
+   const preview=await loadWorkerOriginal({id:'b'.repeat(64),mime:'image/webp',width:64,height:64,sourceHash:sha(paddedBytes),path:padded})
+   expect(preview).toBeDefined()
+   expect(preview!.mime).toBe('image/webp')
+   expect(preview!.bytes.byteLength).toBeLessThanOrEqual(MAX_BLOB_BYTES)
+   expect(preview!.id).toBe(sha(preview!.bytes))
+
+   const noise=temp('noise-big.png')
+   const noisy=noisePng(2100,2100,true)
+   expect(noisy.byteLength).toBeGreaterThan(MAX_BLOB_BYTES)
+   await writeFile(noise,noisy)
+   expect(await loadWorkerOriginal({id:'c'.repeat(64),mime:'image/webp',width:2100,height:2100,sourceHash:sha(noisy),path:noise})).toBeUndefined()
+  })
  })
 })
 

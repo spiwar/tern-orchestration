@@ -1,8 +1,8 @@
 import {createHash} from 'node:crypto'
-import {open,stat,type FileHandle} from 'node:fs/promises'
-import {basename,extname,isAbsolute,resolve} from 'node:path'
-import {extractReadMediaPaths,imageMimeForPath,MAX_MEDIA_BYTES,MAX_SVG_BYTES,normalizeCandidatePath,parseImageDimensions} from './read-image-preview'
+import {basename,extname,isAbsolute,join,resolve} from 'node:path'
+import {displayImageBlob,extractReadMediaPaths,imageMimeForPath,MAX_MEDIA_BYTES,MAX_SVG_BYTES,normalizeCandidatePath,parseImageDimensions,readBoundedFile,type ImageDimensions,type StagedBlob} from './read-image-preview'
 import type {ToolEvent,WorkerThumbnail} from './types'
+import {losslessPreview} from './worker-lossless'
 
 const SVG_MIME='image/svg+xml'
 const MAX_THUMBNAIL_SIDE=640
@@ -118,28 +118,24 @@ function svgDimensions(text:string){
  return {width:300,height:150}
 }
 
-async function readBoundedFile(path:string,limit:number){
- let before
- try{before=await stat(path)}catch{return}
- if(!before.isFile()||before.size<=0||before.size>limit)return
- let handle:FileHandle|undefined
- try{
-  handle=await open(path,'r')
-  const info=await handle.stat()
-  if(!info.isFile()||info.size<=0||info.size>limit)return
-  const bytes=new Uint8Array(info.size)
-  let offset=0
-  while(offset<bytes.byteLength){
-   const {bytesRead}=await handle.read(bytes,offset,bytes.byteLength-offset,offset)
-   if(bytesRead<=0)return
-   offset+=bytesRead
-  }
-  const extra=new Uint8Array(1)
-  if((await handle.read(extra,0,1,bytes.byteLength)).bytesRead>0)return
-  return bytes
- }catch{return}finally{
-  if(handle)await handle.close().catch(()=>{})
- }
+function originalDimensions(bytes:Uint8Array,mime:string,thumbnail:WorkerThumbnail){
+ const dimensions=parseImageDimensions(bytes,mime)
+ if(!dimensions)return
+ if(dimensions.width!==thumbnail.width||dimensions.height!==thumbnail.height)return
+ return dimensions
+}
+
+async function eligibleOriginal(bytes:Uint8Array,mime:string,dimensions:ImageDimensions,signal?:AbortSignal):Promise<StagedBlob|undefined>{
+ if(signal?.aborted)return
+ const blob=displayImageBlob(bytes,mime,dimensions)
+ if(blob)return {id:blob.id,bytes:blob.bytes,mime:blob.mime}
+ if(mime!=='image/png')return
+ let preview:StagedBlob|undefined
+ try{preview=await losslessPreview(bytes,mime,dimensions.width,dimensions.height)}catch{return}
+ if(signal?.aborted||!preview)return
+ if(typeof preview.id!=='string'||!preview.id||typeof preview.mime!=='string'||!preview.mime)return
+ if(!(preview.bytes instanceof Uint8Array)||preview.bytes.byteLength<=0)return
+ return {id:preview.id,bytes:preview.bytes,mime:preview.mime}
 }
 
 async function captureSvg(path:string):Promise<{thumbnail:WorkerThumbnail;bytes:Uint8Array}|undefined>{
@@ -186,33 +182,33 @@ export async function captureWorkerThumbnail(path:string):Promise<{thumbnail:Wor
  }
 }
 
+export async function loadWorkerOriginal(thumbnail:WorkerThumbnail,signal?:AbortSignal):Promise<StagedBlob|undefined>{
+ if(signal?.aborted)return
+ if(!thumbnail||typeof thumbnail!=='object')return
+ if(typeof thumbnail.sourceHash!=='string'||!HASH.test(thumbnail.sourceHash))return
+ const expected=thumbnail.sourceHash.toLowerCase()
+ const target=localPath(thumbnail.path)
+ if(!target)return
+ const mime=imageMimeForPath(target)
+ if(!mime)return
+ if(thumbnail.mime===SVG_MIME||(typeof thumbnail.id==='string'&&thumbnail.id.toLowerCase()===expected))return
+ if(!Number.isFinite(thumbnail.width)||!Number.isFinite(thumbnail.height)||thumbnail.width<=0||thumbnail.height<=0)return
+ const blobDir=typeof process.env.TERN_BLOB_DIR==='string'?localPath(process.env.TERN_BLOB_DIR):undefined
+ let bytes=blobDir?await readBoundedFile(join(blobDir,expected),MAX_MEDIA_BYTES,{cache:true,signal}):undefined
+ if(!bytes||hashBytes(bytes)!==expected){
+  bytes=await readBoundedFile(target,MAX_MEDIA_BYTES,{signal})
+  if(!bytes||signal?.aborted||hashBytes(bytes)!==expected)return
+ }
+ const dimensions=originalDimensions(bytes,mime,thumbnail)
+ if(!dimensions)return
+ return eligibleOriginal(bytes,mime,dimensions,signal)
+}
+
 export async function originalImageAvailable(thumbnail:WorkerThumbnail):Promise<boolean>{
  if(!thumbnail||typeof thumbnail!=='object')return false
  const target=localPath(thumbnail.path)
  if(!target||typeof thumbnail.sourceHash!=='string'||!HASH.test(thumbnail.sourceHash))return false
  const expected=thumbnail.sourceHash.toLowerCase()
  const limit=thumbnail.mime===SVG_MIME?MAX_SVG_BYTES:MAX_MEDIA_BYTES
- let before
- try{before=await stat(target)}catch{return false}
- if(!before.isFile()||before.size<=0||before.size>limit)return false
- let handle:FileHandle|undefined
- try{
-  handle=await open(target,'r')
-  const info=await handle.stat()
-  if(!info.isFile()||info.size<=0||info.size>limit)return false
-  const hash=createHash('sha256')
-  const buffer=new Uint8Array(64*1024)
-  let offset=0
-  while(offset<info.size){
-   const {bytesRead}=await handle.read(buffer,0,Math.min(buffer.byteLength,info.size-offset),offset)
-   if(bytesRead<=0)return false
-   hash.update(buffer.subarray(0,bytesRead))
-   offset+=bytesRead
-  }
-  const extra=new Uint8Array(1)
-  if((await handle.read(extra,0,1,info.size)).bytesRead>0)return false
-  return hash.digest('hex')===expected
- }catch{return false}finally{
-  if(handle)await handle.close().catch(()=>{})
- }
+ return (await readBoundedFile(target,limit,{digestOnly:true}))===expected
 }

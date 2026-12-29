@@ -1,14 +1,15 @@
 import {createHash} from 'node:crypto'
 import {basename} from 'node:path'
-import {pathKey,previewItem,stageImageBlob,type LoadedReadImage,type PreviewNode,type ReadPicture,type StagedBlob} from './read-image-preview'
+import {MAX_BLOB_BYTES,pathKey,previewItem,stageImageBlob,type LoadedReadImage,type PreviewNode,type ReadPicture,type StagedBlob} from './read-image-preview'
 import type {ToolEvent,WorkerThumbnail} from './types'
-import {originalImageAvailable,workerImagePath} from './worker-thumbnail'
+import {loadWorkerOriginal,originalImageAvailable,workerImagePath} from './worker-thumbnail'
 
 type ViewNode=PreviewNode
 type Entry={tool:ToolEvent;fallback:ViewNode[]}
 type Options={
  load:(path:string)=>Promise<LoadedReadImage|undefined>
  loadThumbnail?:(workerId:string,thumbnail:WorkerThumbnail)=>Promise<Uint8Array|undefined>
+ loadOriginal?:(thumbnail:WorkerThumbnail,signal?:AbortSignal)=>Promise<StagedBlob|undefined>
  unavailable?:(path:string)=>void
  stage?:(image:StagedBlob)=>Promise<boolean>
  publish:(image:StagedBlob,cached:boolean)=>void
@@ -18,13 +19,42 @@ type Options={
 type Candidate={entry:number;path:string;key:string;identity:string;thumbnail?:WorkerThumbnail}
 type Group={shown:boolean;candidates:Candidate[];images:string[]}
 type LegacyState={status:'pending'|'loading'|'ready'|'failed';generation:number;workerId:string;path:string;image?:ReadPicture}
-type ThumbnailState={status:'pending'|'loading'|'ready'|'failed';generation:number;workerId:string;thumbnail:WorkerThumbnail}
+type ThumbnailState={waiting?:Set<Candidate>;ready:boolean}
+type OriginalState={refs:Set<Candidate>;scheduled:boolean;image?:Pick<StagedBlob,'id'|'mime'>;controller?:AbortController}
 type Target={path:string;thumbnail?:WorkerThumbnail}
 type LegacyTask={key:string;generation:number;workerId:string}
-type ThumbnailTask={hash:string;generation:number;workerId:string}
+type LoadTask={load:()=>Promise<void>;finished?:()=>void}
+
+class LoadQueue{
+ private pending=new Map<string,LoadTask>()
+ private active=0
+ constructor(private limit:number){}
+ get idle(){return !this.active&&!this.pending.size}
+ clear(){this.pending.clear()}
+ remove(key:string){this.pending.delete(key)}
+ add(key:string,task:LoadTask){
+  this.pending.set(key,task)
+  this.pump()
+ }
+ private pump(){
+  while(this.active<this.limit&&this.pending.size){
+   const [key,task]=this.pending.entries().next().value!
+   this.pending.delete(key)
+   this.active++
+   void task.load().finally(()=>{
+    this.active--
+    this.pump()
+    task.finished?.()
+   })
+  }
+ }
+}
 
 const THUMBNAIL_CONCURRENCY=4
 const THUMBNAIL_REFRESH_WAVE=16
+const ORIGINAL_CONCURRENCY=2
+const HASH=/^[0-9a-f]{64}$/i
+const MIME=/^image\/[a-z0-9.+-]+$/i
 
 export class WorkerReadPreviews{
  private workerId:string|undefined
@@ -32,13 +62,14 @@ export class WorkerReadPreviews{
  private groups=new Map<string,Group>()
  private legacyCache=new Map<string,LegacyState>()
  private thumbnailCache=new Map<string,ThumbnailState>()
+ private originalCache=new Map<string,OriginalState>()
  private registered=new Set<string>()
  private images=new Map<string,Target>()
  private legacyQueue:LegacyTask[]=[]
  private legacyPumping=false
  private legacyToken=0
- private thumbnailQueue:ThumbnailTask[]=[]
- private thumbnailInFlight=0
+ private thumbnailQueue=new LoadQueue(THUMBNAIL_CONCURRENCY)
+ private originalQueue=new LoadQueue(ORIGINAL_CONCURRENCY)
  private refreshQueued=false
  private refreshToken=0
  private thumbnailWave=0
@@ -57,13 +88,15 @@ export class WorkerReadPreviews{
   this.groups.clear()
   this.legacyCache.clear()
   this.thumbnailCache.clear()
+  for(const state of this.originalCache.values())state.controller?.abort()
+  this.originalCache.clear()
   this.registered.clear()
   this.images.clear()
   this.legacyQueue.length=0
-  this.thumbnailQueue.length=0
+  this.thumbnailQueue.clear()
+  this.originalQueue.clear()
   this.legacyToken++
   this.legacyPumping=false
-  this.thumbnailInFlight=0
   this.refreshToken++
   this.refreshQueued=false
   this.thumbnailWave=0
@@ -114,10 +147,13 @@ export class WorkerReadPreviews{
   }
   const previous=this.groups.get(key)
   if(!candidates.length){
-   if(previous){
-    for(const id of previous.images)this.images.delete(id)
-    this.groups.delete(key)
+   if(!previous){
+    this.registered.delete(key)
+    return undefined
    }
+   for(const id of previous.images)this.images.delete(id)
+   this.groups.delete(key)
+   this.updateGroupRefs(previous,undefined)
    this.registered.delete(key)
    return undefined
   }
@@ -126,7 +162,7 @@ export class WorkerReadPreviews{
   const legacyCandidates=candidates.filter(candidate=>!candidate.thumbnail)
   if(legacyCandidates.length)this.registered.add(key)
   else this.registered.delete(key)
-  for(const candidate of candidates)if(candidate.thumbnail)this.scheduleThumbnail(candidate)
+  this.updateGroupRefs(previous,group)
   if(group.shown)this.scheduleLegacy(group)
   const images:ViewNode[]=[]
   const ready=new Set<number>()
@@ -135,13 +171,14 @@ export class WorkerReadPreviews{
   for(const candidate of candidates){
    let picture:ReadPicture
    let target:Target
+   let upgraded:OriginalState['image']
    if(candidate.thumbnail){
-    const state=this.thumbnailCache.get(candidate.thumbnail.id)
-    if(!state||state.generation!==this.generation||state.workerId!==this.workerId||state.status!=='ready')continue
+    if(!this.thumbnailCache.get(candidate.thumbnail.id)?.ready)continue
     if(seen.has(candidate.identity))continue
     seen.add(candidate.identity)
+    upgraded=this.originalCache.get(candidate.thumbnail.sourceHash)?.image
     picture={
-     kind:'blob',id:candidate.thumbnail.id,mime:candidate.thumbnail.mime,
+     kind:'blob',id:upgraded?.id??candidate.thumbnail.id,mime:upgraded?.mime??candidate.thumbnail.mime,
      width:candidate.thumbnail.width,height:candidate.thumbnail.height,
      name:basename(candidate.path),path:candidate.path,cachedInBlobDir:false,
     }
@@ -156,9 +193,14 @@ export class WorkerReadPreviews{
     target={path:state.image.path}
    }
    const base=key+'.readImage.'+candidate.entry
-   const node=previewItem(base,picture,undefined,{
+   const itemOptions:{caption:boolean;actions:{click:string};hoverBlob?:string;previewOnly?:boolean}={
     caption:true,actions:{click:'orch.read.open='+base+'.pic'},
-   })
+   }
+   if(candidate.thumbnail){
+    itemOptions.hoverBlob=candidate.thumbnail.id
+    itemOptions.previewOnly=!upgraded&&!isExactThumbnail(candidate.thumbnail)
+   }
+   const node=previewItem(base,picture,undefined,itemOptions)
    if(!node)continue
    images.push(node)
    imageIds.add(node.id)
@@ -193,62 +235,99 @@ export class WorkerReadPreviews{
    else this.options.unavailable?.(target.path)
   })()
  }
- private scheduleThumbnail(candidate:Candidate){
-  const thumbnail=candidate.thumbnail
-  if(!thumbnail||!this.options.loadThumbnail)return
+ private updateGroupRefs(previous:Group|undefined,next:Group|undefined){
   const workerId=this.workerId
   if(!workerId)return
-  if(this.thumbnailCache.has(thumbnail.id))return
-  const generation=this.generation
-  this.thumbnailCache.set(thumbnail.id,{status:'pending',generation,workerId,thumbnail})
-  this.thumbnailQueue.push({hash:thumbnail.id,generation,workerId})
-  this.pumpThumbnails()
- }
- private pumpThumbnails(){
-  while(this.thumbnailInFlight<THUMBNAIL_CONCURRENCY&&this.thumbnailQueue.length){
-   const task=this.thumbnailQueue.shift()!
-   if(task.generation!==this.generation||task.workerId!==this.workerId)continue
-   const state=this.thumbnailCache.get(task.hash)
-   if(!state||state.generation!==task.generation||state.workerId!==task.workerId||state.status!=='pending')continue
-   state.status='loading'
-   this.thumbnailInFlight++
-   void this.loadThumbnail(task,state)
+  for(const candidate of next?.candidates??[]){
+   const {thumbnail}=candidate
+   if(!thumbnail)continue
+   const {sourceHash}=thumbnail
+   let original=this.originalCache.get(sourceHash)
+   if(!original){
+    original={refs:new Set(),scheduled:false}
+    this.originalCache.set(sourceHash,original)
+   }
+   original.refs.add(candidate)
+   this.scheduleThumbnail(workerId,candidate,thumbnail)
+  }
+  for(const candidate of previous?.candidates??[]){
+   const {thumbnail}=candidate
+   if(!thumbnail)continue
+   const {sourceHash,id}=thumbnail
+   this.thumbnailCache.get(id)?.waiting?.delete(candidate)
+   const original=this.originalCache.get(sourceHash)
+   if(!original)continue
+   original.refs.delete(candidate)
+   if(original.refs.size)continue
+   this.originalCache.delete(sourceHash)
+   this.originalQueue.remove(sourceHash)
+   original.controller?.abort()
   }
  }
- private async loadThumbnail(task:ThumbnailTask,state:ThumbnailState){
+ private scheduleThumbnail(workerId:string,candidate:Candidate,thumbnail:WorkerThumbnail){
+  const {id}=thumbnail
+  const existing=this.thumbnailCache.get(id)
+  if(existing){
+   if(existing.ready)this.scheduleOriginal(thumbnail)
+   else existing.waiting?.add(candidate)
+   return
+  }
+  const waiting=new Set([candidate])
+  const state:ThumbnailState={waiting,ready:false}
+  this.thumbnailCache.set(id,state)
+  this.thumbnailQueue.add(id,{
+   load:()=>this.loadThumbnail(workerId,thumbnail,state),
+   finished:()=>{
+    if(this.thumbnailCache.get(id)!==state)return
+    this.scheduleThumbnailRefresh()
+    state.waiting=undefined
+    if(state.ready)for(const ref of waiting)this.scheduleOriginal(ref.thumbnail!)
+   },
+  })
+ }
+ private async stage(blob:StagedBlob){
+  try{return await (this.options.stage??stageImageBlob)(blob)}catch{return false}
+ }
+ private async loadThumbnail(workerId:string,thumbnail:WorkerThumbnail,state:ThumbnailState){
+  const {id,mime}=thumbnail
   let bytes:Uint8Array|undefined
-  try{bytes=await this.options.loadThumbnail?.(state.workerId,state.thumbnail)}catch{}
-  if(!bytes||!bytes.byteLength||createHash('sha256').update(bytes).digest('hex')!==state.thumbnail.id){
-   const current=task.generation===this.generation&&task.workerId===this.workerId&&this.thumbnailCache.get(task.hash)===state&&state.status==='loading'
-   if(current)state.status='failed'
-   this.finishThumbnail(task)
-   if(current)this.scheduleThumbnailRefresh()
-   return
-  }
-  if(task.generation!==this.generation||task.workerId!==this.workerId||this.thumbnailCache.get(task.hash)!==state){
-   this.finishThumbnail(task)
-   return
-  }
-  let staged=false
-  try{staged=await (this.options.stage??stageImageBlob)({id:state.thumbnail.id,mime:state.thumbnail.mime,bytes})}catch{}
-  if(task.generation!==this.generation||task.workerId!==this.workerId||this.thumbnailCache.get(task.hash)!==state){
-   this.finishThumbnail(task)
-   return
-  }
-  state.status='ready'
-  this.options.publish({id:state.thumbnail.id,mime:state.thumbnail.mime,bytes},staged)
-  const current=task.generation===this.generation&&task.workerId===this.workerId&&this.thumbnailCache.get(task.hash)===state
-  this.finishThumbnail(task)
-  if(current)this.scheduleThumbnailRefresh()
+  try{bytes=await this.options.loadThumbnail?.(workerId,thumbnail)}catch{return}
+  if(this.thumbnailCache.get(id)!==state||!bytes?.byteLength||createHash('sha256').update(bytes).digest('hex')!==id)return
+  const blob={id,mime,bytes}
+  const staged=await this.stage(blob)
+  if(this.thumbnailCache.get(id)!==state)return
+  state.ready=true
+  this.options.publish(blob,staged)
  }
- private finishThumbnail(task:ThumbnailTask){
-  if(task.generation!==this.generation||task.workerId!==this.workerId)return
-  this.thumbnailInFlight=Math.max(0,this.thumbnailInFlight-1)
-  this.pumpThumbnails()
+ private scheduleOriginal(thumbnail:WorkerThumbnail){
+  const hash=thumbnail.sourceHash
+  if(!hash||isExactThumbnail(thumbnail))return
+  const state=this.originalCache.get(hash)
+  if(!state||state.scheduled)return
+  state.scheduled=true
+  this.originalQueue.add(hash,{load:()=>this.loadOriginal(thumbnail,state)})
+ }
+ private async loadOriginal(thumbnail:WorkerThumbnail,state:OriginalState){
+  const controller=new AbortController()
+  state.controller=controller
+  const {signal}=controller
+  try{
+   let blob:StagedBlob|undefined
+   try{blob=await (this.options.loadOriginal??loadWorkerOriginal)(thumbnail,signal)}catch{return}
+   if(signal.aborted||!validOriginal(blob))return
+   const staged=await this.stage(blob)
+   if(signal.aborted)return
+   try{this.options.publish(blob,staged)}catch{return}
+   if(signal.aborted)return
+   state.image={id:blob.id,mime:blob.mime}
+   this.scheduleRefresh()
+  }finally{
+   state.controller=undefined
+  }
  }
  private scheduleThumbnailRefresh(){
   this.thumbnailWave++
-  const idle=this.thumbnailInFlight===0&&!this.thumbnailQueue.length
+  const idle=this.thumbnailQueue.idle
   const due=this.thumbnailWave===1||this.thumbnailWave%THUMBNAIL_REFRESH_WAVE===0||idle
   if(idle)this.thumbnailWave=0
   if(due)this.scheduleRefresh()
@@ -308,4 +387,13 @@ export class WorkerReadPreviews{
    this.options.refresh()
   })
  }
+}
+
+const isExactThumbnail=(thumbnail:WorkerThumbnail)=>thumbnail.mime==='image/svg+xml'||thumbnail.id===thumbnail.sourceHash
+const validOriginal=(blob:StagedBlob|undefined):blob is StagedBlob=>{
+ if(!blob||typeof blob!=='object')return false
+ const {id,bytes,mime}=blob
+ if(typeof id!=='string'||!HASH.test(id)||typeof mime!=='string'||!MIME.test(mime))return false
+ if(!(bytes instanceof Uint8Array)||!bytes.byteLength||bytes.byteLength>MAX_BLOB_BYTES)return false
+ return createHash('sha256').update(bytes).digest('hex')===id.toLowerCase()
 }
