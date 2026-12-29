@@ -1,6 +1,6 @@
 import {createHash,type Hash} from 'node:crypto'
 import {closeSync,fstatSync,fsyncSync,linkSync,lstatSync,mkdirSync,openSync,readSync,renameSync,unlinkSync,writeSync,type Stats} from 'node:fs'
-import {dirname,join} from 'node:path'
+import {dirname,join,relative} from 'node:path'
 import {safePath,type Peer} from './remote-policy'
 import {finalizeSource,verifyCheckout} from './remote-source'
 
@@ -16,7 +16,8 @@ type Direction='upload'|'download'
 type Phase='begin'|'chunk'|'finish'|'abort'
 type OpSpec={direction:Direction;phase:Phase;mode:'read'|'write'}
 type Options={ttlMs?:number;maxTransfers?:number;now?:()=>number}
-type WriteState={kind:'write';role:Direction;owner:string;id:string;destination:FileDestination;updatedAt:number}
+type Delivery=Peer&{parent:Stats}
+type WriteState={kind:'write';role:Direction;owner:string;id:string;destination:FileDestination;delivery?:Delivery;updatedAt:number}
 type ReadState={kind:'read';role:Direction;owner:string;id:string;source:FileSource;updatedAt:number}
 type TransferState=WriteState|ReadState
 export type DestinationSpec={id:string;path:string;total:number;sha256:string;kind?:'file'|'archive';overwrite?:boolean;revision?:string;files?:number}
@@ -63,6 +64,19 @@ function lstatIfExists(path:string):Stats|undefined{
   if(error?.code==='ENOENT')return undefined
   throw error
  }
+}
+
+function deliveryPeer(peer:Peer,path:string):Delivery{
+ if(typeof path!=='string'||!path)throw new Error('invalid path')
+ if(process.platform==='win32'&&/(?:^|[\\/])(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³]) *(?:\.|[\\/]|$)/i.test(path))throw new Error('unsafe path')
+ const scoped={name:peer.name,roots:[dirname(path)]}
+ const target=safePath(scoped,path,true)
+ const existing=lstatIfExists(path)
+ if(relative(path,target)!==''||existing&&(!existing.isFile()||existing.isSymbolicLink()))throw new Error('unsafe path')
+ const root=dirname(target)
+ const parent=lstatSync(root)
+ if(!parent.isDirectory()||parent.isSymbolicLink())throw new Error('unsafe path')
+ return {name:peer.name,roots:[root],parent}
 }
 
 export class FileSource{
@@ -267,11 +281,18 @@ export class FileDestination{
  }
 
  abort():void{
+  if(this.done)return
+  this.done=true
   if(this.fd>=0){
-   try{closeSync(this.fd)}catch{}
-   this.fd=-1
+   try{
+    const opened=fstatSync(this.fd),staged=lstatSync(this.temp)
+    if(staged.dev!==opened.dev||staged.ino!==opened.ino)return
+   }catch{return}finally{
+    try{closeSync(this.fd)}catch{}
+    this.fd=-1
+   }
   }
-  if(!this.done)try{unlinkSync(this.temp)}catch{}
+  try{unlinkSync(this.temp)}catch{}
  }
 }
 
@@ -294,6 +315,7 @@ export class RemoteFiles{
   if(!args||typeof args!=='object'||Array.isArray(args))throw new Error('invalid args')
   const direction=args.direction
   if(direction!=='upload'&&direction!=='download')throw new Error('direction required')
+  if(args.delivery===true&&(op!=='file.upload.begin'||args.kind!=='file'))throw new Error('invalid delivery')
   if(op==='file.verify'){
    if(typeof args.path!=='string'||!args.path)throw new Error('invalid path')
    if(typeof args.revision!=='string'||!args.revision.trim())throw new Error('invalid revision')
@@ -338,7 +360,8 @@ export class RemoteFiles{
  }
 
  private beginWrite(peer:Peer,owner:string,id:string,args:any):any{
-  const destination=FileDestination.begin(peer,{
+  const delivery=args.delivery===true?deliveryPeer(peer,args.path):undefined
+  const destination=FileDestination.begin(delivery??peer,{
    id,
    path:args.path,
    total:args.total,
@@ -348,7 +371,11 @@ export class RemoteFiles{
    revision:args.revision,
    files:args.files,
   })
-  const state:WriteState={kind:'write',role:'upload',owner,id,destination,updatedAt:this.now()}
+  if(delivery&&relative(args.path,destination.path)!==''){
+   destination.abort()
+   throw new Error('path changed')
+  }
+  const state:WriteState={kind:'write',role:'upload',owner,id,destination,delivery,updatedAt:this.now()}
   this.states.set(id,state)
   return {transfer_id:id,offset:0}
  }
@@ -371,7 +398,11 @@ export class RemoteFiles{
 
  private async finishWrite(peer:Peer,state:WriteState):Promise<any>{
   try{
-   const result=await state.destination.finish(peer)
+   if(state.delivery){
+    const {parent}=deliveryPeer(state.delivery,state.destination.path)
+    if(parent.dev!==state.delivery.parent.dev||parent.ino!==state.delivery.parent.ino)throw new Error('path changed')
+   }
+   const result=await state.destination.finish(state.delivery??peer)
    this.states.delete(state.id)
    return result
   }catch(error){

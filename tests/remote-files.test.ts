@@ -1,8 +1,8 @@
 import {afterEach,expect,test} from 'bun:test'
 import {createHash} from 'node:crypto'
-import {mkdirSync,mkdtempSync,readdirSync,readFileSync,rmSync,symlinkSync,writeFileSync} from 'node:fs'
+import {mkdirSync,mkdtempSync,readdirSync,readFileSync,realpathSync,renameSync,rmSync,symlinkSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
-import {join} from 'node:path'
+import {join,sep} from 'node:path'
 import {MAX_CHUNK,RemoteFiles} from '../src/remote-files'
 import type {Peer} from '../src/remote-policy'
 
@@ -64,6 +64,87 @@ test('rejects paths outside roots and symlink escapes',async()=>{
   await expect(files.handle(peer,'owner','file.download.begin',{direction:'download',transfer_id:id,path:join(link,'secret.txt')})).rejects.toThrow('path not allowed')
   expect(readdirSync(outside)).toEqual(['secret.txt'])
  }
+})
+
+test('delivery is bound to one absolute upload and never expands the workspace',async()=>{
+ const {root,files,peer}=setup()
+ const path=join(realpathSync.native(root),'delivered.txt')
+ const transfer={direction:'upload',transfer_id:id}
+ const begin={...transfer,path,kind:'file',delivery:true,total:3,sha256:sha('new')}
+ await files.handle(peer,'owner','file.upload.begin',begin)
+ await files.handle(peer,'owner','file.upload.chunk',{...transfer,offset:0,data:b64('new')})
+ const result=await files.handle(peer,'owner','file.upload.finish',{...transfer,path:join(root,'other.txt')})
+ expect(result).toEqual({path,bytes:3,sha256:sha('new')})
+ expect(readFileSync(path,'utf8')).toBe('new')
+ await expect(files.handle(peer,'owner','file.download.begin',{...transfer,path,direction:'download'})).rejects.toThrow('path not allowed')
+ await expect(files.handle(peer,'owner','file.download.begin',{...begin,direction:'download'})).rejects.toThrow('invalid delivery')
+ await expect(files.handle(peer,'owner','file.verify',{...begin,revision:'HEAD'})).rejects.toThrow('invalid delivery')
+ for(const kind of [undefined,'archive']){
+  await expect(files.handle(peer,'owner','file.upload.begin',{...begin,kind})).rejects.toThrow('invalid delivery')
+ }
+ for(const delivery of [undefined,false,'true']){
+  await expect(files.handle(peer,'owner','file.upload.begin',{...begin,delivery,overwrite:true})).rejects.toThrow('path not allowed')
+ }
+})
+
+test('delivery enforces overwrite, digest and concurrent creation checks',async()=>{
+ const {root,files,peer}=setup()
+ const dir=join(realpathSync.native(root),'outside')
+ mkdirSync(dir)
+ const path=join(dir,'target.txt')
+ const transfer={direction:'upload',transfer_id:id}
+ const begin={...transfer,path,kind:'file',delivery:true,total:3,sha256:sha('new')}
+ const write=(value:string)=>files.handle(peer,'owner','file.upload.chunk',{...transfer,offset:0,data:b64(value)})
+ const finish=()=>files.handle(peer,'owner','file.upload.finish',transfer)
+ await files.handle(peer,'owner','file.upload.begin',begin)
+ writeFileSync(path,'old')
+ await write('new')
+ await expect(finish()).rejects.toThrow('destination exists')
+ await expect(files.handle(peer,'owner','file.upload.begin',begin)).rejects.toThrow('destination exists')
+ await files.handle(peer,'owner','file.upload.begin',{...begin,overwrite:true})
+ await write('bad')
+ await expect(finish()).rejects.toThrow('digest mismatch')
+ expect(readFileSync(path,'utf8')).toBe('old')
+ await files.handle(peer,'owner','file.upload.begin',{...begin,overwrite:true})
+ await write('new')
+ await finish()
+ expect(readFileSync(path,'utf8')).toBe('new')
+ expect(readdirSync(dir)).toEqual(['target.txt'])
+})
+
+test('delivery rejects traversal, missing parents, links and redirected staging paths',async()=>{
+ const {root,files,peer}=setup()
+ const base=realpathSync.native(root)
+ const dir=join(base,'outside'),other=join(base,'other'),link=join(base,'link')
+ mkdirSync(dir)
+ mkdirSync(other)
+ symlinkSync(other,link,process.platform==='win32'?'junction':'dir')
+ const transfer={direction:'upload',transfer_id:id}
+ const begin=(path:string)=>files.handle(peer,'owner','file.upload.begin',{...transfer,path,kind:'file',delivery:true,overwrite:true,total:0,sha256:sha('')})
+ const invalid=['relative.txt',dir,join(base,'missing','file'),dir+sep+'..'+sep+'file',join(link,'file')]
+ if(process.platform==='win32'){
+  invalid.push(join(dir,'NUL.txt'),join(dir,'COM¹'),join(dir,'file:stream'),'\\\\?\\'+dir+'\\file','\\\\server\\share\\file')
+ }
+ for(const path of invalid)await expect(begin(path)).rejects.toThrow()
+ const target=join(dir,'target')
+ await begin(target)
+ symlinkSync(other,target,process.platform==='win32'?'junction':'dir')
+ await expect(files.handle(peer,'owner','file.upload.finish',transfer)).rejects.toThrow()
+ await expect(begin(target)).rejects.toThrow()
+ if(process.platform==='win32')return
+ writeFileSync(join(dir,'keep'),'keep')
+ const fileLink=join(dir,'file-link')
+ symlinkSync(join(dir,'keep'),fileLink)
+ await expect(begin(fileLink)).rejects.toThrow()
+ expect(readFileSync(join(dir,'keep'),'utf8')).toBe('keep')
+ await begin(join(dir,'new'))
+ renameSync(dir,join(base,'moved'))
+ symlinkSync(other,dir,'dir')
+ const unrelated=join(other,'.tern-transfer-'+id+'.part')
+ writeFileSync(unrelated,'keep')
+ await expect(files.handle(peer,'owner','file.upload.finish',transfer)).rejects.toThrow()
+ expect(readFileSync(unrelated,'utf8')).toBe('keep')
+ expect(readdirSync(other)).toEqual(['.tern-transfer-'+id+'.part'])
 })
 
 test('never overwrites directories and preserves files without overwrite',async()=>{

@@ -5,6 +5,7 @@ import {join,sep} from 'node:path'
 import {Broker} from '../src/broker'
 import {Store} from '../src/db'
 import {RemoteReceiver} from '../src/remote-receiver'
+import type {DeliveryFolderResolver} from '../src/remote-folders'
 
 const project='a'.repeat(32)
 const job='rj_'+'0'.repeat(32)
@@ -19,11 +20,11 @@ function git(cwd:string,args:string[]){
  const proc=Bun.spawnSync({cmd:['git','-C',cwd,...args],stdout:'pipe',stderr:'pipe',env:{...process.env,GIT_TERMINAL_PROMPT:'0'},windowsHide:true})
  if(proc.exitCode!==0)throw new Error(proc.stderr.toString()||`git ${args.join(' ')} failed`)
 }
-function setup(){
+function setup(resolveFolder?:DeliveryFolderResolver){
  const dir=mkdtempSync(join(tmpdir(),'remote-receiver-'))
  const store=new Store(':memory:')
  const broker=new Broker({dataDir:dir},store)
- const receiver=new RemoteReceiver(broker)
+ const receiver=new RemoteReceiver(broker,resolveFolder)
  cleanups.push(async()=>{await receiver.close();store.db.close();rmSync(dir,{recursive:true,force:true})})
  return {broker,receiver,dir,policy:broker.remotePolicy}
 }
@@ -59,10 +60,10 @@ describe('RemoteReceiver',()=>{
  })
 
  test('disabled receiver answers hello without leaking workspace or info',async()=>{
-  const {receiver,policy,dir}=setup()
+  const {receiver,policy,dir}=setup(()=>{throw new Error('unexpected folder lookup')})
   const id=policy.settings().receiver_id
   const workspace=join(dir,'workspaces',project)
-  const {result,receiver_id}=await call(receiver,{owner:'c1',op:'hello',args:{details:true,toolchains:['git']},project})
+  const {result,receiver_id}=await call(receiver,{owner:'c1',op:'hello',args:{details:true,toolchains:['git'],delivery_folder:'downloads'},project})
   expect(receiver_id).toBe(id)
   expect(result).toEqual({version:2,receiver_id:id,enabled:false})
   expect(result.workspace).toBeUndefined()
@@ -86,6 +87,20 @@ describe('RemoteReceiver',()=>{
   expect(typeof detailed.result.info.os).toBe('string')
   expect(typeof detailed.result.info.toolchains).toBe('object')
   expect(existsSync(workspace)).toBe(false)
+ })
+
+ test('hello resolves only an explicitly requested delivery folder',async()=>{
+  const {receiver,policy,dir}=setup((folder):string=>realpathSync.native(join(dir,folder)))
+  policy.enable(true)
+  mkdirSync(join(dir,'documents'))
+  const hello={owner:'c1',op:'hello',project}
+  const {result}=await call(receiver,{...hello,args:{delivery_folder:'documents'}})
+  expect(result.delivery_root).toBe(realpathSync.native(join(dir,'documents')))
+  expect(result.info).toBeUndefined()
+  expect((await call(receiver,{...hello,args:{delivery_folder:''}})).result.delivery_root).toBeUndefined()
+  for(const delivery_folder of ['../documents','Desktop','constructor',null,1]){
+   await expect(send(receiver,{...hello,args:{delivery_folder}})).rejects.toThrow('invalid delivery folder')
+  }
  })
 
  test('requires valid owner, project and receiver id and rejects approved',async()=>{

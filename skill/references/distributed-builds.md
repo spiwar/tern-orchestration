@@ -12,7 +12,7 @@ Use remote tools to run a build on another Tern host, sync source with Git and b
 
 ## Source sync and transfer strategies
 
-Exactly one endpoint is `{ host: "local", path }` (the controller) and the other is an explicit connected remote alias. The local path is absolute inside the coordinator's project directory; the remote path is absolute inside the advertised workspace.
+Exactly one endpoint is `{ host: "local", path }` (the controller) and the other is an explicit connected remote alias. The local path is absolute inside the coordinator's project directory. Artifact downloads and Git source sync require absolute remote paths inside the advertised workspace. To deliver one local artifact elsewhere, use an absolute remote destination with an existing writable parent or a receiver folder and filename, such as `folder: "downloads", path: "app.zip"`. See [remote execution](remote-execution.md#remote_transfer).
 
 | Strategy | Behavior |
 | --- | --- |
@@ -54,7 +54,7 @@ If artifact collection depends on the build, use `remote_job({ action: "wait", j
 
 ## Cleanup
 
-- Jobs and files are owned by the project namespace and controller owner; other controllers or projects cannot list, read or cancel them.
+- Jobs are owned by the project namespace and controller owner; other controllers or projects cannot list, read or cancel them.
 - A project approval covers all coordinator harnesses across new chats and restarts for the same canonical directory (and therefore one worktree), exact host alias and receiver ID; prior provider-specific consent needs one fresh approval. To revoke, forget outbound grants under **Orchestration: Remote jobs…** on the controller, disable the receiver on the host, or change/clear an existing-checkout mapping on the host; disabling or remapping rotates the receiver ID and invalidates remote grants.
 - Use a fresh destination per build. Remove it after collecting artifacts with an allowed command.
 - Cancel jobs you no longer need. Do not relaunch an `unknown` job blindly; inspect its status first.
@@ -65,5 +65,5 @@ If artifact collection depends on the build, use `remote_job({ action: "wait", j
 
 - No SSH, no shell and no automatic host fallback. No remote Tern window needs to stay open after enabling; without a matching desktop window, a temporary offscreen client handles transport. Reconcile uncertain results instead of retrying automatically.
 - The receiver trusts all Tern clients authenticated for the machine user on that host; the approval card in the requesting chat shows the exact command array or paths and the scope of once, session or project approval.
-- Commands are not sandboxed: they run as the user running Tern on the remote host and can access paths outside the workspace. The workspace bounds `cwd` and file operations only, and may be a mapped existing Git checkout. Each worktree has its own canonical directory and needs its own project grant.
+- Commands are not sandboxed: they run as the user running Tern on the remote host and can access paths outside the workspace even though `cwd` must be inside it. Each worktree has its own canonical directory and needs its own project grant.
 - Remote tools do not place agents or workers on the remote machine; `delegate_task` has no host placement. See [remote agents](remote-agents.md).

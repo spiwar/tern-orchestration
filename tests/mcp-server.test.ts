@@ -80,6 +80,8 @@ test('coordinator exposes exactly the coordinator tools with strict remote schem
  const transfer=schema('remote_transfer')
  expect(transfer).toMatchObject({type:'object',additionalProperties:false,required:['source','destination']})
  for(const field of ['source','destination'])expect(transfer.properties[field]).toMatchObject({type:'object',additionalProperties:false,required:['host','path'],properties:{host:{type:'string'},path:{type:'string'}}})
+ expect(transfer.properties.source.properties).not.toHaveProperty('folder')
+ expect(transfer.properties.destination.properties.folder).toMatchObject({type:'string',enum:['downloads','desktop','documents','']})
  expect(transfer.properties).toMatchObject({strategy:{type:'string',enum:['file','existing','revision','snapshot']},revision:{type:'string'},untracked:{type:'array',items:{type:'string'}},overwrite:{type:'boolean'}})
 })
 test('worker exposes exactly five worker tools with worker-specific visuals and annotation target',()=>{

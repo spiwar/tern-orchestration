@@ -1,6 +1,7 @@
 import {randomBytes} from 'node:crypto'
 import {dirname,isAbsolute} from 'node:path'
 import {FileDestination,FileSource,MAX_CHUNK} from './remote-files'
+import {deliveryFolder,type Folder} from './remote-folders'
 import type {Peer} from './remote-policy'
 import {prepareSource,verifyCheckout} from './remote-source'
 
@@ -8,7 +9,7 @@ const STRATEGIES=['file','existing','revision','snapshot'] as const
 type Strategy=(typeof STRATEGIES)[number]
 const isWindows=process.platform==='win32'
 
-type Endpoint={host:string;path:string}
+type Endpoint={host:string;path:string;folder?:Folder}
 type TransferOptions={
  clean:Record<string,unknown>
  source:Endpoint
@@ -37,12 +38,16 @@ function stringArg(value:unknown,name:string):string{
  return value
 }
 
-function endpointArg(value:unknown,name:string):Endpoint{
+function endpointArg(value:unknown,name:'source'|'destination'):Endpoint{
  if(!isObject(value))throw new Error(`invalid ${name}`)
- noExtra(value,['host','path'])
+ noExtra(value,name==='destination'?['host','path','folder']:['host','path'])
  const host=stringArg(value.host,`${name}.host`)
  if(host.trim()!==host)throw new Error(`invalid ${name}.host`)
- return{host,path:stringArg(value.path,`${name}.path`)}
+ const path=stringArg(value.path,`${name}.path`)
+ const folder=name==='destination'?deliveryFolder(value.folder):undefined
+ if(!folder)return{host,path}
+ if(path==='.'||path==='..'||/[\\/:\x00-\x1f\x7f-\x9f]/.test(path))throw new Error('destination.path must be a single filename')
+ return{host,path,folder}
 }
 
 function isLocalAbsolute(input:string):boolean{
@@ -57,12 +62,13 @@ export function transferArgs(args:Record<string,unknown>):TransferOptions{
  const sourceLocal=source.host==='local',destinationLocal=destination.host==='local'
  if(sourceLocal===destinationLocal)throw new Error('exactly one endpoint must be local')
  if(sourceLocal&&!isLocalAbsolute(source.path))throw new Error('paths must be absolute')
- if(destinationLocal&&!isLocalAbsolute(destination.path))throw new Error('paths must be absolute')
  let strategy:Strategy|undefined
  if(args.strategy!==undefined){
   if(typeof args.strategy!=='string'||!STRATEGIES.includes(args.strategy as Strategy))throw new Error('invalid strategy')
   strategy=args.strategy as Strategy
  }
+ if(destination.folder&&(!sourceLocal||(strategy??'file')!=='file'))throw new Error('destination.folder requires a file upload')
+ if(destinationLocal&&!isLocalAbsolute(destination.path))throw new Error('paths must be absolute')
  let revision:string|undefined
  if(args.revision!==undefined&&!(args.revision===''&&(strategy??'file')==='file')){
   revision=stringArg(args.revision,'revision')
@@ -216,6 +222,7 @@ export async function transferRemote(
  if(typeof owner!=='string'||!owner)throw new Error('invalid owner')
  if(typeof call!=='function')throw new Error('invalid call')
  const options=transferArgs(args)
+ if(options.destination.folder)throw new Error('unresolved destination folder')
  if(options.remoteHost!==peer.name)throw new Error('unknown remote host')
  const transferId=randomBytes(16).toString('hex')
  const remotePath=options.remotePath

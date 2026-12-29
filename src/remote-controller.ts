@@ -1,7 +1,9 @@
 import {randomBytes} from 'node:crypto'
+import {posix,win32} from 'node:path'
 import type {Broker} from './broker'
 import type {BackgroundJob} from './background-jobs'
 import {argvArg,envArg,envDigest,safePath,toolchainsArg,validHost,type Decision,type Hello,type Host,type Job,type Peer,type Payload} from './remote-policy'
+import type {Folder} from './remote-folders'
 import {transferArgs,transferRemote} from './remote-transfer'
 import type {RemoteWire} from './remote-wire'
 import type {CoordinatorBinding} from './types'
@@ -35,7 +37,8 @@ type Project={root:string;id:string}
 type TransferEntry={id:string;owner:string;host:string;path:string;bytes:number;total:number;startedAt:number}
 type Progress=(progress:string,host:string)=>void
 type Args=Record<string,unknown>
-type HelloArgs={details?:boolean;toolchains?:string[]}
+type HelloArgs={details?:boolean;toolchains?:string[];delivery_folder?:Folder}
+type PreparedHello=Hello&{workspace:string;delivery_folder?:Folder}
 type PollState={key:string;attempts:number;failures:number;nextAt:number}
 type KnownBytes={stdout?:number;stderr?:number}
 
@@ -109,13 +112,31 @@ function remotePathUnder(workspace:unknown,target:unknown):boolean{
  return root.every((segment,index)=>parts[index]===segment)
 }
 
+function uploadPath(workspace:string,path:string,folder?:Folder,root?:string):string{
+ const windows=isWindowsAbsolute(workspace)
+ const valid=(value:string)=>{
+  if(controlChars.test(value))return false
+  if(!windows)return value.startsWith('/')&&!value.split('/').some(part=>part==='.'||part==='..')
+  return /^[A-Za-z]:[\\/]/.test(value)&&!value.slice(3).split(/[\\/]/).some(part=>
+   /[<>:"|?*]|[. ]$/.test(part)||/^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(\.|$)/i.test(part))
+ }
+ if(!valid(workspace))throw new Error('invalid remote workspace')
+ if(folder){
+  if(!root||!valid(root))throw new Error('remote delivery folder unavailable')
+  path=(windows?win32:posix).join(root,path)
+ }
+ if(!valid(path)||path.endsWith('/')||(windows&&path.endsWith('\\')))throw new Error('unsafe path')
+ return path
+}
+
 function parseHello(value:unknown):Hello{
  if(!isObject(value)||value.version!==2)throw new Error('incompatible remote peer')
- const {receiver_id,enabled,workspace,info}=value
+ const {receiver_id,enabled,workspace,delivery_root,info}=value
  if(typeof receiver_id!=='string'||!receiver_id||controlChars.test(receiver_id))throw new Error('incompatible remote peer')
  if(typeof enabled!=='boolean')throw new Error('incompatible remote peer')
  if(workspace!==undefined&&(typeof workspace!=='string'||!workspace||controlChars.test(workspace)))throw new Error('incompatible remote peer')
- return {version:2,receiver_id,enabled,...(workspace!==undefined?{workspace}:{}),...(info!==undefined?{info}:{})}
+ if(delivery_root!==undefined&&(!enabled||typeof delivery_root!=='string'||!delivery_root||controlChars.test(delivery_root)))throw new Error('incompatible remote peer')
+ return {version:2,receiver_id,enabled,...(workspace!==undefined?{workspace}:{}),...(delivery_root!==undefined?{delivery_root}:{}),...(info!==undefined?{info}:{})}
 }
 
 function tailText(value:string,limit:number):string{
@@ -569,17 +590,22 @@ export class RemoteController{
  }
 
  private async transfer(binding:CoordinatorBinding,args:Args,signal?:AbortSignal,progress?:Progress){
-  const {clean,source,destination,strategy,revision,untracked,overwrite,remoteHost,direction,remotePath}=transferArgs(args)
+  const {clean,source,destination,strategy,revision,untracked,overwrite,remoteHost,direction}=transferArgs(args)
   const host=validHost(remoteHost)
   if(signal?.aborted)throw new Error('remote request aborted')
   const project=this.b.remotePolicy.project(this.assertBinding(binding))
   const peer:Peer={name:host,roots:[project.root]}
   const sourceLocal=source.host==='local'
   safePath(peer,sourceLocal?source.path:destination.path,!sourceLocal)
-  const hello=await this.prepare(binding,host,project,signal,progress)
-  if(!remotePathUnder(hello.workspace,remotePath))throw new Error('path outside remote workspace')
+  const hello=await this.prepare(binding,host,project,signal,progress,destination.folder)
+  const upload=sourceLocal&&strategy==='file'
+  const destinationPath=upload?uploadPath(hello.workspace,destination.path,destination.folder,hello.delivery_root):destination.path
+  if(destination.folder)clean.destination={host,path:destinationPath}
+  const remotePath=sourceLocal?destinationPath:source.path
+  const delivery=!remotePathUnder(hello.workspace,remotePath)
+  if(delivery&&!upload)throw new Error('path outside remote workspace')
   const onceOnly=overwrite&&direction==='download'
-  const detail=`Transfer on ${host}: source=${source.host}:${source.path} destination=${destination.host}:${destination.path} direction=${direction} strategy=${strategy}${revision!==undefined?` revision=${revision}`:''} untracked=${JSON.stringify(untracked??[])} overwrite=${overwrite}`
+  const detail=`Transfer on ${host}: source=${source.host}:${source.path} destination=${destination.host}:${destinationPath} direction=${direction} strategy=${strategy}${revision!==undefined?` revision=${revision}`:''} untracked=${JSON.stringify(untracked??[])} overwrite=${overwrite}`
   const approvalDetail=overwrite?(direction==='download'?`Overwrite local file: ${detail}`:`Overwrite on ${host}: ${detail}`):detail
   const epoch=await this.authorize(binding,project,host,hello,approvalDetail,overwrite?'remote overwrite approval denied':'remote transfer approval denied',signal,progress,onceOnly)
   const linked=this.link(signal)
@@ -604,6 +630,7 @@ export class RemoteController{
     const full=!abort&&(op.endsWith('.begin')||op.endsWith('.finish')||op==='file.verify')
     if(abort)this.assertBinding(binding)
     else check(full)
+    if(delivery&&op==='file.upload.begin')opArgs.delivery=true
     const payload:Payload={owner:binding.id,op,args:opArgs,project:project.id,receiver_id:hello.receiver_id}
     const result=await this.wire.call(binding,host,payload)
     if(!abort)check(full)
@@ -628,14 +655,14 @@ export class RemoteController{
   return parseHello(response)
  }
 
- private async prepare(binding:CoordinatorBinding,host:string,project:Project,signal?:AbortSignal,progress?:Progress):Promise<Hello&{workspace:string}>{
+ private async prepare(binding:CoordinatorBinding,host:string,project:Project,signal?:AbortSignal,progress?:Progress,folder?:Folder):Promise<PreparedHello>{
   progress?.('connecting',host)
-  const hello=await this.hello(binding,host,project.id,{})
+  const hello=await this.hello(binding,host,project.id,folder?{delivery_folder:folder}:{})
   if(signal?.aborted)throw new Error('remote request aborted')
   if(!hello.enabled)throw new Error('remote receiver disabled')
   if(!hello.workspace)throw new Error('incompatible remote peer')
   this.recheck(binding,project,signal)
-  return hello as Hello&{workspace:string}
+  return {...hello,workspace:hello.workspace,delivery_folder:folder}
  }
 
  private recheck(binding:CoordinatorBinding,project:Project,signal?:AbortSignal){
@@ -654,16 +681,18 @@ export class RemoteController{
   if(this.b.remotePolicy.epoch()!==epoch)throw new Error('remote approval revoked')
  }
 
- private async revalidate(binding:CoordinatorBinding,project:Project,host:string,expected:Hello&{workspace:string},signal?:AbortSignal){
+ private async revalidate(binding:CoordinatorBinding,project:Project,host:string,expected:PreparedHello,signal?:AbortSignal){
   this.recheck(binding,project,signal)
-  const hello=await this.hello(binding,host,project.id,{})
+  const folder=expected.delivery_folder
+  const hello=await this.hello(binding,host,project.id,folder?{delivery_folder:folder}:{})
   if(!hello.enabled)throw new Error('remote receiver disabled')
   if(!hello.workspace)throw new Error('incompatible remote peer')
   if(hello.receiver_id!==expected.receiver_id||hello.workspace!==expected.workspace)throw new Error('remote receiver changed')
+  if(folder&&hello.delivery_root!==expected.delivery_root)throw new Error('remote delivery folder changed')
   this.recheck(binding,project,signal)
  }
 
- private async authorize(binding:CoordinatorBinding,project:Project,host:string,hello:Hello&{workspace:string},detail:string,denied:string,signal?:AbortSignal,progress?:Progress,onceOnly=false):Promise<number>{
+ private async authorize(binding:CoordinatorBinding,project:Project,host:string,hello:PreparedHello,detail:string,denied:string,signal?:AbortSignal,progress?:Progress,onceOnly=false):Promise<number>{
   const policy=this.b.remotePolicy
   const epoch=policy.epoch()
   const granted=!onceOnly&&policy.granted(binding,project.root,host,hello.receiver_id)

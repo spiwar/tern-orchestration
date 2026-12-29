@@ -454,6 +454,11 @@ test('call sends a v2 envelope pinned to the host and validates hello and operat
  if(!(deniedError instanceof Error))throw new Error('expected Error')
  expect(deniedError.message).toBe('receiver changed')
  expect(remoteFlag(deniedError)).toBe(true)
+ const delivery=wire!.call(binding,'host-a',{...helloPayload,args:{delivery_folder:'downloads'}})
+ const deliveryEvent=await win.next(5)
+ const deliveredHello={version:2,receiver_id:receiverId,enabled:true,workspace:'/remote/ws',delivery_root:'/remote/Downloads'}
+ wire!.reply({requestId:deliveryEvent.requestId,windowKey:binding.windowKey,result:response(deliveryEvent.envelope!,{...deliveredHello,extra:'drop'})})
+ expect(await delivery).toEqual(deliveredHello)
  expect(other.events).toEqual([])
 })
 
@@ -481,6 +486,9 @@ test('call rejects malformed responses, receiver mismatches and leaked disabled 
  const helloCases:Array<(envelope:Envelope)=>unknown>=[
   envelope=>response(envelope,{version:2,receiver_id:otherReceiverId,enabled:true,workspace:'/remote/ws'}),
   envelope=>response(envelope,{version:2,receiver_id:receiverId,enabled:true}),
+  envelope=>response(envelope,{version:2,receiver_id:receiverId,enabled:true,workspace:'/remote/ws',delivery_root:null}),
+  envelope=>response(envelope,{version:2,receiver_id:receiverId,enabled:true,workspace:'/remote/ws',delivery_root:'/remote/\0Downloads'}),
+  envelope=>response(envelope,{version:2,receiver_id:receiverId,enabled:false,delivery_root:'/remote/Downloads'}),
   envelope=>response(envelope,{version:2,receiver_id:receiverId,enabled:false,workspace:'/remote/ws'}),
   envelope=>response(envelope,{version:2,receiver_id:receiverId,enabled:false,info:{os:'linux'}}),
   envelope=>response(envelope,{version:1,receiver_id:receiverId,enabled:true,workspace:'/remote/ws'})

@@ -56,7 +56,16 @@ const workerRenderWidget=obj({
 },['kind','title'])
 const coordAnnotateChat=obj({action:{type:'string',enum:['add','clear'],default:'add'},pins,...pinFields})
 const workerAnnotateChat=obj({action:{type:'string',enum:['add','clear'],default:'add'},pins,...pinFields,target:{type:'string',enum:['self','coordinator'],default:'self',description:'Where to place pins: "self" pins your worker card (default); "coordinator" sends review pins to the coordinator chat.'}})
-const remoteEndpoint=obj({host:str('Host alias from list_hosts: "local" for this controller or a connected remote host name',{minLength:1}),path:str('Absolute path on the endpoint host; remote paths must resolve inside its returned workspace root, which may map to an existing checkout',{minLength:1})},['host','path'])
+const transferHost=str('Host alias from list_hosts: "local" for this controller or a connected remote host name',{minLength:1})
+const transferSource=obj({
+ host:transferHost,
+ path:str('Absolute path inside the local project or remote workspace',{minLength:1}),
+},['host','path'])
+const transferDestination=obj({
+ host:transferHost,
+ path:str('Absolute destination path, or one filename with folder (no separators, colon, control characters, "." or "..")',{minLength:1}),
+ folder:str('Remote file uploads only. Use the receiver’s named folder; an empty string means omitted.',{enum:['downloads','desktop','documents','']}),
+},['host','path'])
 export const schemas:Record<string,any>={
  annotate_chat:coordAnnotateChat,
  render_widget:coordRenderWidget,
@@ -80,7 +89,7 @@ export const schemas:Record<string,any>={
  list_hosts:obj({details:bool('Include enabled state, returned workspace path, and system info for remote hosts'),toolchains:{type:'array',items:{type:'string'},description:'Optional toolchain names to probe on hosts with details'}}),
  remote_exec:obj({host:str('Connected remote host name from list_hosts',{minLength:1}),argv:{type:'array',items:{type:'string'},minItems:1,description:'Command and arguments to execute without a shell'},cwd:str('Absolute working directory on the host, inside its returned workspace root, which may map to an existing checkout',{minLength:1}),timeout_ms:{type:'integer',minimum:1,description:'Optional process timeout in milliseconds'},background:{type:'boolean',default:false,description:'Return immediately with a job id instead of waiting for completion'},client_request_id:str('Idempotency key for safe retries'),env:{type:'object',additionalProperties:{type:'string'},description:'Per-process string overrides shown as JSON for approval. Do not pass secrets.'}},['host','argv','cwd']),
  remote_job:obj({action:{type:'string',enum:['list','status','wait','output','cancel'],description:'Operation to perform'},job_id:str('Remote job id (rj_...) for status, wait, output, or cancel'),offset:{type:'integer',minimum:0,description:'Byte offset for the output action'},stream:{type:'string',enum:['stdout','stderr'],description:'Output stream for the output action'}},['action']),
- remote_transfer:obj({source:remoteEndpoint,destination:remoteEndpoint,strategy:{type:'string',enum:['file','existing','revision','snapshot'],default:'file',description:'Transfer strategy'},revision:str('Commit or revision for existing and revision strategies'),untracked:{type:'array',items:{type:'string'},description:'Selected untracked files to include in a snapshot'},overwrite:{type:'boolean',default:false,description:'Explicitly allow replacing an existing destination file. Remote upload overwrites are covered by scoped permission; download overwrites are always separately confirmed.'}},['source','destination']),
+ remote_transfer:obj({source:transferSource,destination:transferDestination,strategy:{type:'string',enum:['file','existing','revision','snapshot'],default:'file',description:'Transfer strategy'},revision:str('Commit or revision for existing and revision strategies'),untracked:{type:'array',items:{type:'string'},description:'Selected untracked files to include in a snapshot'},overwrite:{type:'boolean',default:false,description:'Explicitly allow replacing an existing destination file. Remote upload overwrites are covered by scoped permission; download overwrites are always separately confirmed.'}},['source','destination']),
 }
 const workerDescriptions:Record<string,string>={
  render_widget:'Render a native Tern widget inline in your worker card for the coordinator and user to inspect. Same eight kinds (chart, table, stats, doc, media, carousel, view) or self-contained HTML. Worker widgets always render inline in your worker view regardless of requested placement. Prefer standalone iframe lines for existing pages, Markdown images or fenced SVG for static visuals.',
@@ -100,7 +109,7 @@ const descriptions:Record<string,string>={
  list_hosts:'List this controller and connected Tern hosts. Remote hosts must enable remote access locally (Orchestration: Remote jobs…); details include enabled state, returned workspace root (which may map to an existing checkout), and system info, with optional toolchains to probe.',
  remote_exec:'Run a command on a connected remote host without a shell. The host must enable remote access; commands run with its user privileges and are not sandboxed. Provide argv, an absolute cwd under its returned workspace root (which may map to an existing checkout), and optionally timeout_ms, background, or client_request_id for idempotency. Waits for a foreground job to finish or become unknown. Optional env sets per-process string overrides; do not pass secrets.',
  remote_job:'Inspect or control remote jobs: list, status, output (paged by byte offset and stream), or cancel. Status returns bounded output previews; use output to page full stdout/stderr. Use wait with job_id instead of native wait to block until terminal or unknown; cancelling the wait leaves the job running.',
- remote_transfer:'Transfer a file or local Git revision/snapshot between the controller ("local") and one connected remote host. Remote paths must be absolute inside its returned workspace root, which may map to an existing checkout; revision and snapshot extract into a fresh remote subdirectory. Defaults to a single file transfer with digest verification. Set overwrite:true explicitly to replace an existing destination file. Remote upload replacement is covered by scoped permission; overwriting local files on download is always separately confirmed.',
+ remote_transfer:'Transfer one file with digest verification (default) or send local Git content to a connected remote host. Use absolute paths. Local paths stay inside the controller project. File uploads can target any writable absolute path on the receiver, or set destination.folder to downloads, desktop or documents and destination.path to one filename. Remote download sources and Git destinations stay inside the returned remote workspace; revision and snapshot require a fresh subdirectory. Set overwrite:true to replace a file. Scoped permission covers remote replacement; local replacement always requires separate confirmation.',
 }
 export function toolsFor(role:string){
  const worker=role==='worker'

@@ -176,6 +176,21 @@ test('ACP list_hosts, remote_job and remote_transfer cards expose host, status a
  expect(v.text('orch.row.send.body')).toContain('files: 2')
 })
 
+test('ACP transfer cards show the requested folder until the receiver resolves it',()=>{
+ const v=view('acp')
+ const target=JSON.stringify({
+  source:{host:'local',path:'/build/app.zip'},destination:{host:'alpha',folder:'downloads',path:'release.zip'},
+ })
+ v.send(tool('upload','remote_transfer',target,undefined,'running'))
+ v.toggle('orch.row.upload')
+ expect(v.text('orch.row.upload.body')).toContain('to alpha downloads/release.zip')
+ v.send(['add','upload.result','upload',null,{id:'upload.result',k:'json',p:{value:{
+  host:'alpha',transfer_id:'tr_2',path:'D:\\Incoming\\release.zip',
+ }}}])
+ v.send(['set','upload',{status:'done'}])
+ expect(v.text('orch.row.upload.body')).toContain('from local /build/app.zip\nto alpha D:\\Incoming\\release.zip')
+})
+
 test('wrapped native remote tools hydrate through omp tool detail',async()=>{
  const queries:unknown[]=[]
  const v=view('omp',async query=>{
@@ -187,6 +202,10 @@ test('wrapped native remote tools hydrate through omp tool detail',async()=>{
   if(query.tool==='omp'&&query.name==='remote_job')return {
    args:{action:'output',job_id:jobId,stream:'stdout',offset:0},
    result:{job_id:jobId,host:'alpha',stream:'stdout',offset:0,next_offset:2,has_more:true,text:'ok',truncated:true,dropped_bytes:2048},
+  }
+  if(query.tool==='omp'&&query.name==='remote_transfer')return {
+   args:{source:{host:'alpha',path:'/srv/log.txt'},destination:{host:'local',path:'C:/repo/debug.txt'}},
+   result:{host:'alpha',transfer_id:'tr_3',path:'/srv/log.txt'},
   }
   if(query.tool==='omp'&&query.name==='list_hosts')return {
    args:{details:true},
@@ -223,6 +242,12 @@ test('wrapped native remote tools hydrate through omp tool detail',async()=>{
  expect(v.text(hostRow+'.body')).toContain('enabled · workspace: /srv/workspace')
  expect(v.text(hostRow+'.body')).not.toContain('r_secret')
  expect(v.text(hostRow+'.body')).not.toContain('SECRET')
+ v.send(['add','main.tool:download','main',null,concise('main.tool:download','call_download','remote_transfer','remote_transfer intent')])
+ await v.settle()
+ const download=v.ids().find(id=>id.startsWith('orch.row.')&&v.text(id+'.verb')==='Transfer')!
+ expect(v.text(download+'.target')).toBe('alpha → local')
+ v.toggle(download)
+ expect(v.text(download+'.body')).toContain('from alpha /srv/log.txt\nto local C:/repo/debug.txt')
 })
 
 test('remote completion wakes render as expandable job receipts in ACP and wrapped omp',()=>{

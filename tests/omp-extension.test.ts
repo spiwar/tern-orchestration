@@ -287,9 +287,15 @@ test('remote native tools expose strict schemas, action cards, expanded output, 
   expect(Object.keys(tool.parameters.properties).sort()).toEqual(Object.keys(schema.inputSchema.properties).sort())
   expect(tool.parameters.additionalProperties).toBe(false)
  }
- const transfer=mock.tools.get('remote_transfer')
- expect(transfer.parameters.properties.source.additionalProperties).toBe(false)
- expect(transfer.parameters.properties.destination.additionalProperties).toBe(false)
+ const transferTool=mock.tools.get('remote_transfer')
+ const {source,destination}=transferTool.parameters.properties
+ expect(source.additionalProperties).toBe(false)
+ expect(destination.additionalProperties).toBe(false)
+ expect(source.properties).not.toHaveProperty('folder')
+ const folder=destination.properties.folder
+ const mcpFolder=mcp.find(item=>item.name==='remote_transfer')!.inputSchema.properties.destination.properties.folder
+ expect(folder).toMatchObject({optional:true,description:mcpFolder.description})
+ expect(folder.anyOf.map((option:{const:string})=>option.const)).toEqual(mcpFolder.enum)
 
  const list=mock.tools.get('list_hosts')
  expect(compactLine(list.renderCall({details:true,toolchains:['git','bun']}))).toBe('List hosts · details · git, bun')
@@ -354,7 +360,9 @@ test('remote native tools expose strict schemas, action cards, expanded output, 
  expect(pagedLines.at(-1)).toContain('offset:16384')
  expect(compactLine(jobTool.renderResult({details:{ok:false,error:'denied'}}))).toBe('Remote job · denied')
 
- const transferTool=mock.tools.get('remote_transfer')
+ expect(compactLine(transferTool.renderCall({source:{host:'local',path:'/repo/a'},destination:{host:'win',folder:'downloads',path:'b'}}))).toBe('Transfer · local:/repo/a → win:downloads/b · file')
+ expect(compactLine(transferTool.renderResult({details:{host:'win',strategy:'file',path:'D:/Incoming/b'}}))).toBe('Transfer to win · file · D:/Incoming/b')
+ expect(compactLine(transferTool.renderCall({source:{host:'win',path:'C:/work/b'},destination:{host:'local',path:'/repo/a'}}))).toBe('Transfer · win:C:/work/b → local:/repo/a · file')
  expect(compactLine(transferTool.renderCall({source:{host:'local',path:'C:/repo'},destination:{host:'win',path:'C:/dest'},strategy:'revision'}))).toBe('Transfer · local:C:/repo → win:C:/dest · revision')
  const transferred={host:'win',transfer_id:'t_1',bytes:2048,sha256:'abc123',path:'C:/dest',strategy:'revision',revision:'main',files:2}
  expect(compactLine(transferTool.renderResult({details:transferred}))).toBe('Transfer to win · revision · 2 KB · 2 files · C:/dest')

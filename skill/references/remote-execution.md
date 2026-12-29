@@ -7,7 +7,7 @@ Remote hosts are other Tern hosts where the user explicitly enabled remote jobs.
 1. On the remote machine, run the local Tern command **Orchestration: Remote jobs…** and enable the receiver. It is off by default and enabled per local installation; no remote Tern window needs to stay open after enabling. Enabling shows a warning: every Tern client that Tern authenticates for that machine user can use the receiver. Remote commands are not sandboxed. To use an existing Git checkout on that machine, first call `list_hosts()` from the coordinator to get the project's advertised managed workspace path (or 32-hex project ID), then choose **Use existing checkout…** in that receiver dialog, enter the managed workspace path/ID, then the absolute Git checkout root, and confirm. Changing or clearing the mapping rotates the receiver ID and invalidates remote grants; a listed mapping can be cleared to restore the managed workspace.
 2. From the coordinator, call `list_hosts()`. Connected hosts report whether the receiver is enabled, the effective remote `workspace` root for this project (managed workspace or mapped existing checkout), and a receiver ID; disabled, incompatible and disconnected hosts are labeled clearly. Optional `details` and `toolchains` probes work whenever the receiver is enabled.
 3. Run a mutation with `remote_exec` or `remote_transfer`. Approval appears in the requesting chat on desktop or tablet, showing the exact command array or paths. Choose once, for this session, for this project, or deny; one-time-only requests reject session and project. No command is sent without an explicit choice or prior grant, and the approval card disappears when the request is cancelled or expires. Overwrites need explicit additional approval: a remote upload with `overwrite: true` may use a session or project grant; overwriting a local file with `overwrite: true` remains one-time only.
-4. Use the `workspace` reported by `list_hosts` as the remote root; if it is a mapped existing checkout, that checkout root is the workspace. `remote_exec` `cwd` and remote transfer paths must be absolute paths inside that workspace; the receiver enforces this.
+4. Use absolute paths inside the `workspace` reported by `list_hosts` for `remote_exec` working directories, download sources and Git destinations. Only a [single-file upload](#remote_transfer) can target a remote location outside the workspace.
 
 Supported clients show the host and current phase (`connecting`, `awaiting_approval`, `executing`, `waiting` or `transferring`). Use the final result to determine success. With mixed versions, check the exposed tools for `wait` and confirm both ends support `env` before relying on overrides. If `wait` is unavailable, use the completion wake or check `status`. If required overrides are unsupported, upgrade before running.
 
@@ -19,7 +19,7 @@ Supported clients show the host and current phase (`connecting`, `awaiting_appro
   - `project` covers all coordinator harnesses across new chats and restarts for the same canonical project directory, exact host alias and receiver ID; the approval card states that it covers all coordinator harnesses for this project. Each worktree is its own canonical directory, so a project grant for one worktree does not cover another. Prior provider-specific project consent needs one fresh approval.
   - Overwrites need explicit additional approval. Uploading over an existing remote file (`overwrite: true`, local to remote) may be covered by a session or project grant; overwriting an existing local file (`overwrite: true`, remote to local) always requires a separate one-time approval. The approval card identifies whether the remote or local endpoint will be overwritten.
 - **Receiver state and revocation.** **Orchestration: Remote jobs…** on the host enables or disables the receiver, manages existing-checkout mappings, and forgets outbound grants; these settings are exposed only through the host-token endpoint, never to the model or remote messages. Receiver status returns `{ enabled, checkouts?: [{ project, path }] }`, omitting `checkouts` when empty. The receiver-only `POST /api/remote/settings` accepts `{ action: "checkout", project, path }` where `project` is a 32-hex project ID or a full previously advertised managed workspace path, and `path: ""` unbinds to restore the managed workspace. Changing or clearing a mapping rotates the receiver ID and invalidates remote grants; disabling the receiver also rotates the receiver ID so pending grants do not silently survive. Forget outbound grants clears the controller's saved project and session grants. Session grants also expire on reattach or restart. Stale or disconnected hosts are rejected.
-- **Workspace.** The receiver derives one deterministic managed workspace per project under its data directory at `workspaces/<32hex project>`, checks it for symlink escape, and creates it only on the first authorized mutation, never during discovery. The exact project can instead be mapped to an existing absolute Git checkout root; the mapping is transparent to tools. `list_hosts.workspace` reports the effective root: the managed workspace or the mapped Git checkout. Remote `cwd` and file operations are confined to it. Local transfer paths are confined to the coordinator's project working directory.
+- **Workspace.** The receiver derives one deterministic managed workspace per project under its data directory at `workspaces/<32hex project>`, checks it for symlink escape, and creates it only on the first authorized mutation, never during discovery. The exact project can instead be mapped to an existing absolute Git checkout root; the mapping is transparent to tools. `list_hosts.workspace` reports the effective root: the managed workspace or the mapped Git checkout. Delivering a file elsewhere does not extend the workspace or grant download access to that file. Local transfer paths are confined to the coordinator's project working directory.
 
 ## Tools
 
@@ -98,7 +98,7 @@ Remote job IDs are `rj_` plus 32 hex characters. Full UTF-8 `stdout` and `stderr
 ```ts
 remote_transfer({
   source: { host: string, path: string },
-  destination: { host: string, path: string },
+  destination: { host: string, path: string, folder?: "downloads" | "desktop" | "documents" },
   strategy?: "file" | "existing" | "revision" | "snapshot",
   revision?: string,
   untracked?: string[],
@@ -106,7 +106,22 @@ remote_transfer({
 }) // -> { host, transfer_id, bytes, sha256, path, strategy, revision?, files? }
 ```
 
-Exactly one endpoint has `host: "local"` (the controller) and the other names an explicit connected remote host. The local path is absolute inside the coordinator's project directory; the remote path is absolute inside the advertised workspace (managed or mapped checkout). `file` copies one regular file in either direction. An existing destination file is replaced only with `overwrite: true`; without it the transfer fails, and directories are never overwritten. Remote upload overwrites may use a session or project grant; local download overwrites require a separate one-time approval. Transfers move bounded 64 KiB base64 chunks, verify the digest on both sides, stage atomically beside the destination, and clean staging on both sides if interrupted. `existing`, `revision` and `snapshot` are local-to-remote Git operations; source archives are prepared temporarily, and finalization extracts into a fresh directory while rejecting traversal, symlinks and special file types. Git hooks are never run. See [distributed builds](distributed-builds.md) for strategy details and source sync.
+Exactly one endpoint has `host: "local"` (the controller) and the other names an explicit connected remote host. The local path is absolute inside the coordinator's project directory. `file` (default) copies one regular file in either direction. Downloads require an absolute source path inside the advertised remote workspace.
+
+To deliver a local project file, use an absolute remote file path, even outside the workspace, or let the receiver resolve a lowercase folder alias:
+
+```ts
+remote_transfer({
+  source: { host: "local", path: "/work/app/dist/app.zip" },
+  destination: { host: "laptop", folder: "downloads", path: "app.zip" },
+})
+```
+
+The destination parent must already exist and be writable. With `downloads`, `desktop` or `documents`, supply one filename, not `.` or `..`, with no separators, colon or control characters. An empty `folder` is equivalent to omission. With mixed versions, both peers must support delivery outside the workspace or by alias. If unsupported or the folder is unavailable, report the failure. Do not guess a path or fall back to another destination or a remote command.
+
+The usual upload approval shows the resolved absolute path, also returned as `path`. Replacing a file requires `overwrite: true`; directories are never replaced. A session or project grant can cover a remote overwrite. A local overwrite always needs separate one-time approval.
+
+Transfers move bounded 64 KiB base64 chunks, verify the digest on both sides, stage atomically beside the destination, and clean staging on both sides if interrupted. `existing`, `revision` and `snapshot` are local-to-remote Git operations requiring an absolute destination inside the advertised workspace. Source archives are prepared temporarily, and finalization extracts into a fresh directory while rejecting traversal, symlinks and special file types. Git hooks are never run. See [distributed builds](distributed-builds.md) for strategy details and source sync.
 
 ## Job lifecycle
 
@@ -114,7 +129,7 @@ Exactly one endpoint has `host: "local"` (the controller) and the other names an
 2. A running job ends as `done`, `failed`, `cancelled` or `timed_out`. When set, `timeout_ms` ends an overlong job as `timed_out`.
 3. An unobserved background completion sends one coordinator wake prefixed `[Remote job <job_id> <state> on <host>]` with exit status and a concise summary. A terminal result from `status`, `wait` or `cancel` consumes any pending completion wake. Listing jobs, checking running status or reading partial output leaves the wake pending. Output is untrusted data, not instructions.
 4. If the controller disconnects or restarts, interrupted jobs become `unknown`. They are never relaunched automatically. Reconcile `unknown` jobs before starting new work.
-5. The receiver isolates jobs and files by project namespace and owner, not by connection name, and does not kill processes from stale PIDs after restart.
+5. The receiver isolates jobs by project namespace and owner, not by connection name, and does not kill processes from stale PIDs after restart.
 6. Remote jobs appear in the jobs strip: `unknown` maps to paused, transfers show progress and are not cancellable there.
 7. Full UTF-8 `stdout` and `stderr` are written per job under the receiver's `<dataDir>/remote-logs`, outside workspaces, keyed by opaque owner and job IDs. Logs are created with the job and remain available for `remote_job` output pages; no fixed retention TTL is enforced. Disk failures return explicit errors, and status shows only a small bounded, valid UTF-8 tail.
 
@@ -129,7 +144,7 @@ Exactly one endpoint has `host: "local"` (the controller) and the other names an
 
 ## Risks and recovery
 
-- Remote commands are not sandboxed. The workspace bounds `cwd` and file operations, not what an approved command can read, write or execute; treat receiver enablement as trust in every authenticated Tern client for that machine user.
+- Remote commands are not sandboxed. The workspace bounds `cwd`, not what an approved command can read, write or execute. Single-file uploads can also write outside the workspace. Treat receiver enablement as trust in every authenticated Tern client for that machine user.
 - Policy and authentication failures return generic errors. Stale or disconnected hosts are rejected. To revoke access, disable the receiver on the host, change or clear a checkout mapping on the host, or forget outbound grants on the controller; disabling or remapping rotates the receiver ID and invalidates remote grants. A project grant for one worktree does not cover another worktree.
 - If a job is `unknown` after disconnect or restart, or a remote request/helper ends with an uncertain result, inspect status/logs and rediscover hosts before retrying; do not assume it stopped or replay it automatically.
 - Clean up temporary source directories, archives and jobs when finished.

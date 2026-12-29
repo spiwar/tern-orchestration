@@ -5,6 +5,7 @@ import type {Broker} from './broker'
 import {argvArg,envArg,safePath,toolchainsArg,validHost,type Peer,type RemotePolicy} from './remote-policy'
 import {RemoteRunner} from './remote-runner'
 import {RemoteFiles} from './remote-files'
+import {deliveryFolder,resolveDeliveryFolder,type DeliveryFolderResolver} from './remote-folders'
 
 const jobIdPattern=/^rj_[0-9a-f]{32}$/
 const projectPattern=/^[0-9a-f]{32}$/
@@ -47,9 +48,9 @@ function safeError(error:unknown):Error{
 
 function helloArgs(value:unknown){
  if(!object(value))throw new Error('invalid request')
- only(value,['details','toolchains'])
+ only(value,['details','toolchains','delivery_folder'])
  if(value.details!==undefined&&typeof value.details!=='boolean')throw new Error('invalid request')
- return {details:value.details===true,toolchains:toolchainsArg(value.toolchains)}
+ return {details:value.details===true,toolchains:toolchainsArg(value.toolchains),folder:deliveryFolder(value.delivery_folder)}
 }
 
 function execArgs(value:unknown){
@@ -135,7 +136,7 @@ export class RemoteReceiver{
  private readonly files:RemoteFiles
  private closed=false
 
- constructor(b:Broker){
+ constructor(b:Broker,private readonly resolveFolder:DeliveryFolderResolver=resolveDeliveryFolder){
   this.dir=b.opts.dataDir
   this.policy=b.remotePolicy
   this.runner=new RemoteRunner(this.dir,b.store.db)
@@ -207,11 +208,12 @@ export class RemoteReceiver{
  }
 
  private async hello(payload:RequestPayload,args:unknown){
-  const {details,toolchains}=helloArgs(args)
+  const {details,toolchains,folder}=helloArgs(args)
   const settings=this.policy.settings()
   const result:any={version:2,receiver_id:settings.receiver_id,enabled:settings.enabled}
   if(!settings.enabled)return result
   result.workspace=this.policy.workspace(payload.project,false)
+  if(folder)result.delivery_root=await this.resolveFolder(folder)
   const wantsToolchains=!!toolchains&&toolchains.length>0
   if(!details&&!wantsToolchains)return result
   const info:any={}

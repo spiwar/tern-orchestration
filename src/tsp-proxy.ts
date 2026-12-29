@@ -638,7 +638,9 @@ function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded,nat
    const failed=r.ok===false||!!stringField(r.error)
    const state=failed?'failed':transferId||settled?'done':'running'
    label(remoteStateLabel(state),remoteStateTone(state))
-   const srcPath=stringField(source?.path),dstPath=stringField(destination?.path)||stringField(r.path)
+   const srcPath=stringField(source?.path),requestedPath=stringField(destination?.path)
+   const folder=stringField(destination?.folder),remotePath=stringField(r.path)
+   const dstPath=folder?remotePath||folder+'/'+requestedPath:requestedPath||remotePath
    preview=failed?boundedPreview(stringField(r.error)):''
    const lines=[
     transferId?'transfer: '+transferId:undefined,

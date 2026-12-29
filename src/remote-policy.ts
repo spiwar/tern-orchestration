@@ -11,7 +11,7 @@ export type Peer={name:string,roots:string[]}
 export type Payload={owner:string,op:string,args:any,project:string,receiver_id?:string}
 export type Decision='once'|'session'|'project'|'deny'
 export type Checkout={project:string,path:string}
-export type Hello={version:2,receiver_id:string,enabled:boolean,workspace?:string,info?:any}
+export type Hello={version:2,receiver_id:string,enabled:boolean,workspace?:string,delivery_root?:string,info?:any}
 
 const controlPattern=/[\x00-\x1f\x7f]/
 const projectPattern=/^[0-9a-f]{32}$/

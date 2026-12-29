@@ -878,7 +878,7 @@ let beforeAgentStartRegistered=false
    }
    case 'remote_transfer':{
     const payload=detailPick(result,['host','transfer_id','bytes','sha256','path','strategy','revision','files'])
-    const source=detailPick(args.source,['host','path']),destination=detailPick(args.destination,['host','path'])
+    const source=detailPick(args.source,['host','path']),destination=detailPick(args.destination,['host','folder','path'])
     const pickedArgs=detailPick(args,['strategy','revision','untracked','overwrite'])
     if(Object.keys(source).length)pickedArgs.source=source
     if(Object.keys(destination).length)pickedArgs.destination=destination
@@ -1319,17 +1319,19 @@ let beforeAgentStartRegistered=false
 
  function transferEnd(end:unknown){
   const value=detailObject(end)
-  return value&&(value.host||value.path)?(value.host??'local')+':'+(value.path??''):'?'
+  return value&&(value.host||value.path)?(value.host??'local')+':'+(value.folder?value.folder+'/':'')+(value.path??''):'?'
  }
 
- register('remote_transfer','Transfer','Transfer a file or local Git revision/snapshot between the controller ("local") and one connected remote host. Remote paths must be absolute inside its returned workspace root, which may map to an existing checkout; revision and snapshot extract into a fresh remote subdirectory. Defaults to a single file transfer with digest verification. Set overwrite:true explicitly to replace an existing destination file. Remote upload replacement is covered by scoped permission; overwriting local files on download is always separately confirmed.',object({
+ const transferHost=Type.String({description:'Host alias from list_hosts: "local" for this controller or a connected remote host name',minLength:1})
+ register('remote_transfer','Transfer','Transfer one file with digest verification (default) or send local Git content to a connected remote host. Use absolute paths. Local paths stay inside the controller project. File uploads can target any writable absolute path on the receiver, or set destination.folder to downloads, desktop or documents and destination.path to one filename. Remote download sources and Git destinations stay inside the returned remote workspace; revision and snapshot require a fresh subdirectory. Set overwrite:true to replace a file. Scoped permission covers remote replacement; local replacement always requires separate confirmation.',object({
   source:object({
-   host:Type.String({description:'Host alias from list_hosts: "local" for this controller or a connected remote host name',minLength:1}),
-   path:Type.String({description:'Absolute path on the endpoint host; remote paths must resolve inside its returned workspace root, which may map to an existing checkout',minLength:1}),
+   host:transferHost,
+   path:Type.String({description:'Absolute path inside the local project or remote workspace',minLength:1}),
   }),
   destination:object({
-   host:Type.String({description:'Host alias from list_hosts: "local" for this controller or a connected remote host name',minLength:1}),
-   path:Type.String({description:'Absolute path on the endpoint host; remote paths must resolve inside its returned workspace root, which may map to an existing checkout',minLength:1}),
+   host:transferHost,
+   path:Type.String({description:'Absolute destination path, or one filename with folder (no separators, colon, control characters, "." or "..")',minLength:1}),
+   folder:optional(choice(['downloads','desktop','documents',''],'Remote file uploads only. Use the receiver’s named folder; an empty string means omitted.')),
   }),
   strategy:optional(choice(['file','existing','revision','snapshot'],'Transfer strategy')),
   revision:optional(Type.String({description:'Commit or revision for existing and revision strategies'})),

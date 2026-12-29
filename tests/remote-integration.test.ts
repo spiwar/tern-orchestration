@@ -94,7 +94,10 @@ async function pair(opts:{enabled?:boolean;hosts?:string[]}={}){
   if(fail)failExec--
   const failR=failRemote>0&&payload?.op==='exec'
   if(failR)failRemote--
-  const response=await receiver.fetch(new Request(receiver.url+'/api/remote/inbound',{method:'POST',headers:{authorization:'Bearer '+receiver.hostToken,'content-type':'application/json'},body:JSON.stringify({envelope:event.envelope,client:1,window:event.windowKey})}))
+  const envelope=payload?.op==='hello'&&payload.args?.delivery_folder
+   ?{...event.envelope,body:JSON.stringify({...payload,args:{}})}
+   :event.envelope
+  const response=await receiver.fetch(new Request(receiver.url+'/api/remote/inbound',{method:'POST',headers:{authorization:'Bearer '+receiver.hostToken,'content-type':'application/json'},body:JSON.stringify({envelope,client:1,window:event.windowKey})}))
   const data=await response.json()
   let result:any=data
   if(response.ok&&onResult&&data&&typeof data.body==='string'){
@@ -754,7 +757,65 @@ test('transfers a file to and from the remote root',async()=>{
  for(const payload of [...p.payloads('file.upload.begin'),...p.payloads('file.download.begin')]){
   expect(payload).toMatchObject({owner:p.owner.id,project:p.project.id,receiver_id:p.receiverId})
   expect(payload).not.toHaveProperty('approved')
+  expect(payload.args).not.toHaveProperty('delivery')
  }
+ expect(p.errors).toEqual([])
+})
+
+test('delivers a file outside the workspace only after approval and requires explicit overwrite under a project grant',async()=>{
+ const p=await pair()
+ const parent=realpathSync.native(mkdtempSync(join(p.dirB,'delivery-')))
+ const source={host:'local',path:join(p.rootA,'source.bin')}
+ const destination={host:'b',path:join(parent,'delivered.bin')}
+ const content=Buffer.from([0,255,128,10])
+ writeFileSync(source.path,content)
+ const upload=(overwrite=false)=>p.tool('remote_transfer',{source,destination,overwrite})
+ p.approvals.push('deny','project')
+ expect([400,403]).toContain((await upload()).status)
+ expect(p.dispatched('file.upload.begin')).toBe(0)
+ expect(existsSync(destination.path)).toBe(false)
+ const first=await upload()
+ expect(first.status).toBe(200)
+ expect(first.body.path).toBe(destination.path)
+ expect(p.details[1].detail).toContain(`destination=b:${destination.path} `)
+ expect(readFileSync(destination.path)).toEqual(content)
+ writeFileSync(source.path,'replacement')
+ expect((await upload()).status).toBe(400)
+ expect(readFileSync(destination.path)).toEqual(content)
+ expect((await upload(true)).status).toBe(200)
+ expect(readFileSync(destination.path,'utf8')).toBe('replacement')
+ const download=await p.tool('remote_transfer',{source:destination,destination:{host:'local',path:join(p.rootA,'copy.bin')}})
+ expect(download.body.error).toContain('outside remote workspace')
+ expect(p.dispatched('file.download.begin')).toBe(0)
+ for(const strategy of ['existing','revision','snapshot']){
+  const git=await p.tool('remote_transfer',{source:{host:'local',path:p.rootA},destination:{host:'b',path:join(parent,'checkout')},strategy,revision:'HEAD'})
+  expect(git.body.error).toContain('outside remote workspace')
+ }
+ expect(p.details).toHaveLength(2)
+ expect(p.errors).toEqual([])
+})
+
+test('resolves a receiver folder before approval and rejects peers that omit the folder root',async()=>{
+ const p=await pair()
+ const root=realpathSync.native(mkdtempSync(join(p.dirB,'downloads-')))
+ const source={host:'local',path:join(p.rootA,'source.txt')}
+ const destination={host:'b',folder:'downloads',path:'release notes.txt'}
+ const path=join(root,destination.path)
+ writeFileSync(source.path,'notes')
+ const upload=()=>p.tool('remote_transfer',{source,destination})
+ expect((await upload()).status).toBe(400)
+ expect(p.details).toHaveLength(0)
+ expect(p.dispatched('file.upload.begin')).toBe(0)
+ p.setResultHook((payload,result)=>{
+  if(payload.op==='hello'&&payload.args.delivery_folder==='downloads')return {...result,delivery_root:root}
+ })
+ p.approvals.push('session')
+ const delivered=await upload()
+ expect(delivered.status).toBe(200)
+ expect(delivered.body.path).toBe(path)
+ expect(p.details).toHaveLength(1)
+ expect(p.details[0].detail).toContain(`destination=b:${path} `)
+ expect(readFileSync(path,'utf8')).toBe('notes')
  expect(p.errors).toEqual([])
 })
 

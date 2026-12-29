@@ -315,6 +315,29 @@ test('only file transfers treat an empty revision as omitted',()=>{
  expect(()=>transferArgs({...args,strategy:'file',revision:42})).toThrow('invalid revision')
 })
 
+test('accepts folder aliases only for single-file uploads and omits empty options',async()=>{
+ const {localRoot,remoteRoot,localPeer,call}=setup()
+ const source={host:'local',path:join(localRoot,'report.txt')}
+ const destination={host:'box',path:join(remoteRoot,'report.txt')}
+ expect(transferArgs({source,destination:{...destination,folder:''},revision:''}).clean).toEqual({source,destination})
+ for(const folder of ['downloads','desktop','documents']){
+  const target={host:'box',folder,path:'report 1.txt'}
+  expect(transferArgs({source,destination:target,revision:''}).clean).toEqual({source,destination:target})
+  for(const strategy of ['existing','revision','snapshot']){
+   expect(()=>transferArgs({source,destination:target,strategy})).toThrow(/folder/)
+  }
+  await expect(transferRemote(localPeer,'owner-1',{source,destination:target},call,()=>{})).rejects.toThrow(/unresolved destination folder/)
+ }
+ expect(()=>transferArgs({source:destination,destination:{host:'local',folder:'downloads',path:'report.txt'}})).toThrow(/folder/)
+ expect(()=>transferArgs({source:{...source,folder:'desktop'},destination})).toThrow(/unexpected field/)
+ for(const folder of ['other',' ',null,false,1]){
+  expect(()=>transferArgs({source,destination:{host:'box',folder,path:'report.txt'}})).toThrow()
+ }
+ for(const path of ['','.','..','sub/file','sub\\file','C:file','file:stream','a\nb','a\x7fb','a\0b']){
+  expect(()=>transferArgs({source,destination:{host:'box',folder:'desktop',path},strategy:'file'})).toThrow(/destination.path/)
+ }
+})
+
 test('validates shared transfer arguments without arbitrary limits or local OS assumptions for remote paths',()=>{
  const{localRoot}=setup()
  const source=join(localRoot,'source.bin')

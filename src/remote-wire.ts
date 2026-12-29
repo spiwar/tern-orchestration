@@ -127,14 +127,16 @@ function responseEnvelope(value:unknown):ResponseEnvelope{
 
 function helloBody(value:unknown,receiverId:string):Hello{
  if(!isObject(value))throw new Error('invalid remote response')
- const {version,receiver_id,enabled,workspace,info}=value
+ const {version,receiver_id,enabled,workspace,delivery_root,info}=value
  if(version!==2||receiver_id!==receiverId||typeof enabled!=='boolean')throw new Error('invalid remote response')
  if(workspace!==undefined&&!isName(workspace))throw new Error('invalid remote response')
+ if(delivery_root!==undefined&&!isName(delivery_root))throw new Error('invalid remote response')
  if(enabled){
   if(workspace===undefined)throw new Error('invalid remote response')
- }else if(workspace!==undefined||info!==undefined)throw new Error('invalid remote response')
+ }else if(workspace!==undefined||delivery_root!==undefined||info!==undefined)throw new Error('invalid remote response')
  const hello:Hello={version:2,receiver_id:receiverId,enabled}
  if(workspace!==undefined)hello.workspace=workspace
+ if(delivery_root!==undefined)hello.delivery_root=delivery_root
  if(info!==undefined)hello.info=info
  return hello
 }
