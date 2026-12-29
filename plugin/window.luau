@@ -3272,6 +3272,23 @@ function monitor.remote_binding(x)
 	if binding.pane ~= nil and pane_key(binding.pane) ~= pane then return nil end
 	return binding, pane
 end
+function monitor.focus_token(cx)
+	local ok, pane = pcall(function() return cx.session:focused() end)
+	return {windowKey = window_key, epoch = focus_epoch, pane = ok and pane_key(pane) or ""}
+end
+function monitor.focus_unchanged(token, cx)
+	if stopped or not cx or token.windowKey ~= window_key then return false end
+	local ok, key = pcall(function() return cx:window_key() end)
+	if not ok or key ~= window_key then return false end
+	if token.epoch ~= focus_epoch then return false end
+	local ok2, pane = pcall(function() return cx.session:focused() end)
+	return ok2 and pane_key(pane) == token.pane
+end
+function monitor.current_window(cx)
+	if stopped or not cx then return false end
+	local ok, key = pcall(function() return cx:window_key() end)
+	return ok and key == window_key and window_key ~= nil
+end
 function monitor.remote_target(cx, name)
 	if type(name) ~= "string" or name == "" or name == "local" or name == "@current" then return nil end
 	local ok, hosts = pcall(function() return cx.hosts:list() end)
@@ -3338,58 +3355,124 @@ function monitor.remote_list(b, x, cx)
 	end
 	monitor.remote_reply(b, x, result)
 end
-function monitor.remote_approve(b, x, cx)
+function monitor.remote_approve(b, x, cx, pane)
 	local detail = x.detail
 	if type(detail) ~= "string" or detail == "" then monitor.remote_reply(b, x, nil, "Missing approval detail"); return end
+	local project_root = x.projectRoot
+	if type(project_root) ~= "string" or project_root == "" then monitor.remote_reply(b, x, nil, "Missing project workspace"); return end
 	local host = text_value(x.host)
-	if host and not monitor.remote_target(cx, host) then monitor.remote_reply(b, x, nil, "Remote host is not connected"); return end
+	if not host then monitor.remote_reply(b, x, nil, "Missing remote host"); return end
+	local target = monitor.remote_target(cx, host)
+	if not target then monitor.remote_reply(b, x, nil, "Remote host is not connected"); return end
+	if x.onceOnly ~= nil and type(x.onceOnly) ~= "boolean" then monitor.remote_reply(b, x, nil, "Invalid remote approval"); return end
+	local once_only = x.onceOnly == true
+	local provider = text_value(x.provider)
+	if not provider then monitor.remote_reply(b, x, nil, "Missing coordinator provider"); return end
+	local token = monitor.focus_token(cx)
+	if token.pane == "" then monitor.remote_reply(b, x, nil, "Focus the requesting pane and try again"); return end
+	local pane_label = monitor.remote_visible(pane)
+	local background = token.pane ~= pane
+	local target_id = target.id
 	local visible = monitor.remote_visible(detail)
-	local host_label = host and monitor.remote_visible(host) or nil
-	local label = host_label and ("Authorize on " .. host_label) or "Authorize"
-	local items = {{label = "Cancel"}}
-	if #visible > 56 then
-		local chunks = monitor.remote_chunks(visible, 60)
-		for i, chunk in ipairs(chunks) do
-			table.insert(items, {label = string.format("Command %d/%d", i, #chunks), detail = chunk})
+	local host_label = monitor.remote_visible(host)
+	local workspace = monitor.remote_visible(project_root)
+	local provider_label = monitor.remote_visible(provider)
+	provider_label = string.upper(string.sub(provider_label, 1, 1)) .. string.sub(provider_label, 2)
+	local source = provider_label .. " · " .. workspace .. " · pane " .. pane_label
+	local placeholder = source .. (background and " · background request" or " · authorize remote action")
+	local full = "Host: " .. host_label .. " · Workspace: " .. workspace .. " · " .. visible
+	local chunks = monitor.remote_chunks(full, 40)
+	local page_size = 20
+	local pages = math.ceil(#chunks / page_size)
+	local session_label = background and ("Allow for " .. provider_label .. " session · pane " .. pane_label) or "Allow for this session"
+	local session_detail = "Allows " .. provider_label .. " session on pane " .. pane_label
+		.. " until it reconnects. Commands are not sandboxed."
+	local project_label = "Always allow for this project"
+	local project_detail = "All coordinator harnesses on this host, including after restart."
+	local once_detail = once_only and "Overwrite approved once only." or "Allows this one action only."
+	local decision_labels = {once = "Allow once"}
+	if not once_only then
+		decision_labels.session = session_label
+		decision_labels.project = project_label
+	end
+	local settled = false
+	local function open(page, context_cx)
+		page = math.max(1, math.min(page, pages))
+		local items = {
+			{label = "Cancel"},
+			{label = "Allow once", detail = once_detail, decision = "once", confirm = true},
+		}
+		if not once_only then
+			table.insert(items, {label = session_label, detail = session_detail, decision = "session", confirm = true})
+			table.insert(items, {label = project_label, detail = project_detail, decision = "project", confirm = true})
+		end
+		if page > 1 then table.insert(items, {label = "Previous details", page = page - 1}) end
+		if page < pages then table.insert(items, {label = "Next details", page = page + 1}) end
+		local first = (page - 1) * page_size + 1
+		local last = math.min(#chunks, first + page_size - 1)
+		for i = first, last do
+			table.insert(items, {label = string.format("Details %d/%d", i, #chunks), detail = chunks[i]})
+		end
+		local ok, picker = pcall(function()
+			return context_cx:pick({placeholder = placeholder, items = items})
+		end)
+		if not ok then
+			if not settled then settled = true; monitor.remote_reply(b, x, "deny") end
+			return
+		end
+		local answered = false
+		local called = pcall(function()
+			picker:next(function(choice, _, pick_cx)
+				if settled or answered then return end
+				answered = true
+				local result_cx = pick_cx
+				if not monitor.focus_unchanged(token, result_cx) or not monitor.remote_binding(x) then
+					settled = true; monitor.remote_reply(b, x, nil, "Session changed"); return
+				end
+				local current = monitor.remote_target(result_cx, host)
+				if not current or current.id ~= target_id then
+					settled = true; monitor.remote_reply(b, x, nil, "Remote host is not connected"); return
+				end
+				if type(choice) == "table" and type(choice.page) == "number" then
+					local previous = page > 1 and choice.page == page - 1 and choice.label == "Previous details"
+					local following = page < pages and choice.page == page + 1 and choice.label == "Next details"
+					if previous or following then open(choice.page, result_cx); return end
+					settled = true; monitor.remote_reply(b, x, "deny"); return
+				end
+				local decision = type(choice) == "table" and choice.confirm == true and choice.decision
+				if type(decision) ~= "string" or decision_labels[decision] == nil or choice.label ~= decision_labels[decision] then
+					decision = "deny"
+				end
+				if once_only and decision ~= "once" then decision = "deny" end
+				settled = true
+				monitor.remote_reply(b, x, decision)
+			end)
+		end)
+		if not called and not settled then
+			settled = true
+			monitor.remote_reply(b, x, "deny")
 		end
 	end
-	table.insert(items, {label = label, detail = visible, confirm = true})
-	local ok, picker = pcall(function()
-		return cx:pick({
-			placeholder = host_label and ("Authorize remote action on " .. host_label) or "Authorize remote action",
-			items = items,
-		})
-	end)
-	if not ok then monitor.remote_reply(b, x, false); return end
-	local settled = false
-	local called = pcall(function()
-		picker:next(function(choice)
-			if settled then return end
-			settled = true
-			if not monitor.remote_binding(x) then monitor.remote_reply(b, x, nil, "Session changed"); return end
-			local approved = type(choice) == "table" and choice.confirm == true and choice.label == label
-			monitor.remote_reply(b, x, approved)
-		end)
-	end)
-	if not called and not settled then monitor.remote_reply(b, x, false) end
+	open(1, cx)
 end
 function monitor.remote_send(b, x, binding, pane, cx)
-	if x.envelope == nil then monitor.remote_reply(b, x, nil, "Missing remote envelope"); return end
+	if type(x.envelope) ~= "table" then monitor.remote_reply(b, x, nil, "Missing remote envelope"); return end
 	local target = monitor.remote_target(cx, x.host)
 	if not target then monitor.remote_reply(b, x, nil, "Remote host is not connected"); return end
-	if stopped or not stream_ready or x.windowKey ~= window_key or not same_binding(binding, bindings[pane]) then
+	if stopped or not stream_ready or x.windowKey ~= window_key or not same_binding(binding, bindings[pane]) or not monitor.current_window(cx) then
 		monitor.remote_reply(b, x, nil, "Session changed"); return
 	end
+	local target_id = target.id
 	local ok, pending = pcall(function()
-		return cx.hosts:send(target.id, {protocol = "tern-orch-remote-v1", envelope = x.envelope}, {timeout_ms = 300000})
+		return cx.hosts:send(target_id, {protocol = "tern-orch-remote-v2", envelope = x.envelope}, {timeout_ms = 300000})
 	end)
 	if not ok then monitor.remote_reply(b, x, nil, tostring(pending)); return end
 	local settled = false
-	local function finish(answer, failure)
+	local function finish(answer, failure, fresh_cx)
 		if settled then return end
 		settled = true
 		if stopped then return end
-		if x.windowKey ~= window_key or not same_binding(binding, bindings[pane]) then
+		if x.windowKey ~= window_key or not same_binding(binding, bindings[pane]) or not monitor.current_window(fresh_cx) then
 			monitor.remote_reply(b, x, nil, "Session changed"); return
 		end
 		if failure then monitor.remote_reply(b, x, nil, tostring(failure)); return end
@@ -3400,7 +3483,7 @@ function monitor.remote_send(b, x, binding, pane, cx)
 		monitor.remote_reply(b, x, answer)
 	end
 	local called = pcall(function()
-		pending:next(function(answer, failure) finish(answer, failure) end)
+		pending:next(function(answer, failure, fresh_cx) finish(answer, failure, fresh_cx) end)
 	end)
 	if not called and not settled then monitor.remote_reply(b, x, nil, "Remote host send failed") end
 end
@@ -3409,6 +3492,7 @@ function monitor.remote_request(x, cx)
 	if x.windowKey ~= window_key or not cx then return end
 	local b = read_broker()
 	if not b or not text_value(b.hostToken) then return end
+	if not monitor.current_window(cx) then monitor.remote_reply(b, x, nil, "Session changed"); return end
 	local binding, pane = monitor.remote_binding(x)
 	if not binding then monitor.remote_reply(b, x, nil, "Session changed"); return end
 	local action = x.action
@@ -3416,9 +3500,105 @@ function monitor.remote_request(x, cx)
 		monitor.remote_reply(b, x, nil, "Unknown remote action"); return
 	end
 	if action == "list" then monitor.remote_list(b, x, cx)
-	elseif action == "approve" then monitor.remote_approve(b, x, cx)
+	elseif action == "approve" then monitor.remote_approve(b, x, cx, pane)
 	else monitor.remote_send(b, x, binding, pane, cx) end
 end
+function monitor.remote_jobs(cx)
+	local b = read_broker()
+	if not b or not text_value(b.hostToken) then
+		cx:toast("error", "Orchestration broker is unavailable")
+		return
+	end
+	local token = monitor.focus_token(cx)
+	local warning = "Trusts all Tern clients authorized for this machine user. Remote commands are NOT sandboxed."
+	local warning_clients = "Trusts all Tern clients authorized for this machine user"
+	local warning_sandbox = "Remote commands are NOT sandboxed"
+	local function add_warnings(items)
+		table.insert(items, {label = warning_clients})
+		table.insert(items, {label = warning_sandbox})
+	end
+	local function request(action, callback)
+		broker_request(b, "/api/remote/settings", {action = action}, function(result, next_cx)
+			if stopped or not next_cx or not monitor.focus_unchanged(token, next_cx) then return end
+			local data, err = broker_result(result)
+			if not data or type(data.enabled) ~= "boolean" then
+				next_cx:toast("error", "Cannot update remote receiver settings", err or "Invalid response")
+				return
+			end
+			callback(data, next_cx)
+		end)
+	end
+	local function confirm_enable(context_cx, callback)
+		local items = {{label = "Cancel"}}
+		add_warnings(items)
+		table.insert(items, {label = "Enable receiver", action = "enable", confirm = true})
+		local ok, picker = pcall(function()
+			return context_cx:pick({placeholder = "Enable local remote receiver?", items = items})
+		end)
+		if not ok then return end
+		local settled = false
+		pcall(function()
+			picker:next(function(choice, _, pick_cx)
+				if settled then return end
+				settled = true
+				if not choice or not pick_cx or not monitor.focus_unchanged(token, pick_cx) then return end
+				if choice.action == "enable" and choice.confirm == true and choice.label == "Enable receiver" then
+					callback(pick_cx)
+				end
+			end)
+		end)
+	end
+	local function open(next_cx, enabled)
+		local items = {
+			{label = "Cancel"},
+			{label = "Local receiver: " .. (enabled and "enabled" or "disabled"),
+				detail = enabled and "This machine accepts remote jobs." or "This local Tern installation does not accept remote jobs."},
+			{label = "Forget outbound grants", detail = "Clear saved remote job approvals on this machine."},
+		}
+		add_warnings(items)
+		if enabled then
+			table.insert(items, {label = "Disable local receiver",
+				detail = "Stop accepting remote jobs on this machine. Pending grants stop working.", action = "disable", confirm = true})
+		else
+			table.insert(items, {label = "Enable local receiver", action = "enable", confirm = true})
+		end
+		local ok, picker = pcall(function()
+			return next_cx:pick({placeholder = "Remote jobs · local receiver " .. (enabled and "enabled" or "disabled"), items = items})
+		end)
+		if not ok then return end
+		local settled = false
+		pcall(function()
+			picker:next(function(choice, _, pick_cx)
+				if settled then return end
+				settled = true
+				local result_cx = pick_cx
+				if not choice or not result_cx or not monitor.focus_unchanged(token, result_cx) then return end
+				if choice.label == "Forget outbound grants" then
+					request("revoke", function(data, done_cx)
+						done_cx:toast("success", "Outbound remote grants forgotten",
+							"Local receiver " .. (data.enabled and "enabled" or "disabled"))
+					end)
+				elseif choice.action == "disable" and choice.confirm == true and choice.label == "Disable local receiver" then
+					request("disable", function(_, done_cx)
+						done_cx:toast("success", "Local receiver disabled", "This machine no longer accepts remote jobs.")
+					end)
+				elseif choice.action == "enable" and choice.confirm == true and choice.label == "Enable local receiver" then
+					confirm_enable(result_cx, function(confirm_cx)
+						if not monitor.focus_unchanged(token, confirm_cx) then return end
+						request("enable", function(_, done_cx)
+							done_cx:toast("success", "Local receiver enabled", warning)
+						end)
+					end)
+				end
+			end)
+		end)
+	end
+	request("status", function(data, next_cx)
+		open(next_cx, data.enabled == true)
+	end)
+end
+tern.command({id = "remote_jobs", title = "Orchestration: Remote jobs…", icon = "settings",
+	description = "Manage this local remote jobs receiver and forget outbound grants.", run = function(cx) monitor.remote_jobs(cx) end})
 function monitor.load(scope, b, offset, callback)
 	broker_request(b, "/api/monitor?offset=" .. tostring(offset or 0), nil, function(result, next_cx)
 		if stopped or not next_cx or not focus_unchanged(scope, next_cx) then return end

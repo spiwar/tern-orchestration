@@ -89,6 +89,46 @@ test('remote reply and inbound routes require the host token',async()=>{
  }
 })
 
+test('remote settings route is host-only and rejects non-window POSTs and invalid actions',async()=>{
+ const b=await setup()
+ const owner=b.attachCoordinator({pane:'p',sessionId:'s',windowKey:'win',connection:crypto.randomUUID(),provider:'codex'})
+ const worker=b.store.createWorker({task:'Task',coordinatorId:owner.id,pane:owner.pane,cwd:process.cwd()})
+ const workerToken=crypto.randomUUID()
+ b.store.createDispatch({workerId:worker.id,task:worker.task,token:workerToken})
+ const path='/api/remote/settings'
+ expect((await b.fetch(new Request(b.url+path,{headers:{authorization:'Bearer '+b.hostToken}}))).status).toBe(405)
+ expect((await post(b,path,{action:'status'})).status).toBe(401)
+ expect((await post(b,path,{action:'status'},b.token)).status).toBe(403)
+ expect((await post(b,path,{action:'status'},b.token,bindingHeaders(owner))).status).toBe(403)
+ expect((await post(b,path,{action:'status'},workerToken)).status).toBe(403)
+ expect((await post(b,path,{action:'status'},b.hostToken,bindingHeaders(owner))).status).toBe(403)
+ expect((await b.fetch(new Request(b.url+path+'?connection=x',{method:'POST',headers:{authorization:'Bearer '+b.hostToken,'content-type':'application/json'},body:JSON.stringify({action:'status'})}))).status).toBe(403)
+ for(const payload of [{},{action:'invalid'},{action:'status',extra:true},{action:1},null,[],'enable']){
+  expect((await post(b,path,payload,b.hostToken)).status).toBe(400)
+ }
+ expect(b.remotePolicy.settings().enabled).toBe(false)
+})
+
+test('remote settings administration enables, disables and revokes outgoing grants',async()=>{
+ const b=await setup()
+ const owner=b.attachCoordinator({pane:'p',sessionId:'s',windowKey:'win',connection:crypto.randomUUID(),provider:'codex',cwd:dir!})
+ const settings=async(action:string)=>post(b,'/api/remote/settings',{action},b.hostToken)
+ expect(await (await settings('status')).json()).toEqual({enabled:false})
+ expect(await (await settings('enable')).json()).toEqual({enabled:true})
+ expect(await (await settings('status')).json()).toEqual({enabled:true})
+ expect(b.remotePolicy.settings().enabled).toBe(true)
+ const project=b.remotePolicy.project(owner),receiverId=b.remotePolicy.settings().receiver_id
+ b.remotePolicy.grant(owner,project.root,'peer-host',receiverId,'project')
+ expect(b.remotePolicy.granted(owner,project.root,'peer-host',receiverId)).toBe(true)
+ const revoked=await settings('revoke')
+ expect(revoked.status).toBe(200)
+ expect(typeof (await revoked.json()).enabled).toBe('boolean')
+ expect(b.remotePolicy.granted(owner,project.root,'peer-host',receiverId)).toBe(false)
+ expect(await (await settings('disable')).json()).toEqual({enabled:false})
+ expect(b.remotePolicy.settings().enabled).toBe(false)
+ expect(await (await settings('status')).json()).toEqual({enabled:false})
+})
+
 test('window stream forwards remote requests only to host-token subscribers including empty window keys',async()=>{
  const b=await setup()
  for(const windowKey of ['win','']){

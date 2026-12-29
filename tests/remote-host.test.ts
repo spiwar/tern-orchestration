@@ -91,50 +91,80 @@ async function run(setup:string,checks:string){
  }finally{state.destroy()}
 }
 
-test('host message bridge validates origin and forwards inbound envelopes with host token only',()=>run('',String.raw`
+test('host message bridge validates origin and forwards inbound v2 envelopes with host token only',()=>run('',String.raw`
 broker_value = {url = 'http://127.0.0.1:4321', token = 'coord-secret', hostToken = 'host-secret'}
 response = {status = 200, body = '{"ok":true}'}
-local replies = send({protocol = 'tern-orch-remote-v1', envelope = {id = 'e1'}}, 7, '')
+local envelope = {v = 2, requestId = 'r1', host = 'peer', body = '{"owner":"o1","op":"hello","args":{},"project":"p1"}'}
+local replies = send({protocol = 'tern-orch-remote-v2', envelope = envelope}, 7, '')
 assert(#requests == 1)
 local request = requests[1]
 assert(request.url == 'http://127.0.0.1:4321/api/remote/inbound')
 assert(request.opts.method == 'POST')
 assert(request.opts.headers.authorization == 'Bearer host-secret')
 assert(request.opts.headers['content-type'] == 'application/json')
+assert(request.opts.headers['x-tern-connection'] == nil)
 assert(request.opts.timeout_ms == 300000)
-assert(request.opts.body == '{"client":7,"envelope":{"id":"e1"},"window":""}')
-assert(#replies == 1 and replies[1].ok == true)
+assert(request.opts.body == '{"client":7,"envelope":{"body":"{\\"owner\\":\\"o1\\",\\"op\\":\\"hello\\",\\"args\\":{},\\"project\\":\\"p1\\"}","host":"peer","requestId":"r1","v":2},"window":""}')
+assert(#replies == 1 and replies[1].ok == true and replies[1].token == nil and replies[1].hostToken == nil)
 
 local sent = #requests
+response = {status = 200, body = {v = 2, requestId = 'r1', receiver_id = 'recv', body = '{}'}}
+replies = send({protocol = 'tern-orch-remote-v2', envelope = envelope}, 7, '')
+assert(#requests == sent + 1 and #replies == 1 and replies[1].v == 2 and replies[1].requestId == 'r1' and replies[1].receiver_id == 'recv')
+sent = #requests
+
+local v1 = send({protocol = 'tern-orch-remote-v1', envelope = envelope}, 7, '')
+assert(#requests == sent and #v1 == 1 and v1[1].error == 'Incompatible remote peer: protocol v1 is no longer supported')
 for _, bad in ipairs({
-	{{protocol = 'wrong', envelope = {}}, 7, ''},
-	{{protocol = 'tern-orch-remote-v1', envelope = {}}, nil, ''},
-	{{protocol = 'tern-orch-remote-v1', envelope = {}}, 7, nil},
-	{{protocol = 'tern-orch-remote-v1', envelope = {}}, 0, ''},
-	{{protocol = 'tern-orch-remote-v1', envelope = {}}, 7.5, ''},
+	{{protocol = 'wrong', envelope = envelope}, 7, ''},
+	{{protocol = 'tern-orch-remote-v2'}, 7, ''},
+	{{protocol = 'tern-orch-remote-v2', envelope = 'bad'}, 7, ''},
+	{nil, 7, ''},
 }) do
 	local failed = send(bad[1], bad[2], bad[3])
-	assert(#failed == 1 and type(failed[1].error) == 'string')
+	assert(#requests == sent and #failed == 1 and type(failed[1].error) == 'string')
 end
-assert(#requests == sent)
+for _, bad in ipairs({
+	{7, nil}, {7, 1}, {nil, ''}, {0, ''}, {-1, ''}, {7.5, ''}, {math.huge, ''},
+}) do
+	local failed = send({protocol = 'tern-orch-remote-v2', envelope = envelope}, bad[1], bad[2])
+	assert(#requests == sent and #failed == 1 and failed[1].error == 'Invalid remote message origin')
+end
 
-broker_value = {url = 'http://127.0.0.1:4321', token = 'coord-secret'}
-replies = send({protocol = 'tern-orch-remote-v1', envelope = {id = 'e1'}}, 7, '')
-assert(#requests == sent and #replies == 1 and type(replies[1].error) == 'string')
-broker_value = nil
-replies = send({protocol = 'tern-orch-remote-v1', envelope = {id = 'e1'}}, 7, '')
-assert(#requests == sent and #replies == 1 and type(replies[1].error) == 'string')
-
-broker_value = {url = 'http://127.0.0.1:4321', token = 'coord-secret', hostToken = 'host-secret'}
-response = {status = 200, body = '{"error":"denied"}'}
-replies = send({protocol = 'tern-orch-remote-v1', envelope = {id = 'e1'}}, 7, '')
-assert(#replies == 1 and replies[1].error == 'denied')
+response = {status = 400, body = {error = 'incompatible remote peer'}}
+replies = send({protocol = 'tern-orch-remote-v2', envelope = envelope}, 7, '')
+assert(#requests == sent + 1 and #replies == 1 and replies[1].error == 'incompatible remote peer')
+assert(requests[#requests].opts.headers.authorization == 'Bearer host-secret')
+sent = #requests
+response = {status = 403, body = '{"error":"denied"}'}
+replies = send({protocol = 'tern-orch-remote-v2', envelope = envelope}, 7, '')
+assert(#requests == sent + 1 and #replies == 1 and replies[1].error == 'denied')
+sent = #requests
 response = {status = 0, error = 'offline'}
-replies = send({protocol = 'tern-orch-remote-v1', envelope = {id = 'e1'}}, 7, '')
-assert(#replies == 1 and replies[1].error == 'offline')
+replies = send({protocol = 'tern-orch-remote-v2', envelope = envelope}, 7, '')
+assert(#requests == sent + 1 and #replies == 1 and replies[1].error == 'offline')
+sent = #requests
 response = {status = 200, body = 'not json'}
-replies = send({protocol = 'tern-orch-remote-v1', envelope = {id = 'e1'}}, 7, '')
-assert(#replies == 1 and type(replies[1].error) == 'string')
+replies = send({protocol = 'tern-orch-remote-v2', envelope = envelope}, 7, '')
+assert(#requests == sent + 1 and #replies == 1 and type(replies[1].error) == 'string')
+sent = #requests
+
+for _, broker in ipairs({
+	{url = 'http://127.0.0.1:4321', token = 'coord-secret'},
+	{url = 'http://127.0.0.1:4321', token = 'coord-secret', hostToken = ''},
+	{url = 'http://127.0.0.1:4321', workerToken = 'worker-secret'},
+}) do
+	broker_value = broker
+	replies = send({protocol = 'tern-orch-remote-v2', envelope = envelope}, 7, '')
+	assert(#requests == sent and #replies == 1 and replies[1].error == 'Orchestration broker is unavailable')
+end
+broker_value = nil
+replies = send({protocol = 'tern-orch-remote-v2', envelope = envelope}, 7, '')
+assert(#requests == sent and #replies == 1 and replies[1].error == 'Orchestration broker is unavailable')
+for _, recorded in ipairs(requests) do
+	assert(recorded.url == 'http://127.0.0.1:4321/api/remote/inbound')
+	assert(recorded.opts.headers.authorization == 'Bearer host-secret')
+end
 `))
 
 test('host skill sync updates references even when SKILL.md is already current',()=>run(String.raw`

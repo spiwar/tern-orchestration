@@ -37,6 +37,7 @@ import {Monitor} from './monitor'
 import {sanitizeEvidence} from './monitor-evidence'
 import type {Action,Evidence} from './monitor-types'
 import {RemoteController} from './remote-controller'
+import {RemotePolicy} from './remote-policy'
 import {RemoteReceiver} from './remote-receiver'
 import {RemoteWire} from './remote-wire'
 const ompToolNames=new Set(toolsFor('coordinator').map(t=>t.name))
@@ -255,6 +256,7 @@ export class Broker implements RuntimeHooks{
  private remoteWire?:RemoteWire
  private remoteController?:RemoteController
  private remoteReceiver?:RemoteReceiver
+ private remotePolicyHandle?:RemotePolicy
  private lockHeld=false
  private stopping?:Promise<void>
  private dispatchTokens=new Map<string,string>()
@@ -267,6 +269,9 @@ export class Broker implements RuntimeHooks{
  get store(){
   if(!this.storeHandle)throw new RequestError('broker not started',503)
   return this.storeHandle
+ }
+ get remotePolicy(){
+  return this.remotePolicyHandle??=new RemotePolicy(this.opts.dataDir,this.store.db)
  }
  get coordinators(){return this.coordinatorHandle??=new Coordinators(this.store)}
  get monitor(){return this.monitorHandle??=new Monitor(this)}
@@ -446,6 +451,21 @@ export class Broker implements RuntimeHooks{
    if(!controller)throw new RequestError('remote unavailable',503)
    try{return json(await controller.tool(binding,remoteTool[1],await body(req),req.signal))}
    catch(error){throw this.remoteError(error)}
+  }
+  if(p==='/api/remote/settings'){
+   if(req.method!=='POST')throw new RequestError('Method not allowed',405)
+   if(caller.role!=='host')throw new RequestError('host token required',403)
+   this.requireWindow(req)
+   const input=await body(req)
+   if(!input||typeof input!=='object'||Array.isArray(input))throw new RequestError('Invalid remote settings request',400)
+   const keys=Object.keys(input),action=(input as Record<string,unknown>).action
+   if(keys.length!==1||keys[0]!=='action'||(action!=='status'&&action!=='enable'&&action!=='disable'&&action!=='revoke'))
+    throw new RequestError('Invalid remote settings request',400)
+   const policy=this.remotePolicy
+   if(action==='enable')policy.enable(true)
+   else if(action==='disable')policy.enable(false)
+   else if(action==='revoke')policy.revoke()
+   return json({enabled:policy.settings().enabled})
   }
   if(p==='/api/remote/reply'||p==='/api/remote/inbound'){
    if(req.method!=='POST')throw new RequestError('Method not allowed',405)

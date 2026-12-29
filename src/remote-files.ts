@@ -1,7 +1,7 @@
 import {createHash,type Hash} from 'node:crypto'
 import {closeSync,fstatSync,fsyncSync,linkSync,lstatSync,mkdirSync,openSync,readSync,renameSync,statSync,unlinkSync,writeSync,type Stats} from 'node:fs'
 import {dirname,join} from 'node:path'
-import {allowed,safePath,type Peer} from './remote-policy'
+import {safePath,type Peer} from './remote-policy'
 import {finalizeSource,verifyCheckout} from './remote-source'
 
 export const LOCAL_OP=Symbol('tern.remote.local')
@@ -88,7 +88,7 @@ export class RemoteFiles{
   this.now=options.now??Date.now
  }
 
- async handle(peer:Peer,owner:string,op:string,args:any,approved:boolean):Promise<any>{
+ async handle(peer:Peer,owner:string,op:string,args:any):Promise<any>{
   this.sweep()
   if(typeof owner!=='string'||!owner)throw new Error('invalid owner')
   if(!args||typeof args!=='object'||Array.isArray(args))throw new Error('invalid args')
@@ -96,7 +96,6 @@ export class RemoteFiles{
   if(direction!=='upload'&&direction!=='download')throw new Error('direction required')
   if(op==='file.verify'){
    if(Object.prototype.hasOwnProperty.call(args,LOCAL_OP))throw new Error('local operation not allowed')
-   allowed(peer,direction,approved)
    if(typeof args.path!=='string'||!args.path)throw new Error('invalid path')
    if(typeof args.revision!=='string'||!args.revision.trim())throw new Error('invalid revision')
    const path=safePath(peer,args.path,false)
@@ -110,7 +109,6 @@ export class RemoteFiles{
   if(local){
    if(args[LOCAL_OP]!==true)throw new Error('local operation required')
   }else if(Object.prototype.hasOwnProperty.call(args,LOCAL_OP))throw new Error('local operation not allowed')
-  allowed(peer,direction,approved)
   const id=transferId(args.transfer_id)
   const state=this.states.get(id)
   if(state&&state.owner!==owner)throw new Error('transfer belongs to another owner')

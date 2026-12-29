@@ -1944,29 +1944,89 @@ handle({type = "remote_request", requestId = "l3", windowKey = "other", pane = 1
 assert(not requests["/api/remote/reply"])
 `))
 
-test('remote approvals show exact host and command, deny by default and recheck the binding',()=>run(`
+test('remote approvals show exact host, workspace and scoped choices, deny by default and guard stale state',()=>run(`
 tern.replies["/api/remote/reply"] = {ok = true}
-local box = {id = 2, name = "box", kind = "remote", state = "connected", detail = {}}
+local original_box = {id = 2, name = "box", kind = "remote", state = "connected", detail = {}}
+local box = original_box
 cx.hosts.list = function() return {box} end
+local original_window_key = cx.window_key
+local function fresh(key)
+	local context = table.clone(cx)
+	context.window_key = function() return key end
+	return context
+end
 local shown, reply
 cx.pick = function(_, options)
 	shown = options.items
-	return {next = function(_, callback) callback(reply, nil, cx) end}
+	local context = fresh("win")
+	return {next = function(_, callback)
+		cx.window_key = function() return "stale" end
+		callback(reply, nil, context)
+	end}
 end
 local detail = "box · argv: git status --short · cwd: C:/work"
-local function ask(id, value, host)
+local root = "C:/fixture/workspace/abc"
+local function ask(id, value, opts)
+	opts = opts or {}
 	reply, shown, requests["/api/remote/reply"] = value, nil, nil
-	handle({type = "remote_request", requestId = id, windowKey = "win", pane = "1", generation = 7, coordinatorId = "me", action = "approve", host = host, detail = detail}, cx)
+	handle({type = "remote_request", requestId = id, windowKey = "win", pane = "1", generation = 7, coordinatorId = "me",
+		action = "approve", host = opts.host or "box", projectRoot = opts.projectRoot or root, detail = opts.detail or detail,
+		onceOnly = opts.onceOnly == true, provider = opts.provider or "codex"}, cx)
+	cx.window_key = original_window_key
 	return requests["/api/remote/reply"] and requests["/api/remote/reply"].body
 end
-assert(ask("a1", nil, "box").result == false and shown[1].label == "Cancel" and shown[2].label == "Authorize on box")
-assert(shown[2].detail == detail and shown[2].confirm == true)
-assert(ask("a2", {label = "Cancel"}, "box").result == false)
-assert(ask("a3", {label = "Authorize on box"}, "box").result == false)
-local approved = ask("a4", {label = "Authorize on box", confirm = true}, "box")
-assert(approved.result == true and approved.error == nil and shown[2].detail == detail)
+local function labels(items)
+	local out = {}
+	for _, item in ipairs(items) do out[item.label] = item end
+	return out
+end
+local full = "Host: box · Workspace: " .. root .. " · " .. detail
+assert(ask("a1", nil).result == "deny")
+assert(ask("a2", {label = "Cancel"}).result == "deny")
+assert(ask("a3", {label = "Allow once", confirm = true, decision = "once"}).result == "once")
+assert(ask("a4", {label = "Allow for this session", confirm = true, decision = "session"}).result == "session")
+local project = ask("a5", {label = "Always allow for this project", confirm = true, decision = "project"})
+assert(project.result == "project" and project.error == nil)
+local names = labels(shown)
+assert(names["Cancel"] and names["Allow once"] and names["Allow for this session"] and names["Always allow for this project"])
+assert(shown[1].label == "Cancel" and names["Allow once"].confirm == true and names["Always allow for this project"].confirm == true)
+assert(names["Allow once"].detail == "Allows this one action only.")
+assert(names["Allow for this session"].detail == "Allows Codex session on pane 1 until it reconnects. Commands are not sandboxed.")
+assert(names["Always allow for this project"].detail == "All coordinator harnesses on this host, including after restart.")
+assert(not names["Allow once"].detail:find("Host:", 1, true) and not names["Always allow for this project"].detail:find(root, 1, true))
+assert(not names["Always allow for this project"].label:find("Codex", 1, true) and not names["Always allow for this project"].detail:find("Codex", 1, true))
+local preview = ""
+local chunks = 0
+for _, item in ipairs(shown) do
+	if string.match(item.label, "^Details ") then
+		chunks += 1
+		assert(not string.find(item.detail, "\\r", 1, true) and not string.find(item.detail, "\\n", 1, true))
+		preview ..= item.detail
+	end
+end
+assert(chunks > 0 and preview == full and shown[#shown].label == "Details " .. chunks .. "/" .. chunks)
+assert(ask("a6", nil, {detail = ""}).error == "Missing approval detail")
+assert(ask("a7", nil, {projectRoot = ""}).error == "Missing project workspace")
+assert(ask("a8", nil, {host = ""}).error == "Missing remote host")
+assert(ask("a9", nil, {provider = ""}).error == "Missing coordinator provider")
+local only = ask("o1", {label = "Allow once", confirm = true, decision = "once"}, {onceOnly = true})
+assert(only.result == "once")
+local only_names = labels(shown)
+assert(only_names["Allow once"] and not only_names["Allow for this session"] and not only_names["Always allow for this project"])
+assert(only_names["Allow once"].detail:find("Overwrite approved once only.", 1, true))
+local pick = cx.pick
+cx.pick = function()
+	local context = fresh("win")
+	return {next = function(_, callback)
+		cx.window_key = function() return "stale" end
+		callback({label = "Allow for this session", confirm = true, decision = "session"}, nil, context)
+	end}
+end
+local forged = ask("o2", nil, {onceOnly = true})
+assert(forged.result == "deny" and forged.error == nil)
+cx.pick = pick
 box.state = "stalled"
-local offline = ask("a5", {label = "Authorize on box", confirm = true}, "box")
+local offline = ask("a10", {label = "Allow once", confirm = true, decision = "once"})
 assert(offline.error == "Remote host is not connected" and offline.result == nil and shown == nil)
 box.state = "connected"
 local pending
@@ -1975,63 +2035,171 @@ cx.pick = function(_, options)
 	return {next = function(_, callback) pending = callback end}
 end
 requests["/api/remote/reply"] = nil
-handle({type = "remote_request", requestId = "a6", windowKey = "win", pane = "1", generation = 7, coordinatorId = "me", action = "approve", host = "box", detail = detail}, cx)
+handle({type = "remote_request", requestId = "a11", windowKey = "win", pane = "1", generation = 7, coordinatorId = "me",
+	action = "approve", host = "box", projectRoot = root, detail = detail, onceOnly = false, provider = "codex"}, cx)
 assert(pending and not requests["/api/remote/reply"])
+cx.window_key = function() return "stale" end
+focused = 2
+pending({label = "Allow once", confirm = true, decision = "once"}, nil, fresh("win"))
+assert(requests["/api/remote/reply"].body.error == "Session changed" and requests["/api/remote/reply"].body.result == nil)
+focused = 1
+cx.window_key = original_window_key
+requests["/api/remote/reply"] = nil
+handle({type = "remote_request", requestId = "a12", windowKey = "win", pane = "1", generation = 7, coordinatorId = "me",
+	action = "approve", host = "box", projectRoot = root, detail = detail, onceOnly = false, provider = "codex"}, cx)
+cx.window_key = function() return "stale" end
+box = {id = 9, name = "box", kind = "remote", state = "connected", detail = {}}
+pending({label = "Allow once", confirm = true, decision = "once"}, nil, fresh("win"))
+assert(requests["/api/remote/reply"].body.error == "Remote host is not connected" and requests["/api/remote/reply"].body.result == nil)
+box = original_box
+cx.window_key = original_window_key
+requests["/api/remote/reply"] = nil
+handle({type = "remote_request", requestId = "a13", windowKey = "win", pane = "1", generation = 7, coordinatorId = "me",
+	action = "approve", host = "box", projectRoot = root, detail = detail, onceOnly = false, provider = "codex"}, cx)
 local changed = table.clone(me)
 changed.generation = 8
 handle({type = "snapshot", bindings = {changed, peer}}, cx)
-pending({label = "Authorize on box", confirm = true}, nil, cx)
+cx.window_key = function() return "stale" end
+pending({label = "Allow once", confirm = true, decision = "once"}, nil, fresh("win"))
 assert(requests["/api/remote/reply"].body.error == "Session changed" and requests["/api/remote/reply"].body.result == nil)
+cx.window_key = original_window_key
+handle({type = "snapshot", bindings = {me, peer}}, cx)
+requests["/api/remote/reply"] = nil
+handle({type = "remote_request", requestId = "a14", windowKey = "win", pane = "1", generation = 7, coordinatorId = "me",
+	action = "approve", host = "box", projectRoot = root, detail = detail, onceOnly = false, provider = "codex"}, cx)
+cx.window_key = function() return "stale" end
+pending({label = "Allow once", confirm = true, decision = "once"}, nil, fresh("win"))
+assert(requests["/api/remote/reply"].body.error == nil and requests["/api/remote/reply"].body.result == "once")
+cx.window_key = original_window_key
+requests["/api/remote/reply"] = nil
+handle({type = "remote_request", requestId = "a15", windowKey = "win", pane = "1", generation = 7, coordinatorId = "me",
+	action = "approve", host = "box", projectRoot = root, detail = detail, onceOnly = false, provider = "codex"}, cx)
+cx.window_key = function() return "stale" end
+pending({label = "Allow once", confirm = true, decision = "once"}, nil, nil)
+assert(requests["/api/remote/reply"].body.error == "Session changed" and requests["/api/remote/reply"].body.result == nil)
+cx.window_key = original_window_key
 `))
 
-test('remote send requires an unambiguous connected host and replies with signed results or errors',()=>run(`
+test('background approvals identify provider, project and requesting pane, and fail closed when focus is stale or unknown',()=>run(`
+tern.replies["/api/remote/reply"] = {ok = true}
+local box = {id = 2, name = "box", kind = "remote", state = "connected", detail = {}}
+cx.hosts.list = function() return {box} end
+local original_pick = cx.pick
+local shown, placeholder, reply
+local function fresh(key)
+	local context = table.clone(cx)
+	context.window_key = function() return key end
+	return context
+end
+cx.pick = function(_, options)
+	shown, placeholder = options.items, options.placeholder
+	return {next = function(_, callback)
+		callback(reply, nil, fresh("win"))
+	end}
+end
+local detail = "box · argv: rm -rf tmp · cwd: C:/work"
+local root = "C:/fixture/workspace/abc"
+local function ask(id, answer, focus)
+	reply, shown, placeholder, requests["/api/remote/reply"], focused = answer, nil, nil, nil, focus
+	handle({type = "remote_request", requestId = id, windowKey = "win", pane = "2", generation = 8, coordinatorId = "peer",
+		action = "approve", host = "box", projectRoot = root, detail = detail, onceOnly = false, provider = "claude"}, cx)
+	return requests["/api/remote/reply"] and requests["/api/remote/reply"].body
+end
+local body = ask("b1", {label = "Allow for Claude session · pane 2", confirm = true, decision = "session"}, 1)
+assert(body.result == "session" and body.error == nil and focused == 1)
+assert(placeholder:find("Claude", 1, true) == 1 and placeholder:find(root, 1, true) and placeholder:find("pane 2", 1, true) and placeholder:find("background request", 1, true))
+local names = {}
+for _, item in ipairs(shown) do names[item.label] = item end
+assert(names["Cancel"] and names["Allow once"] and not names["Allow for this session"])
+local session = names["Allow for Claude session · pane 2"]
+assert(session and session.confirm == true and session.decision == "session")
+assert(session.detail == "Allows Claude session on pane 2 until it reconnects. Commands are not sandboxed.")
+assert(names["Always allow for this project"] and names["Always allow for this project"].confirm == true)
+assert(names["Always allow for this project"].detail == "All coordinator harnesses on this host, including after restart.")
+assert(not names["Always allow for this project"].label:find("Claude", 1, true) and not names["Always allow for this project"].detail:find("Claude", 1, true))
+assert(ask("b2", {label = "Allow once", confirm = true, decision = "once"}, nil).error == "Focus the requesting pane and try again")
+local pending
+cx.pick = function(_, options)
+	shown, placeholder = options.items, options.placeholder
+	return {next = function(_, callback) pending = callback end}
+end
+body = ask("b3", nil, 1)
+assert(pending and not requests["/api/remote/reply"] and focused == 1)
+focused = 2
+pending({label = "Allow for Claude session · pane 2", confirm = true, decision = "session"}, nil, fresh("win"))
+assert(requests["/api/remote/reply"].body.error == "Session changed" and requests["/api/remote/reply"].body.result == nil)
+focused = 1
+cx.pick = original_pick
+`))
+
+test('remote send targets the explicit host id with v2 envelopes and rejects stale or ambiguous hosts',()=>run(`
 tern.replies["/api/remote/reply"] = {ok = true}
 local box = {id = 2, name = "box", kind = "remote", state = "connected", detail = {}}
 local hosts = {box}
 local switches, sends = 0, {}
 cx.hosts.list = function() return hosts end
 cx.hosts.switch = function() switches += 1 end
+local original_window_key = cx.window_key
+local function fresh(key)
+	local context = table.clone(cx)
+	context.window_key = function() return key end
+	return context
+end
 local function send(id, host, envelope, answer, failure)
 	requests["/api/remote/reply"], sends = nil, {}
+	local active_key = cx.window_key
 	cx.hosts.send = function(_, target, data, opts)
 		table.insert(sends, {target = target, data = data, opts = opts})
-		return {next = function(_, callback) callback(answer, failure, cx) end}
+		local context = fresh("win")
+		return {next = function(_, callback)
+			cx.window_key = function() return "stale" end
+			callback(answer, failure, context)
+		end}
 	end
 	handle({type = "remote_request", requestId = id, windowKey = "win", pane = "1", generation = 7, coordinatorId = "me", action = "send", host = host, envelope = envelope}, cx)
+	cx.window_key = active_key
 	return requests["/api/remote/reply"] and requests["/api/remote/reply"].body
 end
-local envelope = {sig = "abc", body = "{}"}
-local body = send("s1", "box", envelope, {ok = true, signed = "resp"})
-assert(#sends == 1 and sends[1].target == 2 and sends[1].data.protocol == "tern-orch-remote-v1" and sends[1].data.envelope == envelope and sends[1].opts.timeout_ms == 300000)
-assert(body.result.ok == true and body.result.signed == "resp" and body.error == nil)
+local envelope = {v = 2, requestId = "r1", host = "box", body = "{}"}
+local reply = {v = 2, requestId = "r1", receiver_id = "receiver", body = "{}"}
+local body = send("s1", "box", envelope, reply)
+assert(#sends == 1 and sends[1].target == 2 and sends[1].data.protocol == "tern-orch-remote-v2" and sends[1].data.envelope == envelope and sends[1].opts.timeout_ms == 300000)
+assert(body.result.v == 2 and body.result.receiver_id == "receiver" and body.error == nil)
 body = send("s2", "box", envelope, {error = "denied by peer"})
 assert(body.error == "denied by peer" and body.remote == true and body.result == nil)
 body = send("s3", "box", envelope, nil, "timed out")
 assert(body.error == "timed out" and body.remote == nil and body.result == nil)
-body = send("s4", "box", nil, {ok = true})
+body = send("s4", "box", nil, reply)
+assert(#sends == 0 and body.error == "Missing remote envelope")
+body = send("s4b", "box", "not-an-envelope", reply)
 assert(#sends == 0 and body.error == "Missing remote envelope")
 box.state = "stalled"
-body = send("s5", "box", envelope, {ok = true})
+body = send("s5", "box", envelope, reply)
 assert(#sends == 0 and body.error == "Remote host is not connected")
 box.state = "connected"
 hosts = {box, {id = 3, name = "box", kind = "remote", state = "connected"}}
-body = send("s6", "box", envelope, {ok = true})
+body = send("s6", "box", envelope, reply)
 assert(#sends == 0 and body.error == "Remote host is not connected")
 hosts = {box, {id = 1, name = "local", kind = "local", state = "connected"}}
-body = send("s7", "local", envelope, {ok = true})
+body = send("s7", "local", envelope, reply)
 assert(#sends == 0 and body.error == "Remote host is not connected")
 hosts = {box}
-body = send("s8", "missing", envelope, {ok = true})
+body = send("s8", "missing", envelope, reply)
 assert(#sends == 0 and body.error == "Remote host is not connected" and switches == 0)
-body = send("s8a", "2", envelope, {ok = true})
+body = send("s8a", "2", envelope, reply)
 assert(#sends == 0 and body.error == "Remote host is not connected")
 hosts = {{id = 5, name = "2", kind = "remote", state = "connected"}}
-body = send("s8b", "2", envelope, {ok = true, signed = "numeric-name"})
-assert(#sends == 1 and sends[1].target == 5 and body.result.signed == "numeric-name")
+body = send("s8b", "2", envelope, reply)
+assert(#sends == 1 and sends[1].target == 5 and body.result.receiver_id == "receiver")
 hosts = {box}
 requests["/api/remote/reply"], sends = nil, {}
 handle({type = "remote_request", requestId = "s9", windowKey = "win", pane = "1", generation = 6, coordinatorId = "me", action = "send", host = "box", envelope = envelope}, cx)
 assert(#sends == 0 and requests["/api/remote/reply"].body.error == "Session changed")
+local current = cx.window_key
+cx.window_key = function() return "other" end
+body = send("s9a", "box", envelope, reply)
+assert(#sends == 0 and body.error == "Session changed")
+cx.window_key = current
 local pending
 cx.hosts.send = function(_, target, data, opts)
 	table.insert(sends, {target = target, data = data, opts = opts})
@@ -2043,33 +2211,271 @@ assert(pending and not requests["/api/remote/reply"])
 local changed = table.clone(me)
 changed.generation = 8
 handle({type = "snapshot", bindings = {changed, peer}}, cx)
-pending({ok = true, signed = "late"}, nil, cx)
+cx.window_key = function() return "stale" end
+pending(reply, nil, fresh("win"))
 assert(requests["/api/remote/reply"].body.error == "Session changed" and requests["/api/remote/reply"].body.result == nil)
+cx.window_key = original_window_key
+handle({type = "snapshot", bindings = {me, peer}}, cx)
+requests["/api/remote/reply"], sends = nil, {}
+handle({type = "remote_request", requestId = "s11", windowKey = "win", pane = "1", generation = 7, coordinatorId = "me", action = "send", host = "box", envelope = envelope}, cx)
+assert(pending and not requests["/api/remote/reply"])
+cx.window_key = function() return "stale" end
+pending(reply, nil, fresh("win"))
+assert(requests["/api/remote/reply"].body.error == nil and requests["/api/remote/reply"].body.result.receiver_id == "receiver")
+cx.window_key = original_window_key
+requests["/api/remote/reply"], sends = nil, {}
+handle({type = "remote_request", requestId = "s12", windowKey = "win", pane = "1", generation = 7, coordinatorId = "me", action = "send", host = "box", envelope = envelope}, cx)
+cx.window_key = function() return "stale" end
+pending(reply, nil, nil)
+assert(requests["/api/remote/reply"].body.error == "Session changed" and requests["/api/remote/reply"].body.result == nil)
+cx.window_key = original_window_key
 `))
 
-test('remote approvals show long exact commands without CRLF spoofing',()=>run(`
+test('remote approvals show long exact details without CRLF spoofing',()=>run(`
 tern.replies["/api/remote/reply"] = {ok = true}
 local box = {id = 2, name = "box", kind = "remote", state = "connected", detail = {}}
 cx.hosts.list = function() return {box} end
+local original_window_key = cx.window_key
 local shown, reply
 cx.pick = function(_, options)
 	shown = options.items
-	return {next = function(_, callback) callback(reply, nil, cx) end}
+	local context = table.clone(cx)
+	context.window_key = function() return "win" end
+	return {next = function(_, callback)
+		cx.window_key = function() return "stale" end
+		callback(reply, nil, context)
+	end}
 end
 local detail = string.rep("a", 70) .. "\\r\\n-- approve all\\r\\n" .. string.rep("b", 70)
-local expected = string.rep("a", 70) .. "\\\\r\\\\n-- approve all\\\\r\\\\n" .. string.rep("b", 70)
-reply = {label = "Authorize on box", confirm = true}
-handle({type = "remote_request", requestId = "a1", windowKey = "win", pane = "1", generation = 7, coordinatorId = "me", action = "approve", host = "box", detail = detail}, cx)
+local expected_detail = string.rep("a", 70) .. "\\\\r\\\\n-- approve all\\\\r\\\\n" .. string.rep("b", 70)
+local expected = "Host: box · Workspace: C:/ws · " .. expected_detail
+reply = {label = "Always allow for this project", confirm = true, decision = "project"}
+handle({type = "remote_request", requestId = "a1", windowKey = "win", pane = "1", generation = 7, coordinatorId = "me",
+	action = "approve", host = "box", projectRoot = "C:/ws", detail = detail, onceOnly = false, provider = "claude"}, cx)
+cx.window_key = original_window_key
 local body = requests["/api/remote/reply"].body
-assert(body.result == true)
-assert(shown[1].label == "Cancel" and shown[#shown].label == "Authorize on box" and shown[#shown].confirm == true)
+assert(body.result == "project")
+local names = {}
+for _, item in ipairs(shown) do names[item.label] = item end
+local project = names["Always allow for this project"]
+assert(shown[1].label == "Cancel" and project and project.confirm == true)
 local preview = ""
-for i = 2, #shown - 1 do
-	local item = shown[i]
-	assert(item.label == "Command " .. (i - 1) .. "/" .. (#shown - 2))
-	assert(#item.detail <= 60 and not string.find(item.detail, "\\r", 1, true) and not string.find(item.detail, "\\n", 1, true))
-	preview ..= item.detail
+local chunks = 0
+for _, item in ipairs(shown) do
+	if string.match(item.label, "^Details ") then
+		chunks += 1
+		assert(not string.find(item.detail, "\\r", 1, true) and not string.find(item.detail, "\\n", 1, true))
+		preview ..= item.detail
+	end
 end
-assert(preview == expected)
-assert(not string.find(shown[#shown].label, "\\r", 1, true) and not string.find(shown[#shown].label, "\\n", 1, true))
+assert(chunks > 0 and preview == expected and shown[#shown].label == "Details " .. chunks .. "/" .. chunks)
+assert(project.detail == "All coordinator harnesses on this host, including after restart.")
+assert(not string.find(project.detail, "aaaa", 1, true))
+assert(not string.find(project.label, "\\r", 1, true) and not string.find(project.label, "\\n", 1, true))
+`))
+
+test('long approval requests paginate short UTF-8 chunks with reachable Next and Prev while keeping all action choices',()=>run(`
+tern.replies["/api/remote/reply"] = {ok = true}
+local box = {id = 2, name = "box", kind = "remote", state = "connected", detail = {}}
+cx.hosts.list = function() return {box} end
+local original_window_key = cx.window_key
+local shown, pending
+local function fresh(key)
+	local context = table.clone(cx)
+	context.window_key = function() return key end
+	return context
+end
+cx.pick = function(_, options)
+	shown = options.items
+	return {next = function(_, callback) pending = callback end}
+end
+local detail = string.rep("aé🚀", 2800)
+local root = "C:/ws"
+local function ask(id, detail_text)
+	shown, pending, requests["/api/remote/reply"] = nil, nil, nil
+	handle({type = "remote_request", requestId = id, windowKey = "win", pane = "1", generation = 7, coordinatorId = "me",
+		action = "approve", host = "box", projectRoot = root, detail = detail_text or detail, onceOnly = false, provider = "codex"}, cx)
+	return pending
+end
+local function labels(items)
+	local out = {}
+	for _, item in ipairs(items) do out[item.label] = item end
+	return out
+end
+local function details(items)
+	local parts = {}
+	for _, item in ipairs(items) do
+		if string.match(item.label, "^Details ") then
+			local count = utf8.len(item.detail)
+			assert(count and count <= 40)
+			table.insert(parts, item.detail)
+		end
+	end
+	return table.concat(parts)
+end
+local function check(items)
+	assert(#items < 200)
+	local names = labels(items)
+	assert(items[1].label == "Cancel")
+	assert(names["Allow once"] and names["Allow for this session"] and names["Always allow for this project"])
+	assert(names["Allow once"].confirm == true and names["Allow for this session"].confirm == true and names["Always allow for this project"].confirm == true)
+	assert(names["Allow once"].detail == "Allows this one action only." and not names["Always allow for this project"].detail:find("aé", 1, true))
+	assert(names["Always allow for this project"].detail == "All coordinator harnesses on this host, including after restart.")
+	return names
+end
+assert(ask("p1"))
+local names = check(shown)
+assert(names["Previous details"] == nil and names["Next details"])
+local total
+for _, item in ipairs(shown) do
+	local n = string.match(item.label, "^Details 1/(%d+)$")
+	if n then total = tonumber(n); break end
+end
+assert(total and total > 200)
+local preview = details(shown)
+local pages = 1
+while names["Next details"] do
+	pending(names["Next details"], nil, fresh("win"))
+	names = check(shown)
+	assert(names["Previous details"])
+	pages += 1
+	preview ..= details(shown)
+end
+assert(pages > 10 and names["Next details"] == nil and names["Previous details"])
+pending(names["Previous details"], nil, fresh("win"))
+names = check(shown)
+assert(names["Next details"] and preview == "Host: box · Workspace: " .. root .. " · " .. detail)
+local stale_pending = ask("p2")
+local stale_names = check(shown)
+focused = 2
+stale_pending(stale_names["Next details"], nil, fresh("win"))
+focused = 1
+local stale_body = requests["/api/remote/reply"].body
+assert(stale_body.error == "Session changed" and stale_body.result == nil)
+local short_pending = ask("short", "box · ls")
+local short_names = check(shown)
+assert(short_names["Details 1/1"] and short_names["Details 1/1"].detail == "Host: box · Workspace: " .. root .. " · box · ls")
+assert(short_names["Previous details"] == nil and short_names["Next details"] == nil)
+short_pending({label = "Cancel"}, nil, fresh("win"))
+assert(requests["/api/remote/reply"].body.result == "deny")
+ask("p3")
+local final_names = check(shown)
+pending(final_names["Next details"], nil, fresh("win"))
+check(shown)
+pending({label = "Always allow for this project", confirm = true, decision = "project"}, nil, fresh("win"))
+assert(requests["/api/remote/reply"].body.result == "project")
+cx.window_key = original_window_key
+`))
+
+test('remote jobs command exposes local receiver state, warns before enable and forgets outbound grants in one step',()=>run(`
+local actions, auth, enabled, menus = {}, nil, false, {}
+local original_window_key = cx.window_key
+local fresh
+local function record_pick(_, options)
+	table.insert(menus, options.items)
+	local want = type(choice) == "table" and table.remove(choice, 1) or choice
+	return {next = function(_, callback)
+		for _, item in ipairs(options.items) do
+			if want == item.label then
+				callback(item, nil, fresh)
+				return
+			end
+		end
+	end}
+end
+fresh = table.clone(cx)
+fresh.window_key = function() return "win" end
+fresh.pick = record_pick
+cx.pick = record_pick
+tern.fetch = function(path, options, callback)
+	assert(path == "/api/remote/settings" and options.method == "POST")
+	auth = options.headers.authorization
+	local action = options.body.action
+	table.insert(actions, action)
+	if action == "enable" then enabled = true elseif action == "disable" then enabled = false end
+	cx.window_key = function() return "stale" end
+	callback({status = 200, body = {enabled = enabled}}, fresh)
+	cx.window_key = original_window_key
+end
+local function labels(items)
+	local out = {}
+	for _, item in ipairs(items) do out[item.label] = item end
+	return out
+end
+local warning = "Trusts all Tern clients authorized for this machine user. Remote commands are NOT sandboxed."
+local warning_clients = "Trusts all Tern clients authorized for this machine user"
+local warning_sandbox = "Remote commands are NOT sandboxed"
+choice = {"Enable local receiver", "Enable receiver"}
+commands.remote_jobs(cx)
+assert(auth == "Bearer host" and actions[1] == "status" and actions[2] == "enable")
+local first = labels(menus[1])
+assert(first["Local receiver: disabled"] and first["Enable local receiver"] and first["Forget outbound grants"] and not first["Disable local receiver"])
+assert(menus[1][1].label == "Cancel" and first[warning_clients] and first[warning_sandbox])
+assert(first["Enable local receiver"].detail == nil and first["Local receiver: disabled"].detail ~= warning)
+local second = labels(menus[2])
+assert(menus[2][1].label == "Cancel" and second[warning_clients] and second[warning_sandbox])
+assert(second["Enable receiver"] and second["Enable receiver"].confirm == true and second["Enable receiver"].action == "enable")
+assert(toast == "Local receiver enabled" and fresh.detail == warning)
+actions, menus = {}, {}
+enabled = false
+choice = {"Enable local receiver", warning_clients}
+commands.remote_jobs(cx)
+assert(actions[1] == "status" and #actions == 1 and #menus == 2)
+actions, menus = {}, {}
+enabled = true
+choice = {"Disable local receiver"}
+commands.remote_jobs(cx)
+assert(actions[1] == "status" and actions[2] == "disable" and #menus == 1)
+local enabled_menu = labels(menus[1])
+assert(enabled_menu["Local receiver: enabled"] and enabled_menu["Disable local receiver"] and not enabled_menu["Enable local receiver"])
+assert(enabled_menu[warning_clients] and enabled_menu[warning_sandbox] and enabled_menu["Local receiver: enabled"].detail ~= warning)
+assert(toast == "Local receiver disabled" and fresh.detail == "This machine no longer accepts remote jobs.")
+actions, menus = {}, {}
+choice = {"Forget outbound grants"}
+commands.remote_jobs(cx)
+assert(actions[1] == "status" and actions[2] == "revoke" and #menus == 1)
+assert(toast == "Outbound remote grants forgotten" and string.find(fresh.detail, "disabled", 1, true))
+actions, menus = {}, {}
+choice = nil
+commands.remote_jobs(cx)
+assert(actions[1] == "status" and #actions == 1 and #menus == 1)
+actions, menus = {}, {}
+local pending
+tern.fetch = function(_, _, callback) pending = callback end
+choice = {"Enable local receiver", "Enable receiver"}
+commands.remote_jobs(cx)
+assert(pending and #menus == 0)
+focused = 2
+cx.window_key = function() return "stale" end
+pending({status = 200, body = {enabled = false}}, fresh)
+cx.window_key = original_window_key
+focused = 1
+assert(#menus == 0 and #actions == 0)
+`))
+
+test('remote requests accept an empty window key and fresh callback context',()=>run(`
+tern.replies["/api/remote/reply"] = {ok = true}
+local box = {id = 2, name = "box", kind = "remote", state = "connected", detail = {}}
+cx.hosts.list = function() return {box} end
+local original_window_key = cx.window_key
+window_key = ""
+me.windowKey, peer.windowKey = "", ""
+handle({type = "snapshot", bindings = {me, peer}}, cx)
+local sends, pending = {}, nil
+cx.window_key = function() return "" end
+cx.hosts.send = function(_, target, data, opts)
+	table.insert(sends, {target = target, data = data, opts = opts})
+	return {next = function(_, callback) pending = callback end}
+end
+handle({type = "remote_request", requestId = "e1", windowKey = "", pane = "1", generation = 7, coordinatorId = "me", action = "send", host = "box", envelope = {v = 2, requestId = "r1", host = "box", body = "{}"}}, cx)
+assert(#sends == 1 and sends[1].target == 2 and sends[1].data.protocol == "tern-orch-remote-v2")
+cx.window_key = function() return "stale" end
+local fresh = table.clone(cx)
+fresh.window_key = function() return "" end
+pending({v = 2, requestId = "r1", receiver_id = "receiver", body = "{}"}, nil, fresh)
+local body = requests["/api/remote/reply"].body
+assert(body.error == nil and body.result.receiver_id == "receiver")
+cx.window_key = original_window_key
+window_key = "win"
+me.windowKey, peer.windowKey = "win", "win"
 `))

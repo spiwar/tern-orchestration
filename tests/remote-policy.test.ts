@@ -1,10 +1,10 @@
 import {afterEach,expect,test} from 'bun:test'
 import {Database} from 'bun:sqlite'
-import {randomBytes} from 'node:crypto'
-import {mkdirSync,mkdtempSync,realpathSync,rmSync,symlinkSync,writeFileSync} from 'node:fs'
+import {existsSync,mkdirSync,mkdtempSync,realpathSync,rmSync,symlinkSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join,sep} from 'node:path'
-import {allowed,config,peerFor,RemoteAuth,safePath,type Peer,type Payload} from '../src/remote-policy'
+import {argvArg,RemotePolicy,safePath,toolchainsArg,validHost,type Peer} from '../src/remote-policy'
+import type {CoordinatorBinding} from '../src/types'
 
 const dirs:string[]=[],dbs:Database[]=[]
 afterEach(()=>{
@@ -18,100 +18,36 @@ function makeDir(){
  dirs.push(dir)
  return dir
 }
+function makeDb(path=':memory:'){
+ const db=new Database(path)
+ dbs.push(db)
+ return db
+}
 function makePeer(overrides:Partial<Peer>={}):Peer{
- return {name:'beta',key:randomBytes(32).toString('hex'),mode:'ask',roots:[],operations:['exec','cancel','upload','download','info'],commands:[],...overrides}
+ return {name:'beta',roots:[],...overrides}
 }
-function writeConfig(dir:string,value:unknown){
- writeFileSync(join(dir,'remote.json'),JSON.stringify(value))
+function makeBinding(cwd:string,overrides:Partial<CoordinatorBinding>={}):CoordinatorBinding{
+ return {id:'coord',provider:'codex',pane:'pane',windowKey:'',connection:'conn',generation:1,readOnly:false,cwd,...overrides}
 }
-function setupAuth(){
- const dirA=makeDir(),dirB=makeDir(),dirC=makeDir()
- const keyAB=randomBytes(32).toString('hex'),keyAC=randomBytes(32).toString('hex')
- const peer=(name:string,key:string)=>({name,key,mode:'ask' as const,roots:[],operations:['exec','cancel','upload','download','info'],commands:[]})
- writeConfig(dirA,{name:'A',peers:[peer('B',keyAB)]})
- writeConfig(dirB,{name:'B',peers:[peer('A',keyAB)]})
- writeConfig(dirC,{name:'C',peers:[peer('A',keyAC)]})
- const dbA=new Database(':memory:'),dbB=new Database(':memory:'),dbC=new Database(':memory:')
- dbs.push(dbA,dbB,dbC)
- return {dirA,keyAB,keyAC,authA:new RemoteAuth(dirA,dbA),authB:new RemoteAuth(dirB,dbB),authC:new RemoteAuth(dirC,dbC)}
+function linkDir(target:string,path:string){
+ let linked=false
+ try{symlinkSync(target,path,process.platform==='win32'?'junction':'dir');linked=true}catch{}
+ return linked
 }
 
-test('config reads, validates and reloads remote peers',()=>{
- const dir=makeDir()
- expect(config(dir)).toEqual({name:'',peers:[]})
- expect(()=>peerFor(dir,'beta')).toThrow()
- const key='ab'.repeat(32)
- const basePeer:Peer={name:'beta',key,mode:'ask',roots:[dir],operations:['exec'],commands:[['git','status']]}
- writeConfig(dir,{name:'alpha',peers:[basePeer]})
- expect(config(dir)).toEqual({name:'alpha',peers:[basePeer]})
- expect(peerFor(dir,'beta')).toEqual(basePeer)
- writeConfig(dir,{name:'alpha',peers:[{...basePeer,mode:'trusted',key:'cd'.repeat(32)}]})
- expect(peerFor(dir,'beta').mode).toBe('trusted')
- expect(peerFor(dir,'beta').key).toBe('cd'.repeat(32))
- expect(()=>peerFor(dir,'missing')).toThrow()
- writeFileSync(join(dir,'remote.json'),'{')
- expect(()=>config(dir)).toThrow()
- const invalid:unknown[]=[
-  {name:'alpha',peers:[basePeer,{...basePeer}]},
-  {name:'alpha',peers:[{...basePeer,name:'alpha'}]},
-  {name:'alpha',peers:[{...basePeer,name:' gamma'}]},
-  {name:'alpha',peers:[{...basePeer,key:'a'.repeat(63)}]},
-  {name:'alpha',peers:[{...basePeer,key:'z'.repeat(64)}]},
-  {name:'alpha',peers:[basePeer,{...basePeer,name:'gamma',key:key.toUpperCase()}]},
-  {name:'alpha',peers:[{...basePeer,mode:'auto'}]},
-  {name:'alpha',peers:[{...basePeer,roots:['relative/root']}]},
-  {name:'alpha',peers:[{...basePeer,operations:['exec','shell']}]},
-  {name:'alpha',peers:[{...basePeer,operations:['toString']}]},
-  {name:'alpha',peers:[{...basePeer,operations:['__proto__']}]},
-  {name:'alpha',peers:[{...basePeer,commands:[[]]}]},
-  {name:'alpha',peers:[{...basePeer,commands:[['']]}]},
-  {name:'alpha',peers:[{...basePeer,commands:[['git',3]]}]},
-  {name:'alpha',peers:[{...basePeer,commands:'git status'}]},
-  {name:'',peers:[]},
-  {name:'alpha',peers:'none'},
-  {peers:[]},
-  [],
- ]
- for(const value of invalid){
-  writeConfig(dir,value)
-  expect(()=>config(dir)).toThrow()
- }
- if(process.platform==='win32'){
-  for(const root of ['\\\\server\\share','\\\\?\\C:\\tmp','\\\\.\\pipe\\x','C:relative','\\tmp','/tmp']){
-   writeConfig(dir,{name:'alpha',peers:[{...basePeer,roots:[root]}]})
-   expect(()=>config(dir)).toThrow()
-  }
- }
-})
-
-test('allowed enforces scopes, ask approvals and trusted exact argv allowlists',()=>{
- const ask=makePeer()
- expect(()=>allowed(ask,'exec',true,['git','status'])).not.toThrow()
- for(const op of ['exec','cancel','upload','download'])expect(()=>allowed(ask,op,false,op==='exec'?['git','status']:undefined)).toThrow()
- expect(()=>allowed(ask,'exec',true,undefined)).toThrow()
- expect(()=>allowed(ask,'exec',true,[])).toThrow()
- expect(()=>allowed(ask,'status',false)).not.toThrow()
- expect(()=>allowed(ask,'output',false)).not.toThrow()
- expect(()=>allowed(ask,'info',false)).not.toThrow()
- expect(()=>allowed(ask,'hello',false)).not.toThrow()
- expect(()=>allowed(ask,'cancel',true)).not.toThrow()
- expect(()=>allowed(ask,'upload',true)).not.toThrow()
- expect(()=>allowed(ask,'download',true)).not.toThrow()
- for(const op of ['unknown','toString','__proto__'])expect(()=>allowed(ask,op,true)).toThrow()
- const scoped=makePeer({operations:['exec']})
- expect(()=>allowed(scoped,'cancel',true)).toThrow()
- expect(()=>allowed(scoped,'info',false)).toThrow()
- const trusted=makePeer({mode:'trusted',operations:['exec','cancel','info'],commands:[['git','status','--short'],['echo','']]})
- expect(()=>allowed(trusted,'exec',false,['git','status','--short'])).not.toThrow()
- expect(()=>allowed(trusted,'exec',true,['echo',''])).not.toThrow()
- expect(()=>allowed(trusted,'cancel',false)).not.toThrow()
- expect(()=>allowed(trusted,'status',false)).not.toThrow()
- for(const argv of [['git','status'],['git','status','--short','x'],['git','status','--SHORT'],['git','*'],['git status','--short'],['git',' status','--short'],[]])expect(()=>allowed(trusted,'exec',true,argv)).toThrow()
- expect(()=>allowed(trusted,'exec',true,undefined)).toThrow()
- expect(()=>allowed(trusted,'exec',true,['git','log'])).toThrow()
- expect(()=>allowed(trusted,'info',false)).not.toThrow()
- expect(()=>allowed({...trusted,operations:['exec']},'info',false)).toThrow()
- expect(()=>allowed({...trusted,commands:[]},'exec',false,['git','status'])).toThrow()
+test('validation helpers enforce argv, toolchains and host rules',()=>{
+ expect(argvArg(['echo','hi'])).toEqual(['echo','hi'])
+ const long=Array(5000).fill('x')
+ expect(argvArg(long)).toHaveLength(5000)
+ expect(argvArg(['echo','a'.repeat(40000)])[1]).toHaveLength(40000)
+ for(const bad of [[],[''],[1],['echo','a\0b'],'echo hi',null,undefined])expect(()=>argvArg(bad)).toThrow()
+ expect(toolchainsArg(undefined)).toBeUndefined()
+ expect(toolchainsArg([])).toEqual([])
+ expect(toolchainsArg(['git','bun','git','node20','a'.repeat(1000)])).toEqual(['git','bun','node20','a'.repeat(1000)])
+ for(const bad of [null,'git',[1],['' ],['a b'],['-x'],['a/b'],['a\0b']])expect(()=>toolchainsArg(bad)).toThrow()
+ expect(validHost('host-a')).toBe('host-a')
+ expect(validHost('build.local')).toBe('build.local')
+ for(const bad of ['',' host-a','host-a ','local','LOCAL','@current','@Current','host\0a','host\na',null,undefined,42])expect(()=>validHost(bad)).toThrow()
 })
 
 test('safePath canonicalizes existing and new paths inside roots only',()=>{
@@ -143,9 +79,7 @@ test('safePath rejects symlink and broken-symlink escapes',()=>{
  mkdirSync(outside)
  writeFileSync(join(outside,'secret.txt'),'secret')
  const peer=makePeer({roots:[root]})
- let linked=false
- try{symlinkSync(outside,join(root,'escape'),process.platform==='win32'?'junction':'dir');linked=true}catch{}
- if(linked){
+ if(linkDir(outside,join(root,'escape'))){
   expect(()=>safePath(peer,join(root,'escape'))).toThrow()
   expect(()=>safePath(peer,join(root,'escape','new.txt'),true)).toThrow()
  }
@@ -154,104 +88,194 @@ test('safePath rejects symlink and broken-symlink escapes',()=>{
  if(broken)expect(()=>safePath(peer,join(root,'broken-link'),true)).toThrow()
 })
 
-test('RemoteAuth seals, opens, rejects tampering, wrong targets and replay',()=>{
- const {dirA,authA,authB,authC,keyAB,keyAC}=setupAuth()
- const payload:Payload={owner:'coord1',op:'exec',args:{argv:['echo','hi'],cwd:dirA},approved:true}
- const envelope=authA.seal('B',payload)
- expect(typeof envelope.body).toBe('string')
- expect(JSON.parse(envelope.body)).toEqual(payload)
- expect(JSON.stringify(envelope)).not.toContain(keyAB)
- expect(JSON.stringify(envelope)).not.toContain(keyAC)
- expect(()=>authA.open(envelope)).toThrow()
- expect(()=>authC.open(envelope)).toThrow()
- expect(()=>authC.open({...envelope,to:'C'})).toThrow()
- for(const tamper of [
-  {body:JSON.stringify({...payload,approved:false})},
-  {sig:'0'.repeat(64)},
-  {from:'C'},
-  {to:'C'},
-  {nonce:'0'.repeat(32)},
-  {ts:envelope.ts+1},
-  {v:2},
- ])expect(()=>authB.open({...envelope,...tamper})).toThrow()
- const opened=authB.open(envelope)
- expect(opened.peer.name).toBe('A')
- expect(opened.payload).toEqual(payload)
- expect(()=>authB.open(envelope)).toThrow()
- const realNow=Date.now
- try{
-  Date.now=()=>realNow()-120_000
-  const stale=authA.seal('B',payload)
-  Date.now=realNow
-  expect(()=>authB.open(stale)).toThrow()
- }finally{Date.now=realNow}
- for(const bad of [null,{}, {...envelope,body:null}, {...envelope,nonce:'x'}])expect(()=>authB.open(bad)).toThrow()
- const invalidPayloads:unknown[]=[
-  {...payload,owner:''},
-  {...payload,op:''},
-  {...payload,approved:'yes'},
-  {owner:'x',op:'exec',approved:true},
-  null,
- ]
- for(const bad of invalidPayloads)expect(()=>authA.seal('B',bad as Payload)).toThrow()
- expect(()=>authA.seal('C',payload)).toThrow()
+test('policy defaults off and rotates receiver id only on disable',()=>{
+ const dir=makeDir(),db=makeDb()
+ const policy=new RemotePolicy(dir,db)
+ const initial=policy.settings()
+ expect(initial.enabled).toBe(false)
+ expect(initial.receiver_id).toMatch(/^[0-9a-f]{32}$/)
+ expect(policy.settings()).toEqual(initial)
+ policy.enable(true)
+ expect(policy.settings()).toEqual({enabled:true,receiver_id:initial.receiver_id})
+ policy.enable(false)
+ const disabled=policy.settings()
+ expect(disabled.enabled).toBe(false)
+ expect(disabled.receiver_id).not.toBe(initial.receiver_id)
+ expect(disabled.receiver_id).toMatch(/^[0-9a-f]{32}$/)
+ policy.enable(true)
+ const enabled=policy.settings()
+ policy.revoke()
+ expect(policy.settings()).toEqual(enabled)
+ expect(new RemotePolicy(dir,db).settings()).toEqual(enabled)
 })
 
-test('ask peers require signed confirmed approval',()=>{
- const {authA,authB}=setupAuth()
- const approved={owner:'coord',op:'exec',args:{argv:['git','status']},approved:true}
- const opened=authB.open(authA.seal('B',approved))
- expect(()=>allowed(opened.peer,'exec',opened.payload.approved,opened.payload.args.argv)).not.toThrow()
- const denied={...approved,approved:false}
- const second=authB.open(authA.seal('B',denied))
- expect(()=>allowed(second.peer,'exec',second.payload.approved,second.payload.args.argv)).toThrow()
+test('project canonicalizes existing roots, persists ids and separates worktrees',()=>{
+ const dir=makeDir(),rootA=join(dir,'worktree-a'),rootB=join(dir,'worktree-b')
+ mkdirSync(rootA)
+ mkdirSync(join(rootA,'sub'))
+ mkdirSync(rootB)
+ writeFileSync(join(dir,'file.txt'),'x')
+ const dbPath=join(dir,'policy.sqlite')
+ let db=makeDb(dbPath)
+ const policy=new RemotePolicy(dir,db)
+ const bindingA=makeBinding(rootA)
+ const first=policy.project(bindingA)
+ expect(first.root).toBe(realpathSync(rootA))
+ expect(first.id).toMatch(/^[0-9a-f]{32}$/)
+ expect(policy.project(makeBinding(rootA,{id:'other',connection:'other'}))).toEqual(first)
+ expect(policy.project(makeBinding(join(rootA,'sub','..')))).toEqual(first)
+ if(process.platform==='win32')expect(policy.project(makeBinding(rootA.toUpperCase())).id).toBe(first.id)
+ expect(policy.project(makeBinding(rootB)).id).not.toBe(first.id)
+ for(const bad of ['relative/path',join(dir,'missing'),join(dir,'file.txt'),'']){
+  expect(()=>policy.project(makeBinding(bad))).toThrow()
+ }
+ expect(()=>policy.project({...bindingA,cwd:undefined})).toThrow()
+ db.close()
+ dbs.splice(dbs.indexOf(db),1)
+ db=makeDb(dbPath)
+ expect(new RemotePolicy(dir,db).project(bindingA)).toEqual(first)
 })
 
-test('RemoteAuth replies and verifies signed responses bound to the request',()=>{
- const {authA,authB,authC}=setupAuth()
- const payload:Payload={owner:'coord',op:'status',args:{job_id:'rj_x'},approved:false}
- const request=authA.seal('B',payload)
- authB.open(request)
- const value={job_id:'rj_x',state:'done',exitCode:0}
- const response=authB.reply(request,value)
- expect(response.re).toBe(request.nonce)
- expect(JSON.parse(response.body)).toEqual(value)
- expect(authA.verify(request,response)).toEqual(value)
- expect(()=>authA.verify(request,response)).toThrow()
- const request2=authA.seal('B',{...payload,args:{job_id:'rj_y'}})
- authB.open(request2)
- const response2=authB.reply(request2,{ok:true})
- expect(()=>authA.verify(request2,{...response2,body:'{"ok":false}'})).toThrow()
- expect(()=>authC.verify(request2,response2)).toThrow()
- expect(()=>authB.verify(request2,response2)).toThrow()
- const request3=authA.seal('B',{...payload,args:{job_id:'rj_z'}})
- authB.open(request3)
- expect(()=>authA.verify(request3,response2)).toThrow()
- expect(()=>authA.reply(request3,{ok:true})).toThrow()
- expect(()=>authB.reply({...request3,body:'{}'},{ok:true})).toThrow()
- expect(authA.verify(request3,authB.reply(request3,{ok:true}))).toEqual({ok:true})
- const realNow=Date.now
- let slow
- try{Date.now=()=>realNow()-120_000;slow=authA.seal('B',{...payload,args:{job_id:'rj_slow'}})}finally{Date.now=realNow}
- expect(authA.verify(slow,authB.reply(slow,{slow:true}))).toEqual({slow:true})
+test('workspace computes, creates only when enabled, and rejects symlink escapes',()=>{
+ const dir=realpathSync(makeDir()),project='a'.repeat(32),target=join(dir,'workspaces',project)
+ const policy=new RemotePolicy(dir,makeDb())
+ expect(policy.workspace(project,false)).toBe(target)
+ expect(existsSync(target)).toBe(false)
+ expect(()=>policy.workspace(project,true)).toThrow()
+ expect(existsSync(target)).toBe(false)
+ policy.enable(true)
+ expect(policy.workspace(project,false)).toBe(target)
+ expect(policy.workspace(project,true)).toBe(target)
+ expect(existsSync(target)).toBe(true)
+ expect(policy.workspace(project,false)).toBe(target)
+ for(const bad of ['A'.repeat(32),'g'.repeat(32),'a'.repeat(31),'a'.repeat(33),'../'+'a'.repeat(29),''])expect(()=>policy.workspace(bad,false)).toThrow()
+
+ const outside=realpathSync(makeDir())
+ const parentDir=makeDir()
+ if(linkDir(outside,join(parentDir,'workspaces'))){
+  const linked=new RemotePolicy(parentDir,makeDb())
+  linked.enable(true)
+  expect(()=>linked.workspace(project,false)).toThrow()
+  expect(()=>linked.workspace(project,true)).toThrow()
+  expect(existsSync(join(outside,project))).toBe(false)
+ }
+ const targetDir=makeDir()
+ mkdirSync(join(targetDir,'workspaces'))
+ if(linkDir(outside,join(targetDir,'workspaces',project))){
+  const linkedTarget=new RemotePolicy(targetDir,makeDb())
+  linkedTarget.enable(true)
+  expect(()=>linkedTarget.workspace(project,false)).toThrow()
+  expect(()=>linkedTarget.workspace(project,true)).toThrow()
+ }
+ const fileDir=makeDir()
+ writeFileSync(join(fileDir,'workspaces'),'not a directory')
+ const blocked=new RemotePolicy(fileDir,makeDb())
+ blocked.enable(true)
+ expect(()=>blocked.workspace(project,false)).toThrow()
+ expect(()=>blocked.workspace(project,true)).toThrow()
 })
 
-test('RemoteAuth rereads config keys and disables missing config',()=>{
- const dirA=makeDir(),dirB=makeDir()
- const key1=randomBytes(32).toString('hex'),key2=randomBytes(32).toString('hex')
- const peer=(name:string,key:string)=>({name,key,mode:'ask' as const,roots:[],operations:['exec'],commands:[]})
- writeConfig(dirA,{name:'A',peers:[peer('B',key1)]})
- writeConfig(dirB,{name:'B',peers:[peer('A',key1)]})
- const dbA=new Database(':memory:'),dbB=new Database(':memory:'),dbEmpty=new Database(':memory:')
- dbs.push(dbA,dbB,dbEmpty)
- const authA=new RemoteAuth(dirA,dbA),authB=new RemoteAuth(dirB,dbB),authEmpty=new RemoteAuth(makeDir(),dbEmpty)
- const payload:Payload={owner:'o',op:'exec',args:{},approved:false}
- const old=authA.seal('B',payload)
- writeConfig(dirB,{name:'B',peers:[peer('A',key2)]})
- expect(()=>authB.open(old)).toThrow()
- writeConfig(dirA,{name:'A',peers:[peer('B',key2)]})
- const fresh=authA.seal('B',payload)
- expect(authB.open(fresh).payload).toEqual(payload)
- expect(()=>authEmpty.seal('B',payload)).toThrow()
- expect(()=>authEmpty.open(old)).toThrow()
+test('grants enforce session scope, project persistence and identity',()=>{
+ const dir=makeDir(),root=realpathSync(makeDir()),otherRoot=realpathSync(makeDir())
+ const db=makeDb()
+ const policy=new RemotePolicy(dir,db)
+ policy.enable(true)
+ const binding=makeBinding(root)
+ const project=policy.project(binding)
+ const otherProject=policy.project(makeBinding(otherRoot))
+ const receiver='b'.repeat(32),host='host-a'
+ expect(policy.granted(binding,project.root,host,receiver)).toBe(false)
+ expect(()=>policy.grant(binding,project.root,host,receiver,'always' as never)).toThrow()
+ for(const decision of ['deny','once'] as const){
+  policy.grant(binding,project.root,host,receiver,decision)
+  expect(policy.granted(binding,project.root,host,receiver)).toBe(false)
+ }
+
+ policy.grant(binding,project.root,host,receiver,'session')
+ expect(policy.granted(binding,project.root,host,receiver)).toBe(true)
+ expect(policy.granted(binding,project.root,'host-b',receiver)).toBe(false)
+ expect(policy.granted(binding,project.root,host,'c'.repeat(32))).toBe(false)
+ expect(policy.granted(binding,otherProject.root,host,receiver)).toBe(false)
+ expect(policy.granted(makeBinding(root,{id:'other'}),project.root,host,receiver)).toBe(false)
+ expect(policy.granted(makeBinding(root,{connection:'other'}),project.root,host,receiver)).toBe(false)
+ expect(policy.granted(makeBinding(root,{generation:2}),project.root,host,receiver)).toBe(false)
+ expect(new RemotePolicy(dir,db).granted(binding,project.root,host,receiver)).toBe(false)
+
+ policy.grant(binding,project.root,host,receiver,'project')
+ const sameProvider=makeBinding(root,{id:'other',connection:'other-conn',generation:9})
+ const otherHarness=makeBinding(root,{provider:'omp',id:'omp-coord',connection:'omp-conn',generation:4})
+ expect(policy.granted(binding,project.root,host,receiver)).toBe(true)
+ expect(policy.granted(sameProvider,project.root,host,receiver)).toBe(true)
+ expect(policy.granted(otherHarness,project.root,host,receiver)).toBe(true)
+ expect(policy.granted(makeBinding(root,{provider:''}),project.root,host,receiver)).toBe(false)
+ expect(policy.granted(otherHarness,project.root,'host-b',receiver)).toBe(false)
+ expect(policy.granted(otherHarness,project.root,host,'c'.repeat(32))).toBe(false)
+ expect(policy.granted(otherHarness,otherProject.root,host,receiver)).toBe(false)
+ expect(new RemotePolicy(dir,db).granted(sameProvider,project.root,host,receiver)).toBe(true)
+ expect(new RemotePolicy(dir,db).granted(otherHarness,project.root,host,receiver)).toBe(true)
+
+ const liveReceiver=policy.settings().receiver_id
+ policy.grant(binding,project.root,host,liveReceiver,'project')
+ expect(policy.granted(sameProvider,project.root,host,liveReceiver)).toBe(true)
+ expect(policy.granted(otherHarness,project.root,host,liveReceiver)).toBe(true)
+ policy.enable(false)
+ expect(policy.settings().receiver_id).not.toBe(liveReceiver)
+ expect(policy.granted(sameProvider,project.root,host,liveReceiver)).toBe(true)
+ expect(policy.granted(sameProvider,project.root,host,policy.settings().receiver_id)).toBe(false)
+ expect(policy.granted(binding,project.root,host,receiver)).toBe(true)
+
+ policy.enable(true)
+ const revokedReceiver=policy.settings().receiver_id
+ policy.grant(binding,project.root,host,revokedReceiver,'project')
+ expect(policy.granted(binding,project.root,host,revokedReceiver)).toBe(true)
+ policy.revoke()
+ expect(policy.settings().receiver_id).toBe(revokedReceiver)
+ expect(policy.granted(binding,project.root,host,revokedReceiver)).toBe(false)
+ expect(policy.granted(binding,project.root,host,liveReceiver)).toBe(false)
+ expect(policy.granted(binding,project.root,host,receiver)).toBe(false)
+})
+
+test('legacy provider grants are invalidated once while project identities and settings survive',()=>{
+ const dir=makeDir(),root=realpathSync(makeDir()),otherRoot=realpathSync(makeDir())
+ const dbPath=join(dir,'orch.sqlite'),db=makeDb(dbPath)
+ const projectId='a'.repeat(32),otherProjectId='d'.repeat(32)
+ const receiver='b'.repeat(32),host='host-a',liveReceiver='e'.repeat(32)
+ const rootKey=process.platform==='win32'?root.toLowerCase():root
+ const otherRootKey=process.platform==='win32'?otherRoot.toLowerCase():otherRoot
+ db.exec('CREATE TABLE remote_policy_settings (id INTEGER PRIMARY KEY CHECK (id = 1), enabled INTEGER NOT NULL, receiver_id TEXT NOT NULL)')
+ db.exec('CREATE TABLE remote_projects (root_key TEXT PRIMARY KEY, root TEXT NOT NULL, project TEXT NOT NULL UNIQUE)')
+ db.exec('CREATE TABLE remote_grants (project TEXT NOT NULL, provider TEXT NOT NULL, host TEXT NOT NULL, receiver_id TEXT NOT NULL, PRIMARY KEY (project, provider, host, receiver_id))')
+ db.query('INSERT INTO remote_policy_settings(id,enabled,receiver_id) VALUES(1,1,?)').run(liveReceiver)
+ db.query('INSERT INTO remote_projects(root_key,root,project) VALUES(?,?,?)').run(rootKey,root,projectId)
+ db.query('INSERT INTO remote_projects(root_key,root,project) VALUES(?,?,?)').run(otherRootKey,otherRoot,otherProjectId)
+ db.query('INSERT INTO remote_grants(project,provider,host,receiver_id) VALUES(?,?,?,?)').run(projectId,'codex',host,receiver)
+ db.query('INSERT INTO remote_grants(project,provider,host,receiver_id) VALUES(?,?,?,?)').run(projectId,'claude',host,receiver)
+ const policy=new RemotePolicy(dir,db)
+ const binding=makeBinding(root)
+ expect(policy.settings()).toEqual({enabled:true,receiver_id:liveReceiver})
+ expect(policy.project(binding)).toEqual({root,id:projectId})
+ expect(policy.project(makeBinding(otherRoot))).toEqual({root:otherRoot,id:otherProjectId})
+ expect(policy.granted(binding,root,host,receiver)).toBe(false)
+ expect(policy.granted(makeBinding(root,{provider:'claude'}),root,host,receiver)).toBe(false)
+ expect(policy.granted(binding,root,'host-b',receiver)).toBe(false)
+ expect(policy.granted(binding,root,host,'c'.repeat(32))).toBe(false)
+ expect(policy.granted(binding,otherRoot,host,receiver)).toBe(false)
+ const columns=db.query<{name:string},[]>('PRAGMA table_info(remote_grants)').all()
+ expect(columns.map(column=>column.name)).not.toContain('provider')
+ policy.grant(binding,root,host,receiver,'project')
+ expect(policy.granted(binding,root,host,receiver)).toBe(true)
+ expect(policy.granted(makeBinding(root,{provider:'claude'}),root,host,receiver)).toBe(true)
+ expect(policy.granted(binding,root,'host-b',receiver)).toBe(false)
+ expect(policy.granted(binding,root,host,'c'.repeat(32))).toBe(false)
+ expect(policy.granted(binding,otherRoot,host,receiver)).toBe(false)
+ dbs.splice(dbs.indexOf(db),1)
+ db.close()
+ const reopened=makeDb(dbPath)
+ const restarted=new RemotePolicy(dir,reopened)
+ expect(restarted.settings()).toEqual({enabled:true,receiver_id:liveReceiver})
+ expect(restarted.project(binding)).toEqual({root,id:projectId})
+ expect(restarted.granted(makeBinding(root,{provider:'omp'}),root,host,receiver)).toBe(true)
+ expect(restarted.granted(binding,root,'host-b',receiver)).toBe(false)
+ expect(restarted.granted(binding,root,host,'c'.repeat(32))).toBe(false)
+ expect(restarted.granted(binding,otherRoot,host,receiver)).toBe(false)
 })

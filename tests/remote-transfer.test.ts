@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {RemoteFiles} from '../src/remote-files'
 import type {Peer} from '../src/remote-policy'
-import {transferRemote} from '../src/remote-transfer'
+import {transferArgs,transferRemote} from '../src/remote-transfer'
 
 const temps:string[]=[]
 const files:RemoteFiles[]=[]
@@ -37,11 +37,11 @@ function setup(){
  const localRoot=join(base,'local'),remoteRoot=join(base,'remote')
  mkdirSync(localRoot)
  mkdirSync(remoteRoot)
- const localPeer:Peer={name:'box',key:'a'.repeat(64),mode:'trusted',roots:[localRoot],operations:['upload','download'],commands:[]}
- const remotePeer:Peer={name:'controller',key:'b'.repeat(64),mode:'trusted',roots:[remoteRoot],operations:['upload','download'],commands:[]}
+ const localPeer:Peer={name:'box',roots:[localRoot]}
+ const remotePeer:Peer={name:'box',roots:[remoteRoot]}
  const remote=new RemoteFiles(join(base,'remote-scratch'))
  files.push(remote)
- const call=(op:string,args:any)=>remote.handle(remotePeer,'owner-1',op,args,true)
+ const call=(op:string,args:any)=>remote.handle(remotePeer,'owner-1',op,args)
  return{base,localRoot,remoteRoot,localPeer,remotePeer,remote,remoteFiles:remote,call}
 }
 
@@ -62,7 +62,7 @@ test('round trips files in both directions across chunk boundaries',async()=>{
  writeFileSync(localSource,upload)
  const remoteDest=join(remoteRoot,'upload.bin')
  const uploadProgress:[number,number][]=[]
- const uploaded=await transferRemote(localPeer,'owner-1',{source:{host:'local',path:localSource},destination:{host:'box',path:remoteDest}},true,call,(bytes,total)=>uploadProgress.push([bytes,total]))
+ const uploaded=await transferRemote(localPeer,'owner-1',{source:{host:'local',path:localSource},destination:{host:'box',path:remoteDest}},call,(bytes,total)=>uploadProgress.push([bytes,total]))
  expect(uploaded).toMatchObject({host:'box',bytes:upload.length,sha256:sha256(upload),path:remoteDest,strategy:'file'})
  expect(uploaded.transfer_id).toMatch(/^[0-9a-f]{32}$/)
  expect(uploaded.revision).toBeUndefined()
@@ -75,7 +75,7 @@ test('round trips files in both directions across chunk boundaries',async()=>{
  writeFileSync(remoteSource,download)
  const localDest=join(localRoot,'download.bin')
  const downloadProgress:[number,number][]=[]
- const downloaded=await transferRemote(localPeer,'owner-1',{source:{host:'box',path:remoteSource},destination:{host:'local',path:localDest}},true,call,(bytes,total)=>downloadProgress.push([bytes,total]))
+ const downloaded=await transferRemote(localPeer,'owner-1',{source:{host:'box',path:remoteSource},destination:{host:'local',path:localDest}},call,(bytes,total)=>downloadProgress.push([bytes,total]))
  expect(downloaded).toMatchObject({host:'box',bytes:download.length,sha256:sha256(download),path:remoteSource,strategy:'file'})
  expect(readFileSync(localDest).equals(download)).toBe(true)
  expect(downloadProgress).toEqual([[65536,download.length],[download.length,download.length]])
@@ -90,21 +90,21 @@ test('requires explicit overwrite and never replaces directories',async()=>{
  writeFileSync(localSource,'first')
  writeFileSync(remoteDest,'old')
  const args={source:{host:'local',path:localSource},destination:{host:'box',path:remoteDest}}
- await expect(transferRemote(localPeer,'owner-1',args,true,call,()=>{})).rejects.toThrow(/destination exists/)
+ await expect(transferRemote(localPeer,'owner-1',args,call,()=>{})).rejects.toThrow(/destination exists/)
  expect(readFileSync(remoteDest,'utf8')).toBe('old')
  writeFileSync(localSource,'second')
- const replaced=await transferRemote(localPeer,'owner-1',{...args,overwrite:true},true,call,()=>{})
+ const replaced=await transferRemote(localPeer,'owner-1',{...args,overwrite:true},call,()=>{})
  expect(replaced.bytes).toBe(6)
  expect(readFileSync(remoteDest,'utf8')).toBe('second')
 
  const directory=join(remoteRoot,'dir')
  mkdirSync(directory)
- await expect(transferRemote(localPeer,'owner-1',{...args,destination:{host:'box',path:directory},overwrite:true},true,call,()=>{})).rejects.toThrow(/directory|destination/)
+ await expect(transferRemote(localPeer,'owner-1',{...args,destination:{host:'box',path:directory},overwrite:true},call,()=>{})).rejects.toThrow(/directory|destination/)
  expect(existsSync(directory)).toBe(true)
 
  const localDirectory=join(localRoot,'local-dir')
  mkdirSync(localDirectory)
- await expect(transferRemote(localPeer,'owner-1',{source:{host:'box',path:remoteDest},destination:{host:'local',path:localDirectory}},true,call,()=>{})).rejects.toThrow(/directory|destination/)
+ await expect(transferRemote(localPeer,'owner-1',{source:{host:'box',path:remoteDest},destination:{host:'local',path:localDirectory}},call,()=>{})).rejects.toThrow(/directory|destination/)
  expect(existsSync(localDirectory)).toBe(true)
  expect(staging(remoteRoot)).toEqual([])
  expect(staging(localRoot)).toEqual([])
@@ -124,7 +124,7 @@ test('rejects tampered chunks and preserves existing destinations',async()=>{
   }
   return call(op,args)
  }
- await expect(transferRemote(localPeer,'owner-1',{source:{host:'local',path:localSource},destination:{host:'box',path:remoteDest},overwrite:true},true,tamperUpload,()=>{})).rejects.toThrow(/digest mismatch|integrity mismatch/)
+ await expect(transferRemote(localPeer,'owner-1',{source:{host:'local',path:localSource},destination:{host:'box',path:remoteDest},overwrite:true},tamperUpload,()=>{})).rejects.toThrow(/digest mismatch|integrity mismatch/)
  expect(readFileSync(remoteDest,'utf8')).toBe('keep')
  expect(staging(remoteRoot)).toEqual([])
 
@@ -141,7 +141,7 @@ test('rejects tampered chunks and preserves existing destinations',async()=>{
   }
   return result
  }
- await expect(transferRemote(localPeer,'owner-1',{source:{host:'box',path:remoteSource},destination:{host:'local',path:localDest},overwrite:true},true,tamperDownload,()=>{})).rejects.toThrow(/digest mismatch|integrity mismatch/)
+ await expect(transferRemote(localPeer,'owner-1',{source:{host:'box',path:remoteSource},destination:{host:'local',path:localDest},overwrite:true},tamperDownload,()=>{})).rejects.toThrow(/digest mismatch|integrity mismatch/)
  expect(readFileSync(localDest,'utf8')).toBe('local-keep')
  expect(staging(localRoot)).toEqual([])
  expect(staging(remoteRoot)).toEqual([])
@@ -154,7 +154,7 @@ test('cleans staging on both sides when aborted or interrupted',async()=>{
  writeFileSync(localSource,content(140000))
 
  const controller=new AbortController()
- await expect(transferRemote(localPeer,'owner-1',{source:{host:'local',path:localSource},destination:{host:'box',path:remoteDest}},true,call,bytes=>{if(bytes>0)controller.abort()},controller.signal)).rejects.toThrow(/aborted/)
+ await expect(transferRemote(localPeer,'owner-1',{source:{host:'local',path:localSource},destination:{host:'box',path:remoteDest}},call,bytes=>{if(bytes>0)controller.abort()},controller.signal)).rejects.toThrow(/aborted/)
  expect(existsSync(remoteDest)).toBe(false)
  expect(staging(remoteRoot)).toEqual([])
  expect(readdirSync(localRoot)).toEqual(['source.bin'])
@@ -163,7 +163,7 @@ test('cleans staging on both sides when aborted or interrupted',async()=>{
  const localDest=join(localRoot,'downloaded.bin')
  writeFileSync(remoteSource,content(140000))
  const downloadController=new AbortController()
- await expect(transferRemote(localPeer,'owner-1',{source:{host:'box',path:remoteSource},destination:{host:'local',path:localDest}},true,call,bytes=>{if(bytes>0)downloadController.abort()},downloadController.signal)).rejects.toThrow(/aborted/)
+ await expect(transferRemote(localPeer,'owner-1',{source:{host:'box',path:remoteSource},destination:{host:'local',path:localDest}},call,bytes=>{if(bytes>0)downloadController.abort()},downloadController.signal)).rejects.toThrow(/aborted/)
  expect(existsSync(localDest)).toBe(false)
  expect(readdirSync(localRoot)).toEqual(['source.bin'])
  expect(staging(localRoot)).toEqual([])
@@ -177,10 +177,59 @@ test('cleans staging on both sides when aborted or interrupted',async()=>{
   }
   return call(op,args)
  }
- await expect(transferRemote(localPeer,'owner-1',{source:{host:'local',path:localSource},destination:{host:'box',path:remoteDest}},true,failing,()=>{})).rejects.toThrow(/connection lost/)
+ await expect(transferRemote(localPeer,'owner-1',{source:{host:'local',path:localSource},destination:{host:'box',path:remoteDest}},failing,()=>{})).rejects.toThrow(/connection lost/)
  expect(existsSync(remoteDest)).toBe(false)
  expect(staging(remoteRoot)).toEqual([])
  expect(readdirSync(localRoot)).toEqual(['source.bin'])
+})
+
+test('aborts remote begin when its response is lost in both directions',async()=>{
+ const{localRoot,remoteRoot,localPeer,remotePeer,remote,call}=setup()
+ const localSource=join(localRoot,'source.bin')
+ const remoteDest=join(remoteRoot,'target.bin')
+ const upload=content(70000)
+ writeFileSync(localSource,upload)
+ const uploadAborts:string[]=[]
+ let uploadId=''
+ const lostUploadBegin=async(op:string,args:any)=>{
+  if(op==='file.upload.begin'){
+   uploadId=args.transfer_id
+   await call(op,args)
+   throw new Error('begin response lost')
+  }
+  if(op==='file.upload.abort')uploadAborts.push(op)
+  return call(op,args)
+ }
+ await expect(transferRemote(localPeer,'owner-1',{source:{host:'local',path:localSource},destination:{host:'box',path:remoteDest}},lostUploadBegin,()=>{})).rejects.toThrow(/begin response lost/)
+ expect(uploadAborts).toEqual(['file.upload.abort'])
+ expect(staging(remoteRoot)).toEqual([])
+ expect(readdirSync(localRoot)).toEqual(['source.bin'])
+ await remote.handle(remotePeer,'owner-1','file.upload.begin',{direction:'upload',transfer_id:uploadId,path:remoteDest,total:upload.length,sha256:sha256(upload)})
+ await remote.handle(remotePeer,'owner-1','file.upload.abort',{direction:'upload',transfer_id:uploadId})
+ expect(staging(remoteRoot)).toEqual([])
+
+ const remoteSource=join(remoteRoot,'remote.bin')
+ const localDest=join(localRoot,'downloaded.bin')
+ writeFileSync(remoteSource,content(4096))
+ const downloadAborts:string[]=[]
+ let downloadId=''
+ const lostDownloadBegin=async(op:string,args:any)=>{
+  if(op==='file.download.begin'){
+   downloadId=args.transfer_id
+   await call(op,args)
+   throw new Error('begin response lost')
+  }
+  if(op==='file.download.abort')downloadAborts.push(op)
+  return call(op,args)
+ }
+ await expect(transferRemote(localPeer,'owner-1',{source:{host:'box',path:remoteSource},destination:{host:'local',path:localDest}},lostDownloadBegin,()=>{})).rejects.toThrow(/begin response lost/)
+ expect(downloadAborts).toEqual(['file.download.abort'])
+ expect(existsSync(localDest)).toBe(false)
+ expect(readdirSync(localRoot)).toEqual(['source.bin'])
+ expect(staging(localRoot)).toEqual([])
+ expect(staging(remoteRoot)).toEqual([])
+ await remote.handle(remotePeer,'owner-1','file.download.begin',{direction:'download',transfer_id:downloadId,path:remoteSource})
+ await remote.handle(remotePeer,'owner-1','file.download.abort',{direction:'download',transfer_id:downloadId})
 })
 
 test('does not replace destinations when aborted during the final chunk or remote finish',async()=>{
@@ -196,7 +245,7 @@ test('does not replace destinations when aborted during the final chunk or remot
   if(op==='file.upload.chunk'&&result?.offset===upload.length)uploadController.abort()
   return result
  }
- await expect(transferRemote(localPeer,'owner-1',{source:{host:'local',path:localSource},destination:{host:'box',path:remoteDest},overwrite:true},true,abortFinalUploadChunk,()=>{},uploadController.signal)).rejects.toThrow(/aborted/)
+ await expect(transferRemote(localPeer,'owner-1',{source:{host:'local',path:localSource},destination:{host:'box',path:remoteDest},overwrite:true},abortFinalUploadChunk,()=>{},uploadController.signal)).rejects.toThrow(/aborted/)
  expect(readFileSync(remoteDest,'utf8')).toBe('keep')
  expect(staging(remoteRoot)).toEqual([])
  expect(readdirSync(localRoot)).toEqual(['source.bin'])
@@ -212,7 +261,7 @@ test('does not replace destinations when aborted during the final chunk or remot
   if(op==='file.download.finish')downloadController.abort()
   return result
  }
- await expect(transferRemote(localPeer,'owner-1',{source:{host:'box',path:remoteSource},destination:{host:'local',path:localDest},overwrite:true},true,abortRemoteFinish,()=>{},downloadController.signal)).rejects.toThrow(/aborted/)
+ await expect(transferRemote(localPeer,'owner-1',{source:{host:'box',path:remoteSource},destination:{host:'local',path:localDest},overwrite:true},abortRemoteFinish,()=>{},downloadController.signal)).rejects.toThrow(/aborted/)
  expect(readFileSync(localDest,'utf8')).toBe('local-keep')
  expect(readFileSync(remoteSource).equals(download)).toBe(true)
  expect(staging(localRoot)).toEqual([])
@@ -226,13 +275,13 @@ test('verifies existing checkouts and transfers revision and snapshot trees',asy
  const remoteCheckout=join(remoteRoot,'checkout')
  git(remoteRoot,['clone','-q',repo,remoteCheckout])
 
- const existing=await transferRemote(localPeer,'owner-1',{source:{host:'local',path:repo},destination:{host:'box',path:remoteCheckout},strategy:'existing'},true,call,()=>{})
+ const existing=await transferRemote(localPeer,'owner-1',{source:{host:'local',path:repo},destination:{host:'box',path:remoteCheckout},strategy:'existing'},call,()=>{})
  expect(existing).toMatchObject({host:'box',bytes:0,sha256:'',path:remoteCheckout,strategy:'existing',revision:head,files:2})
  expect(existing.transfer_id).toMatch(/^[0-9a-f]{32}$/)
 
  const revisionDest=join(remoteRoot,'revision')
  const revisionProgress:[number,number][]=[]
- const revision=await transferRemote(localPeer,'owner-1',{source:{host:'local',path:repo},destination:{host:'box',path:revisionDest},strategy:'revision'},true,call,(bytes,total)=>revisionProgress.push([bytes,total]))
+ const revision=await transferRemote(localPeer,'owner-1',{source:{host:'local',path:repo},destination:{host:'box',path:revisionDest},strategy:'revision'},call,(bytes,total)=>revisionProgress.push([bytes,total]))
  expect(revision).toMatchObject({host:'box',path:revisionDest,strategy:'revision',revision:head,files:2})
  expect(revision.bytes).toBeGreaterThan(0)
  expect(revision.sha256).toMatch(/^[0-9a-f]{64}$/)
@@ -245,7 +294,7 @@ test('verifies existing checkouts and transfers revision and snapshot trees',asy
  writeFileSync(join(repo,'b.txt'),'bee\n')
  writeFileSync(join(repo,'c.txt'),'see\n')
  const snapshotDest=join(remoteRoot,'snapshot')
- const snapshot=await transferRemote(localPeer,'owner-1',{source:{host:'local',path:repo},destination:{host:'box',path:snapshotDest},strategy:'snapshot',untracked:['b.txt']},true,call,()=>{})
+ const snapshot=await transferRemote(localPeer,'owner-1',{source:{host:'local',path:repo},destination:{host:'box',path:snapshotDest},strategy:'snapshot',untracked:['b.txt']},call,()=>{})
  expect(snapshot).toMatchObject({host:'box',path:snapshotDest,strategy:'snapshot',revision:head,files:2})
  expect(readFileSync(join(snapshotDest,'a.txt'),'utf8')).toBe('two\n')
  expect(readFileSync(join(snapshotDest,'b.txt'),'utf8')).toBe('bee\n')
@@ -253,7 +302,7 @@ test('verifies existing checkouts and transfers revision and snapshot trees',asy
  expect(existsSync(join(snapshotDest,'c.txt'))).toBe(false)
  expect(staging(remoteRoot)).toEqual([])
 
- await expect(transferRemote(localPeer,'owner-1',{source:{host:'local',path:repo},destination:{host:'box',path:revisionDest},strategy:'revision',overwrite:true},true,call,()=>{})).rejects.toThrow(/directory|destination exists/)
+ await expect(transferRemote(localPeer,'owner-1',{source:{host:'local',path:repo},destination:{host:'box',path:revisionDest},strategy:'revision',overwrite:true},call,()=>{})).rejects.toThrow(/directory|destination exists/)
  expect(readFileSync(join(revisionDest,'a.txt'),'utf8')).toBe('one\n')
 
  rmSync(join(repo,'b.txt'))
@@ -262,7 +311,32 @@ test('verifies existing checkouts and transfers revision and snapshot trees',asy
  git(repo,['add','a.txt','del.txt'])
  git(repo,['-c','user.name=test','-c','user.email=test@example.com','-c','commit.gpgsign=false','commit','-q','-m','second'])
  git(remoteCheckout,['fetch','-q',repo,'HEAD'])
- await expect(transferRemote(localPeer,'owner-1',{source:{host:'local',path:repo},destination:{host:'box',path:remoteCheckout},strategy:'existing'},true,call,()=>{})).rejects.toThrow(/revision mismatch/)
+ await expect(transferRemote(localPeer,'owner-1',{source:{host:'local',path:repo},destination:{host:'box',path:remoteCheckout},strategy:'existing'},call,()=>{})).rejects.toThrow(/revision mismatch/)
+ expect(staging(remoteRoot)).toEqual([])
+})
+
+test('validates shared transfer arguments without arbitrary limits or local OS assumptions for remote paths',()=>{
+ const{localRoot}=setup()
+ const source=join(localRoot,'source.bin')
+ const remote=process.platform==='win32'?'/remote/target.bin':'C:\\remote\\target.bin'
+ const untracked=Array.from({length:1001},(_,index)=>`file-${index}.txt`)
+ const revision='a'.repeat(300)
+ const parsed=transferArgs({source:{host:'local',path:source},destination:{host:'box',path:remote},strategy:'snapshot',untracked,revision})
+ expect(parsed).toMatchObject({remoteHost:'box',direction:'upload',remotePath:remote,strategy:'snapshot',revision,untracked,overwrite:false})
+ expect(parsed.clean).toMatchObject({strategy:'snapshot',revision,untracked})
+ expect(()=>transferArgs({source:{host:'local',path:source},destination:{host:'box',path:remote},approved:true})).toThrow(/unexpected field/)
+ const hidden={source:{host:'local',path:source},destination:{host:'box',path:remote}}
+ Object.defineProperty(hidden,'hidden',{value:true})
+ expect(()=>transferArgs(hidden)).toThrow(/unexpected field/)
+ expect(()=>transferArgs({source:{host:'local',path:source,extra:true},destination:{host:'box',path:remote}})).toThrow(/unexpected field/)
+})
+
+test('leaves relative remote path rejection to the remote endpoint',async()=>{
+ const{localRoot,remoteRoot,localPeer,call}=setup()
+ const source=join(localRoot,'source.bin')
+ writeFileSync(source,'payload')
+ await expect(transferRemote(localPeer,'owner-1',{source:{host:'local',path:source},destination:{host:'box',path:'relative.bin'}},call,()=>{})).rejects.toThrow(/unsafe path/)
+ expect(readdirSync(localRoot)).toEqual(['source.bin'])
  expect(staging(remoteRoot)).toEqual([])
 })
 
@@ -280,6 +354,6 @@ test('rejects invalid host selection and arguments before any remote call',async
   {source:{host:'local',path:source},destination:{host:'box',path:join(localRoot,'b')},strategy:'bogus'},
   {source:{host:'local',path:source},destination:{host:'box',path:join(localRoot,'b')},overwrite:'yes'},
  ]
- for(const args of cases)await expect(transferRemote(localPeer,'owner-1',args,true,call,()=>{})).rejects.toThrow()
+ for(const args of cases)await expect(transferRemote(localPeer,'owner-1',args,call,()=>{})).rejects.toThrow()
  expect(calls).toBe(0)
 })

@@ -1,90 +1,56 @@
 import type {Database} from 'bun:sqlite'
-import {createHmac,randomBytes,timingSafeEqual} from 'node:crypto'
-import {lstatSync,readFileSync,realpathSync,statSync} from 'node:fs'
-import {basename,dirname,isAbsolute,join,parse,relative,sep} from 'node:path'
+import {randomBytes} from 'node:crypto'
+import {lstatSync,mkdirSync,realpathSync,statSync} from 'node:fs'
+import {basename,dirname,isAbsolute,join,parse,relative,resolve,sep} from 'node:path'
+import type {CoordinatorBinding} from './types'
 
 export type Job={job_id:string,host:string,argv:string[],cwd:string,state:'running'|'done'|'failed'|'cancelled'|'timed_out'|'unknown',startedAt:number,endedAt?:number,exitCode?:number,stdout?:string,stderr?:string,error?:string,timeout_ms?:number}
-export type Host={id:number,name:string,state:string,kind:string,rtt_ms?:number,compatible?:boolean,error?:string,info?:any}
-export type Peer={name:string,key:string,mode:'ask'|'trusted',roots:string[],operations:string[],commands:string[][]}
-export type Payload={owner:string,op:string,args:any,approved:boolean}
+export type Host={id:number,name:string,state:string,kind:string,rtt_ms?:number,compatible?:boolean,error?:string,info?:any,enabled?:boolean,workspace?:string,receiver_id?:string}
+export type Peer={name:string,roots:string[]}
+export type Payload={owner:string,op:string,args:any,project:string,receiver_id?:string}
+export type Decision='once'|'session'|'project'|'deny'
+export type Hello={version:2,receiver_id:string,enabled:boolean,workspace?:string,info?:any}
 
-const operationScopes:Record<string,string>={exec:'exec',status:'exec',output:'exec',cancel:'cancel',upload:'upload',download:'download',info:'info',hello:'info'}
-const mutations:Record<string,true>={exec:true,cancel:true,upload:true,download:true}
-const knownOperations:Record<string,true>={exec:true,cancel:true,upload:true,download:true,info:true}
-const keyPattern=/^[0-9a-fA-F]{64}$/
-const noncePattern=/^[0-9a-f]{32}$/i
-const sigPattern=/^[0-9a-f]{64}$/i
-const protocol=1
-const maxSkew=60_000
-const replayRetention=10*60_000
-const cleanupInterval=60_000
 const controlPattern=/[\x00-\x1f\x7f]/
+const projectPattern=/^[0-9a-f]{32}$/
+const toolchainPattern=/^[A-Za-z0-9][A-Za-z0-9._+-]*$/
 const isWindows=process.platform==='win32'
 
-const isName=(value:unknown):value is string=>typeof value==='string'&&value.length>0&&value.trim()===value&&!controlPattern.test(value)
 function isMissing(error:unknown):error is {code:'ENOENT'}{return typeof error==='object'&&!!error&&'code' in error&&error.code==='ENOENT'}
 function isLocalAbsolute(input:string){
  if(!input||input.includes('\0'))return false
  return isWindows?/^[A-Za-z]:[\\/]/.test(input):isAbsolute(input)
 }
+function pathKey(input:string){return isWindows?input.toLowerCase():input}
+function samePath(left:string,right:string){return pathKey(left)===pathKey(right)}
 
-function readConfig(data:unknown):{name:string,peers:Peer[]}{
- if(!data||typeof data!=='object'||Array.isArray(data))throw new Error('invalid remote config')
- const record=data as Record<string,unknown>,name=record.name
- if(!isName(name))throw new Error('invalid remote name')
- if(!Array.isArray(record.peers))throw new Error('invalid remote peers')
- const names=new Set<string>(),keys=new Set<string>(),peers:Peer[]=[]
- for(const entry of record.peers as unknown[]){
-  if(!entry||typeof entry!=='object'||Array.isArray(entry))throw new Error('invalid peer')
-  const {name:peerName,key,mode}=entry as Record<string,unknown>
-  if(!isName(peerName)||peerName===name||names.has(peerName))throw new Error('invalid peer name')
-  if(typeof key!=='string'||!keyPattern.test(key))throw new Error('invalid peer key')
-  const lower=key.toLowerCase()
-  if(keys.has(lower))throw new Error('duplicate peer key')
-  if(mode!=='ask'&&mode!=='trusted')throw new Error('invalid peer mode')
-  const roots=(entry as Record<string,unknown>).roots,operations=(entry as Record<string,unknown>).operations,commands=(entry as Record<string,unknown>).commands
-  if(!Array.isArray(roots)||!roots.every((root:unknown)=>typeof root==='string'&&isLocalAbsolute(root)))throw new Error('invalid peer roots')
-  if(!Array.isArray(operations)||!operations.every((op:unknown)=>typeof op==='string'&&Object.hasOwn(knownOperations,op)))throw new Error('invalid peer operations')
-  if(!Array.isArray(commands)||!commands.every((command:unknown)=>Array.isArray(command)&&command.length>0&&typeof command[0]==='string'&&command[0].length>0&&command.every((arg:unknown)=>typeof arg==='string')))throw new Error('invalid peer commands')
-  names.add(peerName)
-  keys.add(lower)
-  peers.push({name:peerName,key,mode,roots:[...(roots as string[])],operations:[...(operations as string[])],commands:(commands as string[][]).map(command=>[...command])})
+export function argvArg(value:unknown):string[]{
+ if(!Array.isArray(value)||value.length===0)throw new Error('invalid argv')
+ const argv:string[]=[]
+ for(const arg of value){
+  if(typeof arg!=='string'||arg.includes('\0'))throw new Error('invalid argv')
+  argv.push(arg)
  }
- return {name,peers}
+ if(!argv[0])throw new Error('invalid argv')
+ return argv
 }
 
-export function config(dir:string):{name:string,peers:Peer[]}{
- let raw:string
- try{raw=readFileSync(join(dir,'remote.json'),'utf8')}catch(error){
-  if(isMissing(error))return {name:'',peers:[]}
-  throw new Error('remote config unreadable')
+export function toolchainsArg(value:unknown):string[]|undefined{
+ if(value===undefined)return undefined
+ if(!Array.isArray(value))throw new Error('invalid toolchains')
+ const seen=new Set<string>(),names:string[]=[]
+ for(const item of value){
+  if(typeof item!=='string'||!toolchainPattern.test(item))throw new Error('invalid toolchains')
+  if(!seen.has(item)){seen.add(item);names.push(item)}
  }
- let data:unknown
- try{data=JSON.parse(raw)}catch{throw new Error('invalid remote config')}
- return readConfig(data)
+ return names
 }
 
-export function peerFor(dir:string,name:string):Peer{
- const peer=config(dir).peers.find(item=>item.name===name)
- if(!peer)throw new Error('unknown peer')
- return peer
-}
-
-export function allowed(peer:Peer,operation:string,approved:boolean,argv?:string[]):void{
- const scope=Object.hasOwn(operationScopes,operation)?operationScopes[operation]:undefined
- if(!scope)throw new Error('unsupported remote operation')
- if(peer.mode!=='ask'&&peer.mode!=='trusted')throw new Error('invalid peer mode')
- if(!Array.isArray(peer.operations)||!peer.operations.includes(scope))throw new Error('operation not allowed')
- if(operation==='exec'&&(!Array.isArray(argv)||argv.length===0||!argv.every(arg=>typeof arg==='string')))throw new Error('invalid command')
- if(peer.mode==='ask'){
-  if(Object.hasOwn(mutations,operation)&&approved!==true)throw new Error('approval required')
-  return
- }
- if(operation==='exec'){
-  const args=argv as string[]
-  const commands=Array.isArray(peer.commands)?peer.commands:[]
-  if(!commands.some(command=>command.length===args.length&&command.every((arg,index)=>arg===args[index])))throw new Error('command not allowed')
- }
+export function validHost(value:unknown):string{
+ if(typeof value!=='string'||!value||value.trim()!==value||controlPattern.test(value))throw new Error('invalid host')
+ const lower=value.toLowerCase()
+ if(lower==='local'||lower==='@current')throw new Error('invalid host')
+ return value
 }
 
 function unsafeSegment(segment:string):boolean{
@@ -145,129 +111,156 @@ export function safePath(peer:Peer,input:string,create=false):string{
  throw new Error('path not allowed')
 }
 
-function canonical(from:string,to:string,ts:number,nonce:string,re:string,body:string){
- return [String(protocol),from,to,String(ts),nonce,re,body].join('\n')
+function canonicalRoot(value:unknown):string{
+ if(typeof value!=='string'||!value||value.includes('\0')||!isAbsolute(value))throw new Error('invalid project root')
+ let canonical:string
+ try{canonical=realpathSync.native(value)}catch{throw new Error('invalid project root')}
+ let stat
+ try{stat=statSync(canonical)}catch{throw new Error('invalid project root')}
+ if(!stat.isDirectory())throw new Error('invalid project root')
+ return canonical
 }
 
-function mac(key:string,data:string){
- return createHmac('sha256',Buffer.from(key,'hex')).update(data).digest()
-}
-
-function checkPayload(value:unknown):Payload{
- if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('invalid payload')
- const {owner,op,approved,args}=value as Record<string,unknown>
- if(typeof owner!=='string'||!owner)throw new Error('invalid payload')
- if(typeof op!=='string'||!op)throw new Error('invalid payload')
- if(typeof approved!=='boolean')throw new Error('invalid payload')
- if(args===undefined)throw new Error('invalid payload')
- return {owner,op,args,approved}
-}
-
-function parsePayload(body:string):Payload{
- let value:unknown
- try{value=JSON.parse(body)}catch{throw new Error('invalid payload')}
- return checkPayload(value)
-}
-
-type Envelope={v:number,from:string,to:string,ts:number,nonce:string,re:string,body:string,sig:string}
-
-function parseEnvelope(value:unknown,response:boolean):Envelope{
- if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('invalid envelope')
- const {v,from,to,ts,nonce,re,body,sig}=value as Record<string,unknown>
- if(v!==protocol||!isName(from)||!isName(to)||typeof ts!=='number'||!Number.isFinite(ts)||typeof nonce!=='string'||!noncePattern.test(nonce)||typeof body!=='string'||typeof sig!=='string'||!sigPattern.test(sig))throw new Error('invalid envelope')
- let replyTo=''
- if(response){
-  if(typeof re!=='string'||!noncePattern.test(re))throw new Error('invalid envelope')
-  replyTo=re
- }else if(re!==undefined)throw new Error('invalid envelope')
- return {v:protocol,from,to,ts,nonce,re:replyTo,body,sig}
-}
-
-function verifyMac(peer:Peer,envelope:Envelope){
- const expected=mac(peer.key,canonical(envelope.from,envelope.to,envelope.ts,envelope.nonce,envelope.re,envelope.body))
- const actual=Buffer.from(envelope.sig,'hex')
- if(actual.length!==expected.length||!timingSafeEqual(actual,expected))throw new Error('invalid signature')
-}
-
-export class RemoteAuth{
+export class RemotePolicy{
+ private readonly sessions=new Set<string>()
  private ready=false
- private lastCleanup=0
+ private revocationEpoch=0
 
  constructor(private readonly dir:string,private readonly db:Database){}
 
- private consume(nonce:string,ts:number){
-  if(!this.ready){
-   this.db.exec('CREATE TABLE IF NOT EXISTS remote_auth_nonces (nonce TEXT PRIMARY KEY, ts INTEGER NOT NULL)')
-   this.db.exec('CREATE INDEX IF NOT EXISTS remote_auth_nonces_ts ON remote_auth_nonces(ts)')
-   this.ready=true
+ private ensure(){
+  if(this.ready)return
+  this.db.exec('CREATE TABLE IF NOT EXISTS remote_policy_settings (id INTEGER PRIMARY KEY CHECK (id = 1), enabled INTEGER NOT NULL, receiver_id TEXT NOT NULL)')
+  this.db.exec('CREATE TABLE IF NOT EXISTS remote_projects (root_key TEXT PRIMARY KEY, root TEXT NOT NULL, project TEXT NOT NULL UNIQUE)')
+  const grantColumns=this.db.query<{name:string},[]>('PRAGMA table_info(remote_grants)').all()
+  if(grantColumns.some(column=>column.name==='provider'))this.db.exec('DROP TABLE remote_grants')
+  this.db.exec('CREATE TABLE IF NOT EXISTS remote_grants (project TEXT NOT NULL, host TEXT NOT NULL, receiver_id TEXT NOT NULL, PRIMARY KEY (project, host, receiver_id))')
+  this.db.exec('DROP TABLE IF EXISTS remote_auth_nonces')
+  this.ready=true
+ }
+
+ settings():{enabled:boolean,receiver_id:string}{
+  this.ensure()
+  type Row={enabled:number,receiver_id:string}
+  const read=()=>this.db.query<Row,[]>("SELECT enabled,receiver_id FROM remote_policy_settings WHERE id=1").get()
+  let row=read()
+  if(!row){
+   this.db.query('INSERT OR IGNORE INTO remote_policy_settings(id,enabled,receiver_id) VALUES(1,0,?)').run(randomBytes(16).toString('hex'))
+   row=read()
   }
-  const now=Date.now()
-  if(now-this.lastCleanup>=cleanupInterval){
-   this.lastCleanup=now
-   this.db.query('DELETE FROM remote_auth_nonces WHERE ts < ?').run(now-replayRetention)
+  if(!row)throw new Error('remote policy unavailable')
+  return {enabled:row.enabled===1,receiver_id:row.receiver_id}
+ }
+
+ enable(enabled:boolean):void{
+  if(typeof enabled!=='boolean')throw new Error('invalid enabled')
+  const current=this.settings()
+  if(enabled){
+   if(!current.enabled)this.db.query('UPDATE remote_policy_settings SET enabled=1 WHERE id=1').run()
+   return
   }
-  try{this.db.query('INSERT INTO remote_auth_nonces (nonce, ts) VALUES (?, ?)').run(nonce,ts)}catch{throw new Error('replayed message')}
+  this.db.query('UPDATE remote_policy_settings SET enabled=0,receiver_id=? WHERE id=1').run(randomBytes(16).toString('hex'))
  }
 
- seal(host:string,payload:Payload):any{
-  if(!isName(host))throw new Error('invalid host')
-  let body:string|undefined
-  try{body=JSON.stringify(checkPayload(payload))}catch{throw new Error('invalid payload')}
-  if(typeof body!=='string')throw new Error('invalid payload')
-  const cfg=config(this.dir)
-  if(!cfg.name)throw new Error('remote disabled')
-  const peer=cfg.peers.find(item=>item.name===host)
-  if(!peer)throw new Error('unknown peer')
-  const ts=Date.now(),nonce=randomBytes(16).toString('hex')
-  const sig=mac(peer.key,canonical(cfg.name,host,ts,nonce,'',body)).toString('hex')
-  return {v:protocol,from:cfg.name,to:host,ts,nonce,body,sig}
+ epoch():number{
+  return this.revocationEpoch
  }
 
- open(envelope:any):{peer:Peer,payload:Payload}{
-  const cfg=config(this.dir)
-  if(!cfg.name)throw new Error('remote disabled')
-  const parsed=parseEnvelope(envelope,false)
-  if(parsed.to!==cfg.name)throw new Error('wrong target')
-  const peer=cfg.peers.find(item=>item.name===parsed.from)
-  if(!peer)throw new Error('unknown peer')
-  verifyMac(peer,parsed)
-  if(Math.abs(Date.now()-parsed.ts)>maxSkew)throw new Error('expired message')
-  const payload=parsePayload(parsed.body)
-  this.consume(parsed.nonce,parsed.ts)
-  return {peer,payload}
+ revoke():void{
+  this.settings()
+  this.revocationEpoch++
+  this.db.query('DELETE FROM remote_grants').run()
+  this.sessions.clear()
  }
 
- reply(envelope:any,value:any):any{
-  const cfg=config(this.dir)
-  if(!cfg.name)throw new Error('remote disabled')
-  const parsed=parseEnvelope(envelope,false)
-  if(parsed.to!==cfg.name)throw new Error('wrong target')
-  const peer=cfg.peers.find(item=>item.name===parsed.from)
-  if(!peer)throw new Error('unknown peer')
-  verifyMac(peer,parsed)
-  let body:string|undefined
-  try{body=JSON.stringify(value??null)}catch{throw new Error('invalid response')}
-  if(typeof body!=='string')throw new Error('invalid response')
-  const ts=Date.now(),nonce=randomBytes(16).toString('hex')
-  const sig=mac(peer.key,canonical(cfg.name,parsed.from,ts,nonce,parsed.nonce,body)).toString('hex')
-  return {v:protocol,from:cfg.name,to:parsed.from,ts,nonce,re:parsed.nonce,body,sig}
+ private projectFor(canonical:string):{root:string,id:string}{
+  this.ensure()
+  const rootKey=pathKey(canonical)
+  const read=()=>this.db.query<{project:string},[string]>('SELECT project FROM remote_projects WHERE root_key=?').get(rootKey)
+  const existing=read()
+  if(existing)return {root:canonical,id:existing.project}
+  this.db.query('INSERT OR IGNORE INTO remote_projects(root_key,root,project) VALUES(?,?,?)').run(rootKey,canonical,randomBytes(16).toString('hex'))
+  const row=read()
+  if(!row)throw new Error('project unavailable')
+  return {root:canonical,id:row.project}
  }
 
- verify(envelope:any,response:any):any{
-  const cfg=config(this.dir)
-  if(!cfg.name)throw new Error('remote disabled')
-  const request=parseEnvelope(envelope,false)
-  if(request.from!==cfg.name)throw new Error('wrong request')
-  const parsed=parseEnvelope(response,true)
-  if(parsed.to!==cfg.name||parsed.from!==request.to||parsed.re!==request.nonce)throw new Error('wrong response')
-  const peer=cfg.peers.find(item=>item.name===parsed.from)
-  if(!peer)throw new Error('unknown peer')
-  verifyMac(peer,request)
-  verifyMac(peer,parsed)
-  if(Math.abs(Date.now()-parsed.ts)>maxSkew)throw new Error('expired response')
-  let value:unknown
-  try{value=JSON.parse(parsed.body)}catch{throw new Error('invalid response')}
-  this.consume(parsed.nonce,parsed.ts)
-  return value
+ project(binding:CoordinatorBinding):{root:string,id:string}{
+  if(!binding||typeof binding!=='object'||typeof binding.cwd!=='string')throw new Error('invalid project root')
+  return this.projectFor(canonicalRoot(binding.cwd))
+ }
+
+ private workspaceDirectory(path:string,create:boolean):void{
+  let stat
+  try{stat=lstatSync(path)}catch(error){
+   if(!isMissing(error))throw new Error('workspace unavailable')
+   if(!create)return
+   try{mkdirSync(path)}catch{throw new Error('workspace unavailable')}
+   try{stat=lstatSync(path)}catch{throw new Error('workspace unavailable')}
+  }
+  if(stat.isSymbolicLink()||!stat.isDirectory())throw new Error('unsafe workspace')
+  let canonical:string
+  try{canonical=realpathSync.native(path)}catch{throw new Error('unsafe workspace')}
+  if(!samePath(canonical,path))throw new Error('unsafe workspace')
+ }
+
+ workspace(project:string,create:boolean):string{
+  if(typeof project!=='string'||!projectPattern.test(project))throw new Error('invalid project')
+  if(typeof create!=='boolean')throw new Error('invalid workspace request')
+  if(create&&!this.settings().enabled)throw new Error('remote disabled')
+  let dataDir:string
+  try{dataDir=realpathSync.native(this.dir)}catch(error){
+   if(!isMissing(error))throw new Error('workspace unavailable')
+   if(create)throw new Error('workspace unavailable')
+   return join(resolve(this.dir),'workspaces',project)
+  }
+  let dataStat
+  try{dataStat=statSync(dataDir)}catch{throw new Error('workspace unavailable')}
+  if(!dataStat.isDirectory())throw new Error('workspace unavailable')
+  const base=join(dataDir,'workspaces'),target=join(base,project)
+  this.workspaceDirectory(base,create)
+  this.workspaceDirectory(target,create)
+  return target
+ }
+
+ private sessionKey(binding:CoordinatorBinding|undefined,rootKey:string,host:string,receiverId:string):string|undefined{
+  if(!binding||typeof binding.id!=='string'||!binding.id||typeof binding.connection!=='string'||!binding.connection||!Number.isSafeInteger(binding.generation))return undefined
+  const provider=typeof binding.provider==='string'?binding.provider:''
+  const pane=typeof binding.pane==='string'?binding.pane:''
+  const windowKey=typeof binding.windowKey==='string'?binding.windowKey:''
+  return [binding.id,provider,pane,windowKey,binding.connection,String(binding.generation),rootKey,host,receiverId].join('\0')
+ }
+
+ granted(binding:CoordinatorBinding,root:string,host:string,receiverId:string):boolean{
+  if(!binding||typeof host!=='string'||typeof receiverId!=='string'||!receiverId)return false
+  let canonical:string,hostName:string
+  try{canonical=canonicalRoot(root);hostName=validHost(host)}catch{return false}
+  const rootKey=pathKey(canonical)
+  const key=this.sessionKey(binding,rootKey,hostName,receiverId)
+  if(key&&this.sessions.has(key))return true
+  if(typeof binding.provider!=='string'||!binding.provider||controlPattern.test(binding.provider))return false
+  this.ensure()
+  const project=this.db.query<{project:string},[string]>('SELECT project FROM remote_projects WHERE root_key=?').get(rootKey)
+  if(!project)return false
+  const row=this.db.query<{ok:number},[string,string,string]>('SELECT 1 AS ok FROM remote_grants WHERE project=? AND host=? AND receiver_id=?').get(project.project,hostName,receiverId)
+  return !!row
+ }
+
+ grant(binding:CoordinatorBinding,root:string,host:string,receiverId:string,decision:Decision):void{
+  if(decision!=='once'&&decision!=='session'&&decision!=='project'&&decision!=='deny')throw new Error('invalid decision')
+  if(decision==='once'||decision==='deny')return
+  const canonical=canonicalRoot(root)
+  const hostName=validHost(host)
+  if(typeof receiverId!=='string'||!receiverId||receiverId.trim()!==receiverId||controlPattern.test(receiverId))throw new Error('invalid receiver id')
+  const rootKey=pathKey(canonical)
+  if(decision==='session'){
+   const key=this.sessionKey(binding,rootKey,hostName,receiverId)
+   if(!key)throw new Error('invalid coordinator binding')
+   this.sessions.add(key)
+   return
+  }
+  if(!binding||typeof binding.provider!=='string'||!binding.provider||controlPattern.test(binding.provider))throw new Error('invalid coordinator binding')
+  const project=this.projectFor(canonical)
+  this.db.query('INSERT OR IGNORE INTO remote_grants(project,host,receiver_id) VALUES(?,?,?)').run(project.id,hostName,receiverId)
  }
 }

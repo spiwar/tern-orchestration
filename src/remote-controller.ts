@@ -1,8 +1,8 @@
 import {randomBytes} from 'node:crypto'
 import type {Broker} from './broker'
 import type {BackgroundJob} from './background-jobs'
-import {allowed,config,peerFor,type Job,type Peer,type Payload} from './remote-policy'
-import {transferRemote} from './remote-transfer'
+import {argvArg,safePath,toolchainsArg,validHost,type Decision,type Hello,type Host,type Job,type Peer,type Payload} from './remote-policy'
+import {transferArgs,transferRemote} from './remote-transfer'
 import type {RemoteWire} from './remote-wire'
 import type {CoordinatorBinding} from './types'
 
@@ -25,49 +25,38 @@ type JobRow={
  client_request_id:string|null
  pane:string
  window_key:string
+ project:string|null
+ receiver_id:string|null
  updated_at:number
 }
 
+type Project={root:string;id:string}
 type TransferEntry={id:string;owner:string;host:string;path:string;bytes:number;total:number;startedAt:number}
 type Args=Record<string,unknown>
 type HelloArgs={details?:boolean;toolchains?:string[]}
-type HelloResult={version:1;mode:'ask'|'trusted';info?:unknown}
 type PollBackoff={key:string;attempts:number;nextAt:number}
 
 const jobIdPattern=/^rj_[0-9a-f]{32}$/
 const validState:Record<string,boolean>={running:true,done:true,failed:true,cancelled:true,timed_out:true,unknown:true}
 const terminalState:Record<string,boolean>={running:false,done:true,failed:true,cancelled:true,timed_out:true,unknown:false}
-const validStrategy:Record<string,boolean>={file:true,existing:true,revision:true,snapshot:true}
 const pollMs=250
 const foregroundPollMs=120
 const listHelloTimeoutMs=10_000
+const controlChars=/[\x00-\x1f\x7f]/
 
 const isObject=(value:unknown):value is Record<string,unknown>=>!!value&&typeof value==='object'&&!Array.isArray(value)
 const isTerminal=(state:Job['state'])=>terminalState[state]===true
 const isRemoteError=(error:unknown)=>!!error&&typeof error==='object'&&'remote' in error&&error.remote===true
-const remoteRejection=/^(invalid request|invalid command|unsupported operation|operation not allowed|approval required|command not allowed|unsafe path|path not allowed|no allowed roots|unauthorized|remote disabled|remote receiver closed|unknown peer|unknown job|job id was already used for a different request)$/i
+const remoteRejection=/^(invalid request|invalid command|unsupported operation|operation not allowed|approval required|command not allowed|unsafe path|unsafe workspace|path not allowed|no allowed roots|unauthorized|remote disabled|remote receiver closed|unknown peer|unknown job|job id was already used for a different request|invalid receiver|receiver changed|receiver mismatch|invalid receiver id|invalid project|invalid owner|invalid workspace|workspace unavailable)$/i
 const sameBinding=(left:CoordinatorBinding,right:CoordinatorBinding)=>left.id===right.id&&left.pane===right.pane&&left.windowKey===right.windowKey&&left.connection===right.connection&&left.generation===right.generation
 
 function noExtra(value:Record<string,unknown>,keys:readonly string[]){
  for(const key of Object.keys(value))if(!keys.includes(key))throw new Error(`unexpected field: ${key}`)
 }
 
-function stringArg(value:unknown,name:string,max=4096):string{
- if(typeof value!=='string'||!value||value.length>max||value.includes('\0'))throw new Error(`invalid ${name}`)
+function stringArg(value:unknown,name:string):string{
+ if(typeof value!=='string'||!value||value.includes('\0'))throw new Error(`invalid ${name}`)
  return value
-}
-
-function argvArg(value:unknown):string[]{
- if(!Array.isArray(value)||value.length===0||value.length>4096)throw new Error('invalid argv')
- let total=0
- const argv=value.map(arg=>{
-  if(typeof arg!=='string'||arg.length>32768||arg.includes('\0'))throw new Error('invalid argv')
-  total+=arg.length
-  if(total>262144)throw new Error('invalid argv')
-  return arg
- })
- if(!argv[0])throw new Error('invalid argv')
- return argv
 }
 
 function timeoutArg(value:unknown):number|undefined{
@@ -78,7 +67,7 @@ function timeoutArg(value:unknown):number|undefined{
 
 function requestIdArg(value:unknown):string|undefined{
  if(value===undefined)return undefined
- if(typeof value!=='string'||!value||value.length>256||/[\x00-\x1f\x7f]/.test(value))throw new Error('invalid client_request_id')
+ if(typeof value!=='string'||!value||controlChars.test(value))throw new Error('invalid client_request_id')
  return value
 }
 
@@ -87,79 +76,36 @@ function jobIdArg(value:unknown):string{
  return value
 }
 
-function toolchainsArg(value:unknown):string[]|undefined{
- if(value===undefined)return undefined
- if(!Array.isArray(value)||value.length>32)throw new Error('invalid toolchains')
- const seen=new Set<string>()
- const names:string[]=[]
- for(const item of value){
-  if(typeof item!=='string'||!/^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/.test(item))throw new Error('invalid toolchains')
-  if(!seen.has(item)){seen.add(item);names.push(item)}
- }
- return names
+function isWindowsAbsolute(value:string):boolean{
+ return /^[A-Za-z]:[\\/]/.test(value)||/^\\\\[^\\/]+[\\/][^\\/]+/.test(value)
 }
 
-function hostArg(dir:string,value:unknown):{host:string;peer:Peer}{
- const host=stringArg(value,'host',256)
- if(host.trim()!==host||host==='local')throw new Error('invalid host')
- return {host,peer:peerFor(dir,host)}
+function remotePathUnder(workspace:unknown,target:unknown):boolean{
+ if(typeof workspace!=='string'||typeof target!=='string'||!workspace||!target)return false
+ if(controlChars.test(workspace)||controlChars.test(target))return false
+ if(isWindowsAbsolute(workspace)){
+  if(!isWindowsAbsolute(target))return false
+  const rest=/^[A-Za-z]:/.test(target)?target.slice(2):target
+  if(rest.includes(':'))return false
+  const root=workspace.split(/[\\/]+/).filter(Boolean).map(segment=>segment.toLowerCase())
+  const parts=target.split(/[\\/]+/).filter(Boolean).map(segment=>segment.toLowerCase())
+  if(parts.some(segment=>segment==='.'||segment==='..')||parts.length<root.length)return false
+  return root.every((segment,index)=>parts[index]===segment)
+ }
+ if(!workspace.startsWith('/')||!target.startsWith('/'))return false
+ const root=workspace.split('/').filter(Boolean)
+ const parts=target.split('/').filter(Boolean)
+ if(parts.some(segment=>segment==='.'||segment==='..')||parts.length<root.length)return false
+ return root.every((segment,index)=>parts[index]===segment)
 }
 
-function endpointArg(value:unknown,name:string):{host:string;path:string}{
- if(!isObject(value))throw new Error(`invalid ${name}`)
- noExtra(value,['host','path'])
- const host=stringArg(value.host,`${name}.host`,256)
- if(host.trim()!==host)throw new Error(`invalid ${name}.host`)
- return {host,path:stringArg(value.path,`${name}.path`,4096)}
-}
-
-function transferArgs(args:Args){
- noExtra(args,['source','destination','strategy','revision','untracked','overwrite'])
- const source=endpointArg(args.source,'source'),destination=endpointArg(args.destination,'destination')
- const sourceLocal=source.host==='local',destinationLocal=destination.host==='local'
- if(sourceLocal===destinationLocal)throw new Error('exactly one endpoint must be local')
- let strategy:string|undefined
- if(args.strategy!==undefined){
-  if(typeof args.strategy!=='string'||!validStrategy[args.strategy])throw new Error('invalid strategy')
-  strategy=args.strategy
- }
- let revision:string|undefined
- if(args.revision!==undefined){
-  revision=stringArg(args.revision,'revision',256)
-  if(/[\x00-\x1f\x7f]/.test(revision))throw new Error('invalid revision')
- }
- let untracked:string[]|undefined
- if(args.untracked!==undefined){
-  if(!Array.isArray(args.untracked)||args.untracked.length>1000)throw new Error('invalid untracked')
-  untracked=args.untracked.map(item=>{
-   if(typeof item!=='string'||!item||item.length>4096||item.includes('\0'))throw new Error('invalid untracked')
-   return item
-  })
- }
- let overwrite:boolean|undefined
- if(args.overwrite!==undefined){
-  if(typeof args.overwrite!=='boolean')throw new Error('invalid overwrite')
-  overwrite=args.overwrite
- }
- const clean:Args={source,destination}
- if(strategy!==undefined)clean.strategy=strategy
- if(revision!==undefined)clean.revision=revision
- if(untracked!==undefined)clean.untracked=untracked
- if(overwrite!==undefined)clean.overwrite=overwrite
- if(strategy&&strategy!=='file'&&!sourceLocal)throw new Error('source must be local')
- const remoteHost=sourceLocal?destination.host:source.host
- return {
-  clean,
-  source,
-  destination,
-  strategy:strategy??'file',
-  revision,
-  untracked,
-  overwrite:overwrite===true,
-  remoteHost,
-  direction:sourceLocal?'upload':'download',
-  remotePath:sourceLocal?destination.path:source.path,
- }
+function parseHello(value:unknown):Hello{
+ if(!isObject(value)||value.version!==2)throw new Error('incompatible remote peer')
+ const {receiver_id,enabled,workspace,info}=value
+ if(typeof receiver_id!=='string'||!receiver_id||controlChars.test(receiver_id))throw new Error('incompatible remote peer')
+ if(typeof enabled!=='boolean')throw new Error('incompatible remote peer')
+ if(workspace!==undefined&&(typeof workspace!=='string'||!workspace||controlChars.test(workspace)))throw new Error('incompatible remote peer')
+ return {version:2,receiver_id,enabled,...(workspace!==undefined?{workspace}:{}),...(info!==undefined?{info}:{})}
 }
 
 function tailText(value:string,limit:number):string{
@@ -169,7 +115,7 @@ function tailText(value:string,limit:number):string{
 
 function preDispatch(error:unknown):boolean{
  const message=error instanceof Error?error.message:String(error)
- return /invalid coordinator binding|coordinator window is not connected|invalid remote host|invalid remote payload|owner mismatch|remote disabled|unknown peer|invalid payload|not connected/i.test(message)
+ return /invalid coordinator binding|coordinator window is not connected|invalid remote host|invalid remote payload|owner mismatch|remote disabled|invalid payload|not connected|remote wire closed/i.test(message)
 }
 
 function sleep(ms:number,signal:AbortSignal):Promise<void>{
@@ -207,7 +153,6 @@ function raceCall<T>(promise:Promise<T>,signal:AbortSignal,deadline?:number):Pro
 }
 
 export class RemoteController{
- private readonly dir:string
  private readonly closeAbort=new AbortController()
  private readonly inFlight=new Set<string>()
  private readonly pollBackoff=new Map<string,PollBackoff>()
@@ -218,7 +163,6 @@ export class RemoteController{
  private ticking=false
 
  constructor(private readonly b:Broker,private readonly wire:RemoteWire){
-  this.dir=b.opts.dataDir
   b.store.db.exec(`CREATE TABLE IF NOT EXISTS remote_jobs(
    job_id TEXT PRIMARY KEY,
    owner TEXT NOT NULL,
@@ -238,9 +182,15 @@ export class RemoteController{
    client_request_id TEXT,
    pane TEXT NOT NULL,
    window_key TEXT NOT NULL,
+   project TEXT,
+   receiver_id TEXT,
    updated_at INTEGER NOT NULL
   );
   CREATE UNIQUE INDEX IF NOT EXISTS remote_jobs_request ON remote_jobs(owner,client_request_id) WHERE client_request_id IS NOT NULL;`)
+  const columns=b.store.db.query<{name:string},[]>("PRAGMA table_info(remote_jobs)").all().map(column=>column.name)
+  if(!columns.includes('project'))b.store.db.exec('ALTER TABLE remote_jobs ADD COLUMN project TEXT')
+  if(!columns.includes('receiver_id'))b.store.db.exec('ALTER TABLE remote_jobs ADD COLUMN receiver_id TEXT')
+  try{b.store.db.run("UPDATE remote_jobs SET state='unknown',updated_at=? WHERE state='running' AND (project IS NULL OR receiver_id IS NULL)",[Date.now()])}catch{}
   this.scheduleNext()
  }
 
@@ -293,40 +243,49 @@ export class RemoteController{
   if(args.details!==undefined&&typeof args.details!=='boolean')throw new Error('invalid details')
   const details=args.details===true
   const toolchains=toolchainsArg(args.toolchains)
+  const project=this.b.remotePolicy.project(this.assertBinding(binding))
   const listed=await this.wire.list(binding)
-  const peers=new Map<string,Peer>(config(this.dir).peers.map(peer=>[peer.name,peer] as const))
-  const wantsInfo=details||(toolchains!==undefined&&toolchains.length>0)
-  if(wantsInfo){
-   for(const host of listed){
-    if(host.kind!=='remote'||host.state!=='connected')continue
-    const peer=peers.get(host.name)
-    if(peer)allowed(peer,'info',false)
-   }
-  }
+  const helloArgs:HelloArgs={}
+  if(details)helloArgs.details=true
+  if(toolchains!==undefined)helloArgs.toolchains=toolchains
   const linked=this.link(signal)
   try{
-   const hosts=await Promise.all(listed.map(async host=>{
-    if(host.kind!=='remote'||host.state!=='connected')return host
-    if(!peers.has(host.name))return {...host,compatible:false,error:'peer not configured'}
-    const helloArgs:HelloArgs={}
-    if(details)helloArgs.details=true
-    if(toolchains!==undefined)helloArgs.toolchains=toolchains
+   const hosts=await Promise.all(listed.map(async(host):Promise<Host>=>{
+    if(host.kind!=='remote')return host
+    if(host.state!=='connected'){
+     const result:Host={...host,compatible:false,error:host.error??'host disconnected'}
+     delete result.enabled
+     delete result.workspace
+     delete result.receiver_id
+     delete result.info
+     return result
+    }
     try{
-     const hello=await raceCall(this.hello(binding,host.name,helloArgs),linked.signal,Date.now()+listHelloTimeoutMs)
-     return {...host,compatible:true,...(hello.info!==undefined?{info:hello.info}:{})}
+     const hello=await raceCall(this.hello(binding,host.name,project.id,helloArgs),linked.signal,Date.now()+listHelloTimeoutMs)
+     const result:Host={...host,compatible:true,enabled:hello.enabled,receiver_id:hello.receiver_id}
+     if(hello.workspace!==undefined)result.workspace=hello.workspace
+     else delete result.workspace
+     if(hello.info!==undefined)result.info=hello.info
+     else delete result.info
+     return result
     }catch{
      if(linked.signal.aborted)throw new Error('remote request aborted')
-     return {...host,compatible:false,error:'remote peer unavailable or incompatible'}
+     const result:Host={...host,compatible:false,error:'remote peer unavailable or incompatible'}
+     delete result.enabled
+     delete result.workspace
+     delete result.receiver_id
+     delete result.info
+     return result
     }
    }))
-   this.assertBinding(binding)
+   this.recheck(binding,project,linked.signal)
    return {hosts}
   }finally{linked.dispose()}
  }
 
  private async exec(binding:CoordinatorBinding,args:Args,signal?:AbortSignal){
   noExtra(args,['host','argv','cwd','timeout_ms','background','client_request_id'])
-  const {host,peer}=hostArg(this.dir,args.host)
+  const host=validHost(args.host)
   const argv=argvArg(args.argv)
   const cwd=stringArg(args.cwd,'cwd')
   const timeout_ms=timeoutArg(args.timeout_ms)
@@ -334,40 +293,28 @@ export class RemoteController{
   const background=args.background===true
   const client_request_id=requestIdArg(args.client_request_id)
   if(signal?.aborted)throw new Error('remote request aborted')
+  const project=this.b.remotePolicy.project(this.assertBinding(binding))
+  const encoded=JSON.stringify(argv)
   if(client_request_id){
-   const existing=this.b.store.db.query<JobRow,[string,string]>('SELECT * FROM remote_jobs WHERE owner=? AND client_request_id=?').get(binding.id,client_request_id)
+   const existing=this.findRequest(binding.id,client_request_id)
    if(existing){
-    if(existing.host!==host||existing.argv!==JSON.stringify(argv)||existing.cwd!==cwd||(existing.timeout_ms??undefined)!==timeout_ms||!!existing.background!==background)throw new Error('client_request_id conflict')
+    this.checkRequest(existing,host,encoded,cwd,timeout_ms,background,project.id)
     return this.replay(binding,existing,signal)
    }
   }
-  if(!peer.operations.includes('exec'))throw new Error('operation not allowed')
-  if(peer.mode==='trusted')allowed(peer,'exec',false,argv)
-  const remote=await this.hello(binding,host,{})
-  if(signal?.aborted)throw new Error('remote request aborted')
-  this.assertBinding(binding)
-  if(this.closed)throw new Error('remote controller closed')
-  let approved=false
-  if(peer.mode==='ask'||remote.mode==='ask'){
-   const detail=`Run on ${host}: argv=${JSON.stringify(argv)} cwd=${cwd} timeout_ms=${timeout_ms!==undefined?timeout_ms:'none'}`
-   approved=await this.wire.approve(binding,detail)
-   if(signal?.aborted)throw new Error('remote request aborted')
-   if(approved!==true)throw new Error('remote execution approval denied')
-  }
-  if(signal?.aborted)throw new Error('remote request aborted')
-  allowed(peer,'exec',approved,argv)
-  this.assertBinding(binding)
-  if(this.closed)throw new Error('remote controller closed')
+  const hello=await this.prepare(binding,host,project,signal)
+  if(!remotePathUnder(hello.workspace,cwd))throw new Error('cwd outside remote workspace')
+  await this.authorize(binding,project,host,hello,`Run on ${host}: argv=${encoded} cwd=${cwd} timeout_ms=${timeout_ms!==undefined?timeout_ms:'none'}`,'remote execution approval denied',signal)
   const job_id=`rj_${randomBytes(16).toString('hex')}`
   const startedAt=Date.now()
   try{
-   this.b.store.db.run(`INSERT INTO remote_jobs(job_id,owner,host,argv,cwd,timeout_ms,background,state,started_at,wake_sent,client_request_id,pane,window_key,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-    [job_id,binding.id,host,JSON.stringify(argv),cwd,timeout_ms??null,background?1:0,'running',startedAt,0,client_request_id??null,binding.pane,binding.windowKey,startedAt])
+   this.b.store.db.run(`INSERT INTO remote_jobs(job_id,owner,host,argv,cwd,timeout_ms,background,state,started_at,wake_sent,client_request_id,pane,window_key,project,receiver_id,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    [job_id,binding.id,host,encoded,cwd,timeout_ms??null,background?1:0,'running',startedAt,0,client_request_id??null,binding.pane,binding.windowKey,project.id,hello.receiver_id,startedAt])
   }catch(error){
    if(client_request_id){
-    const existing=this.b.store.db.query<JobRow,[string,string]>('SELECT * FROM remote_jobs WHERE owner=? AND client_request_id=?').get(binding.id,client_request_id)
+    const existing=this.findRequest(binding.id,client_request_id)
     if(existing){
-     if(existing.host!==host||existing.argv!==JSON.stringify(argv)||existing.cwd!==cwd||(existing.timeout_ms??undefined)!==timeout_ms||!!existing.background!==background)throw new Error('client_request_id conflict')
+     this.checkRequest(existing,host,encoded,cwd,timeout_ms,background,project.id)
      return this.replay(binding,existing,signal)
     }
    }
@@ -380,7 +327,7 @@ export class RemoteController{
   try{
    let response:unknown
    try{
-    const payload:Payload={owner:binding.id,op:'exec',args:{job_id,argv,cwd,...(timeout_ms!==undefined?{timeout_ms}:{})},approved}
+    const payload:Payload={owner:binding.id,op:'exec',args:{job_id,argv,cwd,...(timeout_ms!==undefined?{timeout_ms}:{})},project:project.id,receiver_id:hello.receiver_id}
     response=await raceCall(this.wire.call(binding,host,payload),linked.signal,deadline)
    }catch(error){
     if(this.closed)return this.getJob(job_id)!
@@ -415,8 +362,20 @@ export class RemoteController{
   }
  }
 
+ private findRequest(owner:string,client_request_id:string):JobRow|undefined{
+  return this.b.store.db.query<JobRow,[string,string]>('SELECT * FROM remote_jobs WHERE owner=? AND client_request_id=?').get(owner,client_request_id)??undefined
+ }
+
+ private checkRequest(row:JobRow,host:string,encoded:string,cwd:string,timeout_ms:number|undefined,background:boolean,projectId:string){
+  if(row.host!==host||row.argv!==encoded||row.cwd!==cwd||(row.timeout_ms??undefined)!==timeout_ms||!!row.background!==background||(row.project!==null&&row.project!==projectId))throw new Error('client_request_id conflict')
+ }
+
  private async replay(binding:CoordinatorBinding,row:JobRow,signal?:AbortSignal){
   if(row.background||isTerminal(row.state))return this.jobView(row)
+  if(!row.project||!row.receiver_id){
+   this.markUnknown(row.job_id)
+   return this.getJob(row.job_id)!
+  }
   const linked=this.link(signal)
   const had=this.inFlight.has(row.job_id)
   if(!had)this.inFlight.add(row.job_id)
@@ -426,8 +385,7 @@ export class RemoteController{
     const current=this.ownerBinding(binding.id)
     if(!current||!sameBinding(current,binding))return this.getJob(row.job_id)!
     try{
-     const payload:Payload={owner:binding.id,op:'status',args:{job_id:row.job_id},approved:false}
-     const response=await raceCall(this.wire.call(current,row.host,payload),linked.signal)
+     const response=await raceCall(this.wire.call(current,row.host,this.jobPayload(row,'status',{job_id:row.job_id})),linked.signal)
      const fresh=this.row(row.job_id)
      if(!fresh)return this.getJob(row.job_id)!
      const applied=this.applyRemoteJob(fresh,response)
@@ -435,6 +393,7 @@ export class RemoteController{
      if(applied.job.state!=='running')return applied.job
     }catch(error){
      if(error instanceof Error&&/stale coordinator attachment/.test(error.message))throw error
+     if(isRemoteError(error)&&!(error instanceof Error&&/unknown job/i.test(error.message)))throw error
      this.markUnknown(row.job_id)
      return this.getJob(row.job_id)!
     }
@@ -463,9 +422,11 @@ export class RemoteController{
    const active=this.ownerBinding(owner)
    if(!active){this.markUnknown(job_id);job=this.getJob(job_id)!;break}
    if(!sameBinding(active,binding))throw new Error('stale coordinator attachment')
+   const row=this.row(job_id)
+   if(!row)break
+   if(!row.project||!row.receiver_id){this.markUnknown(job_id);job=this.getJob(job_id)!;break}
    try{
-    const payload:Payload={owner,op:'status',args:{job_id},approved:false}
-    const response=await raceCall(this.wire.call(active,job.host,payload),signal,deadline)
+    const response=await raceCall(this.wire.call(active,row.host,this.jobPayload(row,'status',{job_id})),signal,deadline)
     const fresh=this.row(job_id)
     if(!fresh)break
     const applied=this.applyRemoteJob(fresh,response)
@@ -502,16 +463,17 @@ export class RemoteController{
   if(args.offset!==undefined&&(typeof args.offset!=='number'||!Number.isSafeInteger(args.offset)||args.offset<0))throw new Error('invalid offset')
   if(action!=='output'&&(args.stream!==undefined||args.offset!==undefined))throw new Error('invalid remote_job args')
   const row=this.ownedRow(binding.id,job_id)
-  const {host,peer}=hostArg(this.dir,row.host)
   if(action==='status'){
    if(isTerminal(row.state))return this.jobView(row)
-   allowed(peer,'status',false)
+   if(!row.project||!row.receiver_id){
+    this.markUnknown(job_id)
+    return this.getJob(job_id)!
+   }
    const linked=this.link(signal)
    try{
     let response:unknown
     try{
-     const payload:Payload={owner:binding.id,op:'status',args:{job_id},approved:false}
-     response=await raceCall(this.wire.call(binding,host,payload),linked.signal)
+     response=await raceCall(this.wire.call(binding,row.host,this.jobPayload(row,'status',{job_id})),linked.signal)
     }catch(error){
      if(isRemoteError(error)&&!(error instanceof Error&&/unknown job/i.test(error.message)))throw error
      this.markUnknown(job_id)
@@ -525,45 +487,35 @@ export class RemoteController{
    }finally{linked.dispose()}
   }
   if(action==='output'){
-   allowed(peer,'output',false)
+   if(!row.project||!row.receiver_id)throw new Error('remote job has no pinned target')
    const stream=args.stream==='stderr'?'stderr':'stdout'
    const offset=typeof args.offset==='number'?args.offset:0
    const linked=this.link(signal)
    try{
-    const payload:Payload={owner:binding.id,op:'output',args:{job_id,stream,offset},approved:false}
-    const response=await raceCall(this.wire.call(binding,host,payload),linked.signal)
+    const response=await raceCall(this.wire.call(binding,row.host,this.jobPayload(row,'output',{job_id,stream,offset})),linked.signal)
     if(!isObject(response))throw new Error('invalid remote output response')
-    const {text,has_more,next_offset,truncated,dropped_bytes}=response
-    if(typeof text!=='string'||typeof has_more!=='boolean'||typeof next_offset!=='number'||!Number.isSafeInteger(next_offset)||next_offset<0)throw new Error('invalid remote output response')
+    const {text,has_more,next_offset,offset:actualOffset,truncated,dropped_bytes}=response
+    if(typeof text!=='string'||typeof has_more!=='boolean'||typeof next_offset!=='number'||!Number.isSafeInteger(next_offset)||next_offset<0||typeof actualOffset!=='number'||!Number.isSafeInteger(actualOffset)||actualOffset<0||actualOffset>next_offset)throw new Error('invalid remote output response')
     const dropped=typeof dropped_bytes==='number'&&Number.isSafeInteger(dropped_bytes)&&dropped_bytes>=0?dropped_bytes:0
-    return {job_id,host,stream,offset,next_offset,has_more,text,truncated:truncated===true,dropped_bytes:dropped}
+    return {job_id,host:row.host,stream,offset:actualOffset,next_offset,has_more,text,truncated:truncated===true,dropped_bytes:dropped}
    }finally{linked.dispose()}
   }
   if(isTerminal(row.state))return this.jobView(row)
   if(signal?.aborted)throw new Error('remote request aborted')
-  if(!peer.operations.includes('cancel'))throw new Error('operation not allowed')
-  if(peer.mode==='trusted')allowed(peer,'cancel',false)
-  const remote=await this.hello(binding,host,{})
-  this.assertBinding(binding)
-  if(this.closed)throw new Error('remote controller closed')
-  let approved=false
-  if(peer.mode==='ask'||remote.mode==='ask'){
-   const detail=`Cancel job ${job_id} on ${host}: argv=${JSON.stringify(this.argv(row))} cwd=${row.cwd}`
-   approved=await this.wire.approve(binding,detail)
-   if(signal?.aborted)throw new Error('remote request aborted')
-   if(approved!==true)throw new Error('remote cancel approval denied')
+  if(!row.project||!row.receiver_id){
+   this.markUnknown(job_id)
+   return this.getJob(job_id)!
   }
-  if(signal?.aborted)throw new Error('remote request aborted')
-  allowed(peer,'cancel',approved)
-  this.assertBinding(binding)
-  if(this.closed)throw new Error('remote controller closed')
-  if(signal?.aborted)throw new Error('remote request aborted')
+  const project=this.b.remotePolicy.project(this.assertBinding(binding))
+  if(project.id!==row.project)throw new Error('remote job project changed')
+  const hello=await this.prepare(binding,row.host,project,signal)
+  if(hello.receiver_id!==row.receiver_id)throw new Error('remote receiver changed')
+  await this.authorize(binding,project,row.host,hello,`Cancel job ${job_id} on ${row.host}: argv=${JSON.stringify(this.argv(row))} cwd=${row.cwd}`,'remote cancel approval denied',signal)
   const linked=this.link(signal)
   try{
    let response:unknown
    try{
-    const payload:Payload={owner:binding.id,op:'cancel',args:{job_id},approved}
-    response=await raceCall(this.wire.call(binding,host,payload),linked.signal)
+    response=await raceCall(this.wire.call(binding,row.host,this.jobPayload(row,'cancel',{job_id})),linked.signal)
    }catch(error){
     if(isRemoteError(error)&&!(error instanceof Error&&/unknown job/i.test(error.message)))throw error
     this.markUnknown(job_id)
@@ -579,45 +531,40 @@ export class RemoteController{
 
  private async transfer(binding:CoordinatorBinding,args:Args,signal?:AbortSignal){
   const {clean,source,destination,strategy,revision,untracked,overwrite,remoteHost,direction,remotePath}=transferArgs(args)
-  const {peer}=hostArg(this.dir,remoteHost)
+  const host=validHost(remoteHost)
   if(signal?.aborted)throw new Error('remote request aborted')
-  if(!peer.operations.includes(direction))throw new Error('operation not allowed')
-  if(peer.mode==='trusted')allowed(peer,direction,false)
-  const remote=await this.hello(binding,remoteHost,{})
-  this.assertBinding(binding)
-  if(this.closed)throw new Error('remote controller closed')
-  let approved=false
-  if(peer.mode==='ask'||remote.mode==='ask'){
-   const parts=[
-    `source=${source.host}:${source.path}`,
-    `destination=${destination.host}:${destination.path}`,
-    `direction=${direction}`,
-    `strategy=${strategy}`,
-    ...(revision!==undefined?[`revision=${revision}`]:[]),
-    `untracked=${JSON.stringify(untracked??[])}`,
-    `overwrite=${overwrite}`,
-   ]
-   approved=await this.wire.approve(binding,`Transfer on ${remoteHost}: ${parts.join(' ')}`)
-   if(signal?.aborted)throw new Error('remote request aborted')
-   if(approved!==true)throw new Error('remote transfer approval denied')
-  }
-  if(signal?.aborted)throw new Error('remote request aborted')
-  allowed(peer,direction,approved)
-  this.assertBinding(binding)
-  if(this.closed)throw new Error('remote controller closed')
-  if(signal?.aborted)throw new Error('remote request aborted')
+  const project=this.b.remotePolicy.project(this.assertBinding(binding))
+  const peer:Peer={name:host,roots:[project.root]}
+  const sourceLocal=source.host==='local'
+  safePath(peer,sourceLocal?source.path:destination.path,!sourceLocal)
+  const hello=await this.prepare(binding,host,project,signal)
+  if(!remotePathUnder(hello.workspace,remotePath))throw new Error('path outside remote workspace')
+  const detail=`Transfer on ${host}: source=${source.host}:${source.path} destination=${destination.host}:${destination.path} direction=${direction} strategy=${strategy}${revision!==undefined?` revision=${revision}`:''} untracked=${JSON.stringify(untracked??[])} overwrite=${overwrite}`
+  const epoch=await this.authorize(binding,project,host,hello,overwrite?`Overwrite on ${host}: ${detail}`:detail,overwrite?'remote overwrite approval denied':'remote transfer approval denied',signal,overwrite)
   const linked=this.link(signal)
   const startedAt=Date.now()
   const id=`rt_${randomBytes(16).toString('hex')}`
-  const entry:TransferEntry={id,owner:binding.id,host:remoteHost,path:remotePath,bytes:0,total:0,startedAt}
+  const entry:TransferEntry={id,owner:binding.id,host,path:remotePath,bytes:0,total:0,startedAt}
   this.transfers.set(id,entry)
   this.emitTray(binding.id,binding.pane)
   let lastEmit=0
   try{
-   return await transferRemote(peer,binding.id,clean,approved,(op,opArgs)=>{
+   return await transferRemote(peer,binding.id,clean,async(op,opArgs)=>{
+    if(this.closed)throw new Error('remote controller closed')
+    const abort=op.endsWith('.abort')
+    if(linked.signal.aborted&&!abort)throw new Error('transfer aborted')
     this.assertBinding(binding)
-    const payload:Payload={owner:binding.id,op,args:opArgs,approved}
-    return this.wire.call(binding,remoteHost,payload)
+    if(!abort){
+     this.recheck(binding,project,linked.signal)
+     if(this.b.remotePolicy.epoch()!==epoch)throw new Error('remote approval revoked')
+    }
+    const payload:Payload={owner:binding.id,op,args:opArgs,project:project.id,receiver_id:hello.receiver_id}
+    const result=await this.wire.call(binding,host,payload)
+    if(!abort){
+     this.recheck(binding,project,linked.signal)
+     if(this.b.remotePolicy.epoch()!==epoch)throw new Error('remote approval revoked')
+    }
+    return result
    },(bytes,total)=>{
     entry.bytes=bytes
     entry.total=total
@@ -631,14 +578,67 @@ export class RemoteController{
   }
  }
 
- private async hello(binding:CoordinatorBinding,host:string,args:HelloArgs):Promise<HelloResult>{
+ private async hello(binding:CoordinatorBinding,host:string,project:string,args:HelloArgs):Promise<Hello>{
   this.assertBinding(binding)
-  const payload:Payload={owner:binding.id,op:'hello',args,approved:false}
+  const payload:Payload={owner:binding.id,op:'hello',args,project}
   const response=await this.wire.call(binding,host,payload)
-  if(!isObject(response)||response.version!==1)throw new Error('incompatible remote peer')
-  const mode=response.mode
-  if(mode!=='ask'&&mode!=='trusted')throw new Error('incompatible remote peer')
-  return {version:1,mode,...(response.info!==undefined?{info:response.info}:{})}
+  return parseHello(response)
+ }
+
+ private async prepare(binding:CoordinatorBinding,host:string,project:Project,signal?:AbortSignal):Promise<Hello&{workspace:string}>{
+  const hello=await this.hello(binding,host,project.id,{})
+  if(signal?.aborted)throw new Error('remote request aborted')
+  if(!hello.enabled)throw new Error('remote receiver disabled')
+  if(!hello.workspace)throw new Error('incompatible remote peer')
+  this.recheck(binding,project,signal)
+  return hello as Hello&{workspace:string}
+ }
+
+ private recheck(binding:CoordinatorBinding,project:Project,signal?:AbortSignal){
+  if(signal?.aborted)throw new Error('remote request aborted')
+  const current=this.assertBinding(binding)
+  if(this.closed)throw new Error('remote controller closed')
+  const fresh=this.b.remotePolicy.project(current)
+  if(fresh.id!==project.id||fresh.root!==project.root)throw new Error('coordinator project changed')
+ }
+
+ private async revalidate(binding:CoordinatorBinding,project:Project,host:string,expected:Hello&{workspace:string},signal?:AbortSignal){
+  this.recheck(binding,project,signal)
+  const hello=await this.hello(binding,host,project.id,{})
+  if(!hello.enabled)throw new Error('remote receiver disabled')
+  if(!hello.workspace)throw new Error('incompatible remote peer')
+  if(hello.receiver_id!==expected.receiver_id||hello.workspace!==expected.workspace)throw new Error('remote receiver changed')
+  this.recheck(binding,project,signal)
+ }
+
+ private async authorize(binding:CoordinatorBinding,project:Project,host:string,hello:Hello&{workspace:string},detail:string,denied:string,signal?:AbortSignal,onceOnly=false):Promise<number>{
+  const policy=this.b.remotePolicy
+  const epoch=policy.epoch()
+  const granted=!onceOnly&&policy.granted(binding,project.root,host,hello.receiver_id)
+  let decision:Decision|undefined
+  if(!granted){
+   decision=await this.approve(binding,detail,host,project.root,onceOnly,signal)
+   if(decision==='deny'||(onceOnly&&decision!=='once'))throw new Error(denied)
+   if(policy.epoch()!==epoch)throw new Error('remote approval revoked')
+   await this.revalidate(binding,project,host,hello,signal)
+   if(policy.epoch()!==epoch)throw new Error('remote approval revoked')
+  }
+  if(decision==='session'||decision==='project')policy.grant(binding,project.root,host,hello.receiver_id,decision)
+  this.recheck(binding,project,signal)
+  return epoch
+ }
+
+ private async approve(binding:CoordinatorBinding,detail:string,host:string,projectRoot:string,onceOnly:boolean,signal?:AbortSignal):Promise<Decision>{
+  const decision=await this.wire.approve(binding,detail,host,projectRoot,onceOnly)
+  if(signal?.aborted)throw new Error('remote request aborted')
+  if(decision==='deny'||decision==='once')return decision
+  if(decision==='session'||decision==='project')return onceOnly?'deny':decision
+  throw new Error('invalid remote approval')
+ }
+
+ private jobPayload(row:JobRow,op:string,args:unknown):Payload{
+  if(!row.project||!row.receiver_id)throw new Error('remote job has no pinned target')
+  return {owner:row.owner,op,args,project:row.project,receiver_id:row.receiver_id}
  }
 
  private schedulePoll(delay:number){
@@ -660,7 +660,7 @@ export class RemoteController{
   if(this.closed)return
   let rows:{job_id:string;state:string;owner:string;background:number}[]
   try{
-   rows=this.b.store.db.query<{job_id:string;state:string;owner:string;background:number},[]>("SELECT job_id,state,owner,background FROM remote_jobs WHERE state IN ('running','unknown') AND ((background=1 AND wake_sent=0) OR background=0)").all()
+   rows=this.b.store.db.query<{job_id:string;state:string;owner:string;background:number},[]>("SELECT job_id,state,owner,background FROM remote_jobs WHERE state IN ('running','unknown') AND project IS NOT NULL AND receiver_id IS NOT NULL AND ((background=1 AND wake_sent=0) OR background=0)").all()
   }catch{return}
   const now=Date.now()
   let next=Infinity
@@ -691,7 +691,7 @@ export class RemoteController{
   if(this.closed||this.ticking)return
   this.ticking=true
   try{
-   const rows=this.b.store.db.query<JobRow,[]>("SELECT * FROM remote_jobs WHERE state IN ('running','unknown') AND ((background=1 AND wake_sent=0) OR background=0) ORDER BY started_at").all()
+   const rows=this.b.store.db.query<JobRow,[]>("SELECT * FROM remote_jobs WHERE state IN ('running','unknown') AND project IS NOT NULL AND receiver_id IS NOT NULL AND ((background=1 AND wake_sent=0) OR background=0) ORDER BY started_at").all()
    if(!rows.length)return
    const byOwner=new Map<string,JobRow[]>()
    for(const row of rows){
@@ -719,15 +719,6 @@ export class RemoteController{
       const back=this.pollBackoff.get(row.job_id)
       if(back&&back.key===key&&back.nextAt>now)continue
      }
-     try{
-      const peer=peerFor(this.dir,row.host)
-      allowed(peer,'status',false)
-     }catch{
-      this.notePollFailure(row.job_id,key)
-      this.markUnknown(row.job_id)
-      this.emitTray(owner)
-      continue
-     }
      this.inFlight.add(row.job_id)
      void this.pollJob(owner,row,key)
     }
@@ -744,7 +735,7 @@ export class RemoteController{
    const current=this.ownerBinding(owner)
    if(!current)return
    if(`${current.connection}\n${current.generation}\n${current.windowKey}`!==key)return
-   const payload:Payload={owner,op:'status',args:{job_id:row.job_id},approved:false}
+   const payload=this.jobPayload(row,'status',{job_id:row.job_id})
    const response=await this.wire.call(current,row.host,payload)
    if(this.closed)return
    const after=this.ownerBinding(owner)
@@ -882,10 +873,11 @@ export class RemoteController{
   }catch{return undefined}
  }
 
- private assertBinding(binding:CoordinatorBinding){
+ private assertBinding(binding:CoordinatorBinding):CoordinatorBinding{
   if(!binding||typeof binding.id!=='string'||!binding.id||typeof binding.pane!=='string'||!binding.pane||typeof binding.windowKey!=='string'||typeof binding.connection!=='string'||!binding.connection||!Number.isSafeInteger(binding.generation))throw new Error('invalid coordinator binding')
   const current=this.b.coordinators.assertOwner({pane:binding.pane,connection:binding.connection,generation:binding.generation})
   if(current.id!==binding.id||current.pane!==binding.pane||current.windowKey!==binding.windowKey||current.generation!==binding.generation||current.connection!==binding.connection||current.readOnly)throw new Error('stale coordinator attachment')
+  return current
  }
 
  private link(signal?:AbortSignal){

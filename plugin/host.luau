@@ -829,14 +829,23 @@ end
 local function reply_remote_error(ev, message)
 	reply_remote(ev, {error = message})
 end
+local remote_protocol = "tern-orch-remote-v2"
 local function remote_inbound(ev)
 	local data = type(ev) == "table" and ev.data or nil
-	local client = type(ev) == "table" and ev.client or nil
-	if type(client) ~= "number" or client <= 0 or client ~= math.floor(client) or type(ev.window) ~= "string" then
+	if type(ev) ~= "table" or type(ev.client) ~= "number" or ev.client <= 0 or ev.client == math.huge or ev.client ~= math.floor(ev.client) or type(ev.window) ~= "string" then
 		reply_remote_error(ev, "Invalid remote message origin")
 		return nil
 	end
-	if type(data) ~= "table" or data.protocol ~= "tern-orch-remote-v1" or type(data.envelope) ~= "table" then
+	local client = ev.client
+	if type(data) ~= "table" then
+		reply_remote_error(ev, "Invalid remote message")
+		return nil
+	end
+	if data.protocol ~= remote_protocol then
+		reply_remote_error(ev, data.protocol == "tern-orch-remote-v1" and "Incompatible remote peer: protocol v1 is no longer supported" or "Unsupported remote protocol")
+		return nil
+	end
+	if type(data.envelope) ~= "table" then
 		reply_remote_error(ev, "Invalid remote message")
 		return nil
 	end

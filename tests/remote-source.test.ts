@@ -38,7 +38,7 @@ function commit(repo:string,message:string):string{
 }
 
 function peerFor(root:string):Peer{
- return {name:'local',key:'a'.repeat(64),mode:'trusted',roots:[root],operations:['exec','cancel','upload','download','info'],commands:[]}
+ return {name:'local',roots:[root]}
 }
 
 function installHooks(repo:string):void{
