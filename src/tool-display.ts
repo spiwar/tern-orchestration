@@ -1,5 +1,7 @@
 import {formatModelLabel} from './model-icons'
+import {shellIntent,shellWrapper,unwrapShellCommand} from './shell-intent'
 import type {ToolEvent} from './types'
+export {shellIntent,unwrapShellCommand}
 
 type Props=Record<string,any>
 type Node={id:string;k:string;p?:Props;c?:Node[]}
@@ -59,46 +61,36 @@ function icon(value:unknown){
  const key=value.trim().toLowerCase().replace(/[_-]/g,'').replace(/^web (search|fetch)$/,'web$1')
  if(Object.hasOwn(icons,key))return icons[key]
 }
-function shellWrapper(command:string){
- const match=/^(?:"([^"]+)"|'([^']+)'|([a-z]:[\\/][\w .\\/-]*[\\/](?:pwsh|powershell|cmd)\.exe|[^\s"']+))\s+([\s\S]+)$/i.exec(command.trim())
- if(!match)return
- if(match[3]&&/\.(?:exe|com|bat|cmd)\s|\s\.{0,2}[\\/]/i.test(match[3]))return
- const program=(match[1]??match[2]??match[3]).split(/[\\/]/).pop()!
- const powershell=/^(?:pwsh|powershell)(?:\.exe)?$/i.test(program)
- const flags=powershell?/^(?:-(?:NoLogo|NoProfile|NonInteractive|NoExit|ExecutionPolicy\s+\w+)\s+)*-(?:Command|c)\s+/i
-  :/^cmd(?:\.exe)?$/i.test(program)?/^(?:\/[dsq]\s+)*\/c\s+/i
-  :/^(?:ba|z)?sh$/.test(program)?/^-(?:lc|c)\s+/:undefined
- const prefix=flags?.exec(match[4])
- if(!prefix)return
- let script=match[4].slice(prefix[0].length)
- if(powershell&&/^["']/.test(script)){
-  const quote=script[0]
-  if(script.endsWith(quote))script=script.slice(1,-1)
-  else if(!script.includes(quote,1)||command.length>=4096)script=script.slice(1)
- }else if(/^"(?:[^"\\]|\\[\s\S])*"$|^'[^']*'$/.test(script))script=script.slice(1,-1)
- if(script.trim())return {script,powershell}
+function isCodeLabel(value:string){
+ const label=value.trim()
+ if(!label)return false
+ if(icon(label))return true
+ if(/^[a-z][a-z0-9]*(?:[_-][a-z0-9]+)+$/i.test(label))return true
+ if(/^[a-z0-9][\w.-]*(?:[/\\][\w.-]+)+$/i.test(label))return true
+ if(/^\$?[A-Za-z_][A-Za-z0-9_:]*=|;|&&|\|\||\$\(|`/.test(label))return true
+ return /^(?:run|execute)\s+(?:a\s+)?command$|^(?:bash|shell|terminal|powershell|exec|cmd)(?:\s+(?:command|shell|tool))?$/i.test(label)
 }
-export function unwrapShellCommand(command:string){
- return shellWrapper(command)?.script??command
-}
-function shellHeading(script:string){
- const [program,action]=script.trim().toLowerCase().split(/\s+/,2)
- switch(program.replace(/\.(?:exe|cmd)$/,'')){
-  case 'git':return ['diff','status','log'].includes(action)?'Git '+action:undefined
-  case 'bun':case 'npm':case 'cargo':return action==='test'?'Run tests':undefined
-  case 'pytest':return 'Run tests'
-  case 'bunx':return action==='tsc'?'Typecheck':undefined
-  case 'tsc':return 'Typecheck'
-  case 'rg':case 'select-string':return 'Search'
-  case 'get-content':case 'cat':return 'Read'
-  case 'get-childitem':case 'ls':return 'List'
+type ShellIntentFn=(script:string)=>string|undefined
+function shellIntentReader():ShellIntentFn{
+ let previousCommand:string|undefined
+ let previousScript:string|undefined
+ let result:string|undefined
+ return command=>{
+  if(command===previousCommand)return result
+  previousCommand=command
+  const script=unwrapShellCommand(command)
+  if(script!==previousScript){
+   previousScript=script
+   result=shellIntent(script)
+  }
+  return result
  }
 }
-function shellDisplay(command:string,title?:string){
+function shellDisplay(command:string,title?:string,intent:ShellIntentFn=shellIntent){
  const wrapped=shellWrapper(command)
  const target=wrapped?.script??command
  const shell=wrapped?.powershell||title==='PowerShell'?'PowerShell':'Bash'
- return {target,title:shellHeading(target)??shell,shell,wrapped:!!wrapped}
+ return {target,title:intent(target)??shell,shell,wrapped:!!wrapped}
 }
 export function summarizeShellCommand(command:string){
  return shellDisplay(command).title
@@ -135,7 +127,7 @@ export function mcpCall(title:string,props:Props={}){
  const target=typeof props.target==='string'?props.target.trim():''
  const args=/^(?:[\w.-]+\s*=|\{)/.test(target)
  if(props.targetKind==='command'&&!(args&&isTernServer(slash[1])&&coordinatorTools.has(slash[2])))return
- if(target&&!args&&(target===title||target.startsWith(title+' ')||accessFor(icon(props.name))==='execute'||shellWrapper(target)||shellHeading(target)))return
+ if(target&&!args&&(target===title||target.startsWith(title+' ')||accessFor(icon(props.name))==='execute'||shellWrapper(target)||shellIntent(target)))return
  return {server:canonicalServer(slash[1]),tool:slash[2]}
 }
 function summaryText(value:string,key:string){
@@ -404,21 +396,45 @@ function kindFor(name:string|undefined,target:string){
  const kind=inferToolTargetKind(name,target)
  return kind==='text'?undefined:kind
 }
-function displayShellTarget(props:Props,source:Props){
+function displayShellTarget(props:Props,source:Props,intent:ShellIntentFn=shellIntent){
  const raw:string=props.target
- const display=shellDisplay(raw,props.title)
+ const display=shellDisplay(raw,props.title,intent)
  if(props.targetKind==='text'&&(props.intent===raw||!display.wrapped&&props.command!==raw))return
  props.command??=raw
  props.target=display.target
  if(!props.intent&&(source.target||source.command||source.title===raw||display.wrapped))props.title=display.title
  else if(props.title===raw||typeof props.title==='string'&&shellWrapper(props.title))props.title=display.shell
 }
-export function normalizeToolProps(source:Props,counts:Counts={added:0,removed:0},origin:'acp'|'worker'='acp',resolve?:WorkerResolver,receipt?:Props|Props[]):Props{
+function setupTarget(value:unknown){
+ return typeof value==='string'&&/^(?:\$?[A-Za-z_][A-Za-z0-9_:]*\s*=|(?:export|set|local|declare)\s+[A-Za-z_]\w*=)/.test(value.trim().replace(/^["']+/,''))
+}
+function normalizeShellSetup(props:Props,execute:boolean,intent:ShellIntentFn){
+ if(props.name==='mcp')return
+ const title=props.title
+ if(typeof title==='string'&&(execute||props.targetKind==='command'||/[;\n]/.test(title))&&setupTarget(title)){
+  const inferred=intent(typeof props.command==='string'?props.command:title)
+  props.command??=props.title
+  props.title=props.intent??inferred??(/powershell/i.test(props.title)?'PowerShell':'Bash')
+  if(inferred)props.intent??=inferred
+  props.name??='bash'
+  props.access??='execute'
+  props.targetKind??='command'
+ }
+ if(!execute&&props.name!=='bash'&&props.name!=='shell')return
+ if(props.targetKind!==undefined&&props.targetKind!=='command'&&props.targetKind!=='text')return
+ const command=typeof props.command==='string'?props.command:undefined
+ const script=typeof props.target==='string'?props.target:command&&unwrapShellCommand(command)
+ if(!script||!setupTarget(script))return
+ const inferred=intent(command??script)
+ props.target=inferred&&props.title!==inferred?inferred:undefined
+}
+export function normalizeToolProps(source:Props,counts:Counts={added:0,removed:0},origin:'acp'|'worker'='acp',resolve?:WorkerResolver,receipt?:Props|Props[],intent:ShellIntentFn=shellIntentReader()):Props{
  const props={...source}
  const title=typeof props.title==='string'?props.title.trim():''
  const target=typeof props.target==='string'?props.target:undefined
  const call=toolCall(props)
  if(typeof props.description==='string'&&props.description.trim())props.intent??=props.description
+ if(typeof props.toolSummary==='string'&&props.toolSummary.trim())props.intent??=props.toolSummary.trim()
  let meta=Array.isArray(props.meta)?props.meta:undefined
  const coordinator=call&&isTernServer(call.server)&&coordinatorTools.has(call.tool)
  if(call&&(!call.wrapper||coordinator)){
@@ -442,11 +458,12 @@ export function normalizeToolProps(source:Props,counts:Counts={added:0,removed:0
   const literalList=!props.name&&!props.targetKind&&/^ls\s+\S/.test(title)&&(!target||target===title)
   const commandTitle=wrappedTitle||literalList
   const command:string|undefined=typeof props.command==='string'?props.command:!target&&commandTitle?source.title:undefined
-  const shellTarget=!props.targetKind&&target&&(shellWrapper(target)||!props.name&&!icon(title)&&/\S\s+\S/.test(target)&&shellHeading(target))
+  const shellTarget=!props.targetKind&&target&&(shellWrapper(target)||!props.name&&!icon(title)&&/\S\s+\S/.test(target)&&intent(target))
   const explicitCommand=props.targetKind==='command'||command||commandTitle||shellTarget
   const name=explicitCommand&&accessFor(inferred)!=='execute'?'bash':inferred
-  const raw=command||(accessFor(name)==='execute'?target:undefined)
-  const prose=raw&&title&&!commandTitle&&!icon(title)&&title!==raw.trim()&&title!==target?.trim()
+  const execute=accessFor(name)==='execute'
+  const raw=command||(execute?target:undefined)
+  const prose=raw&&title&&!commandTitle&&!icon(title)&&!isCodeLabel(title)&&title!==raw.trim()&&title!==target?.trim()
    &&title!==unwrapShellCommand(raw).trim()&&!title.endsWith(' '+raw)&&!raw.startsWith(title+' ')
    &&!/^(?:Run command|Tool|Command)$|^(?:Bash|Shell|Terminal|PowerShell|Exec)\s/i.test(title)
   if(prose)props.intent??=title
@@ -457,7 +474,7 @@ export function normalizeToolProps(source:Props,counts:Counts={added:0,removed:0
     props.targetKind='command'
    }else if(title&&!prose&&title!==command&&!wrappedTitle){
     const head=splitToolHead(title)
-    if(head&&(accessFor(name)!=='execute'||origin==='acp'&&!props.intent&&inlineShellCommand(head.title,head.target))){
+    if(head&&(!execute||origin==='acp'&&!props.intent&&inlineShellCommand(head.title,head.target))){
      props.title=head.title
      props.target=head.target
     }
@@ -466,14 +483,19 @@ export function normalizeToolProps(source:Props,counts:Counts={added:0,removed:0
   if(typeof props.target==='string'&&props.target.trim()){
    const kind=props.targetKind??kindFor(name??verb,props.target)
    if(kind)props.targetKind=kind
-   if(kind==='text'&&props.intent&&props.intent!==props.target&&accessFor(name)==='execute')props.command??=props.target
-   if((name==='bash'||name==='shell')&&(kind==='command'||kind==='text'))displayShellTarget(props,source)
+   if(kind==='text'&&props.intent&&props.intent!==props.target&&execute)props.command??=props.target
+   if((name==='bash'||name==='shell')&&(kind==='command'||kind==='text'))displayShellTarget(props,source,intent)
   }
   const access=accessFor(name)??(props.targetKind==='command'?'execute':['path','pattern','query'].includes(props.targetKind)?'read':undefined)
   if(access)props.access??=access
   if(!props.name&&props.targetKind==='path')props.name='read'
   if(!props.name&&props.targetKind==='pattern')props.name='grep'
   if(!props.name&&props.targetKind==='query')props.name='search'
+  if(!props.intent&&typeof props.command==='string'&&(props.targetKind==='command'||execute)){
+   const inferred=intent(props.command)
+   if(inferred)props.intent=inferred
+  }
+  normalizeShellSetup(props,execute,intent)
  }
  if(typeof props.target==='string'){
   const kind=props.targetKind
@@ -491,24 +513,70 @@ export function normalizeToolHead(title?:string,target?:string,targetKind?:strin
  return normalizeToolProps({title,target,targetKind})
 }
 export function workerToolProps(event:ToolEvent,counts:Counts={added:0,removed:0}){
+ return workerToolDisplay(event,counts).props
+}
+function workerToolDisplay(event:ToolEvent,counts:Counts={added:0,removed:0}){
  const {label,kind,target,cwd,t0}=event
  const meta=cwd?[cwd]:undefined
+ const source=event as Props
+ const explicit=[source.intent,source.description,source.toolSummary].find(value=>typeof value==='string'&&value.trim())?.trim()
+ const rawLabel=typeof label==='string'?label.trim():''
+ const targetText=typeof target==='string'?target.trim():''
+ const callProps=toolCall({title:rawLabel,target,targetKind:source.targetKind})
+  ?normalizeToolProps({title:rawLabel,target,meta,at:t0,...(explicit?{intent:explicit}:{})},counts,'worker')
+  :undefined
+ if(callProps?.name==='mcp')return {props:callProps}
+ const wrappedLabel=shellWrapper(rawLabel)
+ const wrappedTarget=targetText===rawLabel?wrappedLabel:shellWrapper(targetText)
+ const labelScript=wrappedLabel?.script
+ const targetScript=wrappedTarget?.script
+ if(callProps)return {props:callProps,labelScript,targetScript}
+ const intent=shellIntentReader()
  const name=icon(kind)??(kind==='command'||event.exitCode!=null?'bash':undefined)
- const head=target?splitToolHead(label):undefined
- const title=head&&head.target===target?head.title:label||'Tool'
- const props=normalizeToolProps({name,title,target,meta,at:t0},counts,'worker')
+ const shell=!!(kind==='execute'||kind==='command'||event.exitCode!=null||accessFor(icon(rawLabel))==='execute'||wrappedLabel||wrappedTarget
+  ||rawLabel&&/[\s;=&|]/.test(rawLabel)&&intent(rawLabel))
+ const head=target?splitToolHead(rawLabel):undefined
+ const code=isCodeLabel(rawLabel)
+ const labelProse=!!rawLabel&&!wrappedLabel&&(!code||/^[A-Z][A-Z0-9]*(?:[\\/][A-Z][A-Z0-9]*)+(?:\s|$)/.test(rawLabel))
+ const codeLabel=!!(shell&&target&&((!labelProse&&code)||rawLabel===targetText||rawLabel===targetScript
+  ||head&&accessFor(icon(head.title))==='execute'&&head.target===targetText
+  ||rawLabel.includes(targetText)&&/^(?:bash|shell|terminal|powershell|exec|cmd|run|execute)\b/i.test(rawLabel)))
+ const title=codeLabel?explicit??undefined:head&&head.target===target?head.title:label||explicit||'Tool'
+ const script=targetScript&&rawLabel&&!wrappedLabel&&rawLabel!==targetText&&rawLabel===targetScript.trim()?rawLabel:undefined
+ const proseIntent=!codeLabel&&shell&&labelProse&&!intent(rawLabel)?rawLabel:undefined
+ const sourceIntent=explicit??proseIntent
+ const props=normalizeToolProps({name,title,target:script??target,meta,at:t0,...(script?{command:target}:{}),...(sourceIntent?{intent:sourceIntent}:{})},counts,'worker',undefined,undefined,intent)
  props.name??=kind
- return props
+ const command=typeof props.command==='string'?props.command:props.target
+ if(props.name!=='mcp'&&shell&&typeof command==='string'&&(!props.intent||!props.title)){
+  const inferred=intent(command)??intent(rawLabel)
+  if(!props.intent&&inferred)props.intent=inferred
+  if(!props.title)props.title=inferred??(shellWrapper(command)?.powershell?'PowerShell':'Bash')
+ }
+ props.title??=explicit??rawLabel??'Tool'
+ return {props,labelScript,targetScript}
 }
 export function formatWorkerToolRow(event:ToolEvent){
- const props=workerToolProps(event)
+ const {props,labelScript,targetScript}=workerToolDisplay(event)
  const label:string=props.title
  const target:string|undefined=props.target
- const command=props.targetKind==='command'?target:undefined
+ let command:string|undefined
+ if(props.targetKind==='command'){
+  const raw=props.command
+  if(typeof raw!=='string'||!raw)command=target
+  else if(raw===event.target)command=targetScript??raw
+  else command=unwrapShellCommand(raw)
+ }
+ const intent=typeof props.intent==='string'?props.intent.trim():undefined
+ const setup=props.name!=='mcp'&&(props.targetKind==='command'||accessFor(props.name)==='execute')
+  &&[event.target,targetScript,event.label,labelScript].some(setupTarget)
  let activity=label
- if(target&&!label.includes(target)){
+ if(setup)activity=intent||label
+ else if(target&&!label.includes(target)){
   const prefix=(target.toLowerCase()+' ').startsWith(label.toLowerCase()+' ')
-  activity+=prefix?target.slice(label.length):' '+target
+  if(prefix)activity+=target.slice(label.length)
+  else if(props.targetKind==='command'&&intent===label&&event.label!==label)activity=label
+  else activity+=' '+target
  }
  return {label,target,command,activity:activity.replace(/\s+/g,' ').trim()}
 }

@@ -1,5 +1,5 @@
 import {expect,test} from 'bun:test'
-import {acpToolIdentity,toolDetailQuery,formatWorkerToolRow,mcpCall,normalizeToolHead,normalizeToolProps,summarizeShellCommand,unwrapShellCommand} from '../src/tool-display'
+import {acpToolIdentity,toolDetailQuery,formatWorkerToolRow,mcpCall,normalizeToolHead,normalizeToolProps,shellIntent,summarizeShellCommand,unwrapShellCommand,workerToolProps} from '../src/tool-display'
 import {apc,TspProxy,workerChatBlocks,type TspEvents} from '../src/tsp-proxy'
 import type {ToolEvent,TrayWorkerSnapshot,WorkerView} from '../src/types'
 
@@ -418,6 +418,133 @@ test('a launcher before PowerShell remains part of the displayed command',()=>{
  }
 })
 
+test('shell intent unwraps call operators, nested wrappers and literal setup without evaluating dynamic code',()=>{
+ for(const [command,script] of [
+  ['& "C:\\Program Files\\PowerShell\\7\\pwsh.exe" -NoProfile -Command "git status"','git status'],
+  ["& 'C:\\Tools\\pwsh.exe' -NoLogo -NoProfile -NonInteractive -Command 'git diff --stat'",'git diff --stat'],
+  ['cmd /d /s /c ""C:\\Tools\\pwsh.exe" -Command "git status""','git status'],
+  ["pwsh -NoProfile -Command 'cmd /c \"bun test\"'",'bun test'],
+  ["bash --noprofile --norc -c 'git status'",'git status'],
+  ["bash -euxo pipefail -c 'python scripts/build.py --fast'",'python scripts/build.py --fast'],
+ ]){
+  expect(unwrapShellCommand(command)).toBe(script)
+  expect(shellIntent(command)).toBe(shellIntent(script))
+ }
+ expect(shellIntent("$gitdir='safe.directory=C:/repo';$g='C:/repo';$o=\"$g/build\";git -c $gitdir diff --stat")).toBe('Git diff')
+ const setup="$gitdir='safe.directory=C:/repo';$g='C:/repo'; Get-Content \"$g/log.txt\""
+ expect(shellIntent(setup)).toBe('Read log.txt')
+ expect(shellIntent("$gitdir='safe.directory=C:/repo'; foo; bar")).toBe('Compound command')
+ expect(shellIntent("$x = 'literal'; git status && bun test")).toBe('Git status + Run tests')
+ expect(shellIntent('$x = Get-Date; git status')).toBe('Compound command')
+ expect(shellIntent('git status && unknown-command')).toBe('Compound command')
+ expect(shellIntent('Invoke-Expression "git status"')).toBeUndefined()
+ expect(shellIntent('bash -c "$(cat script.sh)"')).toBeUndefined()
+ expect(shellIntent('if ($true) { git status }')).toBe('Compound command')
+ expect(shellIntent('python -c "import os; os.remove(\'x\')"')).toBe('Run Python code')
+ expect(shellIntent('node -e "require(\'fs\').rmSync(\'x\')"')).toBe('Run Node code')
+})
+
+test('shell intent derives compact file and action headings for common commands',()=>{
+ for(const [command,title] of [
+  ['git -C repo status --short','Git status'],['git show --stat HEAD','Git show'],['git -c core.pager=cat diff --stat','Git diff'],
+  ['python scripts/build.py --fast','Run build.py'],['python -m pytest -q','Run tests'],['py -3 tools/check.py','Run check.py'],
+  ['bun run build','Build'],['npm run typecheck','Typecheck'],['bunx eslint src','Lint'],['cargo build --release','Build'],
+  ['rg -n pattern src','Search'],['Select-String -Pattern foo -Path file.ts','Search'],
+  ['Get-Content -Path file.ts','Read'],['type C:\\repo\\file.ts','Read'],['Get-ChildItem src','List'],
+  ['Get-FileHash -Path file.ts -Algorithm SHA256','Hash file.ts'],['sha256sum src/file.ts','Hash file.ts'],['certutil -hashfile file.ts SHA256','Hash file.ts'],
+  ['Get-Process -Name bun','List processes'],['ps aux','List processes'],['tasklist','List processes'],
+  ['echo hi > out.txt','Write out.txt'],['Set-Content -Path out.txt -Value hi','Write out.txt'],
+  ['cat a.ts > copy.ts','Read + Write copy.ts'],
+ ])expect(shellIntent(command)).toBe(title)
+ expect(shellIntent('unknown-command --flag')).toBeUndefined()
+ expect(shellIntent('echo git status')).toBeUndefined()
+ expect(shellIntent('git statusReport')).toBeUndefined()
+ expect(shellIntent('cd repo && bun test')).toBe('Run tests')
+ expect(shellIntent('git status; echo done')).toBe('Git status')
+ expect(shellIntent('git status && python tools/check.py')).toBe('Git status + Run check.py')
+ expect(shellIntent('$a=Get-Date')).toBeUndefined()
+ expect(shellIntent('bash -l script.sh')).toBe('Run script.sh')
+})
+
+test('compound shell headings group repeats, lead with file hints and keep writes and deletes visible',()=>{
+ expect(shellIntent('Get-Content a.ts; Get-Content b.ts; Get-Content c.ts; Get-Content d.ts; git status; git diff; git log'))
+  .toBe('a.ts + Read ×4 + Git status (+2 more)')
+ expect(shellIntent('Get-Content src/app.ts; unknown-command'))
+  .toBe('Mixed · app.ts + Read')
+ expect(shellIntent('git status; git diff; git log; git show; Set-Content -Path out.txt -Value hi'))
+  .toBe('Write out.txt + Git status + Git diff (+2 more)')
+ expect(shellIntent('Get-Content a.ts; git status; git diff; git log; Remove-Item tmp.ts'))
+  .toBe('a.ts + Read + Delete (+3 more)')
+ expect(shellIntent('if ($true) { Get-Content a.ts }')).toBe('Mixed · a.ts')
+ expect(shellIntent('foo; bar')).toBe('Compound command')
+})
+
+test('normalized shell props carry inferred intent while preserving explicit intent and raw commands',()=>{
+ const command='"C:\\Tools\\pwsh.exe" -NoProfile -Command "git status"'
+ expect(normalizeToolProps({title:'Bash',target:command,targetKind:'command'})).toMatchObject({
+  title:'Git status',intent:'Git status',target:'git status',command,targetKind:'command',access:'execute',
+ })
+ expect(normalizeToolProps({title:'Bash',intent:'Check repo',target:command,targetKind:'command'})).toMatchObject({
+  title:'Bash',intent:'Check repo',target:'git status',command,
+ })
+ const setup="$gitdir='safe.directory=C:/repo';$g='C:/repo'; Get-Content \"$g/log.txt\""
+ const wrapped="pwsh -NoProfile -Command '"+setup+"'"
+ expect(workerToolProps({workerId:'w',dispatchId:'d',state:'ok',t0:1,label:setup,target:wrapped,kind:'execute'})).toMatchObject({
+  title:'Read log.txt',intent:'Read log.txt',command:wrapped,targetKind:'command',
+ })
+ expect(workerToolProps({workerId:'w',dispatchId:'d',state:'ok',t0:1,label:setup,target:wrapped,kind:'execute'}).target).toBeUndefined()
+ expect(normalizeToolProps({title:'Bash',command:wrapped})).toMatchObject({
+  title:'Read log.txt',intent:'Read log.txt',command:wrapped,targetKind:'command',access:'execute',
+ })
+ expect(normalizeToolProps({title:'Bash',command:wrapped}).target).toBeUndefined()
+ expect(normalizeToolProps({title:'PowerShell',intent:'Check repo',command:wrapped,targetKind:'command'})).toMatchObject({
+  title:'PowerShell',intent:'Check repo',target:'Read log.txt',command:wrapped,targetKind:'command',
+ })
+ expect(formatWorkerToolRow({workerId:'w',dispatchId:'d',state:'ok',t0:1,label:setup,target:wrapped,kind:'execute'})).toMatchObject({
+  label:'Read log.txt',activity:'Read log.txt',command:setup,
+ })
+ expect(formatWorkerToolRow({workerId:'w',dispatchId:'d',state:'ok',t0:1,label:setup,target:wrapped,kind:'execute'}).target).toBeUndefined()
+ const compound="$gitdir='safe.directory=C:/repo'; foo; bar"
+ const compoundWrapped="pwsh -NoProfile -Command '"+compound+"'"
+ expect(workerToolProps({workerId:'w',dispatchId:'d',state:'ok',t0:1,label:compound,target:compoundWrapped,kind:'execute'})).toMatchObject({
+  title:'Compound command',intent:'Compound command',command:compoundWrapped,
+ })
+ expect(workerToolProps({workerId:'w',dispatchId:'d',state:'ok',t0:1,label:compound,target:compoundWrapped,kind:'execute'}).target).toBeUndefined()
+ expect(formatWorkerToolRow({workerId:'w',dispatchId:'d',state:'ok',t0:1,label:compound,target:compoundWrapped,kind:'execute'}).activity).toBe('Compound command')
+ const prose={workerId:'w',dispatchId:'d',state:'ok' as const,t0:1,label:'Check changes',target:wrapped,kind:'execute'}
+ expect(workerToolProps(prose)).toMatchObject({title:'Check changes',intent:'Check changes',target:'Read log.txt',command:wrapped})
+ expect(formatWorkerToolRow(prose).activity).toBe('Check changes')
+ const execSetup={...prose,label:'exec_command'}
+ expect(workerToolProps(execSetup)).toMatchObject({title:'Read log.txt',intent:'Read log.txt',command:wrapped})
+ expect(workerToolProps(execSetup).target).toBeUndefined()
+ expect(formatWorkerToolRow(execSetup).activity).toBe('Read log.txt')
+ const combined="$gitdir='safe.directory=C:/repo'; git diff --stat && bun test"
+ const combinedWrapped="pwsh -NoProfile -Command '"+combined+"'"
+ const combinedEvent={...prose,label:'Shell',target:combinedWrapped}
+ expect(workerToolProps(combinedEvent)).toMatchObject({title:'Git diff + Run tests',intent:'Git diff + Run tests'})
+ expect(formatWorkerToolRow(combinedEvent).activity).toBe('Git diff + Run tests')
+})
+
+test('worker tool props keep explicit intent and tray activity uses the same shell heading',()=>{
+ const command='"C:\\Tools\\pwsh.exe" -NoProfile -Command "git diff --stat"'
+ const event={workerId:'w',dispatchId:'d',state:'ok' as const,t0:1,label:'exec_command',kind:'execute',target:command}
+ expect(workerToolProps(event)).toMatchObject({
+  title:'Git diff',intent:'Git diff',target:'git diff --stat',command,targetKind:'command',access:'execute',
+ })
+ expect(formatWorkerToolRow(event)).toMatchObject({label:'Git diff',activity:'Git diff --stat',command:'git diff --stat'})
+ expect(workerToolProps({...event,intent:'Review the patch',label:'Review the patch'})).toMatchObject({title:'Review the patch',intent:'Review the patch'})
+ expect(normalizeToolProps({title:'Review the patch',target:command,description:'Check whitespace'},undefined,'worker'))
+  .toMatchObject({title:'Review the patch',intent:'Check whitespace'})
+ expect(normalizeToolProps({title:'Review the patch',intent:'Review the patch',description:'Check whitespace'},undefined,'worker'))
+  .toMatchObject({title:'Review the patch',intent:'Review the patch'})
+ const python={...event,label:'exec_command',target:'python scripts/build.py --fast',kind:'execute'}
+ expect(workerToolProps(python)).toMatchObject({title:'Run build.py',intent:'Run build.py',command:'python scripts/build.py --fast'})
+ expect(formatWorkerToolRow(python)).toMatchObject({activity:'Run build.py'})
+ const unknown={...event,label:'exec_command',target:'pwsh -NoProfile -Command "Write-Host hi"',kind:'execute'}
+ expect(workerToolProps(unknown)).toMatchObject({title:'PowerShell',target:'Write-Host hi',command:'pwsh -NoProfile -Command "Write-Host hi"'})
+ expect(formatWorkerToolRow(unknown).activity).toBe('PowerShell Write-Host hi')
+})
+
 test('ACP shows unwrapped commands without replacing provider intent or the exact copy value',()=>{
  const send=frames()
  const command='  "C:\\Tools\\pwsh.exe" -NoProfile -Command "git  diff --stat"  '
@@ -435,6 +562,7 @@ test('ACP shows unwrapped commands without replacing provider intent or the exac
 
 test('file tool headings split spaced paths and quoted filenames while leaving prose intact',()=>{
  for(const [source,title,target] of [
+  ['Read log.txt','Read','log.txt'],
   ['Read my image.png','Read','my image.png'],
   ['Read image assets.png','Read','image assets.png'],
   ['Read a folder/image assets.png','Read','a folder/image assets.png'],
@@ -448,6 +576,8 @@ test('file tool headings split spaced paths and quoted filenames while leaving p
  ])expect(normalizeToolHead(source)).toMatchObject({title,target,targetKind:'path'})
  expect(workerTools([{label:'Read `my image.png`',target:'my image.png'}])[0].p)
   .toMatchObject({title:'Read',target:'my image.png',targetKind:'path'})
+ expect(workerTools([{label:'Read log.txt',target:'log.txt'}])[0].p)
+  .toMatchObject({title:'Read',target:'log.txt',targetKind:'path'})
  for(const title of ['Read the instructions carefully','Read the instructions in notes.md','Read instructions in notes.md',
   'Edit settings for project.json','Write results to report.md','Read the file README.md','Read guide.md carefully',
   'Edit the working draft','Write to the team','List available files']){
@@ -546,12 +676,13 @@ test('partial ACP updates recompute inferred props from unmodified child values'
  const [mcp]=send(add('a','tool',{title:'Called read_worker from tern-orchestration',target,meta:['one']}))
  expect(mcp[4].p).toMatchObject({name:'mcp',title:'Read worker',target:'w_1 · summary',meta:['one','tern-orchestration']})
  expect(send(['set','a',{meta:['two']}])).toEqual([['set','a',{meta:['two','tern-orchestration']}]])
- expect(send(['set','a',{title:'Bash',target:'bun test'}])).toEqual([['set','a',{title:'Run tests',target:'bun test',name:'bash',access:'execute',targetKind:'command',command:'bun test',meta:['two']}],['del','orch.row.a'],['set','a',{hidden:false}]])
+ expect(send(['set','a',{title:'Bash',target:'bun test'}])).toEqual([['set','a',{title:'Run tests',intent:'Run tests',target:'bun test',name:'bash',access:'execute',targetKind:'command',command:'bun test',meta:['two']}],['del','orch.row.a'],['set','a',{hidden:false}]])
  expect(send(['set','a',{access:'read',command:'bun test --watch',intent:'Check changes'}])[0][2]).toEqual({title:'Bash',access:'read',command:'bun test --watch',intent:'Check changes'})
  expect(send(['set','a',{target:'Display'}])).toEqual([['set','a',{target:'Display'}]])
  expect(send(['set','a',{took:500,status:'done'}])).toEqual([['set','a',{took:500,status:'done'}]])
 })
 
+const ansiNode=(node:any)=>node.c?.find((child:any)=>child.k==='ansi')
 function workerTools(events:Partial<ToolEvent>[],surface:'acp'|'omp'='acp'){
  const view:WorkerView={
   worker:{id:'w',name:'Worker',agent:'codex',task:'Task',mode:'read-only',windowKey:'win',pane:'pane',status:'done',createdAt:1,updatedAt:800,dismissed:false,toolCount:events.length,cwd:'.',filesModified:[]},
@@ -580,13 +711,39 @@ test('worker chat separates raw shell labels, command targets and tool summaries
  const command='powershell -Command "git status"'
  for(const label of [command,'git status','exec_command','Shell','Run command','Bash '+command]){
   const [node]=workerTools([{label,target:command,kind:'execute',output:'ok'}])
-  expect(node.p).toMatchObject({title:'Git status',name:'bash',target:'git status',command,targetKind:'command'})
-  expect(node.p?.intent).toBeUndefined()
-  expect(node.c?.[0].k).toBe('ansi')
+  expect(node.p).toMatchObject({title:'Git status',intent:'Git status',name:'bash',target:'git status',command,targetKind:'command'})
+  expect(ansiNode(node)?.k).toBe('ansi')
  }
  const [titleOnly,summary]=workerTools([{label:command,kind:'execute'},{label:'Inspect changes',target:command,kind:'execute'}])
  expect(titleOnly.p).toMatchObject({title:'Git status',target:'git status',command})
  expect(summary.p).toMatchObject({title:'Inspect changes',intent:'Inspect changes',target:'git status',command})
+})
+
+test('nested Codex PowerShell fixture keeps setup out of activity, header and tray target while preserving the command',()=>{
+ const command=String.raw`"C:\Tools\pwsh.exe" -Command '$gitdir='"'safe.directory=D:/work';"'$g='"'F:/Games'; "'$o="$g'"\\perf\"; python -B \""'$o/metrics.py" $o;Get-Date'`
+ const script='$gitdir=\'safe.directory=D:/work\';$g=\'F:/Games\'; $o="$g\\perf"; python -B "$o/metrics.py" $o;Get-Date'
+ expect(unwrapShellCommand(command)).toBe(script)
+ expect(shellIntent(command)).toBe('Run metrics.py')
+ const [node,nested]=workerTools([
+  {label:command,target:command,kind:'execute',output:'ok'},
+  {label:script,target:command,kind:'execute',output:'ok'},
+ ])
+ for(const item of [node,nested]){
+  expect(item.p).toMatchObject({title:'Run metrics.py',intent:'Run metrics.py',command,targetKind:'command'})
+  expect(item.p?.target).toBeUndefined()
+  expect(ansiNode(item)?.k).toBe('ansi')
+ }
+ const event={workerId:'w',dispatchId:'d',state:'ok' as const,t0:1,label:'exec_command',target:command,kind:'execute'}
+ expect(workerToolProps(event)).toMatchObject({title:'Run metrics.py',intent:'Run metrics.py',command,targetKind:'command'})
+ expect(workerToolProps(event).target).toBeUndefined()
+ expect(formatWorkerToolRow(event)).toMatchObject({label:'Run metrics.py',activity:'Run metrics.py',command:script})
+ expect(formatWorkerToolRow(event).target).toBeUndefined()
+ const explicit={...event,label:'Check metrics',intent:'Check metrics'}
+ expect(workerToolProps(explicit)).toMatchObject({title:'Check metrics',intent:'Check metrics',target:'Run metrics.py',command,targetKind:'command'})
+ expect(formatWorkerToolRow(explicit).activity).toBe('Check metrics')
+ expect(normalizeToolProps({title:'PowerShell',intent:'Check metrics',command,targetKind:'command'})).toMatchObject({
+  title:'PowerShell',intent:'Check metrics',target:'Run metrics.py',command,targetKind:'command',
+ })
 })
 
 test('summary-only labels have no copy command or tape command',()=>{
@@ -642,7 +799,7 @@ test('shell summaries keep supplied commands and do not turn their verbs into pa
  for(const kind of ['execute',undefined]){
   const [node]=workerTools([{label,target,kind,output:'a.ts'}])
   expect(node.p).toMatchObject(expected)
-  expect(node.c?.[0].k).toBe('ansi')
+  expect(ansiNode(node)?.k).toBe('ansi')
  }
  expect(normalizeToolHead(label,target)).toMatchObject(expected)
  expect(normalizeToolHead(label,target,'path').command).toBeUndefined()
@@ -675,7 +832,7 @@ test('a literal ls command without a kind differs from a list tool with a path',
  const [shell,list,summary]=workerTools([{label:'ls src',output:'a.ts'},{label:'List files src'},{label:'ls src',kind:'execute'}])
  const expected={title:'List',target:'ls src',targetKind:'command',command:'ls src',access:'execute'}
  expect(shell.p).toMatchObject(expected)
- expect(shell.c?.[0].k).toBe('ansi')
+ expect(ansiNode(shell)?.k).toBe('ansi')
  expect(normalizeToolHead('ls src')).toMatchObject(expected)
  expect(list.p).toMatchObject({title:'List',target:'src',targetKind:'path',access:'read'})
  expect(list.p?.command).toBeUndefined()
@@ -693,12 +850,12 @@ test('slash labels only get a copy command when the executable is supplied',()=>
   const [summary]=workerTools([{label,kind:'execute',output:'ok'}])
   expect(summary.p?.command).toBeUndefined()
   expect(summary.p?.target).toBeUndefined()
-  expect(summary.c?.[0].k).toBe('ansi')
+  expect(ansiNode(summary)?.k).toBe('ansi')
   for(const target of [label,label+' --check']){
    const [node]=workerTools([{label,kind:'execute',target,output:'ok'}])
    expect(node.p).toMatchObject({name:'bash',command:target,targetKind:'command',access:'execute'})
    expect(node.p?.intent).toBeUndefined()
-   expect(node.c?.[0].k).toBe('ansi')
+   expect(ansiNode(node)?.k).toBe('ansi')
   }
  }
  const title='my-tools/run'
@@ -708,7 +865,7 @@ test('slash labels only get a copy command when the executable is supplied',()=>
  for(const target of [title,title+' --check','pwsh -c "git status"']){
   const [node]=workerTools([{label:title,kind:'execute',target,output:'ok'}])
   expect(node.p).toMatchObject({name:'bash',command:target,access:'execute'})
-  expect(node.c?.[0].k).toBe('ansi')
+  expect(ansiNode(node)?.k).toBe('ansi')
  }
  expect(normalizeToolProps({name:'mcp',title:'catalog/lookup'})).toMatchObject({name:'mcp',title:'lookup',meta:['catalog']})
 })

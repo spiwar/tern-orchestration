@@ -6793,7 +6793,9 @@ test('ACP tool heads split known verbs display-only without changing transcript 
   expect(props(id).target).toBeUndefined()
   expect(props(id).targetKind).toBeUndefined()
  }
- expect(acpOps(p,2,[['set','read',{title:'Bash git status'}]])).toEqual([['set','read',{title:'Bash',target:'git status',targetKind:'command',name:'bash',access:'execute',command:'git status'}]])
+ const splitSet=acpOps(p,2,[['set','read',{title:'Bash git status'}]])
+ expect(splitSet).toEqual([['set','read',{title:'Bash',target:'git status',targetKind:'command',name:'bash',access:'execute',command:'git status',intent:'Git status'}]])
+ expect(splitSet[0][2]).toMatchObject({title:'Bash',command:'git status',intent:'Git status'})
  const tools=p.captureTranscript().flatMap(turn=>turn.tools??[])
  expect(tools.find(tool=>tool.label==='Bash git status')).toMatchObject({target:undefined})
  expect(tools.find(tool=>tool.label==='Edit')).toMatchObject({target:'src/split.ts'})
