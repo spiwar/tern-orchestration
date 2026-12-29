@@ -1,5 +1,7 @@
 import type {Database} from 'bun:sqlite'
-import {isAbsolute} from 'node:path'
+import {createHash} from 'node:crypto'
+import {mkdir,open,type FileHandle} from 'node:fs/promises'
+import {isAbsolute,join} from 'node:path'
 import {SupervisedProcess,type TerminationVerdict} from './supervised-process'
 import type {Job} from './remote-policy'
 
@@ -10,6 +12,7 @@ const jobIdPattern=/^rj_[0-9a-f]{32}$/
 const flushMs=250
 const drainMs=200
 const maxTimerMs=2_147_483_647
+const decoder=new TextDecoder()
 
 type Stream='stdout'|'stderr'
 type Reason='cancelled'|'timed_out'
@@ -29,6 +32,7 @@ type Row={
  stderr:string
  stdout_dropped:number
  stderr_dropped:number
+ log_format:number
 }
 type ActiveJob={
  owner:string
@@ -41,18 +45,40 @@ type ActiveJob={
  proc:SupervisedProcess
  stdout:OutputTail
  stderr:OutputTail
+ stdoutLog:LogWriter
+ stderrLog:LogWriter
  stdoutReader:ReadableStreamDefaultReader<Uint8Array>
  stdoutDone:Promise<void>
  timeout?:Timer
  flushTimer?:Timer
  dirty:boolean
  terminalReason?:Reason
+ failure?:string
+ logError?:Error
+ captureTruncated?:boolean
  termination?:Promise<TerminationVerdict>
  settled:boolean
+ finishing?:Promise<void>
  done:Promise<void>
  resolveDone:()=>void
 }
 type ParsedExec={job_id:string;argv:string[];cwd:string;timeout_ms?:number}
+
+function trailingIncomplete(buffer:Uint8Array){
+ let index=buffer.length-1
+ if(index<0)return -1
+ let continuation=0
+ while(index>=0&&continuation<3&&(buffer[index]&0xC0)===0x80){index--;continuation++}
+ if(index<0)return -1
+ const lead=buffer[index]
+ let need=0
+ if(lead<0x80)need=1
+ else if((lead&0xE0)===0xC0)need=2
+ else if((lead&0xF0)===0xE0)need=3
+ else if((lead&0xF8)===0xF0)need=4
+ else return -1
+ return buffer.length-index<need?index:-1
+}
 
 class OutputTail{
  private chunks:Buffer[]=[]
@@ -98,24 +124,83 @@ class OutputTail{
   }
  }
  text(){
-  return new TextDecoder().decode(Buffer.concat(this.chunks,this.size))
+  const buffer=Buffer.concat(this.chunks,this.size)
+  const cut=trailingIncomplete(buffer)
+  return decoder.decode(cut>=0?buffer.subarray(0,cut):buffer)
  }
 }
 
-function prefixWithin(text:string,maxBytes:number){
- if(Buffer.byteLength(text)<=maxBytes)return text
- let lo=0,hi=text.length
- while(lo<hi){
-  const mid=(lo+hi+1)>>1
-  if(Buffer.byteLength(text.slice(0,mid))<=maxBytes)lo=mid
-  else hi=mid-1
+class LogWriter{
+ readonly tail=new OutputTail()
+ private pending:Promise<void>=Promise.resolve()
+ private suffix:Buffer=Buffer.alloc(0)
+ private accepting=true
+ failure?:Error
+ private done?:Promise<void>
+ private position=0
+ constructor(private readonly handle:FileHandle,private readonly onFailure:(error:Error)=>void){}
+ write(data:Uint8Array):Promise<void>{
+  if(!this.accepting||this.failure||!data.length)return this.pending
+  const chunk=Buffer.from(data.buffer,data.byteOffset,data.byteLength)
+  this.tail.append(chunk)
+  this.pending=this.pending.then(async()=>{
+   if(this.failure)return
+   try{await this.writeComplete(chunk)}catch(error){this.fail(error)}
+  })
+  return this.pending
  }
- let end=lo
- if(end>0&&end<text.length){
-  const code=text.charCodeAt(end-1)
-  if(code>=0xD800&&code<=0xDBFF)end--
+ private async writeComplete(chunk:Buffer){
+  const data=this.suffix.length?Buffer.concat([this.suffix,chunk]):chunk
+  const cut=trailingIncomplete(data)
+  if(cut<0){
+   this.suffix=Buffer.alloc(0)
+   if(data.length)await this.rawWrite(data)
+  }else{
+   if(cut>0)await this.rawWrite(data.subarray(0,cut))
+   this.suffix=Buffer.from(data.subarray(cut))
+  }
  }
- return text.slice(0,end)
+ private async rawWrite(data:Buffer){
+  let offset=0
+  while(offset<data.length){
+   const {bytesWritten}=await this.handle.write(data,offset,data.length-offset,this.position)
+   if(bytesWritten<=0)throw new Error('log write failed')
+   offset+=bytesWritten
+   this.position+=bytesWritten
+  }
+ }
+ private fail(error:unknown){
+  if(this.failure)return
+  this.failure=error instanceof Error?error:new Error(String(error))
+  this.onFailure(this.failure)
+ }
+ finish():Promise<void>{
+  if(this.done)return this.done
+  this.accepting=false
+  this.done=(async()=>{
+   await this.pending.catch(()=>{})
+   if(!this.failure&&this.suffix.length){
+    const tail=this.suffix
+    this.suffix=Buffer.alloc(0)
+    try{await this.rawWrite(tail)}catch(error){this.fail(error)}
+   }
+   try{await this.handle.close()}catch(error){this.fail(error)}
+  })()
+  return this.done
+ }
+}
+
+function pageBytes(buffer:Buffer,start:number,total:number){
+ let skip=0
+ while(skip<buffer.length&&(buffer[skip]&0xC0)===0x80)skip++
+ let slice=buffer.subarray(skip)
+ const from=start+skip
+ if(from+slice.length<total){
+  const cut=trailingIncomplete(slice)
+  if(cut>=0)slice=slice.subarray(0,cut)
+ }
+ const text=decoder.decode(slice)
+ return {offset:from,next_offset:from+slice.length,has_more:from+slice.length<total,text}
 }
 
 function cleanEnvironment(){
@@ -142,22 +227,22 @@ function unverifiableMessage(reason:Reason){
 }
 
 function parseJobId(args:unknown){
- if(!args||typeof args!=='object'||Array.isArray(args))throw new Error('invalid request')
- const id=(args as Record<string,unknown>).job_id
+ if(!args||typeof args!=='object'||Array.isArray(args)||!('job_id' in args))throw new Error('invalid request')
+ const id=args.job_id
  if(typeof id!=='string'||!jobIdPattern.test(id))throw new Error('invalid request')
  return id
 }
 
 function parseExec(args:unknown):ParsedExec{
+ if(!args||typeof args!=='object'||Array.isArray(args))throw new Error('invalid request')
  const job_id=parseJobId(args)
- const record=args as Record<string,unknown>
- const raw=record.argv
+ const raw='argv' in args?args.argv:undefined
  if(!Array.isArray(raw)||!raw.length||raw.some(value=>typeof value!=='string'||value.includes('\0')))throw new Error('invalid request')
  const argv=raw as string[]
  if(!argv[0])throw new Error('invalid request')
- const cwd=record.cwd
+ const cwd='cwd' in args?args.cwd:undefined
  if(typeof cwd!=='string'||!cwd||cwd.includes('\0')||!isAbsolute(cwd))throw new Error('invalid request')
- const timeout=record.timeout_ms
+ const timeout='timeout_ms' in args?args.timeout_ms:undefined
  if(timeout!==undefined&&(typeof timeout!=='number'||!Number.isSafeInteger(timeout)||timeout<=0||timeout>maxTimerMs))throw new Error('invalid request')
  return {job_id,argv,cwd,timeout_ms:timeout}
 }
@@ -173,9 +258,13 @@ function toJob(row:Row):Job{
 
 export class RemoteRunner{
  private readonly active=new Map<string,ActiveJob>()
+ private readonly starting=new Map<string,Promise<void>>()
+ private readonly ownerDirs=new Set<string>()
+ private readonly logRoot:string
  private closed=false
  private closing?:Promise<void>
- constructor(_dir:string,private readonly db:Database){
+ constructor(dir:string,private readonly db:Database){
+  this.logRoot=join(dir,'remote-logs')
   this.db.exec(`CREATE TABLE IF NOT EXISTS remote_runner_jobs(
    owner TEXT NOT NULL,
    job_id TEXT NOT NULL,
@@ -192,8 +281,11 @@ export class RemoteRunner{
    stderr TEXT NOT NULL DEFAULT '',
    stdout_dropped INTEGER NOT NULL DEFAULT 0,
    stderr_dropped INTEGER NOT NULL DEFAULT 0,
+   log_format INTEGER NOT NULL DEFAULT 0,
    PRIMARY KEY(owner,job_id)
   )`)
+  const columns=this.db.query<{name:string},[]>('PRAGMA table_info(remote_runner_jobs)').all()
+  if(!columns.some(column=>column.name==='log_format'))this.db.exec('ALTER TABLE remote_runner_jobs ADD COLUMN log_format INTEGER NOT NULL DEFAULT 0')
   this.db.run("UPDATE remote_runner_jobs SET state='unknown',ended_at=COALESCE(ended_at,?),error=COALESCE(error,?) WHERE state='running'",[Date.now(),'runner restarted; process outcome unverifiable'])
  }
 
@@ -217,42 +309,110 @@ export class RemoteRunner{
   return result
  }
 
- private exec(owner:string,host:string,args:unknown):Job{
+ private async openLogs(owner:string,id:string){
+  const dir=join(this.logRoot,createHash('sha256').update(owner).digest('hex'))
+  if(!this.ownerDirs.has(dir)){
+   await mkdir(dir,{recursive:true})
+   this.ownerDirs.add(dir)
+  }
+  const stdout=await open(join(dir,`${id}.stdout.log`),'w')
+  try{
+   const stderr=await open(join(dir,`${id}.stderr.log`),'w')
+   return {stdout,stderr}
+  }catch(error){
+   await stdout.close().catch(()=>{})
+   throw error
+  }
+ }
+
+ private async readLog(owner:string,id:string,stream:Stream,offset:number){
+  let handle:FileHandle|undefined
+  try{
+   handle=await open(join(this.logRoot,createHash('sha256').update(owner).digest('hex'),`${id}.${stream}.log`),'r')
+   const size=(await handle.stat()).size
+   const start=Math.min(offset,size)
+   const want=Math.min(outputPageBytes,size-start)
+   if(!want)return {buffer:Buffer.alloc(0),start,total:size}
+   const buffer=Buffer.allocUnsafe(want)
+   let filled=0
+   while(filled<want){
+    const {bytesRead}=await handle.read(buffer,filled,want-filled,start+filled)
+    if(bytesRead<=0)break
+    filled+=bytesRead
+   }
+   return {buffer:buffer.subarray(0,filled),start,total:filled<want?start+filled:size}
+  }catch(error){
+   const code=typeof error==='object'&&error&&'code' in error?String(error.code):''
+   throw new Error(code?`job output log unavailable: ${code}`:'job output log unavailable')
+  }finally{
+   await handle?.close().catch(()=>{})
+  }
+ }
+
+ private async exec(owner:string,host:string,args:unknown):Promise<Job>{
   const request=parseExec(args)
+  const key=keyOf(owner,request.job_id)
   const existing=this.row(owner,request.job_id)
   if(existing){
    if(existing.host!==host||existing.argv!==JSON.stringify(request.argv)||existing.cwd!==request.cwd||existing.timeout_ms!==(request.timeout_ms??null))throw new Error('job id was already used for a different request')
-   const active=this.active.get(keyOf(owner,request.job_id))
-   return active?this.activeJob(active):toJob(existing)
+   await this.starting.get(key)
+   const active=this.active.get(key)
+   return active?this.activeJob(active):toJob(this.row(owner,request.job_id)!)
   }
   const startedAt=Date.now()
-  this.db.run('INSERT INTO remote_runner_jobs(owner,job_id,host,argv,cwd,timeout_ms,state,started_at) VALUES (?,?,?,?,?,?,?,?)',[owner,request.job_id,host,JSON.stringify(request.argv),request.cwd,request.timeout_ms??null,'running',startedAt])
-  const key=keyOf(owner,request.job_id)
-  let active!:ActiveJob
-  let proc:SupervisedProcess
+  this.db.run('INSERT INTO remote_runner_jobs(owner,job_id,host,argv,cwd,timeout_ms,state,started_at,log_format) VALUES (?,?,?,?,?,?,?,?,1)',[owner,request.job_id,host,JSON.stringify(request.argv),request.cwd,request.timeout_ms??null,'running',startedAt])
+  const gate=Promise.withResolvers<void>()
+  this.starting.set(key,gate.promise)
+  let stdoutHandle:FileHandle|undefined
+  let stderrHandle:FileHandle|undefined
   try{
-   proc=new SupervisedProcess(request.argv,{cwd:request.cwd,env:cleanEnvironment(),stderr:text=>this.append(active,'stderr',Buffer.from(text))})
-  }catch(error){
-   this.db.run("UPDATE remote_runner_jobs SET state='failed',ended_at=?,error=? WHERE owner=? AND job_id=?",[Date.now(),errorMessage(error),owner,request.job_id])
+   const handles=await this.openLogs(owner,request.job_id)
+   stdoutHandle=handles.stdout
+   stderrHandle=handles.stderr
+   if(this.closed)throw new Error('runner closed')
+   let active:ActiveJob|undefined
+   const stdoutLog=new LogWriter(handles.stdout,error=>{if(active)this.logFailed(active,error)})
+   const stderrLog=new LogWriter(handles.stderr,error=>{if(active)this.logFailed(active,error)})
+   stdoutHandle=undefined
+   stderrHandle=undefined
+   const done=Promise.withResolvers<void>()
+   let proc:SupervisedProcess
+   try{
+    proc=new SupervisedProcess(request.argv,{cwd:request.cwd,env:cleanEnvironment(),stderr:text=>{
+     if(!active)return Promise.resolve()
+     return this.append(active,'stderr',Buffer.from(text))
+    }})
+   }catch(error){
+    await Promise.allSettled([stdoutLog.finish(),stderrLog.finish()])
+    this.db.run("UPDATE remote_runner_jobs SET state='failed',ended_at=?,error=? WHERE owner=? AND job_id=?",[Date.now(),errorMessage(error),owner,request.job_id])
+    return toJob(this.row(owner,request.job_id)!)
+   }
+   const reader=proc.stdout.getReader()
+   const job:ActiveJob={owner,id:request.job_id,host,argv:request.argv,cwd:request.cwd,timeoutMs:request.timeout_ms,startedAt,proc,stdout:stdoutLog.tail,stderr:stderrLog.tail,stdoutLog,stderrLog,stdoutReader:reader,stdoutDone:Promise.resolve(),dirty:false,settled:false,done:done.promise,resolveDone:()=>done.resolve()}
+   active=job
+   this.active.set(key,job)
+   try{
+    const ended=proc.stdin.end()
+    if(ended instanceof Promise)void ended.catch(()=>{})
+   }catch{}
+   job.stdoutDone=this.readStdout(job,reader)
+   if(request.timeout_ms!==undefined){
+    job.timeout=setTimeout(()=>{
+     if(job.settled||job.finishing||job.terminalReason||job.failure||!job.proc.running)return
+     this.beginTermination(job,'timed_out')
+    },request.timeout_ms)
+   }
+   void this.watchExit(job).catch(()=>{})
    return toJob(this.row(owner,request.job_id)!)
+  }catch(error){
+   if(stdoutHandle)await stdoutHandle.close().catch(()=>{})
+   if(stderrHandle)await stderrHandle.close().catch(()=>{})
+   this.db.run("UPDATE remote_runner_jobs SET state='failed',ended_at=?,error=? WHERE owner=? AND job_id=? AND state='running'",[Date.now(),errorMessage(error),owner,request.job_id])
+   return toJob(this.row(owner,request.job_id)!)
+  }finally{
+   this.starting.delete(key)
+   gate.resolve()
   }
-  const done=Promise.withResolvers<void>()
-  const reader=proc.stdout.getReader()
-  active={owner,id:request.job_id,host,argv:request.argv,cwd:request.cwd,timeoutMs:request.timeout_ms,startedAt,proc,stdout:new OutputTail(),stderr:new OutputTail(),stdoutReader:reader,stdoutDone:Promise.resolve(),dirty:false,settled:false,done:done.promise,resolveDone:()=>done.resolve()}
-  this.active.set(key,active)
-  try{
-   const ended=proc.stdin.end()
-   if(ended instanceof Promise)void ended.catch(()=>{})
-  }catch{}
-  active.stdoutDone=this.readStdout(active,reader)
-  if(request.timeout_ms!==undefined){
-   active.timeout=setTimeout(()=>{
-    if(active.settled||active.terminalReason||!active.proc.running)return
-    this.beginTermination(active,'timed_out')
-   },request.timeout_ms)
-  }
-  void this.watchExit(active).catch(()=>{})
-  return toJob(this.row(owner,request.job_id)!)
  }
 
  private async readStdout(active:ActiveJob,reader:ReadableStreamDefaultReader<Uint8Array>){
@@ -260,19 +420,23 @@ export class RemoteRunner{
    for(;;){
     const next=await reader.read()
     if(next.done)break
-    if(next.value?.length)this.append(active,'stdout',next.value)
+    if(next.value?.length){
+     await this.append(active,'stdout',next.value)
+     if(active.logError)break
+    }
    }
   }catch{}
  }
 
- private append(active:ActiveJob,stream:Stream,data:Uint8Array){
-  if(active.settled||!data.length)return
-  active[stream].append(data)
+ private append(active:ActiveJob,stream:Stream,data:Uint8Array):Promise<void>{
+  if(active.settled||active.finishing||!data.length)return Promise.resolve()
+  const writer=stream==='stdout'?active.stdoutLog:active.stderrLog
   active.dirty=true
   if(!active.flushTimer)active.flushTimer=setTimeout(()=>{
    active.flushTimer=undefined
    try{this.flush(active)}catch{}
   },flushMs)
+  return writer.write(data)
  }
 
  private flush(active:ActiveJob){
@@ -281,95 +445,131 @@ export class RemoteRunner{
   this.db.run('UPDATE remote_runner_jobs SET stdout=?,stderr=?,stdout_dropped=?,stderr_dropped=? WHERE owner=? AND job_id=?',[active.stdout.text(),active.stderr.text(),active.stdout.dropped,active.stderr.dropped,active.owner,active.id])
  }
 
+ private logFailed(active:ActiveJob,error:Error){
+  if(active.logError)return
+  active.logError=error
+  if(active.settled||active.finishing||active.terminalReason||active.failure)return
+  if(active.proc.running)this.beginTermination(active,'log_failed')
+ }
+
  private async watchExit(active:ActiveJob){
   let code:number|undefined
   let failure:unknown
   try{code=await active.proc.exited}catch(error){failure=error}
-  if(active.settled)return
+  if(active.settled||active.finishing)return
   if(failure!==undefined){
-   await active.proc.drain(active.stdoutDone,drainMs)
-   if(!active.settled)this.finalize(active,'failed',undefined,errorMessage(failure))
+   const drained=await active.proc.drain(active.stdoutDone,drainMs)
+   if(!drained)active.captureTruncated=true
+   if(!active.settled&&!active.finishing)await this.finalize(active,'failed',undefined,errorMessage(failure))
    return
   }
   let verdict:TerminationVerdict='exited'
   if(active.termination)verdict=await active.termination
-  await active.proc.drain(active.stdoutDone,drainMs)
-  if(active.settled)return
-  if(active.terminalReason){
-   if(verdict==='unverifiable')this.finalize(active,'unknown',code,unverifiableMessage(active.terminalReason))
-   else this.finalize(active,active.terminalReason,code)
-  }else this.finalize(active,code===0?'done':'failed',code)
+  const drained=await active.proc.drain(active.stdoutDone,drainMs)
+  if(!drained)active.captureTruncated=true
+  if(active.settled||active.finishing)return
+  if(active.failure){
+   if(verdict==='unverifiable')await this.finalize(active,'unknown',code,`${active.failure}; termination could not be verified`)
+   else await this.finalize(active,'failed',code,active.failure)
+  }else if(active.terminalReason){
+   if(verdict==='unverifiable')await this.finalize(active,'unknown',code,unverifiableMessage(active.terminalReason))
+   else await this.finalize(active,active.terminalReason,code)
+  }else await this.finalize(active,code===0?'done':'failed',code)
  }
 
- private beginTermination(active:ActiveJob,reason:Reason){
-  if(active.settled||active.terminalReason)return
-  active.terminalReason=reason
-  const termination=active.proc.terminate({immediate:process.platform==='win32'})
+ private beginTermination(active:ActiveJob,reason:Reason|'log_failed'){
+  if(active.settled||active.finishing||active.terminalReason||active.failure)return
+  if(reason==='log_failed')active.failure=active.logError?`log storage failed: ${errorMessage(active.logError)}`:'log storage failed'
+  else active.terminalReason=reason
+  const termination=active.proc.terminate({immediate:process.platform==='win32',deferStderr:true})
   active.termination=termination
   void termination.then(async verdict=>{
-   if(verdict==='unverifiable'&&!active.settled){
-    await active.proc.drain(active.stdoutDone,100)
-    if(!active.settled)this.finalize(active,'unknown',active.proc.proc.exitCode??undefined,unverifiableMessage(reason))
+   if(verdict==='unverifiable'&&!active.settled&&!active.finishing){
+    const drained=await active.proc.drain(active.stdoutDone,100)
+    if(!drained)active.captureTruncated=true
+    if(!active.settled&&!active.finishing)await this.finalize(active,'unknown',active.proc.proc.exitCode??undefined,active.failure?`${active.failure}; termination could not be verified`:unverifiableMessage(active.terminalReason!))
    }
   },error=>{
-   if(!active.settled)this.finalize(active,'unknown',active.proc.proc.exitCode??undefined,errorMessage(error))
+   if(!active.settled&&!active.finishing)void this.finalize(active,'unknown',active.proc.proc.exitCode??undefined,errorMessage(error))
   }).catch(()=>{})
  }
 
- private finalize(active:ActiveJob,state:Job['state'],exitCode?:number,error?:string){
-  if(active.settled)return
-  active.settled=true
-  clearTimeout(active.timeout)
-  clearTimeout(active.flushTimer)
-  try{
-   this.db.run('UPDATE remote_runner_jobs SET state=?,ended_at=?,exit_code=?,error=?,stdout=?,stderr=?,stdout_dropped=?,stderr_dropped=? WHERE owner=? AND job_id=?',[state,Date.now(),exitCode??null,error??null,active.stdout.text(),active.stderr.text(),active.stdout.dropped,active.stderr.dropped,active.owner,active.id])
-  }finally{
-   this.active.delete(keyOf(active.owner,active.id))
-   void active.stdoutReader.cancel().catch(()=>{})
-   active.resolveDone()
-  }
+ private finalize(active:ActiveJob,state:Job['state'],exitCode?:number,error?:string):Promise<void>{
+  if(active.finishing)return active.finishing
+  active.finishing=(async()=>{
+   clearTimeout(active.timeout)
+   clearTimeout(active.flushTimer)
+   active.flushTimer=undefined
+   await Promise.allSettled([active.stdoutLog.finish(),active.stderrLog.finish()])
+   clearTimeout(active.flushTimer)
+   active.flushTimer=undefined
+   const logFailure=active.logError??active.stdoutLog.failure??active.stderrLog.failure
+   if(logFailure){
+    const message=`log storage failed: ${errorMessage(logFailure)}`
+    if(state==='done'){state='failed';error=message}
+    else if(!error)error=message
+   }
+   const captureTruncated=active.captureTruncated===true
+   if(captureTruncated&&!error)error='output capture truncated: stdio did not close in time'
+   if(active.settled)return
+   active.settled=true
+   try{
+    this.db.run('UPDATE remote_runner_jobs SET state=?,ended_at=?,exit_code=?,error=?,stdout=?,stderr=?,stdout_dropped=?,stderr_dropped=?,log_format=? WHERE owner=? AND job_id=?',[state,Date.now(),exitCode??null,error??null,active.stdout.text(),active.stderr.text(),active.stdout.dropped,active.stderr.dropped,logFailure?2:captureTruncated?3:1,active.owner,active.id])
+   }finally{
+    this.active.delete(keyOf(active.owner,active.id))
+    void active.stdoutReader.cancel().catch(()=>{})
+    active.proc.cancelStderr()
+    active.resolveDone()
+   }
+  })()
+  return active.finishing
  }
 
- private status(owner:string,args:unknown):Job{
+ private async status(owner:string,args:unknown):Promise<Job>{
   const id=parseJobId(args)
-  const active=this.active.get(keyOf(owner,id))
+  const key=keyOf(owner,id)
+  await this.starting.get(key)
+  const active=this.active.get(key)
   if(active)return this.activeJob(active)
   const row=this.row(owner,id)
   if(!row)throw new Error('unknown job')
   return toJob(row)
  }
 
- private output(owner:string,args:unknown){
+ private async output(owner:string,args:unknown){
+  if(!args||typeof args!=='object'||Array.isArray(args))throw new Error('invalid request')
   const id=parseJobId(args)
-  const record=args as Record<string,unknown>
-  const stream=record.stream===undefined?'stdout':record.stream
+  const stream='stream' in args&&args.stream!==undefined?args.stream:'stdout'
   if(stream!=='stdout'&&stream!=='stderr')throw new Error('invalid request')
-  const offset=record.offset===undefined?0:record.offset
+  const offset='offset' in args&&args.offset!==undefined?args.offset:0
   if(typeof offset!=='number'||!Number.isSafeInteger(offset)||offset<0)throw new Error('invalid request')
-  const active=this.active.get(keyOf(owner,id))
-  let text:string,dropped:number,host:string
-  if(active){
-   text=active[stream].text()
-   dropped=active[stream].dropped
-   host=active.host
-  }else{
-   const row=this.row(owner,id)
-   if(!row)throw new Error('unknown job')
-   text=stream==='stdout'?row.stdout:row.stderr
-   dropped=stream==='stdout'?row.stdout_dropped:row.stderr_dropped
-   host=row.host
+  const key=keyOf(owner,id)
+  await this.starting.get(key)
+  const active=this.active.get(key)
+  if(active?.logError)throw new Error('job output log unavailable')
+  const row=this.row(owner,id)
+  if(!row)throw new Error('unknown job')
+  if(row.log_format===2)throw new Error('job output log unavailable')
+  if(row.log_format===1||row.log_format===3){
+   const {buffer,start,total}=await this.readLog(owner,id,stream,offset)
+   const page=pageBytes(buffer,start,total)
+   return {job_id:id,host:row.host,stream,offset:page.offset,next_offset:page.next_offset,has_more:page.has_more,text:page.text,truncated:row.log_format===3||active?.captureTruncated===true,dropped_bytes:0}
   }
-  const start=Math.min(offset,text.length)
-  const page=prefixWithin(text.slice(start),outputPageBytes)
-  const next_offset=start+page.length
-  return {job_id:id,host,stream,offset:start,next_offset,has_more:next_offset<text.length,text:page,truncated:dropped>0,dropped_bytes:dropped}
+  const text=stream==='stdout'?row.stdout:row.stderr
+  const dropped=stream==='stdout'?row.stdout_dropped:row.stderr_dropped
+  const bytes=Buffer.from(text,'utf8')
+  const start=Math.min(offset,bytes.length)
+  const page=pageBytes(bytes.subarray(start,start+outputPageBytes),start,bytes.length)
+  return {job_id:id,host:row.host,stream,offset:page.offset,next_offset:page.next_offset,has_more:page.has_more,text:page.text,truncated:dropped>0,dropped_bytes:dropped}
  }
 
  private async cancel(owner:string,args:unknown):Promise<Job>{
   const id=parseJobId(args)
-  const active=this.active.get(keyOf(owner,id))
+  const key=keyOf(owner,id)
+  await this.starting.get(key)
+  const active=this.active.get(key)
   if(active){
-   if(!active.settled&&!active.terminalReason&&active.proc.running)this.beginTermination(active,'cancelled')
+   if(!active.settled&&!active.finishing&&!active.terminalReason&&!active.failure&&active.proc.running)this.beginTermination(active,'cancelled')
    await active.done
    const row=this.row(owner,id)
    if(row)return toJob(row)
@@ -385,9 +585,10 @@ export class RemoteRunner{
 
  private async shutdown(){
   this.closed=true
+  await Promise.allSettled([...this.starting.values()])
   const active=[...this.active.values()]
   for(const job of active){
-   if(!job.settled&&!job.terminalReason&&job.proc.running)this.beginTermination(job,'cancelled')
+   if(!job.settled&&!job.finishing&&!job.terminalReason&&!job.failure&&job.proc.running)this.beginTermination(job,'cancelled')
   }
   await Promise.allSettled(active.map(job=>job.done))
  }

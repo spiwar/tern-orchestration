@@ -1,8 +1,8 @@
 import type {FileSink,Subprocess} from 'bun'
 
 export type TerminationVerdict='exited'|'unverifiable'
-export interface SupervisedProcessOptions{cwd?:string;env?:Record<string,string|undefined>;stderr?:'ignore'|((text:string)=>void)}
-export interface TerminateOptions{graceMs?:number;killMs?:number;immediate?:boolean}
+export interface SupervisedProcessOptions{cwd?:string;env?:Record<string,string|undefined>;stderr?:'ignore'|((text:string)=>void|Promise<void>)}
+export interface TerminateOptions{graceMs?:number;killMs?:number;immediate?:boolean;deferStderr?:boolean}
 
 const windows=process.platform==='win32'
 
@@ -40,12 +40,15 @@ export class SupervisedProcess{
  get pid(){return this.proc.pid}
  get running(){return this.proc.exitCode===null&&this.proc.signalCode===null}
  get writeFailure(){return this.failure.promise}
- private async readStderr(stream:ReadableStream<Uint8Array>,onText:(text:string)=>void){
+ private async readStderr(stream:ReadableStream<Uint8Array>,onText:(text:string)=>void|Promise<void>){
   const reader=this.stderr=stream.getReader(),dec=new TextDecoder()
   for(;;){
    const x=await reader.read()
    const text=dec.decode(x.value,{stream:!x.done})
-   if(text)onText(text)
+   if(text){
+    const pending=onText(text)
+    if(pending)await pending
+   }
    if(x.done)return
   }
  }
@@ -57,10 +60,17 @@ export class SupervisedProcess{
  }
  async drain(output:Promise<unknown>,ms=100){
   // Descendants can keep the pipes open after exit, so only wait briefly for buffered output.
-  await within(Promise.all([output,this.stderrDone]),ms)
+  return await within(Promise.all([output,this.stderrDone]).then(()=>true),ms)===true
+ }
+ cancelStderr(){
+  const reader=this.stderr
+  if(!reader)return
+  this.stderr=undefined
+  void reader.cancel().catch(()=>{})
  }
  terminate(opts:TerminateOptions={}):Promise<TerminationVerdict>{
-  return this.termination??=this.shutdown(opts.graceMs??200,opts.killMs??(windows?10_000:800),opts.immediate===true).finally(()=>{void this.stderr?.cancel().catch(()=>{})})
+  const termination=this.termination??=this.shutdown(opts.graceMs??200,opts.killMs??(windows?10_000:800),opts.immediate===true)
+  return opts.deferStderr?termination:termination.finally(()=>this.cancelStderr())
  }
  private async shutdown(graceMs:number,killMs:number,immediate:boolean){
   if(this.running&&!immediate){

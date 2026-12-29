@@ -1,6 +1,6 @@
 import {test,expect} from 'bun:test'
 import {Database} from 'bun:sqlite'
-import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
+import {existsSync,mkdtempSync,readdirSync,readFileSync,rmSync,unlinkSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {RemoteRunner,outputPageBytes,retainedOutputBytes} from '../src/remote-runner'
@@ -10,10 +10,10 @@ import type {Job} from '../src/remote-policy'
 const host='host'
 const jobId=(n:number)=>'rj_'+n.toString(16).padStart(32,'0')
 
-async function waitFor<T>(probe:()=>T|undefined|null|false,ms=5000):Promise<T>{
+async function waitFor<T>(probe:()=>T|undefined|null|false|Promise<T|undefined|null|false>,ms=5000):Promise<T>{
  const deadline=Date.now()+ms
  for(;;){
-  const value=probe()
+  const value=await probe()
   if(value!==undefined&&value!==null&&value!==false)return value
   if(Date.now()>=deadline)throw new Error('timed out waiting for condition')
   await Bun.sleep(20)
@@ -127,7 +127,7 @@ test('restart marks running jobs unknown and cancellation never trusts stale pid
  const path=join(dir,'jobs.sqlite')
  const marker=join(dir,'pid')
  const script=join(dir,'hold.js')
- writeFileSync(script,`import {writeFileSync} from 'node:fs'\nwriteFileSync(${JSON.stringify(marker)},String(process.pid))\nsetInterval(()=>{},1000)\n`)
+ writeFileSync(script,`import {writeFileSync} from 'node:fs'\nconsole.log('before-restart')\nwriteFileSync(${JSON.stringify(marker)},String(process.pid))\nsetInterval(()=>{},1000)\n`)
  const firstDb=new Database(path)
  const secondDb=new Database(path)
  const firstRunner=new RemoteRunner(dir,firstDb)
@@ -138,6 +138,11 @@ test('restart marks running jobs unknown and cancellation never trusts stale pid
   await firstRunner.run('owner',host,'exec',{job_id:id,argv:[process.execPath,script],cwd:dir})
   pid=await waitFor(()=>markerPid(marker))
   secondRunner=new RemoteRunner(dir,secondDb)
+  const output=await waitFor(async()=>{
+   const page=await secondRunner!.run('owner',host,'output',{job_id:id})
+   return page.text.includes('before-restart')?page:undefined
+  })
+  expect(output.text).toContain('before-restart')
   const status=await secondRunner.run('owner',host,'status',{job_id:id})
   expect(status.state).toBe('unknown')
   expect(status.error).toBeTruthy()
@@ -157,42 +162,321 @@ test('restart marks running jobs unknown and cancellation never trusts stale pid
  }
 })
 
-test('output retains a bounded tail and pages it with explicit truncation',async()=>{
+test('full disk logs page by byte offset without splitting multibyte content',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'remote-runner-'))
+ const db=new Database(':memory:')
+ const runner=new RemoteRunner(dir,db)
+ const unit='é😀漢'
+ const repeat=Math.ceil((retainedOutputBytes+outputPageBytes*2+2048)/Buffer.byteLength(unit))
+ const expected='HEAD'+unit.repeat(repeat)+'TAIL'
+ const errExpected='ERR'+unit.repeat(repeat)+'tail!'
+ try{
+  const id=jobId(1)
+  const script=`const unit=${JSON.stringify(unit)};const repeat=${repeat};process.stdout.write('HEAD'+unit.repeat(repeat)+'TAIL');process.stderr.write('ERR'+unit.repeat(repeat)+'tail!')`
+  await runner.run('owner',host,'exec',{job_id:id,argv:[process.execPath,'-e',script],cwd:dir,timeout_ms:5000})
+  const job=await waitJob(runner,'owner',id)
+  expect(job.state).toBe('done')
+  expect(Buffer.byteLength(job.stdout!)).toBeLessThanOrEqual(retainedOutputBytes)
+  expect(job.stdout!.includes('\uFFFD')).toBe(false)
+  expect(job.stdout!.endsWith('TAIL')).toBe(true)
+  expect(job.stdout!.includes('HEAD')).toBe(false)
+  expect(Buffer.byteLength(job.stderr!)).toBeLessThanOrEqual(retainedOutputBytes)
+  expect(job.stderr!.endsWith('tail!')).toBe(true)
+  expect(job.stderr!.includes('ERR')).toBe(false)
+  expect(job.stderr!.includes('\uFFFD')).toBe(false)
+  let offset=0,pages=0,first:any,collected=''
+  for(;;){
+   const page=await runner.run('owner',host,'output',{job_id:id,offset})
+   if(pages===0)first=page
+   expect(page.stream).toBe('stdout')
+   expect(page.offset).toBe(offset)
+   expect(Buffer.byteLength(page.text)).toBeLessThanOrEqual(outputPageBytes)
+   expect(page.next_offset).toBe(page.offset+Buffer.byteLength(page.text))
+   expect(page.text).not.toContain('\uFFFD')
+   collected+=page.text
+   pages++
+   if(!page.has_more)break
+   expect(page.next_offset).toBeGreaterThan(offset)
+   offset=page.next_offset
+   if(pages>64)throw new Error('pagination did not terminate')
+  }
+  expect(pages).toBeGreaterThan(2)
+  expect(collected).toBe(expected)
+  expect(first).toMatchObject({offset:0,truncated:false,dropped_bytes:0})
+  const inside=await runner.run('owner',host,'output',{job_id:id,offset:5})
+  expect(inside.offset).toBe(6)
+  expect(inside.text.startsWith('😀漢')).toBe(true)
+  expect(inside.text).not.toContain('\uFFFD')
+  expect(Buffer.byteLength(inside.text)).toBeLessThanOrEqual(outputPageBytes)
+  const size=Buffer.byteLength(expected)
+  const end=await runner.run('owner',host,'output',{job_id:id,offset:size+100})
+  expect(end).toMatchObject({text:'',offset:size,next_offset:size,has_more:false,truncated:false,dropped_bytes:0})
+  let errOffset=0,errPages=0,firstErr:any,errCollected=''
+  for(;;){
+   const page=await runner.run('owner',host,'output',{job_id:id,stream:'stderr',offset:errOffset})
+   if(errPages===0)firstErr=page
+   expect(page.stream).toBe('stderr')
+   expect(page.offset).toBe(errOffset)
+   expect(Buffer.byteLength(page.text)).toBeLessThanOrEqual(outputPageBytes)
+   expect(page.next_offset).toBe(errOffset+Buffer.byteLength(page.text))
+   expect(page.text).not.toContain('\uFFFD')
+   errCollected+=page.text
+   errPages++
+   if(!page.has_more)break
+   errOffset=page.next_offset
+   if(errPages>64)throw new Error('stderr pagination did not terminate')
+  }
+  expect(errPages).toBeGreaterThan(2)
+  expect(errCollected).toBe(errExpected)
+  expect(firstErr).toMatchObject({offset:0,truncated:false,dropped_bytes:0})
+ }finally{
+  await runner.close()
+  db.close()
+  rmSync(dir,{recursive:true,force:true})
+ }
+})
+
+test('live logs page while running and keep split multibyte bytes intact',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'remote-runner-'))
+ const db=new Database(':memory:')
+ const runner=new RemoteRunner(dir,db)
+ const release=join(dir,'release')
+ const script=join(dir,'split.js')
+ writeFileSync(script,`import {existsSync} from 'node:fs'
+process.stdout.write('start-')
+const bytes=Buffer.from('é😀漢','utf8')
+process.stdout.write(bytes.subarray(0,1))
+while(!existsSync(${JSON.stringify(release)}))await Bun.sleep(20)
+process.stdout.write(bytes.subarray(1))
+process.stdout.write('-mid')
+setInterval(()=>{},1000)
+`)
+ try{
+  const id=jobId(1)
+  await runner.run('owner',host,'exec',{job_id:id,argv:[process.execPath,script],cwd:dir})
+  const first=await waitFor(async()=>{
+   const job=await runner.run('owner',host,'status',{job_id:id})
+   if(!job.stdout?.includes('start-'))return undefined
+   const page=await runner.run('owner',host,'output',{job_id:id})
+   return page.text==='start-'?page:undefined
+  })
+  expect(first).toMatchObject({offset:0,next_offset:Buffer.byteLength('start-'),has_more:false,text:'start-',truncated:false,dropped_bytes:0})
+  writeFileSync(release,'go')
+  const rest=await waitFor(async()=>{
+   const page=await runner.run('owner',host,'output',{job_id:id,offset:Buffer.byteLength('start-')})
+   return page.text.includes('-mid')?page:undefined
+  })
+  expect(rest.offset).toBe(Buffer.byteLength('start-'))
+  expect(rest.text.startsWith('é😀漢-mid')).toBe(true)
+  expect(rest.text).not.toContain('\uFFFD')
+  const whole=await runner.run('owner',host,'output',{job_id:id})
+  expect(whole.text).toBe('start-é😀漢-mid')
+  expect(whole.next_offset).toBe(Buffer.byteLength('start-é😀漢-mid'))
+  expect(whole.has_more).toBe(false)
+  const cancelled=await runner.run('owner',host,'cancel',{job_id:id})
+  expect(cancelled.state).toBe('cancelled')
+ }finally{
+  await runner.close()
+  db.close()
+  rmSync(dir,{recursive:true,force:true})
+ }
+})
+
+ test('descendant-held stdout reports capture truncation explicitly',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'remote-runner-'))
+ const db=new Database(':memory:')
+ const runner=new RemoteRunner(dir,db)
+ const marker=join(dir,'child.pid')
+ const script=join(dir,'descendant.js')
+ writeFileSync(script,`import {spawn} from 'node:child_process'
+import {writeFileSync} from 'node:fs'
+const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:['ignore','inherit','ignore'],detached:true})
+child.unref()
+writeFileSync(${JSON.stringify(marker)},String(child.pid))
+process.stdout.write('before-hold\\n',()=>process.exit(0))
+`)
+ let childPid:number|undefined
+ try{
+  const id=jobId(1)
+  await runner.run('owner',host,'exec',{job_id:id,argv:[process.execPath,script],cwd:dir})
+  childPid=await waitFor(()=>markerPid(marker))
+  const done=await waitJob(runner,'owner',id)
+  expect(done.state).toBe('done')
+  expect(done.error).toContain('truncated')
+  const page=await runner.run('owner',host,'output',{job_id:id})
+  expect(page.text).toContain('before-hold')
+  expect(page.truncated).toBe(true)
+ }finally{
+  if(childPid&&alive(childPid))await forceKill(childPid)
+  await runner.close()
+  db.close()
+  rmSync(dir,{recursive:true,force:true})
+ }
+})
+
+test('log paths are opaque and isolated per owner',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'remote-runner-'))
+ const db=new Database(':memory:')
+ const runner=new RemoteRunner(dir,db)
+ const ownerA='["project-secret","alice"]'
+ const ownerB='["project-secret","bob"]'
+ const ownerC='["project-secret","carol"]'
+ try{
+  const id=jobId(1)
+  const run=async(owner:string,text:string)=>{
+   await runner.run(owner,host,'exec',{job_id:id,argv:[process.execPath,'-e',`console.log(${JSON.stringify(text)})`],cwd:dir,timeout_ms:5000})
+   return waitJob(runner,owner,id)
+  }
+  const a=await run(ownerA,'alpha')
+  const b=await run(ownerB,'beta')
+  expect(a.stdout?.trim()).toBe('alpha')
+  expect(b.stdout?.trim()).toBe('beta')
+  expect((await runner.run(ownerA,host,'output',{job_id:id})).text.trim()).toBe('alpha')
+  expect((await runner.run(ownerB,host,'output',{job_id:id})).text.trim()).toBe('beta')
+  await expect(runner.run(ownerC,host,'status',{job_id:id})).rejects.toThrow('unknown job')
+  await expect(runner.run(ownerC,host,'output',{job_id:id})).rejects.toThrow('unknown job')
+  await expect(runner.run(ownerC,host,'cancel',{job_id:id})).rejects.toThrow('unknown job')
+  const logRoot=join(dir,'remote-logs')
+  expect(existsSync(logRoot)).toBe(true)
+  const owners=readdirSync(logRoot)
+  expect(owners.length).toBe(2)
+  for(const ownerDir of owners){
+   expect(ownerDir).toMatch(/^[0-9a-f]{64}$/)
+   expect(ownerDir).not.toContain('alice')
+   expect(ownerDir).not.toContain('bob')
+   expect(ownerDir).not.toContain('project-secret')
+   expect(readdirSync(join(logRoot,ownerDir)).sort()).toEqual([`${id}.stderr.log`,`${id}.stdout.log`].sort())
+  }
+ }finally{
+  await runner.close()
+  db.close()
+  rmSync(dir,{recursive:true,force:true})
+ }
+})
+
+test('full logs survive runner restart and are read from disk',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'remote-runner-'))
+ const path=join(dir,'jobs.sqlite')
+ const unit='é😀漢'
+ const repeat=Math.ceil((retainedOutputBytes+outputPageBytes+512)/Buffer.byteLength(unit))
+ const expected='RESTART'+unit.repeat(repeat)+'END'
+ const firstDb=new Database(path)
+ let firstRunner:RemoteRunner|undefined=new RemoteRunner(dir,firstDb)
+ let secondDb:Database|undefined
+ let secondRunner:RemoteRunner|undefined
+ try{
+  const id=jobId(1)
+  const script=`const unit=${JSON.stringify(unit)};process.stdout.write('RESTART'+unit.repeat(${repeat})+'END')`
+  const request={job_id:id,argv:[process.execPath,'-e',script],cwd:dir,timeout_ms:5000}
+  await firstRunner.run('owner',host,'exec',request)
+  const done=await waitJob(firstRunner,'owner',id)
+  expect(done.state).toBe('done')
+  await firstRunner.close()
+  firstRunner=undefined
+  firstDb.close()
+  secondDb=new Database(path)
+  secondRunner=new RemoteRunner(dir,secondDb)
+  const replay=await secondRunner.run('owner',host,'exec',request)
+  expect(replay).toMatchObject({job_id:id,state:'done',startedAt:done.startedAt})
+  expect(Buffer.byteLength(replay.stdout!)).toBeLessThanOrEqual(retainedOutputBytes)
+  expect(replay.stdout!.endsWith('END')).toBe(true)
+  let offset=0,collected='',pages=0
+  for(;;){
+   const page=await secondRunner.run('owner',host,'output',{job_id:id,offset})
+   expect(page.offset).toBe(offset)
+   expect(Buffer.byteLength(page.text)).toBeLessThanOrEqual(outputPageBytes)
+   expect(page.text).not.toContain('\uFFFD')
+   expect(page.next_offset).toBe(offset+Buffer.byteLength(page.text))
+   collected+=page.text
+   pages++
+   if(!page.has_more)break
+   offset=page.next_offset
+   if(pages>64)throw new Error('pagination did not terminate')
+  }
+  expect(pages).toBeGreaterThan(1)
+  expect(collected).toBe(expected)
+  expect((await secondRunner.run('owner',host,'output',{job_id:id})).truncated).toBe(false)
+ }finally{
+  await firstRunner?.close()
+  await secondRunner?.close()
+  try{firstDb.close()}catch{}
+  try{secondDb?.close()}catch{}
+  rmSync(dir,{recursive:true,force:true})
+ }
+})
+
+test('unavailable log storage and missing logs fail explicitly',async()=>{
  const dir=mkdtempSync(join(tmpdir(),'remote-runner-'))
  const db=new Database(':memory:')
  const runner=new RemoteRunner(dir,db)
  try{
   const id=jobId(1)
-  const payload=retainedOutputBytes+4096
-  const script=`process.stdout.write('HEAD'+'x'.repeat(${payload})+'TAIL')`
-  await runner.run('owner',host,'exec',{job_id:id,argv:[process.execPath,'-e',script],cwd:dir,timeout_ms:5000})
-  const job=await waitJob(runner,'owner',id)
-  expect(job.state).toBe('done')
-  expect(job.stdout?.length).toBe(retainedOutputBytes)
-  expect(job.stdout!.endsWith('TAIL')).toBe(true)
-  expect(job.stdout!.includes('HEAD')).toBe(false)
-  let offset=0,pages=0,first:any
-  let collected=''
-  for(;;){
-   const page=await runner.run('owner',host,'output',{job_id:id,offset})
-   if(pages===0)first=page
-   expect(page.stream).toBe('stdout')
-   expect(Buffer.byteLength(page.text)).toBeLessThanOrEqual(outputPageBytes)
-   expect(page.next_offset).toBe(offset+page.text.length)
-   collected+=page.text
-   pages++
-   if(!page.has_more)break
-   offset=page.next_offset
-   if(pages>16)throw new Error('pagination did not terminate')
-  }
-  expect(pages).toBeGreaterThan(1)
-  expect(collected).toBe(job.stdout!)
-  expect(first.truncated).toBe(true)
-  expect(first.dropped_bytes).toBe('HEAD'.length+payload+'TAIL'.length-retainedOutputBytes)
-  const end=await runner.run('owner',host,'output',{job_id:id,offset:collected.length+100})
-  expect(end).toMatchObject({text:'',offset:collected.length,next_offset:collected.length,has_more:false})
-  const stderr=await runner.run('owner',host,'output',{job_id:id,stream:'stderr'})
-  expect(stderr).toMatchObject({stream:'stderr',text:'',has_more:false,truncated:false,dropped_bytes:0})
+  await runner.run('owner',host,'exec',{job_id:id,argv:[process.execPath,'-e','console.log("gone")'],cwd:dir,timeout_ms:5000})
+  const done=await waitJob(runner,'owner',id)
+  expect(done.state).toBe('done')
+  const logRoot=join(dir,'remote-logs')
+  const ownerDir=readdirSync(logRoot)[0]
+  unlinkSync(join(logRoot,ownerDir,`${id}.stdout.log`))
+  await expect(runner.run('owner',host,'output',{job_id:id})).rejects.toThrow(/unavailable/)
+  const status=await runner.run('owner',host,'status',{job_id:id})
+  expect(status.stdout?.trim()).toBe('gone')
+ }finally{
+  await runner.close()
+  db.close()
+  rmSync(dir,{recursive:true,force:true})
+ }
+ const blockedDir=mkdtempSync(join(tmpdir(),'remote-runner-'))
+ writeFileSync(join(blockedDir,'remote-logs'),'blocked')
+ const blockedDb=new Database(':memory:')
+ const blockedRunner=new RemoteRunner(blockedDir,blockedDb)
+ try{
+  const id=jobId(2)
+  const failed=await blockedRunner.run('owner',host,'exec',{job_id:id,argv:[process.execPath,'-e','console.log("never")'],cwd:blockedDir,timeout_ms:5000})
+  expect(failed.state).toBe('failed')
+  expect(failed.error).toBeTruthy()
+  await expect(blockedRunner.run('owner',host,'output',{job_id:id})).rejects.toThrow(/unavailable/)
+ }finally{
+  await blockedRunner.close()
+  blockedDb.close()
+  rmSync(blockedDir,{recursive:true,force:true})
+ }
+})
+
+test('legacy database tails remain readable with truthful dropped bytes',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'remote-runner-'))
+ const path=join(dir,'jobs.sqlite')
+ const db=new Database(path)
+ db.exec(`CREATE TABLE remote_runner_jobs(
+  owner TEXT NOT NULL,
+  job_id TEXT NOT NULL,
+  host TEXT NOT NULL,
+  argv TEXT NOT NULL,
+  cwd TEXT NOT NULL,
+  timeout_ms INTEGER,
+  state TEXT NOT NULL,
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER,
+  exit_code INTEGER,
+  error TEXT,
+  stdout TEXT NOT NULL DEFAULT '',
+  stderr TEXT NOT NULL DEFAULT '',
+  stdout_dropped INTEGER NOT NULL DEFAULT 0,
+  stderr_dropped INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(owner,job_id)
+ )`)
+ const id=jobId(1)
+ const text='old-é-data'
+ db.run('INSERT INTO remote_runner_jobs(owner,job_id,host,argv,cwd,state,started_at,stdout,stdout_dropped) VALUES (?,?,?,?,?,?,?,?,?)',['owner',id,host,JSON.stringify(['legacy']),dir,'done',Date.now(),text,1234])
+ const runner=new RemoteRunner(dir,db)
+ try{
+  const status=await runner.run('owner',host,'status',{job_id:id})
+  expect(status.stdout).toBe(text)
+  const page=await runner.run('owner',host,'output',{job_id:id})
+  expect(page).toMatchObject({text,offset:0,next_offset:Buffer.byteLength(text),has_more:false,truncated:true,dropped_bytes:1234})
+  const mid=await runner.run('owner',host,'output',{job_id:id,offset:5})
+  expect(mid).toMatchObject({text:'-data',offset:6,next_offset:Buffer.byteLength(text),has_more:false,truncated:true,dropped_bytes:1234})
+  const end=await runner.run('owner',host,'output',{job_id:id,offset:1000})
+  expect(end).toMatchObject({text:'',offset:Buffer.byteLength(text),next_offset:Buffer.byteLength(text),has_more:false,truncated:true,dropped_bytes:1234})
  }finally{
   await runner.close()
   db.close()
@@ -231,6 +515,44 @@ setInterval(()=>{},1000)
   if(childPid&&alive(childPid))await forceKill(childPid)
   await runner.close()
   db.close()
+  rmSync(dir,{recursive:true,force:true})
+ }
+})
+
+test('deferred termination preserves queued stderr and reports undrained output',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'remote-runner-'))
+ const marker=join(dir,'stderr-ready')
+ const script=join(dir,'stderr.js')
+ const noise='queued-noise\n'.repeat(256)
+ writeFileSync(script,`import {writeFileSync} from 'node:fs'
+process.stderr.write('first\\n')
+process.stdin.once('data',()=>{
+ process.stderr.write(${JSON.stringify(noise)},()=>writeFileSync(${JSON.stringify(marker)},'ready'))
+ setInterval(()=>{},1000)
+})
+`)
+ const seen:string[]=[]
+ const first=Promise.withResolvers<void>()
+ const gate=Promise.withResolvers<void>()
+ let gated=false
+ const proc=new SupervisedProcess([process.execPath,script],{cwd:dir,stderr:async text=>{
+  seen.push(text)
+  if(!gated){gated=true;first.resolve();await gate.promise}
+ }})
+ try{
+  await first.promise
+  proc.write('go\n')
+  await waitFor(()=>existsSync(marker))
+  expect(await proc.terminate({immediate:true,deferStderr:true})).toBe('exited')
+  expect(await proc.drain(Promise.resolve(),0)).toBe(false)
+  gate.resolve()
+  expect(await proc.drain(Promise.resolve(),1000)).toBe(true)
+  expect(seen.join('')).toContain(noise)
+ }finally{
+  gate.resolve()
+  proc.cancelStderr()
+  try{proc.proc.kill()}catch{}
+  await proc.exited.catch(()=>{})
   rmSync(dir,{recursive:true,force:true})
  }
 })
