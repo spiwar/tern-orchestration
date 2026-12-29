@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto'
 import {mkdirSync,mkdtempSync,readdirSync,readFileSync,rmSync,symlinkSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {LOCAL_OP,RemoteFiles} from '../src/remote-files'
+import {MAX_CHUNK,RemoteFiles} from '../src/remote-files'
 import type {Peer} from '../src/remote-policy'
 
 const roots:string[]=[]
@@ -26,7 +26,7 @@ const id='a'.repeat(32)
 const sha=(value:Buffer|string)=>createHash('sha256').update(value).digest('hex')
 const b64=(value:Buffer|string)=>Buffer.from(value).toString('base64')
 
-test('enforces direction, role and local marker',async()=>{
+test('enforces direction and supported operations',async()=>{
  const {shared,files,peer}=setup()
  const source=join(shared,'source.txt')
  writeFileSync(source,'hello')
@@ -35,19 +35,14 @@ test('enforces direction, role and local marker',async()=>{
  await expect(files.handle(peer,'owner','file.upload.begin',{direction:'download',transfer_id:id,path:target,total:5,sha256:digest})).rejects.toThrow('direction mismatch')
  await expect(files.handle(peer,'owner','file.download.begin',{direction:'upload',transfer_id:id,path:source})).rejects.toThrow('direction mismatch')
  await expect(files.handle(peer,'owner','file.verify',{direction:'sideways',path:shared,revision:'HEAD'})).rejects.toThrow('direction required')
- await expect(files.handle(peer,'owner','file.read.begin',{direction:'upload',transfer_id:id,path:source})).rejects.toThrow('local operation required')
- await expect(files.handle(peer,'owner','file.write.begin',{direction:'download',transfer_id:id,path:target,total:5,sha256:digest})).rejects.toThrow('local operation required')
- await expect(files.handle(peer,'owner','file.upload.begin',{direction:'upload',transfer_id:id,path:target,total:5,sha256:digest,[LOCAL_OP]:true})).rejects.toThrow('local operation not allowed')
- await expect(files.handle(peer,'owner','file.download.begin',{direction:'download',transfer_id:id,path:source,[LOCAL_OP]:true})).rejects.toThrow('local operation not allowed')
- await expect(files.handle(peer,'owner','file.verify',{direction:'upload',path:shared,revision:'HEAD',[LOCAL_OP]:true})).rejects.toThrow('local operation not allowed')
+ await expect(files.handle(peer,'owner','file.read.begin',{direction:'upload',transfer_id:id,path:source})).rejects.toThrow('unsupported file operation')
+ await expect(files.handle(peer,'owner','file.write.begin',{direction:'download',transfer_id:id,path:target,total:5,sha256:digest})).rejects.toThrow('unsupported file operation')
  await expect(files.handle(peer,'owner','file.delete',{direction:'upload',transfer_id:id})).rejects.toThrow('unsupported file operation')
- await expect(files.handle(peer,'owner','file.read.begin',{direction:'download',transfer_id:id,path:source,[LOCAL_OP]:true})).rejects.toThrow('direction mismatch')
- await expect(files.handle(peer,'owner','file.write.begin',{direction:'upload',transfer_id:id,path:target,total:5,sha256:digest,[LOCAL_OP]:true})).rejects.toThrow('direction mismatch')
  await expect(files.handle(peer,'owner','file.upload.begin',{direction:'upload',transfer_id:'../escape',path:target,total:5,sha256:digest})).rejects.toThrow('invalid transfer id')
  await expect(files.handle(peer,'','file.upload.abort',{direction:'upload',transfer_id:id})).rejects.toThrow('invalid owner')
- const opened=await files.handle(peer,'owner','file.read.begin',{direction:'upload',transfer_id:id,path:source,[LOCAL_OP]:true})
+ const opened=await files.handle(peer,'owner','file.download.begin',{direction:'download',transfer_id:id,path:source})
  expect(opened).toEqual({transfer_id:id,total:5,sha256:sha('hello')})
- expect(await files.handle(peer,'owner','file.read.abort',{direction:'upload',transfer_id:id,[LOCAL_OP]:true})).toEqual({ok:true})
+ expect(await files.handle(peer,'owner','file.download.abort',{direction:'download',transfer_id:id})).toEqual({ok:true})
 })
 
 test('rejects paths outside roots and symlink escapes',async()=>{
@@ -149,7 +144,8 @@ test('bounds chunk sizes, offsets and base64',async()=>{
  await files.handle(peer,'owner','file.upload.begin',{direction:'upload',transfer_id:id,path:target,total:5,sha256:sha('hello')})
  await expect(files.handle(peer,'owner','file.upload.chunk',{direction:'upload',transfer_id:id,offset:0,data:''})).rejects.toThrow('invalid chunk')
  await expect(files.handle(peer,'owner','file.upload.chunk',{direction:'upload',transfer_id:id,offset:0,data:'!!!!'})).rejects.toThrow('invalid chunk')
- await expect(files.handle(peer,'owner','file.upload.chunk',{direction:'upload',transfer_id:id,offset:0,data:Buffer.alloc(65537).toString('base64')})).rejects.toThrow('invalid chunk')
+ expect(MAX_CHUNK).toBe(65536)
+ await expect(files.handle(peer,'owner','file.upload.chunk',{direction:'upload',transfer_id:id,offset:0,data:Buffer.alloc(MAX_CHUNK+1).toString('base64')})).rejects.toThrow('invalid chunk')
  await expect(files.handle(peer,'owner','file.upload.chunk',{direction:'upload',transfer_id:id,offset:1,data:b64('hello')})).rejects.toThrow('chunk offset mismatch')
  await expect(files.handle(peer,'owner','file.upload.chunk',{direction:'upload',transfer_id:id,offset:0,data:b64('hello!')})).rejects.toThrow('chunk exceeds total')
  expect(await files.handle(peer,'owner','file.upload.chunk',{direction:'upload',transfer_id:id,offset:0,data:b64('he')})).toEqual({offset:2})
@@ -159,7 +155,7 @@ test('bounds chunk sizes, offsets and base64',async()=>{
  const download='e'.repeat(32)
  await files.handle(peer,'owner','file.download.begin',{direction:'download',transfer_id:download,path:join(shared,'src.txt')})
  await expect(files.handle(peer,'owner','file.download.chunk',{direction:'download',transfer_id:download,offset:0,length:0})).rejects.toThrow('invalid length')
- await expect(files.handle(peer,'owner','file.download.chunk',{direction:'download',transfer_id:download,offset:0,length:65537})).rejects.toThrow('invalid length')
+ await expect(files.handle(peer,'owner','file.download.chunk',{direction:'download',transfer_id:download,offset:0,length:MAX_CHUNK+1})).rejects.toThrow('invalid length')
  await expect(files.handle(peer,'owner','file.download.chunk',{direction:'download',transfer_id:download,offset:1,length:2})).rejects.toThrow('chunk offset mismatch')
  expect(await files.handle(peer,'owner','file.download.chunk',{direction:'download',transfer_id:download,offset:0,length:2})).toEqual({offset:2,data:b64('he'),eof:false})
  await expect(files.handle(peer,'owner','file.download.finish',{direction:'download',transfer_id:download})).rejects.toThrow('digest mismatch')
@@ -167,14 +163,14 @@ test('bounds chunk sizes, offsets and base64',async()=>{
  await expect(files.handle(peer,'owner','file.download.begin',{direction:'download',transfer_id:'f'.repeat(32),path:shared})).rejects.toThrow('not a regular file')
 })
 
-test('local write ops require the local marker and stage beside destination',async()=>{
+test('refuses existing staging files',async()=>{
  const {shared,files,peer}=setup()
  const target=join(shared,'dst.txt')
- await expect(files.handle(peer,'owner','file.write.begin',{direction:'download',transfer_id:id,path:target,total:5,sha256:sha('hello')})).rejects.toThrow('local operation required')
- await files.handle(peer,'owner','file.write.begin',{direction:'download',transfer_id:id,path:target,total:5,sha256:sha('hello'),[LOCAL_OP]:true})
+ const temp=join(shared,'.tern-transfer-'+id+'.part')
+ writeFileSync(temp,'existing')
+ await expect(files.handle(peer,'owner','file.upload.begin',{direction:'upload',transfer_id:id,path:target,total:5,sha256:sha('hello')})).rejects.toThrow('staging exists')
+ expect(readFileSync(temp,'utf8')).toBe('existing')
  expect(readdirSync(shared)).toEqual(['.tern-transfer-'+id+'.part'])
- expect(await files.handle(peer,'owner','file.write.abort',{direction:'download',transfer_id:id,[LOCAL_OP]:true})).toEqual({ok:true})
- expect(readdirSync(shared)).toEqual([])
 })
 
 test('archive transfers stage beside destination and require a fresh target',async()=>{

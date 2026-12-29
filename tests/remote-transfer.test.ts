@@ -268,7 +268,7 @@ test('does not replace destinations when aborted during the final chunk or remot
  expect(staging(remoteRoot)).toEqual([])
 })
 
-test('verifies existing checkouts and transfers revision and snapshot trees',async()=>{
+test('verifies existing checkouts and rejects stale revision mismatches',async()=>{
  const{localRoot,remoteRoot,localPeer,call}=setup()
  const repo=join(localRoot,'repo')
  const head=initRepo(repo)
@@ -278,6 +278,19 @@ test('verifies existing checkouts and transfers revision and snapshot trees',asy
  const existing=await transferRemote(localPeer,'owner-1',{source:{host:'local',path:repo},destination:{host:'box',path:remoteCheckout},strategy:'existing'},call,()=>{})
  expect(existing).toMatchObject({host:'box',bytes:0,sha256:'',path:remoteCheckout,strategy:'existing',revision:head,files:2})
  expect(existing.transfer_id).toMatch(/^[0-9a-f]{32}$/)
+
+ writeFileSync(join(repo,'a.txt'),'three\n')
+ git(repo,['add','a.txt'])
+ git(repo,['-c','user.name=test','-c','user.email=test@example.com','-c','commit.gpgsign=false','commit','-q','-m','second'])
+ git(remoteCheckout,['fetch','-q',repo,'HEAD'])
+ await expect(transferRemote(localPeer,'owner-1',{source:{host:'local',path:repo},destination:{host:'box',path:remoteCheckout},strategy:'existing'},call,()=>{})).rejects.toThrow(/revision mismatch/)
+ expect(staging(remoteRoot)).toEqual([])
+})
+
+test('transfers revision and snapshot trees and protects existing destinations',async()=>{
+ const{localRoot,remoteRoot,localPeer,call}=setup()
+ const repo=join(localRoot,'repo')
+ const head=initRepo(repo)
 
  const revisionDest=join(remoteRoot,'revision')
  const revisionProgress:[number,number][]=[]
@@ -304,15 +317,6 @@ test('verifies existing checkouts and transfers revision and snapshot trees',asy
 
  await expect(transferRemote(localPeer,'owner-1',{source:{host:'local',path:repo},destination:{host:'box',path:revisionDest},strategy:'revision',overwrite:true},call,()=>{})).rejects.toThrow(/directory|destination exists/)
  expect(readFileSync(join(revisionDest,'a.txt'),'utf8')).toBe('one\n')
-
- rmSync(join(repo,'b.txt'))
- rmSync(join(repo,'c.txt'))
- writeFileSync(join(repo,'a.txt'),'three\n')
- git(repo,['add','a.txt','del.txt'])
- git(repo,['-c','user.name=test','-c','user.email=test@example.com','-c','commit.gpgsign=false','commit','-q','-m','second'])
- git(remoteCheckout,['fetch','-q',repo,'HEAD'])
- await expect(transferRemote(localPeer,'owner-1',{source:{host:'local',path:repo},destination:{host:'box',path:remoteCheckout},strategy:'existing'},call,()=>{})).rejects.toThrow(/revision mismatch/)
- expect(staging(remoteRoot)).toEqual([])
 })
 
 test('validates shared transfer arguments without arbitrary limits or local OS assumptions for remote paths',()=>{

@@ -1,12 +1,9 @@
 import {randomBytes} from 'node:crypto'
-import {mkdtempSync,rmSync} from 'node:fs'
-import {tmpdir} from 'node:os'
-import {dirname,isAbsolute,join} from 'node:path'
-import {LOCAL_OP,RemoteFiles} from './remote-files'
+import {dirname,isAbsolute} from 'node:path'
+import {FileDestination,FileSource,MAX_CHUNK} from './remote-files'
 import type {Peer} from './remote-policy'
 import {prepareSource,verifyCheckout} from './remote-source'
 
-const MAX_CHUNK=64*1024
 const STRATEGIES=['file','existing','revision','snapshot'] as const
 type Strategy=(typeof STRATEGIES)[number]
 const isWindows=process.platform==='win32'
@@ -125,8 +122,6 @@ async function bestEffort(op:()=>Promise<any>):Promise<void>{
 
 async function transferFile(
  peer:Peer,
- local:RemoteFiles,
- owner:string,
  call:Call,
  direction:'upload'|'download',
  localPath:string,
@@ -139,19 +134,19 @@ async function transferFile(
  signal?:AbortSignal,
 ):Promise<TransferResult>{
  const upload=direction==='upload'
- const localOp=upload?'file.read':'file.write'
  const remoteOp=upload?'file.upload':'file.download'
- const localArgs=(extra:Record<string,unknown>)=>({direction,transfer_id:transferId,path:localPath,...extra,[LOCAL_OP]:true})
  const remoteArgs=(extra:Record<string,unknown>)=>({direction,transfer_id:transferId,...extra})
  let begun=false
+ let source:FileSource|undefined
+ let destination:FileDestination|undefined
  try{
   checkAbort(signal)
   let total:number
   let sha256:string
   if(upload){
-   const begin=await local.handle(peer,owner,localOp+'.begin',localArgs({}))
-   total=size(begin?.total)
-   sha256=digest(begin?.sha256)
+   source=FileSource.open(peer,localPath)
+   total=source.size
+   sha256=source.sha256
    checkAbort(signal)
    begun=true
    const remoteBegin=await call(remoteOp+'.begin',remoteArgs({path:remotePath,total,sha256,kind,overwrite,...(kind==='archive'?{revision:meta.revision,files:meta.files}:{})}))
@@ -162,32 +157,34 @@ async function transferFile(
    total=size(begin?.total)
    sha256=digest(begin?.sha256)
    checkAbort(signal)
-   const localBegin=await local.handle(peer,owner,localOp+'.begin',localArgs({total,sha256,kind:'file',overwrite}))
-   if(localBegin?.offset!==undefined&&localBegin.offset!==0)throw new Error('chunk offset mismatch')
+   destination=FileDestination.begin(peer,{id:transferId,path:localPath,total,sha256,kind:'file',overwrite})
   }
   let offset=0
   while(offset<total){
    checkAbort(signal)
    const length=Math.min(MAX_CHUNK,total-offset)
-   const chunk=await (upload
-    ?local.handle(peer,owner,localOp+'.chunk',localArgs({offset,length}))
-    :call(remoteOp+'.chunk',remoteArgs({offset,length})))
-   const data=typeof chunk?.data==='string'?chunk.data:''
-   const raw=Buffer.from(data,'base64')
-   if(raw.length===0||raw.length>length)throw new Error('invalid chunk')
-   if(chunk?.offset!==offset+raw.length)throw new Error('chunk offset mismatch')
-   const result=await (upload
-    ?call(remoteOp+'.chunk',remoteArgs({offset,data}))
-    :local.handle(peer,owner,localOp+'.chunk',localArgs({offset,data})))
-   if(result?.offset!==offset+raw.length)throw new Error('chunk offset mismatch')
-   offset+=raw.length
+   if(upload){
+    const raw=source!.read(offset,length)
+    if(raw.length===0)throw new Error('invalid chunk')
+    const result=await call(remoteOp+'.chunk',remoteArgs({offset,data:raw.toString('base64')}))
+    if(result?.offset!==offset+raw.length)throw new Error('chunk offset mismatch')
+    offset+=raw.length
+   }else{
+    const chunk=await call(remoteOp+'.chunk',remoteArgs({offset,length}))
+    const data=typeof chunk?.data==='string'?chunk.data:''
+    const raw=Buffer.from(data,'base64')
+    if(raw.length===0||raw.length>length)throw new Error('invalid chunk')
+    if(chunk?.offset!==offset+raw.length)throw new Error('chunk offset mismatch')
+    const written=destination!.write(offset,raw)
+    if(written!==offset+raw.length)throw new Error('chunk offset mismatch')
+    offset+=raw.length
+   }
    progress(offset,total)
-   if(upload&&chunk?.eof===true&&offset<total)throw new Error('unexpected eof')
   }
   checkAbort(signal)
   if(upload){
-   const localFinish=await local.handle(peer,owner,localOp+'.finish',localArgs({}))
-   if(localFinish?.bytes!==total||digest(localFinish?.sha256)!==sha256)throw new Error('integrity mismatch')
+   const localFinish=source!.finish()
+   if(localFinish.bytes!==total||localFinish.sha256!==sha256)throw new Error('integrity mismatch')
    checkAbort(signal)
    const done=await call(remoteOp+'.finish',remoteArgs({}))
    if(done?.bytes!==total||digest(done?.sha256)!==sha256)throw new Error('integrity mismatch')
@@ -196,12 +193,13 @@ async function transferFile(
   const remoteFinish=await call(remoteOp+'.finish',remoteArgs({}))
   if(remoteFinish?.bytes!==total||digest(remoteFinish?.sha256)!==sha256)throw new Error('integrity mismatch')
   checkAbort(signal)
-  const localFinish=await local.handle(peer,owner,localOp+'.finish',localArgs({}))
-  if(localFinish?.bytes!==total||digest(localFinish?.sha256)!==sha256)throw new Error('integrity mismatch')
+  const localFinish=await destination!.finish(peer)
+  if(localFinish.bytes!==total||localFinish.sha256!==sha256)throw new Error('integrity mismatch')
   return{bytes:total,sha256}
  }catch(error){
   if(begun)await bestEffort(()=>call(remoteOp+'.abort',remoteArgs({})))
-  await bestEffort(()=>local.handle(peer,owner,localOp+'.abort',localArgs({})))
+  source?.close()
+  destination?.abort()
   throw error
  }
 }
@@ -220,72 +218,61 @@ export async function transferRemote(
  const options=transferArgs(args)
  if(options.remoteHost!==peer.name)throw new Error('unknown remote host')
  const transferId=randomBytes(16).toString('hex')
- const scratch=mkdtempSync(join(tmpdir(),'tern-transfer-'))
- const local=new RemoteFiles(scratch)
  const remotePath=options.remotePath
- try{
+ checkAbort(signal)
+ let result:TransferResult
+ if(options.strategy==='file'){
+  const upload=options.direction==='upload'
+  result=await transferFile(
+   peer,
+   call,
+   options.direction,
+   upload?options.source.path:options.destination.path,
+   remotePath,
+   'file',
+   options.overwrite,
+   {},
+   transferId,
+   progress,
+   signal,
+  )
+ }else if(options.strategy==='existing'){
   checkAbort(signal)
-  let result:TransferResult
-  if(options.strategy==='file'){
-   const upload=options.direction==='upload'
+  const localCheck=await verifyCheckout(peer,options.source.path,options.revision??'HEAD')
+  checkAbort(signal)
+  const remote=await call('file.verify',{direction:'upload',path:options.destination.path,revision:localCheck.revision})
+  if(typeof remote?.revision!=='string'||remote.revision!==localCheck.revision)throw new Error('checkout revision mismatch')
+  result={bytes:0,sha256:'',revision:remote.revision,files:size(remote.files)}
+ }else{
+  checkAbort(signal)
+  const prepared=await prepareSource(peer,{path:options.source.path,strategy:options.strategy,revision:options.revision,untracked:options.untracked})
+  try{
+   const archivePeer:Peer={...peer,roots:[...peer.roots,dirname(prepared.path)]}
    result=await transferFile(
-    peer,
-    local,
-    owner,
+    archivePeer,
     call,
-    options.direction,
-    upload?options.source.path:options.destination.path,
-    remotePath,
-    'file',
-    options.overwrite,
-    {},
+    'upload',
+    prepared.path,
+    options.destination.path,
+    'archive',
+    false,
+    {revision:prepared.revision,files:prepared.files},
     transferId,
     progress,
     signal,
    )
-  }else if(options.strategy==='existing'){
-   checkAbort(signal)
-   const localCheck=await verifyCheckout(peer,options.source.path,options.revision??'HEAD')
-   checkAbort(signal)
-   const remote=await call('file.verify',{direction:'upload',path:options.destination.path,revision:localCheck.revision})
-   if(typeof remote?.revision!=='string'||remote.revision!==localCheck.revision)throw new Error('checkout revision mismatch')
-   result={bytes:0,sha256:'',revision:remote.revision,files:size(remote.files)}
-  }else{
-   checkAbort(signal)
-   const prepared=await prepareSource(peer,{path:options.source.path,strategy:options.strategy,revision:options.revision,untracked:options.untracked})
-   try{
-    const archivePeer:Peer={...peer,roots:[...peer.roots,dirname(prepared.path)]}
-    result=await transferFile(
-     archivePeer,
-     local,
-     owner,
-     call,
-     'upload',
-     prepared.path,
-     options.destination.path,
-     'archive',
-     false,
-     {revision:prepared.revision,files:prepared.files},
-     transferId,
-     progress,
-     signal,
-    )
-   }finally{
-    prepared.cleanup()
-   }
+  }finally{
+   prepared.cleanup()
   }
-  return{
-   host:peer.name,
-   transfer_id:transferId,
-   bytes:result.bytes,
-   sha256:result.sha256,
-   path:remotePath,
-   strategy:options.strategy,
-   ...(result.revision!==undefined?{revision:result.revision}:{}),
-   ...(result.files!==undefined?{files:result.files}:{}),
-  }
- }finally{
-  try{local.close()}catch{}
-  try{rmSync(scratch,{recursive:true,force:true})}catch{}
+ }
+ return{
+  host:peer.name,
+  transfer_id:transferId,
+  bytes:result.bytes,
+  sha256:result.sha256,
+  path:remotePath,
+  strategy:options.strategy,
+  ...(result.revision!==undefined?{revision:result.revision}:{}),
+  ...(result.files!==undefined?{files:result.files}:{}),
  }
 }

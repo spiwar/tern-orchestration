@@ -1,12 +1,10 @@
 import {createHash,type Hash} from 'node:crypto'
-import {closeSync,fstatSync,fsyncSync,linkSync,lstatSync,mkdirSync,openSync,readSync,renameSync,statSync,unlinkSync,writeSync,type Stats} from 'node:fs'
+import {closeSync,fstatSync,fsyncSync,linkSync,lstatSync,mkdirSync,openSync,readSync,renameSync,unlinkSync,writeSync,type Stats} from 'node:fs'
 import {dirname,join} from 'node:path'
 import {safePath,type Peer} from './remote-policy'
 import {finalizeSource,verifyCheckout} from './remote-source'
 
-export const LOCAL_OP=Symbol('tern.remote.local')
-
-const MAX_CHUNK=65536
+export const MAX_CHUNK=65536
 const MAX_B64=Math.ceil(MAX_CHUNK/3)*4
 const TRANSFER_ID=/^[0-9a-f]{32}$/
 const SHA256=/^[0-9a-f]{64}$/
@@ -14,32 +12,24 @@ const TTL=10*60*1000
 const MAX_TRANSFERS=64
 const BASE64=/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
 
-type Role='upload'|'download'|'read'|'write'
 type Direction='upload'|'download'
 type Phase='begin'|'chunk'|'finish'|'abort'
-type OpSpec={role:Role;direction:Direction;phase:Phase;mode:'read'|'write'}
+type OpSpec={direction:Direction;phase:Phase;mode:'read'|'write'}
 type Options={ttlMs?:number;maxTransfers?:number;now?:()=>number}
-type WriteState={kind:'write';role:Role;owner:string;id:string;path:string;temp:string;fd:number;offset:number;total:number;sha256:string;hash:Hash;overwrite:boolean;archive:boolean;revision?:string;files?:number;updatedAt:number}
-type ReadState={kind:'read';role:Role;owner:string;id:string;path:string;fd:number;total:number;sha256:string;offset:number;hash:Hash;updatedAt:number}
+type WriteState={kind:'write';role:Direction;owner:string;id:string;destination:FileDestination;updatedAt:number}
+type ReadState={kind:'read';role:Direction;owner:string;id:string;source:FileSource;updatedAt:number}
 type TransferState=WriteState|ReadState
+export type DestinationSpec={id:string;path:string;total:number;sha256:string;kind?:'file'|'archive';overwrite?:boolean;revision?:string;files?:number}
 
 const OPS:Record<string,OpSpec>={
- 'file.upload.begin':{role:'upload',direction:'upload',phase:'begin',mode:'write'},
- 'file.upload.chunk':{role:'upload',direction:'upload',phase:'chunk',mode:'write'},
- 'file.upload.finish':{role:'upload',direction:'upload',phase:'finish',mode:'write'},
- 'file.upload.abort':{role:'upload',direction:'upload',phase:'abort',mode:'write'},
- 'file.write.begin':{role:'write',direction:'download',phase:'begin',mode:'write'},
- 'file.write.chunk':{role:'write',direction:'download',phase:'chunk',mode:'write'},
- 'file.write.finish':{role:'write',direction:'download',phase:'finish',mode:'write'},
- 'file.write.abort':{role:'write',direction:'download',phase:'abort',mode:'write'},
- 'file.download.begin':{role:'download',direction:'download',phase:'begin',mode:'read'},
- 'file.download.chunk':{role:'download',direction:'download',phase:'chunk',mode:'read'},
- 'file.download.finish':{role:'download',direction:'download',phase:'finish',mode:'read'},
- 'file.download.abort':{role:'download',direction:'download',phase:'abort',mode:'read'},
- 'file.read.begin':{role:'read',direction:'upload',phase:'begin',mode:'read'},
- 'file.read.chunk':{role:'read',direction:'upload',phase:'chunk',mode:'read'},
- 'file.read.finish':{role:'read',direction:'upload',phase:'finish',mode:'read'},
- 'file.read.abort':{role:'read',direction:'upload',phase:'abort',mode:'read'},
+ 'file.upload.begin':{direction:'upload',phase:'begin',mode:'write'},
+ 'file.upload.chunk':{direction:'upload',phase:'chunk',mode:'write'},
+ 'file.upload.finish':{direction:'upload',phase:'finish',mode:'write'},
+ 'file.upload.abort':{direction:'upload',phase:'abort',mode:'write'},
+ 'file.download.begin':{direction:'download',phase:'begin',mode:'read'},
+ 'file.download.chunk':{direction:'download',phase:'chunk',mode:'read'},
+ 'file.download.finish':{direction:'download',phase:'finish',mode:'read'},
+ 'file.download.abort':{direction:'download',phase:'abort',mode:'read'},
 }
 
 function transferId(value:unknown):string{
@@ -75,6 +65,216 @@ function lstatIfExists(path:string):Stats|undefined{
  }
 }
 
+export class FileSource{
+ private fd:number
+ private closed=false
+ private pos=0
+ private readonly hash:Hash
+ readonly size:number
+ readonly sha256:string
+
+ private constructor(fd:number,size:number,sha256:string){
+  this.fd=fd
+  this.size=size
+  this.sha256=sha256
+  this.hash=createHash('sha256')
+ }
+
+ static open(peer:Peer,path:string):FileSource{
+  const resolved=safePath(peer,path,false)
+  const before=lstatIfExists(resolved)
+  if(!before||before.isSymbolicLink()||!before.isFile())throw new Error('not a regular file')
+  const fd=openSync(resolved,'r')
+  try{
+   const after=fstatSync(fd)
+   if(!after.isFile()||after.ino!==before.ino||after.dev!==before.dev)throw new Error('file changed')
+   const hash=createHash('sha256')
+   const buffer=Buffer.allocUnsafe(MAX_CHUNK)
+   let size=0
+   for(;;){
+    const read=readSync(fd,buffer,0,MAX_CHUNK,size)
+    if(!read)break
+    hash.update(buffer.subarray(0,read))
+    size+=read
+   }
+   return new FileSource(fd,size,hash.digest('hex'))
+  }catch(error){
+   try{closeSync(fd)}catch{}
+   throw error
+  }
+ }
+
+ get offset():number{return this.pos}
+
+ get eof():boolean{return this.pos>=this.size}
+
+ read(offset:number,length:number):Buffer{
+  if(this.closed)throw new Error('file closed')
+  if(!Number.isSafeInteger(offset)||offset<0)throw new Error('invalid offset')
+  if(offset!==this.pos)throw new Error('chunk offset mismatch')
+  if(!Number.isSafeInteger(length)||length<1||length>MAX_CHUNK)throw new Error('invalid length')
+  const count=Math.min(length,this.size-offset)
+  const buffer=Buffer.allocUnsafe(count)
+  try{
+   let read=0
+   while(read<count){
+    const bytes=readSync(this.fd,buffer,read,count-read,offset+read)
+    if(!bytes)throw new Error('file changed')
+    read+=bytes
+   }
+   if(count)this.hash.update(buffer)
+   this.pos+=count
+   return buffer
+  }catch(error){
+   this.close()
+   throw error
+  }
+ }
+
+ finish():{bytes:number;sha256:string}{
+  let actual:string
+  try{actual=this.hash.digest('hex')}catch{actual=''}
+  const ok=this.pos===this.size&&actual===this.sha256
+  this.close()
+  if(!ok)throw new Error('digest mismatch')
+  return {bytes:this.size,sha256:this.sha256}
+ }
+
+ close():void{
+  if(this.closed)return
+  this.closed=true
+  if(this.fd>=0){
+   try{closeSync(this.fd)}catch{}
+   this.fd=-1
+  }
+ }
+}
+
+export class FileDestination{
+ private fd:number
+ private pos=0
+ private readonly hash:Hash
+ private readonly overwrite:boolean
+ private readonly archive:boolean
+ private done=false
+ readonly path:string
+ readonly temp:string
+ readonly total:number
+ readonly sha256:string
+ readonly revision?:string
+ readonly files?:number
+
+ private constructor(fd:number,path:string,temp:string,total:number,sha256:string,overwrite:boolean,archive:boolean,revision?:string,files?:number){
+  this.fd=fd
+  this.path=path
+  this.temp=temp
+  this.total=total
+  this.sha256=sha256
+  this.overwrite=overwrite
+  this.archive=archive
+  this.revision=revision
+  this.files=files
+  this.hash=createHash('sha256')
+ }
+
+ static begin(peer:Peer,spec:DestinationSpec):FileDestination{
+  const total=spec.total
+  if(!Number.isSafeInteger(total)||total<0)throw new Error('invalid total')
+  const sha256=digest(spec.sha256)
+  const kind=spec.kind===undefined?'file':spec.kind
+  if(kind!=='file'&&kind!=='archive')throw new Error('invalid kind')
+  const overwrite=spec.overwrite===undefined?false:spec.overwrite
+  if(typeof overwrite!=='boolean')throw new Error('invalid overwrite')
+  if(spec.revision!==undefined&&typeof spec.revision!=='string')throw new Error('invalid revision')
+  if(spec.files!==undefined&&(!Number.isSafeInteger(spec.files)||spec.files<0))throw new Error('invalid files')
+  if(typeof spec.id!=='string'||!TRANSFER_ID.test(spec.id))throw new Error('invalid transfer id')
+  if(typeof spec.path!=='string'||!spec.path)throw new Error('invalid path')
+  const path=safePath(peer,spec.path,true)
+  const existing=lstatIfExists(path)
+  if(existing){
+   if(existing.isDirectory())throw new Error('destination is a directory')
+   if(!existing.isFile())throw new Error('invalid destination')
+   if(kind==='archive')throw new Error('destination exists')
+   if(!overwrite)throw new Error('destination exists')
+  }
+  const temp=join(dirname(path),'.tern-transfer-'+spec.id+'.part')
+  let fd:number
+  try{fd=openSync(temp,'wx',0o600)}catch(error:any){
+   if(error?.code==='EEXIST')throw new Error('staging exists')
+   throw error
+  }
+  return new FileDestination(fd,path,temp,total,sha256,overwrite,kind==='archive',spec.revision,spec.files)
+ }
+
+ get offset():number{return this.pos}
+
+ write(offset:number,bytes:Buffer):number{
+  if(this.done)throw new Error('transfer closed')
+  if(!Number.isSafeInteger(offset)||offset<0)throw new Error('invalid offset')
+  if(offset!==this.pos)throw new Error('chunk offset mismatch')
+  if(offset+bytes.length>this.total)throw new Error('chunk exceeds total')
+  try{
+   writeAll(this.fd,bytes,offset)
+  }catch(error){
+   this.abort()
+   throw error
+  }
+  this.hash.update(bytes)
+  this.pos+=bytes.length
+  return this.pos
+ }
+
+ async finish(peer:Peer):Promise<{path:string;bytes:number;sha256:string;revision?:string;files?:number}>{
+  if(this.done)throw new Error('transfer closed')
+  try{
+   const actual=this.hash.digest('hex')
+   const fdStat=fstatSync(this.fd)
+   const staged=lstatIfExists(this.temp)
+   if(this.pos!==this.total||!staged||staged.isSymbolicLink()||!staged.isFile()||staged.size!==this.total||staged.dev!==fdStat.dev||staged.ino!==fdStat.ino||actual!==this.sha256)throw new Error('digest mismatch')
+   fsyncSync(this.fd)
+   closeSync(this.fd)
+   this.fd=-1
+   const canonical=safePath(peer,this.path,true)
+   if(canonical!==this.path)throw new Error('path changed')
+   const existing=lstatIfExists(this.path)
+   if(this.archive){
+    if(existing)throw new Error('destination exists')
+    await finalizeSource(this.temp,this.path)
+    try{unlinkSync(this.temp)}catch{}
+    this.done=true
+    return {path:this.path,bytes:this.total,sha256:this.sha256,revision:this.revision,files:this.files}
+   }
+   if(existing){
+    if(existing.isDirectory())throw new Error('destination is a directory')
+    if(!existing.isFile()||existing.isSymbolicLink())throw new Error('invalid destination')
+    if(!this.overwrite)throw new Error('destination exists')
+    renameSync(this.temp,this.path)
+   }else if(this.overwrite){
+    renameSync(this.temp,this.path)
+   }else{
+    try{linkSync(this.temp,this.path)}catch(error:any){
+     if(error?.code==='EEXIST')throw new Error('destination exists')
+     throw error
+    }
+    unlinkSync(this.temp)
+   }
+   this.done=true
+   return {path:this.path,bytes:this.total,sha256:this.sha256}
+  }catch(error){
+   this.abort()
+   throw error
+  }
+ }
+
+ abort():void{
+  if(this.fd>=0){
+   try{closeSync(this.fd)}catch{}
+   this.fd=-1
+  }
+  if(!this.done)try{unlinkSync(this.temp)}catch{}
+ }
+}
+
 export class RemoteFiles{
  private readonly states=new Map<string,TransferState>()
  private readonly ttl:number
@@ -95,7 +295,6 @@ export class RemoteFiles{
   const direction=args.direction
   if(direction!=='upload'&&direction!=='download')throw new Error('direction required')
   if(op==='file.verify'){
-   if(Object.prototype.hasOwnProperty.call(args,LOCAL_OP))throw new Error('local operation not allowed')
    if(typeof args.path!=='string'||!args.path)throw new Error('invalid path')
    if(typeof args.revision!=='string'||!args.revision.trim())throw new Error('invalid revision')
    const path=safePath(peer,args.path,false)
@@ -105,14 +304,10 @@ export class RemoteFiles{
   const spec=OPS[op]
   if(!spec)throw new Error('unsupported file operation')
   if(direction!==spec.direction)throw new Error('direction mismatch')
-  const local=spec.role==='read'||spec.role==='write'
-  if(local){
-   if(args[LOCAL_OP]!==true)throw new Error('local operation required')
-  }else if(Object.prototype.hasOwnProperty.call(args,LOCAL_OP))throw new Error('local operation not allowed')
   const id=transferId(args.transfer_id)
   const state=this.states.get(id)
   if(state&&state.owner!==owner)throw new Error('transfer belongs to another owner')
-  if(state&&state.role!==spec.role)throw new Error('transfer mismatch')
+  if(state&&state.role!==spec.direction)throw new Error('transfer mismatch')
   if(spec.phase==='abort'){
    if(state)this.discard(state)
    return {ok:true}
@@ -120,7 +315,7 @@ export class RemoteFiles{
   if(spec.phase==='begin'){
    if(state)throw new Error('transfer already active')
    if(this.states.size>=this.maxTransfers)throw new Error('too many active transfers')
-   return spec.mode==='write'?this.beginWrite(peer,owner,id,args,spec.role):this.beginRead(peer,owner,id,args,spec.role)
+   return spec.mode==='write'?this.beginWrite(peer,owner,id,args):this.beginRead(peer,owner,id,args)
   }
   if(!state)throw new Error('unknown transfer')
   if(spec.phase==='chunk')return spec.mode==='write'?this.chunkWrite(state as WriteState,args):this.chunkRead(state as ReadState,args)
@@ -138,49 +333,22 @@ export class RemoteFiles{
 
  private discard(state:TransferState):void{
   if(this.states.get(state.id)===state)this.states.delete(state.id)
-  if(state.fd>=0){
-   try{closeSync(state.fd)}catch{}
-   state.fd=-1
-  }
-  if(state.kind==='write')try{unlinkSync(state.temp)}catch{}
+  if(state.kind==='write')state.destination.abort()
+  else state.source.close()
  }
 
- private staging(temp:string):number{
-  try{return openSync(temp,'wx',0o600)}catch(error:any){
-   if(error?.code!=='EEXIST')throw error
-   try{
-    const stat=statSync(temp)
-    if(this.now()-stat.mtimeMs>this.ttl){
-     unlinkSync(temp)
-     return openSync(temp,'wx',0o600)
-    }
-   }catch{}
-   throw new Error('staging exists')
-  }
- }
-
- private beginWrite(peer:Peer,owner:string,id:string,args:any,role:Role):any{
-  const total=args.total
-  if(!Number.isSafeInteger(total)||total<0)throw new Error('invalid total')
-  const sha256=digest(args.sha256)
-  const kind=args.kind===undefined?'file':args.kind
-  if(kind!=='file'&&kind!=='archive')throw new Error('invalid kind')
-  const overwrite=args.overwrite===undefined?false:args.overwrite
-  if(typeof overwrite!=='boolean')throw new Error('invalid overwrite')
-  if(args.revision!==undefined&&typeof args.revision!=='string')throw new Error('invalid revision')
-  if(args.files!==undefined&&(!Number.isSafeInteger(args.files)||args.files<0))throw new Error('invalid files')
-  if(typeof args.path!=='string'||!args.path)throw new Error('invalid path')
-  const path=safePath(peer,args.path,true)
-  const existing=lstatIfExists(path)
-  if(existing){
-   if(existing.isDirectory())throw new Error('destination is a directory')
-   if(!existing.isFile())throw new Error('invalid destination')
-   if(kind==='archive')throw new Error('destination exists')
-   if(!overwrite)throw new Error('destination exists')
-  }
-  const temp=join(dirname(path),'.tern-transfer-'+id+'.part')
-  const fd=this.staging(temp)
-  const state:WriteState={kind:'write',role,owner,id,path,temp,fd,offset:0,total,sha256,hash:createHash('sha256'),overwrite,archive:kind==='archive',revision:args.revision,files:args.files,updatedAt:this.now()}
+ private beginWrite(peer:Peer,owner:string,id:string,args:any):any{
+  const destination=FileDestination.begin(peer,{
+   id,
+   path:args.path,
+   total:args.total,
+   sha256:args.sha256,
+   kind:args.kind,
+   overwrite:args.overwrite,
+   revision:args.revision,
+   files:args.files,
+  })
+  const state:WriteState={kind:'write',role:'upload',owner,id,destination,updatedAt:this.now()}
   this.states.set(id,state)
   return {transfer_id:id,offset:0}
  }
@@ -188,110 +356,48 @@ export class RemoteFiles{
  private chunkWrite(state:WriteState,args:any):any{
   const offset=args.offset
   if(!Number.isSafeInteger(offset)||offset<0)throw new Error('invalid offset')
-  if(offset!==state.offset)throw new Error('chunk offset mismatch')
+  if(offset!==state.destination.offset)throw new Error('chunk offset mismatch')
   const bytes=chunkData(args.data)
-  if(offset+bytes.length>state.total)throw new Error('chunk exceeds total')
+  if(offset+bytes.length>state.destination.total)throw new Error('chunk exceeds total')
   try{
-   writeAll(state.fd,bytes,offset)
+   state.destination.write(offset,bytes)
   }catch(error){
    this.discard(state)
    throw error
   }
-  state.hash.update(bytes)
-  state.offset+=bytes.length
   state.updatedAt=this.now()
-  return {offset:state.offset}
+  return {offset:state.destination.offset}
  }
 
  private async finishWrite(peer:Peer,state:WriteState):Promise<any>{
-  const actual=state.hash.digest('hex')
-  const staged=lstatIfExists(state.temp)
-  if(state.offset!==state.total||!staged||staged.size!==state.total||actual!==state.sha256){
-   this.discard(state)
-   throw new Error('digest mismatch')
-  }
   try{
-   fsyncSync(state.fd)
-   closeSync(state.fd)
-   state.fd=-1
-   const canonical=safePath(peer,state.path,true)
-   if(canonical!==state.path)throw new Error('path changed')
-   const existing=lstatIfExists(state.path)
-   if(state.archive){
-    if(existing)throw new Error('destination exists')
-    await finalizeSource(state.temp,state.path)
-    try{unlinkSync(state.temp)}catch{}
-    this.states.delete(state.id)
-    return {path:state.path,bytes:state.total,sha256:state.sha256,revision:state.revision,files:state.files}
-   }
-   if(existing){
-    if(existing.isDirectory())throw new Error('destination is a directory')
-    if(!existing.isFile()||existing.isSymbolicLink())throw new Error('invalid destination')
-    if(!state.overwrite)throw new Error('destination exists')
-    renameSync(state.temp,state.path)
-   }else if(state.overwrite){
-    renameSync(state.temp,state.path)
-   }else{
-    try{linkSync(state.temp,state.path)}catch(error:any){
-     if(error?.code==='EEXIST')throw new Error('destination exists')
-     throw error
-    }
-    unlinkSync(state.temp)
-   }
+   const result=await state.destination.finish(peer)
    this.states.delete(state.id)
-   return {path:state.path,bytes:state.total,sha256:state.sha256}
+   return result
   }catch(error){
    this.discard(state)
    throw error
   }
  }
 
- private beginRead(peer:Peer,owner:string,id:string,args:any,role:Role):any{
+ private beginRead(peer:Peer,owner:string,id:string,args:any):any{
   if(typeof args.path!=='string'||!args.path)throw new Error('invalid path')
-  const path=safePath(peer,args.path,false)
-  const before=lstatIfExists(path)
-  if(!before||before.isSymbolicLink()||!before.isFile())throw new Error('not a regular file')
-  const fd=openSync(path,'r')
-  try{
-   const after=fstatSync(fd)
-   if(!after.isFile()||after.ino!==before.ino||after.dev!==before.dev)throw new Error('file changed')
-   const hash=createHash('sha256')
-   const buffer=Buffer.allocUnsafe(MAX_CHUNK)
-   let total=0
-   for(;;){
-    const read=readSync(fd,buffer,0,MAX_CHUNK,total)
-    if(!read)break
-    hash.update(buffer.subarray(0,read))
-    total+=read
-   }
-   const state:ReadState={kind:'read',role,owner,id,path,fd,total,sha256:hash.digest('hex'),offset:0,hash:createHash('sha256'),updatedAt:this.now()}
-   this.states.set(id,state)
-   return {transfer_id:id,total:state.total,sha256:state.sha256}
-  }catch(error){
-   try{closeSync(fd)}catch{}
-   throw error
-  }
+  const source=FileSource.open(peer,args.path)
+  const state:ReadState={kind:'read',role:'download',owner,id,source,updatedAt:this.now()}
+  this.states.set(id,state)
+  return {transfer_id:id,total:source.size,sha256:source.sha256}
  }
 
  private chunkRead(state:ReadState,args:any):any{
   const offset=args.offset
   if(!Number.isSafeInteger(offset)||offset<0)throw new Error('invalid offset')
-  if(offset!==state.offset)throw new Error('chunk offset mismatch')
+  if(offset!==state.source.offset)throw new Error('chunk offset mismatch')
   const length=args.length
   if(!Number.isSafeInteger(length)||length<1||length>MAX_CHUNK)throw new Error('invalid length')
-  const count=Math.min(length,state.total-offset)
-  const buffer=Buffer.allocUnsafe(count)
   try{
-   let read=0
-   while(read<count){
-    const bytes=readSync(state.fd,buffer,read,count-read,offset+read)
-    if(!bytes)throw new Error('file changed')
-    read+=bytes
-   }
-   if(count)state.hash.update(buffer)
-   state.offset+=count
+   const bytes=state.source.read(offset,length)
    state.updatedAt=this.now()
-   return {offset:state.offset,data:buffer.toString('base64'),eof:state.offset>=state.total}
+   return {offset:state.source.offset,data:bytes.toString('base64'),eof:state.source.eof}
   }catch(error){
    this.discard(state)
    throw error
@@ -299,13 +405,7 @@ export class RemoteFiles{
  }
 
  private finishRead(state:ReadState):any{
-  let actual:string
-  try{actual=state.hash.digest('hex')}catch{actual=''}
-  const ok=state.offset===state.total&&actual===state.sha256
-  try{closeSync(state.fd)}catch{}
-  state.fd=-1
   this.states.delete(state.id)
-  if(!ok)throw new Error('digest mismatch')
-  return {bytes:state.total,sha256:state.sha256}
+  return state.source.finish()
  }
 }
