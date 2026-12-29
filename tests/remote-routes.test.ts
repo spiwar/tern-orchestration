@@ -3,6 +3,7 @@ import {mkdirSync,mkdtempSync,realpathSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {Broker} from '../src/broker'
+import {RemoteWire} from '../src/remote-wire'
 import type {CoordinatorBinding} from '../src/types'
 
 let dir:string|undefined,broker:Broker|undefined
@@ -27,8 +28,13 @@ function post(b:Broker,path:string,payload:unknown,token?:string,headers:Record<
   body:JSON.stringify(payload),
  }))
 }
-function readerFor(b:Broker,path:string,token:string){
- return b.fetch(new Request(b.url+path,{headers:{authorization:`Bearer ${token}`}}))
+function readerFor(b:Broker,path:string,token:string,headers:Record<string,string>={}){
+ return b.fetch(new Request(b.url+path,{headers:{authorization:`Bearer ${token}`,...headers}}))
+}
+function remoteWireFor(b:Broker){
+ const wire=Reflect.get(b,'remoteWire')
+ if(!(wire instanceof RemoteWire))throw new Error('remote wire unavailable')
+ return wire
 }
 function git(cwd:string,args:string[]){
  const proc=Bun.spawnSync({cmd:['git','-C',cwd,...args],stdout:'pipe',stderr:'pipe',env:{...process.env,GIT_TERMINAL_PROMPT:'0'},windowsHide:true})
@@ -202,6 +208,174 @@ test('remote settings checkout maps managed workspaces, lists checkouts and rota
  expect(b.remotePolicy.granted(owner,project.root,sessionHost,sessionReceiver)).toBe(true)
  expect(b.remotePolicy.checkouts()).toEqual([])
  expect(b.remotePolicy.workspace(project.id,false)).toBe(managed)
+})
+
+test('remote approval tray is trusted only for host authorization header on an exact tray binding',async()=>{
+ const b=await setup()
+ const owner=b.attachCoordinator({pane:'p',sessionId:'s',windowKey:'win',connection:crypto.randomUUID(),provider:'codex',cwd:dir!})
+ const viewer=b.attachCoordinator({pane:'v',sessionId:'s',windowKey:'win',connection:crypto.randomUUID(),provider:'codex'})
+ const omp=b.attachCoordinator({pane:'o',sessionId:'os',windowKey:'owin',connection:crypto.randomUUID(),provider:'omp'})
+ expect(viewer.readOnly).toBe(true)
+ const query=(binding:CoordinatorBinding)=>new URLSearchParams({pane:binding.pane,windowKey:binding.windowKey,connection:binding.connection,generation:String(binding.generation)}).toString()
+ const ordinary=await events(await readerFor(b,'/tray/stream?'+query(owner),b.token))
+ try{
+  const snap=await ordinary.next()
+  expect(snap.type).toBe('snapshot')
+  expect('remoteApproval' in snap).toBe(false)
+  expect(b.hasRemoteApprovalTray(owner)).toBe(false)
+ }finally{await ordinary.cancel()}
+ const trusted1=await events(await readerFor(b,'/tray/stream',b.hostToken,{...bindingHeaders(owner),'x-tern-remote-approvals':'1'}))
+ const trusted2=await events(await readerFor(b,'/tray/stream?'+query(owner),b.hostToken,{'x-tern-remote-approvals':'1'}))
+ try{
+  expect(await trusted1.next()).toMatchObject({type:'snapshot',remoteApproval:null})
+  expect(await trusted2.next()).toMatchObject({type:'snapshot',remoteApproval:null})
+  expect(b.hasRemoteApprovalTray(owner)).toBe(true)
+  await trusted1.cancel()
+  expect(b.hasRemoteApprovalTray(owner)).toBe(true)
+ }finally{await trusted1.cancel();await trusted2.cancel()}
+ expect(b.hasRemoteApprovalTray(owner)).toBe(false)
+ const viewerStream=await events(await readerFor(b,'/tray/stream?'+query(viewer),b.hostToken,{'x-tern-remote-approvals':'1'}))
+ try{
+  expect(await viewerStream.next()).toMatchObject({type:'snapshot',remoteApproval:null})
+  expect(b.hasRemoteApprovalTray(owner)).toBe(false)
+  expect(b.hasRemoteApprovalTray(viewer)).toBe(true)
+ }finally{await viewerStream.cancel()}
+ const wrongRole=await events(await readerFor(b,'/tray/stream?'+query(owner),b.token,{'x-tern-remote-approvals':'1'}))
+ try{
+  const snap=await wrongRole.next()
+  expect(snap.type).toBe('snapshot')
+  expect('remoteApproval' in snap).toBe(false)
+  expect(b.hasRemoteApprovalTray(owner)).toBe(false)
+ }finally{await wrongRole.cancel()}
+ const queryHost=await events(await b.fetch(new Request(b.url+'/tray/stream?token='+b.hostToken+'&'+query(owner),{headers:{'x-tern-remote-approvals':'1'}})))
+ try{
+  const snap=await queryHost.next()
+  expect(snap.type).toBe('snapshot')
+  expect('remoteApproval' in snap).toBe(false)
+  expect(b.hasRemoteApprovalTray(owner)).toBe(false)
+ }finally{await queryHost.cancel()}
+ const ompStream=await events(await readerFor(b,'/omp/stream?'+query(omp),b.hostToken,{'x-tern-remote-approvals':'1'}))
+ try{
+  const snap=await ompStream.next()
+  expect(snap.type).toBe('snapshot')
+  expect('remoteApproval' in snap).toBe(false)
+  expect(b.hasRemoteApprovalTray(omp)).toBe(false)
+ }finally{await ompStream.cancel()}
+})
+
+test('remote decision route enforces host header auth, exact writable binding and payload',async()=>{
+ const b=await setup()
+ const owner=b.attachCoordinator({pane:'p',sessionId:'s',windowKey:'win',connection:crypto.randomUUID(),provider:'codex',cwd:dir!})
+ const viewer=b.attachCoordinator({pane:'v',sessionId:'s',windowKey:'win',connection:crypto.randomUUID(),provider:'codex'})
+ const other=b.attachCoordinator({pane:'p2',sessionId:'s2',windowKey:'win2',connection:crypto.randomUUID(),provider:'codex',cwd:dir!})
+ const worker=b.store.createWorker({task:'Task',coordinatorId:owner.id,pane:owner.pane,cwd:dir!})
+ const workerToken=crypto.randomUUID()
+ b.store.createDispatch({workerId:worker.id,task:worker.task,token:workerToken})
+ const wire=remoteWireFor(b)
+ const query=new URLSearchParams({pane:owner.pane,windowKey:owner.windowKey,connection:owner.connection,generation:String(owner.generation)}).toString()
+ await expect(wire.approve(owner,'Run test command','peer-host',dir!)).rejects.toThrow()
+ const stream=await events(await readerFor(b,'/tray/stream?'+query,b.hostToken,{'x-tern-remote-approvals':'1'}))
+ try{
+  expect(await stream.next()).toMatchObject({type:'snapshot',remoteApproval:null})
+  const pending=wire.approve(owner,'Run test command','peer-host',dir!,false)
+  const settled=pending.then(v=>({ok:true as const,v}),e=>({ok:false as const,e}))
+  const update=await stream.next()
+  expect(update.type).toBe('update')
+  expect(update.remoteApproval).toMatchObject({host:'peer-host',projectRoot:dir!,provider:'codex',detail:'Run test command',onceOnly:false})
+  expect(typeof update.remoteApproval.requestId).toBe('string')
+  expect(typeof update.remoteApproval.expiresAt).toBe('number')
+  expect(JSON.stringify(update)).not.toContain(b.hostToken)
+  const requestId=update.remoteApproval.requestId
+  const decisionPath='/api/remote/decision'
+  const payload={requestId,decision:'deny'}
+  expect((await post(b,decisionPath,payload)).status).toBe(401)
+  expect((await post(b,decisionPath,payload,b.token,bindingHeaders(owner))).status).toBe(403)
+  expect((await post(b,decisionPath,payload,workerToken,bindingHeaders(owner))).status).toBe(403)
+  expect((await post(b,decisionPath+'?token='+b.hostToken,payload,undefined,bindingHeaders(owner))).status).toBe(403)
+  expect((await post(b,decisionPath+'?token='+b.token,payload,b.hostToken,bindingHeaders(owner))).status).toBe(403)
+  expect((await post(b,decisionPath,payload,b.hostToken)).status).toBe(400)
+  expect((await post(b,decisionPath,payload,b.hostToken,{'x-tern-pane':owner.pane,'x-tern-connection':owner.connection,'x-tern-generation':'bad'})).status).toBe(400)
+  expect((await post(b,decisionPath,payload,b.hostToken,bindingHeaders(owner,owner.generation+1))).status).toBe(409)
+  expect((await post(b,decisionPath,payload,b.hostToken,bindingHeaders(viewer))).status).toBe(403)
+  expect((await post(b,decisionPath,payload,b.hostToken,bindingHeaders(other))).status).toBe(409)
+  for(const bad of [null,[],{}, {requestId}, {decision:'deny'}, {requestId,decision:'deny',extra:true}, {requestId:1,decision:'deny'}, {requestId:'',decision:'deny'}])
+   expect((await post(b,decisionPath,bad,b.hostToken,bindingHeaders(owner))).status).toBe(400)
+  expect((await post(b,decisionPath,{requestId,decision:'bogus'},b.hostToken,bindingHeaders(owner))).status).toBe(400)
+  expect((await post(b,decisionPath,{requestId:'missing',decision:'once'},b.hostToken,bindingHeaders(owner))).status).toBe(409)
+  expect((await post(b,decisionPath,payload,b.hostToken,bindingHeaders(owner))).status).toBe(200)
+  expect(await settled).toEqual({ok:true,v:'deny'})
+  expect(await stream.next()).toMatchObject({type:'update',remoteApproval:null})
+  expect(wire.approvalFor(owner)).toBeNull()
+ }finally{await stream.cancel()}
+})
+
+test('once-only remote approvals reject broad decisions',async()=>{
+ const b=await setup()
+ const owner=b.attachCoordinator({pane:'p',sessionId:'s',windowKey:'win',connection:crypto.randomUUID(),provider:'codex',cwd:dir!})
+ const wire=remoteWireFor(b)
+ const query=new URLSearchParams({pane:owner.pane,windowKey:owner.windowKey,connection:owner.connection,generation:String(owner.generation)}).toString()
+ const stream=await events(await readerFor(b,'/tray/stream?'+query,b.hostToken,{'x-tern-remote-approvals':'1'}))
+ try{
+  expect(await stream.next()).toMatchObject({type:'snapshot',remoteApproval:null})
+  const pending=wire.approve(owner,'Overwrite file','peer-host',dir!,true)
+  const settled=pending.then(v=>({ok:true as const,v}),e=>({ok:false as const,e}))
+  const update=await stream.next()
+  expect(update.remoteApproval).toMatchObject({onceOnly:true,detail:'Overwrite file'})
+  const requestId=update.remoteApproval.requestId
+  for(const decision of ['session','project'])
+   expect((await post(b,'/api/remote/decision',{requestId,decision},b.hostToken,bindingHeaders(owner))).status).toBe(400)
+  expect(wire.approvalFor(owner)).toMatchObject({requestId,onceOnly:true})
+  expect((await post(b,'/api/remote/decision',{requestId,decision:'once'},b.hostToken,bindingHeaders(owner))).status).toBe(200)
+  expect(await settled).toEqual({ok:true,v:'once'})
+  expect(await stream.next()).toMatchObject({type:'update',remoteApproval:null})
+ }finally{await stream.cancel()}
+})
+
+test('pending remote approvals cancel when the last trusted tray closes, the binding changes or grants are revoked',async()=>{
+ const b=await setup()
+ const owner=b.attachCoordinator({pane:'p',sessionId:'s',windowKey:'win',connection:crypto.randomUUID(),provider:'codex',cwd:dir!})
+ const wire=remoteWireFor(b)
+ const queryFor=(binding:CoordinatorBinding)=>new URLSearchParams({pane:binding.pane,windowKey:binding.windowKey,connection:binding.connection,generation:String(binding.generation)}).toString()
+ const first=await events(await readerFor(b,'/tray/stream?'+queryFor(owner),b.hostToken,{'x-tern-remote-approvals':'1'}))
+ const second=await events(await readerFor(b,'/tray/stream?'+queryFor(owner),b.hostToken,{'x-tern-remote-approvals':'1'}))
+ try{
+  expect(await first.next()).toMatchObject({type:'snapshot',remoteApproval:null})
+  expect(await second.next()).toMatchObject({type:'snapshot',remoteApproval:null})
+  const pending=wire.approve(owner,'Close test','peer-host',dir!)
+  const settled=pending.then(v=>({ok:true as const,v}),e=>({ok:false as const,e}))
+  expect((await first.next()).remoteApproval).toMatchObject({detail:'Close test'})
+  expect((await second.next()).remoteApproval).toMatchObject({detail:'Close test'})
+  await first.cancel()
+  expect(b.hasRemoteApprovalTray(owner)).toBe(true)
+  expect(wire.approvalFor(owner)).not.toBeNull()
+  await second.cancel()
+  expect((await settled).ok).toBe(false)
+  expect(wire.approvalFor(owner)).toBeNull()
+  expect(b.hasRemoteApprovalTray(owner)).toBe(false)
+ }finally{await first.cancel();await second.cancel()}
+ const changed=await events(await readerFor(b,'/tray/stream?'+queryFor(owner),b.hostToken,{'x-tern-remote-approvals':'1'}))
+ try{
+  expect(await changed.next()).toMatchObject({type:'snapshot',remoteApproval:null})
+  const pending=wire.approve(owner,'Detach test','peer-host',dir!)
+  const settled=pending.then(v=>({ok:true as const,v}),e=>({ok:false as const,e}))
+  expect((await changed.next()).remoteApproval).toMatchObject({detail:'Detach test'})
+  expect(b.sessions.detach({pane:owner.pane,connection:owner.connection,generation:owner.generation})).toBe(true)
+  expect((await settled).ok).toBe(false)
+  expect(wire.approvalFor(owner)).toBeNull()
+  expect(b.hasRemoteApprovalTray(owner)).toBe(false)
+ }finally{await changed.cancel()}
+ const rebound=b.attachCoordinator({pane:'p3',sessionId:'s3',windowKey:'win3',connection:crypto.randomUUID(),provider:'codex',cwd:dir!})
+ const revoked=await events(await readerFor(b,'/tray/stream?'+queryFor(rebound),b.hostToken,{'x-tern-remote-approvals':'1'}))
+ try{
+  expect(await revoked.next()).toMatchObject({type:'snapshot',remoteApproval:null})
+  const pending=wire.approve(rebound,'Revoke test','peer-host',dir!)
+  const settled=pending.then(v=>({ok:true as const,v}),e=>({ok:false as const,e}))
+  expect((await revoked.next()).remoteApproval).toMatchObject({detail:'Revoke test'})
+  expect((await post(b,'/api/remote/settings',{action:'revoke'},b.hostToken)).status).toBe(200)
+  expect((await settled).ok).toBe(false)
+  expect(wire.approvalFor(rebound)).toBeNull()
+  expect(await revoked.next()).toMatchObject({type:'update',remoteApproval:null})
+ }finally{await revoked.cancel()}
 })
 
 test('window stream forwards remote requests only to host-token subscribers including empty window keys',async()=>{

@@ -557,7 +557,8 @@ export class RemoteController{
   if(!remotePathUnder(hello.workspace,remotePath))throw new Error('path outside remote workspace')
   const onceOnly=overwrite&&direction==='download'
   const detail=`Transfer on ${host}: source=${source.host}:${source.path} destination=${destination.host}:${destination.path} direction=${direction} strategy=${strategy}${revision!==undefined?` revision=${revision}`:''} untracked=${JSON.stringify(untracked??[])} overwrite=${overwrite}`
-  const epoch=await this.authorize(binding,project,host,hello,overwrite?`Overwrite on ${host}: ${detail}`:detail,overwrite?'remote overwrite approval denied':'remote transfer approval denied',signal,onceOnly)
+  const approvalDetail=overwrite?(direction==='download'?`Overwrite local file: ${detail}`:`Overwrite on ${host}: ${detail}`):detail
+  const epoch=await this.authorize(binding,project,host,hello,approvalDetail,overwrite?'remote overwrite approval denied':'remote transfer approval denied',signal,onceOnly)
   const linked=this.link(signal)
   const startedAt=Date.now()
   const id=`rt_${randomBytes(16).toString('hex')}`
@@ -645,8 +646,10 @@ export class RemoteController{
   if(!granted){
    decision=await this.approve(binding,detail,host,project.root,onceOnly,signal)
    if(decision==='deny'||(onceOnly&&decision!=='once'))throw new Error(denied)
+   if(signal?.aborted)throw new Error('remote request aborted')
    if(policy.epoch()!==epoch)throw new Error('remote approval revoked')
    await this.revalidate(binding,project,host,hello,signal)
+   if(signal?.aborted)throw new Error('remote request aborted')
    if(policy.epoch()!==epoch)throw new Error('remote approval revoked')
   }
   if(decision==='session'||decision==='project')policy.grant(binding,project.root,host,hello.receiver_id,decision)
@@ -655,7 +658,8 @@ export class RemoteController{
  }
 
  private async approve(binding:CoordinatorBinding,detail:string,host:string,projectRoot:string,onceOnly:boolean,signal?:AbortSignal):Promise<Decision>{
-  const decision=await this.wire.approve(binding,detail,host,projectRoot,onceOnly)
+  if(signal?.aborted)throw new Error('remote request aborted')
+  const decision=await this.wire.approve(binding,detail,host,projectRoot,onceOnly,signal)
   if(signal?.aborted)throw new Error('remote request aborted')
   if(decision==='deny'||decision==='once')return decision
   if(decision==='session'||decision==='project')return onceOnly?'deny':decision

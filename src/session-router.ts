@@ -353,6 +353,7 @@ export class SessionRouter{
  private changed(previous:CoordinatorBinding|undefined,next:CoordinatorBinding|undefined){
   const pane=(next??previous)!.pane
   if(previous&&!previous.readOnly)this.cancelPending(previous)
+  if(previous)this.b.cancelRemoteApprovals(previous)
   const stream=this.streams.get(pane)
   clearTimeout(stream?.timer)
   if(next){

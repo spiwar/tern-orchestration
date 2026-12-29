@@ -4,11 +4,14 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {Broker} from '../src/broker'
 import type {Host,Payload} from '../src/remote-policy'
-import {RemoteWire} from '../src/remote-wire'
+import {RemoteWire,type RemoteApproval} from '../src/remote-wire'
+import type {CoordinatorBinding} from '../src/types'
 
 type Envelope={v:number;requestId:string;host:string;body:string}
-type WireEvent={type:string;requestId:string;windowKey:string;pane:string;generation:number;coordinatorId:string;action:string;host?:string;projectRoot?:string;provider?:string;detail?:string;onceOnly?:boolean;envelope?:Envelope}
+type WireEvent={type:string;requestId:string;windowKey:string;pane:string;generation:number;coordinatorId:string;action:string;host?:string;envelope?:Envelope}
 type HostWindow={events:WireEvent[];next:(count?:number)=>Promise<WireEvent>;close:()=>Promise<void>}
+type TrayEvent={type:string;remoteApproval?:RemoteApproval|null}
+type TrayStream={events:TrayEvent[];next:(count?:number)=>Promise<TrayEvent>;close:()=>Promise<void>}
 
 const receiverId='a'.repeat(32)
 const otherReceiverId='b'.repeat(32)
@@ -17,10 +20,12 @@ const root='/work/project'
 
 let dir:string|undefined,broker:Broker|undefined,wire:RemoteWire|undefined,previousTimeout:string|undefined
 const windows:HostWindow[]=[]
+const trays:TrayStream[]=[]
 
 afterEach(async()=>{
  for(const win of windows.splice(0))await win.close()
  wire?.close()
+ for(const tray of trays.splice(0))await tray.close()
  try{await broker?.stop()}finally{
   if(previousTimeout===undefined)delete process.env.TERN_ORCH_REMOTE_TIMEOUT_MS
   else process.env.TERN_ORCH_REMOTE_TIMEOUT_MS=previousTimeout
@@ -29,13 +34,19 @@ afterEach(async()=>{
  }
 })
 
+function remoteWireFor(b:Broker){
+ const owned=Reflect.get(b,'remoteWire')
+ if(!(owned instanceof RemoteWire))throw new Error('remote wire unavailable')
+ return owned
+}
+
 async function setup(timeout='5000'){
  dir=mkdtempSync(join(tmpdir(),'orch-remote-wire-'))
  previousTimeout=process.env.TERN_ORCH_REMOTE_TIMEOUT_MS
  process.env.TERN_ORCH_REMOTE_TIMEOUT_MS=timeout
  broker=new Broker({dataDir:dir,runtimeFactory:()=>({async start(){},async stop(){}})})
  await broker.start()
- wire=new RemoteWire(broker)
+ wire=remoteWireFor(broker)
  const binding=broker.attachCoordinator({provider:'codex',sessionId:'session',pane:'pane-1',windowKey:'window-1',connection:'connection-1'})
  return {b:broker,binding}
 }
@@ -89,140 +100,325 @@ async function hostWindow(b:Broker,windowKey:string):Promise<HostWindow>{
  return win
 }
 
-test('list and approve carry scoped picker fields and preserve approval detail',async()=>{
+async function openTray(b:Broker,binding:CoordinatorBinding,path='/tray/stream',headers:Record<string,string>={}):Promise<TrayStream>{
+ const query=new URLSearchParams({pane:binding.pane,windowKey:binding.windowKey,connection:binding.connection,generation:String(binding.generation)})
+ const response=await b.fetch(new Request(`${b.url}${path}?${query}`,{headers}))
+ if(!response.ok||!response.body)throw new Error('tray stream failed')
+ const reader=response.body.getReader(),decoder=new TextDecoder()
+ const events:TrayEvent[]=[],waiters:Array<()=>void>=[]
+ let buffer='',closed=false
+ const pump=(async()=>{
+  try{
+   while(!closed){
+    const result=await reader.read()
+    if(result.done)break
+    buffer+=decoder.decode(result.value,{stream:true})
+    let index
+    while((index=buffer.indexOf('\n'))>=0){
+     const line=buffer.slice(0,index);buffer=buffer.slice(index+1)
+     if(!line)continue
+     const event=JSON.parse(line) as TrayEvent
+     if(event.type==='snapshot'||event.type==='update'){events.push(event);for(const wake of waiters.splice(0))wake()}
+    }
+   }
+  }catch{}
+ })()
+ const next=async(count=1)=>{
+  while(events.length<count){
+   const {promise,resolve}=Promise.withResolvers<void>()
+   waiters.push(resolve)
+   await promise
+  }
+  return events[count-1]
+ }
+ const close=async()=>{
+  if(closed)return
+  closed=true
+  await reader.cancel().catch(()=>{})
+  await pump
+ }
+ const stream:TrayStream={events,next,close}
+ trays.push(stream)
+ return stream
+}
+
+async function trustedTray(b:Broker,binding:CoordinatorBinding){
+ const stream=await openTray(b,binding,'/tray/stream',{authorization:`Bearer ${b.hostToken}`,'x-tern-remote-approvals':'1'})
+ await stream.next(1)
+ return stream
+}
+
+test('list uses the host window transport and never emits approval window events',async()=>{
  const {b,binding}=await setup()
  const win=await hostWindow(b,binding.windowKey),other=await hostWindow(b,'window-other')
  const listing=wire!.list(binding)
  const listEvent=await win.next(1)
  expect(listEvent).toMatchObject({type:'remote_request',windowKey:'window-1',pane:'pane-1',generation:binding.generation,coordinatorId:binding.id,action:'list'})
+ expect(listEvent).not.toHaveProperty('host')
+ expect(listEvent).not.toHaveProperty('detail')
  const hosts:Host[]=[{id:7,name:'host-a',state:'connected',kind:'remote',rtt_ms:3,compatible:true,error:'slow',info:{os:'linux'},enabled:true,workspace:'/remote/ws',receiver_id:receiverId}]
  wire!.reply({requestId:listEvent.requestId,windowKey:binding.windowKey,result:[{...hosts[0],extra:'drop'}]})
  expect(await listing).toEqual(hosts)
- const detail='approve '.repeat(1000)
- const approval=wire!.approve(binding,detail,'host-a',root)
- const approveEvent=await win.next(2)
- expect(approveEvent).toMatchObject({type:'remote_request',action:'approve',windowKey:'window-1',pane:'pane-1',generation:binding.generation,coordinatorId:binding.id,host:'host-a',projectRoot:root,detail,onceOnly:false,provider:'codex'})
- expect(approveEvent.requestId).not.toBe(listEvent.requestId)
- wire!.reply({requestId:approveEvent.requestId,windowKey:binding.windowKey,result:'session'})
- expect(await approval).toBe('session')
+ await expect(wire!.approve(binding,'detail','host-a',root)).rejects.toThrow('remote approval unavailable')
+ expect(win.events).toHaveLength(1)
  expect(other.events).toEqual([])
 })
 
-test('scoped decisions validate onceOnly approvals and reject legacy booleans',async()=>{
+test('approvals are published on the trusted tray and decisions validate scope',async()=>{
  const {b,binding}=await setup()
  const win=await hostWindow(b,binding.windowKey)
+ const tray=await trustedTray(b,binding)
+ expect(tray.events[0]).toMatchObject({type:'snapshot',remoteApproval:null})
+ const detail='approve '.repeat(1000)
+ const approval=wire!.approve(binding,detail,'host-a',root)
+ const update=await tray.next(2)
+ const active=wire!.approvalFor(binding)
+ expect(active).toMatchObject({host:'host-a',projectRoot:root,provider:'codex',detail,onceOnly:false})
+ if(!active)throw new Error('expected active approval')
+ expect(active.requestId).not.toHaveLength(0)
+ expect(active.expiresAt).toBeGreaterThan(Date.now())
+ expect(active.expiresAt-Date.now()).toBeLessThanOrEqual(240_000)
+ expect(update).toMatchObject({type:'update',remoteApproval:active})
+ expect(win.events).toEqual([])
+ expect(()=>wire!.reply({requestId:active.requestId,windowKey:binding.windowKey,result:'session'})).toThrow('unknown remote request')
+ wire!.decide(binding,active.requestId,'session')
+ expect(await approval).toBe('session')
+ expect(wire!.approvalFor(binding)).toBeNull()
+ expect((await tray.next(3)).remoteApproval).toBeNull()
  const broad=wire!.approve(binding,'overwrite','host-a',root,true)
- const broadEvent=await win.next(1)
- expect(broadEvent.onceOnly).toBe(true)
- expect(()=>wire!.reply({requestId:broadEvent.requestId,windowKey:binding.windowKey,result:'session'})).toThrow('malformed remote approval')
- await expect(broad).rejects.toThrow('malformed remote approval')
- const once=wire!.approve(binding,'overwrite','host-a',root,true)
- const onceEvent=await win.next(2)
- wire!.reply({requestId:onceEvent.requestId,windowKey:binding.windowKey,result:'once'})
- expect(await once).toBe('once')
- const deny=wire!.approve(binding,'overwrite','host-a',root,true)
- const denyEvent=await win.next(3)
- wire!.reply({requestId:denyEvent.requestId,windowKey:binding.windowKey,result:'deny'})
- expect(await deny).toBe('deny')
+ const broadActive=wire!.approvalFor(binding)
+ if(!broadActive)throw new Error('expected broad approval')
+ expect(broadActive.onceOnly).toBe(true)
+ expect(()=>wire!.decide(binding,broadActive.requestId,'session')).toThrow('invalid remote approval')
+ expect(()=>wire!.decide(binding,broadActive.requestId,'project')).toThrow('invalid remote approval')
+ wire!.decide(binding,broadActive.requestId,'once')
+ expect(await broad).toBe('once')
+ const denied=wire!.approve(binding,'deny','host-a',root,true)
+ const deniedActive=wire!.approvalFor(binding)
+ if(!deniedActive)throw new Error('expected denied approval')
+ wire!.decide(binding,deniedActive.requestId,'deny')
+ expect(await denied).toBe('deny')
  const scoped=wire!.approve(binding,'project','host-a',root)
- const scopedEvent=await win.next(4)
- wire!.reply({requestId:scopedEvent.requestId,windowKey:binding.windowKey,result:'project'})
+ const scopedActive=wire!.approvalFor(binding)
+ if(!scopedActive)throw new Error('expected scoped approval')
+ wire!.decide(binding,scopedActive.requestId,'project')
  expect(await scoped).toBe('project')
- const boolean=wire!.approve(binding,'boolean','host-a',root)
- const booleanEvent=await win.next(5)
- expect(()=>wire!.reply({requestId:booleanEvent.requestId,windowKey:binding.windowKey,result:true})).toThrow('malformed remote approval')
- await expect(boolean).rejects.toThrow('malformed remote approval')
  const invalid=wire!.approve(binding,'invalid','host-a',root)
- const invalidEvent=await win.next(6)
- expect(()=>wire!.reply({requestId:invalidEvent.requestId,windowKey:binding.windowKey,result:'always'})).toThrow('malformed remote approval')
- await expect(invalid).rejects.toThrow('malformed remote approval')
-})
-
-test('serializes remote approvals per window and never dispatches stale or closed queued work',async()=>{
- const {b,binding}=await setup()
- const win=await hostWindow(b,binding.windowKey),otherWin=await hostWindow(b,'window-2')
- const otherBinding=b.attachCoordinator({provider:'codex',sessionId:'session-2',pane:'pane-2',windowKey:'window-2',connection:'connection-2'})
- const first=wire!.approve(binding,'first','host-a',root)
- const firstEvent=await win.next(1)
- const second=wire!.approve(binding,'second','host-a',root)
- expect(win.events).toHaveLength(1)
- const other=wire!.approve(otherBinding,'other','host-b','/work/other')
- const otherEvent=await otherWin.next(1)
- expect(otherEvent.detail).toBe('other')
- wire!.reply({requestId:otherEvent.requestId,windowKey:otherBinding.windowKey,result:'once'})
- expect(await other).toBe('once')
- wire!.reply({requestId:firstEvent.requestId,windowKey:binding.windowKey,result:'deny'})
- expect(await first).toBe('deny')
- const secondEvent=await win.next(2)
- expect(secondEvent.detail).toBe('second')
- wire!.reply({requestId:secondEvent.requestId,windowKey:binding.windowKey,result:'session'})
- expect(await second).toBe('session')
- const third=wire!.approve(binding,'third','host-a',root)
- const thirdEvent=await win.next(3)
- const fourth=wire!.approve(binding,'fourth','host-a',root)
- expect(win.events).toHaveLength(3)
- const thirdError=third.catch((error:unknown)=>error)
- const fourthError=fourth.catch((error:unknown)=>error)
- b.coordinators.detach({pane:binding.pane,connection:binding.connection,generation:binding.generation})
- expect(()=>wire!.reply({requestId:thirdEvent.requestId,windowKey:binding.windowKey,result:'once'})).toThrow('stale coordinator attachment')
- expect(await thirdError).toMatchObject({message:'stale coordinator attachment'})
- expect(await fourthError).toMatchObject({message:'stale coordinator attachment'})
- expect(win.events).toHaveLength(3)
- const replacement=b.attachCoordinator({provider:'codex',sessionId:'session',pane:'pane-1',windowKey:'window-1',connection:'connection-3'})
- const fifth=wire!.approve(replacement,'fifth','host-a',root)
- expect((await win.next(4)).detail).toBe('fifth')
- const sixth=wire!.approve(replacement,'sixth','host-a',root)
- expect(win.events).toHaveLength(4)
- const fifthError=fifth.catch((error:unknown)=>error)
- const sixthError=sixth.catch((error:unknown)=>error)
- wire!.close()
- expect(await fifthError).toMatchObject({message:'remote wire closed'})
- expect(await sixthError).toMatchObject({message:'remote wire closed'})
- expect(win.events).toHaveLength(4)
-})
-
-test('clears a stale active approval on reconnect before dispatching the replacement',async()=>{
- const {b,binding}=await setup()
- const win=await hostWindow(b,binding.windowKey)
- const first=wire!.approve(binding,'first','host-a',root)
- const firstEvent=await win.next(1)
- const firstError=first.catch((error:unknown)=>error)
- b.coordinators.detach({pane:binding.pane,connection:binding.connection,generation:binding.generation})
- const replacement=b.attachCoordinator({provider:'codex',sessionId:'session',pane:'pane-1',windowKey:'window-1',connection:'connection-2'})
- const second=wire!.approve(replacement,'second','host-a',root)
- const secondEvent=await win.next(2)
- expect(secondEvent.detail).toBe('second')
- expect(secondEvent.provider).toBe('codex')
- expect(await firstError).toMatchObject({message:'stale coordinator attachment'})
- expect(firstEvent.requestId).not.toBe(secondEvent.requestId)
- wire!.reply({requestId:secondEvent.requestId,windowKey:'window-1',result:'once'})
- expect(await second).toBe('once')
-})
-
-test('rejects malformed replies and replies bound to another window',async()=>{
- const {b,binding}=await setup()
- const win=await hostWindow(b,binding.windowKey)
- const listing=wire!.list(binding)
- const listEvent=await win.next(1)
- expect(()=>wire!.reply({requestId:listEvent.requestId,windowKey:'window-other',result:[]})).toThrow('remote reply window mismatch')
- expect(()=>wire!.reply({requestId:listEvent.requestId,windowKey:binding.windowKey,error:'denied',result:[]})).toThrow('malformed remote reply')
- expect(()=>wire!.reply({requestId:'missing',windowKey:binding.windowKey,result:[]})).toThrow('unknown remote request')
- expect(()=>wire!.reply({requestId:listEvent.requestId,windowKey:binding.windowKey,result:[{id:1,name:'host-a',state:'connected',kind:'remote'},{id:1,name:'host-b',state:'connected',kind:'remote'}]})).toThrow('duplicate remote host identity')
- await expect(listing).rejects.toThrow('duplicate remote host identity')
- const approval=wire!.approve(binding,'yes','host-a',root)
- const approveEvent=await win.next(2)
- expect(()=>wire!.reply({requestId:approveEvent.requestId,windowKey:binding.windowKey,result:1})).toThrow('malformed remote approval')
- await expect(approval).rejects.toThrow('malformed remote approval')
- const second=wire!.list(binding)
- const secondEvent=await win.next(3)
- expect(()=>wire!.reply({requestId:secondEvent.requestId,windowKey:binding.windowKey,result:[{id:1,name:'host-a',state:'connected'}]})).toThrow('malformed remote host')
- await expect(second).rejects.toThrow('malformed remote host')
- for(const badHost of [{id:1,name:'host-a',state:'connected',kind:'remote',enabled:'yes'},{id:1,name:'host-a',state:'connected',kind:'remote',workspace:''},{id:1,name:'host-a',state:'connected',kind:'remote',receiver_id:'nope'}]){
-  const pending=wire!.list(binding)
-  const event=await win.next(win.events.length+1)
-  expect(()=>wire!.reply({requestId:event.requestId,windowKey:binding.windowKey,result:[badHost]})).toThrow('malformed remote host')
-  await expect(pending).rejects.toThrow('malformed remote host')
+ const invalidActive=wire!.approvalFor(binding)
+ if(!invalidActive)throw new Error('expected invalid approval')
+ const queued=wire!.approve(binding,'queued-after-invalid','host-a',root)
+ for(const bad of ['always',true,1,null,undefined,'toString','__proto__','constructor']){
+  expect(()=>wire!.decide(binding,invalidActive.requestId,bad)).toThrow('invalid remote approval')
  }
+ expect(wire!.approvalFor(binding)!.requestId).toBe(invalidActive.requestId)
+ wire!.decide(binding,invalidActive.requestId,'once')
+ expect(await invalid).toBe('once')
+ const queuedActive=wire!.approvalFor(binding)
+ if(!queuedActive)throw new Error('expected queued approval')
+ expect(queuedActive.detail).toBe('queued-after-invalid')
+ wire!.decide(binding,queuedActive.requestId,'deny')
+ expect(await queued).toBe('deny')
+})
+
+test('queues approvals FIFO per exact binding and independently by pane',async()=>{
+ const {b,binding}=await setup()
+ await trustedTray(b,binding)
+ const otherBinding=b.attachCoordinator({provider:'codex',sessionId:'session-2',pane:'pane-2',windowKey:'window-2',connection:'connection-2'})
+ await trustedTray(b,otherBinding)
+ const first=wire!.approve(binding,'first','host-a',root)
+ const firstActive=wire!.approvalFor(binding)
+ if(!firstActive)throw new Error('expected first approval')
+ const second=wire!.approve(binding,'second','host-a',root)
+ expect(wire!.approvalFor(binding)!.requestId).toBe(firstActive.requestId)
+ expect(wire!.approvalFor(binding)!.detail).toBe('first')
+ const other=wire!.approve(otherBinding,'other','host-b','/work/other')
+ const otherActive=wire!.approvalFor(otherBinding)
+ if(!otherActive)throw new Error('expected other approval')
+ expect(otherActive.detail).toBe('other')
+ expect(otherActive.requestId).not.toBe(firstActive.requestId)
+ wire!.decide(otherBinding,otherActive.requestId,'once')
+ expect(await other).toBe('once')
+ wire!.decide(binding,firstActive.requestId,'deny')
+ expect(await first).toBe('deny')
+ const secondActive=wire!.approvalFor(binding)
+ if(!secondActive)throw new Error('expected second approval')
+ expect(secondActive.detail).toBe('second')
+ expect(secondActive.requestId).not.toBe(firstActive.requestId)
+ wire!.decide(binding,secondActive.requestId,'session')
+ expect(await second).toBe('session')
+})
+
+test('rejects duplicate decisions, queued decisions and decisions from another binding',async()=>{
+ const {b,binding}=await setup()
+ await trustedTray(b,binding)
+ const first=wire!.approve(binding,'first','host-a',root)
+ const active=wire!.approvalFor(binding)
+ if(!active)throw new Error('expected active approval')
+ const second=wire!.approve(binding,'second','host-a',root)
+ wire!.decide(binding,active.requestId,'once')
+ expect(await first).toBe('once')
+ expect(()=>wire!.decide(binding,active.requestId,'deny')).toThrow('stale remote approval')
+ const secondActive=wire!.approvalFor(binding)
+ if(!secondActive)throw new Error('expected second approval')
+ const otherBinding=b.attachCoordinator({provider:'codex',sessionId:'session-2',pane:'pane-2',windowKey:'window-2',connection:'connection-2'})
+ await trustedTray(b,otherBinding)
+ const other=wire!.approve(otherBinding,'other','host-b','/work/other')
+ const otherActive=wire!.approvalFor(otherBinding)
+ if(!otherActive)throw new Error('expected other approval')
+ expect(()=>wire!.decide(binding,otherActive.requestId,'once')).toThrow('stale remote approval')
+ expect(()=>wire!.decide({...binding,generation:binding.generation+1},secondActive.requestId,'once')).toThrow('stale coordinator attachment')
+ wire!.decide(binding,secondActive.requestId,'session')
+ expect(await second).toBe('session')
+ expect(()=>wire!.decide(binding,secondActive.requestId,'once')).toThrow('stale remote approval')
+ expect(()=>wire!.decide(binding,'missing','once')).toThrow('stale remote approval')
+ wire!.decide(otherBinding,otherActive.requestId,'deny')
+ expect(await other).toBe('deny')
+})
+
+test('aborts active and queued approvals immediately and never promotes cancelled work',async()=>{
+ const {b,binding}=await setup()
+ await trustedTray(b,binding)
+ const firstAbort=new AbortController()
+ const first=wire!.approve(binding,'first','host-a',root,false,firstAbort.signal)
+ const firstError=first.catch((error:unknown)=>error)
+ const firstActive=wire!.approvalFor(binding)
+ if(!firstActive)throw new Error('expected first approval')
+ const secondAbort=new AbortController()
+ const second=wire!.approve(binding,'second','host-a',root,false,secondAbort.signal)
+ const secondError=second.catch((error:unknown)=>error)
+ const third=wire!.approve(binding,'third','host-a',root)
+ const thirdError=third.catch((error:unknown)=>error)
+ expect(wire!.approvalFor(binding)!.requestId).toBe(firstActive.requestId)
+ secondAbort.abort()
+ expect(await secondError).toMatchObject({message:'remote approval aborted'})
+ expect(wire!.approvalFor(binding)!.requestId).toBe(firstActive.requestId)
+ firstAbort.abort()
+ expect(await firstError).toMatchObject({message:'remote approval aborted'})
+ const thirdActive=wire!.approvalFor(binding)
+ if(!thirdActive)throw new Error('expected third approval')
+ expect(thirdActive.detail).toBe('third')
+ const fourthAbort=new AbortController()
+ const fourth=wire!.approve(binding,'fourth','host-a',root,false,fourthAbort.signal)
+ const fourthError=fourth.catch((error:unknown)=>error)
+ wire!.decide(binding,thirdActive.requestId,'deny')
+ expect(await third).toBe('deny')
+ const fourthActive=wire!.approvalFor(binding)
+ if(!fourthActive)throw new Error('expected fourth approval')
+ expect(fourthActive.detail).toBe('fourth')
+ wire!.decide(binding,fourthActive.requestId,'once')
+ expect(await fourth).toBe('once')
+ fourthAbort.abort()
+ expect(await fourthError).toBe('once')
+ expect(wire!.approvalFor(binding)).toBeNull()
+ const preAborted=new AbortController()
+ preAborted.abort()
+ await expect(wire!.approve(binding,'pre','host-a',root,false,preAborted.signal)).rejects.toThrow('remote approval aborted')
+ expect(wire!.approvalFor(binding)).toBeNull()
+ expect(await thirdError).toBe('deny')
+})
+
+test('expires active and queued approvals from enqueue time and keeps the default below client timeout',async()=>{
+ const {b,binding}=await setup('80')
+ await trustedTray(b,binding)
+ const start=Date.now()
+ const first=wire!.approve(binding,'first','host-a',root)
+ const firstError=first.catch((error:unknown)=>error)
+ const second=wire!.approve(binding,'second','host-a',root)
+ const secondError=second.catch((error:unknown)=>error)
+ const active=wire!.approvalFor(binding)
+ if(!active)throw new Error('expected active approval')
+ expect(active.expiresAt-Date.now()).toBeLessThanOrEqual(80)
+ expect(await firstError).toMatchObject({message:'remote approval timed out'})
+ expect(await secondError).toMatchObject({message:'remote approval timed out'})
+ expect(Date.now()-start).toBeLessThan(300)
+ expect(wire!.approvalFor(binding)).toBeNull()
+ delete process.env.TERN_ORCH_REMOTE_TIMEOUT_MS
+ const long=wire!.approve(binding,'long','host-a',root)
+ const longError=long.catch((error:unknown)=>error)
+ const longActive=wire!.approvalFor(binding)
+ if(!longActive)throw new Error('expected long approval')
+ expect(longActive.expiresAt-Date.now()).toBeGreaterThan(200_000)
+ expect(longActive.expiresAt-Date.now()).toBeLessThanOrEqual(240_000)
+ wire!.cancelApprovals(binding)
+ expect(await longError).toMatchObject({message:'remote approval revoked'})
+})
+
+test('fails fast without a trusted approval tray and revokes when the trusted tray closes',async()=>{
+ const {b,binding}=await setup()
+ await expect(wire!.approve(binding,'detail','host-a',root)).rejects.toThrow('remote approval unavailable')
+ const ordinary=await openTray(b,binding,'/tray/stream',{authorization:`Bearer ${b.token}`})
+ await ordinary.next(1)
+ expect(ordinary.events[0]).not.toHaveProperty('remoteApproval')
+ await expect(wire!.approve(binding,'detail','host-a',root)).rejects.toThrow('remote approval unavailable')
+ const ompBinding=b.attachCoordinator({provider:'omp',sessionId:'omp-session',pane:'pane-omp',windowKey:'window-omp',connection:'connection-omp'})
+ const omp=await openTray(b,ompBinding,'/omp/stream',{authorization:`Bearer ${b.hostToken}`,'x-tern-remote-approvals':'1'})
+ await omp.next(1)
+ expect(omp.events[0]).not.toHaveProperty('remoteApproval')
+ await expect(wire!.approve(ompBinding,'detail','host-a',root)).rejects.toThrow('remote approval unavailable')
+ const trusted=await trustedTray(b,binding)
+ expect(trusted.events[0]).toMatchObject({remoteApproval:null})
+ const pending=wire!.approve(binding,'detail','host-a',root)
+ const pendingError=pending.catch((error:unknown)=>error)
+ expect(wire!.approvalFor(binding)?.detail).toBe('detail')
+ await trusted.close()
+ expect(await pendingError).toMatchObject({message:'remote approval revoked'})
+ expect(wire!.approvalFor(binding)).toBeNull()
+})
+
+test('fails stale bindings, validates approval inputs, cancels by binding and closes pending work',async()=>{
+ const {b,binding}=await setup()
+ await trustedTray(b,binding)
+ await expect(wire!.approve(binding,'','host-a',root)).rejects.toThrow('invalid approval detail')
+ await expect(wire!.approve(binding,'detail','local',root)).rejects.toThrow('invalid remote host')
+ await expect(wire!.approve(binding,'detail','host-a','')).rejects.toThrow('invalid approval project root')
+ await expect(wire!.approve(binding,'detail','host-a',root,'yes' as unknown as boolean)).rejects.toThrow('invalid approval scope')
+ await expect(wire!.approve(binding,'detail','host-a',root,false,{} as unknown as AbortSignal)).rejects.toThrow('invalid approval signal')
+ expect(wire!.approvalFor(binding)).toBeNull()
+ b.coordinators.detach({pane:binding.pane,connection:binding.connection,generation:binding.generation})
+ await expect(wire!.approve(binding,'stale','host-a',root)).rejects.toThrow('stale coordinator attachment')
+ const replacement=b.attachCoordinator({provider:'codex',sessionId:'session',pane:'pane-1',windowKey:'window-1',connection:'connection-2'})
+ await trustedTray(b,replacement)
+ const otherBinding=b.attachCoordinator({provider:'codex',sessionId:'session-2',pane:'pane-2',windowKey:'window-2',connection:'connection-3'})
+ await trustedTray(b,otherBinding)
+ const first=wire!.approve(replacement,'first','host-a',root)
+ const firstError=first.catch((error:unknown)=>error)
+ const firstActive=wire!.approvalFor(replacement)
+ if(!firstActive)throw new Error('expected first approval')
+ const second=wire!.approve(replacement,'second','host-a',root)
+ const secondError=second.catch((error:unknown)=>error)
+ const other=wire!.approve(otherBinding,'other','host-b','/work/other')
+ const otherError=other.catch((error:unknown)=>error)
+ wire!.cancelApprovals(replacement)
+ expect(await firstError).toMatchObject({message:'remote approval revoked'})
+ expect(await secondError).toMatchObject({message:'remote approval revoked'})
+ expect(wire!.approvalFor(replacement)).toBeNull()
+ const otherActive=wire!.approvalFor(otherBinding)
+ if(!otherActive)throw new Error('expected other approval')
+ wire!.cancelApprovals()
+ expect(await otherError).toMatchObject({message:'remote approval revoked'})
+ expect(wire!.approvalFor(otherBinding)).toBeNull()
+ b.coordinators.detach({pane:replacement.pane,connection:replacement.connection,generation:replacement.generation})
+ const nextBinding=b.attachCoordinator({provider:'codex',sessionId:'session',pane:'pane-1',windowKey:'window-1',connection:'connection-4'})
+ await trustedTray(b,nextBinding)
+ const active=wire!.approve(nextBinding,'active','host-a',root)
+ const activeError=active.catch((error:unknown)=>error)
+ const activeApproval=wire!.approvalFor(nextBinding)
+ if(!activeApproval)throw new Error('expected replacement approval')
+ b.coordinators.detach({pane:nextBinding.pane,connection:nextBinding.connection,generation:nextBinding.generation})
+ expect(()=>wire!.decide(nextBinding,activeApproval.requestId,'once')).toThrow('stale coordinator attachment')
+ expect(await activeError).toMatchObject({message:'stale coordinator attachment'})
+ expect(wire!.approvalFor(nextBinding)).toBeNull()
+ const finalBinding=b.attachCoordinator({provider:'codex',sessionId:'session',pane:'pane-1',windowKey:'window-1',connection:'connection-5'})
+ await trustedTray(b,finalBinding)
+ const closing=wire!.approve(finalBinding,'closing','host-a',root)
+ const closingError=closing.catch((error:unknown)=>error)
+ const queued=wire!.approve(finalBinding,'queued','host-a',root)
+ const queuedError=queued.catch((error:unknown)=>error)
+ wire!.close()
+ expect(await closingError).toMatchObject({message:'remote wire closed'})
+ expect(await queuedError).toMatchObject({message:'remote wire closed'})
+ expect(wire!.approvalFor(finalBinding)).toBeNull()
+ expect(()=>wire!.decide(finalBinding,'missing','once')).toThrow('remote wire closed')
 })
 
 test('call sends a v2 envelope pinned to the host and validates hello and operation responses',async()=>{
@@ -311,10 +507,6 @@ test('call validates payload shape, ownership, target host and project',async()=
  await expect(wire!.call(binding,' host-a',good)).rejects.toThrow('invalid remote host')
  await expect(wire!.call(binding,'local',good)).rejects.toThrow('invalid remote host')
  await expect(wire!.call(binding,'@current',good)).rejects.toThrow('invalid remote host')
- await expect(wire!.approve(binding,'','host-a',root)).rejects.toThrow('invalid approval detail')
- await expect(wire!.approve(binding,'detail','local',root)).rejects.toThrow('invalid remote host')
- await expect(wire!.approve(binding,'detail','host-a','')).rejects.toThrow('invalid approval project root')
- await expect(wire!.approve(binding,'detail','host-a',root,'yes' as unknown as boolean)).rejects.toThrow('invalid approval scope')
  expect(win.events).toEqual([])
 })
 
@@ -337,7 +529,7 @@ test('fails closed when the binding is replaced before or after a reply',async()
  await expect(after).rejects.toThrow('stale coordinator attachment')
 })
 
-test('times out requests, rejects late replies, and close rejects pending work',async()=>{
+test('times out window requests, rejects late replies, and close rejects pending work',async()=>{
  const {b,binding}=await setup('40')
  const win=await hostWindow(b,binding.windowKey)
  const timeoutError=await wire!.list(binding).catch((error:unknown)=>error)
@@ -347,21 +539,12 @@ test('times out requests, rejects late replies, and close rejects pending work',
  expect(remoteFlag(timeoutError)).toBeUndefined()
  const firstEvent=await win.next(1)
  expect(()=>wire!.reply({requestId:firstEvent.requestId,windowKey:binding.windowKey,result:[]})).toThrow('unknown remote request')
- const first=wire!.approve(binding,'first','host-a',root)
- const firstError=first.catch((error:unknown)=>error)
- await win.next(2)
- const second=wire!.approve(binding,'second','host-a',root)
- process.env.TERN_ORCH_REMOTE_TIMEOUT_MS='5000'
- expect(await firstError).toMatchObject({message:'remote request timed out'})
- const secondEvent=await win.next(3)
- expect(secondEvent.detail).toBe('second')
  const pending=wire!.list(binding)
- const pendingEvent=await win.next(4)
+ const pendingEvent=await win.next(2)
  const pendingError=pending.catch((error:unknown)=>error)
- const secondError=second.catch((error:unknown)=>error)
+ process.env.TERN_ORCH_REMOTE_TIMEOUT_MS='5000'
  wire!.close()
  expect(await pendingError).toMatchObject({message:'remote wire closed'})
- expect(await secondError).toMatchObject({message:'remote wire closed'})
  expect(()=>wire!.reply({requestId:pendingEvent.requestId,windowKey:binding.windowKey,result:[]})).toThrow('remote wire closed')
  await expect(wire!.list(binding)).rejects.toThrow('remote wire closed')
 })
@@ -381,14 +564,11 @@ test('fails closed without a host window sender and preserves empty window keys'
  expect(()=>wire!.reply({requestId:listEvent.requestId,windowKey:'other',result:[]})).toThrow('remote reply window mismatch')
  wire!.reply({requestId:listEvent.requestId,windowKey:'',result:[]})
  expect(await listing).toEqual([])
- const approval=wire!.approve(empty,'empty window','host-a',root)
- const approveEvent=await win.next(2)
- expect(approveEvent).toMatchObject({windowKey:'',action:'approve',host:'host-a',projectRoot:root,onceOnly:false,provider:'codex'})
- wire!.reply({requestId:approveEvent.requestId,windowKey:'',result:'deny'})
- expect(await approval).toBe('deny')
+ await expect(wire!.approve(empty,'empty window','host-a',root)).rejects.toThrow('remote approval unavailable')
+ expect(win.events).toHaveLength(1)
  const payload:Payload={owner:empty.id,op:'hello',args:{},project}
  const call=wire!.call(empty,'host-a',payload)
- const callEvent=await win.next(3)
+ const callEvent=await win.next(2)
  expect(callEvent.envelope).toMatchObject({v:2,host:'host-a',requestId:callEvent.requestId})
  expect(JSON.parse(callEvent.envelope!.body)).toEqual(payload)
  wire!.reply({requestId:callEvent.requestId,windowKey:'',result:response(callEvent.envelope!,{version:2,receiver_id:receiverId,enabled:false})})

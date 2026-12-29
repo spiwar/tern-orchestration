@@ -260,6 +260,9 @@ export class Broker implements RuntimeHooks{
  private lockHeld=false
  private stopping?:Promise<void>
  private dispatchTokens=new Map<string,string>()
+ private remoteApprovalTrays=new Map<string,Map<symbol,CoordinatorBinding>>()
+ private trayEmitting=new Set<string>()
+ private trayQueued=new Set<string>()
  constructor(public opts:BrokerOpts,store?:Store){
   mkdirSync(opts.dataDir,{recursive:true})
   this.storeHandle=store
@@ -276,6 +279,18 @@ export class Broker implements RuntimeHooks{
  get coordinators(){return this.coordinatorHandle??=new Coordinators(this.store)}
  get monitor(){return this.monitorHandle??=new Monitor(this)}
  attachCoordinator(input:Parameters<Coordinators['attach']>[0]):CoordinatorBinding{return this.sessions.attach(input)}
+ hasRemoteApprovalTray(binding:CoordinatorBinding):boolean{
+  if(this.closed)return false
+  const current=this.matchingBinding(binding)
+  if(!current||current.windowKey!==binding.windowKey)return false
+  const subs=this.remoteApprovalTrays.get(binding.pane)
+  if(!subs?.size)return false
+  for(const trusted of subs.values())if(trusted.id===current.id&&trusted.pane===current.pane&&trusted.connection===current.connection&&trusted.generation===current.generation&&trusted.windowKey===current.windowKey)return true
+  return false
+ }
+ cancelRemoteApprovals(binding?:CoordinatorBinding){
+  this.remoteWire?.cancelApprovals(binding)
+ }
  transferOwnership(sourceId:string,targetId:string,brief:boolean,workerIds?:readonly string[]):string[]{
   const moved=this.sessions.transfer(sourceId,targetId,brief,workerIds)
   for(const workerId of moved)this.revalidateMonitorDeliveries(workerId)
@@ -349,6 +364,9 @@ export class Broker implements RuntimeHooks{
   this.monitorHandle=undefined
   try{this.remoteController?.close()}catch{}
   try{this.remoteWire?.close()}catch{}
+  this.remoteApprovalTrays.clear()
+  this.trayEmitting.clear()
+  this.trayQueued.clear()
   try{await this.remoteReceiver?.close()}catch{}
   this.remoteController=undefined;this.remoteWire=undefined;this.remoteReceiver=undefined
   this.nativeAgents.clear()
@@ -467,7 +485,7 @@ export class Broker implements RuntimeHooks{
    if(keys.length===1&&keys[0]==='action'&&(action==='status'||action==='enable'||action==='disable'||action==='revoke')){
     if(action==='enable')policy.enable(true)
     else if(action==='disable')policy.enable(false)
-    else if(action==='revoke')policy.revoke()
+    else if(action==='revoke'){policy.revoke();this.remoteWire?.cancelApprovals()}
     return status()
    }
    if(keys.length===3&&keys.includes('action')&&keys.includes('project')&&keys.includes('path')&&action==='checkout'){
@@ -477,6 +495,22 @@ export class Broker implements RuntimeHooks{
     return status()
    }
    throw new RequestError('Invalid remote settings request',400)
+  }
+  if(p==='/api/remote/decision'){
+   if(req.method!=='POST')throw new RequestError('Method not allowed',405)
+   if(req.headers.get('authorization')!==`Bearer ${this.hostToken}`)throw new RequestError('host authorization header required',403)
+   if(u.searchParams.has('token'))throw new RequestError('host token must not be in the query',403)
+   const binding=this.remoteBinding(req)
+   const input=await body(req)
+   if(!input||typeof input!=='object'||Array.isArray(input))throw new RequestError('Invalid remote decision request',400)
+   const keys=Object.keys(input)
+   if(keys.length!==2||!keys.includes('requestId')||!keys.includes('decision'))throw new RequestError('Invalid remote decision request',400)
+   const requestId=input.requestId,decision=input.decision
+   if(typeof requestId!=='string'||!requestId)throw new RequestError('Invalid remote decision request',400)
+   const wire=this.remoteWire
+   if(!wire)throw new RequestError('remote unavailable',503)
+   try{wire.decide(binding,requestId,decision);return json({ok:true})}
+   catch(error){throw this.remoteError(error)}
   }
   if(p==='/api/remote/reply'||p==='/api/remote/inbound'){
    if(req.method!=='POST')throw new RequestError('Method not allowed',405)
@@ -851,7 +885,8 @@ export class Broker implements RuntimeHooks{
    if(!pane&&kind==='omp')return json({error:'pane is required'},{status:400})
    if(binding&&kind==='omp'&&binding.provider!=='omp')throw new RequestError('omp stream requires an omp coordinator',403)
    if(binding&&kind==='tray'&&u.searchParams.get('acpWakes')==='1')this.sessions.enableAcpWakes(binding)
-   return this.paneStream(pane,kind,binding)
+   const trusted=kind==='tray'&&!!binding&&req.headers.get('x-tern-remote-approvals')==='1'&&req.headers.get('authorization')===`Bearer ${this.hostToken}`
+   return this.paneStream(pane,kind,binding,trusted)
   }
   if(p==='/window/stream'){
    this.requireWindow(req)
@@ -1612,17 +1647,31 @@ export class Broker implements RuntimeHooks{
    return stamped.generation===owner.generation?[stamped]:[]
   })
  }
+ private trustRemoteApprovalTray(binding:CoordinatorBinding){
+  const token=Symbol(),snapshot={...binding}
+  let subs=this.remoteApprovalTrays.get(snapshot.pane)
+  if(!subs){subs=new Map();this.remoteApprovalTrays.set(snapshot.pane,subs)}
+  subs.set(token,snapshot)
+  return ()=>{
+   const current=this.remoteApprovalTrays.get(snapshot.pane)
+   if(!current?.delete(token))return
+   if(!current.size)this.remoteApprovalTrays.delete(snapshot.pane)
+   for(const trusted of current.values())if(trusted.id===snapshot.id&&trusted.pane===snapshot.pane&&trusted.connection===snapshot.connection&&trusted.generation===snapshot.generation&&trusted.windowKey===snapshot.windowKey)return
+   this.cancelRemoteApprovals(snapshot)
+  }
+ }
  private trayWidgets(binding:CoordinatorBinding|undefined,pane:string,limit=20){
   return this.store.widgetsFor({coordinatorId:binding?.id,pane},limit,false).reverse().map(widget=>this.publicWidget(widget,binding))
  }
  refreshTrayWidgets(binding:CoordinatorBinding){
   this.emitMap(this.traySubs,binding.pane,{type:'update',widgets:this.trayWidgets(binding,binding.pane,100_000)})
  }
- private paneStream(pane:string,kind:'tray'|'omp',binding?:CoordinatorBinding){
+ private paneStream(pane:string,kind:'tray'|'omp',binding?:CoordinatorBinding,trusted=false){
   const map=kind==='tray'?this.traySubs:this.ompSubs
   const legacyOmp=!binding&&kind==='omp'
   if(legacyOmp)this.legacyOmp.set(pane,(this.legacyOmp.get(pane)??0)+1)
   const unwatch=binding?this.sessions.watch(binding,kind):undefined
+  const releaseTrust=trusted&&binding?this.trustRemoteApprovalTray(binding):undefined
   return this.stream(map,pane,()=>{
    const snapshot={type:'snapshot'}
    if(kind==='tray'){
@@ -1647,7 +1696,10 @@ export class Broker implements RuntimeHooks{
     if(current?.readOnly&&x.widget.kind==='html')return {...x,widget:{...x.widget,url:`${this.url}/artifacts/${x.widget.id}`}}
     return x
    }
-   if(x.type==='snapshot'||x.type==='update')return {...x,workers:this.traySnapshot(pane,current?.id),binding:current,remoteJobs:current&&current.sessionId&&!current.readOnly?this.remoteController?.jobs(current.id)??[]:[]}
+   if(x.type==='snapshot'||x.type==='update'){
+    const event={...x,workers:this.traySnapshot(pane,current?.id),binding:current,remoteJobs:current&&current.sessionId&&!current.readOnly?this.remoteController?.jobs(current.id)??[]:[]}
+    return trusted?{...event,remoteApproval:current?this.remoteWire?.approvalFor(current)??null:null}:event
+   }
    if(x.type==='worker_dirty'||x.type==='inspect_worker'){
     const worker=this.store.worker(x.workerId)
     if(!worker||worker.coordinatorId!==current?.id||(!current&&worker.pane!==pane))return
@@ -1658,6 +1710,7 @@ export class Broker implements RuntimeHooks{
    return x
   },()=>{
    unwatch?.()
+   releaseTrust?.()
    if(kind==='tray'&&binding&&!map.has(pane)&&this.nativeAgents.get(pane)?.generation===binding.generation){
     this.nativeAgents.delete(pane)
     this.notifyStatus()
@@ -2895,9 +2948,16 @@ export class Broker implements RuntimeHooks{
   this.nativeAgents.delete(pane)
  }
  emitTray(pane:string){
-  this.nativeAgentsFor(pane)
-  this.emitPaneUpdate(pane,true)
-  this.notifyStatus()
+  if(this.trayEmitting.has(pane)){this.trayQueued.add(pane);return}
+  this.trayEmitting.add(pane)
+  try{
+   this.nativeAgentsFor(pane)
+   this.emitPaneUpdate(pane,true)
+   this.notifyStatus()
+  }finally{
+   this.trayEmitting.delete(pane)
+   if(this.trayQueued.delete(pane))this.emitTray(pane)
+  }
  }
  notifyStatus(){
   if(this.winSubs.size)this.broadcastWin({type:'status_snapshot',...widgetSnapshot(this)})

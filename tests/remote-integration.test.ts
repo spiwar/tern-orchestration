@@ -30,7 +30,10 @@ afterEach(async()=>{
 })
 
 type ToolResponse={status:number;body:any}
-type Approval={host?:string;projectRoot?:string;provider?:string;detail:string;onceOnly?:boolean}
+type Approval={host?:string;projectRoot?:string;provider?:string;detail:string;onceOnly?:boolean;requestId?:string;expiresAt?:number}
+type RemoteApproval={requestId:string;host:string;projectRoot:string;provider:string;detail:string;onceOnly:boolean;expiresAt:number}
+type PendingApproval={requestId:string;binding:CoordinatorBinding;approval:RemoteApproval}
+type TrayClient={id:string;binding:CoordinatorBinding;messages:any[];waitFor:(predicate:(messages:any[])=>boolean)=>Promise<void>;approval:()=>RemoteApproval|null;close:()=>Promise<void>}
 
 async function pair(opts:{enabled?:boolean;hosts?:string[]}={}){
  const dirA=mkdtempSync(join(tmpdir(),'orch-remote-a-'))
@@ -64,7 +67,13 @@ async function pair(opts:{enabled?:boolean;hosts?:string[]}={}){
  let holdStatus=false
  let rejectStatus=false
  let deferApproval=false
- const approvalQueue:{requestId:string;windowKey:string}[]=[]
+ const pendingApprovalsMap=new Map<string,PendingApproval>()
+ const seenApprovals=new Set<string>()
+ const trayClients=new Map<string,TrayClient>()
+ const trayIds=new Map<string,Set<string>>()
+ const activeApproval=new Map<string,string>()
+ const primaryTray=new Map<string,TrayClient>()
+ let traySeq=0
  let extraHosts:any[]=[]
  let onPayload:((payload:any)=>void|Promise<void>)|undefined
  let onResult:((payload:any,result:any)=>any)|undefined
@@ -72,11 +81,7 @@ async function pair(opts:{enabled?:boolean;hosts?:string[]}={}){
  const reply=(event:any,body:object)=>a.fetch(new Request(a.url+'/api/remote/reply',{method:'POST',headers:{authorization:'Bearer '+a.hostToken,'content-type':'application/json'},body:JSON.stringify({requestId:event.requestId,windowKey:event.windowKey,...body})}))
  const handle=async(event:any)=>{
   if(event.action==='list')return reply(event,{result:[...names.map((name,index)=>({id:index+1,name,state:'connected',kind:'remote'})),...extraHosts]})
-  if(event.action==='approve'){
-   details.push({host:event.host,projectRoot:event.projectRoot,provider:event.provider,detail:event.detail,onceOnly:event.onceOnly})
-   if(deferApproval){approvalQueue.push(event);return}
-   return reply(event,{result:approvals.length?approvals.shift()!:'deny'})
-  }
+  if(event.action!=='send'){errors.push(new Error('unexpected remote action: '+String(event.action)));return}
   sent.push(event)
   const payload=event.envelope?.body?JSON.parse(event.envelope.body):undefined
   if(onPayload&&payload)await onPayload(payload)
@@ -129,10 +134,114 @@ async function pair(opts:{enabled?:boolean;hosts?:string[]}={}){
  await openWindow()
  closers.push(()=>closeWindow())
  const reconnectWindow=async()=>{await closeWindow();await openWindow()}
+ const bindingKey=(binding:CoordinatorBinding)=>[binding.id,binding.pane,binding.windowKey,binding.connection,binding.generation].join('\0')
+ const bindingHeaders=(binding:CoordinatorBinding)=>({'x-tern-pane':binding.pane,'x-tern-connection':binding.connection,'x-tern-generation':String(binding.generation)})
  const headers=(binding:CoordinatorBinding,token=a.token,override:Record<string,string>={})=>({
-  authorization:'Bearer '+token,'x-tern-pane':binding.pane,'x-tern-connection':binding.connection,'x-tern-generation':String(binding.generation),'content-type':'application/json',...override,
+  authorization:'Bearer '+token,...bindingHeaders(binding),'content-type':'application/json',...override,
  })
+ const decision=async(body:unknown,token:string=a.hostToken,extra:Record<string,string>={})=>{
+  const response=await a.fetch(new Request(a.url+'/api/remote/decision',{method:'POST',headers:{...(token?{authorization:'Bearer '+token}:{}),'content-type':'application/json',...extra},body:JSON.stringify(body)}))
+  let data:any
+  try{data=await response.json()}catch{data=undefined}
+  return {status:response.status,body:data}
+ }
+ const decide=async(binding:CoordinatorBinding,requestId:string,value:unknown)=>{
+  const result=await decision({requestId,decision:value},a.hostToken,bindingHeaders(binding))
+  const entry=pendingApprovalsMap.get(requestId)
+  if(entry){
+   pendingApprovalsMap.delete(requestId)
+   const key=bindingKey(entry.binding)
+   if(activeApproval.get(key)===requestId)activeApproval.delete(key)
+  }
+  return result
+ }
+ const clearTrayBinding=(key:string,id:string)=>{
+  const ids=trayIds.get(key)
+  if(!ids)return
+  ids.delete(id)
+  if(ids.size)return
+  trayIds.delete(key)
+  const requestId=activeApproval.get(key)
+  if(requestId){activeApproval.delete(key);pendingApprovalsMap.delete(requestId)}
+ }
+ const handleApproval=(binding:CoordinatorBinding,key:string,value:RemoteApproval|null)=>{
+  if(value===null||value===undefined){
+   const requestId=activeApproval.get(key)
+   if(requestId){activeApproval.delete(key);pendingApprovalsMap.delete(requestId)}
+   return
+  }
+  if(typeof value!=='object'||typeof value.requestId!=='string'||!value.requestId){errors.push(new Error('malformed remote approval'));return}
+  if(activeApproval.get(key)===value.requestId||seenApprovals.has(value.requestId))return
+  seenApprovals.add(value.requestId)
+  activeApproval.set(key,value.requestId)
+  pendingApprovalsMap.set(value.requestId,{requestId:value.requestId,binding:{...binding},approval:value})
+  details.push({host:value.host,projectRoot:value.projectRoot,provider:value.provider,detail:value.detail,onceOnly:value.onceOnly,requestId:value.requestId,expiresAt:value.expiresAt})
+  if(!deferApproval){
+   const choice=approvals.length?approvals.shift()!:'deny'
+   void decide(binding,value.requestId,choice).catch(error=>errors.push(error))
+  }
+ }
+ const openTray=async(binding:CoordinatorBinding):Promise<TrayClient>=>{
+  const key=bindingKey(binding),id='tray-'+(++traySeq)
+  const response=await a.fetch(new Request(`${a.url}/tray/stream?pane=${encodeURIComponent(binding.pane)}`,{headers:{authorization:'Bearer '+a.hostToken,...bindingHeaders(binding),'x-tern-remote-approvals':'1'}}))
+  if(!response.ok||!response.body)throw new Error(`tray stream failed (${response.status})`)
+  const reader=response.body.getReader(),decoder=new TextDecoder(),messages:any[]=[]
+  let stopped=false,closed=false
+  const pump=(async()=>{
+   let buffer=''
+   try{
+    while(!stopped){
+     const {value,done}=await reader.read()
+     if(done)break
+     buffer+=decoder.decode(value,{stream:true})
+     let end
+     while((end=buffer.indexOf('\n'))>=0){
+      const line=buffer.slice(0,end);buffer=buffer.slice(end+1)
+      if(!line.trim())continue
+      const message=JSON.parse(line)
+      messages.push(message)
+      if(message.type==='snapshot'||message.type==='update')handleApproval(binding,key,message.remoteApproval??null)
+     }
+    }
+   }catch(error){if(!stopped)errors.push(error)}
+   finally{
+    if(!closed){closed=true;clearTrayBinding(key,id)}
+   }
+  })()
+  let ids=trayIds.get(key)
+  if(!ids){ids=new Set();trayIds.set(key,ids)}
+  ids.add(id)
+  await until(()=>messages.some(message=>message.type==='snapshot'))
+  const waitFor=async(predicate:(messages:any[])=>boolean)=>{await until(()=>predicate(messages))}
+  const approval=()=>{
+   const updates=messages.filter(message=>message.type==='snapshot'||message.type==='update')
+   return (updates.at(-1)?.remoteApproval??null) as RemoteApproval|null
+  }
+  const close=async()=>{
+   if(stopped)return
+   stopped=true
+   await reader.cancel().catch(()=>{})
+   await pump.catch(()=>{})
+   if(!closed){closed=true;clearTrayBinding(key,id)}
+  }
+  const client:TrayClient={id,binding,messages,waitFor,approval,close}
+  trayClients.set(id,client)
+  if(!primaryTray.has(key))primaryTray.set(key,client)
+  closers.push(()=>close())
+  return client
+ }
+ const ensureTray=async(binding:CoordinatorBinding)=>{
+  const key=bindingKey(binding)
+  if(trayIds.get(key)?.size)return
+  await openTray(binding)
+ }
+ const closeTrays=async(binding:CoordinatorBinding)=>{
+  const key=bindingKey(binding)
+  const ids=[...(trayIds.get(key)??[])]
+  await Promise.all(ids.map(id=>trayClients.get(id)?.close()))
+ }
  const tool=async(name:string,args:unknown,binding:CoordinatorBinding=owner,override:Record<string,string>={},token=a.token,signal?:AbortSignal):Promise<ToolResponse>=>{
+  if(!binding.readOnly)await ensureTray(binding).catch(()=>{})
   const response=await a.fetch(new Request(`${a.url}/api/remote/${name}`,{method:'POST',headers:headers(binding,token,override),body:JSON.stringify(args),...(signal?{signal}:{})}))
   return {status:response.status,body:await response.json()}
  }
@@ -149,7 +258,13 @@ async function pair(opts:{enabled?:boolean;hosts?:string[]}={}){
    const response=await a.fetch(new Request(a.url+'/api/remote/settings',{method:'POST',headers:{authorization:'Bearer '+a.hostToken,'content-type':'application/json'},body:JSON.stringify({action:'revoke'})}))
    if(!response.ok)throw new Error('revoke failed')
   }
-  return {a,b,owner,dirA,dirB:receiverDirs[names[0]],rootA,rootB:roots.b,rootC:roots.c,project,receiverId,approvals,details,errors,tool,payloads,sentFor,dispatched,reconnectWindow,waitJob,revoke,setPayloadHook:(fn:(payload:any)=>void|Promise<void>)=>{onPayload=fn},setResultHook:(fn:(payload:any,result:any)=>any)=>{onResult=fn},setOffline:(values:string[])=>{extraHosts=values.map((name,index)=>({id:900+index,name,state:'disconnected',kind:'remote'}))},failExec:(count:number)=>{failExec=count},failExecRemote:(count:number)=>{failRemote=count},holdStatus:(hold:boolean)=>{holdStatus=hold},rejectStatus:(reject:boolean)=>{rejectStatus=reject},deferApproval:(on:boolean)=>{deferApproval=on},pendingApprovals:()=>approvalQueue,resolveApproval:(value:Decision)=>{const event=approvalQueue.shift();if(!event)throw new Error('no pending approval');return reply(event,{result:value})}}
+  const resolveApproval=async(value:Decision)=>{
+   const entry=pendingApprovalsMap.values().next().value as PendingApproval|undefined
+   if(!entry)return {status:409,body:{error:'no pending approval'}}
+   return decide(entry.binding,entry.requestId,value)
+  }
+  await openTray(owner)
+  return {a,b,owner,dirA,dirB:receiverDirs[names[0]],rootA,rootB:roots.b,rootC:roots.c,project,receiverId,approvals,details,errors,tool,payloads,sentFor,dispatched,reconnectWindow,waitJob,revoke,headers,decision,decide,openTray,closeTrays,tray:(binding:CoordinatorBinding)=>primaryTray.get(bindingKey(binding)),setPayloadHook:(fn:(payload:any)=>void|Promise<void>)=>{onPayload=fn},setResultHook:(fn:(payload:any,result:any)=>any)=>{onResult=fn},setOffline:(values:string[])=>{extraHosts=values.map((name,index)=>({id:900+index,name,state:'disconnected',kind:'remote'}))},failExec:(count:number)=>{failExec=count},failExecRemote:(count:number)=>{failRemote=count},holdStatus:(hold:boolean)=>{holdStatus=hold},rejectStatus:(reject:boolean)=>{rejectStatus=reject},deferApproval:(on:boolean)=>{deferApproval=on},pendingApprovals:()=>[...pendingApprovalsMap.values()],resolveApproval}
  }
 
 test('discovers disabled then enabled receivers without manual config and resolves the project workspace',async()=>{
@@ -315,6 +430,7 @@ test('project grants cover remote overwrites while explicit local overwrites sta
  expect([400,403]).toContain(downloadOverwrite.status)
  expect(p.details).toHaveLength(beforeDownload+1)
  expect(p.details.at(-1)).toMatchObject({host:'b',projectRoot:p.rootA,onceOnly:true})
+ expect(p.details.at(-1)?.detail).toContain('Overwrite local file')
  expect(readFileSync(localDestination,'utf8')).toBe('local-old')
  p.approvals.push('once')
  const downloaded=await p.tool('remote_transfer',downloadArgs)
@@ -612,8 +728,11 @@ test('aborts approved execution and transfer before dispatch',async()=>{
  const execAbort=new AbortController()
  const execPending=p.tool('remote_exec',{host:'b',argv,cwd:p.rootB},p.owner,{},p.a.token,execAbort.signal).then((response):ToolResponse|Error=>response,(error:unknown)=>error instanceof Error?error:new Error(String(error)))
  await until(()=>p.pendingApprovals().length===1)
+ const execApproval=p.pendingApprovals()[0]
  execAbort.abort()
- await p.resolveApproval('once')
+ await until(()=>p.pendingApprovals().length===0)
+ const lateExec=await p.decide(p.owner,execApproval.requestId,'once')
+ expect([400,403,404,409]).toContain(lateExec.status)
  assertAborted(await execPending)
  expect(p.dispatched('exec')).toBe(0)
  const source=join(p.rootA,'source.txt')
@@ -621,11 +740,187 @@ test('aborts approved execution and transfer before dispatch',async()=>{
  const transferAbort=new AbortController()
  const transferPending=p.tool('remote_transfer',{source:{host:'local',path:source},destination:{host:'b',path:join(p.rootB,'dest.txt')}},p.owner,{},p.a.token,transferAbort.signal).then((response):ToolResponse|Error=>response,(error:unknown)=>error instanceof Error?error:new Error(String(error)))
  await until(()=>p.pendingApprovals().length===1)
+ const transferApproval=p.pendingApprovals()[0]
  transferAbort.abort()
- await p.resolveApproval('once')
+ await until(()=>p.pendingApprovals().length===0)
+ const lateTransfer=await p.decide(p.owner,transferApproval.requestId,'once')
+ expect([400,403,404,409]).toContain(lateTransfer.status)
  assertAborted(await transferPending)
  expect(p.dispatched('file.upload.begin')).toBe(0)
  expect(p.details).toHaveLength(2)
+ expect(p.errors).toEqual([])
+})
+
+test('shows pending approvals to trusted tray clients once and applies one decision',async()=>{
+ const p=await pair()
+ p.deferApproval(true)
+ const first=p.tray(p.owner)!
+ expect(first).toBeDefined()
+ const pendingExec=p.tool('remote_exec',{host:'b',argv:[process.execPath,'-e',"console.log('shared-approval')"],cwd:p.rootB})
+ await until(()=>p.pendingApprovals().length===1)
+ const entry=p.pendingApprovals()[0]
+ expect(entry.approval).toMatchObject({host:'b',projectRoot:p.rootA,provider:'codex',onceOnly:false})
+ expect(entry.approval.detail).toContain("console.log('shared-approval')")
+ expect(entry.approval.requestId).toBe(entry.requestId)
+ expect(Number.isFinite(entry.approval.expiresAt)).toBe(true)
+ expect(entry.approval.expiresAt).toBeGreaterThan(Date.now())
+ await first.waitFor(messages=>messages.some(message=>(message.type==='snapshot'||message.type==='update')&&message.remoteApproval?.requestId===entry.requestId))
+ const second=await p.openTray(p.owner)
+ await second.waitFor(messages=>messages.some(message=>(message.type==='snapshot'||message.type==='update')&&message.remoteApproval?.requestId===entry.requestId))
+ expect(p.pendingApprovals()).toHaveLength(1)
+ expect(p.details).toHaveLength(1)
+ const chosen=await p.decide(p.owner,entry.requestId,'once')
+ expect(chosen.status).toBe(200)
+ const ran=await pendingExec
+ expect(ran.status).toBe(200)
+ expect(ran.body).toMatchObject({host:'b',state:'done',exitCode:0})
+ expect(ran.body.stdout).toContain('shared-approval')
+ await until(()=>p.pendingApprovals().length===0)
+ await first.waitFor(messages=>messages.filter(message=>message.type==='snapshot'||message.type==='update').at(-1)?.remoteApproval===null)
+ await second.waitFor(messages=>messages.filter(message=>message.type==='snapshot'||message.type==='update').at(-1)?.remoteApproval===null)
+ const duplicate=await p.decide(p.owner,entry.requestId,'once')
+ expect([400,403,404,409]).toContain(duplicate.status)
+ expect(p.dispatched('exec')).toBe(1)
+ expect(p.details).toHaveLength(1)
+ const next=p.tool('remote_exec',{host:'b',argv:[process.execPath,'-e',"console.log('no-ui')"],cwd:p.rootB})
+ await until(()=>p.pendingApprovals().length===1)
+ const secondApproval=p.pendingApprovals()[0]
+ await p.closeTrays(p.owner)
+ const failed=await next
+ expect([400,403,409]).toContain(failed.status)
+ expect(p.dispatched('exec')).toBe(1)
+ expect(p.pendingApprovals()).toHaveLength(0)
+ const stale=await p.decide(p.owner,secondApproval.requestId,'once')
+ expect([400,403,404,409]).toContain(stale.status)
+ expect(p.errors).toEqual([])
+})
+
+test('expires pending approvals and rejects late decisions',async()=>{
+ const p=await pair()
+ const previous=process.env.TERN_ORCH_REMOTE_TIMEOUT_MS
+ process.env.TERN_ORCH_REMOTE_TIMEOUT_MS='400'
+ try{
+  p.deferApproval(true)
+  const startedAt=Date.now()
+  const pending=p.tool('remote_exec',{host:'b',argv:[process.execPath,'-e',"console.log('late')"],cwd:p.rootB})
+  await until(()=>p.pendingApprovals().length===1)
+  const entry=p.pendingApprovals()[0]
+  expect(Number.isFinite(entry.approval.expiresAt)).toBe(true)
+  expect(entry.approval.expiresAt).toBeGreaterThanOrEqual(startedAt)
+  expect(entry.approval.expiresAt).toBeLessThanOrEqual(startedAt+5000)
+  const result=await pending
+  expect(result.status).not.toBe(200)
+  expect(String(result.body.error).toLowerCase()).toContain('timed out')
+  await until(()=>p.pendingApprovals().length===0)
+  const late=await p.decide(p.owner,entry.requestId,'once')
+  expect([400,403,404,409]).toContain(late.status)
+  expect(p.dispatched('exec')).toBe(0)
+  expect(p.details).toHaveLength(1)
+  expect(p.errors).toEqual([])
+ }finally{
+  if(previous===undefined)delete process.env.TERN_ORCH_REMOTE_TIMEOUT_MS
+  else process.env.TERN_ORCH_REMOTE_TIMEOUT_MS=previous
+ }
+})
+
+test('decision route requires a writable current binding and rejects stale or read-only choices',async()=>{
+ const p=await pair()
+ p.deferApproval(true)
+ const argv=[process.execPath,'-e',"console.log('guarded')"]
+ const pending=p.tool('remote_exec',{host:'b',argv,cwd:p.rootB})
+ pending.catch(()=>{})
+ await until(()=>p.pendingApprovals().length===1)
+ const requestId=p.pendingApprovals()[0].requestId
+ const viewer=p.a.attachCoordinator({pane:'viewer',sessionId:'chat',windowKey:p.owner.windowKey,connection:crypto.randomUUID(),provider:'codex',cwd:p.rootA})
+ expect(viewer.readOnly).toBe(true)
+ const bindingHeaders={'x-tern-pane':p.owner.pane,'x-tern-connection':p.owner.connection,'x-tern-generation':String(p.owner.generation)}
+ expect((await p.decision({requestId,decision:'once'},p.a.token,p.headers(p.owner,p.a.token))).status).toBe(403)
+ expect((await p.decision({requestId,decision:'once'},'',bindingHeaders)).status).toBe(401)
+ expect((await p.decision({requestId,decision:'once'},p.a.hostToken,{})).status).toBe(400)
+ expect((await p.decision({requestId,decision:'once'},p.a.hostToken,p.headers(viewer,p.a.hostToken))).status).toBe(403)
+ expect((await p.decision({requestId,decision:'once'},p.a.hostToken,p.headers(p.owner,p.a.hostToken,{'x-tern-generation':String(p.owner.generation+1)}))).status).toBe(409)
+ expect((await p.decision({requestId,decision:'once'},p.a.hostToken,p.headers(p.owner,p.a.hostToken,{'x-tern-connection':crypto.randomUUID()}))).status).toBe(409)
+ expect((await p.decision({requestId,decision:'invalid'},p.a.hostToken,p.headers(p.owner,p.a.hostToken))).status).toBe(400)
+ expect(p.pendingApprovals()).toHaveLength(1)
+ const accepted=await p.decide(p.owner,requestId,'once')
+ expect(accepted.status).toBe(200)
+ const first=await pending
+ expect(first.status).toBe(200)
+ expect(first.body).toMatchObject({state:'done',exitCode:0})
+ expect(p.dispatched('exec')).toBe(1)
+ const secondPending=p.tool('remote_exec',{host:'b',argv,cwd:p.rootB})
+ secondPending.catch(()=>{})
+ await until(()=>p.pendingApprovals().length===1)
+ const secondRequest=p.pendingApprovals()[0].requestId
+ p.a.coordinators.detach({pane:p.owner.pane,connection:p.owner.connection,generation:p.owner.generation})
+ const replacement=p.a.attachCoordinator({pane:p.owner.pane,sessionId:'chat',windowKey:'',connection:crypto.randomUUID(),provider:'codex',cwd:p.rootA})
+ await p.openTray(replacement)
+ const stale=await p.decide(p.owner,secondRequest,'once')
+ expect([400,403,404,409]).toContain(stale.status)
+ const staleResult=await secondPending
+ expect([400,403,409]).toContain(staleResult.status)
+ expect(p.dispatched('exec')).toBe(1)
+ p.deferApproval(false)
+ p.approvals.push('once')
+ const fresh=await p.tool('remote_exec',{host:'b',argv,cwd:p.rootB},replacement)
+ expect(fresh.status).toBe(200)
+ expect(fresh.body).toMatchObject({state:'done',exitCode:0})
+ expect(p.dispatched('exec')).toBe(2)
+ expect(p.details).toHaveLength(3)
+ expect(p.errors).toEqual([])
+})
+
+test('normalizes remote_job list placeholders, ignores irrelevant status/cancel paging and validates arguments',async()=>{
+ const p=await pair()
+ p.approvals.push('once')
+ const ran=await p.tool('remote_exec',{host:'b',argv:[process.execPath,'-e',"process.stdout.write('out');process.stderr.write('err')"],cwd:p.rootB})
+ expect(ran.status).toBe(200)
+ const jobId=ran.body.job_id
+ for(const extras of [{job_id:'',offset:0,stream:'stderr'},{job_id:'bogus',offset:0,stream:'stderr'},{job_id:'   ',offset:12,stream:'stdout'}]){
+  const listed=await p.tool('remote_job',{action:'list',...extras})
+  expect(listed.status).toBe(200)
+  expect(listed.body.jobs.map((job:any)=>job.job_id)).toContain(jobId)
+ }
+ const status=await p.tool('remote_job',{action:'status',job_id:jobId,offset:4,stream:'stderr'})
+ expect(status.status).toBe(200)
+ expect(status.body).toMatchObject({job_id:jobId,state:'done',exitCode:0})
+ expect(status.body.stdout).toContain('out')
+ const cancelled=await p.tool('remote_job',{action:'cancel',job_id:jobId,offset:-1,stream:'bogus'})
+ expect(cancelled.status).toBe(200)
+ expect(cancelled.body).toMatchObject({job_id:jobId,state:'done'})
+ const stderr=await p.tool('remote_job',{action:'output',job_id:jobId,stream:'stderr',offset:0})
+ expect(stderr.status).toBe(200)
+ expect(stderr.body).toMatchObject({job_id:jobId,stream:'stderr',offset:0,text:'err',has_more:false})
+ const stdout=await p.tool('remote_job',{action:'output',job_id:jobId,offset:0})
+ expect(stdout.status).toBe(200)
+ expect(stdout.body).toMatchObject({job_id:jobId,stream:'stdout',offset:0,text:'out'})
+ for(const args of [
+  {action:'status'},
+  {action:'output'},
+  {action:'cancel'},
+  {action:'status',job_id:''},
+  {action:'output',job_id:''},
+  {action:'cancel',job_id:'bogus'},
+  {action:'status',job_id:jobId,extra:true},
+  {action:'cancel',job_id:jobId,extra:true},
+  {action:'list',extra:true},
+  {action:'output',job_id:jobId,extra:true},
+  {action:'output',job_id:jobId,stream:'bogus'},
+  {action:'output',job_id:jobId,stream:''},
+  {action:'output',job_id:jobId,offset:-1},
+  {action:'output',job_id:jobId,offset:1.5},
+  {action:'output',job_id:jobId,offset:'0'},
+ ]){
+  const rejected=await p.tool('remote_job',args)
+  expect(rejected.status).toBe(400)
+ }
+ p.setResultHook((payload,result)=>{
+  if(payload.op==='output'&&payload.args?.stream==='stderr')return {...result,next_offset:-1}
+  return result
+ })
+ const malformed=await p.tool('remote_job',{action:'output',job_id:jobId,stream:'stderr'})
+ expect(malformed.status).toBe(400)
+ expect(malformed.body.error).toContain('invalid remote output response')
  expect(p.errors).toEqual([])
 })
 
