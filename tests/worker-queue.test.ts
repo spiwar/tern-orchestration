@@ -291,6 +291,45 @@ test('reads acknowledge completion wakes but leave open questions for their answ
  expect(b.store.pendingWakesForWorker(worker_id)).toEqual([])
 })
 
+test.each([
+ ['Permission requested',undefined],
+ ['requester approval','Subagent Reviewer'],
+] as const)('%s permission renders an expandable section while pending and after settlement',async (_,requester)=>{
+ const {b,worker_id,dispatch_id}=await setup()
+ const worker=b.store.worker(worker_id)!,dispatch=b.store.dispatch(dispatch_id)!
+ const command='printf "'+'x'.repeat(620)+'"'
+ const path='/tmp/very-long-'+'p'.repeat(240)+'/file.ts'
+ const request={
+  method:'session/request_permission',
+  params:{
+   toolCall:{title:command,locations:[{path}],rawInput:{command}},
+   options:[{optionId:'allow',name:'Allow',kind:'allow_once'},{optionId:'deny',name:'Deny',kind:'reject_once'}]
+  }
+ }
+ const pending=b.permission(worker,dispatch,request,undefined,requester)
+ const [question]=b.store.pendingQuestionsForWorker(worker.id)
+ const [heading,detail]=question.question.split('\n')
+ const prompt=requester?`${requester} asks for approval: `:'Permission requested: '
+ expect(heading).toStartWith(prompt)
+ expect(heading).not.toContain(command)
+ expect(detail).toBe(command)
+ const [wake]=b.store.pendingWakesForQuestion(worker.id,question.id)
+ expect(wake.text).toContain(question.question)
+ const section=()=>{
+  const blocks=workerChatBlocks(b.workerView(worker.id)!)
+  expect(blocks.some(node=>node.p?.role==='omp.ask.card')).toBe(false)
+  return blocks.find(node=>node.k==='section')
+ }
+ const pendingSection=section()
+ expect(pendingSection).toMatchObject({p:{head:heading,collapsible:true,collapsed:true},c:[{k:'code',p:{text:command}}]})
+ expect(JSON.stringify(pendingSection)).not.toContain('"k":"md"')
+ expect(b.replyToWorker(question.id,'allow')).toEqual({ok:true})
+ expect(await pending).toEqual({outcome:{outcome:'selected',optionId:'allow'}})
+ expect(b.workerView(worker.id)!.questions).toHaveLength(0)
+ const settledSection=section()
+ expect(settledSection).toMatchObject({id:pendingSection!.id,p:{head:heading,collapsible:true,collapsed:true},c:[{k:'code',p:{text:command}}]})
+})
+
 test('restart stops abandoned dispatches and drops unanswerable questions without losing saved work',async()=>{
  const {b,dataDir,worker_id,dispatch_id}=await setup()
  b.output(worker_id,dispatch_id,'message','saved before restart')

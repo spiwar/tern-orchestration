@@ -15,7 +15,7 @@ import {planPermission,type PlanDecision} from './plan-review'
 import {validateImages} from './worker-images'
 import {captureWorkerThumbnail,workerImagePath} from './worker-thumbnail'
 import {generateWorkerName,sanitizeWorkerName} from './worker-name'
-import {formatWorkerToolRow} from './tool-display'
+import {formatWorkerToolRow,shellIntent,unwrapShellCommand} from './tool-display'
 import type {AgentCatalogEntry,CatalogModel,Compaction,CoordinatorBinding,DelegateInput,DispatchRecord,FollowUpMode,HandoffInput,HandoffTurn,NormalizedPermissionMode,PeerSession,PendingSteer,PermissionMode,QuestionRecord,ReportDoneInput,ToolEvent,ToolUpdate,TranscriptEntry,TrayWorkerSnapshot,WakeRecord,WorkerImage,WorkerOutcome,WorkerPin,WorkerRecord,WorkerView} from './types'
 import {normalizePermissionMode,now,rid} from './types'
 import {fileURLToPath} from 'node:url'
@@ -2252,11 +2252,29 @@ export class Broker implements RuntimeHooks{
   if(plan&&this.store.activeDispatchFor(worker.id)?.id!==dispatch.id)return permissionResult()
   const tool=request.params?.toolCall
   const input=tool?.rawInput
-  const command=commandInput(input)
+  const rawCommand=commandInput(input)
+  const command=typeof rawCommand==='string'?rawCommand:Array.isArray(rawCommand)&&rawCommand.length?JSON.stringify(rawCommand):undefined
   const paths=tool?.locations?.map((location:{path?:string})=>location.path).filter(Boolean).join(', ')
-  const detail=paths||(Array.isArray(command)?command.join(' '):command)||input?.file_path||input?.path
-  const description=String(tool?.title||'Tool action').replace(/\s+/g,' ').trim().slice(0,180)
-  const context=detail?' ('+String(detail).replace(/\s+/g,' ').trim().slice(0,240)+')':''
+  const fallback=[paths,typeof input?.file_path==='string'?input.file_path:undefined,typeof input?.path==='string'?input.path:undefined]
+   .find(value=>typeof value==='string'&&value.trim())
+  const detail=command?.trim()?command:fallback
+  const commandKey=command?.replace(/\s+/g,' ').trim()??''
+  const shellCommand=typeof rawCommand==='string'?rawCommand:Array.isArray(rawCommand)&&rawCommand.every(value=>typeof value==='string')?rawCommand.join(' '):undefined
+  const normalize=(value:string|undefined)=>value?.replace(/\s+/g,' ').trim()??''
+  const commandKeys=[commandKey,normalize(command?unwrapShellCommand(command):undefined),normalize(shellCommand)].filter(Boolean)
+  const summary=[tool?.description,tool?.summary,tool?.toolSummary,input?.toolSummary,input?.description,input?.summary,
+   request.params?.description,request.params?.summary,request.params?.toolSummary]
+   .map(value=>typeof value==='string'?value.replace(/\s+/g,' ').trim():'')
+   .find(value=>value&&!commandKeys.some(key=>value===key||value.includes(key)))
+  const title=[tool?.title,request.params?.title]
+   .map(value=>typeof value==='string'?value.replace(/\s+/g,' ').trim():'').find(Boolean)
+  const generic=/^(?:tool action|tool|bash|shell|terminal|run|run command|execute|exec|command|powershell)$/i
+  const titleVariants=title?[title,normalize(unwrapShellCommand(title))]:[]
+  const resemblesCommand=titleVariants.some(value=>commandKeys.some(key=>value===key||value.includes(key)||key.includes(value)))
+  const usableTitle=title&&!resemblesCommand?title:undefined
+  const needsShell=!summary&&(!usableTitle||generic.test(usableTitle))
+  const shell=needsShell&&shellCommand?shellIntent(shellCommand)?.trim():undefined
+  const description=summary??(usableTitle&&!generic.test(usableTitle)?usableTitle:undefined)??shell??usableTitle??(command?'Run command':'Tool action')
   const options=permissionOptions(request)
   const choices=options.map(({id,name,kind})=>name?name+' ['+id+']':kind&&kind!==id?kind+' ['+id+']':id)
   const optionFor=(answer:string)=>{
@@ -2266,7 +2284,8 @@ export class Broker implements RuntimeHooks{
   }
   const deny=(answer:string)=>/^(?:(deny|cancel|reject)$|error:)/i.test(answer.trim())
   const prompt=requester?`${requester} asks for approval: `:'Permission requested: '
-  const answer=await this.askCoordinator(worker.id,dispatch.id,prompt+description+context,[...choices,'deny'],
+  const question=prompt+description+(detail?'\n'+detail:'')
+  const answer=await this.askCoordinator(worker.id,dispatch.id,question,[...choices,'deny'],
    'permission',signal,answer=>deny(answer)||optionFor(answer)!==undefined,undefined,onAnswer,plan)
   if(plan&&answer===plan.revise)return permissionResult(plan.revise)
   const option=optionFor(answer)
@@ -2278,9 +2297,10 @@ export class Broker implements RuntimeHooks{
   if('error'in rr)return Promise.resolve(`error: ${rr.error}`)
   const worker=this.store.worker(workerId)!
   const choices=options?.length?' Options: '+options.join(', ')+'.':''
+  const wakeQuestion=kind==='permission'?question:question.slice(0,500)
   const {q,wake}=this.store.db.transaction(()=>{
    const q=this.store.question({workerId,dispatchId:rr.dispatch.id,question,options,kind,fields})
-   return{q,wake:this.recordWake(worker.pane,'wake_coordinator',`Worker ${workerId} asks: ${question.slice(0,500)}${choices}${questionSuffix(q.id)}`,workerId,{questionId:q.id,dispatchId:q.dispatchId})}
+   return{q,wake:this.recordWake(worker.pane,'wake_coordinator',`Worker ${workerId} asks: ${wakeQuestion}${choices}${questionSuffix(q.id)}`,workerId,{questionId:q.id,dispatchId:q.dispatchId})}
   }).immediate()
   const {promise,resolve}=Promise.withResolvers<string>()
   this.questions.set(q.id,{resolve:answer=>{onAnswer?.();resolve(answer)},accept,plan})

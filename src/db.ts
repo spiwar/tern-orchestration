@@ -563,7 +563,6 @@ INSERT OR IGNORE INTO coordinators(id,provider)
   const previous=row?this.rowTool(row):undefined
   const old=previous?.event
   const {output,details,diffs,fileCounts}=toolDetails(e,old,previous?.fileCounts)
-  const stored=JSON.stringify({...details,fileCounts})
   if(old){
    const label=e.label.trim()
    const generic=/^(?:exec_command|shell_command|shell|bash|tool|run_command|mcp)$/i
@@ -574,7 +573,13 @@ INSERT OR IGNORE INTO coordinators(id,provider)
     e.locations?.some(l=>l.path===target)||e.diffs?.some(d=>d.path===target)||
     flattened&&(target===flattened||flattened.startsWith(target))
    )
-   const kind=old.kind==='mcp'&&e.kind==='execute'?old.kind:e.kind??old.kind
+   if(keepCommand)details.commandTruncated=old.commandTruncated
+   const incomingKind=typeof e.kind==='string'?e.kind.trim():''
+   const genericKind=!incomingKind||/^(?:other|unknown|tool|generic)$/i.test(incomingKind)
+   const kind=old.kind==='mcp'&&incomingKind==='execute'?old.kind
+    :old.kind&&(genericKind||incomingKind==='execute'&&old.kind==='read')?old.kind
+    :incomingKind||old.kind
+   const stored=JSON.stringify({...details,fileCounts})
    const event:ToolEvent={...old,label:keepLabel?old.label:label,target:keepCommand?old.target:target||old.target,
     state:old.state!=='run'&&e.state==='run'?old.state:e.state??old.state,t1:old.t1??e.t1,files:e.files?[...new Set([...(old.files??[]),...e.files])]:old.files,output,...details,
     kind,diffs,cwd:e.cwd??old.cwd,exitCode:e.exitCode??old.exitCode}
@@ -582,6 +587,7 @@ INSERT OR IGNORE INTO coordinators(id,provider)
     [event.label,event.state,event.t1??null,event.target??null,JSON.stringify(event.files??[]),event.output??null,event.kind??null,event.diffs?JSON.stringify(event.diffs):null,event.cwd??null,event.exitCode??null,stored,event.id!])
    return{inserted:false,event}
   }
+  const stored=JSON.stringify({...details,fileCounts})
   const state=e.state??'run'
   const insert=this.db.run('INSERT INTO tool_events(toolCallId,workerId,dispatchId,label,state,t0,t1,target,files,output,kind,diffs,cwd,exitCode,details) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
    [e.toolCallId??null,e.workerId,e.dispatchId,e.label,state,e.t0,e.t1??null,e.target??null,JSON.stringify(e.files??[]),output??null,e.kind??null,diffs?JSON.stringify(diffs):null,e.cwd??null,e.exitCode??null,stored])
@@ -618,7 +624,7 @@ INSERT OR IGNORE INTO coordinators(id,provider)
  }
  trayEvents(workerId:string){
   return this.db.query(`SELECT id,workerId,dispatchId,toolCallId,label,state,t0,t1,target,files,kind,cwd,exitCode,
-   '{"changes":'||json_extract(details,'$.changes')||'}' AS details
+   json_remove(details,'$.fileCounts','$.rawOutput','$.content','$.locations') AS details
    FROM tool_events WHERE workerId=? ORDER BY id DESC LIMIT 8`).all(workerId).reverse().map(row=>this.rowTool(row).event)
  }
  tools(workerId:string,limit=20){return this.db.query('SELECT * FROM tool_events WHERE workerId=? ORDER BY id DESC LIMIT ?').all(workerId,limit).map(r=>{

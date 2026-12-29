@@ -1,12 +1,21 @@
-import type {DispatchRecord,ToolEvent,TranscriptEntry} from './types'
+import type {DispatchRecord,ToolDetails,ToolEvent,TranscriptEntry} from './types'
 import {workerToolProps} from './tool-display'
+import {shellIntent} from './shell-intent'
 import {workerDiff} from './worker-diff'
 import {boundedOutput} from './worker-output'
 import type {WorkerReadPreviews} from './worker-read-previews'
+import {workerReview} from './worker-review'
 
 type Node={id:string;k:string;p?:Record<string,any>;c?:Node[]}
 type Item={time:number;key:string;tool?:ToolEvent;entry?:TranscriptEntry}
 const fold={collapsible:true,collapsed:true}
+function permissionSystemEntry(value:string){
+ const newline=value.indexOf('\n')
+ if(newline<0)return
+ const head=value.slice(0,newline)
+ if(!/^(?:Permission requested|[^\n]+ asks for approval): /.test(head))return
+ return {head,detail:value.slice(newline+1)}
+}
 const text=(id:string,value:string,role?:string):Node=>({id,k:'text',p:{text:value,...(role?{role}:{})}})
 const md=(id:string,value:string,cwd?:string,stream=false):Node=>({id,k:'md',p:{text:value,...(cwd?{cwd}:{}),...(stream?{stream}:{})}})
 const shell=(tool:ToolEvent)=>tool.kind==='execute'||tool.kind==='command'||tool.exitCode!=null
@@ -14,6 +23,106 @@ const shell=(tool:ToolEvent)=>tool.kind==='execute'||tool.kind==='command'||tool
 const read=(tool:ToolEvent)=>!shell(tool)&&(tool.kind==='read'
  ||/^(?:read(?:_file|\s+file)?|view[_\s-]?image)(?:\s|$)/i.test(tool.label))
 const pathOf=(tool:ToolEvent)=>tool.locations?.[0]?.path??tool.files?.[0]??tool.target
+function fileNames(paths:string[]){
+ const seen=new Set<string>()
+ const files:string[][]=[]
+ for(const path of paths){
+  if(!path||seen.has(path))continue
+  seen.add(path)
+  const parts=path.split(/[\\/]+/).filter(Boolean)
+  files.push(parts.length?parts:[path])
+ }
+ if(!files.length)return ''
+ const depth=files.map(()=>1)
+ const label=(index:number)=>files[index].slice(files[index].length-depth[index]).join('/')
+ for(;;){
+  const grow=files.map(()=>false)
+  for(let i=0;i<files.length;i++)for(let j=i+1;j<files.length;j++){
+   if(label(i)===label(j)){grow[i]=true;grow[j]=true}
+  }
+  let grew=false
+  for(let i=0;i<files.length;i++){
+   if(grow[i]&&depth[i]<files[i].length){depth[i]++;grew=true}
+  }
+  if(!grew)break
+ }
+ const names:string[]=[]
+ for(let i=0;i<files.length;i++){
+  const name=label(i)
+  if(!names.includes(name))names.push(name)
+ }
+ return names.length>4?[...names.slice(0,3),`${names.length-3} more files`].join(', '):names.join(', ')
+}
+function shellLanguage(command:string,props?:Node['p']){
+ return /(?:^|[\\/"'\s])(?:pwsh|powershell)(?:\.exe)?(?:["'\s]|$)/i.test(command)||/^powershell$/i.test(String(props?.title??''))?'powershell':'bash'
+}
+const reviewVerdicts:Record<string,readonly [string,string]>={
+ approved:['approved','success'],
+ denied:['denied','error'],
+ aborted:['aborted','warning'],
+ timedout:['timed out','warning'],
+}
+function reviewVerdict(review:NonNullable<ToolDetails['review']>){
+ const key=(review.status??'').toLowerCase().replace(/[\s_-]+/g,'')
+ return Object.hasOwn(reviewVerdicts,key)?reviewVerdicts[key]:undefined
+}
+function reviewRisk(review:NonNullable<ToolDetails['review']>){
+ const risk=(review.risk??'').trim().toLowerCase()
+ if(risk==='low')return {text:'low risk'}
+ if(risk==='medium')return {text:'medium risk',tone:'warning'}
+ if(risk==='high'||risk==='critical')return {text:risk+' risk',tone:'error'}
+ return undefined
+}
+function reviewCommand(event:ToolEvent,review:NonNullable<ToolDetails['review']>){
+ const input=(event as ToolEvent&{rawInput?:unknown}).rawInput
+ const action=object(input)&&object(input.action)?input.action:undefined
+ const command=action?typeof action.command==='string'?action.command.trim():Array.isArray(action.command)?action.command.filter((part):part is string=>typeof part==='string'&&!!part.trim()).join(' ').trim():'': ''
+ if(command)return command
+ if(event.target&&review.action&&event.target.trim()===review.action)return review.action
+ return undefined
+}
+function reviewActionLabel(review:NonNullable<ToolDetails['review']>,command:string|undefined){
+ const raw=(command??review.action)?.trim()
+ if(!raw)return
+ const script=raw.replace(/^\s*exec(?:\s+|$)/,'').trim()
+ const intent=shellIntent(script)
+ if(intent)return intent
+ const scriptLike=/[\r\n;]|\$[A-Za-z_({]|&&|\|\||^\s*(?:exec|set|if|for|while)\b/i
+ const action=review.action?.trim()
+ if(action&&action.length<=80&&!scriptLike.test(action))return action
+ const line=raw.split(/\r?\n/).find(line=>line.trim())?.trim()??raw
+ return line.length<=80&&!scriptLike.test(line)?line:'Command'
+}
+function reviewBody(key:string,event:ToolEvent,review:NonNullable<ToolDetails['review']>,command:string|undefined,json:boolean,props?:Node['p'],cwd?:string){
+ const body:Node[]=[]
+ if(review.rationale)body.push({id:key+'.review.rationale',k:'section',p:{role:'omp.tool.review.rationale',head:'Rationale',...fold},c:[md(key+'.review.rationale.md',review.rationale,cwd)]})
+ if(review.authorization)body.push({id:key+'.review.authorization',k:'section',p:{role:'omp.tool.review.authorization',head:'Authorization',...fold},c:[text(key+'.review.authorization.text',review.authorization)]})
+ if(review.action||command)body.push({id:key+'.review.action',k:'section',p:{role:'omp.tool.review.action',head:'Action',...fold},c:[
+  ...(command
+   ?[{id:key+'.review.action.code',k:'code',p:{text:command,lang:shellLanguage(command),wrap:true}}]
+   :review.action?[text(key+'.review.action.text',review.action)]:[]),
+  ...(command&&review.action&&review.action!==command?[text(key+'.review.action.detail',review.action)]:[]),
+ ]})
+ const fallback=toolBody(key,event,json,props)
+ const output=typeof event.output==='string'&&event.output?event.output:undefined
+ const shown=output&&fallback.some(node=>node.k==='ansi'||node.p?.text===output)
+ const seen=new Set<string>()
+ if(command)seen.add(command)
+ if(review.action)seen.add(review.action)
+ const raw:Node[]=[]
+ const add=(node:Node)=>{
+  if((node.k==='code'||node.k==='ansi')&&typeof node.p?.text==='string'){
+   if(seen.has(node.p.text))return
+   seen.add(node.p.text)
+  }
+  raw.push(node)
+ }
+ if(output&&shown)for(const node of fallback)add(node)
+ else if(output)add({id:key+'.review.output',k:'code',p:{text:output}})
+ else for(const node of fallback)add(node)
+ if(raw.length)body.push({id:key+'.review.raw',k:'section',p:{head:'Raw output',...fold},c:raw})
+ return body
+}
 const lineNumber=(n:unknown)=>typeof n==='number'&&Number.isSafeInteger(n)&&n>0?n:undefined
 const string=(x:unknown)=>typeof x==='string'?x:undefined
 const object=(value:unknown):value is Record<string,unknown>=>!!value&&typeof value==='object'
@@ -166,6 +275,7 @@ function toolNode(key:string,e:ToolEvent,surface:'acp'|'omp',json:boolean,previe
  const diffs:Node[]=[]
  const counts={added:0,removed:0}
  const badges:{text:string;tone?:string}[]=[]
+ const review=workerReview(e)
  for(const [i,diff] of (e.diffs??[]).entries()){
   const p=workerDiff(diff)
   counts.added+=p.added
@@ -178,21 +288,55 @@ function toolNode(key:string,e:ToolEvent,surface:'acp'|'omp',json:boolean,previe
   if(p.truncated||p.approximate)badges.push({text:p.truncated?'Partial diff':'Approximate diff',tone:'warning'})
  }
  if(e.truncated)badges.push({text:'Truncated · '+e.totalChars+' chars',tone:'warning'})
+ if(e.commandTruncated)badges.push({text:'Command truncated',tone:'warning'})
  const status={run:'running',ok:'done',err:'error',cancelled:'cancelled'}[e.state]
  const props=workerToolProps(e,counts)
- const body=toolBody(key,e,json,props)
+ let body:Node[]
+ if(review){
+  props.role='omp.tool.review'
+  props.name='review'
+  props.title='Review'
+  const command=reviewCommand(e,review)
+  const verdict=e.state==='run'?undefined:reviewVerdict(review),risk=reviewRisk(review)
+  const actionLabel=reviewActionLabel(review,command)
+  if(actionLabel){
+   props.target=actionLabel
+   props.targetKind=command?'command':'text'
+  }else{
+   delete props.target
+   delete props.targetKind
+  }
+  if(command){props.command=command;props.lang=shellLanguage(command,props)}
+  else delete props.command
+  props.intent=['Review',...(verdict?[verdict[0]]:[]),...(risk?[risk.text]:[]),...(actionLabel?[actionLabel]:[])].join(' · ')
+  if(verdict)badges.push({text:verdict[0],tone:verdict[1]})
+  if(risk)badges.push(risk)
+  body=reviewBody(key,e,review,command,json,props,cwd)
+ }else{
+  body=toolBody(key,e,json,props)
+  if(props.name!=='mcp'&&(props.targetKind==='command'||e.kind==='execute'||shell(e))){
+   const command=typeof props.command==='string'&&props.command?props.command:undefined
+   if(command){
+    body=[{id:key+'.command',k:'code',p:{text:command,lang:shellLanguage(command,props),role:'omp.tool.bash.command',wrap:true,preview:{lines:6},...(e.commandTruncated?{truncated:true}:{})}},...body]
+   }
+   body=body.map(node=>node.k==='ansi'?{...node,p:{...node.p,role:'omp.tool.bash.output'}}:node)
+  }
+ }
+ if(e.commandTruncated)props.commandTruncated=true
  const preview=previews&&e.state==='ok'&&read(e)?previews.render(key,[{tool:e,fallback:body}],cwd):undefined
+ const verdict=review&&e.state!=='run'?reviewVerdict(review):undefined
  return {id:key,k:'tool',p:{
   ...props,exit:e.exitCode,status,...fold,
-  ...(badges.length?{badges}:{}),...(e.state==='cancelled'?{tone:'warning'}:{}),
+  ...(badges.length?{badges}:{}),...(e.state==='cancelled'||verdict&&verdict[1]!=='success'?{tone:verdict&&verdict[1]!=='success'?verdict[1]:'warning'}:{}),
   ...(e.state==='run'?{age:Math.max(0,Date.now()-e.t0),preview:'children'}:{took:Math.max(0,(e.t1??e.t0)-e.t0)}),
  },c:[...(preview??body),...diffs]}
 }
 
 function readGroup(items:Item[],json:boolean,previews?:WorkerReadPreviews,cwd?:string):Node{
  const key=items[0].key
+ const paths=items.map(({tool})=>pathOf(tool!)??(tool!.thumbnail?resourceCaption(tool!,payload(tool!)):undefined)??tool!.label)
  const rows=items.map(({tool},index)=>{
-  const e=tool!,path=pathOf(e)??(e.thumbnail?resourceCaption(e,payload(e)):undefined)??e.label
+  const e=tool!,path=paths[index]
   const row=key+'.file.'+(e.id??index)
   const body=toolBody(row,e,json)
   const content=e.thumbnail&&body.length===1&&body[0].k==='text'&&body[0].p?.role==='omp.tool.file'?[]:body
@@ -200,7 +344,7 @@ function readGroup(items:Item[],json:boolean,previews?:WorkerReadPreviews,cwd?:s
  })
  const body=previews?previews.render(key,items.map(({tool},index)=>({tool:tool!,fallback:[rows[index]]})),cwd)??rows:rows
  const end=Math.max(...items.map(({tool})=>tool!.t1??tool!.t0))
- return {id:key,k:'tool',p:{role:'omp.tool.read',name:'read',title:'Read',target:rows.length+' files',
+ return {id:key,k:'tool',p:{role:'omp.tool.read',name:'read',title:'Read',target:fileNames(paths),
   frame:'inline',status:'done',took:Math.max(0,end-items[0].time),...fold},c:body}
 }
 
@@ -265,7 +409,14 @@ export function workerTimeline(root:string,d:DispatchRecord,tools:ToolEvent[],en
   }else if(entry?.kind==='message'||entry?.kind==='thought'){
    const end=items[i+1]?.time??d.finishedAt
    nodes.push(assistant(key,entry,end,d.status==='running'&&!d.reported&&end==null,cwd))
-  }else if(entry&&entry.kind!=='report')nodes.push(entry.kind==='system'?text(key,entry.text):md(key,entry.text,cwd))
+  }else if(entry&&entry.kind!=='report'){
+   if(entry.kind==='system'){
+    const permission=permissionSystemEntry(entry.text)
+    if(permission)nodes.push({id:key,k:'section',p:{head:permission.head,...fold},
+     c:[{id:key+'.detail',k:'code',p:{text:permission.detail}}]})
+    else nodes.push(text(key,entry.text))
+   }else nodes.push(md(key,entry.text,cwd))
+  }
  }
  return nodes
 }

@@ -55,6 +55,7 @@ export type PlanRequest={questionId:string;dispatchId:string;document:string}
 export interface WorkerRecord{supportsImages?:boolean;id:string;name:string;windowKey:string;pane:string;task:string;agent:string;model?:string;effort?:string;mode:PermissionMode;status:WorkerStatus;dismissed:boolean;createdAt:number;updatedAt:number;startedAt?:number;settledAt?:number;interruptedAt?:number;summary?:string;output?:string;error?:string;reportPath?:string;filesModified:string[];toolCount:number;tokens?:number;contextPct?:number;currentDoing?:string;acpSessionId?:string;executedModel?:string;executedEffort?:string;worktreePath?:string;worktreeBranch?:string;cwd:string;plan?:PlanStep[];currentMode?:string;sessionTitle?:string;coordinatorId?:string}
 export type DispatchUsage={tokens?:number;inputTokens?:number;outputTokens?:number;cost?:number;currency?:string}
 export interface DispatchRecord{images?:WorkerImage[];id:string;workerId:string;task:string;status:'running'|'done'|'failed'|'stopped';createdAt:number;finishedAt?:number;followUpOf?:string;clientRequestId?:string;reported:boolean;usage?:DispatchUsage}
+export type ToolReview={action?:string;status?:string;risk?:string;authorization?:string;rationale?:string}
 export type ToolDetails={
  changes?:{added:number;removed:number}
  truncated?:boolean
@@ -63,6 +64,9 @@ export type ToolDetails={
  content?:unknown
  locations?:{path:string;line?:number;endLine?:number}[]
  startLine?:number
+ intent?:string
+ commandTruncated?:boolean
+ review?:ToolReview
 }
 export interface ToolEvent extends ToolDetails{id?:number;toolCallId?:string;workerId:string;dispatchId:string;label:string;state:'run'|'ok'|'err'|'cancelled';t0:number;t1?:number;target?:string;files?:string[];output?:string;kind?:string;diffs?:ToolDiff[];cwd?:string;exitCode?:number;thumbnail?:WorkerThumbnail}
 export type ToolUpdate=Omit<ToolEvent,'id'|'state'|'thumbnail'>&{state?:ToolEvent['state'];outputMode?:'snapshot'|'delta'}

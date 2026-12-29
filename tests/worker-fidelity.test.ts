@@ -12,6 +12,7 @@ import {workerDiff} from '../src/worker-diff'
 import {providerUsage} from '../src/worker-output'
 import {loadReadImagePreview,type LoadedReadImage} from '../src/read-image-preview'
 import {WorkerReadPreviews} from '../src/worker-read-previews'
+import {workerReview} from '../src/worker-review'
 
 let broker:Broker|undefined
 afterEach(async()=>{await broker?.stop();broker=undefined})
@@ -418,6 +419,29 @@ test('non-compaction system entries render as plain text so PowerShell variables
  expect(nodes.find(n=>n.p?.role==='omp.compaction')?.c?.[0]).toMatchObject({k:'md',p:{text:expect.stringContaining('kept **summary**')}})
 })
 
+test('multiline permission system entries render expandable plain sections with exact evidence',()=>{
+ const {view,entry}=setup()
+ const detail=`$w='src/app'; $e='C:\\Tools\\enhancer'\n("C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command '$w="src/app"')`
+ const heading='Permission requested: Run command'
+ const requester='Subagent Reviewer asks for approval: Write file'
+ const legacy='Permission requested: legacy one-line PowerShell $w'
+ const unrelated=`Worker note\n${detail}`
+ const transcript=[
+  entry('system',10,`${heading}\n${detail}`),
+  entry('system',20,`${requester}\n${detail}`),
+  entry('system',30,legacy),
+  entry('system',40,unrelated),
+ ]
+ const nodes=workerChatBlocks({...view(),transcript})
+ const sections=nodes.filter(n=>n.k==='section')
+ expect(sections).toHaveLength(2)
+ expect(sections[0]).toMatchObject({p:{head:heading,collapsible:true,collapsed:true},c:[{k:'code',p:{text:detail}}]})
+ expect(sections[1]).toMatchObject({p:{head:requester,collapsible:true,collapsed:true},c:[{k:'code',p:{text:detail}}]})
+ expect(flatten(sections).some(n=>n.k==='md')).toBe(false)
+ expect(flatten(nodes).find(n=>n.p?.text===legacy)).toMatchObject({k:'text',p:{text:legacy}})
+ expect(flatten(nodes).find(n=>n.p?.text===unrelated)).toMatchObject({k:'text',p:{text:unrelated}})
+})
+
 test('without previews read images keep their original code body and grouping',()=>{
  const {view,tool}=setup()
  const single=workerChatBlocks({...view(),tools:[tool(1,'view_image',{target:'shot.png'})]}).find(n=>n.k==='tool')!
@@ -617,9 +641,9 @@ test('shell, failed and running image reads never preview or group as successful
   })
   const render=(tools:ToolEvent[])=>{previews.begin(worker.id);return workerChatBlocks({...view(),tools},false,'acp',true,undefined,previews)}
   const shell=render([tool(1,'view_image',{kind:'execute',exitCode:0,target:'shots/preview.png',output:'noise'})])
-  expect(shell.find(n=>n.k==='tool')?.p?.status).toBe('done')
-  expect(flatten(shell).some(n=>n.k==='image')).toBe(false)
-  expect(shell.find(n=>n.k==='tool')?.c?.[0]).toMatchObject({k:'ansi'})
+ expect(shell.find(n=>n.k==='tool')?.p?.status).toBe('done')
+ expect(flatten(shell).some(n=>n.k==='image')).toBe(false)
+ expect(shell.find(n=>n.k==='tool')?.c?.map(n=>n.k)).toEqual(['code','ansi'])
   const broken=render([
    tool(2,'view_image',{state:'err',target:'shots/preview.png'}),
    tool(3,'view_image',{state:'run',target:'shots/preview.png'}),
@@ -854,4 +878,123 @@ test.each(['acp','omp'] as const)('%s keeps thumbnail-free reads on the lazy Sho
  }finally{
   rmSync(dir,{recursive:true,force:true})
  }
+})
+
+test('workerReview only reads guardian reviews and preserves explicit and legacy fields without proximity state',()=>{
+ const base={workerId:'w',dispatchId:'d',label:'Guardian Review',state:'ok' as const,t0:1,t1:2}
+ const lines='Status: Approved\nAction: agent curl x\nRisk: low\nAuthorization: user approved\nRationale: ok'
+ const legacy={...base,toolCallId:'guardian_assessment:rev_01',kind:'think',
+  rawOutput:{reviewId:'rev_01',review:{status:'approved',riskLevel:'low',rationale:'ok'}},
+  content:[{type:'content',content:{type:'text',text:lines}}],output:lines}
+ expect(workerReview(legacy)).toEqual({action:'agent curl x',status:'approved',risk:'low',authorization:'user approved',rationale:'ok'})
+ expect(workerReview({...base,label:'Guardian Review',output:lines})).toEqual({action:'agent curl x',status:'approved',risk:'low',authorization:'user approved',rationale:'ok'})
+ expect(workerReview({...base,toolCallId:'guardian_assessment:rev_02',rawInput:{action:{type:'command',command:['curl','x']}},output:lines} as ToolEvent)).toEqual({action:'curl x',status:'approved',risk:'low',authorization:'user approved',rationale:'ok'})
+ expect(workerReview({...base,label:'Read',output:lines})).toBeUndefined()
+ expect(workerReview({...base,label:'Guardian Review',output:'prefix Status: Approved\nnote'})).toBeUndefined()
+ expect(workerReview({...base,toolCallId:'guardian_assessment:rev_03',rawOutput:{review:{status:'approved'}}})).toEqual({status:'approved'})
+ expect(workerReview({...base,toolCallId:'guardian_assessment:rev_04',output:'unstructured'})).toBeUndefined()
+ expect(workerReview({...base,label:'Tool',review:{status:' denied ',risk:'high',rationale:'',authorization:'user'}})).toEqual({status:'denied',risk:'high',authorization:'user'})
+})
+
+test('guardian reviews render native badges, expandable details, exact command actions and fallback output',()=>{
+ const {view,tool}=setup()
+ const text='Status: Approved\nAction: agent curl x\nRisk: low\nAuthorization: user approved\nRationale: ok'
+ const approved=tool(1,'Guardian Review',{toolCallId:'guardian_assessment:rev_01',kind:'think',
+  rawOutput:{reviewId:'rev_01',review:{status:'approved',riskLevel:'low',rationale:'ok'}},
+  content:[{type:'content',content:{type:'text',text}}],output:text})
+ const nodes=workerChatBlocks({...view(),tools:[approved]})
+ const node=nodes.find(n=>n.k==='tool')!
+ expect(node.p).toMatchObject({role:'omp.tool.review',title:'Review',target:'agent curl x',targetKind:'text',badges:[
+  {text:'approved',tone:'success'},{text:'low risk'},
+ ]})
+ const sections=flatten(node.c??[]).filter(n=>n.k==='section'&&String(n.p?.role??'').startsWith('omp.tool.review.'))
+ expect(sections.map(n=>n.p?.head)).toEqual(['Rationale','Authorization','Action'])
+ expect(sections.every(n=>n.p?.collapsible&&n.p?.collapsed)).toBe(true)
+ expect(flatten(node.c??[]).some(n=>n.k==='md'&&n.p?.text==='ok')).toBe(true)
+ expect(flatten(node.c??[]).some(n=>n.p?.text==='user approved')).toBe(true)
+ expect(flatten(node.c??[]).some(n=>n.k==='code'&&n.p?.text===text)).toBe(true)
+
+ const commandEvent={...tool(2,'Guardian Review',{toolCallId:'guardian_assessment:rev_02',kind:'think',state:'err',
+  rawOutput:{review:{status:'denied',riskLevel:'high',rationale:'blocked'}},
+  output:'Status: Denied\nAction: agent curl x\nRisk: high\nRationale: blocked'}),rawInput:{action:{type:'command',command:'curl  x'}}} as unknown as ToolEvent
+ const [commandNode]=workerChatBlocks({...view(),tools:[commandEvent]}).filter(n=>n.k==='tool')
+ expect(commandNode.p).toMatchObject({role:'omp.tool.review',title:'Review',target:'curl  x',targetKind:'command',command:'curl  x',lang:'bash',tone:'error',badges:[
+  {text:'denied',tone:'error'},{text:'high risk',tone:'error'},
+ ]})
+
+ const running=tool(3,'Guardian Review',{toolCallId:'guardian_assessment:rev_03',kind:'think',state:'run',t1:undefined,
+  rawOutput:{review:{status:'approved',riskLevel:'low'}},output:'Status: Approved\nRisk: low'})
+ const [runningNode]=workerChatBlocks({...view(),tools:[running]}).filter(n=>n.k==='tool')
+ expect(runningNode.p?.badges).toEqual([{text:'low risk'}])
+
+ const unknown=tool(4,'Guardian Review',{toolCallId:'guardian_assessment:rev_04',kind:'think',
+  rawOutput:{review:{status:'pending',riskLevel:'extreme'}},output:'Status: Pending\nRisk: extreme'})
+ const [unknownNode]=workerChatBlocks({...view(),tools:[unknown]}).filter(n=>n.k==='tool')
+ expect(unknownNode.p?.badges).toBeUndefined()
+
+ const plain=tool(5,'Guardian Review',{toolCallId:'guardian_assessment:rev_05',kind:'think',output:'unstructured note'})
+ const [plainNode]=workerChatBlocks({...view(),tools:[plain]}).filter(n=>n.k==='tool')
+ expect(plainNode.p?.role).toBeUndefined()
+ expect(plainNode.p?.title).toBe('Guardian Review')
+ expect(flatten(plainNode.c??[]).some(n=>n.k==='code'&&n.p?.text==='unstructured note')).toBe(true)
+
+ const read=tool(6,'Read',{target:'notes.txt',output:text,content:[{type:'content',content:{type:'text',text}}]})
+ const [readNode]=workerChatBlocks({...view(),tools:[read]}).filter(n=>n.k==='tool')
+ expect(readNode.p?.role).toBeUndefined()
+ expect(readNode.p?.badges).toBeUndefined()
+ expect(flatten(readNode.c??[]).some(n=>n.k==='code'&&n.p?.text===text)).toBe(true)
+})
+
+test('read groups use shortest distinguishing names, dedup head names, cap at three and keep rows',()=>{
+ const {view,tool}=setup()
+ const group=(tools:ToolEvent[])=>workerChatBlocks({...view(),tools}).find(n=>n.p?.role==='omp.tool.read')!
+ const distinguish=group([
+  tool(1,'Read',{target:'src/index.ts'}),
+  tool(2,'Read',{target:'test/index.ts'}),
+  tool(3,'Read',{target:'src/other.ts'}),
+ ])
+ expect(distinguish.p?.target).toBe('src/index.ts, test/index.ts, other.ts')
+ expect(distinguish.c?.map(n=>n.p?.head)).toEqual(['src/index.ts','test/index.ts','src/other.ts'])
+
+ const duplicate=group([
+  tool(1,'Read',{target:'src/a.ts'}),
+  tool(2,'Read',{target:'src/a.ts'}),
+  tool(3,'Read',{target:'src/b.ts'}),
+ ])
+ expect(duplicate.p?.target).toBe('a.ts, b.ts')
+ expect(duplicate.c?.filter(n=>n.k==='section'&&n.p?.role==='omp.tool.file')).toHaveLength(3)
+
+ const many=group(['a.ts','b.ts','c.ts','d.ts','e.ts'].map((target,i)=>tool(i+1,'Read',{target:'src/'+target})))
+ expect(many.p?.target).toBe('a.ts, b.ts, c.ts, 2 more files')
+ expect(many.c?.filter(n=>n.k==='section'&&n.p?.role==='omp.tool.file')).toHaveLength(5)
+})
+
+test('shell bodies expand the exact captured command with syntax, ANSI output, timing, exit and truncation',()=>{
+ const {view,tool}=setup()
+ const output='\x1b[31mfailed\x1b[0m'
+ const [shell]=workerChatBlocks({...view(),tools:[
+  tool(1,'Inspect changes',{kind:'execute',target:'bun  test',output,exitCode:1,state:'err'}),
+ ]}).filter(n=>n.k==='tool')
+ expect(shell.p).toMatchObject({intent:'Inspect changes',command:'bun  test',targetKind:'command',exit:1,status:'error',took:5})
+ expect(shell.c).toMatchObject([
+  {k:'code',p:{text:'bun  test',lang:'bash',role:'omp.tool.bash.command',preview:{lines:6}}},
+  {k:'ansi',p:{text:output,follow:false,role:'omp.tool.bash.output',preview:{lines:8}}},
+ ])
+ const [powershell]=workerChatBlocks({...view(),tools:[
+  tool(2,'Shell',{kind:'execute',target:'powershell -Command "Get-ChildItem"',output:'ok'}),
+ ]}).filter(n=>n.k==='tool')
+ expect(powershell.p).toMatchObject({command:'powershell -Command "Get-ChildItem"',target:'Get-ChildItem',targetKind:'command'})
+ expect(powershell.c?.[0]).toMatchObject({k:'code',p:{text:'powershell -Command "Get-ChildItem"',lang:'powershell'}})
+ const [truncated]=workerChatBlocks({...view(),tools:[
+  tool(3,'Bash',{kind:'execute',target:'echo '+ 'x'.repeat(20),output:'done',commandTruncated:true}),
+ ]}).filter(n=>n.k==='tool')
+ expect(truncated.p).toMatchObject({commandTruncated:true})
+ expect(truncated.p?.badges).toContainEqual({text:'Command truncated',tone:'warning'})
+ expect(truncated.c?.[0]).toMatchObject({k:'code',p:{truncated:true}})
+ const [running]=workerChatBlocks({...view(),tools:[
+  tool(4,'Bash',{kind:'execute',target:'bun test',state:'run',t1:undefined,output:'live'}),
+ ]}).filter(n=>n.k==='tool')
+ expect(running.p?.took).toBeUndefined()
+ expect(running.p?.age).toBeGreaterThanOrEqual(0)
+ expect(running.c?.[1]).toMatchObject({k:'ansi',p:{follow:true}})
 })

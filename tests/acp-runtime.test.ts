@@ -524,6 +524,163 @@ test('Store preserves descriptive tool titles across empty and generic labels bu
  }finally{store.close()}
 })
 
+test('explicit tool descriptions become intent separate from raw commands',async()=>{
+ const {runtime,start,tools}=protocolRuntime()
+ const store=new Store()
+ try{
+  await start([
+   {sessionUpdate:'tool_call',toolCallId:'described',title:'Bash',kind:'execute',
+    rawInput:{command:'bun test tests/acp-runtime.test.ts',description:'Run the focused ACP runtime tests'}},
+   {sessionUpdate:'tool_call_update',toolCallId:'described',status:'completed'},
+   {sessionUpdate:'tool_call',toolCallId:'raw',title:'git status',kind:'execute',
+    rawInput:{command:'git status',description:'git status'}},
+   {sessionUpdate:'tool_call',toolCallId:'raw-title',title:'git diff --stat',kind:'execute',
+    rawInput:{command:'git diff --stat'}},
+   {sessionUpdate:'tool_call',toolCallId:'summary',title:'run_command',toolSummary:'List sources',
+    rawInput:{toolSummary:'List sources',CommandLine:'ls src'}},
+   {sessionUpdate:'tool_call',toolCallId:'shell-description',kind:'execute',
+    rawInput:{command:"bash -lc 'ls -la'",description:'ls -la'}},
+  ])
+  expect(tools[0]).toMatchObject({target:'bun test tests/acp-runtime.test.ts',intent:'Run the focused ACP runtime tests'})
+  expect(tools[1].intent).toBeUndefined()
+  expect(tools[2]).toMatchObject({label:'git status',target:'git status'})
+  expect(tools[2].intent).toBeUndefined()
+  expect(tools[3].intent).toBeUndefined()
+  expect(tools[4]).toMatchObject({label:'List sources',target:'ls src',intent:'List sources'})
+  expect(tools[5].intent).toBeUndefined()
+  for(const tool of tools)store.upsertTool(tool)
+  const stored=store.toolsForView(runtime.worker.id)
+  expect(stored.find(tool=>tool.toolCallId==='described')).toMatchObject({target:'bun test tests/acp-runtime.test.ts',intent:'Run the focused ACP runtime tests'})
+  expect(stored.find(tool=>tool.toolCallId==='raw')?.intent).toBeUndefined()
+  expect(stored.find(tool=>tool.toolCallId==='raw-title')?.intent).toBeUndefined()
+  expect(stored.find(tool=>tool.toolCallId==='summary')).toMatchObject({label:'List sources',target:'ls src',intent:'List sources'})
+ }finally{store.close();await runtime.stop()}
+})
+
+test('oversized commands are marked truncated and retain command targets across sparse updates',async()=>{
+ const {runtime,start,tools}=protocolRuntime()
+ const store=new Store()
+ const command='bun test '+'x'.repeat(20_000)
+ try{
+  await start([
+   {sessionUpdate:'tool_call',toolCallId:'long',kind:'execute',rawInput:{command}},
+   {sessionUpdate:'tool_call_update',toolCallId:'long',status:'completed'},
+   {sessionUpdate:'tool_call',toolCallId:'short',kind:'execute',rawInput:{command:'bun test'}},
+  ])
+  expect(tools[0].commandTruncated).toBe(true)
+  expect(tools[0].target).toHaveLength(16_384)
+  expect(tools[1].commandTruncated).toBeUndefined()
+  expect(tools[2].commandTruncated).toBe(false)
+  for(const tool of tools)store.upsertTool(tool)
+  const stored=store.toolsForView(runtime.worker.id)
+  expect(stored.find(tool=>tool.toolCallId==='long')).toMatchObject({commandTruncated:true,target:tools[0].target})
+  expect(stored.find(tool=>tool.toolCallId==='short')).toMatchObject({commandTruncated:false,target:'bun test'})
+ }finally{store.close();await runtime.stop()}
+})
+
+test('Codex Guardian reviews capture action and verdict fields without raw input secrets',async()=>{
+ const {runtime,start,tools}=protocolRuntime()
+ const store=new Store()
+ const secret='sk-secret-token'
+ try{
+  await start([
+   {sessionUpdate:'tool_call',toolCallId:'guardian',title:'Guardian Review',
+    rawInput:{action:{command:['bash','-lc','rm -rf /tmp/build'],env:{API_TOKEN:secret},token:secret}},
+    rawOutput:{review:{verdict:'denied',riskLevel:'high',userAuthorization:'required',rationale:'Destructive command'}}},
+   {sessionUpdate:'tool_call_update',toolCallId:'guardian',status:'completed',
+    rawOutput:{review:{rationale:'Confirmed destructive command'},status:'denied'}},
+   {sessionUpdate:'tool_call',toolCallId:'plain',title:'List',kind:'execute',rawInput:{command:'ls'},rawOutput:{status:'completed'}},
+   {sessionUpdate:'tool_call',toolCallId:'string-action',title:'Guardian Review',rawInput:{action:'apply_patch'},rawOutput:{status:'approved'}},
+   {sessionUpdate:'tool_call',toolCallId:'guardian_assessment:spaced',rawInput:{action:{command:'  curl  x\n'}},
+    rawOutput:{review:{verdict:'approved'}}},
+   {sessionUpdate:'tool_call',toolCallId:'guardian_assessment:long',rawInput:{action:{command:'x'.repeat(20_000)}},
+    rawOutput:{review:{verdict:'approved'}}},
+  ])
+  expect(tools[0].review).toEqual({action:'bash -lc rm -rf /tmp/build',status:'denied',risk:'high',authorization:'required',rationale:'Destructive command'})
+  expect(tools[1].review).toEqual({status:'denied',rationale:'Confirmed destructive command'})
+  expect(tools[2].review).toBeUndefined()
+  expect(tools[3].review).toEqual({action:'apply_patch',status:'approved'})
+  expect(tools[4].review).toEqual({action:'  curl  x\n',status:'approved'})
+  expect(tools[5].review).toEqual({action:'x'.repeat(16_384),status:'approved'})
+  expect(tools[5].commandTruncated).toBe(true)
+  expect(JSON.stringify(tools)).not.toContain(secret)
+  for(const tool of tools)store.upsertTool(tool)
+  const stored=store.toolsForView(runtime.worker.id)
+  expect(stored.find(tool=>tool.toolCallId==='guardian')?.review).toEqual({
+   action:'bash -lc rm -rf /tmp/build',status:'denied',risk:'high',authorization:'required',rationale:'Confirmed destructive command',
+  })
+  expect(stored.find(tool=>tool.toolCallId==='plain')?.review).toBeUndefined()
+  expect(stored.find(tool=>tool.toolCallId==='string-action')?.review).toEqual({action:'apply_patch',status:'approved'})
+  expect(stored.find(tool=>tool.toolCallId==='guardian_assessment:spaced')?.review).toEqual({action:'  curl  x\n',status:'approved'})
+  expect(stored.find(tool=>tool.toolCallId==='guardian_assessment:long')).toMatchObject({commandTruncated:true,review:{action:'x'.repeat(16_384),status:'approved'}})
+  expect(JSON.stringify(stored)).not.toContain(secret)
+ }finally{store.close();await runtime.stop()}
+})
+
+test('ordinary MCP action and status events are not captured or persisted as Guardian reviews',async()=>{
+ const {runtime,start,tools}=protocolRuntime()
+ const store=new Store()
+ try{
+  await start([
+   {sessionUpdate:'tool_call',toolCallId:'mcp-search',title:'catalog/search',name:'mcp',kind:'other',
+    rawInput:{action:'search'},rawOutput:{status:'approved'}},
+   {sessionUpdate:'tool_call_update',toolCallId:'mcp-search',status:'completed',
+    rawInput:{action:'fetch'},rawOutput:{status:'denied'}},
+   {sessionUpdate:'tool_call',toolCallId:'review-like',title:'Review',rawInput:{action:'apply_patch'},rawOutput:{status:'approved'}},
+  ])
+  expect(tools[0].review).toBeUndefined()
+  expect(tools[1].review).toBeUndefined()
+  expect(tools[2].review).toBeUndefined()
+  for(const tool of tools)store.upsertTool(tool)
+  const stored=store.toolsForView(runtime.worker.id)
+  expect(stored.every(tool=>tool.review===undefined)).toBe(true)
+ }finally{store.close();await runtime.stop()}
+})
+
+test('read kind survives generic tool updates and details merge and hydrate on reread',async()=>{
+ const {runtime,start,tools}=protocolRuntime()
+ const store=new Store()
+ try{
+  await start([
+   {sessionUpdate:'tool_call',toolCallId:'read',title:'Read file',kind:'read',rawInput:{file_path:'src/app.ts'},
+    rawOutput:{review:{verdict:'approved',riskLevel:'low'}}},
+   {sessionUpdate:'tool_call_update',toolCallId:'read',kind:'other',status:'completed',
+    rawOutput:{review:{rationale:'Safe read'}}},
+   {sessionUpdate:'tool_call_update',toolCallId:'read',kind:'execute',status:'completed'},
+  ])
+  expect(tools[0].kind).toBe('read')
+  expect(tools[1].kind).toBe('other')
+  expect(tools[2].kind).toBe('execute')
+  for(const tool of tools)store.upsertTool(tool)
+  expect(store.toolsForView(runtime.worker.id)[0]).toMatchObject({
+   kind:'read',target:'src/app.ts',review:{status:'approved',risk:'low',rationale:'Safe read'},
+  })
+ }finally{store.close();await runtime.stop()}
+})
+
+test('Store merges partial details and hydrates intent, truncation and review on reread',()=>{
+ const store=new Store()
+ try{
+  const base={workerId:'w',dispatchId:'d',toolCallId:'t',t0:1}
+  store.upsertTool({...base,label:'Read file',kind:'read',target:'src/app.ts',intent:'Inspect parser',commandTruncated:true,
+   review:{action:'cat src/app.ts',status:'approved',risk:'low'}})
+  const updated=store.upsertTool({...base,label:'Read file',kind:'other',review:{rationale:'Read-only access'}}).event
+  expect(updated).toMatchObject({
+   kind:'read',target:'src/app.ts',intent:'Inspect parser',commandTruncated:true,
+   review:{action:'cat src/app.ts',status:'approved',risk:'low',rationale:'Read-only access'},
+  })
+  expect(store.upsertTool({...base,label:'Read file',kind:'execute'}).event.kind).toBe('read')
+  expect(store.tools('w')[0]).toMatchObject({
+   intent:'Inspect parser',commandTruncated:true,
+   review:{action:'cat src/app.ts',status:'approved',risk:'low',rationale:'Read-only access'},
+  })
+  expect(store.trayEvents('w')[0]).toMatchObject({
+   intent:'Inspect parser',commandTruncated:true,
+   review:{action:'cat src/app.ts',status:'approved',risk:'low',rationale:'Read-only access'},
+  })
+ }finally{store.close()}
+})
+
 test('agy accepts repeated steers after earlier prompts end and settles only on the last reply',async()=>{
  const {runtime,start,stops}=protocolRuntime('agy')
  const prompts=Array.from({length:3},()=>Promise.withResolvers<{stopReason:string}>())

@@ -618,6 +618,27 @@ test('typed question mail links and retires question wakes even when the notice 
  expect(b.store.db.query('SELECT status FROM wakes WHERE id=?').get(approvalNotice.id)).toEqual({status:'cancelled'})
 })
 
+test('permission wakes keep the full question evidence while regular questions stay bounded',async()=>{
+ const b=await setup()
+ const worker=b.store.createWorker({task:'Ask',pane:'p',windowKey:'p',cwd:'.',status:'running'})
+ const dispatch=b.store.createDispatch({workerId:worker.id,task:worker.task})
+ const approvalText='Approve the deploy?\n'+'x'.repeat(700)
+ const approval=b.askCoordinator(worker.id,dispatch.id,approvalText,['Allow','Deny'],'permission')
+ const [question]=b.store.pendingQuestionsForWorker(worker.id)
+ const [approvalWake]=b.store.pendingWakesForQuestion(worker.id,question.id)
+ expect(approvalWake.text).toContain(approvalText)
+ expect(b.replyToWorker(question.id,'Deny')).toEqual({ok:true})
+ expect(await approval).toBe('Deny')
+ const regular='y'.repeat(700)
+ const answer=b.askCoordinator(worker.id,dispatch.id,regular,['main'],'question')
+ const next=b.store.pendingQuestionsForWorker(worker.id).find(item=>item.question===regular)!
+ const [regularWake]=b.store.pendingWakesForQuestion(worker.id,next.id)
+ expect(regularWake.text).toContain('y'.repeat(500))
+ expect(regularWake.text).not.toContain('y'.repeat(501))
+ expect(b.replyToWorker(next.id,'main')).toEqual({ok:true})
+ expect(await answer).toBe('main')
+})
+
 test('the persistent turn epoch rises monotonically across settlement, runtime eviction and restart',async()=>{
  const options=new Map<string,CapturedOptions>()
  let b=await capturingBroker(options,{idleRuntimeMs:0})

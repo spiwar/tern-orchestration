@@ -24,11 +24,36 @@ function counts(diff:ToolDiff):[number,number]{
  return [added,removed]
 }
 
+function intentText(value:unknown){
+ if(typeof value!=='string')return
+ const text=value.trim()
+ return text?text.slice(0,4096):undefined
+}
+
+function mergeReview(old?:ToolDetails['review'],next?:ToolDetails['review']){
+ const merged:NonNullable<ToolDetails['review']>={}
+ let found=false
+ for(const source of [old,next]){
+  if(!source||typeof source!=='object')continue
+  for(const key of ['action','status','risk','authorization','rationale'] as const){
+   const raw=source[key]
+   const value=key==='action'&&typeof raw==='string'&&raw.trim()?raw.slice(0,16_384):intentText(raw)
+   if(value!==undefined){merged[key]=value;found=true}
+  }
+ }
+ return found?merged:undefined
+}
+
 export function toolDetails(update:ToolUpdate,old?:ToolEvent,fileCounts?:[number,number][]){
  const append=update.outputMode==='delta'
  const prefix=append?old?.output??'':''
  const size=(append?old?.totalChars??prefix.length:0)+(update.totalChars??update.output?.length??0)
  const {output,totalChars,truncated}=update.output?boundedOutput(prefix+update.output,size):old??{}
+ const target=(update.target??old?.target)?.trim()
+ const incomingIntent=intentText(update.intent)
+ const validIntent=incomingIntent&&(!target||(incomingIntent!==target&&incomingIntent!==target.replace(/\s+/g,' ')))?incomingIntent:undefined
+ let intent=validIntent??old?.intent
+ if(intent&&target&&(intent===target||intent===target.replace(/\s+/g,' ')))intent=undefined
  const details:ToolDetails={
   changes:old?.changes,
   truncated,totalChars,
@@ -36,6 +61,9 @@ export function toolDetails(update:ToolUpdate,old?:ToolEvent,fileCounts?:[number
   startLine:update.startLine??old?.startLine,
   rawOutput:structured(update.rawOutput)??(update.output?undefined:old?.rawOutput),
   content:structured(update.content)??(update.output?undefined:old?.content),
+  intent,
+  commandTruncated:update.commandTruncated??old?.commandTruncated,
+  review:mergeReview(old?.review,update.review),
  }
  let diffs=old?.diffs
  if(update.diffs?.length){

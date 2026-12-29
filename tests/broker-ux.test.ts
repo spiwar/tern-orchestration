@@ -169,7 +169,8 @@ test('interactive ACP permission wakes show the tool and resolve with real optio
  ] as const){
   const pending=b.permission(worker,dispatch,request)
   const wake=b.store.pendingWakes('coordinator').at(-1)!
-  expect(wake.text).toContain('Write configuration (bun run configure)')
+  expect(wake.text).toContain('Write configuration\n["bun","run","configure"]')
+  expect(wake.text).not.toContain('(bun run configure)')
   expect(wake.text).toContain('Reject once [acp-no]')
   expect(wake.text).toContain('Approve once [acp-yes]')
   expect(wake.text).toContain('Approve always [acp-always]')
@@ -179,6 +180,48 @@ test('interactive ACP permission wakes show the tool and resolve with real optio
   await callTool(tool,{worker_id,question_id,answer},env)
   expect(await pending).toEqual(response)
  }
+})
+
+test('permission headings use shell intent when the title is a raw script wrapped differently from the command',async()=>{
+ const {b,env}=await setup()
+ const {worker_id,dispatch_id}=await callTool('delegate_task',{task:'Run a wrapped script',pane:'permissions'},env)
+ const worker=b.store.worker(worker_id)!,dispatch=b.store.dispatch(dispatch_id)!
+ const script='$gitdir="/repo/.git"\ngit --git-dir=$gitdir status --short'
+ const command=`bash -c '${script}'`
+ const request={
+  method:'session/request_permission',
+  params:{
+   toolCall:{title:script,rawInput:{command}},
+   options:[{optionId:'allow',name:'Allow',kind:'allow_once'},{optionId:'deny',name:'Deny',kind:'reject_once'}]
+  }
+ }
+ const pending=b.permission(worker,dispatch,request)
+ const [question]=b.store.pendingQuestionsForWorker(worker.id)
+ const heading=question.question.split('\n',1)[0]
+ expect(heading).toBe('Permission requested: Git status')
+ expect(question.question.slice(heading.length+1)).toBe(command)
+ expect(b.replyToWorker(question.id,'allow')).toEqual({ok:true})
+ expect(await pending).toEqual({outcome:{outcome:'selected',optionId:'allow'}})
+})
+
+test('permission paths remain untruncated when they are the only detail',async()=>{
+ const {b,env}=await setup()
+ const {worker_id,dispatch_id}=await callTool('delegate_task',{task:'Inspect a long path',pane:'permissions'},env)
+ const worker=b.store.worker(worker_id)!,dispatch=b.store.dispatch(dispatch_id)!
+ const title='Inspect '+ 't'.repeat(320)
+ const path='/very/long/'+ 'p'.repeat(320)+'/file.ts'
+ const request={
+  method:'session/request_permission',
+  params:{
+   toolCall:{title,locations:[{path}],rawInput:{}},
+   options:[{optionId:'allow',name:'Allow',kind:'allow_once'}]
+  }
+ }
+ const pending=b.permission(worker,dispatch,request)
+ const [question]=b.store.pendingQuestionsForWorker(worker.id)
+ expect(question.question).toBe(`Permission requested: ${title}\n${path}`)
+ expect(b.replyToWorker(question.id,'allow')).toEqual({ok:true})
+ expect(await pending).toEqual({outcome:{outcome:'selected',optionId:'allow'}})
 })
 
 test('list_agents bounds UTF-8 pages and scopes both active and settled workers to their coordinator',async()=>{

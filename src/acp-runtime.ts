@@ -1,4 +1,5 @@
 import {boundedOutput,providerUsage,structured,type WorkerUsage} from './worker-output'
+import {isGuardianUpdate,guardianReview} from './worker-review'
 import {BackgroundJobs} from './background-jobs'
 import {planPermission} from './plan-review'
 import {AcpClient} from './acp-client'
@@ -60,6 +61,23 @@ function outputText(value:any):string{
 
 export function commandInput(input:any){return typeof input==='string'?input:input?.command??input?.cmd??input?.CommandLine??input?.command_line??input?.commandLine}
 function configValue(option:ReturnType<typeof configOptions>[number]|undefined){return option?.currentValue??option?.value}
+const genericToolKinds:Record<string,true>={other:true,unknown:true,tool:true,generic:true}
+function textValue(value:unknown,limit:number){
+ if(typeof value!=='string')return
+ const text=value.trim()
+ return text?text.slice(0,limit):undefined
+}
+function intentInput(u:any,command:string|undefined){
+ const normalized=command?.trim()
+ const flattened=normalized?.replace(/\s+/g,' ')
+ const looksLikeCommand=(text:string)=>!!flattened&&(text===normalized||text===flattened
+  ||flattened.includes(text)&&/^(?:cd|git|bun|npm|npx|node|deno|pwsh|powershell|bash|sh|cmd|ls|cat|rg|grep|find|sed|awk|curl|python|python3|go|cargo|make|docker)\b/i.test(text))
+ for(const candidate of [u.rawInput?.toolSummary,u.toolSummary,u.rawInput?.intent,u.rawInput?.description,u.intent,u.description]){
+  const text=textValue(candidate,4096)
+  if(!text||looksLikeCommand(text))continue
+  return text
+ }
+}
 function currentModel(config:AcpSessionConfig){return configValue(configOptions(config,'model')[0])??config.models?.currentModelId??config.currentModelId}
 function currentMode(config:AcpSessionConfig){return modeName(configValue(configOptions(config,'mode')[0])??config.modes?.currentModeId??'')}
 function reportedMode(response:any){
@@ -123,6 +141,7 @@ export class AcpWorkerRuntime{
  client?:AcpClient; sessionId?:string; output=''; executing=false
  private readonly recentTools=new RecentToolCalls()
  private readonly executeTools=new Set<string>()
+ private readonly guardianTools=new Set<string>()
  private runningTools=new Map<string,string>()
  private anonymousTools:string[]=[]
  private toolWaiters=new Set<(id?:string)=>void>()
@@ -222,6 +241,7 @@ export class AcpWorkerRuntime{
   this.currentDispatch=dispatch.id
   this.recentTools.clear()
   this.executeTools.clear()
+  this.guardianTools.clear()
   this.lastToolTitle=''
   this.executing=true;this.cancelled=false;this.output=''
   try{
@@ -783,14 +803,25 @@ export class AcpWorkerRuntime{
    const cwd=u.rawInput?.cwd??u.rawInput?.Cwd??u.rawInput?.WorkingDirectory??u.rawInput?.working_dir??u._meta?.terminal_info?.cwd
    const diffs=toolDiffs(u.content)
    const command=commandInput(u.rawInput)
+   const rawKind=typeof u.kind==='string'?u.kind.trim():''
+   const kind=u.name==='mcp'||u.tool==='mcp'?'mcp':rawKind||undefined
+   const genericKind=!rawKind||Object.hasOwn(genericToolKinds,rawKind.toLowerCase())
    if(workId(u.toolCallId)){
-    if(u.kind==='execute'||command!=null&&!u.kind)this.executeTools.add(u.toolCallId)
-    else if(u.kind||typ==='tool_call')this.executeTools.delete(u.toolCallId)
+    if(rawKind==='execute'||command!=null&&!rawKind)this.executeTools.add(u.toolCallId)
+    else if(!genericKind||typ==='tool_call')this.executeTools.delete(u.toolCallId)
    }
-   const execute=u.kind==='execute'||!u.kind&&this.executeTools.has(u.toolCallId)
+   const execute=rawKind==='execute'||genericKind&&this.executeTools.has(u.toolCallId)
    const source=command??(execute?u.target:path??u.target??u.locations?.[0]?.path??diffs[0]?.path)
    const text=(Array.isArray(source)?source.join(' '):typeof source==='string'?source:'').trim()
-   const target=execute||command!=null?text.slice(0,16_384):text.replace(/\s+/g,' ').slice(0,4096)
+   const commandMode=execute||command!=null
+   const target=commandMode?text.slice(0,16_384):text.replace(/\s+/g,' ').slice(0,4096)
+   const intent=intentInput(u,commandMode&&text?text:undefined)
+   const guardian=isGuardianUpdate(u,label)
+    ||workId(u.toolCallId)&&this.guardianTools.has(u.toolCallId)
+   if(guardian&&workId(u.toolCallId))this.guardianTools.add(u.toolCallId)
+   const captured=guardian?guardianReview(u.rawInput,u.rawOutput):undefined
+   const review=captured?.review
+   const commandTruncated=captured?.truncated?true:commandMode&&text?text.length>16_384:undefined
    const output=boundedOutput(tool.text)
    const state=cancelled(u.status)?'cancelled':u.status==='failed'||u.status==='error'||(exitCode!==undefined&&exitCode!==0)?'err'
     :u.status==='completed'||u.status==='done'||exitCode===0?'ok':u.status||typ==='tool_call'?'run':undefined
@@ -804,7 +835,7 @@ export class AcpWorkerRuntime{
     t1:u.t1??(state&&state!=='run'?now():undefined),target:target||undefined,
     files:files.length?[...new Set(files)]:undefined,...output,outputMode:incremental?'delta':'snapshot',
     locations,startLine:Number.isInteger(start)?start:undefined,rawOutput:exitOnly||incremental?undefined:structured(u.rawOutput),content:incremental?undefined:structured(u.content),
-    kind:u.name==='mcp'||u.tool==='mcp'?'mcp':typeof u.kind==='string'?u.kind:undefined,
+    kind,intent,commandTruncated,review,
     diffs:diffs.length?diffs:undefined,cwd:typeof cwd==='string'?cwd:undefined,exitCode})
   }else if(typ==='compaction_update'||typ==='compaction_summary_chunk'){
    const chunk=typ==='compaction_summary_chunk',id=u.compactionId??u.compaction_id??u.id
