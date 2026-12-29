@@ -1,5 +1,5 @@
 import {afterEach,describe,expect,test} from 'bun:test'
-import {existsSync,mkdirSync,mkdtempSync,readdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
+import {existsSync,mkdirSync,mkdtempSync,readdirSync,readFileSync,rmSync,statSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {setImmediate as yieldEventLoop} from 'node:timers/promises'
@@ -124,6 +124,79 @@ describe('remote source',()=>{
   commit(outside,'outside')
   await expect(verifyCheckout(peer,outside,'HEAD')).rejects.toThrow()
   await expect(prepareSource(peer,{path:outside,strategy:'revision'})).rejects.toThrow()
+ })
+
+ test('archives literal tree bytes despite export attributes and preserves modes and long paths',async()=>{
+  const {root,tmp}=makeRoot()
+  const repo=join(root,'repo')
+  initRepo(repo)
+  writeFileSync(join(repo,'.gitattributes'),'export-ignored.txt export-ignore\nignored-dir export-ignore\nsubst.txt export-subst\n')
+  writeFileSync(join(repo,'export-ignored.txt'),'must remain')
+  mkdirSync(join(repo,'ignored-dir'))
+  writeFileSync(join(repo,'ignored-dir','kept.txt'),'kept')
+  writeFileSync(join(repo,'subst.txt'),'$Format:%H$')
+  writeFileSync(join(repo,'run.sh'),'#!/bin/sh\n')
+  const first='a'.repeat(60)
+  const second='b'.repeat(60)
+  mkdirSync(join(repo,first,second),{recursive:true})
+  writeFileSync(join(repo,first,second,'deep.txt'),'deep')
+  git(repo,['add','-A'])
+  git(repo,['update-index','--chmod=+x','run.sh'])
+  git(repo,['-c','user.name=test','-c','user.email=test@example.com','-c','commit.gpgsign=false','commit','-q','-m','attributes and paths'])
+  const head=git(repo,['rev-parse','HEAD'])
+  mkdirSync(join(repo,'.git','info'),{recursive:true})
+  writeFileSync(join(repo,'.git','info','attributes'),'* export-ignore\n* export-subst\n')
+  const peer=peerFor(root)
+  const prepared=await prepareSource(peer,{path:repo,strategy:'revision',revision:'HEAD'})
+  try{
+   expect(prepared.revision).toBe(head)
+   expect(prepared.files).toBe(6)
+   const dest=join(tmp,'literal-dest')
+   await finalizeSource(prepared.path,dest)
+   expect(readFileSync(join(dest,'.gitattributes'),'utf8')).toContain('export-ignore')
+   expect(readFileSync(join(dest,'export-ignored.txt'),'utf8')).toBe('must remain')
+   expect(readFileSync(join(dest,'ignored-dir','kept.txt'),'utf8')).toBe('kept')
+   expect(readFileSync(join(dest,'subst.txt'),'utf8')).toBe('$Format:%H$')
+   expect(readFileSync(join(dest,first,second,'deep.txt'),'utf8')).toBe('deep')
+   if(process.platform!=='win32') expect(statSync(join(dest,'run.sh')).mode&0o111).not.toBe(0)
+  }finally{
+   prepared.cleanup()
+  }
+ })
+
+ test('archives literal bytes despite eol and ident attributes',async()=>{
+  const {root,tmp}=makeRoot()
+  const repo=join(root,'repo')
+  initRepo(repo)
+  writeFileSync(join(repo,'.gitattributes'),'* eol=crlf\n* ident\n')
+  writeFileSync(join(repo,'lf.txt'),'one\ntwo\n')
+  writeFileSync(join(repo,'ident.txt'),'$Id$\n')
+  const head=commit(repo,'literal attributes')
+  const peer=peerFor(root)
+  const prepared=await prepareSource(peer,{path:repo,strategy:'revision',revision:'HEAD'})
+  try{
+   expect(prepared.revision).toBe(head)
+   expect(prepared.files).toBe(3)
+   const dest=join(tmp,'literal-attributes-dest')
+   await finalizeSource(prepared.path,dest)
+   expect(readFileSync(join(dest,'lf.txt'))).toEqual(Buffer.from('one\ntwo\n'))
+   expect(readFileSync(join(dest,'ident.txt'),'utf8')).toBe('$Id$\n')
+  }finally{
+   prepared.cleanup()
+  }
+ })
+
+ test('rejects symlink entries in archived revisions',async()=>{
+  const {root}=makeRoot()
+  const repo=join(root,'repo')
+  initRepo(repo)
+  writeFileSync(join(repo,'target.txt'),'target')
+  commit(repo,'base')
+  const blob=git(repo,['hash-object','-w','target.txt'])
+  git(repo,['update-index','--add','--cacheinfo','120000',blob,'link'])
+  git(repo,['-c','user.name=test','-c','user.email=test@example.com','-c','commit.gpgsign=false','commit','-q','-m','symlink'])
+  const peer=peerFor(root)
+  await expect(prepareSource(peer,{path:repo,strategy:'revision',revision:'HEAD'})).rejects.toThrow(/symlink/)
  })
 
  test('snapshots tracked changes and selected untracked without touching index',async()=>{

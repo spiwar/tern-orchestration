@@ -1,9 +1,8 @@
-import {copyFileSync,createReadStream,lstatSync,mkdirSync,mkdtempSync,realpathSync,rmSync} from 'node:fs'
+import {copyFileSync,createReadStream,lstatSync,mkdirSync,mkdtempSync,realpathSync,rmSync,writeFileSync} from 'node:fs'
 import {chmod,lstat,mkdir,open,realpath,rename,rm} from 'node:fs/promises'
 import type {FileHandle} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {dirname,isAbsolute,join,relative,resolve,sep} from 'node:path'
-import type {FileSink} from 'bun'
 import type {Peer} from './remote-policy'
 import {safePath} from './remote-policy'
 
@@ -53,11 +52,11 @@ function samePath(a:string,b:string):boolean{
 }
 
 async function verifyRepoRoot(repo:string,hooks?:string):Promise<void>{
- const inside=await gitCapture(repo,['rev-parse','--is-inside-work-tree'],hooks)
- if(inside.code!==0||inside.stdout.trim()!=='true') throw new Error('Source is not a git checkout')
- const top=await gitCapture(repo,['rev-parse','--show-toplevel'],hooks)
- if(top.code!==0) throw new Error('Source is not a git checkout')
- if(!samePath(repo,top.stdout.trim())) throw new Error('Source must be the git checkout root')
+ const result=await gitCapture(repo,['rev-parse','--is-inside-work-tree','--show-toplevel'],hooks)
+ if(result.code!==0) throw new Error('Source is not a git checkout')
+ const lines=result.stdout.replace(/\r?\n$/,'').split(/\r?\n/)
+ if(lines.length!==2||lines[0]?.trim()!=='true'||!lines[1]) throw new Error('Source is not a git checkout')
+ if(!samePath(repo,lines[1])) throw new Error('Source must be the git checkout root')
 }
 
 async function resolveCommit(repo:string,revision:string,hooks?:string):Promise<string>{
@@ -189,29 +188,6 @@ class ByteReader{
   return true
  }
 
- async readLine():Promise<string>{
-  const parts:Buffer[]=[]
-  for(;;){
-   if(this.total===0){
-    if(!await this.pump()) throw new Error('Unexpected end of archive')
-   }
-   const head=this.chunks[0]!
-   const newline=head.indexOf(0x0a,this.offset)
-   if(newline>=0){
-    parts.push(head.subarray(this.offset,newline))
-    const consumed=newline-this.offset+1
-    this.offset+=consumed
-    this.total-=consumed
-    if(this.offset===head.length){this.chunks.shift();this.offset=0}
-    return Buffer.concat(parts).toString('latin1')
-   }
-   parts.push(head.subarray(this.offset))
-   this.total-=head.length-this.offset
-   this.chunks.shift()
-   this.offset=0
-  }
- }
-
  async readExact(size:number):Promise<Buffer>{
   if(size===0) return Buffer.alloc(0)
   while(this.total<size){
@@ -324,41 +300,6 @@ class TarReader{
  }
 }
 
-function paxRecord(key:string,value:string):Buffer{
- const rest=Buffer.from(` ${key}=${value}\n`,'utf8')
- for(let digits=1;;digits++){
-  const total=digits+rest.length
-  if(String(total).length===digits) return Buffer.concat([Buffer.from(String(total),'latin1'),rest])
- }
-}
-
-function tarHeader(name:Buffer,size:number,mode:number,type:string):Buffer{
- const block=Buffer.alloc(BLOCK)
- name.copy(block,0,0,Math.min(name.length,100))
- block.write(mode.toString(8).padStart(7,'0')+'\0',100,8,'latin1')
- block.write('0000000\0',108,8,'latin1')
- block.write('0000000\0',116,8,'latin1')
- block.write(size.toString(8).padStart(11,'0')+'\0',124,12,'latin1')
- block.write('00000000000\0',136,12,'latin1')
- block.write('        ',148,8,'latin1')
- block.write(type,156,1,'latin1')
- block.write('ustar\0',257,6,'latin1')
- block.write('00',263,2,'latin1')
- let sum=0
- for(let i=0;i<BLOCK;i++) sum+=block[i]!
- block.write(sum.toString(8).padStart(6,'0')+'\0 ',148,8,'latin1')
- return block
-}
-
-async function writeTarHeader(handle:FileHandle,name:Buffer,size:number,mode:number,type:string):Promise<void>{
- await writeAll(handle,tarHeader(name,size,mode,type))
-}
-
-async function writePadding(handle:FileHandle,size:number):Promise<void>{
- const pad=padding(size)
- if(pad) await writeAll(handle,Buffer.alloc(pad))
-}
-
 async function *treeEntries(repo:string,tree:string,hooks?:string):AsyncGenerator<{mode:string;type:string;oid:string;path:string}>{
  const proc=Bun.spawn({cmd:gitCmd(repo,['ls-tree','-r','-z',tree],hooks),stdout:'pipe',stderr:'pipe',env:gitEnv(),windowsHide:true})
  const stderrPromise=new Response(proc.stderr).text().catch(()=> '')
@@ -391,93 +332,45 @@ async function *treeEntries(repo:string,tree:string,hooks?:string):AsyncGenerato
  }
 }
 
-async function writeArchive(repo:string,tree:string,archive:string,hooks?:string):Promise<number>{
- const out=await open(archive,'wx',0o600)
- const cat=Bun.spawn({cmd:gitCmd(repo,['cat-file','--batch'],hooks),stdin:'pipe',stdout:'pipe',stderr:'pipe',env:gitEnv(),windowsHide:true})
- const input=cat.stdin as FileSink
- const reader=new ByteReader(cat.stdout)
- const stderrPromise=new Response(cat.stderr).text().catch(()=> '')
+async function writeArchive(repo:string,tree:string,archive:string,tempDir:string,hooks?:string):Promise<number>{
  let files=0
- let finished=false
- try{
-  for await(const entry of treeEntries(repo,tree,hooks)){
-   if(entry.mode==='160000'||entry.type==='commit') throw new Error(`Unsupported git entry (submodule/gitlink): ${entry.path}`)
-   if(entry.mode==='120000') throw new Error(`Unsupported git entry (symlink): ${entry.path}`)
-   if(entry.type!=='blob'||(entry.mode!=='100644'&&entry.mode!=='100755')) throw new Error(`Unsupported git entry (${entry.mode} ${entry.type}): ${entry.path}`)
-   const path=validateEntryPath(entry.path).join('/')
-   const written=input.write(`${entry.oid}\n`)
-   if(typeof written!=='number') await written
-   await input.flush()
-   const header=await reader.readLine()
-   const fields=header.split(' ')
-   if(fields.length!==3||fields[1]!=='blob') throw new Error(`Unsupported git object: ${path}`)
-   const size=Number(fields[2])
-   if(!Number.isSafeInteger(size)||size<0) throw new Error(`Invalid git object size: ${path}`)
-   const mode=entry.mode==='100755'?0o755:0o644
-   const pathBytes=Buffer.from(path,'utf8')
-   const maxOctal=0o77777777777
-   const pax:Buffer[]=[]
-   if(pathBytes.length>100) pax.push(paxRecord('path',path))
-   if(size>maxOctal) pax.push(paxRecord('size',String(size)))
-   if(pax.length){
-    const data=Buffer.concat(pax)
-    await writeTarHeader(out,Buffer.from('PaxHeaders.0/entry','utf8'),data.length,0o644,'x')
-    await writeAll(out,data)
-    await writePadding(out,data.length)
-   }
-   await writeTarHeader(out,pathBytes.length<=100?pathBytes:Buffer.from('pax-entry','utf8'),size<=maxOctal?size:0,mode,'0')
-   for await(const chunk of reader.stream(size)) await writeAll(out,chunk)
-   await writePadding(out,size)
-   const newline=await reader.readExact(1)
-   if(newline[0]!==0x0a) throw new Error(`Unexpected git cat-file output for ${path}`)
-   files++
-  }
-  await input.end()
-  finished=true
-  const stderr=await stderrPromise
-  const code=await cat.exited
-  if(code!==0) throw new Error(`git cat-file failed: ${stderr.trim()||`exit ${code}`}`)
-  await writeAll(out,Buffer.alloc(BLOCK*2))
-  return files
- }catch(error){
-  if(!finished){
-   try{cat.kill()}catch{}
-   try{await input.end()}catch{}
-  }
-  throw error
- }finally{
-  await reader.close().catch(()=>{})
-  await out.close().catch(()=>{})
+ for await(const entry of treeEntries(repo,tree,hooks)){
+  if(entry.mode==='160000'||entry.type==='commit') throw new Error(`Unsupported git entry (submodule/gitlink): ${entry.path}`)
+  if(entry.mode==='120000') throw new Error(`Unsupported git entry (symlink): ${entry.path}`)
+  if(entry.type!=='blob'||(entry.mode!=='100644'&&entry.mode!=='100755')) throw new Error(`Unsupported git entry (${entry.mode} ${entry.type}): ${entry.path}`)
+  validateEntryPath(entry.path)
+  files++
  }
+ const gitDir=join(tempDir,'git')
+ mkdirSync(join(gitDir,'refs','heads'),{recursive:true})
+ mkdirSync(join(gitDir,'objects'),{recursive:true})
+ mkdirSync(join(gitDir,'info'),{recursive:true})
+ writeFileSync(join(gitDir,'HEAD'),'ref: refs/heads/tern-archive\n')
+ const objectFormat=tree.length===64?'sha256':'sha1'
+ const config=['[core]',`\trepositoryformatversion = ${objectFormat==='sha1'?0:1}`,'\tbare = true','\tautocrlf = false','[tar]','\tumask = 0']
+ if(objectFormat!=='sha1') config.push('[extensions]',`\tobjectFormat = ${objectFormat}`)
+ writeFileSync(join(gitDir,'config'),`${config.join('\n')}\n`)
+ writeFileSync(join(gitDir,'info','attributes'),'* -export-ignore -export-subst -text -eol -ident -filter -working-tree-encoding -crlf\n')
+ const globalConfig=join(tempDir,'global.gitconfig')
+ writeFileSync(globalConfig,'')
+ const objects=resolve(repo,(await gitOk(repo,['rev-parse','--git-path','objects'],'resolve object store',hooks)).trim())
+ const env={
+  GIT_DIR:gitDir,
+  GIT_OBJECT_DIRECTORY:objects,
+  GIT_INDEX_FILE:join(tempDir,'archive.index'),
+  GIT_ATTR_NOSYSTEM:'1',
+  GIT_CONFIG_NOSYSTEM:'1',
+  GIT_CONFIG_GLOBAL:globalConfig,
+ }
+ const result=await gitCapture(repo,['archive','--format=tar',`--output=${archive}`,tree],hooks,env)
+ if(result.code!==0) throw new Error(`git archive failed: ${(result.stderr||result.stdout).trim()||`exit ${result.code}`}`)
+ return files
 }
 
 async function countTreeFiles(repo:string,sha:string,hooks?:string):Promise<number>{
- const proc=Bun.spawn({cmd:gitCmd(repo,['ls-tree','-r','-z',sha],hooks),stdout:'pipe',stderr:'pipe',env:gitEnv(),windowsHide:true})
  let count=0
- let pending=Buffer.alloc(0)
- const read=async()=>{
-  for await(const chunk of proc.stdout){
-   const buf=pending.length?Buffer.concat([pending,Buffer.from(chunk)]):Buffer.from(chunk)
-   let start=0
-   for(;;){
-    const nul=buf.indexOf(0,start)
-    if(nul<0){pending=buf.subarray(start);break}
-    const record=buf.subarray(start,nul)
-    const first=record.indexOf(32)
-    const second=first<0?-1:record.indexOf(32,first+1)
-    if(first<0||second<0) throw new Error('Unexpected git ls-tree output')
-    if(record.subarray(first+1,second).toString('latin1')==='blob') count++
-    start=nul+1
-   }
-  }
- }
- try{
-  const [stderr]=await Promise.all([new Response(proc.stderr).text(),read()])
-  const code=await proc.exited
-  if(code!==0) throw new Error(`git ls-tree failed: ${stderr.trim()||`exit ${code}`}`)
- }catch(error){
-  proc.kill()
-  throw error
+ for await(const entry of treeEntries(repo,sha,hooks)){
+  if(entry.type==='blob') count++
  }
  return count
 }
@@ -528,7 +421,8 @@ export async function prepareSource(peer:Peer,args:any):Promise<PreparedSource>{
   let tree:string
   if(strategy==='revision'){
    revision=await resolveCommit(repo,rawRevision||'HEAD',hooks)
-   tree=revision
+   tree=(await gitOk(repo,['rev-parse','--verify','--end-of-options',`${revision}^{tree}`],'resolve tree',hooks)).trim()
+   if(!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(tree)) throw new Error('Invalid tree')
   }else{
    const untracked:string[]=(rawUntracked??[]).map((item:string)=>normalizeUntracked(item))
    revision=await resolveCommit(repo,'HEAD',hooks)
@@ -548,7 +442,7 @@ export async function prepareSource(peer:Peer,args:any):Promise<PreparedSource>{
    tree=(await gitOk(repo,['write-tree'],'write-tree',hooks,env)).trim()
    if(!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(tree)) throw new Error('Invalid snapshot tree')
   }
-  const files=await writeArchive(repo,tree,archive,hooks)
+  const files=await writeArchive(repo,tree,archive,tempDir,hooks)
   return {path:archive,revision,files,cleanup}
  }catch(error){
   cleanup()
@@ -636,8 +530,9 @@ export async function verifyCheckout(peer:Peer,path:string,revision:string):Prom
  const hooks=mkdtempSync(join(tmpdir(),'tern-orch-verify-'))
  try{
   await verifyRepoRoot(repo,hooks)
-  const wanted=await resolveCommit(repo,typeof revision==='string'&&revision?revision:'HEAD',hooks)
-  const head=await resolveCommit(repo,'HEAD',hooks)
+  const requested=typeof revision==='string'&&revision?revision:'HEAD'
+  const wanted=await resolveCommit(repo,requested,hooks)
+  const head=requested==='HEAD'?wanted:await resolveCommit(repo,'HEAD',hooks)
   if(wanted!==head) throw new Error('Checkout revision mismatch')
   const status=await gitCapture(repo,['status','--porcelain=v1','-z','--untracked-files=all','--ignore-submodules=none'],hooks)
   if(status.code!==0) throw new Error(`git status failed: ${(status.stderr||status.stdout).trim()||`exit ${status.code}`}`)
