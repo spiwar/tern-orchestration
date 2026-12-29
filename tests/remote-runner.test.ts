@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {RemoteRunner,outputPageBytes,retainedOutputBytes} from '../src/remote-runner'
 import {SupervisedProcess} from '../src/supervised-process'
-import type {Job} from '../src/remote-policy'
+import {envArg,envDigest,type Job} from '../src/remote-policy'
 
 const host='host'
 const jobId=(n:number)=>'rj_'+n.toString(16).padStart(32,'0')
@@ -77,6 +77,53 @@ test('exec runs with cleaned environment, closed stdin, cwd and truthful exit st
    if(value===undefined)delete process.env[key]
    else process.env[key]=value
   }
+  await runner.close()
+  db.close()
+  rmSync(dir,{recursive:true,force:true})
+ }
+})
+
+test('env validation canonicalizes keys and protects inherited orchestration settings',()=>{
+ expect(envArg({})).toBeUndefined()
+ expect(envDigest({})).toBeNull()
+ expect(envDigest(undefined)).toBeNull()
+ expect(Object.keys(envArg({Z:'',A:'a=b'})!)).toEqual(['A','Z'])
+ expect(envDigest({Z:'',A:'a=b'})).toBe(envDigest({A:'a=b',Z:''}))
+ for(const value of [null,[],42,'bad',{'':'x'},{'A=B':'x'},{'A\0B':'x'},{A:'x\0'},{A:1},{A:null},{A:undefined}])expect(()=>envArg(value)).toThrow('invalid env')
+ for(const key of ['tern_ORCH_token','TERN_emoji_path','Tern_Pane','tern_window_pane','TERN_WINDOW_KEY'])expect(()=>envArg({[key]:'x'})).toThrow('invalid env')
+ const mixed={Path:'a',PATH:'b'}
+ if(process.platform==='win32')expect(()=>envArg(mixed)).toThrow('invalid env')
+ else expect(envArg(mixed)).toEqual(mixed)
+})
+
+test('exec overrides only the requested child environment and stores only its digest',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'remote-runner-'))
+ const db=new Database(':memory:')
+ const runner=new RemoteRunner(dir,db)
+ const saved=process.env.REMOTE_RUNNER_TEST
+ try{
+  process.env.REMOTE_RUNNER_TEST='parent'
+  const key=process.platform==='win32'?'Remote_Runner_Test':'REMOTE_RUNNER_TEST'
+  const env={[key]:'child-only-value',EXTRA:''}
+  const script='console.log(JSON.stringify([process.env.REMOTE_RUNNER_TEST.length,process.env.EXTRA===""]))'
+  const request={job_id:jobId(1),argv:[process.execPath,'-e',script],cwd:dir}
+  await expect(runner.run('owner',host,'exec',{...request,env:{TERN_PANE:'bad'}})).rejects.toThrow('invalid env')
+  const started=await runner.run('owner',host,'exec',{...request,env})
+  expect(process.env.REMOTE_RUNNER_TEST).toBe('parent')
+  await runner.run('owner',host,'exec',{...request,job_id:jobId(2)})
+  const done=await waitJob(runner,'owner',request.job_id)
+  expect(JSON.parse(done.stdout!)).toEqual(['child-only-value'.length,true])
+  expect(JSON.parse((await waitJob(runner,'owner',jobId(2))).stdout!)[0]).toBe('parent'.length)
+  const row=db.query('SELECT * FROM remote_runner_jobs WHERE job_id=?').get(request.job_id)
+  expect(row).toMatchObject({env_digest:envDigest(env)})
+  expect(JSON.stringify([started,done,row])).not.toContain('child-only-value')
+  const replay=await runner.run('owner',host,'exec',{...request,env:{EXTRA:'',[key]:'child-only-value'}})
+  expect(replay.startedAt).toBe(done.startedAt)
+  await expect(runner.run('owner',host,'exec',{...request,env:{...env,EXTRA:'changed'}})).rejects.toThrow('different request')
+  await expect(runner.run('owner',host,'exec',request)).rejects.toThrow('different request')
+ }finally{
+  if(saved===undefined)delete process.env.REMOTE_RUNNER_TEST
+  else process.env.REMOTE_RUNNER_TEST=saved
   await runner.close()
   db.close()
   rmSync(dir,{recursive:true,force:true})
@@ -570,6 +617,9 @@ test('legacy database tails remain readable with truthful dropped bytes',async()
  try{
   const status=await runner.run('owner',host,'status',{job_id:id})
   expect(status.stdout).toBe(text)
+  const legacy={job_id:id,argv:['legacy'],cwd:dir}
+  expect(await runner.run('owner',host,'exec',{...legacy,env:{}})).toEqual(status)
+  await expect(runner.run('owner',host,'exec',{...legacy,env:{A:'1'}})).rejects.toThrow('different request')
   const page=await runner.run('owner',host,'output',{job_id:id})
   expect(page).toMatchObject({text,offset:0,next_offset:Buffer.byteLength(text),has_more:false,truncated:true,dropped_bytes:1234})
   const mid=await runner.run('owner',host,'output',{job_id:id,offset:5})

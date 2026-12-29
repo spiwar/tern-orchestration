@@ -139,6 +139,21 @@ test('validates optional known byte counts on status only',async()=>{
  await expect(send(receiver,{...payload,op:'cancel',args:{job_id:job}})).rejects.toThrow('unknown job')
 })
 
+test('exec validates env before creating a workspace and forwards overrides to the runner',async()=>{
+ const {receiver,policy,dir}=setup()
+ policy.enable(true)
+ const payload={owner:'c1',op:'exec',project,receiver_id:policy.settings().receiver_id}
+ const cwd=join(dir,'workspaces',project)
+ const args={job_id:job,argv:[process.execPath,'-e','process.exit(0)'],cwd}
+ for(const env of [null,[],{A:1},{'A=B':'x'},{A:'x\0'},{tern_orch_token:'x'}]){
+  await expect(send(receiver,{...payload,args:{...args,env}})).rejects.toThrow('invalid env')
+ }
+ expect(existsSync(cwd)).toBe(false)
+ const {result}=await call(receiver,{...payload,args:{...args,env:{A:'receiver-only'}}})
+ expect(JSON.stringify(result)).not.toContain('receiver-only')
+ await expect(send(receiver,{...payload,args})).rejects.toThrow('different request')
+})
+
 test('status forwards known byte counts to active jobs',async()=>{
  const {receiver,policy,dir}=setup()
  policy.enable(true)

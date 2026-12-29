@@ -2,7 +2,7 @@ import {statfsSync,statSync} from 'node:fs'
 import * as os from 'node:os'
 import {join} from 'node:path'
 import type {Broker} from './broker'
-import {argvArg,safePath,toolchainsArg,validHost,type Peer,type RemotePolicy} from './remote-policy'
+import {argvArg,envArg,safePath,toolchainsArg,validHost,type Peer,type RemotePolicy} from './remote-policy'
 import {RemoteRunner} from './remote-runner'
 import {RemoteFiles} from './remote-files'
 
@@ -54,13 +54,13 @@ function helloArgs(value:unknown){
 
 function execArgs(value:unknown){
  if(!object(value))throw new Error('invalid request')
- only(value,['job_id','argv','cwd','timeout_ms'])
+ only(value,['job_id','argv','cwd','timeout_ms','env'])
  const job_id=jobId(value.job_id)
  const argv=argvArg(value.argv)
  if(typeof value.cwd!=='string'||!value.cwd)throw new Error('invalid request')
  const timeout_ms=value.timeout_ms
  if(timeout_ms!==undefined&&(!Number.isSafeInteger(timeout_ms)||timeout_ms<=0||timeout_ms>maxTimeout))throw new Error('invalid request')
- return {job_id,argv,cwd:value.cwd,timeout_ms}
+ return {job_id,argv,cwd:value.cwd,timeout_ms,env:envArg(value.env)}
 }
 
 function countArg(value:unknown){
@@ -237,13 +237,14 @@ export class RemoteReceiver{
   return result
  }
 
- private async exec(peer:Peer,owner:string,host:string,value:{job_id:string;argv:string[];cwd:string;timeout_ms?:number}){
+ private async exec(peer:Peer,owner:string,host:string,value:ReturnType<typeof execArgs>){
   const cwd=safePath(peer,value.cwd,false)
   let directory=false
   try{directory=statSync(cwd).isDirectory()}catch{throw new Error('invalid request')}
   if(!directory)throw new Error('invalid request')
   const request:any={job_id:value.job_id,argv:value.argv,cwd}
   if(value.timeout_ms!==undefined)request.timeout_ms=value.timeout_ms
+  if(value.env)request.env=value.env
   return this.runner.run(owner,host,'exec',request)
  }
 

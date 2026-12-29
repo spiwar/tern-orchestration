@@ -1,6 +1,6 @@
 import type {Database} from 'bun:sqlite'
 import {spawnSync} from 'node:child_process'
-import {randomBytes} from 'node:crypto'
+import {createHash,randomBytes} from 'node:crypto'
 import {lstatSync,mkdirSync,readFileSync,realpathSync,statSync} from 'node:fs'
 import {basename,dirname,isAbsolute,join,parse,relative,resolve,sep} from 'node:path'
 import type {CoordinatorBinding} from './types'
@@ -35,6 +35,33 @@ export function argvArg(value:unknown):string[]{
  }
  if(!argv[0])throw new Error('invalid argv')
  return argv
+}
+
+export function reservedEnvironmentKey(key:string):boolean{
+ const name=key.toUpperCase()
+ return name.startsWith('TERN_ORCH_')||name.startsWith('TERN_EMOJI_')||name==='TERN_PANE'||name==='TERN_WINDOW_PANE'||name==='TERN_WINDOW_KEY'
+}
+
+export function envArg(value:unknown):Record<string,string>|undefined{
+ if(value===undefined)return undefined
+ if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('invalid env')
+ const prototype=Object.getPrototypeOf(value)
+ if(prototype!==null&&prototype!==Object.prototype)throw new Error('invalid env')
+ const env:Record<string,string>=Object.create(null)
+ const seen=new Set<string>()
+ for(const key of Object.keys(value).sort()){
+  const item=(value as Record<string,unknown>)[key]
+  const name=isWindows?key.toUpperCase():key
+  if(!key||/[=\0]/.test(key)||reservedEnvironmentKey(key)||seen.has(name)||typeof item!=='string'||item.includes('\0'))throw new Error('invalid env')
+  seen.add(name)
+  env[key]=item
+ }
+ return seen.size?env:undefined
+}
+
+export function envDigest(env:Record<string,string>|undefined):string|null{
+ const canonical=envArg(env)
+ return canonical?createHash('sha256').update(JSON.stringify(canonical)).digest('hex'):null
 }
 
 export function toolchainsArg(value:unknown):string[]|undefined{

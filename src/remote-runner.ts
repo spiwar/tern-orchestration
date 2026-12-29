@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto'
 import {mkdir,open,type FileHandle} from 'node:fs/promises'
 import {isAbsolute,join} from 'node:path'
 import {SupervisedProcess,type TerminationVerdict} from './supervised-process'
-import type {Job} from './remote-policy'
+import {envArg,envDigest,reservedEnvironmentKey,type Job} from './remote-policy'
 
 export const retainedOutputBytes=64*1024
 export const outputPageBytes=16*1024
@@ -23,6 +23,7 @@ type Row={
  argv:string
  cwd:string
  timeout_ms:number|null
+ env_digest:string|null
  state:Job['state']
  started_at:number
  ended_at:number|null
@@ -62,7 +63,7 @@ type ActiveJob={
  done:Promise<void>
  resolveDone:()=>void
 }
- type ParsedExec={job_id:string;argv:string[];cwd:string;timeout_ms?:number}
+type ParsedExec={job_id:string;argv:string[];cwd:string;timeout_ms?:number;env?:Record<string,string>}
 type ParsedStatus={job_id:string;known_stdout?:number;known_stderr?:number}
 type ActiveStatus=Job&{stdout_bytes:number;stderr_bytes:number}
 
@@ -206,15 +207,14 @@ function pageBytes(buffer:Buffer,start:number,total:number){
  return {offset:from,next_offset:from+slice.length,has_more:from+slice.length<total,text}
 }
 
-function cleanEnvironment(){
- const env:Record<string,string>={}
+function cleanEnvironment(overrides?:Record<string,string>){
+ const env:Record<string,string>=Object.create(null)
+ const replaced=process.platform==='win32'&&overrides?new Set(Object.keys(overrides).map(key=>key.toUpperCase())):undefined
  for(const [key,value] of Object.entries(process.env)){
-  if(value===undefined)continue
-  const name=key.toUpperCase()
-  if(name.startsWith('TERN_ORCH_')||name.startsWith('TERN_EMOJI_')||name==='TERN_PANE'||name==='TERN_WINDOW_PANE'||name==='TERN_WINDOW_KEY')continue
+  if(value===undefined||reservedEnvironmentKey(key)||replaced?.has(key.toUpperCase()))continue
   env[key]=value
  }
- return env
+ return Object.assign(env,overrides)
 }
 
 function keyOf(owner:string,id:string){
@@ -255,7 +255,7 @@ function parseExec(args:unknown):ParsedExec{
  if(typeof cwd!=='string'||!cwd||cwd.includes('\0')||!isAbsolute(cwd))throw new Error('invalid request')
  const timeout='timeout_ms' in args?args.timeout_ms:undefined
  if(timeout!==undefined&&(typeof timeout!=='number'||!Number.isSafeInteger(timeout)||timeout<=0||timeout>maxTimerMs))throw new Error('invalid request')
- return {job_id,argv,cwd,timeout_ms:timeout}
+ return {job_id,argv,cwd,timeout_ms:timeout,env:envArg('env' in args?args.env:undefined)}
 }
 
 function parseStatus(args:unknown):ParsedStatus{
@@ -292,6 +292,7 @@ export class RemoteRunner{
   this.db.exec(`CREATE TABLE IF NOT EXISTS remote_runner_jobs(
    owner TEXT NOT NULL,
    job_id TEXT NOT NULL,
+   env_digest TEXT,
    host TEXT NOT NULL,
    argv TEXT NOT NULL,
    cwd TEXT NOT NULL,
@@ -309,6 +310,7 @@ export class RemoteRunner{
    PRIMARY KEY(owner,job_id)
   )`)
   const columns=this.db.query<{name:string},[]>('PRAGMA table_info(remote_runner_jobs)').all()
+  if(!columns.some(column=>column.name==='env_digest'))this.db.exec('ALTER TABLE remote_runner_jobs ADD COLUMN env_digest TEXT')
   if(!columns.some(column=>column.name==='log_format'))this.db.exec('ALTER TABLE remote_runner_jobs ADD COLUMN log_format INTEGER NOT NULL DEFAULT 0')
   this.db.run("UPDATE remote_runner_jobs SET state='unknown',ended_at=COALESCE(ended_at,?),error=COALESCE(error,?) WHERE state='running'",[Date.now(),'runner restarted; process outcome unverifiable'])
  }
@@ -385,15 +387,16 @@ export class RemoteRunner{
  private async exec(owner:string,host:string,args:unknown):Promise<Job>{
   const request=parseExec(args)
   const key=keyOf(owner,request.job_id)
+  const digest=envDigest(request.env)
   const existing=this.row(owner,request.job_id)
   if(existing){
-   if(existing.host!==host||existing.argv!==JSON.stringify(request.argv)||existing.cwd!==request.cwd||existing.timeout_ms!==(request.timeout_ms??null))throw new Error('job id was already used for a different request')
+   if(existing.host!==host||existing.argv!==JSON.stringify(request.argv)||existing.cwd!==request.cwd||existing.timeout_ms!==(request.timeout_ms??null)||existing.env_digest!==digest)throw new Error('job id was already used for a different request')
    await this.starting.get(key)
    const active=this.active.get(key)
    return active?this.activeJob(active):toJob(this.row(owner,request.job_id)!)
   }
   const startedAt=Date.now()
-  this.db.run('INSERT INTO remote_runner_jobs(owner,job_id,host,argv,cwd,timeout_ms,state,started_at,log_format) VALUES (?,?,?,?,?,?,?,?,1)',[owner,request.job_id,host,JSON.stringify(request.argv),request.cwd,request.timeout_ms??null,'running',startedAt])
+  this.db.run('INSERT INTO remote_runner_jobs(owner,job_id,host,argv,cwd,timeout_ms,env_digest,state,started_at,log_format) VALUES (?,?,?,?,?,?,?,?,?,1)',[owner,request.job_id,host,JSON.stringify(request.argv),request.cwd,request.timeout_ms??null,digest,'running',startedAt])
   const gate=Promise.withResolvers<void>()
   this.starting.set(key,gate.promise)
   let stdoutHandle:FileHandle|undefined
@@ -411,7 +414,7 @@ export class RemoteRunner{
    const done=Promise.withResolvers<void>()
    let proc:SupervisedProcess
    try{
-    proc=new SupervisedProcess(request.argv,{cwd:request.cwd,env:cleanEnvironment(),stderr:text=>{
+    proc=new SupervisedProcess(request.argv,{cwd:request.cwd,env:cleanEnvironment(request.env),stderr:text=>{
      if(!active)return Promise.resolve()
      return this.append(active,'stderr',Buffer.from(text))
     }})
