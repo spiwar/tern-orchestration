@@ -112,14 +112,14 @@ test('refreshWorkerProse resolves late targets and restores raw text when target
  expect(refreshWorkerProse(node,'w_own',[own])).toBe(false)
 })
 
-test('worker inline chat marks own jobs and rejects forged or cross-owner clicks',async()=>{
+for(const screen of [false,true])test(`worker ${screen?'screen':'inline'} chat refreshes marks and restricts job clicks to its owner`,async()=>{
  const own=worker('w_own','Builder',{status:'running',jobs:[job({id:'bg_own',label:'Tests',status:'running'})]})
  const other=worker('w_other','Reviewer',{status:'done',jobs:[job({id:'bg_other',sessionId:'s_other',label:'Deploy',status:'failed'})]})
  let workers=[own,other]
  const ownRef=fleetJobs([own],[])[0].ref
  const otherRef=fleetJobs([other],[])[0].ref
  const raw=`agent://w_own agent://w_other proc://${ownRef} proc://${otherRef} agent://ghost`
- const {p,frames,ops}=await openMarkChat(false,raw,()=>workers)
+ const {p,frames,ops,sf}=await openMarkChat(screen,raw,()=>workers)
  const md=addedNodes(ops()).find(node=>node.k==='md'&&String(node.p?.text??'').includes('Builder'))!
  expect(md.p?.text).toBe(`Builder Reviewer Tests proc://${otherRef} agent://ghost`)
  expect(md.p?.marks).toEqual([
@@ -130,19 +130,21 @@ test('worker inline chat marks own jobs and rejects forged or cross-owner clicks
  const open=spyOn(p,'openWorkerChat').mockImplementation(()=>undefined)
  const click=(value:string,id=md.id)=>{
   frames.length=0
-  expect(p.input(oscEvent({sf:'acp',ev:'action',id,act:'fleet.thread',value})).length).toBe(0)
+  expect(p.input(oscEvent({sf:screen?sf:'acp',ev:'action',id,act:'fleet.thread',value})).length).toBe(0)
   return ops()
  }
  expect(click(ownRef)).toContainEqual(expect.arrayContaining(['add','orch.overlay.jobs','layer']))
  expect(click(otherRef).some(op=>op[0]==='add'&&op[1]==='orch.overlay.jobs')).toBe(false)
  expect(open).not.toHaveBeenCalled()
- expect(click('bg_own').some(op=>op[0]==='add'&&op[1]==='orch.overlay.jobs')).toBe(false)
- expect(open).not.toHaveBeenCalled()
- click('w_other')
- expect(open).toHaveBeenCalledWith('w_other')
- open.mockClear()
- expect(click(ownRef,'orch.chat.w_own.missing').some(op=>op[0]==='add'&&op[1]==='orch.overlay.jobs')).toBe(false)
- expect(open).not.toHaveBeenCalled()
+ if(!screen){
+  expect(click('bg_own').some(op=>op[0]==='add'&&op[1]==='orch.overlay.jobs')).toBe(false)
+  expect(open).not.toHaveBeenCalled()
+  click('w_other')
+  expect(open).toHaveBeenCalledWith('w_other')
+  open.mockClear()
+  expect(click(ownRef,'orch.chat.w_own.missing').some(op=>op[0]==='add'&&op[1]==='orch.overlay.jobs')).toBe(false)
+  expect(open).not.toHaveBeenCalled()
+ }
  workers=[{...own,status:'done',jobs:[{...own.jobs![0],status:'failed'}]},other]
  frames.length=0
  p.workersUpdated()
@@ -151,6 +153,7 @@ test('worker inline chat marks own jobs and rejects forged or cross-owner clicks
   {t:'Reviewer',href:'agent://w_other',status:'done'},
   {t:'Tests',href:`job://${ownRef}`,status:'failed'},
  ]}])
+ if(screen)return
  workers=[{...own,status:'done',jobs:[]},other]
  frames.length=0
  p.workersUpdated()
@@ -160,34 +163,4 @@ test('worker inline chat marks own jobs and rejects forged or cross-owner clicks
   {t:'Reviewer',href:'agent://w_other',status:'done'},
  ]}])
  expect(removed).toContainEqual(['text',md.id,'replace',`Builder Reviewer proc://${ownRef} proc://${otherRef} agent://ghost`])
-})
-
-test('worker screen marks and refreshes statuses while restricting job clicks to its owner',async()=>{
- const own=worker('w_own','Builder',{status:'running',jobs:[job({id:'bg_own',label:'Tests',status:'running'})]})
- const other=worker('w_other','Reviewer',{status:'done',jobs:[job({id:'bg_other',sessionId:'s_other',label:'Deploy',status:'failed'})]})
- let workers=[own,other]
- const ownRef=fleetJobs([own],[])[0].ref
- const otherRef=fleetJobs([other],[])[0].ref
- const raw=`agent://w_own proc://${ownRef} proc://${otherRef}`
- const {p,frames,ops,sf}=await openMarkChat(true,raw,()=>workers)
- const md=addedNodes(ops()).find(node=>node.k==='md'&&String(node.p?.text??'').includes('Builder'))!
- expect(md.p?.text).toBe(`Builder Tests proc://${otherRef}`)
- expect(md.p?.marks).toEqual([
-  {t:'Builder',href:'agent://w_own',status:'running'},
-  {t:'Tests',href:`job://${ownRef}`,status:'running'},
- ])
- const click=(value:string)=>{
-  frames.length=0
-  expect(p.input(oscEvent({sf,ev:'action',id:md.id,act:'fleet.thread',value})).length).toBe(0)
-  return ops()
- }
- expect(click(ownRef)).toContainEqual(expect.arrayContaining(['add','orch.overlay.jobs','layer']))
- expect(click(otherRef).some(op=>op[0]==='add'&&op[1]==='orch.overlay.jobs')).toBe(false)
- workers=[{...own,status:'done',jobs:[{...own.jobs![0],status:'failed'}]},other]
- frames.length=0
- p.workersUpdated()
- expect(ops()).toContainEqual(['set',md.id,{marks:[
-  {t:'Builder',href:'agent://w_own',status:'done'},
-  {t:'Tests',href:`job://${ownRef}`,status:'failed'},
- ]}])
 })

@@ -1,62 +1,9 @@
-import {afterEach,expect,test} from 'bun:test'
-import {mkdtempSync,rmSync} from 'node:fs'
-import {tmpdir} from 'node:os'
-import {join} from 'node:path'
-import {Broker,type RuntimeLike} from '../src/broker'
+import {expect,test} from 'bun:test'
 import {MonitorStore} from '../src/monitor-store'
-import type {Config,Evidence} from '../src/monitor-types'
-import type {CoordinatorBinding} from '../src/types'
+import type {Evidence} from '../src/monitor-types'
+import {attach,configure,history,localConfig,monitorFixtures,spawnWorker,tick,until} from './helpers/monitor-fixtures'
 
-class ManualRuntime implements RuntimeLike{
- async start(){}
- async stop(){}
- async cancel(){}
-}
-
-const tick=async()=>{
- const {promise,resolve}=Promise.withResolvers<void>()
- setImmediate(resolve)
- await promise
-}
-async function until<T>(read:()=>T|undefined,timeout=4000){
- const deadline=Date.now()+timeout
- while(Date.now()<deadline){
-  const value=read()
-  if(value!==undefined)return value
-  await tick()
- }
- throw new Error('Timed out waiting for monitor state')
-}
-
-const dirs:string[]=[]
-const brokers:Broker[]=[]
-afterEach(async()=>{
- for(const broker of brokers.splice(0).reverse())await broker.stop()
- for(const dir of dirs.splice(0).reverse())rmSync(dir,{recursive:true,force:true})
-})
-
-function tempDir(){const dir=mkdtempSync(join(tmpdir(),'orch-mon-override-'));dirs.push(dir);return dir}
-async function setup(){
- const dir=tempDir()
- const broker=new Broker({dataDir:dir,quietGraceMs:5,runtimeFactory:()=>new ManualRuntime()})
- brokers.push(broker)
- await broker.start()
- return {broker,dir}
-}
-function attach(broker:Broker,pane='pane',windowKey='win',sessionId='sess',cwd?:string){
- return broker.attachCoordinator({pane,windowKey,connection:crypto.randomUUID(),provider:'codex',sessionId,cwd})
-}
-const localConfig=(over:Partial<Config>={}):Config=>({scope:'session',mode:'observe',cadence:'manual',backend:'local',model:'rules',...over})
-async function spawnWorker(broker:Broker,binding:CoordinatorBinding,dir:string,task='work'){
- const worker=broker.store.createWorker({task:'seed',coordinatorId:binding.id,pane:binding.pane,cwd:dir,status:'done'})
- const receipt=await broker.sendToWorker(worker.id,task,'queue',binding)
- if(!('dispatch_id' in receipt)||typeof receipt.dispatch_id!=='string')throw new Error('worker did not start')
- return {workerId:worker.id,dispatchId:receipt.dispatch_id}
-}
-async function configure(broker:Broker,binding:CoordinatorBinding,config:Config){
- return broker.monitor.action({action:'configure',coordinatorId:binding.id,generation:binding.generation,config})
-}
-function history(broker:Broker,id:string){return new MonitorStore(broker.store.db).history(id,0)}
+const {setup}=monitorFixtures()
 
 test('binds overrides to the operation fingerprint instead of display evidence',async()=>{
  const {broker,dir}=await setup()

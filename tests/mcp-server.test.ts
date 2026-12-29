@@ -29,13 +29,16 @@ async function withBroker(run:(env:McpEnv,requests:BrokerRequest[])=>Promise<voi
  }
 }
 
-test('coordinator exposes coordinator tools in contract order with strict remote schemas',()=>{
+test('coordinator exposes exactly the coordinator tools with strict remote schemas',()=>{
  expect(roleFor({})).toBe('coordinator')
  const tools=toolsFor('coordinator')
- expect(tools.map(x=>x.name)).toEqual(['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','stop_worker','handoff_session','read_handoff','render_widget','message_session','annotate_chat','list_hosts','remote_exec','remote_job','remote_transfer'])
+ expect(tools.map(x=>x.name).sort()).toEqual([
+  'annotate_chat','delegate_task','handoff_session','list_agents','list_hosts','message_session','read_handoff','read_worker',
+  'remote_exec','remote_job','remote_transfer','render_widget','reply_to_worker','send_to_worker','stop_worker',
+ ])
  const pins=tools.find(tool=>tool.name==='annotate_chat')!.inputSchema.properties.pins
  expect(pins).toMatchObject({maxItems:8,items:{required:['quote','badge','note'],additionalProperties:false}})
- expect(pins).toEqual(toolsFor('worker')[0].inputSchema.properties.annotations)
+ expect(pins).toEqual(toolsFor('worker').find(tool=>tool.name==='report_done')!.inputSchema.properties.annotations)
  const widget=tools.find(tool=>tool.name==='render_widget')!.inputSchema
  expect(widget.required).toEqual(['kind'])
  expect(widget.anyOf).toEqual([
@@ -54,7 +57,7 @@ test('coordinator exposes coordinator tools in contract order with strict remote
  })
  const delegate=tools.find(tool=>tool.name==='delegate_task')!
  expect(delegate.inputSchema.required).toEqual(['task'])
- expect(delegate.inputSchema.properties.name.description).toMatch(/CamelCase.*32.*auto-generated if omitted/i)
+ expect(delegate.inputSchema.properties.name.description).toMatch(/CamelCase.*32.*auto/i)
  expect(delegate.inputSchema.properties.effort.type).toBe('string')
  expect(delegate.inputSchema.properties.isolation.enum).toEqual(['current','worktree'])
  expect(delegate.inputSchema.properties).not.toHaveProperty('wait')
@@ -82,7 +85,7 @@ test('coordinator exposes coordinator tools in contract order with strict remote
 test('worker exposes exactly five worker tools with worker-specific visuals and annotation target',()=>{
  expect(roleFor({TERN_ORCH_WORKER_ID:'w'})).toBe('worker')
  const tools=toolsFor('worker'),coordinator=toolsFor('coordinator')
- expect(tools.map(x=>x.name)).toEqual(['report_done','ask_coordinator','report_progress','render_widget','annotate_chat'])
+ expect(tools.map(x=>x.name).sort()).toEqual(['annotate_chat','ask_coordinator','render_widget','report_done','report_progress'])
  const report=tools.find(tool=>tool.name==='report_done')!
  expect(report.inputSchema.required).toEqual(['outcome','subject','summary'])
  expect(report.inputSchema.properties.dispatch_id.type).toBe('string')

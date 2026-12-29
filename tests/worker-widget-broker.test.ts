@@ -82,6 +82,24 @@ async function workerView(b:Broker,workerId:string,binding?:CoordinatorBinding){
  return await response.json() as WorkerView
 }
 
+async function expectInert(url:string,actionToken:string){
+ const page=await (await fetch(url)).text()
+ expect(page).not.toContain('ternWidget')
+ expect(page).not.toContain(actionToken)
+ return page
+}
+
+async function expectGrant(b:Broker,url:string,actionToken:string){
+ const grant=new URL(url).searchParams.get('grant')!
+ expect(grant).toMatch(/^[a-f0-9]{64}$/)
+ expect(grant).not.toBe(actionToken)
+ const page=await (await fetch(url)).text()
+ expect(page).toContain('window.ternWidget')
+ expect(page).toContain(actionToken)
+ expect(page).not.toContain(b.token)
+ await expectInert(url.slice(0,-1)+(grant.endsWith('0')?'1':'0'),actionToken)
+}
+
 const doc={kind:'doc',title:'Draft',spec:{text:'Review'}}
 const html={kind:'html',title:'Poll',html:'<button>Vote</button>'}
 
@@ -106,11 +124,8 @@ test('worker widgets stay inline and standalone widgets cannot be promoted or op
  expect(JSON.stringify(view)).not.toContain(record.actionToken!)
  const grantUrl=view.widgets?.[0].url!
  expect(grantUrl).toStartWith(b.url+'/artifacts/'+receipt.widget_id+'?grant=')
- const grantPage=await (await fetch(grantUrl)).text()
- expect(grantPage).toContain('window.ternWidget')
- expect(grantPage).toContain(record.actionToken!)
- expect(grantPage).not.toContain(b.token)
- expect(await (await fetch(b.url+'/artifacts/'+receipt.widget_id)).text()).not.toContain('ternWidget')
+ await expectGrant(b,grantUrl,record.actionToken!)
+ await expectInert(b.url+'/artifacts/'+receipt.widget_id,record.actionToken!)
  const owner=attach(b)
  for(const [path,init] of [
   ['/api/widgets',{body:{kind:'reference',widget_id:receipt.widget_id}}],
@@ -121,7 +136,7 @@ test('worker widgets stay inline and standalone widgets cannot be promoted or op
  b.finish(worker.id,dispatch.id,'done')
  const settled=await workerView(b,worker.id)
  expect(settled.widgets?.[0].url).toBe(b.url+'/artifacts/'+receipt.widget_id)
- expect(await (await fetch(settled.widgets?.[0].url!)).text()).not.toContain('ternWidget')
+ await expectInert(settled.widgets?.[0].url!,record.actionToken!)
 })
 
 test('worker widget route requires an active worker capability and validates input',async()=>{
@@ -244,19 +259,8 @@ test('reference promotes worker widgets in place and viewers receive redacted gr
  expect(JSON.stringify(viewerSnapshot)).not.toContain(htmlRecord.actionToken!)
  expect(JSON.stringify(viewerSnapshot)).not.toContain(htmlRecord.htmlPath!)
  expect(JSON.stringify(viewerSnapshot)).not.toContain(b.token)
- const viewerArtifact=await (await fetch(viewerRead.url)).text()
- expect(viewerArtifact).not.toContain('ternWidget')
- expect(viewerArtifact).not.toContain(htmlRecord.actionToken!)
- const ownerGrant=new URL(ownerSnapshotWidget.url).searchParams.get('grant')!
- expect(ownerGrant).toMatch(/^[a-f0-9]{64}$/)
- expect(ownerGrant).not.toBe(htmlRecord.actionToken)
- const ownerPage=await (await fetch(ownerSnapshotWidget.url)).text()
- expect(ownerPage).toContain('window.ternWidget')
- expect(ownerPage).toContain(htmlRecord.actionToken!)
- expect(ownerPage).not.toContain(b.token)
- const tampered=await (await fetch(ownerSnapshotWidget.url.slice(0,-1)+(ownerGrant.endsWith('0')?'1':'0'))).text()
- expect(tampered).not.toContain('ternWidget')
- expect(tampered).not.toContain(htmlRecord.actionToken!)
+ await expectInert(viewerRead.url,htmlRecord.actionToken!)
+ await expectGrant(b,ownerSnapshotWidget.url,htmlRecord.actionToken!)
  expect((await call(b,`/api/widgets/${docReceipt.widget_id}`,{token:b.token,binding:owner})).status).toBe(200)
  expect((await call(b,`/api/widgets/${docReceipt.widget_id}`,{token:b.token,binding:viewer})).status).toBe(200)
  expect((await call(b,`/api/widgets/${docReceipt.widget_id}/open`,{token:b.token,binding:viewer,body:{}})).status).toBe(403)
@@ -372,57 +376,46 @@ test('worker HTML grants bind to the current writable owner and revoke across tr
  const record=b.store.getWidget(receipt.widget_id)!
  const ownerView=await workerView(b,worker.id,owner)
  const ownerUrl=ownerView.widgets![0].url!
- const ownerGrant=new URL(ownerUrl).searchParams.get('grant')!
- expect(ownerGrant).toMatch(/^[a-f0-9]{64}$/)
- expect(ownerGrant).not.toBe(record.actionToken)
- const ownerPage=await (await fetch(ownerUrl)).text()
- expect(ownerPage).toContain('window.ternWidget')
- expect(ownerPage).toContain(record.actionToken!)
- const tampered=await (await fetch(ownerUrl.slice(0,-1)+(ownerGrant.endsWith('0')?'1':'0'))).text()
- expect(tampered).not.toContain('ternWidget')
- expect(tampered).not.toContain(record.actionToken!)
+ await expectGrant(b,ownerUrl,record.actionToken!)
  const full=await (await create(b,token,worker.id,dispatch.id,{kind:'html',title:'Full',html:'<!doctype html><html><head><script>window.workerFirst="yes"</script></head><body>Full</body></html>'})).json()
  const fullView=await workerView(b,worker.id,owner)
  const fullWidget=fullView.widgets!.find(w=>w.id===full.widget_id)!
  const fullPage=await (await fetch(fullWidget.url!)).text()
  expect(fullPage.indexOf('window.ternWidget')).toBeGreaterThan(-1)
  expect(fullPage.indexOf('window.ternWidget')).toBeLessThan(fullPage.indexOf('window.workerFirst'))
- const fullInert=await (await fetch(b.url+'/artifacts/'+full.widget_id)).text()
- expect(fullInert).not.toContain('ternWidget')
+ const fullInert=await expectInert(b.url+'/artifacts/'+full.widget_id,b.store.getWidget(full.widget_id)!.actionToken!)
  expect(fullInert).toContain('window.workerFirst')
  b.transferOwnership(owner.id,target.id,false,[worker.id])
- expect(await (await fetch(ownerUrl)).text()).not.toContain('ternWidget')
- expect(await (await fetch(ownerUrl)).text()).not.toContain(record.actionToken!)
+ await expectInert(ownerUrl,record.actionToken!)
  expect((await call(b,`/api/workers/${worker.id}/view`,{token:b.token,binding:owner})).status).toBe(403)
  const targetView=await workerView(b,worker.id,target)
  const targetUrl=targetView.widgets!.find(w=>w.id===receipt.widget_id)!.url!
  expect(targetUrl).toBe(b.url+'/artifacts/'+receipt.widget_id)
- expect(await (await fetch(targetUrl)).text()).not.toContain('ternWidget')
- expect(await (await fetch(targetUrl)).text()).not.toContain(record.actionToken!)
+ await expectInert(targetUrl,record.actionToken!)
  const targetLive=await openStream(b,'/tray/stream',target)
  expect((await call(b,'/api/widgets',{token:b.token,binding:target,body:{kind:'reference',widget_id:receipt.widget_id}})).status).toBe(200)
  const promotedEvent=await targetLive.next(e=>e.type==='render_widget')
  expect(promotedEvent.widget.url).toBe(b.url+'/artifacts/'+receipt.widget_id)
- expect(await (await fetch(promotedEvent.widget.url)).text()).not.toContain('ternWidget')
+ await expectInert(promotedEvent.widget.url,record.actionToken!)
  b.sessions.detach(target)
  const reconnected=b.attachCoordinator({provider:'codex',sessionId:'Target',connection:'reconnect',pane:target.pane,windowKey:target.windowKey,cwd:dir})
  expect(reconnected.id).toBe(target.id)
  expect(reconnected.generation).toBeGreaterThan(target.generation)
- expect(await (await fetch(targetUrl)).text()).not.toContain('ternWidget')
+ await expectInert(targetUrl,record.actionToken!)
  const reconnectedUrl=(await workerView(b,worker.id,reconnected)).widgets!.find(w=>w.id===receipt.widget_id)!.url!
  expect(reconnectedUrl).toBe(b.url+'/artifacts/'+receipt.widget_id)
- expect(await (await fetch(reconnectedUrl)).text()).not.toContain('ternWidget')
+ await expectInert(reconnectedUrl,record.actionToken!)
  await b.stop();broker=undefined
  const next=await start(dir!)
  const rebound=next.attachCoordinator({provider:'codex',sessionId:'Target',connection:'rebound',pane:target.pane,windowKey:target.windowKey,cwd:dir})
  expect(rebound.id).toBe(target.id)
  const resumedUrl=(await workerView(next,worker.id,rebound)).widgets!.find(w=>w.id===receipt.widget_id)!.url!
  expect(resumedUrl).toBe(next.url+'/artifacts/'+receipt.widget_id)
- expect(await (await fetch(resumedUrl)).text()).not.toContain('ternWidget')
+ await expectInert(resumedUrl,record.actionToken!)
  const resumedSnapshot=(await openStream(next,'/tray/stream',rebound)).snapshot
  const resumedWidget=resumedSnapshot.widgets.find((w:WidgetRecord)=>w.id===receipt.widget_id)
  expect(resumedWidget.url).toBe(next.url+'/artifacts/'+receipt.widget_id)
- expect(await (await fetch(resumedWidget.url)).text()).not.toContain('ternWidget')
+ await expectInert(resumedWidget.url,record.actionToken!)
 })
 
 test('transfer refresh keeps coordinator widgets beyond the tray snapshot limit',async()=>{

@@ -1,18 +1,9 @@
-import {afterEach,expect,test} from 'bun:test'
-import {mkdtempSync,rmSync} from 'node:fs'
-import {tmpdir} from 'node:os'
-import {join} from 'node:path'
-import {Broker,type RuntimeLike} from '../src/broker'
+import {expect,test} from 'bun:test'
 import {MonitorStore} from '../src/monitor-store'
-import type {Config,Evidence} from '../src/monitor-types'
-import type {CoordinatorBinding} from '../src/types'
+import type {Evidence} from '../src/monitor-types'
+import {attach,configure,history,httpConfig,localConfig,monitorFixtures,spawnWorker} from './helpers/monitor-fixtures'
 
-class ManualRuntime implements RuntimeLike{
- async start(){}
- async stop(){}
- async cancel(){}
-}
-
+const {setup,stop,reviewer}=monitorFixtures()
 const sleep=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms))
 async function until<T>(read:()=>T|undefined,timeout=4000){
  const deadline=Date.now()+timeout
@@ -23,75 +14,6 @@ async function until<T>(read:()=>T|undefined,timeout=4000){
  }
  throw new Error('Timed out waiting for monitor state')
 }
-
-const dirs:string[]=[]
-const brokers:Broker[]=[]
-const servers:Array<{stop:(force?:boolean)=>void}>=[]
-afterEach(async()=>{
- for(const server of servers.splice(0).reverse())server.stop(true)
- for(const broker of brokers.splice(0).reverse())await broker.stop()
- for(const dir of dirs.splice(0).reverse())rmSync(dir,{recursive:true,force:true})
-})
-
-function tempDir(){const dir=mkdtempSync(join(tmpdir(),'orch-mon-'));dirs.push(dir);return dir}
-async function setup(existing?:string){
- const dir=existing??tempDir()
- const broker=new Broker({dataDir:dir,quietGraceMs:5,runtimeFactory:()=>new ManualRuntime()})
- brokers.push(broker)
- await broker.start()
- return {broker,dir}
-}
-function attach(broker:Broker,pane='pane',windowKey='win',sessionId='sess',cwd?:string){
- return broker.attachCoordinator({pane,windowKey,connection:crypto.randomUUID(),provider:'codex',sessionId,cwd})
-}
-const localConfig=(over:Partial<Config>={}):Config=>({scope:'session',mode:'observe',cadence:'manual',backend:'local',model:'rules',...over})
-async function spawnWorker(broker:Broker,binding:CoordinatorBinding,dir:string,task='work'){
- const worker=broker.store.createWorker({task:'seed',coordinatorId:binding.id,pane:binding.pane,cwd:dir,status:'done'})
- const receipt=await broker.sendToWorker(worker.id,task,'queue',binding)
- if(!('dispatch_id' in receipt)||typeof receipt.dispatch_id!=='string')throw new Error('worker did not start')
- return {workerId:worker.id,dispatchId:receipt.dispatch_id}
-}
-async function configure(broker:Broker,binding:CoordinatorBinding,config:Config){
- return broker.monitor.action({action:'configure',coordinatorId:binding.id,generation:binding.generation,config})
-}
-function history(broker:Broker,id:string){return new MonitorStore(broker.store.db).history(id,0)}
-
-type ReviewFinding={rule:string;message:string;evidence:string}
-function reviewer(){
- let calls=0,hold=false
- const gates:Array<()=>void>=[]
- let findings:ReviewFinding[]=[]
- let usage:{prompt_tokens:number;completion_tokens:number;total_tokens:number}|undefined
- let failure:number|undefined
- const server=Bun.serve({
-  hostname:'127.0.0.1',port:0,
-  async fetch(){
-   calls++
-   if(hold){
-    const {promise,resolve}=Promise.withResolvers<void>()
-    gates.push(resolve)
-    await promise
-   }
-   if(failure!==undefined)return Response.json({error:'failed'},{status:failure})
-   return Response.json({
-    model:'monitor-model',
-    choices:[{message:{content:JSON.stringify({findings})}}],
-    ...(usage?{usage}:{}),
-   })
-  },
- })
- servers.push(server)
- return {
-  url:`http://127.0.0.1:${server.port}/v1/chat/completions`,
-  calls:()=>calls,
-  hold(value:boolean){hold=value},
-  findings(next:ReviewFinding[]){findings=next},
-  usage(next:{prompt_tokens:number;completion_tokens:number;total_tokens:number}){usage=next},
-  fail(status:number|undefined){failure=status},
-  release(){for(const gate of gates.splice(0))gate()},
- }
-}
-const httpConfig=(url:string,over:Partial<Config>={}):Config=>({scope:'session',mode:'advise',cadence:'manual',backend:'http',model:'monitor-model',endpoint:url,inputRate:1,outputRate:2,...over})
 
 test('monitor is opt-in, preserves intent and assignments across compaction and pauses cleanly',async()=>{
  const {broker,dir}=await setup()
@@ -520,10 +442,9 @@ test('detached history survives detach, disable and broker restart while overrid
  const blockedAgain=history(broker,reopened.id)[0]
  await broker.monitor.action({action:'override',coordinatorId:reopened.id,generation:reopened.generation,id:blockedAgain.id,confirmed:true})
  expect(broker.monitor.event(reopened,{kind:'permission',tool:'bash',text:'delete tests: tests/a.test.ts',status:'pending',workerId,dispatchId,key:'r4',at:4}).block).toBe(false)
- await broker.stop()
- brokers.splice(brokers.indexOf(broker),1)
+ await stop(broker)
  const restarted=await setup(dir)
- const again=restarted.broker.attachCoordinator({pane:'pane',windowKey:'win',connection:crypto.randomUUID(),provider:'codex',sessionId:'sess',cwd:dir})
+ const again=attach(restarted.broker,'pane','win','sess',dir)
  expect(again.id).toBe(binding.id)
  expect(again.generation).toBeGreaterThanOrEqual(reopened.generation)
  const restartedSnapshot=restarted.broker.monitor.snapshot(again)
@@ -855,8 +776,7 @@ test('close aborts in-flight reviews and monitor becomes inert',async()=>{
  const monitor=broker.monitor
  broker.monitor.event(binding,{kind:'intent',text:'do the task',at:1})
  await until(()=>server.calls()>=1?true:undefined)
- await broker.stop()
- brokers.splice(brokers.indexOf(broker),1)
+ await stop(broker)
  server.release()
  await sleep(100)
  expect(monitor.status(binding)).toEqual({enabled:false})

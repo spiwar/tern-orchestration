@@ -8,21 +8,18 @@ function view(sf='acp',toolDetail?:TspEvents['toolDetail']){
  const injected:string[]=[]
  const proxy=new TspProxy({workers:()=>[],action(){},toolDetail},frame=>{if(frame.startsWith('\x1b_tsp;f;'))injected.push(frame)})
  proxy.output(Buffer.from(apc('o',{id:sf,mode:'inline',role:sf==='acp'?'acp':'omp.session'})))
- const nodes=new Map<string,{parent:string;children:string[];props:Record<string,any>}>()
+ const nodes=new Map<string,Record<string,unknown>>()
+ const attach=(node:ProxyNode)=>{
+  nodes.set(node.id,{...node.p})
+  node.c?.forEach(attach)
+ }
  const apply=(ops:ProxyOp[])=>{
   for(const [op,id,parent,before,node] of ops){
-   if(op==='add'&&node&&typeof parent==='string'){
-    nodes.set(node.id,{parent,children:[],props:{...node.p}})
-    for(const child of node.c??[])nodes.get(node.id)!.children.push(child.id)
-    const attach=(child:ProxyNode,parentId:string)=>{
-     nodes.set(child.id,{parent:parentId,children:[],props:{...child.p}})
-     for(const grand of child.c??[]){nodes.get(child.id)!.children.push(grand.id);attach(grand,child.id)}
-    }
-    for(const child of node.c??[])attach(child,node.id)
-   }else if(op==='del')nodes.delete(id)
-   else if(op==='set'&&nodes.has(id)&&parent&&typeof parent==='object')Object.assign(nodes.get(id)!.props,parent)
+   if(op==='add'&&node&&typeof parent==='string')attach(node)
+   else if(op==='del')nodes.delete(id)
+   else if(op==='set'&&nodes.has(id)&&parent&&typeof parent==='object')Object.assign(nodes.get(id)!,parent)
    else if(op==='text'&&nodes.has(id)){
-    const props=nodes.get(id)!.props
+    const props=nodes.get(id)!
     props.text=parent==='append'?(typeof props.text==='string'?props.text:'')+String(before):before
    }
   }
@@ -45,10 +42,10 @@ function view(sf='acp',toolDetail?:TspEvents['toolDetail']){
   proxy.input(Buffer.from('\x1b]877;tsp;e;'+JSON.stringify(event)+'\x1b\\'))
   drain()
  }
- const props=(id:string)=>nodes.get(id)?.props
+ const props=(id:string)=>nodes.get(id)
  const text=(id:string)=>typeof props(id)?.text==='string'?props(id)!.text as string:undefined
  const ids=()=>[...nodes.keys()]
- return {proxy,nodes,send,settle,toggle,props,text,ids}
+ return {proxy,send,settle,toggle,props,text,ids}
 }
 
 const jobId='rj_'+'a'.repeat(32)

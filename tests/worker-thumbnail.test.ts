@@ -6,6 +6,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {encodePng} from '../src/composer-media-drop'
+import {pngChunk} from '../src/png'
 import {MAX_BLOB_BYTES,MAX_MEDIA_BYTES,MAX_SVG_BYTES,parseImageDimensions} from '../src/read-image-preview'
 import type {ToolEvent} from '../src/types'
 import {captureWorkerThumbnail,loadWorkerOriginal,originalImageAvailable,workerImagePath} from '../src/worker-thumbnail'
@@ -38,28 +39,10 @@ function noisePng(width:number,height:number,randomAlpha=false){
  return encodePng(rgba,width,height)
 }
 
-const crcTable=(()=>{
- const table=new Uint32Array(256)
- for(let n=0;n<256;n++){
-  let c=n
-  for(let k=0;k<8;k++)c=c&1?0xedb88320^(c>>>1):c>>>1
-  table[n]=c>>>0
- }
- return table
-})()
-function crc32(bytes:Uint8Array){
- let c=0xffffffff
- for(const byte of bytes)c=crcTable[(c^byte)&255]^(c>>>8)
- return (c^0xffffffff)>>>0
-}
 function padPng(base:Uint8Array,target:number){
- const data=Buffer.concat([Buffer.from('Comment\0'),Buffer.alloc(target-base.byteLength-12-8,0x41)])
- const length=Buffer.alloc(4)
- length.writeUInt32BE(data.length)
- const type=Buffer.from('tEXt')
- const crc=Buffer.alloc(4)
- crc.writeUInt32BE(crc32(Buffer.concat([type,data])))
- return Buffer.concat([base.subarray(0,base.length-12),length,type,data,crc,base.subarray(base.length-12)])
+ const data=Buffer.alloc(target-base.byteLength-12,0x41)
+ data.write('Comment\0')
+ return Buffer.concat([base.subarray(0,-12),pngChunk('tEXt',data),base.subarray(-12)])
 }
 
 async function withBlobDir<T>(dir:string|undefined,fn:()=>Promise<T>):Promise<T>{
@@ -116,6 +99,7 @@ describe('captureWorkerThumbnail',()=>{
    {width:1200,height:800,side:640},
    {width:120,height:60,side:120},
    {width:800,height:800,side:640},
+   {width:5000,height:50,side:640},
   ]
   for(const item of cases){
    const file=temp(`shot-${item.width}x${item.height}.png`)
@@ -130,6 +114,7 @@ describe('captureWorkerThumbnail',()=>{
    expect(thumbnail.path).toBe(file)
    expect(thumbnail.sourceHash).toBe(sha(original))
    expect(thumbnail.id).toBe(sha(bytes))
+   if(item.width>4096)expect(await originalImageAvailable(thumbnail)).toBe(true)
    expect(bytes.byteLength).toBeGreaterThan(0)
    expect(bytes.byteLength).toBeLessThanOrEqual(256*1024)
    expect(Buffer.from(bytes.subarray(0,4)).toString('ascii')).toBe('RIFF')
@@ -170,25 +155,6 @@ describe('captureWorkerThumbnail',()=>{
   expect(meta.height).toBe(640)
   expect(n!.thumbnail.width).toBe(640)
   expect(n!.thumbnail.height).toBe(640)
- })
-
- test('accepts wide originals beyond the 4096px transport cap',async()=>{
-  const file=temp('wide.png')
-  const original=pngBytes(5000,50,(x,y)=>[x%256,y%256,80])
-  await writeFile(file,original)
-  const result=await captureWorkerThumbnail(file)
-  expect(result).toBeDefined()
-  expect(result!.thumbnail.width).toBe(5000)
-  expect(result!.thumbnail.height).toBe(50)
-  expect(result!.thumbnail.path).toBe(file)
-  expect(result!.thumbnail.sourceHash).toBe(sha(original))
-  expect(result!.thumbnail.id).toBe(sha(result!.bytes))
-  expect(result!.bytes.byteLength).toBeLessThanOrEqual(256*1024)
-  const meta=await new Bun.Image(result!.bytes).metadata()
-  expect(meta.format).toBe('webp')
-  expect(meta.width).toBe(640)
-  expect(Math.abs(meta.height-Math.round(50*640/5000))).toBeLessThanOrEqual(1)
-  expect(await originalImageAvailable(result!.thumbnail)).toBe(true)
  })
 
  test('captures JPEG, WebP and GIF originals',async()=>{

@@ -4634,11 +4634,35 @@ function workerReadPreviewHarness(mode:WorkerReadPreviewMode,opts:{readOnly?:boo
   openReadImage:path=>opened.push(path),
   action:(...args)=>actions.push(args),
  },frame=>frames.push(frame))
- if(mode.surface==='acp'){
-  if(mode.screen)p.input(inlineHello)
-  acpOps(p,1,[composerMount])
- }else{
-  if(mode.screen)p.input(inlineHello)
+ const surface=mountReadSurface(mode,p,frames,(surfaceId,uiStart)=>{
+  let sequence=0
+  for(const frame of frames.slice(uiStart)){
+   if(!frame.startsWith('\x1b_tsp;f;'))continue
+   const body=JSON.parse(frame.slice(8,-2))
+   if(body.sf===surfaceId&&Number.isSafeInteger(body.s))sequence=Math.max(sequence,body.s)
+  }
+  if(sequence)p.input(Buffer.from(oscAck(sequence,surfaceId)))
+ })
+ const {nodes}=surface
+ const texts=()=>nodes().flatMap(node=>typeof node.props.text==='string'?[node.props.text]:[])
+ const findClick=(prefix:string)=>{
+  for(const node of nodes()){
+   const actions=node.props.actions as {click?:unknown}|undefined
+   if(typeof actions?.click==='string'&&actions.click.startsWith(prefix))return{id:node.id,act:actions.click}
+  }
+ }
+ const defer=()=>{
+  const pending=Promise.withResolvers<void>()
+  gate=pending.promise
+  return pending.resolve
+ }
+ return{p,dir,abs,blob,bytes,loads,opened,actions,frames,state,...surface,texts,findClick,split:surface.click,defer,close:()=>rmSync(dir,{recursive:true,force:true})}
+}
+
+function mountReadSurface(mode:WorkerReadPreviewMode,p:TspProxy,frames:string[],ack:(surfaceId:string,start:number)=>void){
+ if(mode.screen)p.input(inlineHello)
+ if(mode.surface==='acp')acpOps(p,1,[composerMount])
+ else{
   ompOpen(p)
   ompOps(p,1,ompMount)
  }
@@ -4650,14 +4674,8 @@ function workerReadPreviewHarness(mode:WorkerReadPreviewMode,opts:{readOnly?:boo
    const openedFrame=frames.slice(uiStart).find(frame=>frame.startsWith('\x1b_tsp;o;'))
    expect(openedFrame).toBeDefined()
    surfaceId=JSON.parse(openedFrame!.slice(8,-2)).id
-   let sequence=0
-   for(const frame of frames.slice(uiStart)){
-    if(!frame.startsWith('\x1b_tsp;f;'))continue
-    const body=JSON.parse(frame.slice(8,-2))
-    if(body.sf===surfaceId&&Number.isSafeInteger(body.s))sequence=Math.max(sequence,body.s)
-   }
-   if(sequence)p.input(Buffer.from(oscAck(sequence,surfaceId)))
-  }else surfaceId=mode.surface==='acp'?'acp':ompSurface
+   ack(surfaceId,uiStart)
+  }
   return surfaceId
  }
  const ui=()=>{
@@ -4666,18 +4684,7 @@ function workerReadPreviewHarness(mode:WorkerReadPreviewMode,opts:{readOnly?:boo
   return tree
  }
  const nodes=()=>[...ui().nodes.entries()].map(([id,node])=>({id,...node}))
- const texts=()=>nodes().flatMap(node=>typeof node.props.text==='string'?[node.props.text]:[])
- const findClick=(prefix:string)=>{
-  for(const node of nodes()){
-   const actions=node.props.actions as {click?:unknown}|undefined
-   if(typeof actions?.click==='string'&&actions.click.startsWith(prefix))return{id:node.id,act:actions.click}
-  }
- }
- const click=(id:string,act:string)=>{
-  if(mode.surface==='acp'&&!mode.screen)return p.input(Buffer.from(apc('e',{ev:'action',id,act})))
-  return p.input(Buffer.from(oscEvent({sf:surfaceId,ev:'action',id,act})))
- }
- const split=(id:string,act:string,value:string,sf=surfaceId)=>{
+ const click=(id:string,act:string,value?:string,sf=surfaceId)=>{
   if(mode.surface==='acp'&&!mode.screen)return p.input(Buffer.from(apc('e',{ev:'action',id,act,value,...(sf===surfaceId?{}:{sf})})))
   return p.input(Buffer.from(oscEvent({sf,ev:'action',id,act,value})))
  }
@@ -4685,12 +4692,7 @@ function workerReadPreviewHarness(mode:WorkerReadPreviewMode,opts:{readOnly?:boo
   if(mode.surface==='acp'&&!mode.screen)return p.input(Buffer.from(apc('e',{ev:'toggle',id,collapsed})))
   return p.input(Buffer.from(oscEvent({sf:surfaceId,ev:'toggle',id,collapsed})))
  }
- const defer=()=>{
-  const pending=Promise.withResolvers<void>()
-  gate=pending.promise
-  return pending.resolve
- }
- return{p,dir,abs,blob,bytes,loads,opened,actions,frames,state,open,ui,nodes,texts,findClick,click,split,toggle,defer,close:()=>rmSync(dir,{recursive:true,force:true})}
+ return{open,ui,nodes,click,toggle}
 }
 
 function expectReadGallery(h:Pick<ReturnType<typeof workerReadPreviewHarness>,'ui'>,paths:string[],hoverBlobs?:string[]){
@@ -5008,15 +5010,6 @@ function workerThumbnailHarness(mode:WorkerReadPreviewMode,opts:{readOnly?:boole
   openReadImage:path=>opened.push(path),
   action:(...args)=>actions.push(args),
  },frame=>frames.push(frame))
- if(mode.surface==='acp'){
-  if(mode.screen)p.input(inlineHello)
-  acpOps(p,1,[composerMount])
- }else{
-  if(mode.screen)p.input(inlineHello)
-  ompOpen(p)
-  ompOps(p,1,ompMount)
- }
- let uiStart=frames.length,surfaceId=mode.surface==='acp'?'acp':ompSurface
  const ackedScreens=new Map<string,number>()
  const ack=()=>{
   if(!mode.screen)return
@@ -5032,31 +5025,7 @@ function workerThumbnailHarness(mode:WorkerReadPreviewMode,opts:{readOnly?:boole
    p.input(Buffer.from(oscAck(s,sf)))
   }
  }
- const open=async(id='a')=>{
-  uiStart=frames.length
-  await p.openWorkerChat(id)
-  if(mode.screen){
-   const openedFrame=frames.slice(uiStart).find(frame=>frame.startsWith('\x1b_tsp;o;'))
-   expect(openedFrame).toBeDefined()
-   surfaceId=JSON.parse(openedFrame!.slice(8,-2)).id
-   ack()
-  }else surfaceId=mode.surface==='acp'?'acp':ompSurface
-  return surfaceId
- }
- const ui=()=>{
-  const tree=wireTree()
-  for(const frame of frames.slice(uiStart))if(frame.startsWith('\x1b_tsp;f;'))tree.apply(frameOps(frame))
-  return tree
- }
- const nodes=()=>[...ui().nodes.entries()].map(([id,node])=>({id,...node}))
- const click=(id:string,act:string,value?:string,sf=surfaceId)=>{
-  if(mode.surface==='acp'&&!mode.screen)return p.input(Buffer.from(apc('e',{ev:'action',id,act,value,...(sf===surfaceId?{}:{sf})})))
-  return p.input(Buffer.from(oscEvent({sf,ev:'action',id,act,value})))
- }
- const toggle=(id:string,collapsed:boolean)=>{
-  if(mode.surface==='acp'&&!mode.screen)return p.input(Buffer.from(apc('e',{ev:'toggle',id,collapsed})))
-  return p.input(Buffer.from(oscEvent({sf:surfaceId,ev:'toggle',id,collapsed})))
- }
+ const surface=mountReadSurface(mode,p,frames,ack)
  const defer=()=>{
   const pending=Promise.withResolvers<void>()
   gate=pending.promise
@@ -5081,7 +5050,7 @@ function workerThumbnailHarness(mode:WorkerReadPreviewMode,opts:{readOnly?:boole
   }
   return blobs
  }
- return{p,dir,abs:firstAbs,secondAbs,original,secondOriginal,originalBlobId,secondOriginalBlobId,thumbnail,secondThumbnail,thumbBytes,secondThumbBytes,originalLoads,thumbLoads,opened,actions,frames,open,ack,ui,nodes,click,toggle,defer,dirty,setThumbnails,pushes,imageBlobs,close:()=>rmSync(dir,{recursive:true,force:true})}
+ return{p,dir,abs:firstAbs,secondAbs,original,secondOriginal,originalBlobId,secondOriginalBlobId,thumbnail,secondThumbnail,thumbBytes,secondThumbBytes,originalLoads,thumbLoads,opened,actions,frames,...surface,ack,defer,dirty,setThumbnails,pushes,imageBlobs,close:()=>rmSync(dir,{recursive:true,force:true})}
 }
 for(const mode of workerReadPreviewModes)test(`worker ${mode.surface} ${mode.screen?'screen':'inline'} shows cached read thumbnails automatically without toggles or original loads`,async()=>{
  const previous=process.env.TERN_BLOB_DIR

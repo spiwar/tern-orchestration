@@ -95,33 +95,7 @@ test('worker annotations default to namespaced self pins with validation, own-on
  expect(broker.store.workerPins(worker_id,'self')).toEqual([])
 })
 
-test('worker coordinator-target pins deliver live, restore on snapshot and clear only their own ids',async()=>{
- const {source,post,worker_id,dispatch_id,token}=await setupWorker()
- const events:any[]=[]
- broker.winSubs.set(source.windowKey,new Set([event=>events.push(event)]))
- const annotate=(input:Record<string,unknown>)=>post('worker/annotations',{worker_id,dispatch_id,target:'coordinator',...input},{},token)
- const pinId=`wpin:coordinator:${worker_id}:one`
- expect(await (await annotate({id:'one',...pin})).json()).toEqual({ok:true,count:1,ids:[pinId]})
- expect(events).toEqual([{type:'annotations',pane:source.pane,windowKey:source.windowKey,workerId:worker_id,workerName:'Audit',
-  pins:[{id:pinId,...pin,tone:'warning',look:'underline'}]}])
- events.length=0
- await annotate({id:'one',...pin,note:'Updated'})
- expect(events.map(event=>event.type)).toEqual(['annotations_clear','annotations'])
- expect(events[0]).toEqual({type:'annotations_clear',pane:source.pane,windowKey:source.windowKey,id:pinId})
- events.length=0
- await annotate({id:'two',...pin})
- events.length=0
- expect(await (await annotate({action:'clear'})).json()).toEqual({ok:true,cleared:'all'})
- expect(events).toHaveLength(2)
- expect(events.map(event=>event.id).sort()).toEqual([pinId,`wpin:coordinator:${worker_id}:two`].sort())
- expect(events.every(event=>event.type==='annotations_clear'&&event.pane===source.pane&&event.windowKey===source.windowKey)).toBe(true)
- await annotate({id:'one',...pin})
- expect((await snapshot(source.windowKey)).workerAnnotations).toEqual([{pane:source.pane,windowKey:source.windowKey,workerId:worker_id,workerName:'Audit',
-  pins:[{id:pinId,...pin,tone:'warning',look:'underline'}]}])
- expect(broker.store.workerPins(worker_id,'self')).toEqual([])
-})
-
-test('worker parent annotations and dismissal reach every attached same-coordinator viewer',async()=>{
+test('worker coordinator pins replay, clear and dismiss across same-coordinator viewers only',async()=>{
  const {source,peer,viewer,post,worker_id,dispatch_id,token}=await setupWorker()
  const sourceEvents:any[]=[],viewerEvents:any[]=[],peerEvents:any[]=[]
  broker.winSubs.set(source.windowKey,new Set([event=>sourceEvents.push(event)]))
@@ -138,21 +112,33 @@ test('worker parent annotations and dismissal reach every attached same-coordina
  sourceEvents.length=0;viewerEvents.length=0
  await annotate({id:'one',...pin,note:'Updated'})
  expect(sourceEvents.map(event=>event.type)).toEqual(['annotations_clear','annotations'])
+ const clearOne={type:'annotations_clear',pane:source.pane,windowKey:source.windowKey,id:pinId}
+ expect(sourceEvents[0]).toEqual(clearOne)
  expect(viewerEvents).toEqual([
   {type:'annotations_clear',pane:viewer.pane,windowKey:viewer.windowKey,id:pinId},
   {type:'annotations',pane:viewer.pane,windowKey:viewer.windowKey,workerId:worker_id,workerName:'Audit',pins:[{...payload,note:'Updated'}]},
  ])
+ const secondId=`wpin:coordinator:${worker_id}:two`
+ await annotate({id:'two',...pin})
+ sourceEvents.length=0;viewerEvents.length=0
+ expect(await (await annotate({action:'clear'})).json()).toEqual({ok:true,cleared:'all'})
+ for(const [binding,events] of [[source,sourceEvents],[viewer,viewerEvents]] as const){
+  expect(events.map(event=>event.id).sort()).toEqual([pinId,secondId].sort())
+  expect(events.every(event=>event.type==='annotations_clear'&&event.pane===binding.pane&&event.windowKey===binding.windowKey)).toBe(true)
+ }
+ await annotate({id:'one',...pin})
+ expect((await snapshot(source.windowKey)).workerAnnotations).toEqual([{pane:source.pane,windowKey:source.windowKey,workerId:worker_id,workerName:'Audit',pins:[payload]}])
+ expect(broker.store.workerPins(worker_id,'self')).toEqual([])
  sourceEvents.length=0;viewerEvents.length=0
  expect(await (await annotate({action:'clear',id:'one'})).json()).toEqual({ok:true,cleared:pinId})
- expect(sourceEvents).toEqual([{type:'annotations_clear',pane:source.pane,windowKey:source.windowKey,id:pinId}])
+ expect(sourceEvents).toEqual([clearOne])
  expect(viewerEvents).toEqual([{type:'annotations_clear',pane:viewer.pane,windowKey:viewer.windowKey,id:pinId}])
  await annotate({id:'two',...pin})
  sourceEvents.length=0;viewerEvents.length=0
  broker.finish(worker_id,dispatch_id,'done')
  expect((await post(`workers/${worker_id}/dismiss`,{},trayHeaders(source),broker.token)).status).toBe(200)
- const dismissedId=`wpin:coordinator:${worker_id}:two`
- expect(sourceEvents).toContainEqual({type:'annotations_clear',pane:source.pane,windowKey:source.windowKey,id:dismissedId})
- expect(viewerEvents).toContainEqual({type:'annotations_clear',pane:viewer.pane,windowKey:viewer.windowKey,id:dismissedId})
+ expect(sourceEvents).toContainEqual({...clearOne,id:secondId})
+ expect(viewerEvents).toContainEqual({type:'annotations_clear',pane:viewer.pane,windowKey:viewer.windowKey,id:secondId})
  expect(peerEvents.every(event=>event.type==='status_snapshot')).toBe(true)
  for(const event of peerEvents){
   expect(event).not.toHaveProperty('workerAnnotations')

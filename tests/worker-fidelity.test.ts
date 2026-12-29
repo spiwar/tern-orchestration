@@ -64,7 +64,7 @@ function readActions(nodes:Block[]):string[]{
  }
  return actions
 }
-async function settle(){for(let i=0;i<4;i++)await Promise.resolve()}
+async function settle(turns=4){for(let i=0;i<turns;i++)await Promise.resolve()}
 
 test.each(['cancelled','canceled','interrupted','stopped','aborted'])('%s without exit freezes a running tool',status=>{
  const {send,view,blocks}=setup()
@@ -678,13 +678,55 @@ test('shell, failed and running image reads never preview or group as successful
  }
 })
 
-test.each(['acp','omp'] as const)('%s auto-loads single and grouped thumbnail reads with original dimensions and sanitized details',async surface=>{
- const dir=mkdtempSync(join(tmpdir(),'worker-fidelity-'))
- try{
-  const {store,view,worker,tool}=setup()
-  store.updateWorker(worker.id,{worktreePath:dir})
-  const loads:string[]=[],thumbLoads:{workerId:string;id:string}[]=[]
+function thumbnailFixture(dir:string,surface:'acp'|'omp',loaders:{
+ load?:(path:string)=>LoadedReadImage|undefined
+ loadThumbnail?:(item:WorkerThumbnail)=>Uint8Array|undefined
+}={}){
+ const {store,view,worker,tool}=setup()
+ store.updateWorker(worker.id,{worktreePath:dir})
+ const loads:string[]=[],thumbLoads:{workerId:string;id:string}[]=[]
+ const previews=new WorkerReadPreviews({
+  load:async path=>{loads.push(path);return loaders.load?.(path)},
+  loadThumbnail:async(workerId,item)=>{
+   thumbLoads.push({workerId,id:item.id})
+   return loaders.loadThumbnail?.(item)
+  },
+  publish:()=>{},
+  stage:async()=>false,
+  refresh:()=>{},
+  open:()=>{},
+ })
+ const imageTool=(id:number,rel:string,text?:string,overrides:Partial<ToolEvent>={})=>{
+  const link={type:'resource_link',name:rel,uri:rel}
+  return tool(id,'View Image '+rel,{
+   kind:'read',target:rel,files:[rel],locations:[{path:rel}],
+   content:[
+    {type:'content',content:link},
+    ...(text?[{type:'content',content:{type:'text',text}}]:[]),
+   ],
+   output:JSON.stringify(link)+(text?'\n'+text:''),
+   ...overrides,
+  })
+ }
+ const render=(tools:ToolEvent[])=>{
+  previews.begin(worker.id)
+  return workerChatBlocks({...view(),tools},false,surface,true,undefined,previews)
+ }
+ return {worker,tool,loads,thumbLoads,previews,imageTool,render,flush:()=>settle(16)}
+}
+
+function thumbnailTest(name:string,run:(dir:string,surface:'acp'|'omp')=>Promise<void>){
+ test.each(['acp','omp'] as const)(name,async surface=>{
+  const dir=mkdtempSync(join(tmpdir(),'worker-fidelity-'))
+  try{await run(dir,surface)}finally{rmSync(dir,{recursive:true,force:true})}
+ })
+}
+
+thumbnailTest('%s auto-loads single and grouped thumbnail reads with original dimensions and sanitized details',async(dir,surface)=>{
   const bytes=new Map<string,Uint8Array>()
+  const {worker,tool,loads,thumbLoads,imageTool,render,flush}=thumbnailFixture(dir,surface,{
+   loadThumbnail:item=>bytes.get(item.id),
+  })
   const thumb=(rel:string,width:number,height:number,raw:Uint8Array):WorkerThumbnail=>{
    const id=createHash('sha256').update(raw).digest('hex')
    bytes.set(id,raw)
@@ -692,26 +734,7 @@ test.each(['acp','omp'] as const)('%s auto-loads single and grouped thumbnail re
   }
   const single=thumb('shots/single.png',1600,900,new Uint8Array([1,2,3]))
   const grouped=thumb('shots/grouped.png',640,480,new Uint8Array([4,5,6]))
-  const previews=new WorkerReadPreviews({
-   load:async path=>{loads.push(path);return undefined},
-   publish:()=>{},
-   stage:async()=>false,
-   refresh:()=>{},
-   open:()=>{},
-   loadThumbnail:async (workerId,thumbnail)=>{thumbLoads.push({workerId,id:thumbnail.id});return bytes.get(thumbnail.id)},
-  })
-  const imageTool=(id:number,rel:string,thumbnail:WorkerThumbnail,overrides:Partial<ToolEvent>={}):ToolEvent=>tool(id,'View Image '+rel,{
-   kind:'read',target:rel,files:[rel],locations:[{path:rel}],
-   content:[
-    {type:'content',content:{type:'resource_link',name:rel,uri:rel}},
-    {type:'content',content:{type:'text',text:'detail '+id}},
-   ],
-   output:JSON.stringify({type:'resource_link',name:rel,uri:rel})+'\ndetail '+id,
-   thumbnail,...overrides,
-  })
-  const render=(tools:ToolEvent[])=>{previews.begin(worker.id);return workerChatBlocks({...view(),tools},false,surface,true,undefined,previews)}
-  const flush=async()=>{for(let i=0;i<16;i++)await Promise.resolve()}
-  const singleTool=imageTool(1,'shots/single.png',single)
+  const singleTool=imageTool(1,'shots/single.png','detail 1',{thumbnail:single})
   const pending=render([singleTool])
   expect(JSON.stringify(pending)).not.toContain('resource_link')
   expect(flatten(pending).some(n=>n.k==='code'&&n.p?.text==='detail 1'&&n.p?.path==='shots/single.png')).toBe(true)
@@ -733,7 +756,7 @@ test.each(['acp','omp'] as const)('%s auto-loads single and grouped thumbnail re
   thumbLoads.length=0
   const groupTools=[
    tool(2,'Read',{target:'notes.txt',output:'notes body'}),
-   imageTool(3,'shots/grouped.png',grouped),
+   imageTool(3,'shots/grouped.png','detail 3',{thumbnail:grouped}),
    tool(4,'Read',{target:'b.ts',output:'b body'}),
   ]
   render(groupTools)
@@ -755,38 +778,12 @@ test.each(['acp','omp'] as const)('%s auto-loads single and grouped thumbnail re
   expect(texts).toContain('detail 3')
   expect(JSON.stringify(group)).not.toContain('resource_link')
   expect(loads).toEqual([])
- }finally{
-  rmSync(dir,{recursive:true,force:true})
- }
 })
 
-test.each(['acp','omp'] as const)('%s keeps sanitized thumbnail fallback when bytes are unavailable and preserves failed and running reads',async surface=>{
- const dir=mkdtempSync(join(tmpdir(),'worker-fidelity-'))
- try{
-  const {store,view,worker,tool}=setup()
-  store.updateWorker(worker.id,{worktreePath:dir})
-  const loads:string[]=[]
-  let thumbCalls=0
+thumbnailTest('%s keeps sanitized thumbnail fallback when bytes are unavailable and preserves failed and running reads',async(dir,surface)=>{
+  const {tool,loads,thumbLoads,imageTool,render,flush}=thumbnailFixture(dir,surface)
   const missing:WorkerThumbnail={id:createHash('sha256').update(new Uint8Array([7,8,9])).digest('hex'),mime:'image/png',width:800,height:600,sourceHash:'missing-source',path:join(dir,'shots','missing.png')}
-  const previews=new WorkerReadPreviews({
-   load:async path=>{loads.push(path);return undefined},
-   publish:()=>{},
-   stage:async()=>false,
-   refresh:()=>{},
-   open:()=>{},
-   loadThumbnail:async()=>{thumbCalls++;return undefined},
-  })
-  const read=(id:number,rel:string,overrides:Partial<ToolEvent>={}):ToolEvent=>tool(id,'View Image '+rel,{
-   kind:'read',target:rel,files:[rel],locations:[{path:rel}],
-   content:[
-    {type:'content',content:{type:'resource_link',name:rel,uri:rel}},
-    {type:'content',content:{type:'text',text:'fallback '+id}},
-   ],
-   output:JSON.stringify({type:'resource_link',name:rel,uri:rel})+'\nfallback '+id,
-   thumbnail:missing,...overrides,
-  })
-  const render=(tools:ToolEvent[])=>{previews.begin(worker.id);return workerChatBlocks({...view(),tools},false,surface,true,undefined,previews)}
-  const flush=async()=>{for(let i=0;i<16;i++)await Promise.resolve()}
+  const read=(id:number,rel:string,overrides:Partial<ToolEvent>={})=>imageTool(id,rel,'fallback '+id,{thumbnail:missing,...overrides})
   const single=read(1,'shots/missing.png')
   render([single])
   await flush()
@@ -799,7 +796,7 @@ test.each(['acp','omp'] as const)('%s keeps sanitized thumbnail fallback when by
   render([single])
   await flush()
   render([single])
-  expect(thumbCalls).toBe(1)
+  expect(thumbLoads).toHaveLength(1)
 
   const groupTools=[
    tool(2,'Read',{target:'notes.txt',output:'notes body'}),
@@ -816,22 +813,18 @@ test.each(['acp','omp'] as const)('%s keeps sanitized thumbnail fallback when by
   expect(JSON.stringify(group)).not.toContain('resource_link')
   expect(flatten(group.c??[]).some(n=>n.k==='code'&&n.p?.text==='fallback 3')).toBe(true)
 
-  const bareLink=JSON.stringify({type:'resource_link',name:'shots/bare.png',uri:'shots/bare.png'})
-  const bare=read(7,'shots/bare.png',{
-   content:[{type:'content',content:{type:'resource_link',name:'shots/bare.png',uri:'shots/bare.png'}}],
-   output:bareLink,
-  })
+  const bare=imageTool(7,'shots/bare.png',undefined,{thumbnail:missing})
   const bareOut=render([bare])
   expect(flatten(bareOut).map(n=>n.p?.text).filter((value):value is string=>typeof value==='string')).toContain('shots/bare.png')
   expect(flatten(bareOut).some(n=>n.k==='image')).toBe(false)
   expect(JSON.stringify(bareOut)).not.toContain('resource_link')
 
-  const before=thumbCalls
+  const before=thumbLoads.length
   const failed=read(5,'shots/failed.png',{state:'err',output:'read failed',content:[{type:'content',content:{type:'text',text:'read failed'}}]})
   const running=read(6,'shots/running.png',{state:'run',t1:undefined,output:'reading'})
   const broken=render([failed,running])
   await flush()
-  expect(thumbCalls).toBe(before)
+  expect(thumbLoads).toHaveLength(before)
   expect(loads).toEqual([])
   expect(flatten(broken).some(n=>n.k==='image')).toBe(false)
   const failedNode=broken.find(n=>n.id.endsWith('.tool.5'))!
@@ -842,57 +835,31 @@ test.each(['acp','omp'] as const)('%s keeps sanitized thumbnail fallback when by
   expect(runningNode.p?.took).toBeUndefined()
   expect(runningNode.p?.age).toBeGreaterThanOrEqual(0)
   expect(JSON.stringify(broken)).not.toContain('resource_link')
- }finally{
-  rmSync(dir,{recursive:true,force:true})
- }
 })
 
-test.each(['acp','omp'] as const)('%s keeps thumbnail-free reads on the lazy Show path when loadThumbnail is available',async surface=>{
- const dir=mkdtempSync(join(tmpdir(),'worker-fidelity-'))
- try{
-  const {store,view,worker,tool}=setup()
-  store.updateWorker(worker.id,{worktreePath:dir})
-  const loads:string[]=[]
-  let thumbCalls=0
-  const previews=new WorkerReadPreviews({
-   load:async path=>{
-    loads.push(path)
-    return path.endsWith('legacy.png')
-     ?{id:'blob-legacy',mime:'image/png',bytes:new Uint8Array([1]),kind:'blob',width:320,height:240,name:'legacy.png',path,cachedInBlobDir:false}
-     :undefined
-   },
-   publish:()=>{},
-   stage:async()=>false,
-   refresh:()=>{},
-   open:()=>{},
-   loadThumbnail:async()=>{thumbCalls++;return undefined},
+thumbnailTest('%s keeps thumbnail-free reads on the lazy Show path when loadThumbnail is available',async(dir,surface)=>{
+  const {loads,thumbLoads,previews,imageTool,render,flush}=thumbnailFixture(dir,surface,{
+   load:path=>path.endsWith('legacy.png')
+    ?{id:'blob-legacy',mime:'image/png',bytes:new Uint8Array([1]),kind:'blob',width:320,height:240,name:'legacy.png',path,cachedInBlobDir:false}
+    :undefined,
   })
-  const legacy=tool(1,'View Image shots/legacy.png',{
-   kind:'read',target:'shots/legacy.png',files:['shots/legacy.png'],locations:[{path:'shots/legacy.png'}],
-   content:[{type:'content',content:{type:'resource_link',name:'shots/legacy.png',uri:'shots/legacy.png'}}],
-   output:'legacy text',
-  })
-  const render=()=>{previews.begin(worker.id);return workerChatBlocks({...view(),tools:[legacy]},false,surface,true,undefined,previews)}
-  const flush=async()=>{for(let i=0;i<16;i++)await Promise.resolve()}
-  const initial=render()
+  const legacy=imageTool(1,'shots/legacy.png',undefined,{output:'legacy text'})
+  const initial=render([legacy])
   const initialTool=initial.find(n=>n.k==='tool')!
   expect(initialTool.c?.[0]).toMatchObject({k:'button',p:{text:'Show image'}})
   expect(initialTool.c?.[0].p?.actions?.click).toMatch(/^orch\.read\.show=/)
   expect(flatten(initial).some(n=>n.k==='image')).toBe(false)
-  expect(thumbCalls).toBe(0)
+  expect(thumbLoads).toHaveLength(0)
   expect(loads).toEqual([])
   const show=readActions(initial).find(action=>action.startsWith('orch.read.show='))!
   expect(previews.handle(show)).toBe(true)
   await flush()
-  const shown=render()
+  const shown=render([legacy])
   const [image]=expectReadGallery(shown.find(n=>n.k==='tool')!,[0])
   expect(flatten(shown).some(n=>n.p?.text==='legacy text')).toBe(true)
   expect(image.p).toMatchObject({role:'omp.reads.image',blob:'blob-legacy',w:320,h:240,title:join(dir,'shots','legacy.png'),path:join(dir,'shots','legacy.png')})
   expect(loads).toEqual([join(dir,'shots','legacy.png')])
-  expect(thumbCalls).toBe(0)
- }finally{
-  rmSync(dir,{recursive:true,force:true})
- }
+  expect(thumbLoads).toHaveLength(0)
 })
 
 test('workerReview only reads guardian reviews and preserves explicit and legacy fields without proximity state',()=>{

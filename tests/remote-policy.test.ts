@@ -159,29 +159,24 @@ test('workspace computes, creates only when enabled, and rejects symlink escapes
  expect(policy.workspace(project,false)).toBe(target)
  for(const bad of ['A'.repeat(32),'g'.repeat(32),'a'.repeat(31),'a'.repeat(33),'../'+'a'.repeat(29),''])expect(()=>policy.workspace(bad,false)).toThrow()
 
+ function expectBlocked(dir:string){
+  const blocked=new RemotePolicy(dir,makeDb())
+  blocked.enable(true)
+  expect(()=>blocked.workspace(project,false)).toThrow()
+  expect(()=>blocked.workspace(project,true)).toThrow()
+ }
  const outside=realpathSync(makeDir())
  const parentDir=makeDir()
  if(linkDir(outside,join(parentDir,'workspaces'))){
-  const linked=new RemotePolicy(parentDir,makeDb())
-  linked.enable(true)
-  expect(()=>linked.workspace(project,false)).toThrow()
-  expect(()=>linked.workspace(project,true)).toThrow()
+  expectBlocked(parentDir)
   expect(existsSync(join(outside,project))).toBe(false)
  }
  const targetDir=makeDir()
  mkdirSync(join(targetDir,'workspaces'))
- if(linkDir(outside,join(targetDir,'workspaces',project))){
-  const linkedTarget=new RemotePolicy(targetDir,makeDb())
-  linkedTarget.enable(true)
-  expect(()=>linkedTarget.workspace(project,false)).toThrow()
-  expect(()=>linkedTarget.workspace(project,true)).toThrow()
- }
+ if(linkDir(outside,join(targetDir,'workspaces',project)))expectBlocked(targetDir)
  const fileDir=makeDir()
  writeFileSync(join(fileDir,'workspaces'),'not a directory')
- const blocked=new RemotePolicy(fileDir,makeDb())
- blocked.enable(true)
- expect(()=>blocked.workspace(project,false)).toThrow()
- expect(()=>blocked.workspace(project,true)).toThrow()
+ expectBlocked(fileDir)
 })
 
 test('grants enforce session scope, project persistence and identity',()=>{

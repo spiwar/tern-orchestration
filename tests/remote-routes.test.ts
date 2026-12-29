@@ -292,13 +292,16 @@ test('remote approval tray is trusted only for host authorization header on an e
  const omp=b.attachCoordinator({pane:'o',sessionId:'os',windowKey:'owin',connection:crypto.randomUUID(),provider:'omp'})
  expect(viewer.readOnly).toBe(true)
  const query=(binding:CoordinatorBinding)=>new URLSearchParams({pane:binding.pane,windowKey:binding.windowKey,connection:binding.connection,generation:String(binding.generation)}).toString()
- const ordinary=await events(await readerFor(b,'/tray/stream?'+query(owner),b.token))
- try{
-  const snap=await ordinary.next()
-  expect(snap.type).toBe('snapshot')
-  expect('remoteApproval' in snap).toBe(false)
-  expect(b.hasRemoteApprovalTray(owner)).toBe(false)
- }finally{await ordinary.cancel()}
+ const expectUntrusted=async(binding:CoordinatorBinding,response:Response)=>{
+  const stream=await events(response)
+  try{
+   const snap=await stream.next()
+   expect(snap.type).toBe('snapshot')
+   expect('remoteApproval' in snap).toBe(false)
+   expect(b.hasRemoteApprovalTray(binding)).toBe(false)
+  }finally{await stream.cancel()}
+ }
+ await expectUntrusted(owner,await readerFor(b,'/tray/stream?'+query(owner),b.token))
  const trusted1=await events(await readerFor(b,'/tray/stream',b.hostToken,{...bindingHeaders(owner),'x-tern-remote-approvals':'1'}))
  const trusted2=await events(await readerFor(b,'/tray/stream?'+query(owner),b.hostToken,{'x-tern-remote-approvals':'1'}))
  try{
@@ -315,27 +318,10 @@ test('remote approval tray is trusted only for host authorization header on an e
   expect(b.hasRemoteApprovalTray(owner)).toBe(false)
   expect(b.hasRemoteApprovalTray(viewer)).toBe(true)
  }finally{await viewerStream.cancel()}
- const wrongRole=await events(await readerFor(b,'/tray/stream?'+query(owner),b.token,{'x-tern-remote-approvals':'1'}))
- try{
-  const snap=await wrongRole.next()
-  expect(snap.type).toBe('snapshot')
-  expect('remoteApproval' in snap).toBe(false)
-  expect(b.hasRemoteApprovalTray(owner)).toBe(false)
- }finally{await wrongRole.cancel()}
- const queryHost=await events(await b.fetch(new Request(b.url+'/tray/stream?token='+b.hostToken+'&'+query(owner),{headers:{'x-tern-remote-approvals':'1'}})))
- try{
-  const snap=await queryHost.next()
-  expect(snap.type).toBe('snapshot')
-  expect('remoteApproval' in snap).toBe(false)
-  expect(b.hasRemoteApprovalTray(owner)).toBe(false)
- }finally{await queryHost.cancel()}
- const ompStream=await events(await readerFor(b,'/omp/stream?'+query(omp),b.hostToken,{'x-tern-remote-approvals':'1'}))
- try{
-  const snap=await ompStream.next()
-  expect(snap.type).toBe('snapshot')
-  expect('remoteApproval' in snap).toBe(false)
-  expect(b.hasRemoteApprovalTray(omp)).toBe(false)
- }finally{await ompStream.cancel()}
+ const headers={'x-tern-remote-approvals':'1'}
+ await expectUntrusted(owner,await readerFor(b,'/tray/stream?'+query(owner),b.token,headers))
+ await expectUntrusted(owner,await b.fetch(new Request(b.url+'/tray/stream?token='+b.hostToken+'&'+query(owner),{headers})))
+ await expectUntrusted(omp,await readerFor(b,'/omp/stream?'+query(omp),b.hostToken,headers))
 })
 
 test('remote decision route enforces host header auth, exact writable binding and payload',async()=>{

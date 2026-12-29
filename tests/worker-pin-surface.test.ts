@@ -1,6 +1,6 @@
 import {test,expect} from 'bun:test'
 import {TspProxy,apc,type TspEvents} from '../src/tsp-proxy'
-import {resolveWorkerPins,unmatchedWorkerPinNodes,type ResolvedWorkerPin} from '../src/worker-pins'
+import {resolveWorkerPins,type ResolvedWorkerPin} from '../src/worker-pins'
 import type {TrayWorkerSnapshot,WorkerView,WorkerPin} from '../src/types'
 import type {ViewNode} from '../src/fleet-chrome'
 
@@ -66,19 +66,6 @@ test('matches markdown sources across CRLF and ignores coordinator-targeted pins
   id:'pin_crlf',badge:'Review',note:'Check this',title:'Check this',tone:'warning',look:'underline',surface:'surface-2',
   ranges:[{node:'md1',from:0,to:8,of:'source'}],
  }])
-})
-
-test('unmatched worker pins render as display-only cards with stable unique ids',()=>{
- const nodes=unmatchedWorkerPinNodes('w1',[pin({id:'pin_missing',quote:'missing quote',note:'Still useful'})])
- expect(nodes).toHaveLength(1)
- const root=nodes[0]
- expect(root.id).toBe('orch.pins.w1')
- const card=root.c![0]
- expect(card.id).toBe('orch.pins.w1.pin_missing')
- expect(card.p?.role).toBe('orch.worker-pin')
- expect(JSON.stringify(card)).toContain('missing quote')
- expect(JSON.stringify(card)).toContain('Still useful')
- expect(JSON.stringify(card)).not.toContain('actions')
 })
 
 test('worker screen sync sends native surface ranges and clears on worker switch and exit',async()=>{
@@ -159,10 +146,15 @@ test('unmatched worker pins remain visible as display-only cards after native sy
  expect(sent).toEqual([['w1','d1',expect.stringMatching(/^orch\.worker\.screen\./),[],undefined]])
  const added=frames.flatMap(frame=>{
   try{return frame.startsWith('\x1b_tsp;f;')?frameOps(frame):[]}catch{return[]}
- }).find(([op,id])=>op==='add'&&id==='orch.pins.w1')
- expect(added).toBeDefined()
- const card=added![4]?.c?.find(child=>child.id==='orch.pins.w1.pin_missing')
- expect(card?.p?.role).toBe('orch.worker-pin')
- expect(JSON.stringify(card)).toContain('missing quote')
- expect(JSON.stringify(card)).not.toContain('actions')
+ }).filter(([op,id])=>op==='add'&&id==='orch.pins.w1')
+ expect(added).toHaveLength(1)
+ const root=added[0][4]!
+ expect(root.id).toBe('orch.pins.w1')
+ const card=root.c![0]
+ expect(card.id).toBe('orch.pins.w1.pin_missing')
+ expect(card.p?.role).toBe('orch.worker-pin')
+ const serialized=JSON.stringify(card)
+ expect(serialized).toContain('missing quote')
+ expect(serialized).toContain('Still useful')
+ expect(serialized).not.toContain('actions')
 })

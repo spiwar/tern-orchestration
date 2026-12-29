@@ -204,23 +204,46 @@ async function until(condition:()=>boolean){
  }
 }
 
-test('tsp proxy mounts the monitor card in chat and only sends after explicit edit submit',()=>{
- const actions:Array<[string,{id?:string;text?:string}|undefined]>=[],injected:string[]=[]
- const p=new TspProxy({workers:()=>[],action(){},monitorAction:(action,input)=>{actions.push([action,input]);return true}},frame=>{
+function mountMonitor(initial=snapshot(),respond?:()=>Promise<MonitorActionResult>){
+ const calls:Array<[string,{id?:string;text?:string}|undefined]>=[],injected:string[]=[]
+ const p=new TspProxy({workers:()=>[],action(){},monitorAction(action,input){
+  calls.push([action,input])
+  return respond?respond():true
+ }},frame=>{
   if(frame.startsWith('\x1b_tsp;f;'))injected.push(frame)
  })
- const frameOps=(frame:string|Uint8Array)=>JSON.parse(Buffer.from(frame).toString().slice(8,-2)).ops as unknown[][]
- const acpOps=(s:number,ops:unknown[])=>frameOps(p.output(Buffer.from(apc('f',{sf:'acp',s,ops}))))
- acpOps(1,[['add','main','acp',null,{id:'main',k:'col'}]])
- p.setMonitor(snapshot())
- const added=injected.flatMap(frameOps).find(op=>op[0]==='add'&&op[1]===MONITOR_CARD_ID)
+ const nodes=new Map<string,any>()
+ let applied=0
+ const sync=()=>{applied=syncNodes(nodes,injected,applied)}
+ const click=(id:string,act:string)=>p.input(Buffer.from(apc('e',{sf:'acp',ev:'action',id,act})))
+ const edit=(text:string,len:number)=>p.input(Buffer.from(apc('e',{sf:'acp',ev:'edit',id:MONITOR_EDITOR_ID,from:0,to:len,text,cursor:text.length,len})))
+ const ops=[['add','main','acp',null,{id:'main',k:'col'}]]
+ opsOfFrame(p.output(Buffer.from(apc('f',{sf:'acp',s:1,ops}))))
+ p.setMonitor(initial)
+ return {p,calls,injected,nodes,sync,click,edit}
+}
+
+function mountPendingSend(){
+ let settle!:(value:MonitorActionResult)=>void
+ const proxy=mountMonitor(snapshot(),()=>{
+  const {promise,resolve}=Promise.withResolvers<MonitorActionResult>()
+  settle=resolve
+  return promise
+ })
+ proxy.click('orch.monitor.card.edit','monitor.edit=d1')
+ proxy.edit('Edited advice',13)
+ return {...proxy,settle:(result:MonitorActionResult)=>settle(result)}
+}
+
+test('tsp proxy mounts the monitor card in chat and only sends after explicit edit submit',()=>{
+ const {p,calls:actions,injected,click,edit}=mountMonitor()
+ const added=injected.flatMap(opsOfFrame).find(op=>op[0]==='add'&&op[1]===MONITOR_CARD_ID)
  expect(added?.slice(0,4)).toEqual(['add',MONITOR_CARD_ID,'main',null])
  expect(actions).toEqual([])
- const click=(id:string,act:string)=>p.input(Buffer.from(apc('e',{sf:'acp',ev:'action',id,act})))
  click('orch.monitor.card.edit','monitor.edit=d1')
  expect(actions).toEqual([])
  expect(injected.at(-1)).toContain(MONITOR_EDITOR_ID)
- p.input(Buffer.from(apc('e',{sf:'acp',ev:'edit',id:MONITOR_EDITOR_ID,from:0,to:13,text:'Edited advice',cursor:13,len:13})))
+ edit('Edited advice',13)
  expect(actions).toEqual([])
  click('orch.monitor.card.send','monitor.send')
  expect(actions).toEqual([['send',{id:'d1',text:'Edited advice'}]])
@@ -231,38 +254,61 @@ test('tsp proxy mounts the monitor card in chat and only sends after explicit ed
  expect(actions).toHaveLength(1)
 })
 
-test('tray session refreshes monitor only on scoped tray notifications and validates owned actions',async()=>{
+function monitorTray(handlers:{
+ status?:()=>Response
+ current:()=>Response|Promise<Response>
+ action:(req:Request)=>Response|Promise<Response>
+}){
  const route={pane:'1',windowKey:'window',connection:'launch',provider:'omp'}
  let binding:CoordinatorBinding={...route,id:'one',sessionId:'first',generation:1,readOnly:false}
- let status:{enabled:boolean;mode?:string}={enabled:true,mode:'advise'}
- let current=snapshot()
- const actions:unknown[]=[]
- let currentReads=0,statusReads=0
  let stream!:ReadableStreamDefaultController<Uint8Array>
+ const push=(message:unknown)=>stream.enqueue(new TextEncoder().encode(JSON.stringify(message)+'\n'))
+ function rebind(change:Partial<CoordinatorBinding>){
+  binding={...binding,...change}
+  push({type:'snapshot',binding,workers:[]})
+ }
  const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
   const {pathname}=new URL(req.url)
   if(pathname==='/api/coordinators/current')return Response.json(binding)
   if(pathname==='/api/coordinators/detach')return Response.json({ok:true})
-  if(pathname==='/api/monitor/status'){statusReads++;return Response.json(status)}
-  if(pathname==='/api/monitor/current'){currentReads++;return Response.json(current)}
-  if(pathname==='/api/monitor/action'){
-   actions.push(await req.json())
-   return Response.json(current)
-  }
+  if(pathname==='/api/monitor/status')return handlers.status?.()??Response.json({enabled:true,mode:'advise'})
+  if(pathname==='/api/monitor/current')return handlers.current()
+  if(pathname==='/api/monitor/action')return handlers.action(req)
   if(pathname!=='/tray/stream')return new Response(null,{status:404})
   return new Response(new ReadableStream<Uint8Array>({start(controller){
    stream=controller
-   controller.enqueue(new TextEncoder().encode(JSON.stringify({type:'snapshot',binding,workers:[]})+'\n'))
+   push({type:'snapshot',binding,workers:[]})
   }}))
  }})
  const monitor:Array<Snapshot|null>=[]
  const tray=new TraySession(route,async()=>({url:server.url.origin,token:'fixture'}),()=>'.',()=>{},message=>{
   if(message.type==='monitor'&&(message.monitor===null||typeof message.monitor==='object'))monitor.push(message.monitor)
  },()=>{},800)
- const push=(message:unknown)=>stream.enqueue(new TextEncoder().encode(JSON.stringify(message)+'\n'))
- try{
+ async function start(){
   tray.start()
   await until(()=>monitor.length>0&&monitor.at(-1)!==null)
+ }
+ async function close(){
+  try{await tray.close(false)}finally{try{stream?.close()}catch{};await server.stop(true)}
+ }
+ return {tray,monitor,push,rebind,start,close}
+}
+
+test('tray session refreshes monitor only on scoped tray notifications and validates owned actions',async()=>{
+ let status:{enabled:boolean;mode?:string}={enabled:true,mode:'advise'}
+ let current=snapshot()
+ const actions:unknown[]=[]
+ let currentReads=0,statusReads=0
+ const {tray,monitor,push,rebind,start,close}=monitorTray({
+  status(){statusReads++;return Response.json(status)},
+  current(){currentReads++;return Response.json(current)},
+  async action(req){
+   actions.push(await req.json())
+   return Response.json(current)
+  }
+ })
+ try{
+  await start()
   expect(monitor.at(-1)).toMatchObject({coordinatorId:'one',generation:1,state:'active'})
   expect(currentReads).toBeGreaterThan(0)
   const workerStatus=statusReads,workerCurrent=currentReads
@@ -309,51 +355,34 @@ test('tray session refreshes monitor only on scoped tray notifications and valid
   await until(()=>actions.length===3)
   expect(actions[2]).toEqual({action:'resume',coordinatorId:'one',generation:1})
   status={enabled:true,mode:'advise'}
-  binding={...binding,generation:2}
   current={...current,generation:2,state:'active'}
-  push({type:'snapshot',binding,workers:[]})
+  rebind({generation:2})
   await until(()=>monitor.at(-1)?.generation===2)
   expect(monitor.some(item=>item===null)).toBe(true)
-  binding={...binding,readOnly:true}
-  push({type:'snapshot',binding,workers:[]})
+  rebind({readOnly:true})
   await until(()=>monitor.at(-1)?.generation===2&&tray.readOnly)
   expect(tray.monitorAction('pause')).toBe(false)
  }finally{
-  try{await tray.close(false)}finally{try{stream?.close()}catch{};await server.stop(true)}
+  await close()
  }
 })
 
 test('tray session uses a review-sized deadline only for manual reviews',async()=>{
- const route={pane:'1',windowKey:'window',connection:'launch',provider:'omp'}
- const binding:CoordinatorBinding={...route,id:'one',sessionId:'first',generation:1,readOnly:false}
  const current=snapshot()
  let pendingAction:((response:Response)=>void)|undefined
- let stream!:ReadableStreamDefaultController<Uint8Array>
- const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
-  const {pathname}=new URL(req.url)
-  if(pathname==='/api/coordinators/current')return Response.json(binding)
-  if(pathname==='/api/coordinators/detach')return Response.json({ok:true})
-  if(pathname==='/api/monitor/status')return Response.json({enabled:true,mode:'advise'})
-  if(pathname==='/api/monitor/current')return Response.json(current)
-  if(pathname==='/api/monitor/action'){
-   const {promise,resolve}=Promise.withResolvers<Response>();pendingAction=resolve;return await promise
+ const {tray,start,close}=monitorTray({
+  current:()=>Response.json(current),
+  action(){
+   const {promise,resolve}=Promise.withResolvers<Response>()
+   pendingAction=resolve
+   return promise
   }
-  if(pathname!=='/tray/stream')return new Response(null,{status:404})
-  return new Response(new ReadableStream<Uint8Array>({start(controller){
-   stream=controller
-   controller.enqueue(new TextEncoder().encode(JSON.stringify({type:'snapshot',binding,workers:[]})+'\n'))
-  }}))
- }})
- const monitor:Array<Snapshot|null>=[]
+ })
  const timeouts:number[]=[]
  const timeout=AbortSignal.timeout.bind(AbortSignal)
  const spy=spyOn(AbortSignal,'timeout').mockImplementation((ms?:number)=>{if(typeof ms==='number'){timeouts.push(ms);return timeout(ms)}return timeout(0)})
- const tray=new TraySession(route,async()=>({url:server.url.origin,token:'fixture'}),()=>'.',()=>{},message=>{
-  if(message.type==='monitor'&&(message.monitor===null||typeof message.monitor==='object'))monitor.push(message.monitor)
- },()=>{},800)
  try{
-  tray.start()
-  await until(()=>monitor.length>0&&monitor.at(-1)!==null)
+  await start()
   timeouts.length=0
   const review=tray.monitorAction('review')
   await until(()=>!!pendingAction)
@@ -370,25 +399,12 @@ test('tray session uses a review-sized deadline only for manual reviews',async()
   expect(await dismiss).toMatchObject({ok:true})
  }finally{
   spy.mockRestore()
-  try{await tray.close(false)}finally{try{stream?.close()}catch{};await server.stop(true)}
+  await close()
  }
 })
 
 test('inline monitor sends wait for the action response and keep the draft on rejection',async()=>{
- const calls:Array<[string,{id?:string;text?:string}|undefined]>=[],injected:string[]=[]
- let settle!: (value:MonitorActionResult)=>void
- const p=new TspProxy({workers:()=>[],action(){},monitorAction:(action,input)=>{calls.push([action,input]);const {promise,resolve}=Promise.withResolvers<MonitorActionResult>();settle=resolve;return promise}},frame=>{
-  if(frame.startsWith('\x1b_tsp;f;'))injected.push(frame)
- })
- const acpOps=(s:number,ops:unknown[])=>opsOfFrame(p.output(Buffer.from(apc('f',{sf:'acp',s,ops}))))
- const nodes=new Map<string,any>()
- let applied=0
- const sync=()=>{applied=syncNodes(nodes,injected,applied)}
- acpOps(1,[['add','main','acp',null,{id:'main',k:'col'}]])
- p.setMonitor(snapshot())
- const click=(id:string,act:string)=>p.input(Buffer.from(apc('e',{sf:'acp',ev:'action',id,act})))
- click('orch.monitor.card.edit','monitor.edit=d1')
- p.input(Buffer.from(apc('e',{sf:'acp',ev:'edit',id:MONITOR_EDITOR_ID,from:0,to:13,text:'Edited advice',cursor:13,len:13})))
+ const {p,calls,nodes,sync,click,settle}=mountPendingSend()
  sync()
  expect(nodes.get(MONITOR_EDITOR_ID)?.p?.text).toBe('Edited advice')
  click('orch.monitor.card.send','monitor.send')
@@ -422,21 +438,11 @@ test('inline monitor sends wait for the action response and keep the draft on re
 })
 
 test('inline monitor keeps an active draft when a newer finding arrives',()=>{
- const calls:Array<[string,{id?:string;text?:string}|undefined]>=[],injected:string[]=[]
- const p=new TspProxy({workers:()=>[],action(){},monitorAction:(action,input)=>{calls.push([action,input]);return true}},frame=>{
-  if(frame.startsWith('\x1b_tsp;f;'))injected.push(frame)
- })
- const acpOps=(s:number,ops:unknown[])=>opsOfFrame(p.output(Buffer.from(apc('f',{sf:'acp',s,ops}))))
- const nodes=new Map<string,any>()
- let applied=0
- const sync=()=>{applied=syncNodes(nodes,injected,applied)}
- acpOps(1,[['add','main','acp',null,{id:'main',k:'col'}]])
  const older=decision({id:'d1',at:100,message:'Older advice'})
  const newer=decision({id:'d2',at:200,message:'Newer advice'})
- p.setMonitor(snapshot({history:[older]}))
- const click=(id:string,act:string)=>p.input(Buffer.from(apc('e',{sf:'acp',ev:'action',id,act})))
+ const {p,calls,nodes,sync,click,edit}=mountMonitor(snapshot({history:[older]}))
  click('orch.monitor.card.edit','monitor.edit=d1')
- p.input(Buffer.from(apc('e',{sf:'acp',ev:'edit',id:MONITOR_EDITOR_ID,from:0,to:12,text:'My unsent draft',cursor:15,len:12})))
+ edit('My unsent draft',12)
  p.setMonitor(snapshot({history:[newer,older]}))
  sync()
  expect(nodes.get('orch.monitor.card.message')?.p?.text).toBe('Older advice')
@@ -450,21 +456,11 @@ test('inline monitor keeps an active draft when a newer finding arrives',()=>{
 })
 
 test('inline monitor keeps a paged-out draft and lets the broker reject a stale send',async()=>{
- const calls:Array<[string,{id?:string;text?:string}|undefined]>=[],injected:string[]=[]
- const p=new TspProxy({workers:()=>[],action(){},monitorAction:async(action,input):Promise<MonitorActionResult>=>{calls.push([action,input]);return {ok:false,error:'monitor decision is not actionable'}}},frame=>{
-  if(frame.startsWith('\x1b_tsp;f;'))injected.push(frame)
- })
- const acpOps=(s:number,ops:unknown[])=>opsOfFrame(p.output(Buffer.from(apc('f',{sf:'acp',s,ops}))))
- const nodes=new Map<string,any>()
- let applied=0
- const sync=()=>{applied=syncNodes(nodes,injected,applied)}
- acpOps(1,[['add','main','acp',null,{id:'main',k:'col'}]])
  const older=decision({id:'d1',at:100,message:'Older advice'})
  const newer=decision({id:'d2',at:200,message:'Newer advice'})
- p.setMonitor(snapshot({history:[older]}))
- const click=(id:string,act:string)=>p.input(Buffer.from(apc('e',{sf:'acp',ev:'action',id,act})))
+ const {p,calls,nodes,sync,click,edit}=mountMonitor(snapshot({history:[older]}),async()=>({ok:false,error:'monitor decision is not actionable'}))
  click('orch.monitor.card.edit','monitor.edit=d1')
- p.input(Buffer.from(apc('e',{sf:'acp',ev:'edit',id:MONITOR_EDITOR_ID,from:0,to:12,text:'My unsent draft',cursor:15,len:12})))
+ edit('My unsent draft',12)
  p.setMonitor(snapshot({history:[newer],pendingCount:2}))
  sync()
  expect(nodes.get(MONITOR_EDITOR_ID)?.p?.text).toBe('My unsent draft')
@@ -478,20 +474,7 @@ test('inline monitor keeps a paged-out draft and lets the broker reject a stale 
 })
 
 test('inline monitor send ignores a response after the binding switches',async()=>{
- const calls:Array<[string,{id?:string;text?:string}|undefined]>=[],injected:string[]=[]
- let settle!: (value:MonitorActionResult)=>void
- const p=new TspProxy({workers:()=>[],action(){},monitorAction:(action,input)=>{calls.push([action,input]);const {promise,resolve}=Promise.withResolvers<MonitorActionResult>();settle=resolve;return promise}},frame=>{
-  if(frame.startsWith('\x1b_tsp;f;'))injected.push(frame)
- })
- const acpOps=(s:number,ops:unknown[])=>opsOfFrame(p.output(Buffer.from(apc('f',{sf:'acp',s,ops}))))
- const nodes=new Map<string,any>()
- let applied=0
- const sync=()=>{applied=syncNodes(nodes,injected,applied)}
- acpOps(1,[['add','main','acp',null,{id:'main',k:'col'}]])
- p.setMonitor(snapshot())
- const click=(id:string,act:string)=>p.input(Buffer.from(apc('e',{sf:'acp',ev:'action',id,act})))
- click('orch.monitor.card.edit','monitor.edit=d1')
- p.input(Buffer.from(apc('e',{sf:'acp',ev:'edit',id:MONITOR_EDITOR_ID,from:0,to:13,text:'Edited advice',cursor:13,len:13})))
+ const {p,calls,nodes,sync,click,settle}=mountPendingSend()
  click('orch.monitor.card.send','monitor.send')
  sync()
  expect(nodes.get(MONITOR_EDITOR_ID)?.p?.text).toBe('Edited advice')
@@ -511,46 +494,31 @@ test('inline monitor send ignores a response after the binding switches',async()
 })
 
 test('tray session monitor actions await real responses, dedupe sends and ignore stale binding updates',async()=>{
- const route={pane:'1',windowKey:'window',connection:'launch',provider:'omp'}
- let binding:CoordinatorBinding={...route,id:'one',sessionId:'first',generation:1,readOnly:false}
  let current=snapshot()
- let status:{enabled:boolean;mode?:string}={enabled:true,mode:'advise'}
  const actions:unknown[]=[]
- let currentReads=0,statusReads=0,currentCompleted=0
+ let currentReads=0,currentCompleted=0
  let holdCurrent=false
  let pendingCurrent:((response:Response)=>void)|undefined
  let pendingAction:((response:Response)=>void)|undefined
  let actionMode:'defer'|'reject'='defer'
- let stream!:ReadableStreamDefaultController<Uint8Array>
- const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
-  const {pathname}=new URL(req.url)
-  if(pathname==='/api/coordinators/current')return Response.json(binding)
-  if(pathname==='/api/coordinators/detach')return Response.json({ok:true})
-  if(pathname==='/api/monitor/status'){statusReads++;return Response.json(status)}
-  if(pathname==='/api/monitor/current'){
+ const {tray,monitor,push,rebind,start,close}=monitorTray({
+  current(){
    currentReads++
-   if(holdCurrent){const {promise,resolve}=Promise.withResolvers<Response>();pendingCurrent=response=>{currentCompleted++;resolve(response)};return await promise}
-   return Response.json(current)
-  }
-  if(pathname==='/api/monitor/action'){
+   if(!holdCurrent)return Response.json(current)
+   const {promise,resolve}=Promise.withResolvers<Response>()
+   pendingCurrent=response=>{currentCompleted++;resolve(response)}
+   return promise
+  },
+  async action(req){
    actions.push(await req.json())
    if(actionMode==='reject')return Response.json({error:'stale monitor generation'},{status:409})
-   const {promise,resolve}=Promise.withResolvers<Response>();pendingAction=resolve;return await promise
+   const {promise,resolve}=Promise.withResolvers<Response>()
+   pendingAction=resolve
+   return promise
   }
-  if(pathname!=='/tray/stream')return new Response(null,{status:404})
-  return new Response(new ReadableStream<Uint8Array>({start(controller){
-   stream=controller
-   controller.enqueue(new TextEncoder().encode(JSON.stringify({type:'snapshot',binding,workers:[]})+'\n'))
-  }}))
- }})
- const monitor:Array<Snapshot|null>=[]
- const tray=new TraySession(route,async()=>({url:server.url.origin,token:'fixture'}),()=>'.',()=>{},message=>{
-  if(message.type==='monitor'&&(message.monitor===null||typeof message.monitor==='object'))monitor.push(message.monitor)
- },()=>{},800)
- const push=(message:unknown)=>stream.enqueue(new TextEncoder().encode(JSON.stringify(message)+'\n'))
+ })
  try{
-  tray.start()
-  await until(()=>monitor.length>0&&monitor.at(-1)!==null)
+  await start()
   const first=tray.monitorAction('send',{id:'d1',text:'edited advice'})
   const second=tray.monitorAction('send',{id:'d1',text:'edited advice'})
   expect(first).toBeInstanceOf(Promise)
@@ -590,9 +558,8 @@ test('tray session monitor actions await real responses, dedupe sends and ignore
   pendingAction=undefined
   const stale=tray.monitorAction('send',{id:'d1',text:'old binding advice'})
   await until(()=>!!pendingAction&&actions.length===4)
-  binding={...binding,generation:2}
   current=snapshot({generation:2})
-  push({type:'snapshot',binding,workers:[]})
+  rebind({generation:2})
   await until(()=>monitor.at(-1)?.generation===2)
   const before=monitor.length
   pendingAction!(Response.json({...snapshot({history:[decision({action:'queued'})]}),delivery:'queued'}))
@@ -601,41 +568,24 @@ test('tray session monitor actions await real responses, dedupe sends and ignore
   expect(monitor.length).toBe(before)
   expect(monitor.at(-1)?.generation).toBe(2)
  }finally{
-  try{await tray.close(false)}finally{try{stream?.close()}catch{};await server.stop(true)}
+  await close()
  }
 })
 
 test('tray session forwards retained off-page sends to the broker and surfaces broker rejection',async()=>{
- const route={pane:'1',windowKey:'window',connection:'launch',provider:'omp'}
- const binding:CoordinatorBinding={...route,id:'one',sessionId:'first',generation:1,readOnly:false}
- let current=snapshot({history:[decision({id:'d2',at:200,message:'Newer advice'})],pendingCount:2})
+ const current=snapshot({history:[decision({id:'d2',at:200,message:'Newer advice'})],pendingCount:2})
  const actions:unknown[]=[]
  let accept=false
- let stream!:ReadableStreamDefaultController<Uint8Array>
- const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
-  const {pathname}=new URL(req.url)
-  if(pathname==='/api/coordinators/current')return Response.json(binding)
-  if(pathname==='/api/coordinators/detach')return Response.json({ok:true})
-  if(pathname==='/api/monitor/status')return Response.json({enabled:true,mode:'advise'})
-  if(pathname==='/api/monitor/current')return Response.json(current)
-  if(pathname==='/api/monitor/action'){
+ const {tray,monitor,start,close}=monitorTray({
+  current:()=>Response.json(current),
+  async action(req){
    actions.push(await req.json())
    if(!accept)return Response.json({error:'monitor decision is not actionable'},{status:400})
    return Response.json({...snapshot({history:[decision({action:'queued'})]}),delivery:'queued'})
   }
-  if(pathname!=='/tray/stream')return new Response(null,{status:404})
-  return new Response(new ReadableStream<Uint8Array>({start(controller){
-   stream=controller
-   controller.enqueue(new TextEncoder().encode(JSON.stringify({type:'snapshot',binding,workers:[]})+'\n'))
-  }}))
- }})
- const monitor:Array<Snapshot|null>=[]
- const tray=new TraySession(route,async()=>({url:server.url.origin,token:'fixture'}),()=>'.',()=>{},message=>{
-  if(message.type==='monitor'&&(message.monitor===null||typeof message.monitor==='object'))monitor.push(message.monitor)
- },()=>{},800)
+ })
  try{
-  tray.start()
-  await until(()=>monitor.length>0&&monitor.at(-1)!==null)
+  await start()
   expect(tray.monitorAction('dismiss',{id:'d1'})).toBe(false)
   expect(tray.monitorAction('send',{id:'d1',text:'   '})).toBe(false)
   expect(tray.monitorAction('send',{id:'',text:'Retained draft'})).toBe(false)
@@ -649,6 +599,6 @@ test('tray session forwards retained off-page sends to the broker and surfaces b
   expect(actions[1]).toEqual({action:'send',coordinatorId:'one',generation:1,id:'d1',text:'Retained draft'})
   await until(()=>monitor.at(-1)?.history[0]?.action==='queued')
  }finally{
-  try{await tray.close(false)}finally{try{stream?.close()}catch{};await server.stop(true)}
+  await close()
  }
 })

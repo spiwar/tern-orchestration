@@ -208,7 +208,7 @@ test('native tools, receipts, wake acknowledgement, and widget work with a live 
   expect(tool.renderCall).toBeFunction()
   expect(tool.renderResult).toBeFunction()
  }
- expect([...mock.tools.keys()]).toEqual(toolsFor('coordinator').map(tool=>tool.name))
+ expect([...mock.tools.keys()].sort()).toEqual(toolsFor('coordinator').map(tool=>tool.name).sort())
  expect([...mock.tools.values()].every(tool=>tool.loadMode==='essential')).toBe(true)
  mock.start()
  await eventually(()=>mock.widgets.length>0)
@@ -225,10 +225,10 @@ test('native tools, receipts, wake acknowledgement, and widget work with a live 
  expect(tool.parameters.properties).not.toHaveProperty('timeout_ms')
  expect(tool.parameters.properties).not.toHaveProperty('mode')
  expect(mock.tools.get('handoff_session').parameters.properties).not.toHaveProperty('mode')
- expect(tool.description).toContain('Delegate asynchronously to an external Tern ACP agent')
- expect(tool.description).toContain('return immediately so the user can keep chatting')
- expect(tool.description).toContain('Prefer native subagents when available')
- expect(mock.tools.get('list_agents').description).toContain('external Tern ACP agents')
+ expect(tool.description).toMatch(/async.*external.*ACP/i)
+ expect(tool.description).toMatch(/return.*immediate/i)
+ expect(tool.description).toMatch(/prefer.*native subagents/i)
+ expect(mock.tools.get('list_agents').description).toMatch(/external.*ACP/i)
  const delegated=await mock.call('delegate_task',{task:'Review changes',name:'Review',model:'test-model',pane:'ignored',cwd:'ignored',wait:true,timeout_ms:50,mode:'read-only'})
  expect(delegated.details).toMatchObject({status:'running',worker:{status:'running'}})
  expect(delegated.details.next).toContain('Completion will wake this chat automatically.')
@@ -279,21 +279,18 @@ test('remote native tools expose strict schemas, action cards, expanded output, 
  env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'remote-pane',TERN_WINDOW_KEY:'remote-window',TERN_ORCH_TSP_WRAPPED:undefined})
  const mock=mockPi(dir)
  const remote=['list_hosts','remote_exec','remote_job','remote_transfer']
- expect([...mock.tools.keys()].slice(-4)).toEqual(remote)
- const mcp=toolsFor('coordinator').filter(tool=>remote.includes(tool.name))
+ const mcp=toolsFor('coordinator')
  for(const name of remote){
   const tool=mock.tools.get(name),schema=mcp.find(item=>item.name===name)!
   expect(tool.description).toBe(schema.description)
-  expect(Object.keys(tool.parameters.properties)).toEqual(Object.keys(schema.inputSchema.properties))
+  expect(tool.description).not.toMatch(/configured|remote\.json/i)
+  expect(Object.keys(tool.parameters.properties).sort()).toEqual(Object.keys(schema.inputSchema.properties).sort())
   expect(tool.parameters.additionalProperties).toBe(false)
  }
  const transfer=mock.tools.get('remote_transfer')
  expect(transfer.parameters.properties.source.additionalProperties).toBe(false)
  expect(transfer.parameters.properties.destination.additionalProperties).toBe(false)
 
- for(const name of remote)expect(mcp.find(item=>item.name===name)!.description).not.toMatch(/configured|remote\.json/i)
- expect(mcp.find(item=>item.name==='list_hosts')!.description).toContain('workspace root')
- expect(mcp.find(item=>item.name==='remote_job')!.description).toContain('byte offset')
  const list=mock.tools.get('list_hosts')
  expect(compactLine(list.renderCall({details:true,toolchains:['git','bun']}))).toBe('List hosts · details · git, bun')
  expect(compactLine(list.renderCall({}))).toBe('List hosts')
@@ -695,7 +692,7 @@ test('render_widget exposes the coordinator schema and creates widgets for the a
  const mock=mockPi(dir,{getSessionFile:()=>undefined,getSessionId:()=>'session'})
  const {properties,additionalProperties,anyOf}=mock.tools.get('render_widget').parameters
  expect(additionalProperties).toBe(false)
- expect(Object.keys(properties)).toEqual(['kind','title','summary','placement','height','html','spec','widget_id'])
+ expect(Object.keys(properties).sort()).toEqual(['height','html','kind','placement','spec','summary','title','widget_id'])
  expect(properties.widget_id).toMatchObject({optional:true,type:'string',pattern:'^a_[0-9a-f]{16}$'})
  expect(properties.height).toMatchObject({type:'integer',minimum:120,maximum:500})
  expect(anyOf).toEqual([

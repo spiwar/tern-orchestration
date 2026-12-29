@@ -69,7 +69,10 @@ for await(const line of createInterface({input:process.stdin})){
 `
 let dir:string|undefined
 let runtime:AcpWorkerRuntime|undefined
+let restoreLaunchOut:(()=>void)|undefined
 afterEach(async()=>{
+ restoreLaunchOut?.()
+ restoreLaunchOut=undefined
  await runtime?.stop()
  runtime=undefined
  if(dir)rmSync(dir,{recursive:true,force:true})
@@ -78,10 +81,10 @@ afterEach(async()=>{
 function worker(acpSessionId?:string):WorkerRecord{
  return {id:'w_monitor',name:'monitor',agent:'codex',task:'test',pane:'p',windowKey:'p',cwd:dir!,mode:'full-access',status:'running',dismissed:false,filesModified:[],toolCount:0,createdAt:1,updatedAt:1,acpSessionId}
 }
-async function run(hooks:Partial<RuntimeHooks>,acpSessionId?:string){
+async function run(hooks:Partial<RuntimeHooks>,source=scriptSource,acpSessionId?:string){
  dir=mkdtempSync(join(tmpdir(),'orch-monitor-'))
  const script=join(dir,'mock-monitor-acp.ts')
- writeFileSync(script,scriptSource)
+ writeFileSync(script,source)
  const errors:string[]=[]
  runtime=new AcpWorkerRuntime(worker(acpSessionId),{
   ...hooks,
@@ -149,19 +152,18 @@ for await(const line of createInterface({input:process.stdin})){
  }else if(m.id!==undefined)send({jsonrpc:'2.0',id:m.id,result:{}})
 }
 `
-test('nonzero exit codes fail completed updates and retain sanitized operation across partial updates and generic permissions',async()=>{
- dir=mkdtempSync(join(tmpdir(),'orch-monitor-exit-'))
- const script=join(dir,'mock-exit-acp.ts')
- writeFileSync(script,exitScriptSource)
+async function collectEvidence(source:string){
  const events:Evidence[]=[]
- const errors:string[]=[]
- runtime=new AcpWorkerRuntime(worker(),{
-  tool(){},output(){},usage(){},promptDone(){},error(_w,_d,error){errors.push(error)},
+ const {errors}=await run({
+  tool(){},output(){},usage(){},promptDone(){},
   permission(){return Promise.resolve(permissionResult())},
   monitorEvent(workerId,dispatchId,event){events.push({...event,workerId,dispatchId});return {block:false}},
- } as RuntimeHooks,{brokerJsonPath:'',cliPath:'',bunExe:process.execPath,command:[process.execPath,script]})
- await runtime.start({id:'d_exit'} as DispatchRecord,'exit')
+ },source)
  expect(errors).toEqual([])
+ return events
+}
+test('nonzero exit codes fail completed updates and retain sanitized operation across partial updates and generic permissions',async()=>{
+ const events=await collectEvidence(exitScriptSource)
  const exitEvents=events.filter(event=>event.key==='tc-exit')
  expect(exitEvents.map(event=>event.status)).toEqual(['in_progress','failed'])
  const initial=exitEvents[0]
@@ -219,18 +221,7 @@ for await(const line of createInterface({input:process.stdin})){
 }
 `
 test('run_command alias and generic permission requests retain cached deletion evidence while new commands replace it',async()=>{
- dir=mkdtempSync(join(tmpdir(),'orch-monitor-alias-'))
- const script=join(dir,'mock-alias-acp.ts')
- writeFileSync(script,aliasPermissionScriptSource)
- const events:Evidence[]=[]
- const errors:string[]=[]
- runtime=new AcpWorkerRuntime(worker(),{
-  tool(){},output(){},usage(){},promptDone(){},error(_w,_d,error){errors.push(error)},
-  permission(){return Promise.resolve(permissionResult())},
-  monitorEvent(workerId,dispatchId,event){events.push({...event,workerId,dispatchId});return {block:false}},
- } as RuntimeHooks,{brokerJsonPath:'',cliPath:'',bunExe:process.execPath,command:[process.execPath,script]})
- await runtime.start({id:'d_alias'} as DispatchRecord,'alias')
- expect(errors).toEqual([])
+ const events=await collectEvidence(aliasPermissionScriptSource)
  for(const [key,file] of [['tc-alias','alias'],['tc-id','id'],['tc-generic','generic']]){
   const tool=events.find(event=>event.key===key&&event.kind==='tool')
   const perm=events.find(event=>event.key===key&&event.kind==='permission')
@@ -254,7 +245,7 @@ test('replayed session load tool events are not captured',async()=>{
  const {errors}=await run({
   tool(){},output(){},usage(){},promptDone(){},
   monitorEvent(_workerId,_dispatchId,event){events.push(event);return {block:false}},
- }, 'sess-old')
+ },scriptSource,'sess-old')
  expect(errors).toEqual([])
  expect(events.some(event=>event.key==='replay-tool')).toBe(false)
  expect(events.some(event=>event.key==='tc1')).toBe(true)
@@ -320,18 +311,28 @@ test('partial worker tool statuses merge per session and dispatch and stay bound
  expect(capped.filter(event=>event.key==='cap-0').map(event=>event.status)).toEqual(['in_progress'])
  expect(errors).toEqual([])
 },10000)
-test('claude warm session installs monitor hooks on next dispatch when enforce becomes active',async()=>{
- dir=mkdtempSync(join(tmpdir(),'orch-monitor-enable-'))
+function launchFixture(dispatchToken:string,monitorEnforcing:()=>boolean,askCoordinator?:RuntimeHooks['askCoordinator']){
+ dir=mkdtempSync(join(tmpdir(),'orch-monitor-launch-'))
  const script=join(dir,'mock-launch-acp.ts'),out=join(dir,'launch.json')
  writeFileSync(script,launchScriptSource)
  const previous=process.env.LAUNCH_OUT
  process.env.LAUNCH_OUT=out
- try{
+ restoreLaunchOut=()=>{
+  if(previous===undefined)delete process.env.LAUNCH_OUT
+  else process.env.LAUNCH_OUT=previous
+ }
+ const opts={brokerJsonPath:'',cliPath:'',bunExe:process.execPath,command:[process.execPath,script],brokerUrl:'http://127.0.0.1:4100',dispatchToken}
+ const errors:string[]=[]
+ const launches=()=>readFileSync(out,'utf8').trim().split('\n').map(line=>JSON.parse(line))
+ const rt=runtime=new AcpWorkerRuntime({...worker(),agent:'claude'},{
+  tool(){},output(){},usage(){},promptDone(){},error(_w,_d,error){errors.push(error)},
+  permission(){return Promise.resolve(permissionResult())},monitorEnforcing,askCoordinator,
+ },opts)
+ return {rt,opts,errors,launches}
+}
+test('claude warm session installs monitor hooks on next dispatch when enforce becomes active',async()=>{
   let enforcing=false
-  const opts={brokerJsonPath:'',cliPath:'',bunExe:process.execPath,command:[process.execPath,script],brokerUrl:'http://127.0.0.1:4100',dispatchToken:'tok-same'}
-  const errors:string[]=[]
-  const launches=()=>readFileSync(out,'utf8').trim().split('\n').map(line=>JSON.parse(line))
-  const rt=runtime=new AcpWorkerRuntime({...worker(),agent:'claude'},{tool(){},output(){},usage(){},promptDone(){},error(_w,_d,error){errors.push(error)},permission(){return Promise.resolve(permissionResult())},monitorEnforcing:()=>enforcing},opts)
+  const {rt,errors,launches}=launchFixture('tok-same',()=>enforcing)
   await rt.start({id:'d_off'} as DispatchRecord,'off')
   expect(errors).toEqual([])
   expect(launches()).toHaveLength(1)
@@ -352,24 +353,15 @@ test('claude warm session installs monitor hooks on next dispatch when enforce b
   await rt.stop()
   expect(existsSync(second.env)).toBe(false)
   runtime=undefined
- }finally{
-  if(previous===undefined)delete process.env.LAUNCH_OUT
-  else process.env.LAUNCH_OUT=previous
- }
 },10000)
 test('claude warm session drops stale monitor hooks on next dispatch without mid-turn restarts',async()=>{
- dir=mkdtempSync(join(tmpdir(),'orch-monitor-disable-'))
- const script=join(dir,'mock-launch-acp.ts'),out=join(dir,'launch.json')
- writeFileSync(script,launchScriptSource)
- const previous=process.env.LAUNCH_OUT
- process.env.LAUNCH_OUT=out
- try{
   let enforcing=true
   const toggled=Promise.withResolvers<void>()
-  const opts={brokerJsonPath:'',cliPath:'',bunExe:process.execPath,command:[process.execPath,script],brokerUrl:'http://127.0.0.1:4100',dispatchToken:'tok-same'}
-  const errors:string[]=[]
-  const launches=()=>readFileSync(out,'utf8').trim().split('\n').map(line=>JSON.parse(line))
-  const rt=runtime=new AcpWorkerRuntime({...worker(),agent:'claude'},{tool(){},output(){},usage(){},promptDone(){},error(_w,_d,error){errors.push(error)},permission(){return Promise.resolve(permissionResult())},askCoordinator(){enforcing=false;toggled.resolve();return Promise.resolve('cancel')},monitorEnforcing:()=>enforcing},opts)
+  const {rt,errors,launches}=launchFixture('tok-same',()=>enforcing,()=>{
+   enforcing=false
+   toggled.resolve()
+   return Promise.resolve('cancel')
+  })
   const turn=rt.start({id:'d_on'} as DispatchRecord,'on')
   await toggled.promise
   await turn
@@ -384,24 +376,9 @@ test('claude warm session drops stale monitor hooks on next dispatch without mid
   expect(launches()[1].env).toBeNull()
   expect(launches()[1].params?._meta).toBeUndefined()
   expect(existsSync(firstPath)).toBe(false)
-  await rt.stop()
-  runtime=undefined
- }finally{
-  if(previous===undefined)delete process.env.LAUNCH_OUT
-  else process.env.LAUNCH_OUT=previous
- }
 },10000)
 test('claude launch hooks use dispatch-scoped config and clean up across adapter reuse',async()=>{
- dir=mkdtempSync(join(tmpdir(),'orch-monitor-launch-'))
- const script=join(dir,'mock-launch-acp.ts'),out=join(dir,'launch.json')
- writeFileSync(script,launchScriptSource)
- const previous=process.env.LAUNCH_OUT
- process.env.LAUNCH_OUT=out
- try{
-  const opts={brokerJsonPath:'',cliPath:'',bunExe:process.execPath,command:[process.execPath,script],brokerUrl:'http://127.0.0.1:4100',dispatchToken:'tok-dispatch'}
-  const errors:string[]=[]
-  const launches=()=>readFileSync(out,'utf8').trim().split('\n').map(line=>JSON.parse(line))
-  const rt=runtime=new AcpWorkerRuntime({...worker(),agent:'claude'},{tool(){},output(){},usage(){},promptDone(){},error(_w,_d,error){errors.push(error)},permission(){return Promise.resolve(permissionResult())},monitorEnforcing:()=>true},opts)
+  const {rt,opts,errors,launches}=launchFixture('tok-dispatch',()=>true)
   await rt.start({id:'d_launch'} as DispatchRecord,'go')
   const first=launches().at(-1)!
   expect(errors).toEqual([])
@@ -424,22 +401,9 @@ test('claude launch hooks use dispatch-scoped config and clean up across adapter
   await rt.stop()
   expect(existsSync(second.env)).toBe(false)
   runtime=undefined
- }finally{
-  if(previous===undefined)delete process.env.LAUNCH_OUT
-  else process.env.LAUNCH_OUT=previous
- }
 },10000)
 test('disabled monitor creates no launch env or hooks and does not restart warm adapters',async()=>{
- dir=mkdtempSync(join(tmpdir(),'orch-monitor-disabled-'))
- const script=join(dir,'mock-launch-acp.ts'),out=join(dir,'launch.json')
- writeFileSync(script,launchScriptSource)
- const previous=process.env.LAUNCH_OUT
- process.env.LAUNCH_OUT=out
- try{
-  const opts={brokerJsonPath:'',cliPath:'',bunExe:process.execPath,command:[process.execPath,script],brokerUrl:'http://127.0.0.1:4100',dispatchToken:'tok-disabled'}
-  const errors:string[]=[]
-  const launches=()=>readFileSync(out,'utf8').trim().split('\n').map(line=>JSON.parse(line))
-  const rt=runtime=new AcpWorkerRuntime({...worker(),agent:'claude'},{tool(){},output(){},usage(){},promptDone(){},error(_w,_d,error){errors.push(error)},permission(){return Promise.resolve(permissionResult())},monitorEnforcing:()=>false},opts)
+  const {rt,opts,errors,launches}=launchFixture('tok-disabled',()=>false)
   await rt.start({id:'d_off_1'} as DispatchRecord,'go')
   expect(launches()).toHaveLength(1)
   expect(launches()[0].env).toBeNull()
@@ -448,10 +412,4 @@ test('disabled monitor creates no launch env or hooks and does not restart warm 
   await rt.start({id:'d_off_2'} as DispatchRecord,'again')
   expect(launches()).toHaveLength(1)
   expect(errors).toEqual([])
-  await rt.stop()
-  runtime=undefined
- }finally{
-  if(previous===undefined)delete process.env.LAUNCH_OUT
-  else process.env.LAUNCH_OUT=previous
- }
 },10000)

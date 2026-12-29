@@ -758,19 +758,25 @@ test('transfers a file to and from the remote root',async()=>{
  expect(p.errors).toEqual([])
 })
 
-test('preserves unknown foreground jobs on remote failures and reconciles without wake',async()=>{
- const waitForGo="const fs=require('node:fs');while(!fs.existsSync('go.txt'))Bun.sleepSync(10);"
- const fg=[process.execPath,'-e',waitForGo+"fs.writeFileSync('fg.txt','done');console.log('fg')"]
+async function droppedForeground(client_request_id:string,{holdStatus=false,afterGo=''}={}){
  const p=await pair()
- p.holdStatus(true)
+ if(holdStatus)p.holdStatus(true)
+ const waitForGo="const fs=require('node:fs');while(!fs.existsSync('go.txt'))Bun.sleepSync(10);"
+ const argv=[process.execPath,'-e',waitForGo+afterGo+"console.log('fg')"]
+ const exec=()=>p.tool('remote_exec',{host:'b',argv,cwd:p.rootB,client_request_id})
  p.failExecRemote(1)
  p.approvals.push('once')
- const dropped=await p.tool('remote_exec',{host:'b',argv:fg,cwd:p.rootB,client_request_id:'fg-proxy'})
+ const dropped=await exec()
  expect(dropped.status).toBe(200)
  expect(dropped.body).toMatchObject({host:'b',state:'unknown'})
  const jobId=dropped.body.job_id
  expect(jobId).toMatch(/^rj_[0-9a-f]{32}$/)
- const retry=await p.tool('remote_exec',{host:'b',argv:fg,cwd:p.rootB,client_request_id:'fg-proxy'})
+ return {p,jobId,exec}
+}
+
+test('preserves unknown foreground jobs on remote failures and reconciles without wake',async()=>{
+ const {p,jobId,exec}=await droppedForeground('fg-proxy',{holdStatus:true,afterGo:"fs.writeFileSync('fg.txt','done');"})
+ const retry=await exec()
  expect(retry.status).toBe(200)
  expect(retry.body.job_id).toBe(jobId)
  expect(p.dispatched('exec')).toBe(1)
@@ -789,17 +795,8 @@ test('preserves unknown foreground jobs on remote failures and reconciles withou
 })
 
 test('continues waiting when a foreground retry finds the job running',async()=>{
- const waitForGo="const fs=require('node:fs');while(!fs.existsSync('go.txt'))Bun.sleepSync(10);"
- const fg=[process.execPath,'-e',waitForGo+"console.log('fg')"]
- const p=await pair()
- p.failExecRemote(1)
- p.approvals.push('once')
- const dropped=await p.tool('remote_exec',{host:'b',argv:fg,cwd:p.rootB,client_request_id:'fg-running'})
- expect(dropped.status).toBe(200)
- expect(dropped.body).toMatchObject({host:'b',state:'unknown'})
- const jobId=dropped.body.job_id
- expect(jobId).toMatch(/^rj_[0-9a-f]{32}$/)
- const retryPending=p.tool('remote_exec',{host:'b',argv:fg,cwd:p.rootB,client_request_id:'fg-running'})
+ const {p,jobId,exec}=await droppedForeground('fg-running')
+ const retryPending=exec()
  await until(()=>p.a.store.db.query<{state:string},[string]>('SELECT state FROM remote_jobs WHERE job_id=?').get(jobId)?.state==='running')
  writeFileSync(join(p.rootB,'go.txt'),'go')
  const retry=await retryPending
@@ -814,18 +811,9 @@ test('continues waiting when a foreground retry finds the job running',async()=>
 })
 
 test('propagates explicit remote rejection during foreground replay without redispatch',async()=>{
- const waitForGo="const fs=require('node:fs');while(!fs.existsSync('go.txt'))Bun.sleepSync(10);"
- const fg=[process.execPath,'-e',waitForGo+"console.log('fg')"]
- const p=await pair()
- p.failExecRemote(1)
- p.approvals.push('once')
- const dropped=await p.tool('remote_exec',{host:'b',argv:fg,cwd:p.rootB,client_request_id:'fg-reject'})
- expect(dropped.status).toBe(200)
- expect(dropped.body).toMatchObject({host:'b',state:'unknown'})
- const jobId=dropped.body.job_id
- expect(jobId).toMatch(/^rj_[0-9a-f]{32}$/)
+ const {p,jobId,exec}=await droppedForeground('fg-reject')
  p.rejectStatus(true)
- const rejected=await p.tool('remote_exec',{host:'b',argv:fg,cwd:p.rootB,client_request_id:'fg-reject'})
+ const rejected=await exec()
  expect(rejected.status).toBe(403)
  expect(rejected.body.error).toContain('operation not allowed')
  expect(rejected.body.state).toBeUndefined()
@@ -835,7 +823,7 @@ test('propagates explicit remote rejection during foreground replay without redi
  writeFileSync(join(p.rootB,'go.txt'),'go')
  const done=await p.waitJob(jobId)
  expect(done.body).toMatchObject({job_id:jobId,state:'done',exitCode:0})
- const settled=await p.tool('remote_exec',{host:'b',argv:fg,cwd:p.rootB,client_request_id:'fg-reject'})
+ const settled=await exec()
  expect(settled.status).toBe(200)
  expect(settled.body).toMatchObject({job_id:jobId,state:'done',exitCode:0})
  expect(p.dispatched('exec')).toBe(1)

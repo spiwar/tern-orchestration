@@ -382,41 +382,29 @@ test('explicit handoff restrictions win over ordinary labels without overriding 
  process.env.TERN_OMP_BIN=process.execPath
  try{
   const b=await setup(undefined,['claude'])
-  const acpSource=b.attachCoordinator({pane:'acp',windowKey:'acp-win',provider:'codex',connection:'acp-from',sessionId:'acp-s',cwd:dir})
-  const acpTray=await subscribe(b,`/tray/stream?${new URLSearchParams({pane:acpSource.pane,windowKey:acpSource.windowKey,connection:acpSource.connection,generation:String(acpSource.generation)})}`),acpWindow=await subscribe(b,'/window/stream?windowKey=acp-win')
-  for(const [mode,label,expected,pane] of [
-   ['read-only','Agent','read-only','to-omp-readonly'],
-   ['ask','Agent','ask','to-omp-ask'],
-   ['auto','Plan mode','read-only','to-omp-auto-plan'],
-   ['full-access','Ask','ask','to-omp-full-ask'],
+  for(const [pane,provider,agent,ordinary] of [
+   ['acp','codex','omp','Agent'],
+   ['omp','omp','claude','Default'],
   ] as const){
-   const {launch,receipt}=await launchHandoff(b,{
-    input:{agent:'omp',pane:acpSource.pane,window_key:acpSource.windowKey,cwd:dir,mode},
-    source:acpSource,
-    captures:[{next:acpTray,body:{turns:[{role:'user',text:'Continue'}],cwd:dir,source_agent:'codex',mode_label:label}}],
-    launchNext:acpWindow,
-    target:{pane,provider:'omp'},
-   })
-   expect(launch.handoff.mode).toBe(expected)
-   expect(b.store.handoff(receipt.handoff_id)?.targetMode).toBe(expected)
-  }
-  const ompSource=b.attachCoordinator({pane:'omp',windowKey:'omp-win',provider:'omp',connection:'omp-from',sessionId:'omp-s',cwd:dir})
-  const ompWindow=await subscribe(b,'/window/stream?windowKey=omp-win')
-  for(const [mode,label,expected,pane] of [
-   ['read-only','Default','read-only','to-claude-readonly'],
-   ['ask','Default','ask','to-claude-ask'],
-   ['auto','Plan mode','read-only','to-claude-auto-plan'],
-   ['full-access','Ask','ask','to-claude-full-ask'],
-  ] as const){
-   const {launch,receipt}=await launchHandoff(b,{
-    input:{agent:'claude',pane:ompSource.pane,window_key:ompSource.windowKey,cwd:dir,mode},
-    source:ompSource,
-    captures:[{next:ompWindow,body:{turns:[{role:'user',text:'Continue'}],cwd:dir,source_agent:'omp',mode_label:label}}],
-    launchNext:ompWindow,
-    target:{pane,provider:'claude'},
-   })
-   expect(launch.handoff.mode).toBe(expected)
-   expect(b.store.handoff(receipt.handoff_id)?.targetMode).toBe(expected)
+   const source=b.attachCoordinator({pane,windowKey:`${pane}-win`,provider,connection:`${pane}-from`,sessionId:`${pane}-s`,cwd:dir})
+   const window=await subscribe(b,`/window/stream?windowKey=${source.windowKey}`)
+   const capture=provider==='omp'?window:await subscribe(b,`/tray/stream?${new URLSearchParams({pane,windowKey:source.windowKey,connection:source.connection,generation:String(source.generation)})}`)
+   for(const [mode,label,expected,suffix] of [
+    ['read-only',ordinary,'read-only','readonly'],
+    ['ask',ordinary,'ask','ask'],
+    ['auto','Plan mode','read-only','auto-plan'],
+    ['full-access','Ask','ask','full-ask'],
+   ] as const){
+    const {launch,receipt}=await launchHandoff(b,{
+     input:{agent,pane,window_key:source.windowKey,cwd:dir,mode},
+     source,
+     captures:[{next:capture,body:{turns:[{role:'user',text:'Continue'}],cwd:dir,source_agent:provider,mode_label:label}}],
+     launchNext:window,
+     target:{pane:`to-${agent}-${suffix}`,provider:agent},
+    })
+    expect(launch.handoff.mode).toBe(expected)
+    expect(b.store.handoff(receipt.handoff_id)?.targetMode).toBe(expected)
+   }
   }
  }finally{
   if(original===undefined)delete process.env.TERN_OMP_BIN

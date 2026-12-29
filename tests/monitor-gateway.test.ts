@@ -1,73 +1,11 @@
-import {afterEach,expect,test} from 'bun:test'
-import {mkdtempSync,rmSync,writeFileSync} from 'node:fs'
-import {tmpdir} from 'node:os'
-import {join} from 'node:path'
+import {expect,test} from 'bun:test'
 import {PassThrough} from 'node:stream'
 import {AcpGateway,runAcpGateway,type AcpFrame,type AcpMessage,type AcpMiddleware} from '../src/acp-gateway'
 import {monitorGatewayConfigured,monitorGatewayMiddleware} from '../src/monitor-gateway'
 import {orchMcpAutoApproveMiddleware} from '../src/orch-mcp-approve'
+import {monitorBrokerFixture} from './helpers/monitor-gateway-fixture'
 
-type Recorded={path:string;headers:Record<string,string>;body:any}
-type BrokerState={enabled:boolean;mode:string;block:(event:any)=>boolean;status:number;events:Recorded[];statusCalls:Recorded[]}
-
-const cleanups:Array<()=>void>=[]
-afterEach(()=>{
- while(cleanups.length)cleanups.pop()!()
-})
-
-function startBroker(initial?:Partial<BrokerState>){
- const state:BrokerState={
-  enabled:true,
-  mode:'observe',
-  block:()=>false,
-  status:200,
-  events:[],
-  statusCalls:[],
-  ...initial,
- }
- const server=Bun.serve({
-  hostname:'127.0.0.1',
-  port:0,
-  async fetch(req){
-   const url=new URL(req.url)
-   const headers:Record<string,string>={}
-   req.headers.forEach((value,name)=>{headers[name]=value})
-   if(headers.authorization!=='Bearer coord-token')return Response.json({error:'unauthorized'},{status:401})
-   if(url.pathname==='/api/coordinators/current'&&req.method==='GET'){
-    if(url.searchParams.get('pane')!=='pane'||url.searchParams.get('connection')!=='conn')
-     return Response.json({error:'stale coordinator attachment'},{status:409})
-    return Response.json({id:'coord1',provider:'codex',sessionId:'s1',pane:'pane',windowKey:'win',connection:'conn',generation:7,readOnly:false})
-   }
-   if(headers['x-tern-pane']!=='pane'||headers['x-tern-connection']!=='conn'||headers['x-tern-generation']!=='7')
-    return Response.json({error:'stale coordinator attachment'},{status:409})
-   if(url.pathname==='/api/monitor/status'&&req.method==='GET'){
-    state.statusCalls.push({path:url.pathname,headers,body:undefined})
-    if(state.status!==200)return Response.json({error:'status failed'},{status:state.status})
-    return Response.json({enabled:state.enabled,mode:state.mode})
-   }
-   if(url.pathname==='/api/monitor/event'&&req.method==='POST'){
-    const body=await req.json()
-    state.events.push({path:url.pathname,headers,body})
-    const blocked=body?.kind==='permission'&&state.block(body)
-    return Response.json({block:blocked,...(blocked?{reason:'blocked by test'}:{}),enabled:state.enabled,mode:state.mode})
-   }
-   return Response.json({error:'not found'},{status:404})
-  },
- })
- const dir=mkdtempSync(join(tmpdir(),'monitor-gateway-'))
- const brokerPath=join(dir,'broker.json')
- writeFileSync(brokerPath,JSON.stringify({url:server.url.origin,token:'coord-token',hostToken:'host-token'}))
- const env:NodeJS.ProcessEnv={
-  TERN_ORCH_BROKER:brokerPath,
-  TERN_PANE:'pane',
-  TERN_ORCH_CONNECTION:'conn',
- }
- cleanups.push(()=>{
-  server.stop(true)
-  rmSync(dir,{recursive:true,force:true})
- })
- return {server,brokerPath,env,state}
-}
+const startBroker=monitorBrokerFixture('codex')
 
 function harness(middleware:AcpMiddleware[]){
  const agent:AcpMessage[]=[],client:AcpMessage[]=[],errors:string[]=[]
@@ -181,26 +119,6 @@ test('disabled monitor skips events, refreshes on prompts and enables without re
  expect(state.events.map(event=>event.body)).toEqual([expect.objectContaining({kind:'intent',text:'real request',sessionId:'s1'})])
 })
 
-test('image-only prompts refresh a disabled status before tool observation and permission checks',async()=>{
- const {env,state}=startBroker({enabled:false,block:()=>true})
- const h=harness([monitorGatewayMiddleware('codex',env),autoAllowPermission])
- await h.fromAgent({id:'p0',method:'session/request_permission',params:{sessionId:'s1',toolCall:{toolCallId:'c0',title:'read'},options:[{optionId:'allow',kind:'allow_once'}]}})
- await until(()=>h.agent.some(message=>message.id==='p0'))
- const before=state.statusCalls.length
- state.enabled=true
- state.mode='enforce'
- await h.fromClient({id:1,method:'session/prompt',params:{sessionId:'s1',prompt:[{type:'image',mimeType:'image/png',data:'ONLY_IMAGE_SECRET'}]}})
- await h.fromAgent({method:'session/update',params:{sessionId:'s1',update:{sessionUpdate:'tool_call',toolCallId:'t1',title:'execute',rawInput:{command:'rm tests/example.ts'},status:'in_progress'}}})
- await h.fromAgent({id:'p1',method:'session/request_permission',params:{sessionId:'s1',toolCall:{toolCallId:'t1',kind:'execute'},options:[{optionId:'allow',kind:'allow_once'}]}})
- await until(()=>h.agent.some(message=>message.id==='p1'))
- expect(state.statusCalls.length).toBe(before+1)
- expect(h.agent.find(message=>message.id==='p1')).toEqual({jsonrpc:'2.0',id:'p1',result:{outcome:{outcome:'cancelled'}}})
- await until(()=>state.events.some(event=>event.body.kind==='permission'))
- expect(state.events.map(event=>event.body.kind)).toEqual(['tool','permission'])
- expect(state.events.find(event=>event.body.kind==='permission')!.body).toMatchObject({kind:'permission',text:'delete tests: tests/example.ts',path:'tests/example.ts',sessionId:'s1'})
- expect(JSON.stringify(state.events)).not.toContain('ONLY_IMAGE_SECRET')
-})
-
 test('permission checks refresh a disabled status before deciding',async()=>{
  const {env,state}=startBroker({enabled:false,block:()=>true})
  const h=harness([monitorGatewayMiddleware('codex',env),autoAllowPermission])
@@ -285,41 +203,6 @@ test('runAcpGateway prepends monitoring before supplied permission middleware',a
  expect(state.events.some(event=>event.body.kind==='permission')).toBe(true)
 },15000)
 
-test('runAcpGateway applies verified launch hooks and session params without changing user settings',async()=>{
- const {env}=startBroker({mode:'enforce'})
- const script=[
-  "const rl=require('node:readline').createInterface({input:process.stdin});",
-  "const send=m=>process.stdout.write(JSON.stringify(m)+'\\n');",
-  "rl.on('line',line=>{const m=JSON.parse(line);",
-  "if(m.method==='initialize')send({jsonrpc:'2.0',id:m.id,result:{agentCapabilities:{}}});",
-  "else if(m.method==='session/new'){process.stdout.write(JSON.stringify({jsonrpc:'2.0',method:'test/params',params:{params:m.params,generation:process.env.TERN_ORCH_GENERATION}})+'\\n',()=>process.exit(0));}});",
-  "rl.on('close',()=>process.exit(0));",
- ].join('')
- const chunks:Buffer[]=[]
- const output=new PassThrough()
- output.on('data',chunk=>chunks.push(chunk))
- const input=new PassThrough()
- input.write(JSON.stringify({jsonrpc:'2.0',id:0,method:'initialize',params:{}})+'\n')
- input.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'session/new',params:{cwd:'.'}})+'\n')
- const testEnv:NodeJS.ProcessEnv={...process.env,...env}
- delete testEnv.TERN_ORCH_GENERATION
- delete testEnv.TERN_ORCH_WORKER_ID
- const code=await runAcpGateway([process.execPath,'-e',script],{
-  input,
-  output,
-  stderr:new PassThrough(),
-  provider:'claude',
-  env:testEnv,
- })
- expect(code).toBe(0)
- const lines=Buffer.concat(chunks).toString('utf8').split('\n').filter(Boolean).map(line=>JSON.parse(line))
- const echo=lines.find(line=>line.method==='test/params')!
- expect(echo.params.generation).toBe('7')
- const hooks=echo.params.params._meta.claudeCode.options.settings.hooks.PreToolUse
- expect(Array.isArray(hooks)).toBe(true)
- expect(hooks[0].hooks[0].args.some((arg:string)=>arg.endsWith('monitor-hook-client.ts'))).toBe(true)
-},15000)
-
 test('partial tool updates retain sanitized metadata without raw output and late permissions use cached intent',async()=>{
  const {env,state}=startBroker({block:()=>true})
  const h=harness([monitorGatewayMiddleware('codex',env),autoAllowPermission])
@@ -400,9 +283,19 @@ test('monitor prompts suppress observation evidence while keeping permission vet
  expect(state.events[0].body).toMatchObject({kind:'permission',tool:'read',sessionId:'s1'})
 })
 
-test('image-only prompts skip intent evidence while observing tools and enforcing permission veto',async()=>{
- const {env,state}=startBroker({block:()=>true})
+for(const {name,enabled} of [
+ {name:'image-only prompts skip intent evidence while observing tools and enforcing permission veto',enabled:true},
+ {name:'image-only prompts refresh a disabled status before tool observation and permission checks',enabled:false},
+])test(name,async()=>{
+ const {env,state}=startBroker({enabled,block:()=>true})
  const h=harness([monitorGatewayMiddleware('codex',env),autoAllowPermission])
+ if(!enabled){
+  await h.fromAgent({id:'p0',method:'session/request_permission',params:{sessionId:'s1',toolCall:{toolCallId:'c0',title:'read'},options:[{optionId:'allow',kind:'allow_once'}]}})
+  await until(()=>h.agent.some(message=>message.id==='p0'))
+  state.enabled=true
+  state.mode='enforce'
+ }
+ const before=state.statusCalls.length
  await h.fromClient({id:1,method:'session/prompt',params:{sessionId:'s1',prompt:[{type:'image',mimeType:'image/png',data:'ONLY_IMAGE_SECRET'}]}})
  await h.fromAgent({method:'session/update',params:{sessionId:'s1',update:{sessionUpdate:'tool_call',toolCallId:'t1',title:'execute',rawInput:{command:'rm tests/example.ts'},status:'in_progress'}}})
  await h.fromAgent({
@@ -411,6 +304,7 @@ test('image-only prompts skip intent evidence while observing tools and enforcin
   params:{sessionId:'s1',toolCall:{toolCallId:'t1',kind:'execute'},options:[{optionId:'allow',kind:'allow_once'}]},
  })
  await until(()=>h.agent.some(message=>message.id==='p1'))
+ if(!enabled)expect(state.statusCalls.length).toBe(before+1)
  expect(h.agent.find(message=>message.id==='p1')).toEqual({jsonrpc:'2.0',id:'p1',result:{outcome:{outcome:'cancelled'}}})
  expect(h.client.filter(message=>message.method==='session/request_permission')).toHaveLength(0)
  expect(state.events.map(event=>event.body.kind)).toEqual(['tool','permission'])
@@ -498,40 +392,3 @@ test('oversized unsafe completion text is dropped',async()=>{
  expect(completion.text).toBeUndefined()
  expect(JSON.stringify(state.events)).not.toContain('oversizedsecret1234567890')
 })
-
-test('off monitor leaves launch env, session params and stderr unchanged',async()=>{
- const {env}=startBroker({enabled:false})
- const script=[
-  "const rl=require('node:readline').createInterface({input:process.stdin});",
-  "const send=m=>process.stdout.write(JSON.stringify(m)+'\\n');",
-  "rl.on('line',line=>{const m=JSON.parse(line);",
-  "if(m.method==='initialize')send({jsonrpc:'2.0',id:m.id,result:{agentCapabilities:{}}});",
-  "else if(m.method==='session/new'){process.stdout.write(JSON.stringify({jsonrpc:'2.0',method:'test/params',params:{params:m.params,generation:process.env.TERN_ORCH_GENERATION}})+'\\n',()=>process.exit(0));}});",
-  "rl.on('close',()=>process.exit(0));",
- ].join('')
- const chunks:Buffer[]=[]
- const output=new PassThrough()
- output.on('data',chunk=>chunks.push(chunk))
- const stderr=new PassThrough()
- const errors:Buffer[]=[]
- stderr.on('data',chunk=>errors.push(chunk))
- const input=new PassThrough()
- input.write(JSON.stringify({jsonrpc:'2.0',id:0,method:'initialize',params:{}})+'\n')
- input.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'session/new',params:{cwd:'.'}})+'\n')
- const testEnv:NodeJS.ProcessEnv={...process.env,...env}
- delete testEnv.TERN_ORCH_GENERATION
- delete testEnv.TERN_ORCH_WORKER_ID
- const code=await runAcpGateway([process.execPath,'-e',script],{
-  input,
-  output,
-  stderr,
-  provider:'claude',
-  env:testEnv,
- })
- expect(code).toBe(0)
- const lines=Buffer.concat(chunks).toString('utf8').split('\n').filter(Boolean).map(line=>JSON.parse(line))
- const echo=lines.find(line=>line.method==='test/params')!
- expect(echo.params.generation).toBeUndefined()
- expect(echo.params.params).toEqual({cwd:'.'})
- expect(Buffer.concat(errors).toString('utf8')).not.toContain('monitor hooks')
-},15000)

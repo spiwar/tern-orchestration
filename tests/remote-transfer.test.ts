@@ -184,52 +184,38 @@ test('cleans staging on both sides when aborted or interrupted',async()=>{
 })
 
 test('aborts remote begin when its response is lost in both directions',async()=>{
- const{localRoot,remoteRoot,localPeer,remotePeer,remote,call}=setup()
- const localSource=join(localRoot,'source.bin')
- const remoteDest=join(remoteRoot,'target.bin')
- const upload=content(70000)
- writeFileSync(localSource,upload)
- const uploadAborts:string[]=[]
- let uploadId=''
- const lostUploadBegin=async(op:string,args:any)=>{
-  if(op==='file.upload.begin'){
-   uploadId=args.transfer_id
-   await call(op,args)
-   throw new Error('begin response lost')
+ const{localRoot,remoteRoot,localPeer,call}=setup()
+ for(const direction of ['upload','download']){
+  const upload=direction==='upload'
+  const local={host:'local',path:join(localRoot,upload?'source.bin':'downloaded.bin')}
+  const remote={host:'box',path:join(remoteRoot,upload?'target.bin':'remote.bin')}
+  const source=upload?local:remote
+  const destination=upload?remote:local
+  const data=content(upload?70000:4096)
+  writeFileSync(source.path,data)
+  const begin=`file.${direction}.begin`,abort=`file.${direction}.abort`
+  const aborts:string[]=[]
+  let transfer_id=''
+  const lostBegin=async(op:string,args:any)=>{
+   if(op===begin){
+    transfer_id=args.transfer_id
+    await call(op,args)
+    throw new Error('begin response lost')
+   }
+   if(op===abort)aborts.push(op)
+   return call(op,args)
   }
-  if(op==='file.upload.abort')uploadAborts.push(op)
-  return call(op,args)
+  await expect(transferRemote(localPeer,'owner-1',{source,destination},lostBegin,()=>{})).rejects.toThrow(/begin response lost/)
+  expect(aborts).toEqual([abort])
+  expect(existsSync(destination.path)).toBe(false)
+  expect(readdirSync(localRoot)).toEqual(['source.bin'])
+  expect(staging(localRoot)).toEqual([])
+  expect(staging(remoteRoot)).toEqual([])
+  const args={direction,transfer_id,path:remote.path}
+  await call(begin,upload?{...args,total:data.length,sha256:sha256(data)}:args)
+  await call(abort,{direction,transfer_id})
+  expect(staging(remoteRoot)).toEqual([])
  }
- await expect(transferRemote(localPeer,'owner-1',{source:{host:'local',path:localSource},destination:{host:'box',path:remoteDest}},lostUploadBegin,()=>{})).rejects.toThrow(/begin response lost/)
- expect(uploadAborts).toEqual(['file.upload.abort'])
- expect(staging(remoteRoot)).toEqual([])
- expect(readdirSync(localRoot)).toEqual(['source.bin'])
- await remote.handle(remotePeer,'owner-1','file.upload.begin',{direction:'upload',transfer_id:uploadId,path:remoteDest,total:upload.length,sha256:sha256(upload)})
- await remote.handle(remotePeer,'owner-1','file.upload.abort',{direction:'upload',transfer_id:uploadId})
- expect(staging(remoteRoot)).toEqual([])
-
- const remoteSource=join(remoteRoot,'remote.bin')
- const localDest=join(localRoot,'downloaded.bin')
- writeFileSync(remoteSource,content(4096))
- const downloadAborts:string[]=[]
- let downloadId=''
- const lostDownloadBegin=async(op:string,args:any)=>{
-  if(op==='file.download.begin'){
-   downloadId=args.transfer_id
-   await call(op,args)
-   throw new Error('begin response lost')
-  }
-  if(op==='file.download.abort')downloadAborts.push(op)
-  return call(op,args)
- }
- await expect(transferRemote(localPeer,'owner-1',{source:{host:'box',path:remoteSource},destination:{host:'local',path:localDest}},lostDownloadBegin,()=>{})).rejects.toThrow(/begin response lost/)
- expect(downloadAborts).toEqual(['file.download.abort'])
- expect(existsSync(localDest)).toBe(false)
- expect(readdirSync(localRoot)).toEqual(['source.bin'])
- expect(staging(localRoot)).toEqual([])
- expect(staging(remoteRoot)).toEqual([])
- await remote.handle(remotePeer,'owner-1','file.download.begin',{direction:'download',transfer_id:downloadId,path:remoteSource})
- await remote.handle(remotePeer,'owner-1','file.download.abort',{direction:'download',transfer_id:downloadId})
 })
 
 test('does not replace destinations when aborted during the final chunk or remote finish',async()=>{

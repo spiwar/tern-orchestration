@@ -1,6 +1,7 @@
 import {test} from 'bun:test'
 import {readFileSync} from 'node:fs'
 import {LuauState} from 'luau-web'
+import {workerPanelUI} from './helpers/worker-panel-ui'
 
 const plugin = readFileSync(new URL('../plugin/host.luau', import.meta.url), 'utf8')
 
@@ -148,33 +149,7 @@ json.decode = function(text)
 	return parse_value()
 end
 
-local ui = {}
-local function node(kind, props, children)
-	local out = {k = kind}
-	if props and next(props) ~= nil then out.p = props end
-	if children and #children > 0 then out.c = children end
-	return out
-end
-ui.node = node
-ui.span = function(t, s) return {t = t, s = s} end
-ui.text = function(spans) return node('text', {spans = spans}) end
-ui.col = function(children) return node('col', {gap = 'sm'}, children) end
-ui.row = function(children) return node('row', {gap = 'sm'}, children) end
-ui.rule = function(label) return node('rule', label and {label = label} or nil) end
-ui.badge = function(t, tone) return node('badge', {text = t, tone = tone}) end
-ui.button = function(text, props)
-	local p = {}
-	if props then for k, v in pairs(props) do p[k] = v end end
-	p.text = text
-	return node('button', p)
-end
-ui.stats = function(items) return node('stats', {items = items}) end
-ui.card = function(head, children, props)
-	local p = {}
-	if props then for k, v in pairs(props) do p[k] = v end end
-	p.head = head
-	return node('card', p, children)
-end
+${workerPanelUI}
 
 local tern = {
 	runtime = {os = 'linux'}, plugin = {dir = '/plugins/orch', data = '/data'},
@@ -219,21 +194,6 @@ local function new_cx(pane)
 	return cx
 end
 
-local function walk_nodes(root, out)
-	out = out or {}
-	if type(root) ~= 'table' then return out end
-	if type(root.k) == 'string' then table.insert(out, root) end
-	if type(root.c) == 'table' then
-		for _, child in ipairs(root.c) do walk_nodes(child, out) end
-	end
-	return out
-end
-local function view_nodes(view)
-	local out = {}
-	if view and view.main then walk_nodes(view.main, out) end
-	if view and view.dock then walk_nodes(view.dock, out) end
-	return out
-end
 local function span_text(value)
 	if type(value) == 'string' then return value end
 	if type(value) ~= 'table' then return '' end
@@ -916,64 +876,27 @@ assert(posts[3].config.backend == 'acp' and posts[3].config.agent == 'claude')
 assert(posts[3].config.maxTokens == nil and posts[3].config.maxCost == nil)
 `))
 
-test('history pages append older decisions once and stop at the end', () => run(String.raw`
-local cx = new_cx()
+test('history stops when a full page repeats only known decisions', () => run(String.raw`
+local cx = new_cx(8)
+panes = {{pane = 7}, {pane = 8}}
 local state = blocks.workers.init(cx)
-local page0, page1 = {}, {}
+local page = {}
 for i = 20, 1, -1 do
-	table.insert(page0, decision('d' .. i, 'drift', 'Decision ' .. i, 'ev ' .. i, 'queued', {coordinatorId = 'coord-h'}))
+	table.insert(page, decision('d' .. i, 'drift', 'Decision ' .. i, 'ev ' .. i, 'queued', {coordinatorId = 'coord-h'}))
 end
-page1 = {
-	decision('d1', 'drift', 'Decision 1', 'ev 1', 'queued', {coordinatorId = 'coord-h'}),
-	decision('d0', 'drift', 'Decision 0', 'ev 0', 'queued', {coordinatorId = 'coord-h'}),
-	decision('d-1', 'drift', 'Decision -1', 'ev -1', 'queued', {coordinatorId = 'coord-h'}),
-}
-local function hist_session(list)
-	return session('coord-h', {
-		generation = 5, pane = '2', provider = 'omp', state = 'active',
-		config = {scope = 'session', mode = 'observe', cadence = 'manual', backend = 'local', model = 'rules'},
-		history = list,
-	})
-end
-local gets = {}
-respond = function(method, path)
-	if method == 'GET' then
-		table.insert(gets, path)
-		if path == '/api/monitor?offset=0' then return reply(200, {sessions = {hist_session(page0)}}) end
-		if path == '/api/monitor?offset=20' then return reply(200, {sessions = {hist_session(page1)}}) end
-		return reply(200, {sessions = {}})
-	end
+local current = session('coord-h', {
+	generation = 5, pane = '2', provider = 'omp', state = 'active',
+	config = {scope = 'session', mode = 'observe', cadence = 'manual', backend = 'local', model = 'rules'},
+	history = page,
+})
+respond = function(method)
+	if method == 'GET' then return reply(200, {sessions = {current}}) end
 	return reply(404, {error = 'unexpected'})
 end
 select_tab(state, cx, 'monitor')
-local view = blocks.workers.view(state, cx)
-assert(string.find(view_text(view), 'Decision 20'))
-assert(find_button(view, 'Load older decisions', nil))
-press(state, cx, view, 'Load older decisions', nil)
-assert(#gets == 2 and gets[2] == '/api/monitor?offset=20')
-assert(state.monitor.offset == 20)
-local history = state.monitor.sessions[1].history
-assert(#history == 22, tostring(#history))
-assert(history[21].id == 'd0' and history[22].id == 'd-1')
+press(state, cx, blocks.workers.view(state, cx), 'Load older decisions', nil)
 assert(state.monitor.sessions[1].hasMore == false)
-view = blocks.workers.view(state, cx)
-assert(string.find(view_text(view), 'Decision %-1'))
-assert(not find_button(view, 'Load older decisions', nil))
-local cx2 = new_cx(8)
-panes = {{pane = 7}, {pane = 8}}
-local state2 = blocks.workers.init(cx2)
-respond = function(method, path)
-	if method == 'GET' then
-		if path == '/api/monitor?offset=0' then return reply(200, {sessions = {hist_session(page0)}}) end
-		return reply(200, {sessions = {hist_session(page0)}})
-	end
-	return reply(404, {error = 'unexpected'})
-end
-select_tab(state2, cx2, 'monitor')
-view = blocks.workers.view(state2, cx2)
-press(state2, cx2, view, 'Load older decisions', nil)
-assert(state2.monitor.sessions[1].hasMore == false)
-assert(not find_button(blocks.workers.view(state2, cx2), 'Load older decisions', nil))
+assert(not find_button(blocks.workers.view(state, cx), 'Load older decisions', nil))
 `))
 
 test('configuration re-enables rules, switches backends cleanly and labels HTTP estimates', () => run(String.raw`
@@ -1108,14 +1031,15 @@ assert(http.inputRate == 1 and http.outputRate == 2 and http.maxCalls == 2)
 assert(http.maxTokens == nil and http.maxCost == nil)
 `))
 
-test('automatic refresh retains loaded history pages and still revalidates generations', () => run(String.raw`
+test('history appends older decisions once and refresh retains pages while revalidating generations', () => run(String.raw`
 local cx = new_cx()
 local state = blocks.workers.init(cx)
-local page0, page1 = {}, {}
+local page0 = {}
 for i = 20, 1, -1 do
 	table.insert(page0, decision('d' .. i, 'drift', 'Decision ' .. i, 'ev ' .. i, i == 2 and 'pending' or 'queued', {coordinatorId = 'coord-h', generation = 5}))
 end
-page1 = {
+local page1 = {
+	page0[20],
 	decision('d0', 'drift', 'Decision 0', 'ev 0', 'pending', {coordinatorId = 'coord-h', generation = 5}),
 	decision('d-1', 'drift', 'Decision -1', 'ev -1', 'queued', {coordinatorId = 'coord-h', generation = 5}),
 }
@@ -1143,10 +1067,18 @@ respond = function(method, path, body)
 end
 select_tab(state, cx, 'monitor')
 local view = blocks.workers.view(state, cx)
+assert(string.find(view_text(view), 'Decision 20'))
 assert(find_button(view, 'Load older decisions', nil))
 press(state, cx, view, 'Load older decisions', nil)
-assert(state.monitor.offset == 20 and #state.monitor.sessions[1].history == 22)
+assert(#gets == 2 and gets[2] == '/api/monitor?offset=20')
+assert(state.monitor.offset == 20)
+local history = state.monitor.sessions[1].history
+assert(#history == 22, tostring(#history))
+assert(history[21].id == 'd0' and history[22].id == 'd-1')
+assert(state.monitor.sessions[1].hasMore == false)
 view = blocks.workers.view(state, cx)
+assert(string.find(view_text(view), 'Decision %-1'))
+assert(not find_button(view, 'Load older decisions', nil))
 assert(find_button(view, 'Edit & send', pair('coord-h', 'd0')))
 press(state, cx, view, 'Edit & send', pair('coord-h', 'd0'))
 view = blocks.workers.view(state, cx)

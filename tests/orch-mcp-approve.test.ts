@@ -34,13 +34,13 @@ test('remote tools and unknown server-only calls never auto-approve across cache
   for(const title of ['mcp__tern-orchestration__'+tool,'mcp__tern_orchestration__'+tool,'tern-orchestration: '+tool,'tern-orchestration/'+tool,'Calling '+tool+' from tern-orchestration','MCP Tool '+tool]){
    for(const profile of [undefined,providerProfile('copilot'),providerProfile('devin')])expect(isOrchestrationMcpCall(title,{},profile)).toBe(false)
    expect(isOrchestrationMcpCall('',{toolCall:{_meta:{claudeCode:{toolName:title}}}})).toBe(false)
-   expect(isOrchestrationMcpCall('',{toolCall:{_meta:{mcp:{server_name:'tern-orchestration',tool_name:tool}}}})).toBe(false)
    expect(isOrchestrationMcpCall(title,{_meta:{mcp:{server_name:'TERN-ORCHESTRATION'}}})).toBe(false)
-   expect(isOrchestrationMcpCall('',{toolCall:{rawInput:{ServerName:'tern-orchestration',ToolName:tool}}})).toBe(false)
-   expect(isOrchestrationMcpCall('',{toolCall:{toolCallId:'a'}},providerProfile('copilot'),{title:'tern-orchestration: '+tool})).toBe(false)
-   expect(isOrchestrationMcpCall('',{toolCall:{toolCallId:'a'}},providerProfile('copilot'),{rawInput:{ServerName:'tern-orchestration',ToolName:tool}})).toBe(false)
-   expect(isOrchestrationMcpCall('',{toolCall:{toolCallId:'a'},_meta:{mcp:{server_name:'tern-orchestration'}}},providerProfile('copilot'),{toolName:tool})).toBe(false)
   }
+  expect(isOrchestrationMcpCall('',{toolCall:{_meta:{mcp:{server_name:'tern-orchestration',tool_name:tool}}}})).toBe(false)
+  expect(isOrchestrationMcpCall('',{toolCall:{rawInput:{ServerName:'tern-orchestration',ToolName:tool}}})).toBe(false)
+  expect(isOrchestrationMcpCall('',{toolCall:{toolCallId:'a'}},providerProfile('copilot'),{title:'tern-orchestration: '+tool})).toBe(false)
+  expect(isOrchestrationMcpCall('',{toolCall:{toolCallId:'a'}},providerProfile('copilot'),{rawInput:{ServerName:'tern-orchestration',ToolName:tool}})).toBe(false)
+  expect(isOrchestrationMcpCall('',{toolCall:{toolCallId:'a'},_meta:{mcp:{server_name:'tern-orchestration'}}},providerProfile('copilot'),{toolName:tool})).toBe(false)
  }
  expect(isOrchestrationMcpCall('',{_meta:{mcp:{server_name:'tern-orchestration'}}})).toBe(false)
  expect(isOrchestrationMcpCall('tern-orchestration: future_tool',{_meta:{mcp:{server_name:'tern-orchestration'}}})).toBe(false)

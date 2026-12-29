@@ -5,20 +5,9 @@ import type {RemoteApproval} from '../src/remote-wire'
 
 type TestNode={id?:string;k?:string;p?:Record<string,unknown>;c?:TestNode[]}
 
-const ompSurface='s:9'
-const ompMount=[
- ['add','main',ompSurface,null,{id:'main',k:'col'}],
- ['add','dock',ompSurface,null,{id:'dock',k:'col'}],
- ['add','dock/composer','dock',null,{id:'dock/composer',k:'col',c:[
-  {id:'dock/composer/0',k:'col',p:{role:'omp.editor'},c:[
-   {id:'dock/composer/0/line',k:'row',p:{role:'omp.composer.line'},c:[{id:'dock/composer/0/line/input',k:'editor',p:{sendable:false}}]},
-   {id:'dock/composer/0/bar',k:'row',p:{role:'omp.composer.bar'}},
-  ]},
- ]}],
-]
-const acpMount=[
- ['add','main','acp',null,{id:'main',k:'col'}],
- ['add','dock','acp',null,{id:'dock',k:'col'}],
+const mountOps=(sf:string)=>[
+ ['add','main',sf,null,{id:'main',k:'col'}],
+ ['add','dock',sf,null,{id:'dock',k:'col'}],
  ['add','dock/composer','dock',null,{id:'dock/composer',k:'col',c:[
   {id:'dock/composer/0',k:'col',p:{role:'omp.editor'},c:[
    {id:'dock/composer/0/line',k:'row',p:{role:'omp.composer.line'},c:[{id:'dock/composer/0/line/input',k:'editor',p:{sendable:false}}]},
@@ -93,7 +82,7 @@ function harness(kind:'acp'|'omp'){
   },
  },frame=>{if(frame.startsWith('\x1b_tsp;f;'))injected.push(frame)})
  const nodes=new Map<string,TestNode>()
- let applied=0,sequence=1
+ let applied=0,sequence=0
  const sync=()=>{
   for(;applied<injected.length;applied++)applyOps(nodes,frameOps(injected[applied]))
  }
@@ -104,24 +93,13 @@ function harness(kind:'acp'|'omp'){
   else if(text.startsWith('\x1b_tsp;f;'))for(const part of text.split('\x1b_tsp;f;').slice(1))applyOps(nodes,frameOps('\x1b_tsp;f;'+part))
   return out
  }
- const sf=kind==='acp'?'acp':ompSurface
- if(kind==='omp'){
-  output(Buffer.from(apc('o',{id:ompSurface,mode:'inline',title:'omp',role:'omp.session'})))
-  output(Buffer.from(apc('f',{sf:ompSurface,s:sequence,ops:ompMount})))
- }else{
-  output(Buffer.from(apc('f',{sf:'acp',s:sequence,ops:acpMount})))
- }
+ const sf=kind==='acp'?'acp':'s:9'
  const reopen=()=>{
-  if(kind==='omp'){
-   output(Buffer.from(apc('o',{id:ompSurface,mode:'inline',title:'omp',role:'omp.session'})))
-   sequence++
-   output(Buffer.from(apc('f',{sf:ompSurface,s:sequence,ops:ompMount})))
-  }else{
-   sequence++
-   output(Buffer.from(apc('f',{sf:'acp',s:sequence,ops:acpMount})))
-  }
+  if(kind==='omp')output(Buffer.from(apc('o',{id:sf,mode:'inline',title:'omp',role:'omp.session'})))
+  output(Buffer.from(apc('f',{sf,s:++sequence,ops:mountOps(sf)})))
   sync()
  }
+ reopen()
  const mainOps=(ops:unknown[][])=>{
   sequence++
   const out=output(Buffer.from(apc('f',{sf,s:sequence,ops})))
@@ -309,19 +287,24 @@ for(const kind of ['acp','omp'] as const){
 }
 
 test('tray bridge forwards snapshot and update remote approval state',()=>{
- const injected:string[]=[]
- const p=new TspProxy({workers:()=>[],action(){}},frame=>{if(frame.startsWith('\x1b_tsp;f;'))injected.push(frame)})
+ const h=harness('acp')
  try{
-  p.output(Buffer.from(apc('f',{sf:'acp',s:1,ops:[['add','main','acp',null,{id:'main',k:'col'}]]})))
-  const bridge=createTrayBridge({pane:'pane',sourceAgent:'codex',proxy:()=>p,onWorkers(){},isReadOnly:()=>false,request:()=>undefined})
+  const bridge=createTrayBridge({pane:'pane',sourceAgent:'codex',proxy:()=>h.p,onWorkers(){},isReadOnly:()=>false,request:()=>undefined})
   const r=request(8),root='orch.remote.approval.'+r
+  let seen=h.injected.length
+  const check=(visible:boolean)=>{
+   h.sync()
+   expect(h.nodes.has(root)).toBe(visible)
+   expect(h.injected.slice(seen).flatMap(frameOps)).toContainEqual(visible?['add',root,'main',null,expect.objectContaining({id:root})]:['del',root])
+   seen=h.injected.length
+  }
   bridge.event({type:'snapshot',workers:[],remoteApproval:approval(r)})
-  expect(injected.flatMap(frameOps)).toContainEqual(['add',root,'main',null,expect.objectContaining({id:root})])
+  check(true)
   bridge.event({type:'update',remoteApproval:null})
-  expect(injected.flatMap(frameOps)).toContainEqual(['del',root])
+  check(false)
   bridge.event({type:'update',remoteApproval:approval(r)})
-  expect(injected.flatMap(frameOps)).toContainEqual(['add',root,'main',null,expect.objectContaining({id:root})])
+  check(true)
   bridge.reset(true)
-  expect(injected.flatMap(frameOps)).toContainEqual(['del',root])
- }finally{p.close()}
+  check(false)
+ }finally{h.p.close()}
 })

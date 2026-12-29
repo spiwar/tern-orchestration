@@ -1,51 +1,23 @@
 import {test} from 'bun:test'
 import {readFileSync} from 'node:fs'
 import {LuauState} from 'luau-web'
+import {workerPanelUI} from './helpers/worker-panel-ui'
 
 const hostPlugin=readFileSync(new URL('../plugin/host.luau',import.meta.url),'utf8')
 const windowPlugin=readFileSync(new URL('../plugin/window.luau',import.meta.url),'utf8')
 
 const panelHarness=String.raw`
-local events, blocks, requests, timers, panes = {}, {}, {}, {}, {{pane = 7}}
+local events, blocks, panes = {}, {}, {{pane = 7}}
 local function noop() end
-local ui = {}
-local function node(kind, props, children)
-	local out = {k = kind}
-	if props and next(props) ~= nil then out.p = props end
-	if children and #children > 0 then out.c = children end
-	return out
-end
-ui.node = node
-ui.span = function(t, s) return {t = t, s = s} end
-ui.text = function(spans) return node('text', {spans = spans}) end
-ui.col = function(children) return node('col', {gap = 'sm'}, children) end
-ui.row = function(children) return node('row', {gap = 'sm'}, children) end
-ui.rule = function(label) return node('rule', label and {label = label} or nil) end
-ui.badge = function(t, tone) return node('badge', {text = t, tone = tone}) end
-ui.button = function(text, props)
-	local p = {}
-	if props then for k, v in pairs(props) do p[k] = v end end
-	p.text = text
-	return node('button', p)
-end
-ui.stats = function(items) return node('stats', {items = items}) end
-ui.card = function(head, children, props)
-	local p = {}
-	if props then for k, v in pairs(props) do p[k] = v end end
-	p.head = head
-	return node('card', p, children)
-end
+${workerPanelUI}
 local tern = {
 	runtime = {os = 'linux'}, plugin = {dir = '/plugins/orch', data = '/data'},
 	on = function(name, fn) events[name] = fn end,
 	getenv = function() return nil end,
 	now = function() return 1000 end,
 	log = {warn = noop},
-	timer = function(ms, fn)
-		local handle = {ms = ms, fn = fn, cancelled = false}
-		handle.cancel = function(self) self.cancelled = true end
-		table.insert(timers, handle)
-		return handle
+	timer = function()
+		return {cancel = function(self) self.cancelled = true end}
 	end,
 	process = {run = function() return true end},
 	pane = {list = function() return panes end},
@@ -53,38 +25,14 @@ local tern = {
 	json = {decode = function(value) return value end, encode = function(value) return value end},
 	ui = ui,
 	fetch = function(url, opts, callback)
-		table.insert(requests, {url = url, opts = opts})
 		callback({status = 404, body = {error = 'not found'}})
 	end,
 	block = {define = function(id, def) blocks[id] = def end},
 }
-local function new_cx(pane)
-	local cx = {pane = pane or 7, renders = 0, frames = {}, opened = {}}
-	function cx:render() self.renders += 1 end
-	function cx:frame(ops) table.insert(self.frames, ops) end
-	function cx:open(target) table.insert(self.opened, target) end
-	function cx:toast() end
-	return cx
-end
-local function walk_nodes(root, out)
-	out = out or {}
-	if type(root) ~= 'table' then return out end
-	if type(root.k) == 'string' then table.insert(out, root) end
-	if type(root.c) == 'table' then
-		for _, child in ipairs(root.c) do walk_nodes(child, out) end
-	end
-	return out
-end
-local function view_nodes(view)
-	local out = {}
-	if view and view.main then walk_nodes(view.main, out) end
-	if view and view.dock then walk_nodes(view.dock, out) end
-	return out
-end
 `
 
 const panelChecks=String.raw`
-local cx = new_cx()
+local cx = {pane = 7, render = noop, frame = noop, open = noop, toast = noop}
 local state = blocks.workers.init(cx)
 local payload = {
 	context = 'ctx', running = 1, done = 2, recent = {
@@ -137,9 +85,7 @@ assert(stopped.p.status == 'aborted' and stopped.p.badges[1].tone == 'muted', to
 const widgetHarness=String.raw`
 local function noop() end
 local function identity(value) return value end
-local commands, events, notes, requests = {}, {}, {}, {}
-local sheets, css_calls, refreshes = {}, {}, 0
-local pane_notes = {[1] = notes, [2] = {}}
+local commands, events, sheets = {}, {}, {}
 local focused = 1
 local cx
 cx = {
@@ -154,13 +100,9 @@ cx = {
 		surface = function() return nil end,
 		annotate = function(_, pane, spec)
 			assert(#spec.ranges > 0 and #spec.ranges <= 16)
-			pane_notes[pane][spec.id] = spec
 			return true
 		end,
-		unannotate = function(_, pane, id)
-			if id then pane_notes[pane][id] = nil else table.clear(pane_notes[pane]) end
-			return true
-		end,
+		unannotate = function() return true end,
 	},
 	layout = {focus = function(_, pane) focused = pane end},
 	toast = function() end,
@@ -171,17 +113,13 @@ local tern = {
 	command = function(c) commands[c.id] = c.run end,
 	on = function(name, callback) events[name] = callback end,
 	route = {link = function(callback) events.link = callback end},
-	chrome = {widget = function(_, def) events.render = def.render end, refresh = function() refreshes += 1 end},
+	chrome = {widget = function(_, def) events.render = def.render end, refresh = noop},
 	sha256 = function(input) return string.format("%x", #tostring(input)) end,
 	timer = noop, override = noop, now = function() return 100 end,
-	css = function(name, css)
-		css_calls[name] = (css_calls[name] or 0) + 1
-		sheets[name] = css
-	end,
+	css = function(name, css) sheets[name] = css end,
 	plugin = {data = ""}, fs = {read = function() return {url = "", hostToken = "host"} end},
 	json = {decode = identity, encode = identity},
 	fetch = function(path, options, callback)
-		requests[path] = options
 		if callback then callback({status = 200, body = {ok = true}}, cx) end
 	end,
 }

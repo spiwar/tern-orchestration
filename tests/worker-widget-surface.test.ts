@@ -48,21 +48,6 @@ const view=(widgets:WidgetSpec[]=[]):WorkerView=>({
 const workerRoot=(id:string,owner=workerId)=>`orch.wchat.widget.${owner}.${id}`
 const flatten=(nodes:ViewNode[]):ViewNode[]=>nodes.flatMap(node=>[node,...flatten(node.c??[])])
 const osc=(ev:object)=>Buffer.from('\x1b]877;tsp;e;'+JSON.stringify(ev)+'\x07')
-const frameOps=(frame:string):unknown[][]=>{
- const parsed:unknown=JSON.parse(frame.slice(8,-2))
- if(!parsed||typeof parsed!=='object'||!('ops'in parsed))return []
- return Array.isArray(parsed.ops)?parsed.ops.filter(Array.isArray):[]
-}
-const allNodeIds=(ops:unknown[][]):string[]=>{
- const ids:string[]=[]
- const walk=(node:unknown)=>{
-  if(!node||typeof node!=='object')return
-  if('id'in node&&typeof node.id==='string')ids.push(node.id)
-  if('c'in node&&Array.isArray(node.c))for(const child of node.c)walk(child)
- }
- for(const op of ops)if(op[0]==='add')walk(op[4])
- return ids
-}
 const settle=async()=>{for(let i=0;i<32;i++)await Promise.resolve()}
 
 const widgetInputs=[
@@ -300,12 +285,13 @@ for(const screen of [false,true])test(`worker widget input is routed before acti
  const surfaceId=h.surface()
  expect(surfaceId).toBeDefined()
  const surface=surfaceId!
- const rendered=h.frames.flatMap(frame=>{
+ const added=h.frames.flatMap(frame=>{
   if(!frame.startsWith('\x1b_tsp;f;'))return []
-  const body=JSON.parse(frame.slice(8,-2)) as {sf?:string}
-  return body.sf===surface||body.sf==='acp'?frameOps(frame):[]
+  const {sf,ops}=JSON.parse(frame.slice(8,-2)) as {sf?:string;ops?:unknown[][]}
+  if(sf!==surface&&sf!=='acp')return []
+  return (ops??[]).flatMap(op=>op[0]==='add'?[op[4] as ViewNode]:[])
  })
- const renderedIds=new Set(allNodeIds(rendered))
+ const renderedIds=new Set(flatten(added).map(node=>node.id))
  const root=workerRoot(html.id)
  expect(renderedIds.has('orch.widget.'+html.id)).toBe(true)
  expect(renderedIds.has(root)).toBe(true)

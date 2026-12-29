@@ -192,20 +192,6 @@ test('status forwards known byte counts to active jobs',async()=>{
   await expect(send(receiver,{owner:'c1',op:'file.write.begin',args:{direction:'upload',transfer_id:'d'.repeat(32),path:join(outside,'file.txt')},project,receiver_id:id})).rejects.toThrow('unsupported operation')
  })
 
- test('allows file operations inside workspace and scopes them by project and owner',async()=>{
-  const {receiver,policy,dir}=setup()
-  policy.enable(true)
-  const id=policy.settings().receiver_id
-  const workspace=join(dir,'workspaces',project)
-  const transfer='e'.repeat(32)
-  const begin=await call(receiver,{owner:'c1',op:'file.upload.begin',args:{direction:'upload',transfer_id:transfer,path:join(workspace,'file.txt'),total:1,sha256:'0'.repeat(64)},project,receiver_id:id})
-  expect(begin.result).toEqual({transfer_id:transfer,offset:0})
-  expect(existsSync(workspace)).toBe(true)
-  await expect(send(receiver,{owner:'c2',op:'file.upload.abort',args:{direction:'upload',transfer_id:transfer},project,receiver_id:id})).rejects.toThrow('transfer belongs to another owner')
-  const abort=await call(receiver,{owner:'c1',op:'file.upload.abort',args:{direction:'upload',transfer_id:transfer},project,receiver_id:id})
-  expect(abort.result).toEqual({ok:true})
- })
-
  test('job operations do not resolve or create workspace',async()=>{
   const {receiver,policy,dir}=setup()
   policy.enable(true)
@@ -257,7 +243,10 @@ test('status forwards known byte counts to active jobs',async()=>{
   const id=policy.settings().receiver_id
   const workspace=join(dir,'workspaces',project)
   const transfer='c'.repeat(32)
-  await call(receiver,{owner:'c1',op:'file.upload.begin',args:{direction:'upload',transfer_id:transfer,path:join(workspace,'file.txt'),total:3,sha256:'0'.repeat(64)},project,receiver_id:id})
+  const begin=await call(receiver,{owner:'c1',op:'file.upload.begin',args:{direction:'upload',transfer_id:transfer,path:join(workspace,'file.txt'),total:3,sha256:'0'.repeat(64)},project,receiver_id:id})
+  expect(begin.result).toEqual({transfer_id:transfer,offset:0})
+  expect(existsSync(workspace)).toBe(true)
+  await expect(send(receiver,{owner:'c2',op:'file.upload.abort',args:{direction:'upload',transfer_id:transfer},project,receiver_id:id})).rejects.toThrow('transfer belongs to another owner')
   const otherProject='b'.repeat(32)
   const chunkArgs={direction:'upload',transfer_id:transfer,offset:0,data:Buffer.from('he').toString('base64')}
   await expect(send(receiver,{owner:'c1',op:'file.upload.chunk',args:chunkArgs,project:otherProject,receiver_id:id})).rejects.toThrow('transfer belongs to another owner')

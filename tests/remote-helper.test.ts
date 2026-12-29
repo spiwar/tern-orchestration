@@ -177,73 +177,34 @@ test('starts an isolated helper, loads only the bridge window plugin, and parses
  }
 })
 
-test('rejects a failed plugin load and cleans up the serve child and temp directory',async()=>{
- const f=setup()
- const fake=fakeTern('ctl-load-fail','')
- try{
-  const controller=new AbortController()
-  const secret='cleanup-secret-value'
-  let failure:unknown
-  try{await startRemoteHelper(join(f.scratch,'tern.com'),'http://127.0.0.1:4321',secret,controller.signal)}
-  catch(error){failure=error}
-  expect(failure).toBeInstanceOf(Error)
-  expect((failure as Error).message).toContain('plugin failed to load')
-  expect((failure as Error).message).not.toContain(secret)
-  const serve=fake.calls.find(call=>call.cmd[1]==='serve')
-  expect(serve).toBeDefined()
-  const root=dirname(serve!.cmd[serve!.cmd.indexOf('--out')+1])
-  expect(existsSync(root)).toBe(false)
-  expect(fake.serve?.exitCode).toBe(0)
- }finally{
-  fake.restore()
-  f.cleanup()
- }
-})
-
-test('rejects a failed bridge run and cleans up',async()=>{
- const f=setup()
- const fake=fakeTern('ctl-run-fail','')
- try{
-  await expect(startRemoteHelper(join(f.scratch,'tern.com'),'http://127.0.0.1:4321','secret-value',new AbortController().signal)).rejects.toThrow('bridge action failed')
-  const serve=fake.calls.find(call=>call.cmd[1]==='serve')
-  const root=dirname(serve!.cmd[serve!.cmd.indexOf('--out')+1])
-  expect(existsSync(root)).toBe(false)
-  expect(fake.serve?.exitCode).toBe(0)
- }finally{
-  fake.restore()
-  f.cleanup()
- }
-})
-
-test('cleans up when serve exits before the control socket is ready',async()=>{
- const f=setup()
- const fake=fakeTern('serve-exit','')
- try{
-  await expect(startRemoteHelper(join(f.scratch,'tern.com'),'http://127.0.0.1:4321','secret-value',new AbortController().signal)).rejects.toThrow('exited before the control socket was ready')
-  const serve=fake.calls.find(call=>call.cmd[1]==='serve')
-  const root=dirname(serve!.cmd[serve!.cmd.indexOf('--out')+1])
-  expect(existsSync(root)).toBe(false)
-  expect(fake.serve?.exitCode).toBe(7)
- }finally{
-  fake.restore()
-  f.cleanup()
- }
-})
-
-test('rejects a failed host listing and cleans up',async()=>{
- const f=setup()
- const fake=fakeTern('hosts-fail','')
- try{
-  await expect(startRemoteHelper(join(f.scratch,'tern.com'),'http://127.0.0.1:4321','secret-value',new AbortController().signal)).rejects.toThrow('tern remote hosts failed (3)')
-  const serve=fake.calls.find(call=>call.cmd[1]==='serve')
-  const root=dirname(serve!.cmd[serve!.cmd.indexOf('--out')+1])
-  expect(existsSync(root)).toBe(false)
-  expect(fake.serve?.exitCode).toBe(0)
- }finally{
-  fake.restore()
-  f.cleanup()
- }
-})
+for(const [behavior,message,exitCode] of [
+ ['ctl-load-fail','plugin failed to load',0],
+ ['ctl-run-fail','bridge action failed',0],
+ ['serve-exit','exited before the control socket was ready',7],
+ ['hosts-fail','tern remote hosts failed (3)',0],
+] as const){
+ test(`rejects ${behavior} and cleans up the serve child and temp directory`,async()=>{
+  const f=setup()
+  const fake=fakeTern(behavior,'')
+  try{
+   const secret='cleanup-secret-value'
+   let failure:unknown
+   try{await startRemoteHelper(join(f.scratch,'tern.com'),'http://127.0.0.1:4321',secret,new AbortController().signal)}
+   catch(error){failure=error}
+   expect(failure).toBeInstanceOf(Error)
+   expect((failure as Error).message).toContain(message)
+   expect((failure as Error).message).not.toContain(secret)
+   const serve=fake.calls.find(call=>call.cmd[1]==='serve')
+   expect(serve).toBeDefined()
+   const root=dirname(serve!.cmd[serve!.cmd.indexOf('--out')+1])
+   expect(existsSync(root)).toBe(false)
+   expect(fake.serve?.exitCode).toBe(exitCode)
+  }finally{
+   fake.restore()
+   f.cleanup()
+  }
+ })
+}
 
 test('aborting the signal after startup closes the helper',async()=>{
  const f=setup()

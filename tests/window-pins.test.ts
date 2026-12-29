@@ -1922,51 +1922,35 @@ assert(styled.badge == "Styled" and styled.tone == "success" and styled.look == 
 `))
 
 test('native omp transcript capture reports only explicit restrictive command stamps',()=>run(paneHarness+`
-local function capture(pane, agent_command)
+local function capture(pane, source, mode, agent_command)
 	panes[pane.pane] = pane
 	agents = agent_command and {{pane = pane.pane, command = agent_command}} or {}
 	tern.replies["/api/panes/" .. pane.pane .. "/transcript"] = {ok = true}
 	handle({type = "capture_transcript", requestId = "cap" .. pane.pane, pane = pane.pane}, cx)
-	return requests["/api/panes/" .. pane.pane .. "/transcript"].body
+	local body = requests["/api/panes/" .. pane.pane .. "/transcript"].body
+	if source then assert(body.source_agent == source, tostring(pane.pane)) end
+	assert(body.mode_label == mode, pane.command or tostring(pane.pane))
+	return body
 end
-local body = capture({pane = 3, kind = "agent", command = "omp"}, "omp --approval-mode=always-ask")
-assert(body.source_agent == "omp" and body.mode_label == "always-ask")
-body = capture({pane = 4, kind = "agent", command = "omp", args = {"--approval-mode", "always-ask-cached"}})
-assert(body.source_agent == "omp" and body.mode_label == "always-ask-cached")
-body = capture({pane = 5, kind = "agent", command = "bun", args = {"run", "cli.ts", "tsp-wrap", "--", "omp", "--approval-mode=write"}})
-assert(body.source_agent == "omp" and body.mode_label == "write")
-body = capture({pane = 6, kind = "terminal", running = {line = "tsp-wrap --omp-args -- omp --plan"}})
-assert(body.source_agent == "omp" and body.mode_label == "plan")
-body = capture({pane = 7, kind = "agent", agent = {command = "omp --approval-mode=always-ask"}})
-assert(body.source_agent == "omp" and body.mode_label == "always-ask")
-body = capture({pane = 8, kind = "agent", program = "agent"}, "bash -lc \\"omp --plan\\"")
-assert(body.source_agent == "omp" and body.mode_label == "plan")
-body = capture({pane = 9, kind = "agent", command = "env FOO=1 omp --approval-mode=always-ask -- --approval-mode=write"})
-assert(body.source_agent == "omp" and body.mode_label == "always-ask")
-body = capture({pane = 10, kind = "agent", command = "omp --plan --approval-mode=write"})
-assert(body.source_agent == "omp" and body.mode_label == "plan")
-body = capture({pane = 18, kind = "agent", command = "omp --approval-mode=write --plan"})
-assert(body.source_agent == "omp" and body.mode_label == "plan")
-body = capture({pane = 19, kind = "agent", command = "omp --approval-mode=yolo --plan"})
-assert(body.source_agent == "omp" and body.mode_label == "plan")
-body = capture({pane = 20, kind = "agent", command = "omp --plan --approval-mode=yolo"})
-assert(body.source_agent == "omp" and body.mode_label == "plan")
-body = capture({pane = 21, kind = "agent", command = "omp --approval-mode write --plan"})
-assert(body.source_agent == "omp" and body.mode_label == "plan")
-body = capture({pane = 22, kind = "agent", program = "omp", args = {"--approval-mode=always-ask", "review acp code"}})
-assert(body.source_agent == "omp" and body.mode_label == "always-ask")
-body = capture({pane = 23, kind = "agent", command = "omp --approval-mode=always-ask 'review acp code'"})
-assert(body.source_agent == "omp" and body.mode_label == "always-ask")
-body = capture({pane = 24, kind = "agent", program = "omp", args = {"please explain --plan"}})
-assert(body.source_agent == "omp" and not body.mode_label)
-body = capture({pane = 25, kind = "agent", program = "omp", args = {"--approval-mode=always-ask", "please explain --plan"}})
-assert(body.source_agent == "omp" and body.mode_label == "always-ask")
-body = capture({pane = 26, kind = "agent", program = "bash", args = {"-lc", "omp --plan"}})
-assert(body.source_agent == "omp" and body.mode_label == "plan")
-body = capture({pane = 27, kind = "agent", program = "tsp-wrap", args = {"--omp-args", "--", "omp", "--approval-mode=write"}})
-assert(body.source_agent == "omp" and body.mode_label == "write")
-body = capture({pane = 28, kind = "agent", program = "env", args = {"FOO=1", "omp", "--plan"}})
-assert(body.source_agent == "omp" and body.mode_label == "plan")
+capture({pane = 3, kind = "agent", command = "omp"}, "omp", "always-ask", "omp --approval-mode=always-ask")
+capture({pane = 4, kind = "agent", command = "omp", args = {"--approval-mode", "always-ask-cached"}}, "omp", "always-ask-cached")
+capture({pane = 5, kind = "agent", command = "bun", args = {"run", "cli.ts", "tsp-wrap", "--", "omp", "--approval-mode=write"}}, "omp", "write")
+capture({pane = 6, kind = "terminal", running = {line = "tsp-wrap --omp-args -- omp --plan"}}, "omp", "plan")
+capture({pane = 7, kind = "agent", agent = {command = "omp --approval-mode=always-ask"}}, "omp", "always-ask")
+capture({pane = 8, kind = "agent", program = "agent"}, "omp", "plan", "bash -lc \\"omp --plan\\"")
+capture({pane = 9, kind = "agent", command = "env FOO=1 omp --approval-mode=always-ask -- --approval-mode=write"}, "omp", "always-ask")
+capture({pane = 10, kind = "agent", command = "omp --plan --approval-mode=write"}, "omp", "plan")
+capture({pane = 18, kind = "agent", command = "omp --approval-mode=write --plan"}, "omp", "plan")
+capture({pane = 19, kind = "agent", command = "omp --approval-mode=yolo --plan"}, "omp", "plan")
+capture({pane = 20, kind = "agent", command = "omp --plan --approval-mode=yolo"}, "omp", "plan")
+capture({pane = 21, kind = "agent", command = "omp --approval-mode write --plan"}, "omp", "plan")
+capture({pane = 22, kind = "agent", program = "omp", args = {"--approval-mode=always-ask", "review acp code"}}, "omp", "always-ask")
+capture({pane = 23, kind = "agent", command = "omp --approval-mode=always-ask 'review acp code'"}, "omp", "always-ask")
+capture({pane = 24, kind = "agent", program = "omp", args = {"please explain --plan"}}, "omp", nil)
+capture({pane = 25, kind = "agent", program = "omp", args = {"--approval-mode=always-ask", "please explain --plan"}}, "omp", "always-ask")
+capture({pane = 26, kind = "agent", program = "bash", args = {"-lc", "omp --plan"}}, "omp", "plan")
+capture({pane = 27, kind = "agent", program = "tsp-wrap", args = {"--omp-args", "--", "omp", "--approval-mode=write"}}, "omp", "write")
+capture({pane = 28, kind = "agent", program = "env", args = {"FOO=1", "omp", "--plan"}}, "omp", "plan")
 for _, ordinary in ipairs({
 	{pane = 11, kind = "agent", command = "omp -- --plan"},
 	{pane = 12, kind = "agent", command = "omp --model --plan"},
@@ -1976,21 +1960,15 @@ for _, ordinary in ipairs({
 	{pane = 16, kind = "agent", command = "omp --approval-mode"},
 	{pane = 17, kind = "agent", command = "echo omp --plan"},
 }) do
-	body = capture(ordinary)
-	assert(not body.mode_label, tostring(ordinary.command))
+	capture(ordinary)
 end
-body = capture({pane = 29, kind = "agent", command = "cmd /c tern acp codex"})
-assert(body.source_agent == "codex" and not body.mode_label)
-body = capture({pane = 30, kind = "agent", program = "powershell", args = {"-NoProfile", "-Command", "omp", "--approval-mode", "write"}})
-assert(body.source_agent == "omp" and body.mode_label == "write")
-body = capture({pane = 31, kind = "agent", program = "pwsh", args = {"-c", "omp --approval-mode=always-ask"}})
-assert(body.source_agent == "omp" and body.mode_label == "always-ask")
-body = capture({pane = 32, kind = "agent", program = "bash", args = {"-c", "omp", "--plan"}})
-assert(body.source_agent == "omp" and not body.mode_label)
-body = capture({pane = 33, kind = "agent", program = "bash", args = {"-c", "omp --plan", "--approval-mode=write"}})
-assert(body.source_agent == "omp" and body.mode_label == "plan")
-body = capture({pane = 34, kind = "agent", command = "bash script.sh -c \\"omp --plan\\""})
-assert(body.source_agent ~= "omp" and not body.mode_label)
+capture({pane = 29, kind = "agent", command = "cmd /c tern acp codex"}, "codex", nil)
+capture({pane = 30, kind = "agent", program = "powershell", args = {"-NoProfile", "-Command", "omp", "--approval-mode", "write"}}, "omp", "write")
+capture({pane = 31, kind = "agent", program = "pwsh", args = {"-c", "omp --approval-mode=always-ask"}}, "omp", "always-ask")
+capture({pane = 32, kind = "agent", program = "bash", args = {"-c", "omp", "--plan"}}, "omp", nil)
+capture({pane = 33, kind = "agent", program = "bash", args = {"-c", "omp --plan", "--approval-mode=write"}}, "omp", "plan")
+local body = capture({pane = 34, kind = "agent", command = "bash script.sh -c \\"omp --plan\\""})
+assert(body.source_agent ~= "omp")
 local fetched = 0
 cx.agents.transcript = function()
 	fetched += 1

@@ -1,52 +1,9 @@
-import {afterEach,expect,test} from 'bun:test'
-import {mkdtempSync,rmSync,writeFileSync} from 'node:fs'
-import {tmpdir} from 'node:os'
-import {join} from 'node:path'
+import {expect,test} from 'bun:test'
 import {PassThrough} from 'node:stream'
 import {runAcpGateway} from '../src/acp-gateway'
+import {monitorBrokerFixture} from './helpers/monitor-gateway-fixture'
 
-type BrokerState={enabled:boolean;mode:string}
-
-const cleanups:Array<()=>void>=[]
-afterEach(()=>{
- while(cleanups.length)cleanups.pop()!()
-})
-
-function startBroker(initial?:Partial<BrokerState>){
- const state:BrokerState={enabled:true,mode:'observe',...initial}
- const server=Bun.serve({
-  hostname:'127.0.0.1',
-  port:0,
-  fetch(req){
-   const url=new URL(req.url)
-   if(req.headers.get('authorization')!=='Bearer coord-token')return Response.json({error:'unauthorized'},{status:401})
-   if(url.pathname==='/api/coordinators/current'&&req.method==='GET'){
-    if(url.searchParams.get('pane')!=='pane'||url.searchParams.get('connection')!=='conn')
-     return Response.json({error:'stale coordinator attachment'},{status:409})
-    return Response.json({id:'coord1',provider:'claude',sessionId:'s1',pane:'pane',windowKey:'win',connection:'conn',generation:7,readOnly:false})
-   }
-   if(url.pathname==='/api/monitor/status'&&req.method==='GET'){
-    if(req.headers.get('x-tern-pane')!=='pane'||req.headers.get('x-tern-connection')!=='conn'||req.headers.get('x-tern-generation')!=='7')
-     return Response.json({error:'stale coordinator attachment'},{status:409})
-    return Response.json({enabled:state.enabled,mode:state.mode})
-   }
-   return Response.json({error:'not found'},{status:404})
-  },
- })
- const dir=mkdtempSync(join(tmpdir(),'monitor-gateway-launch-'))
- const brokerPath=join(dir,'broker.json')
- writeFileSync(brokerPath,JSON.stringify({url:server.url.origin,token:'coord-token',hostToken:'host-token'}))
- const env:NodeJS.ProcessEnv={
-  TERN_ORCH_BROKER:brokerPath,
-  TERN_PANE:'pane',
-  TERN_ORCH_CONNECTION:'conn',
- }
- cleanups.push(()=>{
-  server.stop(true)
-  rmSync(dir,{recursive:true,force:true})
- })
- return {env,state}
-}
+const startBroker=monitorBrokerFixture('claude')
 
 const script=[
  "const rl=require('node:readline').createInterface({input:process.stdin});",
@@ -100,30 +57,41 @@ function harness(provider:string,env:NodeJS.ProcessEnv,sessions=1){
  }
 }
 
+async function launch(provider:string,env:NodeJS.ProcessEnv){
+ const h=harness(provider,env)
+ try{
+  h.input.write(JSON.stringify({jsonrpc:'2.0',id:0,method:'initialize',params:{}})+'\n')
+  h.input.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'session/new',params:{cwd:'.'}})+'\n')
+  expect(await h.done).toBe(0)
+  const echo=h.lines().find(line=>line.method==='test/params')!
+  return {params:echo.params.params,generation:echo.params.generation,stderr:h.stderr()}
+ }finally{
+  h.close()
+ }
+}
+
 test('startup enforce injects hooks only for Claude and reports unverified coverage',async()=>{
- const {env}=startBroker({enabled:true,mode:'enforce'})
- const claude=harness('claude',env)
- claude.input.write(JSON.stringify({jsonrpc:'2.0',id:0,method:'initialize',params:{}})+'\n')
- claude.input.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'session/new',params:{cwd:'.'}})+'\n')
- expect(await claude.done).toBe(0)
- claude.close()
- const echo=claude.lines().find(line=>line.method==='test/params')!
- expect(echo.params.generation).toBe('7')
- const hooks=echo.params.params._meta.claudeCode.options.settings.hooks.PreToolUse
+ const {env}=startBroker({mode:'enforce'})
+ const claude=await launch('claude',env)
+ expect(claude.generation).toBe('7')
+ const hooks=claude.params._meta.claudeCode.options.settings.hooks.PreToolUse
  expect(Array.isArray(hooks)).toBe(true)
  expect(hooks[0].hooks[0].args.some((arg:string)=>arg.endsWith('monitor-hook-client.ts'))).toBe(true)
- expect(claude.stderr()).toContain('monitor coverage:')
- expect(claude.stderr()).toContain('permission-only guaranteed')
- expect(claude.stderr()).toContain('unverified')
- expect(claude.stderr()).not.toContain('verified active')
- const codex=harness('codex',env)
- codex.input.write(JSON.stringify({jsonrpc:'2.0',id:0,method:'initialize',params:{}})+'\n')
- codex.input.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'session/new',params:{cwd:'.'}})+'\n')
- expect(await codex.done).toBe(0)
- codex.close()
- const codexEcho=codex.lines().find(line=>line.method==='test/params')!
- expect(codexEcho.params.params).toEqual({cwd:'.'})
- expect(codexEcho.params.generation).toBeUndefined()
+ expect(claude.stderr).toContain('monitor coverage:')
+ expect(claude.stderr).toContain('permission-only guaranteed')
+ expect(claude.stderr).toContain('unverified')
+ expect(claude.stderr).not.toContain('verified active')
+ const codex=await launch('codex',env)
+ expect(codex.params).toEqual({cwd:'.'})
+ expect(codex.generation).toBeUndefined()
+},15000)
+
+test('disabled monitor leaves Claude params unchanged and sets no generation or hook warning',async()=>{
+ const {env}=startBroker({enabled:false})
+ const claude=await launch('claude',env)
+ expect(claude.params).toEqual({cwd:'.'})
+ expect(claude.generation).toBeUndefined()
+ expect(claude.stderr).not.toContain('monitor hooks')
 },15000)
 
 test('mid-session enforce reports degraded coverage until relaunch without restarting the session',async()=>{

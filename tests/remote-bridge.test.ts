@@ -131,6 +131,13 @@ local function fixture(text, value)
 	return text
 end
 
+local function send_fixture(request_id, host, envelope_id)
+	return fixture('{"type":"request","requestId":"' .. request_id .. '","windowKey":"win","action":"send","host":"' .. host .. '","envelope":{"v":2,"requestId":"' .. envelope_id .. '","host":"' .. host .. '","body":"{}"}}', {
+		type = 'request', requestId = request_id, windowKey = 'win', action = 'send', host = host,
+		envelope = {v = 2, requestId = envelope_id, host = host, body = '{}'},
+	})
+end
+
 local function feed(chunk)
 	assert(stream_opts and type(stream_opts.stream) == 'function', 'bridge stream is not connected')
 	return stream_opts.stream(chunk, {status = 200, headers = {}}, cx)
@@ -216,12 +223,6 @@ local hosts_line = fixture('{"type":"hosts","hosts":[{"address":"alice@box","nam
 	hosts = {{address = 'alice@box', name = 'Work'}, {address = 'bob@other', name = 'Other'}},
 })
 feed(hosts_line .. '\n')
-local function send_fixture(request_id, host, envelope_id)
-	return fixture('{"type":"request","requestId":"' .. request_id .. '","windowKey":"win","action":"send","host":"' .. host .. '","envelope":{"v":2,"requestId":"' .. envelope_id .. '","host":"' .. host .. '","body":"{}"}}', {
-		type = 'request', requestId = request_id, windowKey = 'win', action = 'send', host = host,
-		envelope = {v = 2, requestId = envelope_id, host = host, body = '{}'},
-	})
-end
 local send_line = send_fixture('send-1', 'Work', 'e1')
 feed(send_line .. '\n')
 assert(#adds == 1 and adds[1].address == 'alice@box')
@@ -259,8 +260,8 @@ add_names = {['alice@box'] = 'Work'}
 start_bridge()
 local hosts_line = fixture('{"type":"hosts","hosts":[{"address":"alice@box","name":"Work"}]}', {type = 'hosts', hosts = {{address = 'alice@box', name = 'Work'}}})
 feed(hosts_line .. '\n')
-feed(fixture('{"type":"request","requestId":"wait-1","windowKey":"win","action":"send","host":"Work","envelope":{"v":2,"requestId":"a","host":"Work","body":"{}"}}', {type = 'request', requestId = 'wait-1', windowKey = 'win', action = 'send', host = 'Work', envelope = {v = 2, requestId = 'a', host = 'Work', body = '{}'}}) .. '\n')
-feed(fixture('{"type":"request","requestId":"wait-2","windowKey":"win","action":"send","host":"Work","envelope":{"v":2,"requestId":"b","host":"Work","body":"{}"}}', {type = 'request', requestId = 'wait-2', windowKey = 'win', action = 'send', host = 'Work', envelope = {v = 2, requestId = 'b', host = 'Work', body = '{}'}}) .. '\n')
+feed(send_fixture('wait-1', 'Work', 'a') .. '\n')
+feed(send_fixture('wait-2', 'Work', 'b') .. '\n')
 assert(#adds == 1 and #sends == 0 and #replies == 0)
 local row = find_host('alice@box')
 row.state = 'connected'
@@ -280,23 +281,17 @@ add_names = {['alice@box'] = 'Work'}
 start_bridge()
 local hosts_line = fixture('{"type":"hosts","hosts":[{"address":"alice@box","name":"Work"}]}', {type = 'hosts', hosts = {{address = 'alice@box', name = 'Work'}}})
 feed(hosts_line .. '\n')
-local function send_fixture(request_id, envelope_id)
-	return fixture('{"type":"request","requestId":"' .. request_id .. '","windowKey":"win","action":"send","host":"Work","envelope":{"v":2,"requestId":"' .. envelope_id .. '","host":"Work","body":"{}"}}', {
-		type = 'request', requestId = request_id, windowKey = 'win', action = 'send', host = 'Work',
-		envelope = {v = 2, requestId = envelope_id, host = 'Work', body = '{}'},
-	})
-end
-feed(send_fixture('fail-1', 'e1') .. '\n')
+feed(send_fixture('fail-1', 'Work', 'e1') .. '\n')
 assert(#sends == 1)
 sends[1].settle(nil, 'transport failed Bearer bridge-secret-123', cx)
 assert(#replies == 1 and replies[1].body.error == 'transport failed [redacted]')
 assert(not string.find(replies[1].body.error, 'bridge-secret-123', 1, true))
 assert(replies[1].body.remote == nil)
-feed(send_fixture('fail-2', 'e2') .. '\n')
+feed(send_fixture('fail-2', 'Work', 'e2') .. '\n')
 assert(#sends == 2)
 sends[2].settle({error = 'receiver denied'}, nil, cx)
 assert(#replies == 2 and replies[2].body.error == 'receiver denied' and replies[2].body.remote == true)
-feed(send_fixture('fail-3', 'e3') .. '\n')
+feed(send_fixture('fail-3', 'Work', 'e3') .. '\n')
 assert(#sends == 3)
 sends[3].settle(nil, nil, cx)
 assert(#replies == 3 and replies[3].body.error == 'Remote host returned no response')
@@ -351,26 +346,20 @@ local hosts_line = fixture('{"type":"hosts","hosts":[{"address":"alice@box","nam
 	},
 })
 feed(hosts_line .. '\n')
-local function send_fixture(request_id, host)
-	return fixture('{"type":"request","requestId":"' .. request_id .. '","windowKey":"win","action":"send","host":"' .. host .. '","envelope":{"v":2,"requestId":"e' .. request_id .. '","host":"' .. host .. '","body":"{}"}}', {
-		type = 'request', requestId = request_id, windowKey = 'win', action = 'send', host = host,
-		envelope = {v = 2, requestId = 'e' .. request_id, host = host, body = '{}'},
-	})
-end
-feed(send_fixture('a1', 'box') .. '\n')
+feed(send_fixture('a1', 'box', 'ea1') .. '\n')
 assert(#adds == 0 and #replies == 1 and replies[1].body.error == 'Remote host is not saved')
-feed(send_fixture('a2', 'alice@box') .. '\n')
+feed(send_fixture('a2', 'alice@box', 'ea2') .. '\n')
 assert(#adds == 0 and #replies == 2 and replies[2].body.error == 'Remote host is not saved')
-feed(send_fixture('a3', 'Dup') .. '\n')
+feed(send_fixture('a3', 'Dup', 'ea3') .. '\n')
 assert(#adds == 0 and #replies == 3 and replies[3].body.error == 'Remote host is not saved')
-feed(send_fixture('a4', 'host') .. '\n')
+feed(send_fixture('a4', 'host', 'ea4') .. '\n')
 assert(#adds == 0 and #replies == 4 and replies[4].body.error == 'Remote host is not saved')
-feed(send_fixture('a5', 'solo') .. '\n')
+feed(send_fixture('a5', 'solo', 'ea5') .. '\n')
 assert(#adds == 1 and adds[1].address == 'henry@solo')
 assert(#sends == 1 and sends[1].id == 10)
 sends[1].settle({ok = 'solo'}, nil, cx)
 assert(#replies == 5 and replies[5].body.result.ok == 'solo')
-feed(send_fixture('a6', 'Work') .. '\n')
+feed(send_fixture('a6', 'Work', 'ea6') .. '\n')
 assert(#adds == 2 and adds[2].address == 'alice@box')
 assert(#sends == 2 and sends[2].id == 11)
 sends[2].settle({ok = 'work'}, nil, cx)
@@ -394,13 +383,7 @@ add_names = {['alice@box'] = 'Work'}
 start_bridge()
 local hosts_line = fixture('{"type":"hosts","hosts":[{"address":"alice@box","name":"Work"}]}', {type = 'hosts', hosts = {{address = 'alice@box', name = 'Work'}}})
 feed(hosts_line .. '\n')
-local function send_fixture(request_id)
-	return fixture('{"type":"request","requestId":"' .. request_id .. '","windowKey":"win","action":"send","host":"Work","envelope":{"v":2,"requestId":"e' .. request_id .. '","host":"Work","body":"{}"}}', {
-		type = 'request', requestId = request_id, windowKey = 'win', action = 'send', host = 'Work',
-		envelope = {v = 2, requestId = 'e' .. request_id, host = 'Work', body = '{}'},
-	})
-end
-feed(send_fixture('row-1') .. '\n')
+feed(send_fixture('row-1', 'Work', 'erow-1') .. '\n')
 assert(#adds == 1 and #sends == 0)
 local row = find_host('alice@box')
 row.address = 'evil@other'
@@ -408,7 +391,7 @@ adds[1].settle({id = row.id, name = 'Work', kind = 'remote', address = 'alice@bo
 assert(#sends == 0 and #replies == 1 and replies[1].body.error == 'Remote host is not connected')
 row.address = 'alice@box'
 row.state = 'connecting'
-feed(send_fixture('row-2') .. '\n')
+feed(send_fixture('row-2', 'Work', 'erow-2') .. '\n')
 assert(#adds == 2 and #sends == 0)
 row.state = 'connected'
 adds[2].settle({id = 999, name = 'Work', kind = 'remote', address = 'alice@box', state = 'connected'}, nil, cx)

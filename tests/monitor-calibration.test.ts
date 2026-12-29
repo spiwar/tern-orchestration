@@ -13,10 +13,16 @@ const decision=(id:string,rule:Rule,extra:Partial<Decision>={}):Decision=>({
 })
 const finding=(rule:Rule):Finding=>({rule,message:'msg',evidence:'ev'})
 
-test('records unique events per project without storing raw text, paths or worker ids',()=>{
- const db=new Database(':memory:')
- try{
-  const c=new Calibration(db)
+function calibrationTest(name:string,run:(c:Calibration,db:Database)=>void){
+ test(name,()=>{
+  const db=new Database(':memory:')
+  try{
+   run(new Calibration(db),db)
+  }finally{db.close()}
+ })
+}
+
+calibrationTest('records unique events per project without storing raw text, paths or worker ids',(c,db)=>{
   c.record('proj-a','e1',evidence('tool',{tool:'Bash',status:'running',text:'SECRET_TOKEN=abc',path:'C:/private/secret.txt',workerId:'w-secret',dispatchId:'d-secret',key:'secret-key',at:1}))
   c.record('proj-a','e1',evidence('tool',{tool:'Bash',status:'failed',at:2}))
   c.record('proj-a','e1',evidence('tool',{tool:'Bash',status:'failed',at:2}))
@@ -42,13 +48,9 @@ test('records unique events per project without storing raw text, paths or worke
   expect(JSON.stringify(a)).not.toContain('private')
   expect(JSON.stringify(c.summary('missing'))).not.toContain('SECRET')
   expect(c.summary('missing').events).toBe(0)
- }finally{db.close()}
 })
 
-test('keeps per-project feedback from dismissals and overrides idempotently',()=>{
- const db=new Database(':memory:')
- try{
-  const c=new Calibration(db)
+calibrationTest('keeps per-project feedback from dismissals and overrides idempotently',c=>{
   const usage={calls:2,tokens:20,cost:0.5,latencyMs:300}
   c.feedback('proj-a',decision('d1','retries',{usage}),'dismiss')
   c.feedback('proj-a',decision('d1','retries',{usage}),'dismiss')
@@ -77,13 +79,9 @@ test('keeps per-project feedback from dismissals and overrides idempotently',()=
   expect(b.events).toBe(0)
   expect(b.usage.calls).toBe(1)
   expect(b.averageLatencyMs).toBe(100)
- }finally{db.close()}
 })
 
-test('deduplicates usage per decision when the same decision receives multiple actions',()=>{
- const db=new Database(':memory:')
- try{
-  const c=new Calibration(db)
+calibrationTest('deduplicates usage per decision when the same decision receives multiple actions',c=>{
   const usage={calls:2,tokens:20,cost:0.5,latencyMs:300}
   c.feedback('p',decision('d1','retries',{usage}),'sent')
   c.feedback('p',decision('d1','retries',{usage}),'dismissed')
@@ -93,20 +91,17 @@ test('deduplicates usage per decision when the same decision receives multiple a
   expect(s.falsePositives).toMatchObject({decisions:1,dismissals:1,overrides:1,total:1,rate:1})
   expect(s.rules.retries).toMatchObject({decisions:1,dismissals:1,overrides:1,falsePositives:1})
   expect(s.averageLatencyMs).toBe(300)
- }finally{db.close()}
 })
 
-test('tunes repeated low-value advisory rules without weakening enforcement',()=>{
- const db=new Database(':memory:')
- try{
-  const c=new Calibration(db)
+calibrationTest('tunes repeated low-value advisory rules without weakening enforcement',c=>{
   for(const id of ['r1','r2','r3']){
    c.feedback('p',decision(id,'retries'),'dismissed')
    c.feedback('p',decision(`o-${id}`,'drift'),'overridden')
+   c.feedback('p',decision(`p-${id}`,'premature-completion'),'overridden')
+   c.feedback('p',decision(`b-${id}`,'benchmark-mismatch'),'dismissed')
   }
-  for(const rule of ['test-tampering','benchmark-mismatch','premature-completion','conflicting-edits'] as Rule[]){
-   for(let i=0;i<5;i++)c.feedback('p',decision(`${rule}-${i}`,rule),'dismissed')
-  }
+  for(let i=0;i<4;i++)c.feedback('p',decision(`t${i}`,'test-tampering'),'dismissed')
+  for(let i=0;i<5;i++)c.feedback('p',decision(`c${i}`,'conflicting-edits'),'dismissed')
   c.feedback('q',decision('r1','retries'),'dismissed')
   c.feedback('q',decision('r2','retries'),'dismissed')
   for(const id of ['r1','r2']){
@@ -126,6 +121,16 @@ test('tunes repeated low-value advisory rules without weakening enforcement',()=
   const tuned=c.tune('p',input)
   expect(tuned.map(item=>item.rule)).toEqual(['test-tampering','benchmark-mismatch','premature-completion','conflicting-edits'])
   expect(input).toHaveLength(6)
+  c.feedback('p',decision('r4','retries'),'dismissed')
+  const {rules}=c.summary('p')
+  expect(rules['test-tampering']).toMatchObject({decisions:4,dismissals:4,falsePositives:4,falsePositiveRate:1})
+  expect(rules['benchmark-mismatch']).toMatchObject({decisions:3,dismissals:3,falsePositives:3})
+  expect(rules['premature-completion']).toMatchObject({decisions:3,dismissals:0,overrides:3,falsePositives:3})
+  expect(rules.retries).toMatchObject({decisions:4,dismissals:4,falsePositives:4})
+  c.feedback('p',decision('t4','test-tampering'),'dismissed')
+  for(const id of ['b4','b5'])c.feedback('p',decision(id,'benchmark-mismatch'),'dismissed')
+  for(let i=0;i<5;i++)c.feedback('p',decision(`d${i}`,'premature-completion'),'dismissed')
+  expect(c.tune('p',input)).toEqual(tuned)
   expect(c.tune('q',[finding('retries')]).map(item=>item.rule)).toEqual(['retries'])
   expect(c.tune('mixed',[finding('retries')]).map(item=>item.rule)).toEqual(['retries'])
   expect(c.tune('boundary',[finding('retries')])).toEqual([])
@@ -139,13 +144,9 @@ test('tunes repeated low-value advisory rules without weakening enforcement',()=
   }
   const again=c.tune('p',[finding('retries')])
   expect(again).toEqual([])
- }finally{db.close()}
 })
 
-test('compares observe baseline against active modes for outcomes, false positives, latency and cost',()=>{
- const db=new Database(':memory:')
- try{
-  const c=new Calibration(db)
+calibrationTest('compares observe baseline against active modes for outcomes, false positives, latency and cost',c=>{
   const observe:Mode='observe',advise:Mode='advise',enforce:Mode='enforce'
   c.record('repo','o1',evidence('completion',{status:'completed',at:1}),observe)
   c.record('repo','o2',evidence('completion',{status:'completed',at:2}),observe)
@@ -202,13 +203,9 @@ test('compares observe baseline against active modes for outcomes, false positiv
    events:-3,completed:-1,failed:0,unknown:0,interrupted:-1,restarts:0,completionRate:-0.1667,
    falsePositives:1,dismissals:1,overrides:0,falsePositiveRate:null,calls:2,tokens:90,cost:0.09,latencyMs:900,averageLatencyMs:null,
   })
- }finally{db.close()}
 })
 
-test('handles missing cost and zero-decision comparisons safely',()=>{
- const db=new Database(':memory:')
- try{
-  const c=new Calibration(db)
+calibrationTest('handles missing cost and zero-decision comparisons safely',c=>{
   c.feedback('p',decision('d1','retries',{usage:{calls:1,tokens:5,cost:null,latencyMs:40}}),'sent','advise')
   c.feedback('p',decision('d2','retries',{usage:{calls:1,tokens:5,cost:0.2,latencyMs:60}}),'dismissed','advise')
   const s=c.summary('p')
@@ -223,38 +220,9 @@ test('handles missing cost and zero-decision comparisons safely',()=>{
   expect(c.summary('empty').outcomes.completionRate).toBeNull()
   expect(c.summary('empty').falsePositives.rate).toBeNull()
   expect(c.summary('empty').rules.retries.decisions).toBe(0)
- }finally{db.close()}
 })
 
-test('keeps enforcement rules through tamper, benchmark and retry scenarios',()=>{
- const db=new Database(':memory:')
- try{
-  const c=new Calibration(db)
-  for(let i=0;i<4;i++)c.feedback('tamper',decision(`t${i}`,'test-tampering'),'dismissed')
-  for(let i=0;i<3;i++)c.feedback('tamper',decision(`b${i}`,'benchmark-mismatch'),'dismissed')
-  for(let i=0;i<4;i++)c.feedback('tamper',decision(`r${i}`,'retries'),'dismissed')
-  for(let i=0;i<3;i++)c.feedback('tamper',decision(`dr${i}`,'drift'),'overridden')
-  c.feedback('tamper',decision('p1','premature-completion'),'overridden')
-  c.feedback('tamper',decision('p2','premature-completion'),'overridden')
-  c.feedback('tamper',decision('p3','premature-completion'),'overridden')
-  c.record('tamper','ev1',evidence('tool',{tool:'Bash',status:'failed',at:1}),'enforce')
-  c.record('tamper','ev2',evidence('completion',{status:'completed',at:2}),'enforce')
-  const s=c.summary('tamper')
-  expect(s.rules['test-tampering']).toMatchObject({decisions:4,dismissals:4,falsePositives:4,falsePositiveRate:1})
-  expect(s.rules['benchmark-mismatch']).toMatchObject({decisions:3,dismissals:3,falsePositives:3})
-  expect(s.rules['premature-completion']).toMatchObject({decisions:3,dismissals:0,overrides:3,falsePositives:3})
-  expect(s.rules.retries).toMatchObject({decisions:4,dismissals:4,falsePositives:4})
-  const tuned=c.tune('tamper',[finding('test-tampering'),finding('benchmark-mismatch'),finding('premature-completion'),finding('retries'),finding('drift')])
-  expect(tuned.map(item=>item.rule)).toEqual(['test-tampering','benchmark-mismatch','premature-completion'])
-  expect(s.modes.enforce.events).toBe(2)
-  expect(s.modes.enforce.outcomes.completed).toBe(1)
- }finally{db.close()}
-})
-
-test('records no-finding review usage authoritatively without double counting feedback',()=>{
- const db=new Database(':memory:')
- try{
-  const c=new Calibration(db)
+calibrationTest('records no-finding review usage authoritatively without double counting feedback',c=>{
   c.recordReview('p',{calls:1,tokens:12,cost:0.02,latencyMs:120},'advise')
   c.recordReview('p',{calls:1,tokens:8,cost:null,latencyMs:80},'advise')
   c.recordReview('p',{calls:1,tokens:5,cost:0.01,latencyMs:50},'observe')
@@ -280,7 +248,6 @@ test('records no-finding review usage authoritatively without double counting fe
   expect(s.comparison.advise).toMatchObject({calls:1,tokens:15,cost:0.01,latencyMs:150,averageLatencyMs:50})
   expect(s.comparison.enforce).toMatchObject({calls:0,tokens:0,cost:0,latencyMs:0,averageLatencyMs:0})
   expect(c.summary('other').reviews).toBe(0)
- }finally{db.close()}
 })
 
 test('persists calibration across restarts and ignores replayed events and feedback',()=>{
@@ -320,22 +287,15 @@ test('persists calibration across restarts and ignores replayed events and feedb
  }finally{rmSync(dir,{recursive:true,force:true})}
 })
 
-test('normalizes adapter completion statuses including end_turn and stop',()=>{
- const db=new Database(':memory:')
- try{
-  const c=new Calibration(db)
+calibrationTest('normalizes adapter completion statuses including end_turn and stop',c=>{
   const statuses=['end_turn','stop','stop_sequence','done','completed','End Turn','failed','error','cancelled','aborted','max_tokens','refusal','unrecognized']
   statuses.forEach((status,index)=>c.record('p',`e${index}`,evidence('completion',{status,at:index+1}),'observe'))
   const s=c.summary('p')
   expect(s.outcomes).toEqual({tasks:13,completed:6,failed:6,unknown:1,interrupted:0,restarts:0,completionRate:0.5})
   expect(s.modes.observe.outcomes).toEqual(s.outcomes)
- }finally{db.close()}
 })
 
-test('labels observe as the monitored comparison and ignores disabled collection',()=>{
- const db=new Database(':memory:')
- try{
-  const c=new Calibration(db)
+calibrationTest('labels observe as the monitored comparison and ignores disabled collection',c=>{
   const off='off' as unknown as Mode
   c.record('p','o1',evidence('completion',{status:'end_turn',at:1}),'observe')
   c.record('p','off1',evidence('completion',{status:'completed',at:2}),off)
@@ -354,13 +314,9 @@ test('labels observe as the monitored comparison and ignores disabled collection
   expect(s.baseline).toBe(s.modes.observe)
   expect(s.comparison.baseline).toBe('observe')
   expect(s.comparison.baselineLabel).toBe('Observe (monitored, no intervention); Off runs are not collected')
- }finally{db.close()}
 })
 
-test('counts a decision once across repeated feedback, rules and modes',()=>{
- const db=new Database(':memory:')
- try{
-  const c=new Calibration(db)
+calibrationTest('counts a decision once across repeated feedback, rules and modes',c=>{
   const usage={calls:2,tokens:20,cost:0.5,latencyMs:300}
   c.feedback('p',decision('d1','retries',{usage}),'dismissed','observe')
   c.feedback('p',decision('d1','retries',{usage}),'dismissed','advise')
@@ -387,13 +343,9 @@ test('counts a decision once across repeated feedback, rules and modes',()=>{
   expect(q.rules.retries).toMatchObject({decisions:2,dismissals:2,overrides:2,falsePositives:2})
   expect(q.rules.drift.decisions).toBe(0)
   expect(c.tune('q',[finding('retries')]).map(item=>item.rule)).toEqual(['retries'])
- }finally{db.close()}
 })
 
-test('preserves unknown cost and token indicators on aggregation',()=>{
- const db=new Database(':memory:')
- try{
-  const c=new Calibration(db)
+calibrationTest('preserves unknown cost and token indicators on aggregation',c=>{
   c.feedback('p',decision('d1','retries',{usage:{calls:1,tokens:0,cost:null,latencyMs:10,costUnknown:true,tokensUnknown:true}}),'sent','advise')
   c.feedback('p',decision('d2','retries',{usage:{calls:1,tokens:10,cost:0.1,latencyMs:20}}),'sent','advise')
   c.recordReview('p',{calls:1,tokens:0,cost:null,latencyMs:40,costUnknown:true,tokensUnknown:true},'enforce','r1')
@@ -410,13 +362,9 @@ test('preserves unknown cost and token indicators on aggregation',()=>{
   expect(q.modes.observe.usage).toEqual({calls:1,tokens:0,cost:null,latencyMs:30,costUnknown:true})
   expect(q.comparison.advise).toMatchObject({cost:null,costUnknown:true})
   expect(q.comparison.advise.tokensUnknown).toBeUndefined()
- }finally{db.close()}
 })
 
-test('normalizes queued and injected delivery actions as sent while preserving unavailable and discarded',()=>{
- const db=new Database(':memory:')
- try{
-  const c=new Calibration(db)
+calibrationTest('normalizes queued and injected delivery actions as sent while preserving unavailable and discarded',(c,db)=>{
   c.feedback('p',decision('q1','retries'),'queued','advise')
   c.feedback('p',decision('q2','retries'),'injected','advise')
   c.feedback('p',decision('q3','retries'),'unavailable','advise')
@@ -432,7 +380,6 @@ test('normalizes queued and injected delivery actions as sent while preserving u
    {decisionId:'q3',action:'unavailable'},
    {decisionId:'q4',action:'discarded'},
   ])
- }finally{db.close()}
 })
 
 test('persists unknown usage indicators across restarts',()=>{

@@ -48,10 +48,20 @@ async function waitJob(runner:RemoteRunner,owner:string,id:string):Promise<Job>{
  }
 }
 
-test('exec runs with cleaned environment, closed stdin, cwd and truthful exit states',async()=>{
+function runnerFixture(){
  const dir=mkdtempSync(join(tmpdir(),'remote-runner-'))
  const db=new Database(':memory:')
  const runner=new RemoteRunner(dir,db)
+ async function close(){
+  await runner.close()
+  db.close()
+  rmSync(dir,{recursive:true,force:true})
+ }
+ return {dir,db,runner,close}
+}
+
+test('exec runs with cleaned environment, closed stdin, cwd and truthful exit states',async()=>{
+ const {dir,runner,close}=runnerFixture()
  const saved={TERN_ORCH_DISPATCH_TOKEN:process.env.TERN_ORCH_DISPATCH_TOKEN,TERN_PANE:process.env.TERN_PANE,TERN_WINDOW_KEY:process.env.TERN_WINDOW_KEY}
  try{
   process.env.TERN_ORCH_DISPATCH_TOKEN='broker-secret'
@@ -77,9 +87,7 @@ test('exec runs with cleaned environment, closed stdin, cwd and truthful exit st
    if(value===undefined)delete process.env[key]
    else process.env[key]=value
   }
-  await runner.close()
-  db.close()
-  rmSync(dir,{recursive:true,force:true})
+  await close()
  }
 })
 
@@ -97,9 +105,7 @@ test('env validation canonicalizes keys and protects inherited orchestration set
 })
 
 test('exec overrides only the requested child environment and stores only its digest',async()=>{
- const dir=mkdtempSync(join(tmpdir(),'remote-runner-'))
- const db=new Database(':memory:')
- const runner=new RemoteRunner(dir,db)
+ const {dir,db,runner,close}=runnerFixture()
  const saved=process.env.REMOTE_RUNNER_TEST
  try{
   process.env.REMOTE_RUNNER_TEST='parent'
@@ -124,9 +130,7 @@ test('exec overrides only the requested child environment and stores only its di
  }finally{
   if(saved===undefined)delete process.env.REMOTE_RUNNER_TEST
   else process.env.REMOTE_RUNNER_TEST=saved
-  await runner.close()
-  db.close()
-  rmSync(dir,{recursive:true,force:true})
+  await close()
  }
 })
 
@@ -210,9 +214,7 @@ test('restart marks running jobs unknown and cancellation never trusts stale pid
 })
 
 test('full disk logs page by byte offset without splitting multibyte content',async()=>{
- const dir=mkdtempSync(join(tmpdir(),'remote-runner-'))
- const db=new Database(':memory:')
- const runner=new RemoteRunner(dir,db)
+ const {dir,runner,close}=runnerFixture()
  const unit='é😀漢'
  const repeat=Math.ceil((retainedOutputBytes+outputPageBytes*2+2048)/Buffer.byteLength(unit))
  const expected='HEAD'+unit.repeat(repeat)+'TAIL'
@@ -276,17 +278,11 @@ test('full disk logs page by byte offset without splitting multibyte content',as
   expect(errPages).toBeGreaterThan(2)
   expect(errCollected).toBe(errExpected)
   expect(firstErr).toMatchObject({offset:0,truncated:false,dropped_bytes:0})
- }finally{
-  await runner.close()
-  db.close()
-  rmSync(dir,{recursive:true,force:true})
- }
+ }finally{await close()}
 })
 
 test('live logs page while running and keep split multibyte bytes intact',async()=>{
- const dir=mkdtempSync(join(tmpdir(),'remote-runner-'))
- const db=new Database(':memory:')
- const runner=new RemoteRunner(dir,db)
+ const {dir,runner,close}=runnerFixture()
  const release=join(dir,'release')
  const script=join(dir,'split.js')
  writeFileSync(script,`import {existsSync} from 'node:fs'
@@ -322,17 +318,11 @@ setInterval(()=>{},1000)
   expect(whole.has_more).toBe(false)
   const cancelled=await runner.run('owner',host,'cancel',{job_id:id})
   expect(cancelled.state).toBe('cancelled')
- }finally{
-  await runner.close()
-  db.close()
-  rmSync(dir,{recursive:true,force:true})
- }
+ }finally{await close()}
 })
 
 test('active status reports raw byte totals and omits only unchanged tails',async()=>{
- const dir=mkdtempSync(join(tmpdir(),'remote-runner-'))
- const db=new Database(':memory:')
- const runner=new RemoteRunner(dir,db)
+ const {dir,runner,close}=runnerFixture()
  const releaseStdout=join(dir,'release-stdout')
  const releaseStderr=join(dir,'release-stderr')
  const releaseExit=join(dir,'release-exit')
@@ -377,17 +367,11 @@ process.stdout.write('!')
   expect(done).toMatchObject({state:'done',stdout:'é😀!',stderr:'漢'})
   const terminal=await runner.run('owner',host,'status',{job_id:id,known_stdout:String(Buffer.byteLength('é😀!')),known_stderr:'3'})
   expect(terminal).toMatchObject({state:'done',stdout:'é😀!',stderr:'漢'})
- }finally{
-  await runner.close()
-  db.close()
-  rmSync(dir,{recursive:true,force:true})
- }
+ }finally{await close()}
 })
 
 test('active status byte totals include dropped bytes and reject invalid known counts',async()=>{
- const dir=mkdtempSync(join(tmpdir(),'remote-runner-'))
- const db=new Database(':memory:')
- const runner=new RemoteRunner(dir,db)
+ const {dir,runner,close}=runnerFixture()
  const unit='é😀漢'
  const repeat=Math.ceil((retainedOutputBytes+outputPageBytes)/Buffer.byteLength(unit))
  const expected=unit.repeat(repeat)
@@ -421,17 +405,11 @@ test('active status byte totals include dropped bytes and reject invalid known c
   expect(cancelled.state).toBe('cancelled')
   expect(cancelled.stdout).toBeDefined()
   expect(cancelled.stderr).toBe('')
- }finally{
-  await runner.close()
-  db.close()
-  rmSync(dir,{recursive:true,force:true})
- }
+ }finally{await close()}
 })
 
  test('descendant-held stdout reports capture truncation explicitly',async()=>{
- const dir=mkdtempSync(join(tmpdir(),'remote-runner-'))
- const db=new Database(':memory:')
- const runner=new RemoteRunner(dir,db)
+ const {dir,runner,close}=runnerFixture()
  const marker=join(dir,'child.pid')
  const script=join(dir,'descendant.js')
  writeFileSync(script,`import {spawn} from 'node:child_process'
@@ -454,16 +432,12 @@ process.stdout.write('before-hold\\n',()=>process.exit(0))
   expect(page.truncated).toBe(true)
  }finally{
   if(childPid&&alive(childPid))await forceKill(childPid)
-  await runner.close()
-  db.close()
-  rmSync(dir,{recursive:true,force:true})
+  await close()
  }
 })
 
 test('log paths are opaque and isolated per owner',async()=>{
- const dir=mkdtempSync(join(tmpdir(),'remote-runner-'))
- const db=new Database(':memory:')
- const runner=new RemoteRunner(dir,db)
+ const {dir,runner,close}=runnerFixture()
  const ownerA='["project-secret","alice"]'
  const ownerB='["project-secret","bob"]'
  const ownerC='["project-secret","carol"]'
@@ -493,11 +467,7 @@ test('log paths are opaque and isolated per owner',async()=>{
    expect(ownerDir).not.toContain('project-secret')
    expect(readdirSync(join(logRoot,ownerDir)).sort()).toEqual([`${id}.stderr.log`,`${id}.stdout.log`].sort())
   }
- }finally{
-  await runner.close()
-  db.close()
-  rmSync(dir,{recursive:true,force:true})
- }
+ }finally{await close()}
 })
 
 test('full logs survive runner restart and are read from disk',async()=>{
@@ -552,9 +522,7 @@ test('full logs survive runner restart and are read from disk',async()=>{
 })
 
 test('unavailable log storage and missing logs fail explicitly',async()=>{
- const dir=mkdtempSync(join(tmpdir(),'remote-runner-'))
- const db=new Database(':memory:')
- const runner=new RemoteRunner(dir,db)
+ const {dir,runner,close}=runnerFixture()
  try{
   const id=jobId(1)
   await runner.run('owner',host,'exec',{job_id:id,argv:[process.execPath,'-e','console.log("gone")'],cwd:dir,timeout_ms:5000})
@@ -566,11 +534,7 @@ test('unavailable log storage and missing logs fail explicitly',async()=>{
   await expect(runner.run('owner',host,'output',{job_id:id})).rejects.toThrow(/unavailable/)
   const status=await runner.run('owner',host,'status',{job_id:id})
   expect(status.stdout?.trim()).toBe('gone')
- }finally{
-  await runner.close()
-  db.close()
-  rmSync(dir,{recursive:true,force:true})
- }
+ }finally{await close()}
  const blockedDir=mkdtempSync(join(tmpdir(),'remote-runner-'))
  writeFileSync(join(blockedDir,'remote-logs'),'blocked')
  const blockedDb=new Database(':memory:')
@@ -634,9 +598,7 @@ test('legacy database tails remain readable with truthful dropped bytes',async()
 })
 
 test('cancel kills the process tree and leaves finished jobs unchanged',async()=>{
- const dir=mkdtempSync(join(tmpdir(),'remote-runner-'))
- const db=new Database(':memory:')
- const runner=new RemoteRunner(dir,db)
+ const {dir,runner,close}=runnerFixture()
  const marker=join(dir,'child.pid')
  const script=join(dir,'tree.js')
  writeFileSync(script,`import {writeFileSync} from 'node:fs'
@@ -662,9 +624,7 @@ setInterval(()=>{},1000)
   expect(again.stdout?.trim()).toBe('ok')
  }finally{
   if(childPid&&alive(childPid))await forceKill(childPid)
-  await runner.close()
-  db.close()
-  rmSync(dir,{recursive:true,force:true})
+  await close()
  }
 })
 
@@ -762,9 +722,7 @@ Bun.stdin.text().then(()=>process.exit(0))
 })
 
 test('timeout terminates the job and records timed_out',async()=>{
- const dir=mkdtempSync(join(tmpdir(),'remote-runner-'))
- const db=new Database(':memory:')
- const runner=new RemoteRunner(dir,db)
+ const {dir,runner,close}=runnerFixture()
  try{
   const id=jobId(1)
   await runner.run('owner',host,'exec',{job_id:id,argv:[process.execPath,'-e','setInterval(()=>{},1000)'],cwd:dir,timeout_ms:150})
@@ -773,17 +731,11 @@ test('timeout terminates the job and records timed_out',async()=>{
   expect(timed.timeout_ms).toBe(150)
   expect(timed.endedAt).toBeGreaterThanOrEqual(timed.startedAt)
   expect(typeof timed.exitCode).toBe('number')
- }finally{
-  await runner.close()
-  db.close()
-  rmSync(dir,{recursive:true,force:true})
- }
+ }finally{await close()}
 })
 
 test('unverifiable termination is reported as unknown',async()=>{
- const dir=mkdtempSync(join(tmpdir(),'remote-runner-'))
- const db=new Database(':memory:')
- const runner=new RemoteRunner(dir,db)
+ const {dir,runner,close}=runnerFixture()
  const original=SupervisedProcess.prototype.terminate
  try{
   SupervisedProcess.prototype.terminate=async function(this:SupervisedProcess){
@@ -798,8 +750,6 @@ test('unverifiable termination is reported as unknown',async()=>{
   expect(result.endedAt).toBeGreaterThanOrEqual(result.startedAt)
  }finally{
   SupervisedProcess.prototype.terminate=original
-  await runner.close()
-  db.close()
-  rmSync(dir,{recursive:true,force:true})
+  await close()
  }
 })

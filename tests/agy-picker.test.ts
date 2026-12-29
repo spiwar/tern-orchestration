@@ -4,14 +4,14 @@ import {LuauState} from 'luau-web'
 
 const plugin=readFileSync(new URL('../plugin/window.luau',import.meta.url),'utf8')
 const harness=`
+local commands, replies, cx, tern = {}, {}
+local picks, pick_menus, prompt_replies, calls = {}, {}, {handoff = "Continue", use = "custom-model"}, {}
+do
 local function noop() end
 local function identity(value) return value end
-local commands, events, notes = {}, {}, {}
-local sheets, css_calls, refreshes = {}, {}, 0
-local renders, selection, surface, toast, focused = 0, nil, nil, nil, 1
-local picks, pick_menus, prompt_replies, calls = {}, {}, {handoff = "Continue", use = "custom-model"}, {}
+local events, sheets, css_calls, refreshes = {}, {}, {}, 0
+local selection, surface, toast, focused = nil, nil, nil, 1
 local agent_rows = {{pane = 1, cwd = "/work", model = "codex"}}
-local cx
 cx = {
 	agents = {list = function() return agent_rows end},
 	hosts = {current = function() return {kind = "local"} end},
@@ -56,8 +56,7 @@ cx = {
 		end}
 	end,
 }
-local replies = {}
-local tern = {
+tern = {
 	command = function(c)
 		assert(c.description and #c.description > 0 and not string.find(c.description, "\\n"))
 		commands[c.id] = c.run
@@ -79,6 +78,7 @@ local tern = {
 		callback({status = body and 200 or 404, body = body or {error = "missing " .. path}}, cx)
 	end,
 }
+end
 `
 const setup=`
 window_key = "win"
@@ -100,12 +100,24 @@ local function post(path)
 	end
 	error("missing POST " .. path)
 end
-local function last_pick_menu() return pick_menus[#pick_menus] end
+local function check_selection(row, path)
+	assert(#pick_menus == (row.menu and 3 or 2), row.label)
+	if row.menu then assert(labels(3) == row.menu, labels(3)) end
+	local body = post(path)
+	assert(body.agent == "agent" and body.model == row.model, row.label)
+	if row.pick == "Default" then
+		assert(body.effort == nil, "Default effort must clear the model effort")
+	else
+		assert(body.effort == row.pick, row.label)
+	end
+	return body
+end
 `
 async function run(script:string){
  const state=await LuauState.createAsync()
  try{
-  await state.loadstring([harness,plugin,'return (function()',setup,script,'end)()'].join('\n'),'agy-picker',true)()
+  const [ok,message]=await state.loadstring([harness,plugin,'return pcall(function()',setup,script,'end)'].join('\n'),'agy-picker',true)()
+  if(!ok)throw new Error(`agy-picker: ${message}`)
  }finally{state.destroy()}
 }
 
@@ -122,46 +134,19 @@ replies["/api/handoff/options?defaults=1&agent=agent&window_key=win"] = {
 }
 replies["/api/worker-defaults"] = {ok = true}
 
-reset()
-picks = {"Agent", "Gemini Neon", "xhigh"}
-commands.worker_defaults(cx)
-assert(#pick_menus == 3 and labels(3) == "Default,low,high,xhigh", labels(3))
-local neon = post("/api/worker-defaults")
-assert(neon.agent == "agent" and neon.model == "gemini-4-neon" and neon.effort == "xhigh")
-
-reset()
-picks = {"Agent", "Gemini Carbon", "high"}
-commands.worker_defaults(cx)
-assert(#pick_menus == 3 and labels(3) == "Default,low,high", labels(3))
-local carbon = post("/api/worker-defaults")
-assert(carbon.model == "gemini-4-carbon" and carbon.effort == "high")
-
-reset()
-picks = {"Agent", "Orchestrator (Neon)"}
-commands.worker_defaults(cx)
-assert(#pick_menus == 2, "orchestrator should not show an effort picker")
-local orchestrator = post("/api/worker-defaults")
-assert(orchestrator.model == "orchestrator-neon" and orchestrator.effort == nil, tostring(orchestrator.effort))
-
-reset()
-picks = {"Agent", "Legacy Model", "high"}
-commands.worker_defaults(cx)
-assert(#pick_menus == 3 and labels(3) == "Default,low,medium,high,xhigh", labels(3))
-local legacy = post("/api/worker-defaults")
-assert(legacy.model == "legacy-model" and legacy.effort == "high")
-
-reset()
-picks = {"Agent", "Gemini Neon", "Default"}
-commands.worker_defaults(cx)
-local cleared = post("/api/worker-defaults")
-assert(cleared.model == "gemini-4-neon" and cleared.effort == nil, "Default effort must clear the model effort")
-
-reset()
-picks = {"Agent", "Default", "high"}
-commands.worker_defaults(cx)
-assert(#pick_menus == 3 and labels(3) == "Default,low,medium,high,xhigh", labels(3))
-local fallback = post("/api/worker-defaults")
-assert(fallback.model == nil and fallback.effort == "high")
+for _, row in ipairs({
+	{label = "Gemini Neon", model = "gemini-4-neon", pick = "xhigh", menu = "Default,low,high,xhigh"},
+	{label = "Gemini Carbon", model = "gemini-4-carbon", pick = "high", menu = "Default,low,high"},
+	{label = "Orchestrator (Neon)", model = "orchestrator-neon"},
+	{label = "Legacy Model", model = "legacy-model", pick = "high", menu = "Default,low,medium,high,xhigh"},
+	{label = "Gemini Neon", model = "gemini-4-neon", pick = "Default", menu = "Default,low,high,xhigh"},
+	{label = "Default", pick = "high", menu = "Default,low,medium,high,xhigh"},
+}) do
+	reset()
+	picks = {"Agent", row.label, row.pick}
+	commands.worker_defaults(cx)
+	check_selection(row, "/api/worker-defaults")
+end
 `))
 
 test('handoff recent and custom models use per-model efforts and clear none',()=>run(`
@@ -177,46 +162,19 @@ replies["/api/handoff/options?agent=agent&window_key=win"] = {
 }
 replies["/api/handoff"] = {launched = true}
 
-reset()
-picks = {"Agent", "Gemini Neon · gemini-4-neon", "xhigh"}
-prompt_replies.handoff = "Continue"
-commands.handoff_session(cx)
-assert(#pick_menus == 3 and labels(3) == "Default,low,high,xhigh", labels(3))
-local neon = post("/api/handoff")
-assert(neon.agent == "agent" and neon.model == "gemini-4-neon" and neon.effort == "xhigh" and neon.next_step == "Continue")
-
-reset()
-picks = {"Agent", "Gemini Carbon · gemini-4-carbon", "high"}
-commands.handoff_session(cx)
-assert(#pick_menus == 3 and labels(3) == "Default,low,high", labels(3))
-local carbon = post("/api/handoff")
-assert(carbon.model == "gemini-4-carbon" and carbon.effort == "high")
-
-reset()
-picks = {"Agent", "Orchestrator (Neon) · orchestrator-neon"}
-commands.handoff_session(cx)
-assert(#pick_menus == 2, "orchestrator should not show an effort picker")
-local orchestrator = post("/api/handoff")
-assert(orchestrator.model == "orchestrator-neon" and orchestrator.effort == nil and orchestrator.next_step == "Continue")
-
-reset()
-picks = {"Agent", "Legacy Model · legacy-model", "medium"}
-commands.handoff_session(cx)
-assert(#pick_menus == 3 and labels(3) == "Default,low,medium,high,xhigh", labels(3))
-local legacy = post("/api/handoff")
-assert(legacy.model == "legacy-model" and legacy.effort == "medium")
-
-reset()
-picks = {"Agent", "Custom model ID…", "high"}
-prompt_replies.use = "my-custom"
-commands.handoff_session(cx)
-assert(#pick_menus == 3 and labels(3) == "Default,low,medium,high,xhigh", labels(3))
-local custom = post("/api/handoff")
-assert(custom.model == "my-custom" and custom.effort == "high")
-
-reset()
-picks = {"Agent", "Gemini Neon · gemini-4-neon", "Default"}
-commands.handoff_session(cx)
-local cleared = post("/api/handoff")
-assert(cleared.model == "gemini-4-neon" and cleared.effort == nil, "Default effort must clear the model effort")
+for _, row in ipairs({
+	{label = "Gemini Neon · gemini-4-neon", model = "gemini-4-neon", pick = "xhigh", menu = "Default,low,high,xhigh"},
+	{label = "Gemini Carbon · gemini-4-carbon", model = "gemini-4-carbon", pick = "high", menu = "Default,low,high"},
+	{label = "Orchestrator (Neon) · orchestrator-neon", model = "orchestrator-neon"},
+	{label = "Legacy Model · legacy-model", model = "legacy-model", pick = "medium", menu = "Default,low,medium,high,xhigh"},
+	{label = "Custom model ID…", reply = "my-custom", model = "my-custom", pick = "high", menu = "Default,low,medium,high,xhigh"},
+	{label = "Gemini Neon · gemini-4-neon", model = "gemini-4-neon", pick = "Default", menu = "Default,low,high,xhigh"},
+}) do
+	reset()
+	picks = {"Agent", row.label, row.pick}
+	if row.reply then prompt_replies.use = row.reply end
+	commands.handoff_session(cx)
+	local body = check_selection(row, "/api/handoff")
+	assert(body.next_step == "Continue", row.label)
+end
 `))

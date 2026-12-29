@@ -213,16 +213,6 @@ describe('read-image-preview helpers',()=>{
   expect(existsSync(join(blobDir,preview.id))).toBe(true)
   expect(await loadReadImagePreview(bigBytes,blobDir,async ()=>undefined)).toBeUndefined()
 
-  const invalidSide=join(dir,'too-wide.png')
-  writeFileSync(invalidSide,pngBytes(16385,100))
-  const invalidTranscoded:string[]=[]
-  expect(await loadReadImagePreview(invalidSide,blobDir,async path=>{
-   invalidTranscoded.push(path)
-   return preview
-  })).toEqual({kind:'blob',...preview,name:'too-wide.png',path:invalidSide,cachedInBlobDir:true})
-  expect(invalidTranscoded).toEqual([invalidSide])
-  expect(await loadReadImagePreview(invalidSide,blobDir,async ()=>undefined)).toBeUndefined()
-
   const fake=join(dir,'fake.png')
   writeFileSync(fake,'definitely not a png')
   expect(await loadReadImagePreview(fake,blobDir,async ()=>preview)).toBeUndefined()

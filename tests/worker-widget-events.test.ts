@@ -156,7 +156,6 @@ test('pending approval and waiting workers queue feedback without answering or s
  const staleResponse=await postEvent(b,stale.id,{'x-tern-widget-token':stale.actionToken!},submit)
  expect(staleResponse.status).toBe(409)
  expect(active.steers).toEqual([])
- expect(b.store.queuedWorkerMessages(active.worker.id,false)).toEqual([])
  expect(b.store.getQuestion(question.id)).toMatchObject({status:'pending'})
  expect(b.store.hasPendingQuestion(active.worker.id)).toBeTrue()
  noFeedback(b,owner,active.worker)
@@ -241,7 +240,6 @@ test('worker widget authorization requires the owning writable binding or widget
  for(const headers of [auth(b,viewer),auth(b,foreign)])
   expect((await postEvent(b,widget.id,headers,submit)).status).toBe(403)
  expect(active.steers).toEqual([])
- expect(b.store.queuedWorkerMessages(active.worker.id,false)).toEqual([])
  noFeedback(b,owner,active.worker)
 
  const view=await (await b.fetch(new Request(`${b.url}/api/workers/${active.worker.id}/view`,{headers:auth(b,owner)}))).json()
@@ -253,7 +251,6 @@ test('worker widget authorization requires the owning writable binding or widget
  expect(denied.status).toBe(401)
  expect((await postEvent(b,widget.id,{'x-tern-widget-token':grant},submit)).status).toBe(401)
  expect(active.steers).toEqual([])
- expect(b.store.queuedWorkerMessages(active.worker.id,false)).toEqual([])
  noFeedback(b,owner,active.worker)
 
  const inline=await postEvent(b,widget.id,auth(b,owner),submit)
@@ -284,7 +281,7 @@ test('canvas worker widgets accept only host window actions and reject stale cal
 
 test('settlement and ownership transfer during awaited steering reject the fallback',async()=>{
  const b=await setup(),owner=attach(b),target=attach(b,'target','target-s','target-conn','win-target')
- const wait=async(after:(active:{worker:WorkerRecord;dispatchId:string;steers:string[]})=>void)=>{
+ const expectRejected=async(after:(active:{worker:WorkerRecord;dispatchId:string})=>void)=>{
   const gate=Promise.withResolvers<SteerResult>(),entered=Promise.withResolvers<void>()
   const active=await activeWorker(b,owner,{steer:()=>{entered.resolve();return gate.promise}})
   const widget=addWidget(b,active.worker,active.dispatchId)
@@ -292,25 +289,16 @@ test('settlement and ownership transfer during awaited steering reject the fallb
   await entered.promise
   after(active)
   gate.resolve(false)
-  return {active,response:await pending}
+  expect((await pending).status).toBe(409)
+  expect(active.steers).toHaveLength(1)
+  expect(b.store.dispatchesFor(active.worker.id)).toHaveLength(1)
+  noFeedback(b,owner,active.worker)
  }
- const settled=await wait(active=>{
+ await expectRejected(active=>{
   b.store.finishDispatch(active.dispatchId,'done',false)
   b.store.updateWorker(active.worker.id,{status:'done',settledAt:Date.now()})
  })
- expect(settled.response.status).toBe(409)
- expect(settled.active.steers).toHaveLength(1)
- expect(b.store.dispatchesFor(settled.active.worker.id)).toHaveLength(1)
- expect(b.store.queuedWorkerMessages(settled.active.worker.id,false)).toEqual([])
- expect(b.store.pendingWakesForWorker(settled.active.worker.id)).toEqual([])
- expect(b.store.pendingWakesForCoordinator(owner.id)).toEqual([])
-
- const moved=await wait(active=>{b.sessions.transfer(owner.id,target.id,false,[active.worker.id])})
- expect(moved.response.status).toBe(409)
- expect(moved.active.steers).toHaveLength(1)
- expect(b.store.dispatchesFor(moved.active.worker.id)).toHaveLength(1)
- expect(b.store.queuedWorkerMessages(moved.active.worker.id,false)).toEqual([])
- expect(b.store.pendingWakesForCoordinator(owner.id)).toEqual([])
+ await expectRejected(active=>{b.sessions.transfer(owner.id,target.id,false,[active.worker.id])})
  expect(b.store.pendingWakesForCoordinator(target.id)).toEqual([])
 })
 

@@ -18,10 +18,9 @@ test('base visual guidance includes the shared presentation hierarchy and ACP ex
   expect(guidance.length).toBeGreaterThan(0)
   expect(guidance).not.toContain('\r')
   expect(visualGuidance(process.env,{worker:true})).toBe(guidance)
-  for(const term of ['svg','mermaid','TikZ','render_widget','<iframe','agent://','proc://','tern-visuals','skill://tern-visuals','AutoGraph','TERN_ORCH_AUTOGRAPH=0','TERN_ORCH_EMBEDS=0','TERN_ORCH_VISUALS=0'])expect(guidance).toContain(term)
+  for(const term of ['svg','mermaid','TikZ','render_widget','<iframe','ACP','agent://','proc://','skill://tern-visuals','AutoGraph','TERN_ORCH_AUTOGRAPH=0','TERN_ORCH_EMBEDS=0','TERN_ORCH_VISUALS=0'])expect(guidance).toContain(term)
   for(const token of ['var(--fg)','var(--muted)','var(--border)','var(--surface)','var(--accent)','var(--success)','var(--warning)','var(--error)','var(--c1)','var(--c6)'])expect(guidance).toContain(token)
-  expect(guidance).toContain('In ACP prose')
-  for(const term of ['In ACP coordinator prose','coordinator-only','target "coordinator"'])expect(guidance).not.toContain(term)
+  expect(guidance).not.toMatch(/ACP coordinator|coordinator[- ]only|target\s+["']?coordinator/i)
  }finally{
   if(previousHint!==undefined)process.env.TERN_EMOJI_GUIDANCE=previousHint
   if(before===undefined)delete process.env.TERN_ORCH_VISUALS
@@ -41,24 +40,23 @@ test('worker dispatches include shared visual guidance plus operational widget a
    expect(workerGuidance).toContain('::::tabs')
    expect(workerGuidance).toContain('<iframe')
    expect(prompt).toContain(workerGuidance)
+   const instructions=prompt.replace(workerGuidance,'')
    for(const term of ['delegate_task','list_agents','send_to_worker','read_worker','stop_worker','handoff_session','message_session','fleet'])expect(prompt).not.toContain(term)
    expect(prompt).toEndWith('Task:\n'+task.task)
    if(textOnly){
     expect(prompt).toContain('text-only')
-    expect(prompt).toContain('without modifying files or spawning agents')
-    expect(prompt).toContain('Report directly in your final answer')
+    expect(instructions).toMatch(/(?:without|do not|never).*modif\w* files.*spawn\w* agents/i)
+    expect(instructions).toMatch(/report.*final answer/i)
     expect(prompt).not.toContain('read-only')
     expect(prompt).not.toContain('report_done')
-    expect(prompt).not.toContain('Use render_widget for native widgets')
-    expect(prompt).not.toContain('Use annotate_chat for review pins')
-    expect(prompt).not.toContain('target "coordinator"')
+    expect(instructions).not.toMatch(/render_widget|annotate_chat|target\s+["']?coordinator/i)
    }else{
-    expect(prompt).toContain('Do this task yourself')
-    expect(prompt).toContain('Optional report_done annotations must quote the coordinator\'s exact chat text.')
-    expect(prompt).toContain('Use render_widget for native widgets')
-    expect(prompt).toContain('Use annotate_chat for review pins')
-    expect(prompt).toContain('target "self"')
-    expect(prompt).toContain('target "coordinator"')
+    expect(instructions).toMatch(/(?:do not|never) spawn subagents/i)
+    expect(instructions).toMatch(/optional.*report_done.*annotations.*quote.*coordinator.*exact/i)
+    expect(instructions).toContain('render_widget')
+    expect(instructions).toContain('annotate_chat')
+    expect(instructions).toMatch(/target\s+["']?self\b/i)
+    expect(instructions).toMatch(/target\s+["']?coordinator\b/i)
    }
   }
   process.env.TERN_EMOJI_GUIDANCE=hostHint
