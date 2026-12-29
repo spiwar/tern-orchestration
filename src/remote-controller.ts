@@ -549,22 +549,23 @@ export class RemoteController{
   this.transfers.set(id,entry)
   this.emitTray(binding.id,binding.pane)
   let lastEmit=0
+  const check=(full:boolean)=>{
+   if(full){
+    this.recheck(binding,project,linked.signal)
+    if(this.b.remotePolicy.epoch()!==epoch)throw new Error('remote approval revoked')
+   }else this.checkTransfer(binding,epoch,linked.signal)
+  }
   try{
    return await transferRemote(peer,binding.id,clean,async(op,opArgs)=>{
     if(this.closed)throw new Error('remote controller closed')
     const abort=op.endsWith('.abort')
     if(linked.signal.aborted&&!abort)throw new Error('transfer aborted')
-    this.assertBinding(binding)
-    if(!abort){
-     this.recheck(binding,project,linked.signal)
-     if(this.b.remotePolicy.epoch()!==epoch)throw new Error('remote approval revoked')
-    }
+    const full=!abort&&(op.endsWith('.begin')||op.endsWith('.finish')||op==='file.verify')
+    if(abort)this.assertBinding(binding)
+    else check(full)
     const payload:Payload={owner:binding.id,op,args:opArgs,project:project.id,receiver_id:hello.receiver_id}
     const result=await this.wire.call(binding,host,payload)
-    if(!abort){
-     this.recheck(binding,project,linked.signal)
-     if(this.b.remotePolicy.epoch()!==epoch)throw new Error('remote approval revoked')
-    }
+    if(!abort)check(full)
     return result
    },(bytes,total)=>{
     entry.bytes=bytes
@@ -601,6 +602,14 @@ export class RemoteController{
   if(this.closed)throw new Error('remote controller closed')
   const fresh=this.b.remotePolicy.project(current)
   if(fresh.id!==project.id||fresh.root!==project.root)throw new Error('coordinator project changed')
+ }
+
+ private checkTransfer(binding:CoordinatorBinding,epoch:number,signal?:AbortSignal){
+  if(signal?.aborted)throw new Error('remote request aborted')
+  if(this.closed)throw new Error('remote controller closed')
+  const current=this.assertBinding(binding)
+  if(current.cwd!==binding.cwd)throw new Error('coordinator project changed')
+  if(this.b.remotePolicy.epoch()!==epoch)throw new Error('remote approval revoked')
  }
 
  private async revalidate(binding:CoordinatorBinding,project:Project,host:string,expected:Hello&{workspace:string},signal?:AbortSignal){
