@@ -318,6 +318,7 @@ test('remote native tools expose strict schemas, action cards, expanded output, 
  expect(hostLines[1]).not.toContain('r_hidden')
 
  const exec=mock.tools.get('remote_exec')
+ expect(exec.parameters.properties.env).toMatchObject({type:'object',optional:true,additionalProperties:{type:'string'}})
  expect(compactLine(exec.renderCall({host:'win',argv:['git','status'],cwd:'C:/repo',background:true}))).toBe('Run on win · git status · background')
  const job={job_id:'rj_'+'a'.repeat(32),host:'win',argv:['git','status'],cwd:'C:/repo',state:'done',startedAt:1000,endedAt:2500,exitCode:0,stdout:'ok\n',stderr:''}
  expect(compactLine(exec.renderResult({details:job}))).toBe('Run on win · done · exit 0 · ok')
@@ -333,6 +334,8 @@ test('remote native tools expose strict schemas, action cards, expanded output, 
  expect(hugeLines.at(-1)).toContain('use remote_job({action:"output"}) for more')
 
  const jobTool=mock.tools.get('remote_job')
+ expect(jobTool.parameters.properties.action.anyOf).toContainEqual({const:'wait'})
+ expect(compactLine(jobTool.renderCall({action:'wait',job_id:job.job_id}))).toBe('Wait for '+job.job_id)
  expect(compactLine(jobTool.renderCall({action:'list'}))).toBe('List jobs')
  expect(compactLine(jobTool.renderCall({action:'status',job_id:job.job_id}))).toBe('Status '+job.job_id)
  expect(compactLine(jobTool.renderCall({action:'output',job_id:job.job_id,stream:'stderr',offset:20}))).toBe('Output '+job.job_id+' · stderr · offset 20')
@@ -374,6 +377,8 @@ test('remote native tools expose strict schemas, action cards, expanded output, 
  env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'remote-pane',TERN_WINDOW_KEY:'remote-window',TERN_ORCH_TSP_WRAPPED:undefined})
  mock.start()
  await eventually(()=>broker.ompSubs.get('remote-pane')?.size||undefined)
+ const consumed=broker.queueWake('remote-pane','wake_coordinator','[Remote job already observed]')
+ broker.resolveWake(consumed,'delivered')
  const queued=broker.queueWake('remote-pane','wake_coordinator',wakeText)
  const {message,options}=await eventually(()=>mock.messages[0])
  expect(message.content).toBe(wakeText)
@@ -383,6 +388,55 @@ test('remote native tools expose strict schemas, action cards, expanded output, 
   const row=broker.store.db.query('SELECT status FROM wakes WHERE id=?').get(queued.id) as {status:string}|undefined
   return row?.status==='delivered'
  })
+})
+
+test('native remote execution forwards env and renders safe streamed progress before the final result',async()=>{
+ const {broker,dir}=await setup()
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'progress'})
+ const mock=mockPi(dir)
+ const exec=mock.tools.get('remote_exec')
+ const args={host:'build',argv:['git','status'],cwd:'/repo',env:{LANG:'C',LABEL:'a\nb'}}
+ const job={job_id:'rj_'+'a'.repeat(32),host:'build',state:'done',exitCode:0}
+ const requests:unknown[]=[]
+ broker.fetch=async req=>{
+  requests.push({accept:req.headers.get('accept'),args:await req.json()})
+  const frames=['connecting','awaiting_approval','executing','waiting'].map(progress=>
+   JSON.stringify({progress,host:'build\n\u001b\u202e'}))
+  return new Response([...frames,JSON.stringify({result:job})].join('\n'),{
+   headers:{'content-type':'application/x-ndjson; charset=utf-8'},
+  })
+ }
+ const updates:string[]=[]
+ const result=await exec.execute('run',args,undefined,(partial:any)=>{
+  updates.push(compactLine(exec.renderResult(partial,{isPartial:true})))
+ },mock.context)
+ expect(requests).toEqual([{accept:'application/x-ndjson',args}])
+ expect(updates).toEqual(['Connecting to build','Awaiting approval on build','Dispatching command to build','Waiting for job on build'])
+ expect(result.details).toEqual(job)
+ expect(compactLine(exec.renderResult(result))).toContain('done · exit 0')
+})
+
+test('native remote wait accepts JSON fallback, surfaces stream errors and aborts without sending cancel',async()=>{
+ const {broker,dir}=await setup()
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'wait'})
+ const mock=mockPi(dir)
+ const tool=mock.tools.get('remote_job')
+ const args={action:'wait',job_id:'rj_'+'b'.repeat(32)}
+ const job={job_id:args.job_id,host:'build',state:'unknown'}
+ const requests:unknown[]=[]
+ broker.fetch=async req=>{
+  requests.push(await req.json())
+  if(requests.length===1)return Response.json(job)
+  const body=requests.length===2?'{"error":"job missing"}\n':
+   '{"progress":"waiting","host":"build"}\n'+JSON.stringify({result:job})+'\n'
+  return new Response(body,{headers:{'content-type':'application/x-ndjson'}})
+ }
+ const controller=new AbortController()
+ const wait=()=>tool.execute('wait',args,controller.signal,()=>controller.abort(new Error('stop waiting')),mock.context)
+ expect((await wait()).details).toEqual(job)
+ await expect(wait()).rejects.toThrow('job missing')
+ await expect(wait()).rejects.toThrow('stop waiting')
+ expect(requests).toEqual([args,args,args])
 })
 
 async function workerTools(){

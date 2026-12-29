@@ -21,11 +21,11 @@ async function setup(){
 const bindingHeaders=(binding:CoordinatorBinding,generation=binding.generation)=>({
  'x-tern-pane':binding.pane,'x-tern-connection':binding.connection,'x-tern-generation':String(generation),
 })
-function post(b:Broker,path:string,payload:unknown,token?:string,headers:Record<string,string>={}){
+function post(b:Broker,path:string,payload:unknown,token?:string,headers:Record<string,string>={},signal?:AbortSignal){
  return b.fetch(new Request(b.url+path,{
   method:'POST',
   headers:{'content-type':'application/json',...(token?{authorization:`Bearer ${token}`}:{}),...headers},
-  body:JSON.stringify(payload),
+  body:JSON.stringify(payload),signal,
  }))
 }
 function readerFor(b:Broker,path:string,token:string,headers:Record<string,string>={}){
@@ -78,6 +78,81 @@ test('remote tool routes reject non-coordinator callers and require a current wr
   expect((await post(b,path,{},b.token,{'x-tern-pane':'missing','x-tern-connection':'missing','x-tern-generation':'1'})).status).toBe(409)
   expect((await post(b,path,{},workerToken,bindingHeaders(owner))).status).toBe(403)
   expect((await b.fetch(new Request(b.url+path,{headers:{authorization:'Bearer '+b.token,...bindingHeaders(owner)}}))).status).toBe(405)
+ }
+})
+
+test('remote progress is opt-in and keeps authorization failures outside the stream',async()=>{
+ const b=await setup()
+ const owner=b.attachCoordinator({pane:'p',sessionId:'s',windowKey:'win',connection:crypto.randomUUID(),provider:'codex'})
+ const path='/api/remote/remote_job',headers=bindingHeaders(owner),accept='application/x-ndjson'
+ const args={action:'wait',job_id:'j'},result={job_id:'j',status:'completed'}
+ const pending=Promise.withResolvers<void>()
+ let calls=0
+ Reflect.set(Reflect.get(b,'remoteController'),'tool',async(binding:CoordinatorBinding,name:string,input:unknown,signal:AbortSignal,progress?:(stage:string,host:string)=>void)=>{
+  calls++
+  expect(binding.id).toBe(owner.id)
+  expect(name).toBe('remote_job')
+  expect(input).toEqual(args)
+  expect(signal.aborted).toBe(false)
+  if(progress){
+   progress('waiting','peer')
+   await pending.promise
+  }
+  return result
+ })
+ const stale=await post(b,path,args,b.token,{...bindingHeaders(owner,owner.generation+1),accept})
+ expect(stale.status).toBe(409)
+ expect(stale.headers.get('content-type')).toBe('application/json')
+ expect((await post(b,path,args,b.hostToken,{...headers,accept})).status).toBe(403)
+ expect(calls).toBe(0)
+ const legacy=await post(b,path,args,b.token,headers)
+ expect(legacy.headers.get('content-type')).toBe('application/json')
+ expect(await legacy.json()).toEqual(result)
+ const response=await post(b,path,args,b.token,{...headers,accept})
+ expect(response.headers.get('content-type')).toBe(accept)
+ const stream=await events(response)
+ try{
+  expect(await stream.next()).toEqual({progress:'waiting',host:'peer'})
+  pending.resolve()
+  expect(await stream.next()).toEqual({result})
+  await expect(stream.next()).rejects.toThrow('Stream ended')
+ }finally{pending.resolve();await stream.cancel()}
+ expect(calls).toBe(2)
+})
+
+test('remote errors retain HTTP status for JSON and terminate an opted-in stream',async()=>{
+ const b=await setup()
+ const owner=b.attachCoordinator({pane:'p',sessionId:'s',windowKey:'win',connection:crypto.randomUUID(),provider:'codex'})
+ const path='/api/remote/remote_exec',headers=bindingHeaders(owner)
+ Reflect.set(Reflect.get(b,'remoteController'),'tool',async()=>{throw new Error('permission denied')})
+ const legacy=await post(b,path,{},b.token,{...headers,accept:'*/*'})
+ expect(legacy.status).toBe(403)
+ expect(await legacy.json()).toEqual({error:'permission denied'})
+ const response=await post(b,path,{},b.token,{...headers,accept:'application/x-ndjson'})
+ expect(response.status).toBe(200)
+ expect(await response.text()).toBe('{"error":"permission denied"}\n')
+})
+
+test('remote streams abort the tool on request abort or reader cancellation',async()=>{
+ const b=await setup()
+ const owner=b.attachCoordinator({pane:'p',sessionId:'s',windowKey:'win',connection:crypto.randomUUID(),provider:'codex'})
+ const headers={...bindingHeaders(owner),accept:'application/x-ndjson'}
+ for(const cancelReader of [true,false]){
+  const request=new AbortController(),aborted=Promise.withResolvers<void>()
+  Reflect.set(Reflect.get(b,'remoteController'),'tool',async(_binding:CoordinatorBinding,_name:string,_args:unknown,signal:AbortSignal,progress:(stage:string,host:string)=>void)=>{
+   signal.addEventListener('abort',()=>aborted.resolve(),{once:true})
+   progress('waiting','peer')
+   await aborted.promise
+   throw new Error('aborted')
+  })
+  const stream=await events(await post(b,'/api/remote/remote_job',{action:'wait',job_id:'j'},b.token,headers,request.signal))
+  try{
+   expect(await stream.next()).toEqual({progress:'waiting',host:'peer'})
+   if(cancelReader)await stream.cancel()
+   else request.abort()
+   await aborted.promise
+   await expect(stream.next()).rejects.toThrow('Stream ended')
+  }finally{request.abort();await stream.cancel()}
  }
 })
 

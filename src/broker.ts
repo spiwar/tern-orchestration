@@ -426,7 +426,7 @@ export class Broker implements RuntimeHooks{
   }
   const payload=await req.text()
   server?.timeout(req,0)
-  return handleMcpHttp(payload,env)
+  return handleMcpHttp(payload,env,req.headers.get('accept')??undefined)
  }
  async fetch(req:Request,server?:Bun.Server<unknown>){
   const u=new URL(req.url)
@@ -482,8 +482,13 @@ export class Broker implements RuntimeHooks{
    server?.timeout(req,0)
    const binding=this.remoteBinding(req),controller=this.remoteController
    if(!controller)throw new RequestError('remote unavailable',503)
-   try{return json(await controller.tool(binding,remoteTool[1],await body(req),req.signal))}
-   catch(error){throw this.remoteError(error)}
+   if(req.headers.get('accept')?.toLowerCase()!=='application/x-ndjson'){
+    try{return json(await controller.tool(binding,remoteTool[1],await body(req),req.signal))}
+    catch(error){throw this.remoteError(error)}
+   }
+   const args=await body(req)
+   this.requireBinding(binding)
+   return this.remoteStream(controller,binding,remoteTool[1],args,req.signal)
   }
   if(p==='/api/remote/settings'){
    if(req.method!=='POST')throw new RequestError('Method not allowed',405)
@@ -983,6 +988,37 @@ export class Broker implements RuntimeHooks{
    return json(this.monitor.event(binding,evidence))
   }
   throw new RequestError('not found',404)
+ }
+ private remoteStream(controller:RemoteController,binding:CoordinatorBinding,name:string,args:unknown,request:AbortSignal){
+  const abort=new AbortController(),encoder=new TextEncoder()
+  let closed=false
+  const disconnect=()=>abort.abort()
+  const stream=new ReadableStream<Uint8Array>({
+   start:output=>{
+    const close=()=>{
+     request.removeEventListener('abort',disconnect)
+     abort.signal.removeEventListener('abort',close)
+     if(!closed)output.close()
+     closed=true
+    }
+    const send=(frame:unknown)=>{
+     if(!closed)output.enqueue(encoder.encode(JSON.stringify(frame)+'\n'))
+    }
+    if(request.aborted)return close()
+    request.addEventListener('abort',disconnect,{once:true})
+    abort.signal.addEventListener('abort',close,{once:true})
+    const run=async()=>{
+     try{
+      const result=await controller.tool(binding,name,args,abort.signal,(progress,host)=>send({progress,host}))
+      send({result})
+     }catch(error){send({error:this.remoteError(error).message})}
+     finally{close()}
+    }
+    void run()
+   },
+   cancel(){closed=true;disconnect()},
+  })
+  return new Response(stream,{headers:{'content-type':'application/x-ndjson'}})
  }
  private remoteBinding(req:Request){
   const pane=req.headers.get('x-tern-pane'),connection=req.headers.get('x-tern-connection'),generation=req.headers.get('x-tern-generation')
@@ -2613,7 +2649,7 @@ export class Broker implements RuntimeHooks{
   this.emitWorkerTray(this.store.updateWorker(id,{dismissed:true}))
   return{ok:true}
  }
- private resolveWake(wake:WakeRecord,status:'delivered'|'cancelled'){
+ resolveWake(wake:WakeRecord,status:'delivered'|'cancelled'){
   if(wake.coordinatorId)this.store.markWakeForCoordinator(wake.coordinatorId,wake.id,status)
   else this.store.acknowledgeWake(wake.id,status,wake.pane)
   this.retractWake(wake)

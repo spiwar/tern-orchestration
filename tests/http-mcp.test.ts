@@ -10,6 +10,7 @@ import {Broker,type RuntimeFactory} from '../src/broker'
 import {runCopilotAcpBridge} from '../src/copilot-acp-bridge'
 import {runVisualBridge} from '../src/visual-bridge'
 import {mcpEntry} from '../src/cli'
+import {handleMcpHttp} from '../src/mcp-server'
 import {configureVisuals,isVisualAdapter,visualGuidance} from '../src/visual-guidance'
 
 let dir:string|undefined,broker:Broker|undefined
@@ -46,6 +47,44 @@ const data=(result:any)=>{
  if(result.isError)throw new Error(result.content?.[0]?.text??'MCP tool error')
  return JSON.parse(result.content[0].text)
 }
+
+test('HTTP remote progress needs both SSE and a token, and accepts a legacy JSON broker without retry',async()=>{
+ const requests:{stream:boolean;args:unknown}[]=[]
+ const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
+  const stream=req.headers.get('accept')==='application/x-ndjson'
+  requests.push({stream,args:await req.json()})
+  if(!stream||requests.length===2)return Response.json({status:'legacy'})
+  return new Response('{"progress":"executing","host":"win"}\n{"result":{"status":"completed"}}\n',{headers:{'content-type':'application/x-ndjson; charset=utf-8'}})
+ }})
+ try{
+  const env={mcpBroker:{url:server.url.origin,token:'test',signal:new AbortController().signal}}
+  const args={host:'win',argv:['echo','ok'],cwd:'/work',env:{MODE:'test'}}
+  const payload=JSON.stringify(rpc('tools/call',{name:'remote_exec',arguments:args,_meta:{progressToken:'run'}}))
+  const accept='application/json, text/event-stream'
+  async function events(){
+   const response=await handleMcpHttp(payload,env,accept)
+   expect(response.headers.get('content-type')).toContain('text/event-stream')
+   return (await response.text()).trim().split('\n\n').map(event=>JSON.parse(event.slice('data: '.length)))
+  }
+  const messages=await events()
+  expect(messages).toHaveLength(2)
+  expect(messages[0]).toEqual({jsonrpc:'2.0',method:'notifications/progress',params:{progressToken:'run',progress:1,message:'executing: win'}})
+  expect(messages[1].id).toBe(1)
+  expect(data(messages[1].result)).toEqual({status:'completed'})
+  const legacy=await events()
+  expect(legacy).toHaveLength(1)
+  expect(data(legacy[0].result)).toEqual({status:'legacy'})
+  for(const response of [
+   await handleMcpHttp(payload,env),
+   await handleMcpHttp(payload,env,'application/json, text/event-stream;q=0'),
+   await handleMcpHttp(JSON.stringify(call('remote_exec',args)),env,accept),
+  ]){
+   expect(response.headers.get('content-type')).toContain('application/json')
+   expect(data((await response.json()).result)).toEqual({status:'legacy'})
+  }
+  expect(requests).toEqual([true,true,false,false,false].map(stream=>({stream,args})))
+ }finally{await server.stop(true)}
+})
 
 test('broker advertises HTTP MCP in broker.json and health',async()=>{
  const b=await start()

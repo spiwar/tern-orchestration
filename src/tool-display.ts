@@ -290,7 +290,7 @@ function coordinatorHeading(tool:string,args:Props,result?:Props){
    break
   case 'remote_job':{
    const action=typeof args.action==='string'?args.action:''
-   title=action==='list'?'List jobs':action==='status'?'Job status':action==='output'?'Read job output':action==='cancel'?'Cancel job':title
+   title=action==='list'?'List jobs':action==='status'?'Job status':action==='wait'?'Wait for job':action==='output'?'Read job output':action==='cancel'?'Cancel job':title
    target=[typeof args.stream==='string'?args.stream:undefined,Number.isSafeInteger(args.offset)&&args.offset>0?'offset '+args.offset:undefined].filter(Boolean).join(' · ')
    break
   }

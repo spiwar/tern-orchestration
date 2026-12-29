@@ -78,8 +78,8 @@ export const schemas:Record<string,any>={
   client_request_id:str('Optional idempotency key for safe retries'),
  },['message']),
  list_hosts:obj({details:bool('Include enabled state, returned workspace path, and system info for remote hosts'),toolchains:{type:'array',items:{type:'string'},description:'Optional toolchain names to probe on hosts with details'}}),
- remote_exec:obj({host:str('Connected remote host name from list_hosts',{minLength:1}),argv:{type:'array',items:{type:'string'},minItems:1,description:'Command and arguments to execute without a shell'},cwd:str('Absolute working directory on the host, inside its returned workspace root, which may map to an existing checkout',{minLength:1}),timeout_ms:{type:'integer',minimum:1,description:'Optional process timeout in milliseconds'},background:{type:'boolean',default:false,description:'Return immediately with a job id instead of waiting for completion'},client_request_id:str('Idempotency key for safe retries')},['host','argv','cwd']),
- remote_job:obj({action:{type:'string',enum:['list','status','output','cancel'],description:'Operation to perform'},job_id:str('Remote job id (rj_...) for status, output, or cancel'),offset:{type:'integer',minimum:0,description:'Byte offset for the output action'},stream:{type:'string',enum:['stdout','stderr'],description:'Output stream for the output action'}},['action']),
+ remote_exec:obj({host:str('Connected remote host name from list_hosts',{minLength:1}),argv:{type:'array',items:{type:'string'},minItems:1,description:'Command and arguments to execute without a shell'},cwd:str('Absolute working directory on the host, inside its returned workspace root, which may map to an existing checkout',{minLength:1}),timeout_ms:{type:'integer',minimum:1,description:'Optional process timeout in milliseconds'},background:{type:'boolean',default:false,description:'Return immediately with a job id instead of waiting for completion'},client_request_id:str('Idempotency key for safe retries'),env:{type:'object',additionalProperties:{type:'string'},description:'Per-process string overrides shown as JSON for approval. Do not pass secrets.'}},['host','argv','cwd']),
+ remote_job:obj({action:{type:'string',enum:['list','status','wait','output','cancel'],description:'Operation to perform'},job_id:str('Remote job id (rj_...) for status, wait, output, or cancel'),offset:{type:'integer',minimum:0,description:'Byte offset for the output action'},stream:{type:'string',enum:['stdout','stderr'],description:'Output stream for the output action'}},['action']),
  remote_transfer:obj({source:remoteEndpoint,destination:remoteEndpoint,strategy:{type:'string',enum:['file','existing','revision','snapshot'],default:'file',description:'Transfer strategy'},revision:str('Commit or revision for existing and revision strategies'),untracked:{type:'array',items:{type:'string'},description:'Selected untracked files to include in a snapshot'},overwrite:{type:'boolean',default:false,description:'Explicitly allow replacing an existing destination file. Remote upload overwrites are covered by scoped permission; download overwrites are always separately confirmed.'}},['source','destination']),
 }
 const workerDescriptions:Record<string,string>={
@@ -98,8 +98,8 @@ const descriptions:Record<string,string>={
  read_handoff:'Read pages of a saved full handoff transcript by handoff_id.',
  message_session:'Send an asynchronous message or reply to another live Tern orchestrator session (listed in list_agents sessions). Delivers when the target tab is idle; replies wake this chat automatically.',
  list_hosts:'List this controller and connected Tern hosts. Remote hosts must enable remote access locally (Orchestration: Remote jobs…); details include enabled state, returned workspace root (which may map to an existing checkout), and system info, with optional toolchains to probe.',
- remote_exec:'Run a command on a connected remote host without a shell. The host must enable remote access; commands run with its user privileges and are not sandboxed. Provide argv, an absolute cwd under its returned workspace root (which may map to an existing checkout), and optionally timeout_ms, background, or client_request_id for idempotency. Waits for a foreground job to finish or become unknown.',
- remote_job:'Inspect or control remote jobs: list, status, output (paged by byte offset and stream), or cancel. Status returns bounded output previews; use output to page full stdout/stderr.',
+ remote_exec:'Run a command on a connected remote host without a shell. The host must enable remote access; commands run with its user privileges and are not sandboxed. Provide argv, an absolute cwd under its returned workspace root (which may map to an existing checkout), and optionally timeout_ms, background, or client_request_id for idempotency. Waits for a foreground job to finish or become unknown. Optional env sets per-process string overrides; do not pass secrets.',
+ remote_job:'Inspect or control remote jobs: list, status, output (paged by byte offset and stream), or cancel. Status returns bounded output previews; use output to page full stdout/stderr. Use wait with job_id instead of native wait to block until terminal or unknown; cancelling the wait leaves the job running.',
  remote_transfer:'Transfer a file or local Git revision/snapshot between the controller ("local") and one connected remote host. Remote paths must be absolute inside its returned workspace root, which may map to an existing checkout; revision and snapshot extract into a fresh remote subdirectory. Defaults to a single file transfer with digest verification. Set overwrite:true explicitly to replace an existing destination file. Remote upload replacement is covered by scoped permission; overwriting local files on download is always separately confirmed.',
 }
 export function toolsFor(role:string){
@@ -113,7 +113,27 @@ export function toolsFor(role:string){
 }
 export function defaultBrokerPath(){return process.platform==='win32'?join(process.env.LOCALAPPDATA??join(homedir(),'AppData','Local'),'Tern','plugin-data','tern-orchestration','broker.json'):join(homedir(),'.local','share','tern','plugin-data','tern-orchestration','broker.json')}
 export function brokerInfo(env:McpEnv=process.env){const p=env.TERN_ORCH_BROKER??defaultBrokerPath();if(!existsSync(p))throw new Error(`broker info not found at ${p}`);return JSON.parse(readFileSync(p,'utf8'))}
-async function api(env:McpEnv,path:string,body:any={},method='POST',signal?:AbortSignal){
+type Progress=(phase:string,host:string)=>void
+async function remoteResult(stream:ReadableStream<Uint8Array>,progress:Progress){
+ const reader=stream.getReader(),decoder=new TextDecoder()
+ let pending=''
+ try{
+  while(true){
+   const {value,done}=await reader.read()
+   const lines=(pending+decoder.decode(value,{stream:!done})).split('\n')
+   pending=done?'':lines.pop()!
+   for(const line of lines){
+    if(!line.trim())continue
+    const frame=JSON.parse(line)
+    if(typeof frame.error==='string')throw new Error(frame.error)
+    if(Object.hasOwn(frame,'result'))return frame.result
+    if(typeof frame.progress==='string'&&typeof frame.host==='string')progress(frame.progress,frame.host)
+   }
+   if(done)throw new Error('Remote stream ended without a result')
+  }
+ }finally{await reader.cancel().catch(()=>{})}
+}
+async function api(env:McpEnv,path:string,body:any={},method='POST',signal?:AbortSignal,progress?:Progress){
  const b=env.mcpBroker??(roleFor(env)==='worker'&&env.TERN_ORCH_URL&&env.TERN_ORCH_DISPATCH_TOKEN?{url:env.TERN_ORCH_URL,token:env.TERN_ORCH_DISPATCH_TOKEN}:brokerInfo(env))
  const headers:Record<string,string>={'content-type':'application/json',authorization:`Bearer ${b.token}`}
  if(roleFor(env)==='coordinator'&&env.TERN_ORCH_CONNECTION){
@@ -124,6 +144,7 @@ async function api(env:McpEnv,path:string,body:any={},method='POST',signal?:Abor
   if(env.TERN_ORCH_GENERATION!==undefined)headers['x-tern-generation']=env.TERN_ORCH_GENERATION
  }
  if(env.mcpBroker)signal=signal?AbortSignal.any([signal,env.mcpBroker.signal]):env.mcpBroker.signal
+ if(progress)headers.accept='application/x-ndjson'
  const r=await fetch(b.url+path,{method,headers,body:method==='GET'?undefined:JSON.stringify(body),signal,redirect:'error'})
  if(!r.ok){
   const raw=await r.text()
@@ -131,9 +152,10 @@ async function api(env:McpEnv,path:string,body:any={},method='POST',signal?:Abor
   try{const error=JSON.parse(raw)?.error;if(typeof error==='string')message=error}catch{}
   throw new Error(message)
  }
+ if(progress&&r.body&&r.headers.get('content-type')?.toLowerCase().startsWith('application/x-ndjson'))return remoteResult(r.body,progress)
  return r.json()
 }
-export async function callTool(name:string,args:any,env:McpEnv=process.env,signal?:AbortSignal){
+export async function callTool(name:string,args:any,env:McpEnv=process.env,signal?:AbortSignal,progress?:Progress){
  const role=roleFor(env),allowed=role==='worker'?workerTools:coordTools;if(!allowed.includes(name))throw new Error(`tool ${name} is not available in ${role} role`)
  if(role==='worker'){
   const worker_id=env.TERN_ORCH_WORKER_ID,dispatch_id=args.dispatch_id??env.mcpBroker?.activeDispatchId
@@ -196,7 +218,7 @@ export async function callTool(name:string,args:any,env:McpEnv=process.env,signa
     remoteEnv={...env,TERN_ORCH_GENERATION:String(binding.generation)}
    }
    if(signal?.aborted)throw new Error('request cancelled')
-   return await api(remoteEnv,`/api/remote/${name}`,args,'POST',signal)
+   return await api(remoteEnv,`/api/remote/${name}`,args,'POST',signal,progress)
   }catch(error){
    if(signal?.aborted)throw new Error('request cancelled')
    throw error
@@ -222,15 +244,46 @@ export function coordinatorMcpEnv(headers:Headers):McpEnv{
   COPILOT_CUSTOM_INSTRUCTIONS_DIRS:decodeURIComponent(headers.get('x-tern-copilot-instructions-dirs')??''),
  }
 }
-export async function handleMcpHttp(payload:string,env:McpEnv){
+type Notify=(message:unknown)=>void
+function progressToken(m:any){
+ if(m?.method!=='tools/call'||m.id==null||!remoteTools.includes(m.params?.name))return
+ const token=m.params._meta?.progressToken
+ if(typeof token==='string'||typeof token==='number')return token
+}
+export async function handleMcpHttp(payload:string,env:McpEnv,accept?:string){
  let input:unknown
  try{input=JSON.parse(payload)}catch{return Response.json(mcpError(-32700,'Parse error'),{status:400})}
  const messages=Array.isArray(input)?input:[input]
  if(!messages.length)return Response.json(mcpError(-32600,'Invalid Request'),{status:400})
- const replies=(await Promise.all(messages.map(message=>handleMcpMessage(message,env)))).filter(Boolean)
- return replies.length?Response.json(Array.isArray(input)?replies:replies[0]):new Response(null,{status:202})
+ async function dispatch(signal?:AbortSignal,notify?:Notify){
+  const replies=(await Promise.all(messages.map(message=>handleMcpMessage(message,env,signal,notify)))).filter(Boolean)
+  return Array.isArray(input)&&replies.length?replies:replies[0]
+ }
+ const sse=accept?.toLowerCase().split(',').some(item=>{
+  const [type,...params]=item.split(';')
+  return type.trim()==='text/event-stream'&&!params.some(p=>/^\s*q\s*=\s*0(?:\.0*)?\s*$/.test(p))
+ })
+ if(sse&&roleFor(env)==='coordinator'&&messages.some(m=>progressToken(m)!==undefined)){
+  const abort=new AbortController(),encoder=new TextEncoder()
+  const stream=new ReadableStream<Uint8Array>({
+   start(controller){
+    const send:Notify=message=>{
+     if(!abort.signal.aborted)controller.enqueue(encoder.encode('data: '+JSON.stringify(message)+'\n\n'))
+    }
+    void dispatch(abort.signal,send).then(reply=>{
+     if(abort.signal.aborted)return
+     send(reply)
+     controller.close()
+    }).catch(error=>controller.error(error))
+   },
+   cancel(){abort.abort()},
+  })
+  return new Response(stream,{headers:{'content-type':'text/event-stream','cache-control':'no-store'}})
+ }
+ const reply=await dispatch()
+ return reply?Response.json(reply):new Response(null,{status:202})
 }
-export async function handleMcpMessage(m:any,env:McpEnv=process.env,signal?:AbortSignal){
+export async function handleMcpMessage(m:any,env:McpEnv=process.env,signal?:AbortSignal,notify?:Notify){
  if(m?.method===undefined&&(m?.result!==undefined||m?.error!==undefined))return
  if(typeof m?.method!=='string'||(m.jsonrpc!==undefined&&m.jsonrpc!=='2.0'))return mcpError(-32600,'Invalid Request')
  if(m.id===undefined)return
@@ -246,7 +299,13 @@ export async function handleMcpMessage(m:any,env:McpEnv=process.env,signal?:Abor
   else if(m.method==='tools/call'){
    const {name,arguments:args}=m.params??{}
    try{
-    res=result(await callTool(name,args??{},env,signal),name==='read_worker'||name==='list_agents'||name==='read_handoff')
+    const token=progressToken(m)
+    let count=0
+    const progress:Progress|undefined=notify&&token!==undefined?(phase,host)=>{
+     if(signal?.aborted||env.mcpBroker?.signal.aborted)return
+     notify({jsonrpc:'2.0',method:'notifications/progress',params:{progressToken:token,progress:++count,message:`${phase}: ${host}`}})
+    }:undefined
+    res=result(await callTool(name,args??{},env,signal,progress),name==='read_worker'||name==='list_agents'||name==='read_handoff')
    }catch(e){
     res={content:[{type:'text',text:e instanceof Error?e.message:String(e)}],isError:true}
    }
@@ -265,7 +324,7 @@ export async function serveMcp(env:McpEnv=process.env){
   const entry:Pending|undefined=cancellable?{controller:new AbortController(),abortOnClose:established&&!ending,cancelled:false}:undefined
   if(entry)inFlight.set(id,entry)
   try{
-   const reply=await handleMcpMessage(m,env,entry?.controller.signal)
+   const reply=await handleMcpMessage(m,env,entry?.controller.signal,message=>process.stdout.write(JSON.stringify(message)+'\n'))
    if(entry?.cancelled)return
    if(reply){
     process.stdout.write(JSON.stringify(reply)+'\n')

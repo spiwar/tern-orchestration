@@ -601,7 +601,7 @@ function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded,nat
     else if(text)label(byteLabel(Buffer.byteLength(text)))
     break
    }
-   verb=action==='cancel'?'Cancel':'Status'
+   verb=action==='cancel'?'Cancel':action==='wait'?'Wait':'Status'
    const host=stringField(r.host)||stringField(args.host)||'remote'
    target=host
    const state=remoteState(r.state??args.state,settled,r)

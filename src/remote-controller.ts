@@ -1,7 +1,7 @@
 import {randomBytes} from 'node:crypto'
 import type {Broker} from './broker'
 import type {BackgroundJob} from './background-jobs'
-import {argvArg,safePath,toolchainsArg,validHost,type Decision,type Hello,type Host,type Job,type Peer,type Payload} from './remote-policy'
+import {argvArg,envArg,envDigest,safePath,toolchainsArg,validHost,type Decision,type Hello,type Host,type Job,type Peer,type Payload} from './remote-policy'
 import {transferArgs,transferRemote} from './remote-transfer'
 import type {RemoteWire} from './remote-wire'
 import type {CoordinatorBinding} from './types'
@@ -11,6 +11,7 @@ type JobRow={
  owner:string
  host:string
  argv:string
+ env_digest:string|null
  cwd:string
  timeout_ms:number|null
  background:number
@@ -32,6 +33,7 @@ type JobRow={
 
 type Project={root:string;id:string}
 type TransferEntry={id:string;owner:string;host:string;path:string;bytes:number;total:number;startedAt:number}
+type Progress=(progress:string,host:string)=>void
 type Args=Record<string,unknown>
 type HelloArgs={details?:boolean;toolchains?:string[]}
 type PollState={key:string;attempts:number;failures:number;nextAt:number}
@@ -162,6 +164,7 @@ function raceCall<T>(promise:Promise<T>,signal:AbortSignal,deadline?:number):Pro
 
 export class RemoteController{
  private readonly closeAbort=new AbortController()
+ private readonly observers=new Map<string,number>()
  private readonly inFlight=new Set<string>()
  private readonly pollState=new Map<string,PollState>()
  private readonly knownBytes=new Map<string,KnownBytes>()
@@ -177,6 +180,7 @@ export class RemoteController{
    owner TEXT NOT NULL,
    host TEXT NOT NULL,
    argv TEXT NOT NULL,
+   env_digest TEXT,
    cwd TEXT NOT NULL,
    timeout_ms INTEGER,
    background INTEGER NOT NULL DEFAULT 0,
@@ -197,20 +201,21 @@ export class RemoteController{
   );
   CREATE UNIQUE INDEX IF NOT EXISTS remote_jobs_request ON remote_jobs(owner,client_request_id) WHERE client_request_id IS NOT NULL;`)
   const columns=b.store.db.query<{name:string},[]>("PRAGMA table_info(remote_jobs)").all().map(column=>column.name)
+  if(!columns.includes('env_digest'))b.store.db.exec('ALTER TABLE remote_jobs ADD COLUMN env_digest TEXT')
   if(!columns.includes('project'))b.store.db.exec('ALTER TABLE remote_jobs ADD COLUMN project TEXT')
   if(!columns.includes('receiver_id'))b.store.db.exec('ALTER TABLE remote_jobs ADD COLUMN receiver_id TEXT')
   try{b.store.db.run("UPDATE remote_jobs SET state='unknown',updated_at=? WHERE state='running' AND (project IS NULL OR receiver_id IS NULL)",[Date.now()])}catch{}
   this.scheduleNext()
  }
 
- async tool(binding:CoordinatorBinding,name:string,args:unknown,signal?:AbortSignal):Promise<unknown>{
+ async tool(binding:CoordinatorBinding,name:string,args:unknown,signal?:AbortSignal,progress?:Progress):Promise<unknown>{
   this.assertBinding(binding)
   if(this.closed)throw new Error('remote controller closed')
   if(!isObject(args))throw new Error('invalid remote arguments')
   if(name==='list_hosts')return this.listHosts(binding,args,signal)
-  if(name==='remote_exec')return this.exec(binding,args,signal)
-  if(name==='remote_job')return this.job(binding,args,signal)
-  if(name==='remote_transfer')return this.transfer(binding,args,signal)
+  if(name==='remote_exec')return this.exec(binding,args,signal,progress)
+  if(name==='remote_job')return this.job(binding,args,signal,progress)
+  if(name==='remote_transfer')return this.transfer(binding,args,signal,progress)
   throw new Error('unknown remote tool')
  }
 
@@ -293,10 +298,12 @@ export class RemoteController{
   }finally{linked.dispose()}
  }
 
- private async exec(binding:CoordinatorBinding,args:Args,signal?:AbortSignal){
-  noExtra(args,['host','argv','cwd','timeout_ms','background','client_request_id'])
+ private async exec(binding:CoordinatorBinding,args:Args,signal?:AbortSignal,progress?:Progress){
+  noExtra(args,['host','argv','env','cwd','timeout_ms','background','client_request_id'])
   const host=validHost(args.host)
   const argv=argvArg(args.argv)
+  const env=envArg(args.env)
+  const digest=envDigest(env)
   const cwd=stringArg(args.cwd,'cwd')
   const timeout_ms=timeoutArg(args.timeout_ms)
   if(args.background!==undefined&&typeof args.background!=='boolean')throw new Error('invalid background')
@@ -308,23 +315,23 @@ export class RemoteController{
   if(client_request_id){
    const existing=this.findRequest(binding.id,client_request_id)
    if(existing){
-    this.checkRequest(existing,host,encoded,cwd,timeout_ms,background,project.id)
+    this.checkRequest(existing,host,encoded,digest,cwd,timeout_ms,background,project.id)
     return this.replay(binding,existing,signal)
    }
   }
-  const hello=await this.prepare(binding,host,project,signal)
+  const hello=await this.prepare(binding,host,project,signal,progress)
   if(!remotePathUnder(hello.workspace,cwd))throw new Error('cwd outside remote workspace')
-  await this.authorize(binding,project,host,hello,`Run on ${host}: argv=${encoded} cwd=${cwd} timeout_ms=${timeout_ms!==undefined?timeout_ms:'none'}`,'remote execution approval denied',signal)
+  await this.authorize(binding,project,host,hello,`Run on ${host}: argv=${encoded}${env?` env=${JSON.stringify(env)}`:''} cwd=${cwd} timeout_ms=${timeout_ms!==undefined?timeout_ms:'none'}`,'remote execution approval denied',signal,progress)
   const job_id=`rj_${randomBytes(16).toString('hex')}`
   const startedAt=Date.now()
   try{
-   this.b.store.db.run(`INSERT INTO remote_jobs(job_id,owner,host,argv,cwd,timeout_ms,background,state,started_at,wake_sent,client_request_id,pane,window_key,project,receiver_id,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-    [job_id,binding.id,host,encoded,cwd,timeout_ms??null,background?1:0,'running',startedAt,0,client_request_id??null,binding.pane,binding.windowKey,project.id,hello.receiver_id,startedAt])
+   this.b.store.db.run(`INSERT INTO remote_jobs(job_id,owner,host,argv,env_digest,cwd,timeout_ms,background,state,started_at,wake_sent,client_request_id,pane,window_key,project,receiver_id,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    [job_id,binding.id,host,encoded,digest,cwd,timeout_ms??null,background?1:0,'running',startedAt,0,client_request_id??null,binding.pane,binding.windowKey,project.id,hello.receiver_id,startedAt])
   }catch(error){
    if(client_request_id){
     const existing=this.findRequest(binding.id,client_request_id)
     if(existing){
-     this.checkRequest(existing,host,encoded,cwd,timeout_ms,background,project.id)
+     this.checkRequest(existing,host,encoded,digest,cwd,timeout_ms,background,project.id)
      return this.replay(binding,existing,signal)
     }
    }
@@ -338,7 +345,8 @@ export class RemoteController{
   try{
    let response:unknown
    try{
-    const payload:Payload={owner:binding.id,op:'exec',args:{job_id,argv,cwd,...(timeout_ms!==undefined?{timeout_ms}:{})},project:project.id,receiver_id:hello.receiver_id}
+    const payload:Payload={owner:binding.id,op:'exec',args:{job_id,argv,cwd,...(env?{env}:{}),...(timeout_ms!==undefined?{timeout_ms}:{})},project:project.id,receiver_id:hello.receiver_id}
+    progress?.('executing',host)
     response=await raceCall(this.wire.call(binding,host,payload),linked.signal,deadline)
    }catch(error){
     if(this.closed)return this.getJob(job_id)!
@@ -379,8 +387,8 @@ export class RemoteController{
   return this.b.store.db.query<JobRow,[string,string]>('SELECT * FROM remote_jobs WHERE owner=? AND client_request_id=?').get(owner,client_request_id)??undefined
  }
 
- private checkRequest(row:JobRow,host:string,encoded:string,cwd:string,timeout_ms:number|undefined,background:boolean,projectId:string){
-  if(row.host!==host||row.argv!==encoded||row.cwd!==cwd||(row.timeout_ms??undefined)!==timeout_ms||!!row.background!==background||(row.project!==null&&row.project!==projectId))throw new Error('client_request_id conflict')
+ private checkRequest(row:JobRow,host:string,encoded:string,digest:string|null,cwd:string,timeout_ms:number|undefined,background:boolean,projectId:string){
+  if(row.host!==host||row.argv!==encoded||row.env_digest!==digest||row.cwd!==cwd||(row.timeout_ms??undefined)!==timeout_ms||!!row.background!==background||(row.project!==null&&row.project!==projectId))throw new Error('client_request_id conflict')
  }
 
  private async replay(binding:CoordinatorBinding,row:JobRow,signal?:AbortSignal){
@@ -398,7 +406,7 @@ export class RemoteController{
     const current=this.ownerBinding(binding.id)
     if(!current||!sameBinding(current,binding))return this.getJob(row.job_id)!
     try{
-     const applied=await this.fetchStatus(current,row,linked.signal,row.timeout_ms!==null?Date.now()+row.timeout_ms+5000:undefined)
+     const applied=await this.fetchJob(current,row,linked.signal,row.timeout_ms!==null?Date.now()+row.timeout_ms+5000:undefined)
      if(!applied)return this.getJob(row.job_id)!
      if(applied.changed)this.emitTray(binding.id,current.pane)
      if(applied.job.state!=='running')return applied.job
@@ -418,14 +426,14 @@ export class RemoteController{
   }
  }
 
- private async waitForeground(binding:CoordinatorBinding,job_id:string,signal:AbortSignal,deadline?:number):Promise<Job>{
+ private async waitForeground(binding:CoordinatorBinding,job_id:string,signal:AbortSignal,deadline?:number,observing=false):Promise<Job>{
   const owner=binding.id
   let job=this.getJob(job_id)!
   let attempts=0
   while(!isTerminal(job.state)&&job.state!=='unknown'){
    if(this.closed||signal.aborted)break
    if(deadline!==undefined&&Date.now()>=deadline)break
-   const current=this.ownerBinding(owner)
+   const current=observing?this.assertBinding(binding):this.ownerBinding(owner)
    if(!current){this.markUnknown(job_id);job=this.getJob(job_id)!;break}
    if(!sameBinding(current,binding))throw new Error('stale coordinator attachment')
    let wait=adaptivePollDelay(attempts)
@@ -438,18 +446,20 @@ export class RemoteController{
    attempts++
    if(this.closed||signal.aborted)break
    if(deadline!==undefined&&Date.now()>=deadline)break
-   const active=this.ownerBinding(owner)
+   const active=observing?this.assertBinding(binding):this.ownerBinding(owner)
    if(!active){this.markUnknown(job_id);job=this.getJob(job_id)!;break}
    if(!sameBinding(active,binding))throw new Error('stale coordinator attachment')
    const row=this.row(job_id)
-   if(!row)break
+   if(!row||row.owner!==owner)break
+   if(isTerminal(row.state))return this.jobView(row)
    if(!row.project||!row.receiver_id){this.markUnknown(job_id);job=this.getJob(job_id)!;break}
    try{
-    const applied=await this.fetchStatus(active,row,signal,deadline)
+    const applied=await this.fetchJob(active,row,signal,deadline)
     if(!applied)break
     job=applied.job
     if(applied.changed)this.emitTray(owner,active.pane)
    }catch(error){
+    if(observing)throw error
     if(error instanceof Error&&/stale coordinator attachment/.test(error.message))throw error
     if(isRemoteError(error)&&!(error instanceof Error&&/unknown job/i.test(error.message)))throw error
     this.markUnknown(job_id)
@@ -458,6 +468,7 @@ export class RemoteController{
     break
    }
   }
+  if(observing&&signal.aborted)throw new Error('remote request aborted')
   if(job.state==='running'){
    this.markUnknown(job_id)
    job=this.getJob(job_id)!
@@ -466,10 +477,10 @@ export class RemoteController{
   return job
  }
 
- private async job(binding:CoordinatorBinding,args:Args,signal?:AbortSignal){
+ private async job(binding:CoordinatorBinding,args:Args,signal?:AbortSignal,progress?:Progress){
   noExtra(args,['action','job_id','offset','stream'])
   const action=args.action
-  if(action!=='list'&&action!=='status'&&action!=='output'&&action!=='cancel')throw new Error('invalid remote_job action')
+  if(action!=='list'&&action!=='status'&&action!=='wait'&&action!=='output'&&action!=='cancel')throw new Error('invalid remote_job action')
   if(action==='list'){
    const rows=this.b.store.db.query<JobRow,[string]>('SELECT * FROM remote_jobs WHERE owner=? ORDER BY started_at,rowid').all(binding.id)
    return {jobs:rows.map(row=>this.jobView(row))}
@@ -480,28 +491,6 @@ export class RemoteController{
    if(args.offset!==undefined&&(typeof args.offset!=='number'||!Number.isSafeInteger(args.offset)||args.offset<0))throw new Error('invalid offset')
   }
   const row=this.ownedRow(binding.id,job_id)
-  if(action==='status'){
-   if(isTerminal(row.state))return this.jobView(row)
-   if(!row.project||!row.receiver_id){
-    this.markUnknown(job_id)
-    return this.getJob(job_id)!
-   }
-   const linked=this.link(signal)
-   try{
-    try{
-     const applied=await this.fetchStatus(binding,row,linked.signal)
-     if(!applied)throw new Error('remote job not found')
-     if(applied.changed)this.emitTray(binding.id)
-     return applied.job
-    }catch(error){
-     if(error instanceof Error&&/stale coordinator attachment/.test(error.message))throw error
-     if(isRemoteError(error)&&!(error instanceof Error&&/unknown job/i.test(error.message)))throw error
-     this.markUnknown(job_id)
-     this.emitTray(binding.id)
-     return this.getJob(job_id)!
-    }
-   }finally{linked.dispose()}
-  }
   if(action==='output'){
    if(!row.project||!row.receiver_id)throw new Error('remote job has no pinned target')
    const stream=args.stream==='stderr'?'stderr':'stdout'
@@ -516,36 +505,70 @@ export class RemoteController{
     return {job_id,host:row.host,stream,offset:actualOffset,next_offset,has_more,text,truncated:truncated===true,dropped_bytes:dropped}
    }finally{linked.dispose()}
   }
-  if(isTerminal(row.state))return this.jobView(row)
   if(signal?.aborted)throw new Error('remote request aborted')
+  if(isTerminal(row.state))return this.consumeJob(row)
   if(!row.project||!row.receiver_id){
    this.markUnknown(job_id)
    return this.getJob(job_id)!
   }
-  const project=this.b.remotePolicy.project(this.assertBinding(binding))
-  if(project.id!==row.project)throw new Error('remote job project changed')
-  const hello=await this.prepare(binding,row.host,project,signal)
-  if(hello.receiver_id!==row.receiver_id)throw new Error('remote receiver changed')
-  await this.authorize(binding,project,row.host,hello,`Cancel job ${job_id} on ${row.host}: argv=${JSON.stringify(this.argv(row))} cwd=${row.cwd}`,'remote cancel approval denied',signal)
+  if(action==='cancel'){
+   const project=this.b.remotePolicy.project(this.assertBinding(binding))
+   if(project.id!==row.project)throw new Error('remote job project changed')
+   const hello=await this.prepare(binding,row.host,project,signal,progress)
+   if(hello.receiver_id!==row.receiver_id)throw new Error('remote receiver changed')
+   await this.authorize(binding,project,row.host,hello,`Cancel job ${job_id} on ${row.host}: argv=${JSON.stringify(this.argv(row))} cwd=${row.cwd}`,'remote cancel approval denied',signal,progress)
+  }
   const linked=this.link(signal)
+  this.observers.set(job_id,(this.observers.get(job_id)??0)+1)
   try{
-   let response:unknown
+   if(action==='wait')progress?.('waiting',row.host)
+   if(action==='cancel')progress?.('executing',row.host)
    try{
-    response=await raceCall(this.wire.call(binding,row.host,this.jobPayload(row,'cancel',{job_id})),linked.signal)
+    const applied=await this.fetchJob(binding,row,linked.signal,undefined,action==='cancel'?'cancel':'status')
+    if(!applied)throw new Error('remote job not found')
+    if(applied.changed)this.emitTray(binding.id)
+    if(action==='wait'&&applied.job.state==='running')await this.waitForeground(binding,job_id,linked.signal,undefined,true)
    }catch(error){
+    if(linked.signal.aborted)throw new Error('remote request aborted')
+    this.assertBinding(binding)
+    if(error instanceof Error&&/stale coordinator attachment/.test(error.message))throw error
     if(isRemoteError(error)&&!(error instanceof Error&&/unknown job/i.test(error.message)))throw error
     this.markUnknown(job_id)
     this.emitTray(binding.id)
-    return this.getJob(job_id)!
    }
-   const fresh=this.row(job_id)!
-   const applied=this.applyRemoteJob(fresh,response)
-   if(applied.changed)this.emitTray(binding.id)
-   return applied.job
-  }finally{linked.dispose()}
+   if(linked.signal.aborted)throw new Error('remote request aborted')
+   this.assertBinding(binding)
+   return this.consumeJob(this.ownedRow(binding.id,job_id))
+  }finally{
+   linked.dispose()
+   const remaining=this.observers.get(job_id)!-1
+   if(remaining)this.observers.set(job_id,remaining)
+   else{
+    this.observers.delete(job_id)
+    if(!this.closed){
+     const fresh=this.row(job_id)
+     if(fresh)this.wakeJob(fresh)
+     this.scheduleNext()
+    }
+   }
+  }
  }
 
- private async transfer(binding:CoordinatorBinding,args:Args,signal?:AbortSignal){
+ private consumeJob(row:JobRow){
+  const job=this.jobView(row)
+  if(row.background&&isTerminal(row.state)){
+   if(!row.wake_sent)this.b.store.db.run('UPDATE remote_jobs SET wake_sent=1 WHERE job_id=? AND owner=?',[row.job_id,row.owner])
+   else{
+    const text=this.wakeText(job)
+    for(const wake of this.b.store.pendingWakesForCoordinator(row.owner)){
+     if(wake.kind==='wake_coordinator'&&!wake.workerId&&wake.text===text)this.b.resolveWake(wake,'delivered')
+    }
+   }
+  }
+  return job
+ }
+
+ private async transfer(binding:CoordinatorBinding,args:Args,signal?:AbortSignal,progress?:Progress){
   const {clean,source,destination,strategy,revision,untracked,overwrite,remoteHost,direction,remotePath}=transferArgs(args)
   const host=validHost(remoteHost)
   if(signal?.aborted)throw new Error('remote request aborted')
@@ -553,12 +576,12 @@ export class RemoteController{
   const peer:Peer={name:host,roots:[project.root]}
   const sourceLocal=source.host==='local'
   safePath(peer,sourceLocal?source.path:destination.path,!sourceLocal)
-  const hello=await this.prepare(binding,host,project,signal)
+  const hello=await this.prepare(binding,host,project,signal,progress)
   if(!remotePathUnder(hello.workspace,remotePath))throw new Error('path outside remote workspace')
   const onceOnly=overwrite&&direction==='download'
   const detail=`Transfer on ${host}: source=${source.host}:${source.path} destination=${destination.host}:${destination.path} direction=${direction} strategy=${strategy}${revision!==undefined?` revision=${revision}`:''} untracked=${JSON.stringify(untracked??[])} overwrite=${overwrite}`
   const approvalDetail=overwrite?(direction==='download'?`Overwrite local file: ${detail}`:`Overwrite on ${host}: ${detail}`):detail
-  const epoch=await this.authorize(binding,project,host,hello,approvalDetail,overwrite?'remote overwrite approval denied':'remote transfer approval denied',signal,onceOnly)
+  const epoch=await this.authorize(binding,project,host,hello,approvalDetail,overwrite?'remote overwrite approval denied':'remote transfer approval denied',signal,progress,onceOnly)
   const linked=this.link(signal)
   const startedAt=Date.now()
   const id=`rt_${randomBytes(16).toString('hex')}`
@@ -573,6 +596,7 @@ export class RemoteController{
    }else this.checkTransfer(binding,epoch,linked.signal)
   }
   try{
+   progress?.('transferring',host)
    return await transferRemote(peer,binding.id,clean,async(op,opArgs)=>{
     if(this.closed)throw new Error('remote controller closed')
     const abort=op.endsWith('.abort')
@@ -604,7 +628,8 @@ export class RemoteController{
   return parseHello(response)
  }
 
- private async prepare(binding:CoordinatorBinding,host:string,project:Project,signal?:AbortSignal):Promise<Hello&{workspace:string}>{
+ private async prepare(binding:CoordinatorBinding,host:string,project:Project,signal?:AbortSignal,progress?:Progress):Promise<Hello&{workspace:string}>{
+  progress?.('connecting',host)
   const hello=await this.hello(binding,host,project.id,{})
   if(signal?.aborted)throw new Error('remote request aborted')
   if(!hello.enabled)throw new Error('remote receiver disabled')
@@ -638,12 +663,13 @@ export class RemoteController{
   this.recheck(binding,project,signal)
  }
 
- private async authorize(binding:CoordinatorBinding,project:Project,host:string,hello:Hello&{workspace:string},detail:string,denied:string,signal?:AbortSignal,onceOnly=false):Promise<number>{
+ private async authorize(binding:CoordinatorBinding,project:Project,host:string,hello:Hello&{workspace:string},detail:string,denied:string,signal?:AbortSignal,progress?:Progress,onceOnly=false):Promise<number>{
   const policy=this.b.remotePolicy
   const epoch=policy.epoch()
   const granted=!onceOnly&&policy.granted(binding,project.root,host,hello.receiver_id)
   let decision:Decision|undefined
   if(!granted){
+   progress?.('awaiting_approval',host)
    decision=await this.approve(binding,detail,host,project.root,onceOnly,signal)
    if(decision==='deny'||(onceOnly&&decision!=='once'))throw new Error(denied)
    if(signal?.aborted)throw new Error('remote request aborted')
@@ -679,11 +705,12 @@ export class RemoteController{
   return args
  }
 
- private async fetchStatus(binding:CoordinatorBinding,row:JobRow,signal?:AbortSignal,deadline?:number){
-  const response=await raceCall(this.wire.call(binding,row.host,this.jobPayload(row,'status',this.statusArgs(row.job_id))),signal??this.closeAbort.signal,deadline)
+ private async fetchJob(binding:CoordinatorBinding,row:JobRow,signal?:AbortSignal,deadline?:number,op:'status'|'cancel'='status'){
+  const args=op==='cancel'?{job_id:row.job_id}:this.statusArgs(row.job_id)
+  const response=await raceCall(this.wire.call(binding,row.host,this.jobPayload(row,op,args)),signal??this.closeAbort.signal,deadline)
   this.assertBinding(binding)
   const fresh=this.row(row.job_id)
-  if(!fresh)return undefined
+  if(!fresh||fresh.owner!==binding.id)return undefined
   return this.applyRemoteJob(fresh,response)
  }
 
@@ -720,7 +747,7 @@ export class RemoteController{
   const now=Date.now()
   let next=Infinity
   for(const row of rows){
-   if(this.inFlight.has(row.job_id))continue
+   if(this.inFlight.has(row.job_id)||this.observers.has(row.job_id))continue
    const binding=this.ownerBinding(row.owner)
    if(!binding)continue
    const key=this.paceKey(binding)
@@ -769,7 +796,7 @@ export class RemoteController{
     const binding=this.ownerBinding(owner)
     if(!binding){
      for(const row of list){
-      if(this.inFlight.has(row.job_id))continue
+      if(this.inFlight.has(row.job_id)||this.observers.has(row.job_id))continue
       if(row.state==='running')this.markUnknown(row.job_id)
       this.notePollFailure(row.job_id,'no-binding')
      }
@@ -778,7 +805,7 @@ export class RemoteController{
     const key=this.paceKey(binding)
     for(const row of list){
      if(this.closed)return
-     if(this.inFlight.has(row.job_id))continue
+     if(this.inFlight.has(row.job_id)||this.observers.has(row.job_id))continue
      const state=this.pollState.get(row.job_id)
      if(state&&state.key===key&&state.nextAt>now)continue
      this.inFlight.add(row.job_id)
@@ -796,7 +823,7 @@ export class RemoteController{
    if(this.closed)return
    const current=this.ownerBinding(owner)
    if(!current||this.paceKey(current)!==key)return
-   const applied=await this.fetchStatus(current,row)
+   const applied=await this.fetchJob(current,row)
    if(this.closed)return
    const after=this.ownerBinding(owner)
    if(!after||this.paceKey(after)!==key)return
@@ -826,7 +853,7 @@ export class RemoteController{
  private applyRemoteJob(row:JobRow,value:unknown):{job:Job;changed:boolean}{
   if(!isObject(value)||typeof value.state!=='string'||!validState[value.state])throw new Error('invalid remote job response')
   const next=value.state as Job['state']
-  if(isTerminal(row.state)&&!isTerminal(next))return {job:this.jobView(row),changed:false}
+  if(isTerminal(row.state))return {job:this.jobView(row),changed:false}
   const rawStdoutBytes=value.stdout_bytes,rawStderrBytes=value.stderr_bytes
   if(rawStdoutBytes!==undefined&&(typeof rawStdoutBytes!=='number'||!Number.isSafeInteger(rawStdoutBytes)||rawStdoutBytes<0))throw new Error('invalid remote job response')
   if(rawStderrBytes!==undefined&&(typeof rawStderrBytes!=='number'||!Number.isSafeInteger(rawStderrBytes)||rawStderrBytes<0))throw new Error('invalid remote job response')
@@ -850,7 +877,7 @@ export class RemoteController{
    this.knownBytes.set(row.job_id,known)
   }
   const fresh=this.row(row.job_id)!
-  if(fresh.background&&isTerminal(fresh.state)&&!fresh.wake_sent)this.wakeJob(fresh)
+  if(!this.observers.has(row.job_id))this.wakeJob(fresh)
   return {job:this.jobView(fresh),changed}
  }
 

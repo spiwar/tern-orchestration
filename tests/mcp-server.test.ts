@@ -70,10 +70,10 @@ test('coordinator exposes coordinator tools in contract order with strict remote
  const exec=schema('remote_exec')
  expect(exec).toMatchObject({
   type:'object',additionalProperties:false,required:['host','argv','cwd'],
-  properties:{host:{type:'string'},argv:{type:'array',items:{type:'string'}},cwd:{type:'string'},timeout_ms:{type:'integer',minimum:1},background:{type:'boolean'},client_request_id:{type:'string'}},
+  properties:{host:{type:'string'},argv:{type:'array',items:{type:'string'}},cwd:{type:'string'},timeout_ms:{type:'integer',minimum:1},background:{type:'boolean'},client_request_id:{type:'string'},env:{type:'object',additionalProperties:{type:'string'}}},
  })
  const job=schema('remote_job')
- expect(job).toMatchObject({type:'object',additionalProperties:false,required:['action'],properties:{action:{type:'string',enum:['list','status','output','cancel']},job_id:{type:'string'},offset:{type:'integer',minimum:0},stream:{type:'string',enum:['stdout','stderr']}}})
+ expect(job).toMatchObject({type:'object',additionalProperties:false,required:['action'],properties:{action:{type:'string',enum:['list','status','wait','output','cancel']},job_id:{type:'string'},offset:{type:'integer',minimum:0},stream:{type:'string',enum:['stdout','stderr']}}})
  const transfer=schema('remote_transfer')
  expect(transfer).toMatchObject({type:'object',additionalProperties:false,required:['source','destination']})
  for(const field of ['source','destination'])expect(transfer.properties[field]).toMatchObject({type:'object',additionalProperties:false,required:['host','path'],properties:{host:{type:'string'},path:{type:'string'}}})
@@ -381,6 +381,30 @@ test('stdio MCP cancels in-flight remote calls before dispatch and while awaitin
   }
   return {ok:true}
  })
+})
+
+test('stdio remote wait forwards numeric progress tokens before the final status',async()=>{
+ await withBroker(async(env,requests)=>{
+  const cli=fileURLToPath(new URL('../src/cli.ts',import.meta.url))
+  const child=Bun.spawn({cmd:[process.execPath,cli,'mcp'],env:cleanEnv({TERN_ORCH_BROKER:env.TERN_ORCH_BROKER}),stdin:'pipe',stdout:'pipe',stderr:'pipe',timeout:5000})
+  try{
+   const args={action:'wait',job_id:'rj_'+'a'.repeat(32)}
+   child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:'wait',method:'tools/call',params:{name:'remote_job',arguments:args,_meta:{progressToken:0}}})+'\n')
+   child.stdin.end()
+   const lines=(await new Response(child.stdout).text()).trim().split('\n').map(line=>JSON.parse(line))
+   expect(requests).toHaveLength(1)
+   expect(requests[0].headers.get('accept')).toBe('application/x-ndjson')
+   expect(requests[0].body).toEqual(args)
+   expect(lines).toHaveLength(3)
+   expect(lines[0]).toEqual({jsonrpc:'2.0',method:'notifications/progress',params:{progressToken:0,progress:1,message:'connecting: win'}})
+   expect(lines[1]).toMatchObject({method:'notifications/progress',params:{progressToken:0,progress:2,message:'waiting: win'}})
+   expect(lines[2].id).toBe('wait')
+   expect(JSON.parse(lines[2].result.content[0].text)).toEqual({status:'unknown'})
+  }finally{
+   if(child.exitCode===null)child.kill()
+   await child.exited
+  }
+ },()=>new Response('{"progress":"connecting","host":"win"}\n{"progress":"waiting","host":"win"}\n{"result":{"status":"unknown"}}\n',{headers:{'content-type':'application/x-ndjson'}}))
 })
 
 test('stdio MCP completes batched tool calls when stdin closes after complete lines',async()=>{

@@ -133,6 +133,10 @@ test('ACP list_hosts, remote_job and remote_transfer cards expose host, status a
  expect(v.text('orch.row.jobs.job.1')).toBe('beta · done')
  expect(v.text('orch.row.jobs.body')).toContain(failedId+' · beta · done · exit 0 · git status')
 
+ v.send(tool('wait','remote_job',JSON.stringify({action:'wait',job_id:jobId}),{job_id:jobId,host:'alpha',state:'done',exitCode:0,stdout:'complete'}))
+ expect(v.text('orch.row.wait.verb')).toBe('Wait')
+ expect(v.text('orch.row.wait.preview')).toBe('complete')
+
  v.send(tool('out','remote_job',JSON.stringify({action:'output',job_id:jobId,stream:'stderr',offset:0}),{
   job_id:jobId,host:'alpha',stream:'stderr',offset:0,next_offset:4096,has_more:true,text:'line one\nline two',
  }))

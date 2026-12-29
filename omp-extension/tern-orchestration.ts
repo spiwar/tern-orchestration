@@ -679,8 +679,10 @@ let beforeAgentStartRegistered=false
   return next
  }
 
- function send(broker:BrokerInfo,path:string,payload?:unknown,signal?:AbortSignal,access?:Access){
+ const ndjson='application/x-ndjson'
+ function send(broker:BrokerInfo,path:string,payload?:unknown,signal?:AbortSignal,access?:Access,stream=false){
   const headers:Record<string,string>={authorization:'Bearer '+broker.token,'content-type':'application/json'}
+  if(stream)headers.accept=ndjson
   if(access){
    headers['x-tern-pane']=pane
    headers['x-tern-connection']=connection
@@ -702,10 +704,49 @@ let beforeAgentStartRegistered=false
   return JSON.parse(raw)
  }
 
- async function api(path:string,payload?:unknown,signal?:AbortSignal,access?:Access){
+ type Update=(partial:{content:{type:'text';text:string}[];details:{progress:string;host:string}})=>void
+ const stages=new Map([
+  ['connecting','Connecting to'],['awaiting_approval','Awaiting approval on'],
+  ['executing','Dispatching command to'],['waiting','Waiting for job on'],['transferring','Transferring files with'],
+ ])
+ async function remoteResult(response:Response,update:Update,signal?:AbortSignal){
+  if(!response.body)throw new Error('Missing remote response')
+  const reader=response.body.getReader()
+  const decoder=new TextDecoder()
+  let buffer=''
+  try{
+   while(true){
+    signal?.throwIfAborted()
+    const {done,value}=await (signal?untilAborted(reader.read(),signal):reader.read())
+    signal?.throwIfAborted()
+    const lines=(buffer+decoder.decode(value,{stream:!done})).split('\n')
+    if(!done)buffer=lines.pop()??''
+    for(const line of lines){
+     signal?.throwIfAborted()
+     if(!line.trim())continue
+     const frame=JSON.parse(line)
+     if(typeof frame.error==='string')throw new Error(frame.error)
+     if(Object.hasOwn(frame,'result'))return frame.result
+     const stage=stages.get(frame.progress)
+     if(!stage)continue
+     const host=typeof frame.host==='string'&&oneLine(frame.host.replace(/\p{Cf}/gu,''),80)||'remote host'
+     update({content:[{type:'text',text:stage+' '+host}],details:{progress:frame.progress,host}})
+    }
+    if(done)throw new Error('Remote stream ended without a result')
+   }
+  }finally{
+   void reader.cancel().catch(()=>{})
+   reader.releaseLock()
+  }
+ }
+
+ async function api(path:string,payload?:unknown,signal?:AbortSignal,access?:Access,update?:Update){
   const broker=access?.broker??readBroker(brokerPath)
   if(!broker)throw new Error('Tern orchestration broker is unavailable')
-  return json(await send(broker,path,payload,signal,access))
+  const response=await send(broker,path,payload,signal,access,!!update)
+  if(update&&response.ok&&response.headers.get('content-type')?.split(';')[0].trim().toLowerCase()===ndjson)
+   return remoteResult(response,update,signal)
+  return json(response)
  }
 
  function matches(binding:Binding|undefined,sessionId:string|undefined):binding is Binding{
@@ -902,7 +943,7 @@ let beforeAgentStartRegistered=false
  function register(name:string,label:string,description:string,parameters:unknown,execute:Execute,renderers={},describe?:(args:Fields,details:Fields)=>Fields){
   pi.registerTool({
    name,label,description,parameters,loadMode:'essential',...renderers,
-   async execute(id:string,args:Record<string,any>,signal:AbortSignal|undefined,_onUpdate:unknown,ctx:Context){
+   async execute(id:string,args:Record<string,any>,signal:AbortSignal|undefined,onUpdate:Update|undefined,ctx:Context){
     if(ctx.agent?.kind==='sub')throw new Error('Tern orchestration requires the main omp session')
     const session=active
     if((ctx.sessionManager||wrappedConnection)&&!session)throw new Error('Tern orchestration session is not active')
@@ -912,7 +953,8 @@ let beforeAgentStartRegistered=false
     const access=await session?.authorize(cancellation!)
     cancellation?.throwIfAborted()
     if(ctx.sessionManager&&session?.sessionId!==sessionIdentity(ctx))throw new Error('Tern orchestration session changed')
-    const details=await execute(args,ctx,(path,payload,signal)=>api(path,payload,signal,access),cancellation)
+    const details=await execute(args,ctx,(path,payload,signal)=>api(path,payload,signal,access,
+     path.startsWith('/api/remote/')&&typeof onUpdate==='function'?onUpdate:undefined),cancellation)
     cancellation?.throwIfAborted()
     if(wrapped)await publishToolDetail(id,name,args,details,access,cancellation)
     cancellation?.throwIfAborted()
@@ -1181,6 +1223,7 @@ let beforeAgentStartRegistered=false
    Array.isArray(args.toolchains)&&args.toolchains.length?args.toolchains.join(', '):undefined),
   renderResult:(response:ToolResult,options?:{expanded?:boolean})=>{
    const d=resultFields(response)
+   if(stages.has(d?.progress))return component(response.content?.[0]?.text??'')
    if(!d||response.isError||d.ok===false||d.error){
     const text=response.content?.[0]?.text?.trim()
     const reason=preview(d?.error)||(!text?.startsWith('{')&&!text?.startsWith('[')&&preview(text))
@@ -1196,17 +1239,19 @@ let beforeAgentStartRegistered=false
  const remoteExecCall=(args:Fields={})=>toolLine('Run on '+(args.host||'host'),
   preview(Array.isArray(args.argv)?args.argv.join(' '):undefined),args.background?'background':undefined)
 
- register('remote_exec','Run remote command','Run a command on a connected remote host without a shell. The host must enable remote access; commands run with its user privileges and are not sandboxed. Provide argv, an absolute cwd under its returned workspace root (which may map to an existing checkout), and optionally timeout_ms, background, or client_request_id for idempotency. Waits for a foreground job to finish or become unknown.',object({
+ register('remote_exec','Run remote command','Run a command on a connected remote host without a shell. The host must enable remote access; commands run with its user privileges and are not sandboxed. Provide argv, an absolute cwd under its returned workspace root (which may map to an existing checkout), and optionally timeout_ms, background, or client_request_id for idempotency. Waits for a foreground job to finish or become unknown. Optional env sets per-process string overrides; do not pass secrets.',object({
   host:Type.String({description:'Connected remote host name from list_hosts',minLength:1}),
   argv:Type.Array(Type.String({description:'Command argument.'}),{minItems:1,description:'Command and arguments to execute without a shell'}),
   cwd:Type.String({description:'Absolute working directory on the host, inside its returned workspace root, which may map to an existing checkout',minLength:1}),
   timeout_ms:optional(Type.Integer({minimum:1,description:'Optional process timeout in milliseconds'})),
   background:optional(Type.Boolean({description:'Return immediately with a job id instead of waiting for completion',default:false})),
   client_request_id:optional(Type.String({description:'Idempotency key for safe retries'})),
+  env:optional(object({},{additionalProperties:Type.String(),description:'Per-process string overrides shown as JSON for approval. Do not pass secrets.'})),
  }), (args,_ctx,request,signal)=>request('/api/remote/remote_exec',args,signal),{
   renderCall:remoteExecCall,
   renderResult:(response:ToolResult,options?:{expanded?:boolean})=>{
    const d=resultFields(response)
+   if(stages.has(d?.progress))return component(response.content?.[0]?.text??'')
    if(!d||response.isError||d.ok===false||d.error){
     const text=response.content?.[0]?.text?.trim()
     const reason=preview(d?.error)||(!text?.startsWith('{')&&!text?.startsWith('[')&&preview(text))
@@ -1225,6 +1270,7 @@ let beforeAgentStartRegistered=false
   const job=args.job_id||'job'
   if(action==='output')return toolLine('Output '+job,args.stream,args.offset>0?'offset '+args.offset:undefined)
   if(action==='cancel')return toolLine('Cancel '+job)
+  if(action==='wait')return toolLine('Wait for '+job)
   return toolLine('Status '+job)
  }
 
@@ -1242,15 +1288,16 @@ let beforeAgentStartRegistered=false
   return expandedLines(summary.render()[0],lines,expanded,Math.max(28,lines.length))
  }
 
- register('remote_job','Remote job','Inspect or control remote jobs: list, status, output (paged by byte offset and stream), or cancel. Status returns bounded output previews; use output to page full stdout/stderr.',object({
-  action:choice(['list','status','output','cancel'],'Operation to perform'),
-  job_id:optional(Type.String({description:'Remote job id (rj_...) for status, output, or cancel'})),
+ register('remote_job','Remote job','Inspect or control remote jobs: list, status, output (paged by byte offset and stream), or cancel. Status returns bounded output previews; use output to page full stdout/stderr. Use wait with job_id instead of native wait to block until terminal or unknown; cancelling the wait leaves the job running.',object({
+  action:choice(['list','status','wait','output','cancel'],'Operation to perform'),
+  job_id:optional(Type.String({description:'Remote job id (rj_...) for status, wait, output, or cancel'})),
   offset:optional(Type.Integer({minimum:0,description:'Byte offset for the output action'})),
   stream:optional(choice(['stdout','stderr'],'Output stream for the output action')),
  }), (args,_ctx,request,signal)=>request('/api/remote/remote_job',args,signal),{
   renderCall:(args:Fields={})=>remoteJobAction(args),
   renderResult:(response:ToolResult,options?:{expanded?:boolean})=>{
    const d=resultFields(response)
+   if(stages.has(d?.progress))return component(response.content?.[0]?.text??'')
    if(!d||response.isError||d.ok===false||d.error){
     const text=response.content?.[0]?.text?.trim()
     const reason=preview(d?.error)||(!text?.startsWith('{')&&!text?.startsWith('[')&&preview(text))
@@ -1293,6 +1340,7 @@ let beforeAgentStartRegistered=false
    args.strategy??'file',Array.isArray(args.untracked)&&args.untracked.length?quantity(args.untracked.length,'untracked'):undefined),
   renderResult:(response:ToolResult,options?:{expanded?:boolean})=>{
    const d=resultFields(response)
+   if(stages.has(d?.progress))return component(response.content?.[0]?.text??'')
    if(!d||response.isError||d.ok===false||d.error){
     const text=response.content?.[0]?.text?.trim()
     const reason=preview(d?.error)||(!text?.startsWith('{')&&!text?.startsWith('[')&&preview(text))
