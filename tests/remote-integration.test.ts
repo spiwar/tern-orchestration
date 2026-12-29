@@ -249,7 +249,7 @@ test('approval once and session grants expire on reattach',async()=>{
  expect(p.errors).toEqual([])
 })
 
-test('project grants are shared across harnesses within project, host and receiver and never cover overwrites',async()=>{
+test('project grants cover remote overwrites while explicit local overwrites stay once only',async()=>{
  const argv=[process.execPath,'-e',"console.log('project')"]
  const p=await pair({hosts:['b','c']})
  const otherRoot=realpathSync.native(mkdtempSync(join(p.dirA,'other-')))
@@ -294,20 +294,30 @@ test('project grants are shared across harnesses within project, host and receiv
  const existing=join(p.rootB,'existing.txt')
  writeFileSync(existing,'old')
  const overwriteArgs={source:{host:'local',path:source},destination:{host:'b',path:existing},overwrite:true}
- const beforeOverwrite=p.details.length
- const overwrite=await p.tool('remote_transfer',overwriteArgs)
- expect([400,403]).toContain(overwrite.status)
- expect(p.details).toHaveLength(beforeOverwrite+1)
- expect(p.details.at(-1)).toMatchObject({host:'b',projectRoot:p.rootA,onceOnly:true})
- expect(readFileSync(existing,'utf8')).toBe('old')
- p.approvals.push('once')
- const overwritten=await p.tool('remote_transfer',overwriteArgs)
- expect(overwritten.status).toBe(200)
+ const remoteOverwrite=await p.tool('remote_transfer',overwriteArgs)
+ expect(remoteOverwrite.status).toBe(200)
+ expect(p.details).toHaveLength(6)
  expect(readFileSync(existing,'utf8')).toBe('new')
+ const localDestination=join(p.rootA,'local-existing.txt')
+ writeFileSync(localDestination,'local-old')
+ const remoteSource=join(p.rootB,'download-source.txt')
+ writeFileSync(remoteSource,'remote-new')
+ const downloadArgs={source:{host:'b',path:remoteSource},destination:{host:'local',path:localDestination},overwrite:true}
+ const beforeDownload=p.details.length
+ const downloadOverwrite=await p.tool('remote_transfer',downloadArgs)
+ expect([400,403]).toContain(downloadOverwrite.status)
+ expect(p.details).toHaveLength(beforeDownload+1)
+ expect(p.details.at(-1)).toMatchObject({host:'b',projectRoot:p.rootA,onceOnly:true})
+ expect(readFileSync(localDestination,'utf8')).toBe('local-old')
+ p.approvals.push('once')
+ const downloaded=await p.tool('remote_transfer',downloadArgs)
+ expect(downloaded.status).toBe(200)
+ expect(readFileSync(localDestination,'utf8')).toBe('remote-new')
  const beforeSecond=p.details.length
- const secondOverwrite=await p.tool('remote_transfer',overwriteArgs)
- expect([400,403]).toContain(secondOverwrite.status)
+ const secondDownload=await p.tool('remote_transfer',downloadArgs)
+ expect([400,403]).toContain(secondDownload.status)
  expect(p.details).toHaveLength(beforeSecond+1)
+ expect(p.details.at(-1)).toMatchObject({onceOnly:true})
  expect(p.errors).toEqual([])
 })
 

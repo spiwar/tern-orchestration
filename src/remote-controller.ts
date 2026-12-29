@@ -539,8 +539,9 @@ export class RemoteController{
   safePath(peer,sourceLocal?source.path:destination.path,!sourceLocal)
   const hello=await this.prepare(binding,host,project,signal)
   if(!remotePathUnder(hello.workspace,remotePath))throw new Error('path outside remote workspace')
+  const onceOnly=overwrite&&direction==='download'
   const detail=`Transfer on ${host}: source=${source.host}:${source.path} destination=${destination.host}:${destination.path} direction=${direction} strategy=${strategy}${revision!==undefined?` revision=${revision}`:''} untracked=${JSON.stringify(untracked??[])} overwrite=${overwrite}`
-  const epoch=await this.authorize(binding,project,host,hello,overwrite?`Overwrite on ${host}: ${detail}`:detail,overwrite?'remote overwrite approval denied':'remote transfer approval denied',signal,overwrite)
+  const epoch=await this.authorize(binding,project,host,hello,overwrite?`Overwrite on ${host}: ${detail}`:detail,overwrite?'remote overwrite approval denied':'remote transfer approval denied',signal,onceOnly)
   const linked=this.link(signal)
   const startedAt=Date.now()
   const id=`rt_${randomBytes(16).toString('hex')}`
