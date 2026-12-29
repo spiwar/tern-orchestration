@@ -491,6 +491,10 @@ function wireTree(strict=false){
     const props=nodes.get(id)!.props
     props.text=parent==='append'?(props.text??'')+before:before
    }
+   if(op==='splice'&&nodes.has(id)){
+    const props=nodes.get(id)!.props,text=String(props.text??'')
+    props.text=text.slice(0,parent)+node+text.slice(parent+before)
+   }
   }
  }
  const doneRows=()=>[...nodes.values()].filter(n=>n.props.role==='omp.tray.done.item').map(n=>n.props.ref)
@@ -10084,15 +10088,59 @@ test('replayed ACP transcripts decorate settled tables once and keep inline page
 }))
 
 const wakeComposerEditor='dock.composer.editor.line.input'
-const wakeComposerMount=['add','dock.composer','dock',null,{id:'dock.composer',k:'col',c:[
+const mountComposerInput=(text='')=>['add','dock.composer','dock',null,{id:'dock.composer',k:'col',c:[
  {id:'dock.composer.editor',k:'col',p:{role:'omp.editor',composerPart:'composer'},c:[
   {id:'dock.composer.editor.chips',k:'row',p:{role:'omp.composer.chips',composerPart:'attachments',hidden:true}},
   {id:'dock.composer.editor.line',k:'row',p:{role:'omp.composer.line',composerPart:'fold-row'},c:[
-   {id:wakeComposerEditor,k:'editor',p:{sendable:true,readonly:false,text:''}},
+   {id:wakeComposerEditor,k:'editor',p:{sendable:true,readonly:false,text}},
   ]},
   {id:'dock.composer.editor.bar',k:'row',p:{role:'omp.composer.bar',composerPart:'bar'}},
  ]},
 ]}]
+
+const wakeComposerMount=mountComposerInput()
+
+test('ACP keywords decorate only the composer and preserve native ranges, selection, ghost and send bytes',()=>{
+ const {p}=setup([]),ui=wireTree(),id=wakeComposerEditor
+ const text='ref megacook orchestrate swarm zerg',base={from:0,to:3,s:'muted'}
+ const draft={text,cursor:12,anchor:4,ghost:' next',decor:[base]}
+ ui.apply(acpOps(p,1,[wakeComposerMount,['add','search','main',null,{id:'search',k:'editor',p:draft}],['set',id,draft]]))
+ expect(ui.props('search')).toEqual(draft)
+ const highlights=[
+  {from:4,to:12,s:'warning',fx:'shimmer'},{from:13,to:24,s:'accent',fx:'shimmer'},
+  {from:25,to:30,s:'success',fx:'shimmer'},{from:31,to:35,s:'error',fx:'shimmer'},
+ ]
+ expect(ui.props(id)).toMatchObject({...draft,sendable:true,decor:[base,...highlights]})
+ const native={from:25,to:30,s:'info'}
+ ui.apply(acpOps(p,2,[['set',id,{decor:[base,native]}]]))
+ const decor=ui.props(id)!.decor as {from:number}[]
+ expect([...decor].sort((a,b)=>a.from-b.from)).toEqual([base,highlights[0],highlights[1],native,highlights[3]])
+ const send=oscEvent({sf:'acp',ev:'send',id,text})
+ expect(Buffer.from(p.input(send))).toEqual(send)
+})
+
+test('ACP composer highlights follow append, splice, deletion and remount without stale ranges',()=>{
+ const {p}=setup([]),ui=wireTree(),id=wakeComposerEditor
+ ui.apply(acpOps(p,1,[mountComposerInput('sw')]))
+ ui.apply(acpOps(p,2,[['text',id,'append','arm']]))
+ expect(ui.props(id)).toMatchObject({text:'swarm',decor:[{from:0,to:5,s:'success',fx:'shimmer'}]})
+ ui.apply(acpOps(p,3,[['splice',id,0,5,'zerg']]))
+ expect(ui.props(id)).toMatchObject({text:'zerg',decor:[{from:0,to:4,s:'error',fx:'shimmer'}]})
+ ui.apply(acpOps(p,4,[['splice',id,3,1,'']]))
+ expect(ui.text(id)).toBe('zer')
+ expect(ui.props(id)!.decor??[]).toEqual([])
+ ui.apply(acpOps(p,5,[['set',id,{text:'swarm',decor:[{from:0,to:5,s:'muted'}]}]]))
+ ui.apply(acpOps(p,6,[['del','dock.composer'],mountComposerInput('swarm')]))
+ expect(ui.props(id)).toMatchObject({text:'swarm',decor:[{from:0,to:5,s:'success',fx:'shimmer'}]})
+})
+
+test('native omp composer keywords keep only native decorations',()=>{
+ const {p}=setup([]),ui=wireTree()
+ ompOpen(p)
+ const draft={text:'orchestrate megacook swarm zerg',decor:[{from:0,to:11,s:'accent',fx:'shimmer'}]}
+ ui.apply(ompOps(p,1,[...ompMount,['set',ompInput,draft]]))
+ expect(ui.props(ompInput)).toMatchObject(draft)
+})
 
 test('managed ACP wakes send through the real composer and acknowledge only a live new prompt',async()=>{
  const writes:string[]=[],calls:{path:string;body:unknown}[]=[]

@@ -54,6 +54,8 @@ export type {ToolDetailQuery} from './tool-display'
 import {parsePeerMessageWake,type ParsedPeerMessage} from './peer-messaging'
 import {createModelDecorationState,decorateModelPickerOps,formatModelLabel,modelProviderIcon,resetModelDecorationState} from './model-icons'
 import {decorateWelcomeLockups} from './welcome-logo'
+import {composerKeywords} from './composer-keywords'
+import {composerEffectsCss} from './composer-effects'
 export {normalizeToolHead} from './tool-display'
 
 const ST='\x1b\\'
@@ -1211,7 +1213,8 @@ function isRenderWidgetProps(p:Record<string,unknown>){
 type WakePrompt={texts:Map<string,string>;receipts:ViewNode[];hidden:boolean;expanded?:Set<string>;ompReceipt?:boolean}
 type TrackedNode={value?:unknown;rawInput?:unknown;command?:string;blob?:string;path?:string;alt?:string;href?:string;spans?:unknown;key?:string;collapsible?:boolean;collapsed?:boolean;id:string;parentId:string;k:string;role?:string;chatPart?:string;title?:string;intent?:string;target?:string;targetKind?:string;name?:string;status?:string;task?:string;stats?:{tools?:number;age?:number;took?:number};replayedRead?:boolean;tone?:string;text:string;children:string[];acpPromptText?:string}
 const providerPrefix='orch.acp.'
-type DockProps={busy?:boolean;role?:string|null;composerPart?:string|null;actions?:{click?:string};item?:string;createdAt?:number;age?:number;stopped?:number;kind?:string;blob?:string;hidden?:boolean|null;quiet?:boolean|null;main?:boolean|null;peek?:string|null;focus?:number|null;hub?:boolean|null;text?:string|null;label?:string|null;spans?:unknown;status?:string|null;waiting?:boolean|null;ref?:string;readonly?:boolean;disabled?:boolean;sendable?:boolean;batch?:boolean;count?:number;aria?:string}
+type DockDecor=readonly {from:number;to:number}[]
+type DockProps={busy?:boolean;role?:string|null;composerPart?:string|null;actions?:{click?:string};item?:string;createdAt?:number;age?:number;stopped?:number;kind?:string;blob?:string;hidden?:boolean|null;quiet?:boolean|null;main?:boolean|null;peek?:string|null;focus?:number|null;hub?:boolean|null;text?:string|null;decor?:DockDecor|null;label?:string|null;spans?:unknown;status?:string|null;waiting?:boolean|null;ref?:string;readonly?:boolean;disabled?:boolean;sendable?:boolean;batch?:boolean;count?:number;aria?:string}
 function agentPlainText(props:DockProps){
  if(Array.isArray(props.spans))return props.spans.map(span=>typeof span==='string'?span:typeof span?.t==='string'?span.t:'').join('')
  return typeof props.text==='string'?props.text:''
@@ -1882,6 +1885,7 @@ export class TspProxy{
  private composerLineId:string|undefined
  private composerBarId:string|undefined
  private composerInputId:string|undefined
+ private composerDecor?:{id:string;node:DockNode;text:string;extra:DockDecor}
  private nativeHudActivityId:string|undefined
  private nativeHudJobsId:string|undefined
  private nativeHudTodoId:string|undefined
@@ -2158,7 +2162,7 @@ export class TspProxy{
   }
   if(this.composerSeen&&!this.avatarStylesInstalled){
    this.avatarStylesInstalled=true
-   const css=this.surfaceKind==='acp'?`${avatarCss}\n${handoffCss}\n${acpWelcomeCss}`:`${avatarCss}\n${handoffCss}`
+   const css=this.surfaceKind==='acp'?`${avatarCss}\n${handoffCss}\n${acpWelcomeCss}\n${composerEffectsCss}`:`${avatarCss}\n${handoffCss}`
    this.writeInjected(tspOutput('s',{sf:this.surfaceId,name:'orch-avatars',css},'orch-avatars',this.apcLimit))
   }
   this.flushWorkerChat()
@@ -3041,6 +3045,7 @@ export class TspProxy{
   this.fleet.forgetDock()
   this.dockNodes.clear();this.dockChildOrder=[];this.composerChipOrder=[];this.composerControls.clear()
   this.composerId=undefined;this.composerLineId=undefined;this.composerBarId=undefined;this.composerInputId=undefined
+  this.composerDecor=undefined
   this.nativeHudActivityId=undefined;this.nativeHudJobsId=undefined;this.nativeHudTodoId=undefined;this.nativeTrayId=undefined;this.nativePeekId=undefined;this.suppressedNativePeekId=undefined
   this.nativeWorkingId=undefined;this.nativeWorkingLabelId=undefined;this.setWorkingBase();this.workingInjected=false;this.workingProgressApplied=undefined
   this.hudTodoNodes=[];this.hudTodoParent=undefined
@@ -3090,6 +3095,25 @@ export class TspProxy{
   if(id===this.nativeWorkingId){this.nativeWorkingId=undefined;this.workingInjected=false;this.workingApplied=undefined}
   if(id===this.nativeWorkingLabelId){this.nativeWorkingLabelId=undefined;this.setWorkingBase()}
   for(const [child,node] of this.dockNodes)if(node.parent===id)this.forgetDockTree(child)
+ }
+ private syncComposerDecor(id:string|undefined,ops:any[]){
+  const node=id?this.dockNodes.get(id):undefined
+  const previous=this.composerDecor
+  if(previous&&previous.node!==node){
+   if(previous.extra.length&&this.dockNodes.get(previous.id)===previous.node)ops.push(['set',previous.id,{decor:previous.node.props.decor??[]}])
+   this.composerDecor=undefined
+  }
+  if(!id||node?.k!=='editor')return
+  const text=node.props.text??''
+  if(this.composerDecor?.text===text)return
+  const base=node.props.decor??[]
+  const extra=composerKeywords(text,base)
+  const applied=this.composerDecor?.extra
+  if(applied?!isDeepStrictEqual(applied,extra):extra.length){
+   const decor=!extra.length?base:base.length?[...base,...extra]:extra
+   ops.push(['set',id,{decor}])
+  }
+  this.composerDecor={id,node,text,extra}
  }
  private discoverDock(hide:Set<string>,ops:any[]){
   const nodes=[...this.dockNodes]
@@ -3152,7 +3176,9 @@ export class TspProxy{
   this.composerLineId=control('omp.composer.line','dock.composer.line')
   this.composerBarId=control('omp.composer.bar','dock.composer.bar')
   const editor=(root:string|undefined)=>nodes.find(([id,node])=>node.k==='editor'&&inside(id,root))?.[0]
-  this.composerInputId=editor(this.composerLineId)??editor(composer)??(this.surfaceKind==='acp'?'dock.composer.line.input':undefined)
+  const input=editor(this.composerLineId)??editor(composer)
+  this.composerInputId=input??(this.surfaceKind==='acp'?'dock.composer.line.input':undefined)
+  if(this.surfaceKind==='acp')this.syncComposerDecor(input??composer,ops)
   const controls=new Map<string,boolean>()
   for(const [id,node] of nodes){
    if(composer&&(node.parent===composer||id===this.composerLineId||id===this.composerBarId)){
@@ -3474,7 +3500,10 @@ export class TspProxy{
      this.orderDockChild(id,parent,value)
      if(parent==='dock'){dockNode.parent=parent;this.dirty=true}
      else if(this.dockNodes.has(parent))dockNode.parent=parent
-     else this.forgetDockTree(id)
+     else{
+      if(this.composerDecor&&(this.composerDecor.id===id||this.dockInside(this.composerDecor.id,id)))this.syncComposerDecor(undefined,ops)
+      this.forgetDockTree(id)
+     }
     }
     const candidate=this.toolCandidates.get(id)
     if(this.nodeParent.has(id)){
@@ -3535,6 +3564,7 @@ export class TspProxy{
       if(id===this.nativeWorkingLabelId)this.setWorkingBase(parent)
      }
      if(dockNode.parent===this.nativeTrayId&&['role','status','waiting','ref','count','item','createdAt'].some(key=>key in parent&&parent[key]!==dockNode.props[key as keyof DockProps]))this.nativeTrayOrderDirty=true
+     if(this.composerDecor?.node===dockNode&&'decor'in parent)this.composerDecor=undefined
      Object.assign(dockNode.props,parent)
      if(!replay&&('role'in parent||'busy'in parent))this.observeComposerActivity(id,parent,dockNode.props.role)
      this.reserveDockIdentity(dockNode.props)
