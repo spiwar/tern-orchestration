@@ -37,6 +37,23 @@ function setup(store=new Store()){
 
 type Block=ReturnType<typeof workerChatBlocks>[number]
 function flatten(nodes:Block[]):Block[]{return nodes.flatMap(n=>[n,...flatten(n.c??[])])}
+function expectReadGallery(tool:Block,entries:number[]){
+ const [gallery,...below]=tool.c!
+ expect(gallery).toMatchObject({k:'row',p:{role:'omp.reads.images',wrap:true}})
+ const images=gallery.c!
+ expect(images).toHaveLength(entries.length)
+ expect(flatten(below).filter(n=>n.k==='image')).toHaveLength(0)
+ for(const [i,image] of images.entries()){
+  const base=tool.id+'.readImage.'+entries[i]
+  expect(image).toMatchObject({id:base+'.pic',k:'image',p:{actions:{click:'zoom'}}})
+  const path=image.p?.path
+  expect(path).toBeTruthy()
+  expect(below[i]).toMatchObject({id:base+'.path',k:'text',p:{text:path,actions:{click:'orch.read.open='+image.id}}})
+  expect(below[i].p?.hidden).not.toBe(true)
+  expect(flatten(below).filter(n=>n.p?.text===path||n.p?.head===path)).toHaveLength(1)
+ }
+ return images
+}
 function readActions(nodes:Block[]):string[]{
  const actions:string[]=[]
  for(const node of flatten(nodes)){
@@ -485,11 +502,8 @@ test('single view_image previews lazily through WorkerReadPreviews with the work
   expect(previews.handle(show)).toBe(true)
   await settle()
   const shown=render()
-  const gallery=shown.find(n=>n.k==='tool')!.c?.[0]
-  expect(gallery).toMatchObject({k:'row',p:{role:'omp.reads.images',wrap:true}})
-  const image=flatten(shown).find(n=>n.k==='image')!
+  const [image]=expectReadGallery(shown.find(n=>n.k==='tool')!,[0])
   expect(image.p).toMatchObject({role:'omp.reads.image',blob:'blob-preview',w:320,h:240,alt:'preview.png',title:join(dir,'shots','preview.png'),path:join(dir,'shots','preview.png')})
-  expect(image.p?.actions?.click).toBe(`orch.read.open=${image.id}`)
   expect(loads).toEqual([join(dir,'shots','preview.png')])
   expect(published).toEqual([{id:'blob-preview',cached:true}])
 
@@ -548,13 +562,13 @@ test('mixed read groups preview images while preserving non-image fallback secti
   expect(previews.handle(show)).toBe(true)
   await settle()
   const group=render().find(n=>n.p?.role==='omp.tool.read')!
-  expect(group.c?.[0]).toMatchObject({k:'row',p:{role:'omp.reads.images',wrap:true}})
-  expect(group.c?.slice(1)).toEqual([original[0],original[2]])
+  const [image]=expectReadGallery(group,[1])
   const sections=group.c?.filter(n=>n.k==='section'&&n.p?.role==='omp.tool.file')??[]
   expect(sections.map(n=>n.p?.head)).toEqual(['notes.txt','b.ts'])
   expect(sections[0].c?.[0]).toMatchObject({k:'code',p:{text:'value 1',path:'notes.txt',start:1,numbers:true}})
   expect(sections[1].c?.[0]).toMatchObject({k:'code',p:{text:'value 3',path:'b.ts',start:1,numbers:true}})
-  const image=flatten(group.c??[]).find(n=>n.k==='image')!
+  expect(sections).toEqual([original[0],original[2]])
+  expect(group.c).toContainEqual(original[1].c![0])
   expect(image.p).toMatchObject({role:'omp.reads.image',blob:'blob-mixed',title:join(dir,'shots','preview.png'),path:join(dir,'shots','preview.png')})
  }finally{
   rmSync(dir,{recursive:true,force:true})
@@ -611,7 +625,7 @@ test('mixed tall, wide and oversized reads preview originals without transcoding
   await settle()
   const shown=render()
   const group=shown.find(n=>n.p?.role==='omp.tool.read')!
-  const images=flatten(group.c??[]).filter(n=>n.k==='image')
+  const images=expectReadGallery(group,[1,2,3])
   expect(images.map(n=>[n.p?.alt,n.p?.w,n.p?.h])).toEqual([
    ['tall.png',1440,8000],
    ['wide.png',5000,1000],
@@ -706,8 +720,8 @@ test.each(['acp','omp'] as const)('%s auto-loads single and grouped thumbnail re
   const singleNode=singleReady.find(n=>n.k==='tool')!
   expect(singleNode.p).toMatchObject({status:'done',took:5,collapsed:true})
   expect(singleNode.p?.preview).toBeUndefined()
-  expect(singleNode.c?.[0]).toMatchObject({k:'row',p:{role:'omp.reads.images',wrap:true}})
-  const singleImage=flatten(singleReady).find(n=>n.k==='image')!
+  const [singleImage]=expectReadGallery(singleNode,[0])
+  expect(singleImage.p?.hovercard.c[0].p.blob).toBe(single.id)
   expect(singleImage.p).toMatchObject({role:'omp.reads.image',blob:single.id,w:1600,h:900,alt:'single.png (preview only)',title:single.path,path:single.path})
   expect(singleImage.c?.[0].p?.text).toBe('single.png · 1600×900 · preview only')
   expect(flatten(singleReady).filter(n=>n.k==='image')).toHaveLength(1)
@@ -728,12 +742,12 @@ test.each(['acp','omp'] as const)('%s auto-loads single and grouped thumbnail re
   const group=groupedReady.find(n=>n.p?.role==='omp.tool.read')!
   expect(group.p).toMatchObject({status:'done',collapsed:true})
   expect(group.p?.preview).toBeUndefined()
-  expect(group.c?.[0]).toMatchObject({k:'row',p:{role:'omp.reads.images',wrap:true}})
-  const groupImage=flatten(group.c??[]).find(n=>n.k==='image')!
+  const [groupImage]=expectReadGallery(group,[1])
+  expect(groupImage.p?.hovercard.c[0].p.blob).toBe(grouped.id)
   expect(groupImage.p).toMatchObject({role:'omp.reads.image',blob:grouped.id,w:640,h:480,alt:'grouped.png (preview only)',title:grouped.path,path:grouped.path})
   expect(groupImage.c?.[0].p?.text).toBe('grouped.png · 640×480 · preview only')
   const sections=group.c?.filter(n=>n.k==='section'&&n.p?.role==='omp.tool.file')??[]
-  expect(sections.map(n=>n.p?.head)).toEqual(['notes.txt','shots/grouped.png','b.ts'])
+  expect(sections.map(n=>n.p?.head)).toEqual(['notes.txt','b.ts'])
   expect(flatten(group.c??[]).filter(n=>n.k==='image')).toHaveLength(1)
   const texts=flatten(group.c??[]).map(n=>n.p?.text).filter((value):value is string=>typeof value==='string').join('\n')
   expect(texts).toContain('notes body')
@@ -871,7 +885,8 @@ test.each(['acp','omp'] as const)('%s keeps thumbnail-free reads on the lazy Sho
   expect(previews.handle(show)).toBe(true)
   await flush()
   const shown=render()
-  const image=flatten(shown).find(n=>n.k==='image')!
+  const [image]=expectReadGallery(shown.find(n=>n.k==='tool')!,[0])
+  expect(flatten(shown).some(n=>n.p?.text==='legacy text')).toBe(true)
   expect(image.p).toMatchObject({role:'omp.reads.image',blob:'blob-legacy',w:320,h:240,title:join(dir,'shots','legacy.png'),path:join(dir,'shots','legacy.png')})
   expect(loads).toEqual([join(dir,'shots','legacy.png')])
   expect(thumbCalls).toBe(0)

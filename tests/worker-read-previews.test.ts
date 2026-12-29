@@ -15,6 +15,19 @@ type Picture=
  |{kind:'blob';id:string;mime:string;bytes:Uint8Array;width:number;height:number;name:string;path:string;cachedInBlobDir:boolean}
  |{kind:'svg';id:string;mime:string;bytes:Uint8Array;name:string;path:string;cachedInBlobDir:boolean}
 
+function pathActions(body:Node[]){
+ const images=body[0].c!
+ return images.map((image,index)=>{
+  expect(image).toMatchObject({k:'image',p:{actions:{click:'zoom'}}})
+  const path=body[index+1]
+  expect(path).toMatchObject({
+   id:image.id.replace(/\.pic$/,'.path'),k:'text',
+   p:{text:image.p!.path,actions:{click:'orch.read.open='+image.id}},
+  })
+  return path.p!.actions.click
+ })
+}
+
 function tool(overrides:Partial<ToolEvent>={}):ToolEvent{
  return {workerId:'w',dispatchId:'d',label:'Read',state:'ok',t0:1,t1:2,...overrides}
 }
@@ -148,15 +161,16 @@ describe('WorkerReadPreviews',()=>{
   expect(calls.publishes[0].image.bytes).toEqual(loaded.bytes)
   previews.begin('w')
   const shown=previews.render(key,[{tool:read,fallback}],cwd)!
-  expect(shown).toHaveLength(1)
+  expect(shown).toHaveLength(2)
   const row=shown[0],image=row.c![0]
   expect(row).toMatchObject({id:key+'.readImages',k:'row',p:{role:'omp.reads.images'}})
   expect(image.id).toBe(key+'.readImage.0.pic')
   expect(image.p).toMatchObject({role:'omp.reads.image',blob:loaded.id,w:16,h:9,alt:'shot.png',path,title:path})
   expect(image.p?.hovercard?.p?.role).toBe('omp.reads.peek')
   expect(image.c?.[0].p?.text).toBe('shot.png · 16×9')
-  expect(image.p?.actions?.click).toBe('orch.read.open='+image.id)
-  expect(previews.handle(image.p!.actions.click)).toBe(true)
+  expect(previews.handle(image.p!.actions.click)).toBe(false)
+  expect(calls.opens).toEqual([])
+  expect(previews.handle(pathActions(shown)[0])).toBe(true)
   expect(calls.opens).toEqual([path])
   expect(previews.handle('orch.read.open='+path)).toBe(false)
   expect(previews.handle('orch.read.open='+image.id+'=x')).toBe(false)
@@ -196,7 +210,8 @@ describe('WorkerReadPreviews',()=>{
   expect(body[0].p?.role).toBe('omp.reads.images')
   expect(body[0].c?.map(node=>node.p?.path)).toEqual([shot,icon])
   expect(body[0].c?.map(node=>node.c?.[0].p?.text)).toEqual(['shot.png · 16×9','icon.svg'])
-  expect(body.slice(1).map(node=>node.id)).toEqual(['notes','missing','bad','clip','remote','unc'])
+  expect(pathActions(body)).toHaveLength(2)
+  expect(body.slice(3).map(node=>node.id)).toEqual(['notes','shot','missing','icon','bad','clip','remote','unc'])
  })
 
  test('loads lazily and sequentially, deduplicating paths per worker across groups',async()=>{
@@ -228,7 +243,7 @@ describe('WorkerReadPreviews',()=>{
    {tool:read('a.png'),fallback:[{id:'dup-a',k:'text'}]},
    {tool:read('a.png'),fallback:[{id:'dup-b',k:'text'}]},
   ],cwd)!
-  expect(groupC).toHaveLength(1)
+  expect(groupC).toHaveLength(2)
   expect(groupC[0].c?.map(node=>node.p?.path)).toEqual([a])
   expect(calls.loads).toEqual([a,b])
   second.resolve(png(b))
@@ -321,7 +336,7 @@ describe('WorkerReadPreviews',()=>{
   }
  })
 
- test('auto-loads verified thumbnails on render, stages and publishes once, and keeps fallback after the gallery',async()=>{
+ test('auto-loads verified thumbnails once and replaces a path-only fallback with a clickable path',async()=>{
   const dir=mkdtempSync(join(tmpdir(),'worker-read-previews-'))
   try{
    const cwd=join(dir,'work'),original=join(cwd,'shot.png')
@@ -353,7 +368,7 @@ describe('WorkerReadPreviews',()=>{
    expect(image.p?.hovercard).toMatchObject({k:'col',p:{role:'omp.reads.peek'}})
    expect(image.p?.hovercard?.c?.[0].p).toMatchObject({blob:metadata.id,w:640,h:480,alt:'shot.png (preview only)'})
    expect(image.p?.hovercard?.c?.[1].p?.text).toBe('shot.png · 640×480 · preview only')
-   expect(body.slice(1).map(node=>node.id)).toEqual([fallback[0].id])
+   expect(pathActions(body)).toHaveLength(1)
    expect(calls.loads).toEqual([])
    expect(calls.thumbnailLoads).toHaveLength(1)
    const refreshes=calls.refreshes
@@ -392,7 +407,7 @@ describe('WorkerReadPreviews',()=>{
    {tool:badRead,fallback:[fallback('bad')]},
   ],cwd)!
   expect(body[0].c?.map(node=>node.p?.blob)).toEqual([good.id])
-  expect(body.slice(1).map(node=>node.id)).toEqual(['good','bad'])
+  expect(body.slice(2).map(node=>node.id)).toEqual(['good','bad'])
   expect(calls.thumbnailLoads).toHaveLength(2)
   expect(calls.publishes).toHaveLength(1)
  })
@@ -419,6 +434,31 @@ describe('WorkerReadPreviews',()=>{
   expect(body[0].c?.[0].c?.[0].p?.text).toBe('shot.png · 32×18')
  })
 
+ test('grouped reads replace file rows once, keeping diagnostics and unresolved rows',async()=>{
+  const cwd=join(process.cwd(),'work'),key='orch.chat.w.d.tool.42'
+  const path=join(cwd,'shots','a.png'),bytes=new Uint8Array([1,2,3])
+  const read=imageRead(thumbnail(path,bytes,sha256(bytes)),{target:'shots/a.png'})
+  const output:Node={id:'details',k:'code',p:{text:'Color profile missing',path}}
+  const pending:Node={id:'pending',k:'section',p:{role:'omp.tool.file',head:'b.png'},c:[]}
+  const entries:Entry[]=[
+   {tool:read,fallback:[{id:'first',k:'section',p:{role:'omp.tool.file',head:'shots/a.png'},c:[
+    {id:'caption',k:'code',p:{text:'shots/a.png\n'}},output,
+   ]}]},
+   {tool:read,fallback:[{id:'repeat',k:'section',p:{role:'omp.tool.file',head:path},c:[]}]},
+   {tool:tool({kind:'read',target:'b.png'}),fallback:[pending]},
+  ]
+  const {previews,calls,waitFor}=harness(async()=>undefined,{loadThumbnail:async()=>bytes})
+  previews.begin('w')
+  previews.render(key,entries,cwd)
+  await waitFor(()=>calls.refreshes>0)
+  const body=previews.render(key,entries,cwd)!
+  expect(pathActions(body)).toEqual(['orch.read.open='+key+'.readImage.0.pic'])
+  expect(body[1].p?.text).toBe(path)
+  expect(body[2].id).toBe(key+'.readShow')
+  expect(body.slice(3)).toEqual([output,pending])
+  expect(calls.loads).toEqual([])
+ })
+
  test('mixed thumbnail and legacy reads auto-show thumbnails and keep Show for legacy entries',async()=>{
   const cwd=join(process.cwd(),'work'),shot=join(cwd,'shot.png'),other=join(cwd,'other.png')
   const thumbBytes=new Uint8Array([4,4,4])
@@ -443,15 +483,17 @@ describe('WorkerReadPreviews',()=>{
   const auto=previews.render(key,entries,cwd)!
   expect(auto[0].p?.role).toBe('omp.reads.images')
   expect(auto[0].c?.map(node=>node.p?.blob)).toEqual([metadata.id])
-  expect(auto[1]).toMatchObject({id:key+'.readShow',k:'button',p:{text:'Show image'}})
-  expect(auto.slice(2).map(node=>node.id)).toEqual(['thumb','legacy'])
+  expect(pathActions(auto)).toHaveLength(1)
+  expect(auto[2]).toMatchObject({id:key+'.readShow',k:'button',p:{text:'Show image'}})
+  expect(auto.slice(3).map(node=>node.id)).toEqual(['thumb','legacy'])
   expect(previews.handle('orch.read.show='+key)).toBe(true)
   await waitFor(()=>calls.publishes.length===2)
   expect(calls.loads).toEqual([other])
   previews.begin('w')
   const expanded=previews.render(key,entries,cwd)!
   expect(expanded[0].c?.map(node=>node.p?.path)).toEqual([shot,other])
-  expect(expanded.slice(1).map(node=>node.id)).toEqual(['thumb'])
+  expect(pathActions(expanded)).toHaveLength(2)
+  expect(expanded.slice(3).map(node=>node.id)).toEqual(['thumb','legacy'])
  })
 
  test('deduplicates thumbnail loads by hash while keeping versions and distinct original targets',async()=>{
@@ -489,10 +531,11 @@ describe('WorkerReadPreviews',()=>{
    const row=body.find(node=>node.id===key+'.readImages')!
    expect(row.c?.map(node=>node.p?.path)).toEqual([a,a,b])
    expect(row.c?.map(node=>node.p?.blob)).toEqual([shared.id,version.id,shared.id])
-   expect(body.slice(1).map(node=>node.id)).toEqual(['fb-a','fb-v2','fb-b','fb-repeat'])
+   expect(body).toHaveLength(4)
+   const actions=pathActions(body)
    expect(calls.thumbnailLoads).toHaveLength(2)
-   expect(previews.handle('orch.read.open='+row.c![0].id)).toBe(true)
-   expect(previews.handle('orch.read.open='+row.c![2].id)).toBe(true)
+   expect(previews.handle(actions[0])).toBe(true)
+   expect(previews.handle(actions[2])).toBe(true)
    await waitFor(()=>calls.opens.length===2)
    expect([...calls.opens].sort()).toEqual([a,b].sort())
    expect(calls.unavailable).toEqual([])
@@ -560,8 +603,7 @@ describe('WorkerReadPreviews',()=>{
    await loaded.waitFor(()=>loaded.calls.publishes.length===1&&loaded.calls.refreshes>=1)
    loaded.previews.begin('w')
    const body=loaded.previews.render(key,[{tool:read,fallback:[]}],cwd)!
-   const image=body[0].c![0]
-   expect(loaded.previews.handle(image.p!.actions.click)).toBe(true)
+   expect(loaded.previews.handle(pathActions(body)[0])).toBe(true)
    loaded.previews.reset()
    await flushIo()
    expect(loaded.calls.opens).toEqual([])
@@ -573,8 +615,7 @@ describe('WorkerReadPreviews',()=>{
    await changed.waitFor(()=>changed.calls.publishes.length===1&&changed.calls.refreshes>=1)
    changed.previews.begin('w')
    const shown=changed.previews.render(key,[{tool:read,fallback:[]}],cwd)!
-   const shownImage=shown[0].c![0]
-   expect(changed.previews.handle(shownImage.p!.actions.click)).toBe(true)
+   expect(changed.previews.handle(pathActions(shown)[0])).toBe(true)
    changed.previews.begin('w')
    changed.previews.render(key,[{tool:tool({kind:'read',label:'View Image shot.png',target:'shot.png',thumbnail:{...metadata,sourceHash:'f'.repeat(64)}}),fallback:[]}],cwd)
    await flushIo()
@@ -600,18 +641,18 @@ describe('WorkerReadPreviews',()=>{
    await waitFor(()=>calls.publishes.length===1&&calls.refreshes>=1)
    previews.begin('w')
    const body=previews.render(key,[{tool:read,fallback:[]}],cwd)!
-   const image=body[0].c![0]
-   expect(previews.handle(image.p!.actions.click)).toBe(true)
+   const [open]=pathActions(body)
+   expect(previews.handle(open)).toBe(true)
    await waitFor(()=>calls.opens.length===1)
    expect(calls.opens).toEqual([original])
    expect(calls.unavailable).toEqual([])
    writeFileSync(original,new Uint8Array([9,9,9]))
-   expect(previews.handle(image.p!.actions.click)).toBe(true)
+   expect(previews.handle(open)).toBe(true)
    await waitFor(()=>calls.unavailable.length===1)
    expect(calls.opens).toEqual([original])
    expect(calls.unavailable).toEqual([original])
    unlinkSync(original)
-   expect(previews.handle(image.p!.actions.click)).toBe(true)
+   expect(previews.handle(open)).toBe(true)
    await waitFor(()=>calls.unavailable.length===2)
    expect(calls.opens).toEqual([original])
    expect(calls.unavailable).toEqual([original,original])
@@ -653,7 +694,8 @@ describe('WorkerReadPreviews',()=>{
   expect(row).toMatchObject({id:key+'.readImages',k:'row',p:{role:'omp.reads.images',wrap:true}})
   expect(row.c).toHaveLength(68)
   expect(row.c?.map(node=>node.p?.path)).toEqual(paths)
-  expect(body.slice(1).map(node=>node.id)).toEqual(paths.map((_,i)=>'fb-'+i))
+  expect(pathActions(body)).toHaveLength(paths.length)
+  expect(body.slice(1+paths.length).map(node=>node.id)).toEqual(paths.map((_,i)=>'fb-'+i))
   expect(calls.thumbnailLoads).toHaveLength(17)
   expect(calls.publishes).toHaveLength(17)
  })
@@ -741,7 +783,7 @@ describe('WorkerReadPreviews',()=>{
    expect(image.p?.hovercard?.c?.[1].p?.text).toBe('shot.png · 640×480')
    expect(image.c?.[0].p?.text).toBe('shot.png · 640×480')
    expect(JSON.stringify(body)).not.toContain('preview only')
-   expect(previews.handle(image.p!.actions.click)).toBe(true)
+   expect(previews.handle(pathActions(body)[0])).toBe(true)
    await waitFor(()=>calls.opens.length===1)
    expect(calls.opens).toEqual([original])
    previews.begin('w')

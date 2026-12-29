@@ -1,6 +1,6 @@
 import {createHash} from 'node:crypto'
 import {basename} from 'node:path'
-import {MAX_BLOB_BYTES,pathKey,previewItem,stageImageBlob,type LoadedReadImage,type PreviewNode,type ReadPicture,type StagedBlob} from './read-image-preview'
+import {MAX_BLOB_BYTES,normalizeCandidatePath,pathKey,previewItem,stageImageBlob,type LoadedReadImage,type PreviewNode,type ReadPicture,type StagedBlob} from './read-image-preview'
 import type {ToolEvent,WorkerThumbnail} from './types'
 import {loadWorkerOriginal,originalImageAvailable,workerImagePath} from './worker-thumbnail'
 
@@ -24,6 +24,26 @@ type OriginalState={refs:Set<Candidate>;scheduled:boolean;image?:Pick<StagedBlob
 type Target={path:string;thumbnail?:WorkerThumbnail}
 type LegacyTask={key:string;generation:number;workerId:string}
 type LoadTask={load:()=>Promise<void>;finished?:()=>void}
+
+function remainingOutput(nodes:ViewNode[],candidate:Candidate,cwd?:string):ViewNode[]{
+ const matchesPath=(value:unknown)=>{
+  if(typeof value!=='string')return false
+  const text=value.trim()
+  if(text===basename(candidate.path))return true
+  const path=normalizeCandidatePath(text,cwd)
+  return !!path&&pathKey(path)===candidate.key
+ }
+ return nodes.flatMap(node=>{
+  const file=node.p?.role==='omp.tool.file'
+  if(node.k==='section'&&(file||matchesPath(node.p?.head)))return remainingOutput(node.c??[],candidate,cwd)
+  if((node.k==='text'||node.k==='code')&&!node.c?.length){
+   if(file&&node.k==='text')return []
+   const text=node.p?.text??''
+   if(typeof text==='string'&&(!text.trim()||matchesPath(text)))return []
+  }
+  return [node]
+ })
+}
 
 class LoadQueue{
  private pending=new Map<string,LoadTask>()
@@ -165,17 +185,16 @@ export class WorkerReadPreviews{
   this.updateGroupRefs(previous,group)
   if(group.shown)this.scheduleLegacy(group)
   const images:ViewNode[]=[]
-  const ready=new Set<number>()
+  const paths:ViewNode[]=[]
   const seen=new Set<string>()
   const imageIds=new Set<string>()
   for(const candidate of candidates){
+   if(seen.has(candidate.identity))continue
    let picture:ReadPicture
    let target:Target
    let upgraded:OriginalState['image']
    if(candidate.thumbnail){
     if(!this.thumbnailCache.get(candidate.thumbnail.id)?.ready)continue
-    if(seen.has(candidate.identity))continue
-    seen.add(candidate.identity)
     upgraded=this.originalCache.get(candidate.thumbnail.sourceHash)?.image
     picture={
      kind:'blob',id:upgraded?.id??candidate.thumbnail.id,mime:upgraded?.mime??candidate.thumbnail.mime,
@@ -186,15 +205,12 @@ export class WorkerReadPreviews{
    }else{
     const state=this.legacyCache.get(candidate.key)
     if(!state||state.generation!==this.generation||state.workerId!==this.workerId||state.status!=='ready'||!state.image)continue
-    ready.add(candidate.entry)
-    if(seen.has(candidate.identity))continue
-    seen.add(candidate.identity)
     picture=state.image
     target={path:state.image.path}
    }
    const base=key+'.readImage.'+candidate.entry
    const itemOptions:{caption:boolean;actions:{click:string};hoverBlob?:string;previewOnly?:boolean}={
-    caption:true,actions:{click:'orch.read.open='+base+'.pic'},
+    caption:true,actions:{click:'zoom'},
    }
    if(candidate.thumbnail){
     itemOptions.hoverBlob=candidate.thumbnail.id
@@ -202,22 +218,24 @@ export class WorkerReadPreviews{
    }
    const node=previewItem(base,picture,undefined,itemOptions)
    if(!node)continue
+   seen.add(candidate.identity)
    images.push(node)
+   paths.push({id:base+'.path',k:'text',p:{text:target.path,actions:{click:'orch.read.open='+node.id}}})
    imageIds.add(node.id)
    this.images.set(node.id,target)
   }
   for(const id of group.images)if(!imageIds.has(id))this.images.delete(id)
   group.images=[...imageIds]
   const body:ViewNode[]=[]
-  if(images.length)body.push({id:key+'.readImages',k:'row',p:{role:'omp.reads.images',wrap:true},c:images})
+  if(images.length)body.push({id:key+'.readImages',k:'row',p:{role:'omp.reads.images',wrap:true},c:images},...paths)
   if(legacyCandidates.length&&!group.shown)body.push({id:key+'.readShow',k:'button',p:{
    text:legacyCandidates.length===1?'Show image':'Show images',size:'sm',variant:'quiet',
    actions:{click:'orch.read.show='+key},
   }})
   for(const [index,entry] of entries.entries()){
    const candidate=byEntry[index]
-   if(candidate&&!candidate.thumbnail&&ready.has(candidate.entry))continue
-   body.push(...entry.fallback)
+   if(candidate&&seen.has(candidate.identity))body.push(...remainingOutput(entry.fallback,candidate,cwd||entry.tool.cwd))
+   else body.push(...entry.fallback)
   }
   return body
  }

@@ -4617,7 +4617,39 @@ function workerReadPreviewHarness(mode:WorkerReadPreviewMode,opts:{readOnly?:boo
  return{p,dir,abs,blob,bytes,loads,opened,actions,frames,state,open,ui,nodes,texts,findClick,click,split,toggle,defer,close:()=>rmSync(dir,{recursive:true,force:true})}
 }
 
-for(const mode of workerReadPreviewModes)test(`worker ${mode.surface} ${mode.screen?'screen':'inline'} lazily previews Codex read images with blob, hovercard and split open`,async()=>{
+function expectReadGallery(h:Pick<ReturnType<typeof workerReadPreviewHarness>,'ui'>,paths:string[],hoverBlobs?:string[]){
+ const tree=h.ui()
+ const nodes=[...tree.nodes.entries()].map(([id,node])=>({id,...node}))
+ const galleries=nodes.filter(node=>node.props.role==='omp.reads.images')
+ expect(galleries).toHaveLength(1)
+ const gallery=galleries[0]
+ const siblings=tree.children(gallery.parent)!
+ expect(siblings).toContain(gallery.id)
+ expect(gallery.children).toEqual(paths.map((_,i)=>gallery.parent+'.readImage.'+i+'.pic'))
+ expect(nodes.filter(node=>node.props.role==='omp.reads.image')).toHaveLength(paths.length)
+ expect(nodes.filter(node=>nodeClick(node)?.startsWith('orch.read.open='))).toHaveLength(paths.length)
+ expect(nodes.filter(node=>node.props.text==='original read output')).toHaveLength(paths.length)
+ return paths.map((file,i)=>{
+  const id=gallery.children[i]
+  const image=tree.nodes.get(id)!
+  expect(image.k).toBe('image')
+  expect(nodeClick(image)).toBe('zoom')
+  expect(image.props.hovercard).toMatchObject({p:{role:'omp.reads.peek'}})
+  if(hoverBlobs)expect((image.props.hovercard as {c:{p:{blob:string}}[]}).c[0].p.blob).toBe(hoverBlobs[i])
+  const sender=id.slice(0,-4)+'.path'
+  const path=tree.nodes.get(sender)!
+  expect(siblings.indexOf(sender)).toBeGreaterThan(siblings.indexOf(gallery.id))
+  expect(path.props.hidden).not.toBe(true)
+  const matches=(value:unknown)=>typeof value==='string'&&value.replaceAll('\\','/').endsWith('shots/'+basename(file))
+  expect(path.props.text).toBe(file)
+  expect(nodes.filter(node=>matches(node.props.text)||matches(node.props.head)).map(node=>node.id)).toEqual([sender])
+  const action='orch.read.open='+id
+  expect(nodeClick(path)).toBe(action)
+  return {id,sender,action}
+ })
+}
+
+for(const mode of workerReadPreviewModes)test(`worker ${mode.surface} ${mode.screen?'screen':'inline'} lazily previews Codex read images with blob, hovercard, zoom and path open`,async()=>{
  const h=workerReadPreviewHarness(mode)
  try{
   await h.open('a')
@@ -4639,9 +4671,10 @@ for(const mode of workerReadPreviewModes)test(`worker ${mode.surface} ${mode.scr
   expect(images[0].props.hovercard).toMatchObject({p:{role:'omp.reads.peek'}})
   expect(JSON.stringify(images[0].props.hovercard)).toMatch(/scan\.png.*2[×x]1/)
   expect(h.texts()).toContain('scan.png · 2×1')
-  const openAction=(images[0].props.actions as {click?:string}|undefined)?.click
-  expect(openAction).toStartWith('orch.read.open=')
-  h.click(images[0].id,openAction!)
+  const [link]=expectReadGallery(h,[h.abs])
+  h.click(link.id,link.action)
+  expect(h.opened).toEqual([])
+  h.click(link.sender,link.action)
   expect(h.opened).toEqual([h.abs])
   expect(h.actions).toEqual([])
  }finally{h.close()}
@@ -4686,10 +4719,9 @@ test('worker read previews isolate stale workers, late async loads and exited ta
    const thirdShow=h.findClick('orch.read.show=')!
    h.click(thirdShow.id,thirdShow.act)
    await settleMicrotasks()
-   const loaded=h.nodes().find(node=>node.props.role==='omp.reads.image')!
-   const staleOpen=(loaded.props.actions as {click?:string}|undefined)?.click
+   const [loaded]=expectReadGallery(h,[h.abs])
    await h.open('b')
-   h.click(loaded.id,staleOpen!)
+   h.click(loaded.sender,loaded.action)
    expect(h.opened).toEqual([])
    expect(h.actions).toEqual([])
   }finally{h.close()}
@@ -4715,6 +4747,7 @@ test('worker read previews auto-load on native expand without loading on collaps
    const images=h.nodes().filter(node=>node.props.role==='omp.reads.image')
    expect(images).toHaveLength(1)
    expect(images[0].props).toMatchObject({blob:h.blob.id,w:2,h:1})
+   expectReadGallery(h,[h.abs])
   }finally{h.close()}
  }
 })
@@ -4730,11 +4763,11 @@ test('worker read previews handle split show and open actions with fallback Show
    h.split(show.id,'orch.read.show',key)
    await settleMicrotasks()
    expect(h.loads).toEqual([h.abs])
-   const image=h.nodes().find(node=>node.props.role==='omp.reads.image')!
-   expect(image).toBeDefined()
-   const openAction=(image.props.actions as {click?:string}|undefined)?.click
-   expect(openAction).toBe('orch.read.open='+image.id)
-   h.split(image.id,'orch.read.open',image.id)
+   const [link]=expectReadGallery(h,[h.abs])
+   h.split(link.id,'orch.read.open',link.id)
+   h.split(link.sender,'orch.read.open','orch.chat.w_missing.pic')
+   expect(h.opened).toEqual([])
+   h.split(link.sender,'orch.read.open',link.id)
    expect(h.opened).toEqual([h.abs])
    expect(h.actions).toEqual([])
   }finally{h.close()}
@@ -4759,15 +4792,16 @@ test('worker read previews ignore wrong and stale toggle, split show and split o
    h.toggle(key,false)
    await settleMicrotasks()
    expect(h.loads).toEqual([h.abs])
-   const image=h.nodes().find(node=>node.props.role==='omp.reads.image')!
+   const [link]=expectReadGallery(h,[h.abs])
    h.split('orch.chat.w_missing.pic','orch.read.open','orch.chat.w_missing.pic')
+   h.split('orch.chat.w_missing.path','orch.read.open',link.id)
    expect(h.opened).toEqual([])
    await h.open('b')
    h.split(show.id,'orch.read.show',key)
    h.toggle(key,false)
    await settleMicrotasks()
    expect(h.loads).toEqual([h.abs])
-   h.split(image.id,'orch.read.open',image.id)
+   h.split(link.sender,'orch.read.open',link.id)
    expect(h.opened).toEqual([])
    expect(h.actions).toEqual([])
   }finally{h.close()}
@@ -4785,6 +4819,7 @@ test('worker read previews retain the original fallback when image loading misse
    expect(h.loads).toEqual([h.abs])
    expect(h.nodes().some(node=>node.props.role==='omp.reads.images'||node.props.role==='omp.reads.image')).toBe(false)
    expect(h.texts()).toContain('original read output')
+   expect(h.findClick('orch.read.open=')).toBeUndefined()
   }finally{h.close()}
  }
 })
@@ -4798,10 +4833,8 @@ test('read-only viewers can show, toggle and split-open worker read images witho
    h.click(show.id,show.act)
    await settleMicrotasks()
    expect(h.loads).toEqual([h.abs])
-   const image=h.nodes().find(node=>node.props.role==='omp.reads.image')!
-   const openAction=(image.props.actions as {click?:string}|undefined)?.click
-   expect(openAction).toBe('orch.read.open='+image.id)
-   h.click(image.id,openAction!)
+   const [link]=expectReadGallery(h,[h.abs])
+   h.click(link.sender,link.action)
    expect(h.opened).toEqual([h.abs])
    expect(h.actions).toEqual([])
    const bSurface=await h.open('b')
@@ -4811,15 +4844,15 @@ test('read-only viewers can show, toggle and split-open worker read images witho
    h.toggle(keyB,false)
    await settleMicrotasks()
    expect(h.loads).toEqual([h.abs,otherAbs])
-   const imageB=h.nodes().find(node=>node.props.role==='omp.reads.image'&&node.id.startsWith(keyB))!
-   expect(imageB).toBeDefined()
-   const openActionB=(imageB.props.actions as {click?:string}|undefined)?.click
-   expect(openActionB).toBe('orch.read.open='+imageB.id)
-   h.split(imageB.id,'orch.read.open',imageB.id,aSurface!==bSurface?aSurface:'wrong-surface')
-   h.split(image.id,'orch.read.open',imageB.id)
-   h.split(image.id,'orch.read.open='+imageB.id,imageB.id)
+   const [linkB]=expectReadGallery(h,[otherAbs])
+   expect(linkB.id).toStartWith(keyB)
+   h.split(linkB.sender,'orch.read.open',linkB.id,aSurface!==bSurface?aSurface:'wrong-surface')
+   h.split(link.sender,'orch.read.open',linkB.id)
+   h.split(link.sender,linkB.action,linkB.id)
+   h.split(linkB.sender,'orch.read.open',link.id)
+   h.split(linkB.id,'orch.read.open',linkB.id)
    expect(h.opened).toEqual([h.abs])
-   h.split(imageB.id,'orch.read.open',imageB.id)
+   h.split(linkB.sender,'orch.read.open',linkB.id)
    expect(h.opened).toEqual([h.abs,otherAbs])
   expect(h.actions).toEqual([])
  }finally{h.close()}
@@ -4890,7 +4923,7 @@ function workerThumbnailHarness(mode:WorkerReadPreviewMode,opts:{readOnly?:boole
   workers:()=>workers,
   readOnly:opts.readOnly?()=>true:undefined,
   workerView:async id=>({...screenDetail(id),worker:{...screenDetail(id).worker,cwd:dir},tools:tools[id]??[]}),
-  loadReadImage:async path=>{originalLoads.push(path);return {kind:'blob',...imageBlob(original,'image/png')!,path,name:basename(path),cachedInBlobDir:false}},
+  loadReadImage:async path=>{originalLoads.push(path);return {kind:'blob',...imageBlob(path===secondAbs?secondOriginal:original,'image/png')!,path,name:basename(path),cachedInBlobDir:false}},
   loadThumbnail:async(workerId,item)=>{
    thumbLoads.push({workerId,thumbnail:item})
    if(gate&&workerId==='a')await gate
@@ -4940,9 +4973,9 @@ function workerThumbnailHarness(mode:WorkerReadPreviewMode,opts:{readOnly?:boole
   return tree
  }
  const nodes=()=>[...ui().nodes.entries()].map(([id,node])=>({id,...node}))
- const click=(id:string,act:string)=>{
-  if(mode.surface==='acp'&&!mode.screen)return p.input(Buffer.from(apc('e',{ev:'action',id,act})))
-  return p.input(Buffer.from(oscEvent({sf:surfaceId,ev:'action',id,act})))
+ const click=(id:string,act:string,value?:string,sf=surfaceId)=>{
+  if(mode.surface==='acp'&&!mode.screen)return p.input(Buffer.from(apc('e',{ev:'action',id,act,value,...(sf===surfaceId?{}:{sf})})))
+  return p.input(Buffer.from(oscEvent({sf,ev:'action',id,act,value})))
  }
  const toggle=(id:string,collapsed:boolean)=>{
   if(mode.surface==='acp'&&!mode.screen)return p.input(Buffer.from(apc('e',{ev:'toggle',id,collapsed})))
@@ -4988,8 +5021,7 @@ for(const mode of workerReadPreviewModes)test(`worker ${mode.surface} ${mode.scr
   expect(images).toHaveLength(1)
   expect(images[0].props.blob).toBe(h.originalBlobId)
   expect(h.nodes().some(node=>node.props.role==='omp.reads.images')).toBe(true)
-  const openAction=nodeClick(images[0])
-  expect(openAction).toStartWith('orch.read.open=')
+  const links=expectReadGallery(h,[h.abs],[h.thumbnail.id])
   expect(h.pushes(h.thumbBytes)).toHaveLength(1)
   expect(h.pushes(h.original)).toHaveLength(1)
   const tool=h.nodes().find(node=>node.k==='tool'&&node.id.includes('.tool.'))!
@@ -5004,6 +5036,7 @@ for(const mode of workerReadPreviewModes)test(`worker ${mode.surface} ${mode.scr
   expect(h.originalLoads).toEqual([])
   expect(h.thumbLoads).toHaveLength(1)
   expect(h.nodes().filter(node=>node.props.role==='omp.reads.image')).toHaveLength(1)
+  expect(expectReadGallery(h,[h.abs],[h.thumbnail.id])).toEqual(links)
  }finally{h.close();if(previous===undefined)delete process.env.TERN_BLOB_DIR;else process.env.TERN_BLOB_DIR=previous}
 })
 for(const mode of workerReadPreviewModes)for(const grouped of [false,true])for(const shown of [false,true])test(`worker ${mode.surface} ${mode.screen?'screen':'inline'} ${grouped?'grouped':'single'} legacy reads ${shown?'expanded':'collapsed'} gain thumbnails on workerDirty without original loads`,async()=>{
@@ -5029,6 +5062,16 @@ for(const mode of workerReadPreviewModes)for(const grouped of [false,true])for(c
   await settleThumbnails()
   const originalLoadsBefore=h.originalLoads.length
   expect(h.originalLoads).toEqual(shown?(grouped?[h.abs,h.secondAbs]:[h.abs]):[])
+  const paths=grouped?[h.abs,h.secondAbs]:[h.abs]
+  const legacy=shown?expectReadGallery(h,paths):[]
+  for(const [index,link] of legacy.entries()){
+   h.click(link.id,'orch.read.open',link.id)
+   h.click(link.sender,'orch.read.open',link.id,'wrong-surface')
+   if(grouped)h.click(link.sender,'orch.read.open',legacy[1-index].id)
+   expect(h.opened).toEqual(paths.slice(0,index))
+   h.click(link.sender,'orch.read.open',link.id)
+  }
+  expect(h.opened).toEqual(shown?paths:[])
   h.setThumbnails('a')
   h.dirty('a')
   const expectedThumbs=[h.thumbnail.id,h.secondThumbnail.id].slice(0,grouped?2:1)
@@ -5056,6 +5099,23 @@ for(const mode of workerReadPreviewModes)for(const grouped of [false,true])for(c
   expect(h.originalLoads).toHaveLength(originalLoadsBefore)
   expect(h.thumbLoads).toHaveLength(grouped?2:1)
   expect(readImages().map(node=>node.props.blob).sort()).toEqual(expectedIds)
+  const upgraded=expectReadGallery(h,paths,expectedThumbs)
+  if(shown)expect(upgraded).toEqual(legacy)
+  const expectedOpens=shown?[...paths]:[]
+  for(const [index,link] of upgraded.entries()){
+   h.click(link.id,link.action)
+   h.click(link.id,'orch.read.open',link.id)
+   h.click(link.sender,'orch.read.open',link.id,'wrong-surface')
+   if(grouped)h.click(link.sender,'orch.read.open',upgraded[1-index].id)
+   await settleThumbnails()
+   expect(h.opened).toEqual(expectedOpens)
+   h.click(link.sender,'orch.read.open',link.id)
+   expectedOpens.push(paths[index])
+   await waitForThumbnail(()=>h.opened.length>=expectedOpens.length)
+   await settleThumbnails()
+   expect(h.opened).toEqual(expectedOpens)
+  }
+  expect(h.actions).toEqual([])
   const before=h.frames.length
   h.dirty('a')
   h.dirty('a')
@@ -5158,39 +5218,47 @@ test('worker thumbnails wait for image capability and load once it is negotiated
   expect(h.originalLoads).toEqual([])
  }finally{h.close();if(previous===undefined)delete process.env.TERN_BLOB_DIR;else process.env.TERN_BLOB_DIR=previous}
 })
-for(const mode of workerReadPreviewModes)test(`worker ${mode.surface} ${mode.screen?'screen':'inline'} read-only thumbnail opens preserve originals and toast unavailable ones`,async()=>{
+for(const mode of workerReadPreviewModes)for(const grouped of [false,true])test(`worker ${mode.surface} ${mode.screen?'screen':'inline'} ${grouped?'grouped':'single'} read-only thumbnail opens preserve originals and toast unavailable ones`,async()=>{
  const previous=process.env.TERN_BLOB_DIR
  delete process.env.TERN_BLOB_DIR
+ const ready=async(h:ReturnType<typeof workerThumbnailHarness>)=>{
+  await h.open('a')
+  const paths=grouped?[h.abs,h.secondAbs]:[h.abs]
+  await waitForThumbnail(()=>{
+   h.ack()
+   return h.nodes().filter(node=>node.props.role==='omp.reads.image').length===paths.length
+  })
+  await settleThumbnails()
+  h.ack()
+  return expectReadGallery(h,paths,[h.thumbnail.id,h.secondThumbnail.id]).at(-1)!
+ }
  try{
-  const available=workerThumbnailHarness(mode,{readOnly:true})
+  const available=workerThumbnailHarness(mode,{readOnly:true,grouped})
   try{
-   await available.open('a')
-   await waitForThumbnail(()=>available.nodes().some(node=>node.props.role==='omp.reads.image'))
-   available.ack()
-   await settleThumbnails()
-   const image=available.nodes().find(node=>node.props.role==='omp.reads.image')!
-   const openAction=nodeClick(image)
-   expect(openAction).toBe('orch.read.open='+image.id)
-   available.click(image.id,openAction!)
+   const link=await ready(available)
+   const target=grouped?available.secondAbs:available.abs
+   available.click(link.sender,link.action)
    await waitForThumbnail(()=>available.opened.length===1)
-   expect(available.opened).toEqual([available.abs])
+   expect(available.opened).toEqual([target])
+   available.click(link.sender,'orch.read.open',link.id)
+   available.p.exitWorkerChat()
+   await settleThumbnails()
+   expect(available.opened).toEqual([target])
    expect(available.actions).toEqual([])
    expect(available.originalLoads).toEqual([])
   }finally{available.close()}
-  const missing=workerThumbnailHarness(mode,{readOnly:true,missingOriginal:true})
+  const missing=workerThumbnailHarness(mode,{readOnly:true,missingOriginal:true,grouped})
   try{
-   await missing.open('a')
-   await waitForThumbnail(()=>missing.nodes().some(node=>node.props.role==='omp.reads.image'))
-   missing.ack()
+   const link=await ready(missing)
+   missing.click(link.id,link.action)
    await settleThumbnails()
-   const image=missing.nodes().find(node=>node.props.role==='omp.reads.image')!
-   const openAction=nodeClick(image)
-   expect(openAction).toBe('orch.read.open='+image.id)
-   missing.click(image.id,openAction!)
+   expect(missing.nodes().some(node=>node.k==='toast')).toBe(false)
+   if(grouped)missing.click(link.sender,'orch.read.open',link.id)
+   else missing.click(link.sender,link.action)
    await waitForThumbnail(()=>missing.nodes().some(node=>node.k==='toast'))
    const toast=missing.nodes().find(node=>node.k==='toast')!
    expect(toast.props.text).toBe('Original image changed or unavailable')
-   expect(toast.props.sub).toBe(basename(missing.abs))
+   expect(toast.props.sub).toBe(basename(grouped?missing.secondAbs:missing.abs))
    expect(JSON.stringify(toast.props)).not.toContain(missing.dir)
    expect(missing.opened).toEqual([])
    expect(missing.actions).toEqual([])
@@ -5244,12 +5312,12 @@ for(const mode of workerReadPreviewModes.filter(mode=>mode.screen))test(`worker 
   h.ack()
   await settleThumbnails()
   h.p.input(Buffer.from(apc('r',{r:'hello',features:['inline','tray','dock'],credits:1})))
-  const image=h.nodes().find(node=>node.props.role==='omp.reads.image')!
+  const [link]=expectReadGallery(h,[h.abs],[h.thumbnail.id])
   const before=h.frames.length
   h.p.input(Buffer.from(oscEvent({sf:surfaceId,ev:'edit',id:'orch.worker.input.a',text:'x',from:0,to:0,cursor:1})))
   expect(h.frames.length).toBe(before+1)
   const blocked=h.frames.length
-  h.click(image.id,nodeClick(image)!)
+  h.click(link.sender,link.action)
   await waitForThumbnail(()=>h.p['screenToastOps'].length>0,20)
   expect(h.frames.length).toBe(blocked)
   expect(h.nodes().some(node=>node.k==='toast')).toBe(false)
