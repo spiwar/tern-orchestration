@@ -1173,7 +1173,7 @@ let beforeAgentStartRegistered=false
   return parts.filter(Boolean).join(' · ')
  }
 
- register('list_hosts','List hosts','List this controller and connected Tern hosts. Remote hosts must enable remote access locally (Orchestration: Remote jobs…); details include enabled state, returned workspace root, and system info, with optional toolchains to probe.',object({
+ register('list_hosts','List hosts','List this controller and connected Tern hosts. Remote hosts must enable remote access locally (Orchestration: Remote jobs…); details include enabled state, returned workspace root (which may map to an existing checkout), and system info, with optional toolchains to probe.',object({
   details:optional(Type.Boolean({description:'Include enabled state, returned workspace path, and system info for remote hosts'})),
   toolchains:optional(Type.Array(Type.String({description:'Toolchain name to probe.'}),{description:'Optional toolchain names to probe on hosts with details'})),
  }), (args,_ctx,request,signal)=>request('/api/remote/list_hosts',args,signal),{
@@ -1196,10 +1196,10 @@ let beforeAgentStartRegistered=false
  const remoteExecCall=(args:Fields={})=>toolLine('Run on '+(args.host||'host'),
   preview(Array.isArray(args.argv)?args.argv.join(' '):undefined),args.background?'background':undefined)
 
- register('remote_exec','Run remote command','Run a command on a connected remote host without a shell. The host must enable remote access; commands run with its user privileges and are not sandboxed. Provide argv, an absolute cwd under its returned workspace root, and optionally timeout_ms, background, or client_request_id for idempotency. Waits for a foreground job to finish or become unknown.',object({
+ register('remote_exec','Run remote command','Run a command on a connected remote host without a shell. The host must enable remote access; commands run with its user privileges and are not sandboxed. Provide argv, an absolute cwd under its returned workspace root (which may map to an existing checkout), and optionally timeout_ms, background, or client_request_id for idempotency. Waits for a foreground job to finish or become unknown.',object({
   host:Type.String({description:'Connected remote host name from list_hosts',minLength:1}),
   argv:Type.Array(Type.String({description:'Command argument.'}),{minItems:1,description:'Command and arguments to execute without a shell'}),
-  cwd:Type.String({description:'Absolute working directory on the host, inside its returned workspace root',minLength:1}),
+  cwd:Type.String({description:'Absolute working directory on the host, inside its returned workspace root, which may map to an existing checkout',minLength:1}),
   timeout_ms:optional(Type.Integer({minimum:1,description:'Optional process timeout in milliseconds'})),
   background:optional(Type.Boolean({description:'Return immediately with a job id instead of waiting for completion',default:false})),
   client_request_id:optional(Type.String({description:'Idempotency key for safe retries'})),
@@ -1275,19 +1275,19 @@ let beforeAgentStartRegistered=false
   return value&&(value.host||value.path)?(value.host??'local')+':'+(value.path??''):'?'
  }
 
- register('remote_transfer','Transfer','Transfer a file or local Git revision/snapshot between the controller ("local") and one connected remote host. Remote paths must be absolute inside its returned workspace root; revision and snapshot extract into a fresh remote subdirectory. Defaults to a single file transfer with digest verification.',object({
+ register('remote_transfer','Transfer','Transfer a file or local Git revision/snapshot between the controller ("local") and one connected remote host. Remote paths must be absolute inside its returned workspace root, which may map to an existing checkout; revision and snapshot extract into a fresh remote subdirectory. Defaults to a single file transfer with digest verification. Set overwrite:true explicitly to replace an existing destination file. Remote upload replacement is covered by scoped permission; overwriting local files on download is always separately confirmed.',object({
   source:object({
    host:Type.String({description:'Host alias from list_hosts: "local" for this controller or a connected remote host name',minLength:1}),
-   path:Type.String({description:'Absolute path on the endpoint host; remote paths must be inside its returned workspace root',minLength:1}),
+   path:Type.String({description:'Absolute path on the endpoint host; remote paths must resolve inside its returned workspace root, which may map to an existing checkout',minLength:1}),
   }),
   destination:object({
    host:Type.String({description:'Host alias from list_hosts: "local" for this controller or a connected remote host name',minLength:1}),
-   path:Type.String({description:'Absolute path on the endpoint host; remote paths must be inside its returned workspace root',minLength:1}),
+   path:Type.String({description:'Absolute path on the endpoint host; remote paths must resolve inside its returned workspace root, which may map to an existing checkout',minLength:1}),
   }),
   strategy:optional(choice(['file','existing','revision','snapshot'],'Transfer strategy')),
   revision:optional(Type.String({description:'Commit or revision for existing and revision strategies'})),
   untracked:optional(Type.Array(Type.String({description:'Untracked path.'}),{description:'Selected untracked files to include in a snapshot'})),
-  overwrite:optional(Type.Boolean({description:'Allow overwriting an existing file destination',default:false})),
+  overwrite:optional(Type.Boolean({description:'Explicitly allow replacing an existing destination file. Remote upload overwrites are covered by scoped permission; download overwrites are always separately confirmed.',default:false})),
  }), (args,_ctx,request,signal)=>request('/api/remote/remote_transfer',args,signal),{
   renderCall:(args:Fields={})=>toolLine('Transfer',transferEnd(args.source)+' → '+transferEnd(args.destination),
    args.strategy??'file',Array.isArray(args.untracked)&&args.untracked.length?quantity(args.untracked.length,'untracked'):undefined),
