@@ -282,6 +282,105 @@ setInterval(()=>{},1000)
  }
 })
 
+test('active status reports raw byte totals and omits only unchanged tails',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'remote-runner-'))
+ const db=new Database(':memory:')
+ const runner=new RemoteRunner(dir,db)
+ const releaseStdout=join(dir,'release-stdout')
+ const releaseStderr=join(dir,'release-stderr')
+ const releaseExit=join(dir,'release-exit')
+ const script=join(dir,'poll.js')
+ writeFileSync(script,`import {existsSync} from 'node:fs'
+process.stdout.write('é')
+while(!existsSync(${JSON.stringify(releaseStdout)}))await Bun.sleep(10)
+process.stdout.write('😀')
+while(!existsSync(${JSON.stringify(releaseStderr)}))await Bun.sleep(10)
+process.stderr.write('漢')
+while(!existsSync(${JSON.stringify(releaseExit)}))await Bun.sleep(10)
+process.stdout.write('!')
+`)
+ try{
+  const id=jobId(1)
+  await runner.run('owner',host,'exec',{job_id:id,argv:[process.execPath,script],cwd:dir,timeout_ms:5000})
+  const first=await waitFor(async()=>{
+   const status=await runner.run('owner',host,'status',{job_id:id})
+   return status.stdout==='é'?status:undefined
+  })
+  expect(first).toMatchObject({state:'running',stdout:'é',stderr:'',stdout_bytes:2,stderr_bytes:0})
+  const unchanged=await runner.run('owner',host,'status',{job_id:id,known_stdout:'2',known_stderr:'0'})
+  expect(unchanged).toMatchObject({state:'running',stdout_bytes:2,stderr_bytes:0})
+  expect('stdout' in unchanged).toBe(false)
+  expect('stderr' in unchanged).toBe(false)
+  writeFileSync(releaseStdout,'go')
+  const stdoutChanged=await waitFor(async()=>{
+   const status=await runner.run('owner',host,'status',{job_id:id,known_stdout:'2',known_stderr:'0'})
+   return status.stdout_bytes===6?status:undefined
+  })
+  expect(stdoutChanged).toMatchObject({stdout:'é😀',stdout_bytes:6,stderr_bytes:0})
+  expect('stderr' in stdoutChanged).toBe(false)
+  writeFileSync(releaseStderr,'go')
+  const stderrChanged=await waitFor(async()=>{
+   const status=await runner.run('owner',host,'status',{job_id:id,known_stdout:'6',known_stderr:'0'})
+   return status.stderr_bytes===3?status:undefined
+  })
+  expect(stderrChanged).toMatchObject({stderr:'漢',stdout_bytes:6,stderr_bytes:3})
+  expect('stdout' in stderrChanged).toBe(false)
+  writeFileSync(releaseExit,'go')
+  const done=await waitJob(runner,'owner',id)
+  expect(done).toMatchObject({state:'done',stdout:'é😀!',stderr:'漢'})
+  const terminal=await runner.run('owner',host,'status',{job_id:id,known_stdout:String(Buffer.byteLength('é😀!')),known_stderr:'3'})
+  expect(terminal).toMatchObject({state:'done',stdout:'é😀!',stderr:'漢'})
+ }finally{
+  await runner.close()
+  db.close()
+  rmSync(dir,{recursive:true,force:true})
+ }
+})
+
+test('active status byte totals include dropped bytes and reject invalid known counts',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'remote-runner-'))
+ const db=new Database(':memory:')
+ const runner=new RemoteRunner(dir,db)
+ const unit='é😀漢'
+ const repeat=Math.ceil((retainedOutputBytes+outputPageBytes)/Buffer.byteLength(unit))
+ const expected=unit.repeat(repeat)
+ const total=Buffer.byteLength(expected)
+ const script=join(dir,'large.js')
+ writeFileSync(script,`process.stdout.write(${JSON.stringify(expected)});setInterval(()=>{},1000)
+`)
+ try{
+  const id=jobId(1)
+  await runner.run('owner',host,'exec',{job_id:id,argv:[process.execPath,script],cwd:dir,timeout_ms:5000})
+  const status=await waitFor(async()=>{
+   const current=await runner.run('owner',host,'status',{job_id:id})
+   return current.stdout_bytes===total?current:undefined
+  })
+  expect(status.state).toBe('running')
+  expect(status.stdout_bytes).toBe(total)
+  expect(status.stderr_bytes).toBe(0)
+  expect(Buffer.byteLength(status.stdout!)).toBeLessThanOrEqual(retainedOutputBytes)
+  expect(status.stdout).not.toContain('\uFFFD')
+  const omitted=await runner.run('owner',host,'status',{job_id:id,known_stdout:String(total),known_stderr:'0'})
+  expect(omitted).toMatchObject({state:'running',stdout_bytes:total,stderr_bytes:0})
+  expect('stdout' in omitted).toBe(false)
+  expect('stderr' in omitted).toBe(false)
+  for(const bad of ['-1','01','+1','1.0','',' 1','1e3','9007199254740992',1,null]){
+   await expect(runner.run('owner',host,'status',{job_id:id,known_stdout:bad})).rejects.toThrow('invalid request')
+   await expect(runner.run('owner',host,'status',{job_id:id,known_stderr:bad})).rejects.toThrow('invalid request')
+  }
+  await expect(runner.run('owner',host,'cancel',{job_id:id,known_stdout:'0'})).rejects.toThrow('invalid request')
+  await expect(runner.run('owner',host,'cancel',{job_id:id,known_stderr:'0'})).rejects.toThrow('invalid request')
+  const cancelled=await runner.run('owner',host,'cancel',{job_id:id})
+  expect(cancelled.state).toBe('cancelled')
+  expect(cancelled.stdout).toBeDefined()
+  expect(cancelled.stderr).toBe('')
+ }finally{
+  await runner.close()
+  db.close()
+  rmSync(dir,{recursive:true,force:true})
+ }
+})
+
  test('descendant-held stdout reports capture truncation explicitly',async()=>{
  const dir=mkdtempSync(join(tmpdir(),'remote-runner-'))
  const db=new Database(':memory:')

@@ -63,7 +63,24 @@ function execArgs(value:unknown){
  return {job_id,argv,cwd:value.cwd,timeout_ms}
 }
 
+function countArg(value:unknown){
+ if(value===undefined)return undefined
+ if(typeof value!=='string'||!/^(0|[1-9][0-9]*)$/.test(value))throw new Error('invalid request')
+ const count=Number(value)
+ if(!Number.isSafeInteger(count))throw new Error('invalid request')
+ return value
+}
+
 function statusArgs(value:unknown){
+ if(!object(value))throw new Error('invalid request')
+ only(value,['job_id','known_stdout','known_stderr'])
+ const job_id=jobId(value.job_id)
+ const known_stdout=countArg(value.known_stdout)
+ const known_stderr=countArg(value.known_stderr)
+ return {job_id,...(known_stdout!==undefined?{known_stdout}:{}),...(known_stderr!==undefined?{known_stderr}:{})}
+}
+
+function cancelArgs(value:unknown){
  if(!object(value))throw new Error('invalid request')
  only(value,['job_id'])
  return {job_id:jobId(value.job_id)}
@@ -173,17 +190,19 @@ export class RemoteReceiver{
   if(payload.receiver_id!==settings.receiver_id)throw new Error('receiver changed')
   let clean:any
   if(op==='exec')clean=execArgs(args)
-  else if(op==='status'||op==='cancel')clean=statusArgs(args)
+  else if(op==='status')clean=statusArgs(args)
+  else if(op==='cancel')clean=cancelArgs(args)
   else if(op==='output')clean=outputArgs(args)
   else if(op.startsWith('file.'))fileDirection(op,args)
   else throw new Error('unsupported operation')
-  const workspace=this.policy.workspace(payload.project,true)
-  const peer:Peer={name:host,roots:[workspace]}
   const owner=JSON.stringify([payload.project,payload.owner])
-  if(op==='exec')return this.exec(peer,owner,host,clean)
   if(op==='status')return this.runner.run(owner,host,op,clean)
   if(op==='output')return this.runner.run(owner,host,op,clean)
   if(op==='cancel')return this.runner.run(owner,host,op,clean)
+  const needsWorkspace=op==='exec'||op==='file.verify'||op.endsWith('.begin')||op.endsWith('.finish')
+  const workspace=needsWorkspace?this.policy.workspace(payload.project,true):undefined
+  const peer:Peer={name:host,roots:workspace===undefined?[]:[workspace]}
+  if(op==='exec')return this.exec(peer,owner,host,clean)
   return this.files.handle(peer,owner,op,args)
  }
 

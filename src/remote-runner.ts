@@ -62,7 +62,9 @@ type ActiveJob={
  done:Promise<void>
  resolveDone:()=>void
 }
-type ParsedExec={job_id:string;argv:string[];cwd:string;timeout_ms?:number}
+ type ParsedExec={job_id:string;argv:string[];cwd:string;timeout_ms?:number}
+type ParsedStatus={job_id:string;known_stdout?:number;known_stderr?:number}
+type ActiveStatus=Job&{stdout_bytes:number;stderr_bytes:number}
 
 function trailingIncomplete(buffer:Uint8Array){
  let index=buffer.length-1
@@ -80,10 +82,11 @@ function trailingIncomplete(buffer:Uint8Array){
  return buffer.length-index<need?index:-1
 }
 
-class OutputTail{
- private chunks:Buffer[]=[]
- private size=0
- dropped=0
+ class OutputTail{
+  private chunks:Buffer[]=[]
+  private size=0
+  dropped=0
+  get total(){return this.dropped+this.size}
  append(data:Uint8Array){
   if(!data.length)return
   if(data.length>=retainedOutputBytes){
@@ -233,6 +236,14 @@ function parseJobId(args:unknown){
  return id
 }
 
+function knownCount(value:unknown){
+ if(value===undefined)return undefined
+ if(typeof value!=='string'||!/^(0|[1-9][0-9]*)$/.test(value))throw new Error('invalid request')
+ const count=Number(value)
+ if(!Number.isSafeInteger(count))throw new Error('invalid request')
+ return count
+}
+
 function parseExec(args:unknown):ParsedExec{
  if(!args||typeof args!=='object'||Array.isArray(args))throw new Error('invalid request')
  const job_id=parseJobId(args)
@@ -245,6 +256,19 @@ function parseExec(args:unknown):ParsedExec{
  const timeout='timeout_ms' in args?args.timeout_ms:undefined
  if(timeout!==undefined&&(typeof timeout!=='number'||!Number.isSafeInteger(timeout)||timeout<=0||timeout>maxTimerMs))throw new Error('invalid request')
  return {job_id,argv,cwd,timeout_ms:timeout}
+}
+
+function parseStatus(args:unknown):ParsedStatus{
+ if(!args||typeof args!=='object'||Array.isArray(args))throw new Error('invalid request')
+ const job_id=parseJobId(args)
+ const known_stdout=knownCount('known_stdout' in args?args.known_stdout:undefined)
+ const known_stderr=knownCount('known_stderr' in args?args.known_stderr:undefined)
+ return {job_id,...(known_stdout!==undefined?{known_stdout}:{}),...(known_stderr!==undefined?{known_stderr}:{})}
+}
+
+function parseCancel(args:unknown){
+ if(args&&typeof args==='object'&&!Array.isArray(args)&&('known_stdout' in args||'known_stderr' in args))throw new Error('invalid request')
+ return parseJobId(args)
 }
 
 function toJob(row:Row):Job{
@@ -303,9 +327,18 @@ export class RemoteRunner{
   return this.db.query<Row,[string,string]>('SELECT * FROM remote_runner_jobs WHERE owner=? AND job_id=?').get(owner,id)??undefined
  }
 
- private activeJob(job:ActiveJob):Job{
-  const result:Job={job_id:job.id,host:job.host,argv:job.argv,cwd:job.cwd,state:'running',startedAt:job.startedAt,stdout:job.stdout.text(),stderr:job.stderr.text()}
+ private activeJob(job:ActiveJob,known?:{stdout?:number;stderr?:number}):Job|ActiveStatus{
+  const result:Job={job_id:job.id,host:job.host,argv:job.argv,cwd:job.cwd,state:'running',startedAt:job.startedAt}
   if(job.timeoutMs!==undefined)result.timeout_ms=job.timeoutMs
+  if(known){
+   const stdoutBytes=job.stdout.total
+   const stderrBytes=job.stderr.total
+   if(known.stdout!==stdoutBytes)result.stdout=job.stdout.text()
+   if(known.stderr!==stderrBytes)result.stderr=job.stderr.text()
+   return {...result,stdout_bytes:stdoutBytes,stderr_bytes:stderrBytes}
+  }
+  result.stdout=job.stdout.text()
+  result.stderr=job.stderr.text()
   return result
  }
 
@@ -525,13 +558,13 @@ export class RemoteRunner{
   return active.finishing
  }
 
- private async status(owner:string,args:unknown):Promise<Job>{
-  const id=parseJobId(args)
-  const key=keyOf(owner,id)
+ private async status(owner:string,args:unknown):Promise<Job|ActiveStatus>{
+  const request=parseStatus(args)
+  const key=keyOf(owner,request.job_id)
   await this.starting.get(key)
   const active=this.active.get(key)
-  if(active)return this.activeJob(active)
-  const row=this.row(owner,id)
+  if(active)return this.activeJob(active,{stdout:request.known_stdout,stderr:request.known_stderr})
+  const row=this.row(owner,request.job_id)
   if(!row)throw new Error('unknown job')
   return toJob(row)
  }
@@ -564,7 +597,7 @@ export class RemoteRunner{
  }
 
  private async cancel(owner:string,args:unknown):Promise<Job>{
-  const id=parseJobId(args)
+  const id=parseCancel(args)
   const key=keyOf(owner,id)
   await this.starting.get(key)
   const active=this.active.get(key)

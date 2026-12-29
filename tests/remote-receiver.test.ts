@@ -1,5 +1,5 @@
 import {afterEach,describe,expect,test} from 'bun:test'
-import {existsSync,mkdirSync,mkdtempSync,rmSync} from 'node:fs'
+import {existsSync,mkdirSync,mkdtempSync,realpathSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join,sep} from 'node:path'
 import {Broker} from '../src/broker'
@@ -15,6 +15,10 @@ afterEach(async()=>{
  cleanups.length=0
 })
 
+function git(cwd:string,args:string[]){
+ const proc=Bun.spawnSync({cmd:['git','-C',cwd,...args],stdout:'pipe',stderr:'pipe',env:{...process.env,GIT_TERMINAL_PROMPT:'0'},windowsHide:true})
+ if(proc.exitCode!==0)throw new Error(proc.stderr.toString()||`git ${args.join(' ')} failed`)
+}
 function setup(){
  const dir=mkdtempSync(join(tmpdir(),'remote-receiver-'))
  const store=new Store(':memory:')
@@ -115,9 +119,49 @@ describe('RemoteReceiver',()=>{
   expect(existsSync(workspace)).toBe(false)
   const hello=await call(receiver,{owner:'c1',op:'hello',args:{},project})
   expect(hello.receiver_id).toBe(third)
-  await expect(send(receiver,{...payload,receiver_id:third})).rejects.toThrow('unknown job')
-  expect(existsSync(workspace)).toBe(true)
- })
+ await expect(send(receiver,{...payload,receiver_id:third})).rejects.toThrow('unknown job')
+ expect(existsSync(workspace)).toBe(false)
+})
+
+test('validates optional known byte counts on status only',async()=>{
+ const {receiver,policy}=setup()
+ policy.enable(true)
+ const id=policy.settings().receiver_id
+ const payload={owner:'c1',op:'status',args:{job_id:job},project,receiver_id:id}
+ for(const bad of ['-1','01','+1','1.0','',' 1','1e3','9007199254740992',1,null,{}]){
+  await expect(send(receiver,{...payload,args:{job_id:job,known_stdout:bad}})).rejects.toThrow('invalid request')
+  await expect(send(receiver,{...payload,args:{job_id:job,known_stderr:bad}})).rejects.toThrow('invalid request')
+ }
+ await expect(send(receiver,{...payload,args:{job_id:job,known_stdout:'0',known_stderr:'12'}})).rejects.toThrow('unknown job')
+ await expect(send(receiver,{...payload,args:{job_id:job}})).rejects.toThrow('unknown job')
+ await expect(send(receiver,{...payload,op:'cancel',args:{job_id:job,known_stdout:'0'}})).rejects.toThrow('invalid request')
+ await expect(send(receiver,{...payload,op:'cancel',args:{job_id:job,known_stderr:'0'}})).rejects.toThrow('invalid request')
+ await expect(send(receiver,{...payload,op:'cancel',args:{job_id:job}})).rejects.toThrow('unknown job')
+})
+
+test('status forwards known byte counts to active jobs',async()=>{
+ const {receiver,policy,dir}=setup()
+ policy.enable(true)
+ const id=policy.settings().receiver_id
+ const workspace=join(dir,'workspaces',project)
+ const script=`process.stdout.write('é');setInterval(()=>{},1000)`
+ await call(receiver,{owner:'c1',op:'exec',args:{job_id:job,argv:[process.execPath,'-e',script],cwd:workspace,timeout_ms:5000},project,receiver_id:id})
+ let first:Record<string,unknown>|undefined
+ const deadline=Date.now()+5000
+ for(;;){
+  const status=await call(receiver,{owner:'c1',op:'status',args:{job_id:job},project,receiver_id:id})
+  if(status.result.stdout_bytes===2){first=status.result;break}
+  if(Date.now()>=deadline)throw new Error('job output did not arrive')
+  await Bun.sleep(20)
+ }
+ expect(first).toMatchObject({state:'running',stdout:'é',stdout_bytes:2,stderr_bytes:0})
+ const unchanged=await call(receiver,{owner:'c1',op:'status',args:{job_id:job,known_stdout:'2',known_stderr:'0'},project,receiver_id:id})
+ expect(unchanged.result).toMatchObject({state:'running',stdout_bytes:2,stderr_bytes:0})
+ expect('stdout' in unchanged.result).toBe(false)
+ expect('stderr' in unchanged.result).toBe(false)
+ const cancelled=await call(receiver,{owner:'c1',op:'cancel',args:{job_id:job},project,receiver_id:id})
+ expect(cancelled.result.state).toBe('cancelled')
+})
 
  test('rejects workspace escapes for exec and file operations',async()=>{
   const {receiver,policy,dir}=setup()
@@ -144,6 +188,75 @@ describe('RemoteReceiver',()=>{
   expect(existsSync(workspace)).toBe(true)
   await expect(send(receiver,{owner:'c2',op:'file.upload.abort',args:{direction:'upload',transfer_id:transfer},project,receiver_id:id})).rejects.toThrow('transfer belongs to another owner')
   const abort=await call(receiver,{owner:'c1',op:'file.upload.abort',args:{direction:'upload',transfer_id:transfer},project,receiver_id:id})
+  expect(abort.result).toEqual({ok:true})
+ })
+
+ test('job operations do not resolve or create workspace',async()=>{
+  const {receiver,policy,dir}=setup()
+  policy.enable(true)
+  const id=policy.settings().receiver_id
+  const workspace=join(dir,'workspaces',project)
+  for(const op of ['status','output','cancel']){
+   await expect(send(receiver,{owner:'c1',op,args:{job_id:job},project,receiver_id:id})).rejects.toThrow('unknown job')
+  }
+  expect(existsSync(workspace)).toBe(false)
+  mkdirSync(join(dir,'workspaces'),{recursive:true})
+  writeFileSync(workspace,'blocked')
+  for(const op of ['status','output','cancel']){
+   await expect(send(receiver,{owner:'c1',op,args:{job_id:job},project,receiver_id:id})).rejects.toThrow('unknown job')
+  }
+ })
+
+ test('file chunks and abort do not resolve workspace after opening',async()=>{
+  const {receiver,policy,dir}=setup()
+  const checkoutPath=join(dir,'checkout')
+  mkdirSync(checkoutPath,{recursive:true})
+  git(checkoutPath,['init','-q'])
+  const checkout=realpathSync(checkoutPath)
+  policy.checkout(project,checkout)
+  policy.enable(true)
+  const id=policy.settings().receiver_id
+  const upload='a'.repeat(32)
+  const download='b'.repeat(32)
+  const uploadPath=join(checkout,'upload.txt')
+  const source=join(checkout,'source.txt')
+  writeFileSync(source,'hello')
+  await call(receiver,{owner:'c1',op:'file.upload.begin',args:{direction:'upload',transfer_id:upload,path:uploadPath,total:3,sha256:'0'.repeat(64)},project,receiver_id:id})
+  await call(receiver,{owner:'c1',op:'file.download.begin',args:{direction:'download',transfer_id:download,path:source},project,receiver_id:id})
+  rmSync(join(checkout,'.git'),{recursive:true,force:true})
+  const chunk=await call(receiver,{owner:'c1',op:'file.upload.chunk',args:{direction:'upload',transfer_id:upload,offset:0,data:Buffer.from('he').toString('base64')},project,receiver_id:id})
+  expect(chunk.result).toEqual({offset:2})
+  const read=await call(receiver,{owner:'c1',op:'file.download.chunk',args:{direction:'download',transfer_id:download,offset:0,length:2},project,receiver_id:id})
+  expect(read.result).toEqual({offset:2,data:Buffer.from('he').toString('base64'),eof:false})
+  await expect(send(receiver,{owner:'c1',op:'file.verify',args:{direction:'upload',path:source,revision:'HEAD'},project,receiver_id:id})).rejects.toThrow('not a git checkout')
+  await expect(send(receiver,{owner:'c1',op:'file.upload.finish',args:{direction:'upload',transfer_id:upload},project,receiver_id:id})).rejects.toThrow('not a git checkout')
+  const aborted=await call(receiver,{owner:'c1',op:'file.upload.abort',args:{direction:'upload',transfer_id:upload},project,receiver_id:id})
+  expect(aborted.result).toEqual({ok:true})
+  const abortedDownload=await call(receiver,{owner:'c1',op:'file.download.abort',args:{direction:'download',transfer_id:download},project,receiver_id:id})
+  expect(abortedDownload.result).toEqual({ok:true})
+ })
+
+ test('file chunks and abort keep receiver, project and owner checks',async()=>{
+  const {receiver,policy,dir}=setup()
+  policy.enable(true)
+  const id=policy.settings().receiver_id
+  const workspace=join(dir,'workspaces',project)
+  const transfer='c'.repeat(32)
+  await call(receiver,{owner:'c1',op:'file.upload.begin',args:{direction:'upload',transfer_id:transfer,path:join(workspace,'file.txt'),total:3,sha256:'0'.repeat(64)},project,receiver_id:id})
+  const otherProject='b'.repeat(32)
+  const chunkArgs={direction:'upload',transfer_id:transfer,offset:0,data:Buffer.from('he').toString('base64')}
+  await expect(send(receiver,{owner:'c1',op:'file.upload.chunk',args:chunkArgs,project:otherProject,receiver_id:id})).rejects.toThrow('transfer belongs to another owner')
+  await expect(send(receiver,{owner:'c1',op:'file.upload.abort',args:{direction:'upload',transfer_id:transfer},project:otherProject,receiver_id:id})).rejects.toThrow('transfer belongs to another owner')
+  expect(existsSync(join(dir,'workspaces',otherProject))).toBe(false)
+  await expect(send(receiver,{owner:'c1',op:'file.upload.chunk',args:chunkArgs,project,receiver_id:'0'.repeat(32)})).rejects.toThrow('receiver changed')
+  policy.enable(false)
+  await expect(send(receiver,{owner:'c1',op:'file.upload.abort',args:{direction:'upload',transfer_id:transfer},project,receiver_id:id})).rejects.toThrow('remote disabled')
+  policy.enable(true)
+  const current=policy.settings().receiver_id
+  await expect(send(receiver,{owner:'c1',op:'file.upload.chunk',args:chunkArgs,project,receiver_id:id})).rejects.toThrow('receiver changed')
+  const chunk=await call(receiver,{owner:'c1',op:'file.upload.chunk',args:chunkArgs,project,receiver_id:current})
+  expect(chunk.result).toEqual({offset:2})
+  const abort=await call(receiver,{owner:'c1',op:'file.upload.abort',args:{direction:'upload',transfer_id:transfer},project,receiver_id:current})
   expect(abort.result).toEqual({ok:true})
  })
 })

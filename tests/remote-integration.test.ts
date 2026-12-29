@@ -4,6 +4,7 @@ import {existsSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync} f
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {Broker} from '../src/broker'
+import {adaptivePollDelay} from '../src/remote-controller'
 import type {Decision} from '../src/remote-policy'
 import type {CoordinatorBinding} from '../src/types'
 
@@ -66,6 +67,7 @@ async function pair(opts:{enabled?:boolean;hosts?:string[]}={}){
  const approvalQueue:{requestId:string;windowKey:string}[]=[]
  let extraHosts:any[]=[]
  let onPayload:((payload:any)=>void|Promise<void>)|undefined
+ let onResult:((payload:any,result:any)=>any)|undefined
  let closeWindow=async()=>{}
  const reply=(event:any,body:object)=>a.fetch(new Request(a.url+'/api/remote/reply',{method:'POST',headers:{authorization:'Bearer '+a.hostToken,'content-type':'application/json'},body:JSON.stringify({requestId:event.requestId,windowKey:event.windowKey,...body})}))
  const handle=async(event:any)=>{
@@ -88,9 +90,14 @@ async function pair(opts:{enabled?:boolean;hosts?:string[]}={}){
   if(failR)failRemote--
   const response=await receiver.fetch(new Request(receiver.url+'/api/remote/inbound',{method:'POST',headers:{authorization:'Bearer '+receiver.hostToken,'content-type':'application/json'},body:JSON.stringify({envelope:event.envelope,client:1,window:event.windowKey})}))
   const data=await response.json()
+  let result:any=data
+  if(response.ok&&onResult&&data&&typeof data.body==='string'){
+   const inner=JSON.parse(data.body)
+   result={...data,body:JSON.stringify(onResult(payload,inner)??inner)}
+  }
   if(fail)return reply(event,{error:'remote host disconnected'})
   if(failR)return reply(event,{error:'remote host disconnected',remote:true})
-  return reply(event,response.ok?{result:data}:{error:typeof data?.error==='string'?data.error:'remote rejected',remote:true})
+  return reply(event,response.ok?{result}:{error:typeof data?.error==='string'?data.error:'remote rejected',remote:true})
  }
  const openWindow=async()=>{
   const stream=await a.fetch(new Request(`${a.url}/window/stream?windowKey=${encodeURIComponent(owner.windowKey)}`,{headers:{authorization:'Bearer '+a.hostToken}}))
@@ -142,7 +149,7 @@ async function pair(opts:{enabled?:boolean;hosts?:string[]}={}){
    const response=await a.fetch(new Request(a.url+'/api/remote/settings',{method:'POST',headers:{authorization:'Bearer '+a.hostToken,'content-type':'application/json'},body:JSON.stringify({action:'revoke'})}))
    if(!response.ok)throw new Error('revoke failed')
   }
-  return {a,b,owner,dirA,dirB:receiverDirs[names[0]],rootA,rootB:roots.b,rootC:roots.c,project,receiverId,approvals,details,errors,tool,payloads,sentFor,dispatched,reconnectWindow,waitJob,revoke,setPayloadHook:(fn:(payload:any)=>void|Promise<void>)=>{onPayload=fn},setOffline:(values:string[])=>{extraHosts=values.map((name,index)=>({id:900+index,name,state:'disconnected',kind:'remote'}))},failExec:(count:number)=>{failExec=count},failExecRemote:(count:number)=>{failRemote=count},holdStatus:(hold:boolean)=>{holdStatus=hold},rejectStatus:(reject:boolean)=>{rejectStatus=reject},deferApproval:(on:boolean)=>{deferApproval=on},pendingApprovals:()=>approvalQueue,resolveApproval:(value:Decision)=>{const event=approvalQueue.shift();if(!event)throw new Error('no pending approval');return reply(event,{result:value})}}
+  return {a,b,owner,dirA,dirB:receiverDirs[names[0]],rootA,rootB:roots.b,rootC:roots.c,project,receiverId,approvals,details,errors,tool,payloads,sentFor,dispatched,reconnectWindow,waitJob,revoke,setPayloadHook:(fn:(payload:any)=>void|Promise<void>)=>{onPayload=fn},setResultHook:(fn:(payload:any,result:any)=>any)=>{onResult=fn},setOffline:(values:string[])=>{extraHosts=values.map((name,index)=>({id:900+index,name,state:'disconnected',kind:'remote'}))},failExec:(count:number)=>{failExec=count},failExecRemote:(count:number)=>{failRemote=count},holdStatus:(hold:boolean)=>{holdStatus=hold},rejectStatus:(reject:boolean)=>{rejectStatus=reject},deferApproval:(on:boolean)=>{deferApproval=on},pendingApprovals:()=>approvalQueue,resolveApproval:(value:Decision)=>{const event=approvalQueue.shift();if(!event)throw new Error('no pending approval');return reply(event,{result:value})}}
  }
 
 test('discovers disabled then enabled receivers without manual config and resolves the project workspace',async()=>{
@@ -752,5 +759,95 @@ test('revalidates receiver and workspace changes while approval is pending',asyn
  expect([400,403,409]).toContain((await workspacePending).status)
  expect(p.dispatched('exec')).toBe(0)
  expect(p.details).toHaveLength(2)
+ expect(p.errors).toEqual([])
+})
+
+test('adaptive polling starts fast and slows toward two seconds',async()=>{
+ const delays=[0,1,2,3,4,5,6,7,32].map(adaptivePollDelay)
+ expect(delays[0]).toBeGreaterThan(0)
+ expect(delays[0]).toBeLessThanOrEqual(150)
+ for(let index=1;index<delays.length;index++)expect(delays[index]).toBeGreaterThanOrEqual(delays[index-1])
+ expect(delays.at(-1)).toBeGreaterThanOrEqual(1500)
+ expect(delays.at(-1)).toBeLessThanOrEqual(2000)
+})
+
+test('reuses stream byte metadata and omits unchanged tails across polls and status calls',async()=>{
+ const p=await pair()
+ let metadata=true
+ let omitted=0
+ p.setResultHook((payload,result)=>{
+  if(payload.op!=='status'||!result||typeof result.state!=='string')return result
+  if(!metadata){
+   const legacy={...result}
+   delete legacy.stdout_bytes
+   delete legacy.stderr_bytes
+   return legacy
+  }
+  if(result.state==='running'&&result.stdout_bytes!==undefined&&payload.args.known_stdout===String(result.stdout_bytes)&&!('stdout' in result))omitted++
+  return result
+ })
+ const waitForGo="const fs=require('node:fs');process.stdout.write('started');while(!fs.existsSync('go.txt'))Bun.sleepSync(10);process.stdout.write('finished');"
+ p.approvals.push('once')
+ const started=await p.tool('remote_exec',{host:'b',argv:[process.execPath,'-e',waitForGo],cwd:p.rootB,background:true})
+ expect(started.status).toBe(200)
+ const jobId=started.body.job_id
+ const statusPayloads=(id=jobId)=>p.payloads('status').filter(payload=>payload.args?.job_id===id)
+ await until(()=>statusPayloads().some(payload=>payload.args.known_stdout===String(Buffer.byteLength('started'))))
+ const first=statusPayloads()[0]
+ expect(first.args).not.toHaveProperty('known_stdout')
+ expect(first.args).not.toHaveProperty('known_stderr')
+ const reused=statusPayloads().find(payload=>payload.args.known_stdout===String(Buffer.byteLength('started')))!
+ expect(reused.args.known_stdout).toBe(String(Buffer.byteLength('started')))
+ expect(reused.args.known_stderr).toBe('0')
+ await until(()=>omitted>0)
+ const running=await p.tool('remote_job',{action:'status',job_id:jobId})
+ expect(running.status).toBe(200)
+ expect(running.body.stdout).toContain('started')
+ expect(running.body).not.toHaveProperty('stdout_bytes')
+ expect(running.body).not.toHaveProperty('stderr_bytes')
+ writeFileSync(join(p.rootB,'go.txt'),'go')
+ const done=await p.waitJob(jobId)
+ expect(done.body).toMatchObject({job_id:jobId,state:'done',exitCode:0})
+ expect(done.body.stdout).toContain('started')
+ expect(done.body.stdout).toContain('finished')
+ expect(done.body).not.toHaveProperty('stdout_bytes')
+ metadata=false
+ const legacyScript="const fs=require('node:fs');process.stdout.write('legacy');while(!fs.existsSync('go2.txt'))Bun.sleepSync(10);process.stdout.write('done');"
+ p.approvals.push('once')
+ const legacy=await p.tool('remote_exec',{host:'b',argv:[process.execPath,'-e',legacyScript],cwd:p.rootB,background:true})
+ expect(legacy.status).toBe(200)
+ const legacyId=legacy.body.job_id
+ await until(()=>statusPayloads(legacyId).length>=1)
+ expect(statusPayloads(legacyId).every(payload=>!('known_stdout' in payload.args)&&!('known_stderr' in payload.args))).toBe(true)
+ writeFileSync(join(p.rootB,'go2.txt'),'go')
+ const legacyDone=await p.waitJob(legacyId)
+ expect(legacyDone.body).toMatchObject({job_id:legacyId,state:'done',exitCode:0})
+ expect(legacyDone.body.stdout).toContain('legacy')
+ expect(legacyDone.body.stdout).toContain('done')
+ expect(statusPayloads(legacyId).every(payload=>!('known_stdout' in payload.args)&&!('known_stderr' in payload.args))).toBe(true)
+ expect(p.errors).toEqual([])
+})
+
+test('recovers background polling after status failures and reconnect',async()=>{
+ const waitForGo="const fs=require('node:fs');while(!fs.existsSync('go.txt'))Bun.sleepSync(10);process.stdout.write('recovered');fs.writeFileSync('finished.txt','done');"
+ const p=await pair()
+ p.holdStatus(true)
+ p.approvals.push('once')
+ const started=await p.tool('remote_exec',{host:'b',argv:[process.execPath,'-e',waitForGo],cwd:p.rootB,background:true})
+ expect(started.status).toBe(200)
+ const jobId=started.body.job_id
+ const state=()=>p.a.store.db.query<{state:string},[string]>('SELECT state FROM remote_jobs WHERE job_id=?').get(jobId)?.state
+ await until(()=>state()==='unknown')
+ writeFileSync(join(p.rootB,'go.txt'),'go')
+ await until(()=>existsSync(join(p.rootB,'finished.txt')))
+ await p.reconnectWindow()
+ p.holdStatus(false)
+ await until(()=>state()==='done')
+ const status=await p.tool('remote_job',{action:'status',job_id:jobId})
+ expect(status.status).toBe(200)
+ expect(status.body).toMatchObject({job_id:jobId,state:'done',exitCode:0})
+ expect(status.body.stdout).toContain('recovered')
+ const wakes=()=>p.a.store.db.query<{id:string;text:string},[string]>('SELECT id,text FROM wakes WHERE coordinatorId=?').all(p.owner.id).filter(wake=>wake.text.includes(jobId))
+ await until(()=>wakes().length===1)
  expect(p.errors).toEqual([])
 })
