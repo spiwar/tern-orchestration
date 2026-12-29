@@ -471,14 +471,14 @@ export class RemoteController{
   const action=args.action
   if(action!=='list'&&action!=='status'&&action!=='output'&&action!=='cancel')throw new Error('invalid remote_job action')
   if(action==='list'){
-   if(args.job_id!==undefined||args.offset!==undefined||args.stream!==undefined)throw new Error('invalid remote_job args')
    const rows=this.b.store.db.query<JobRow,[string]>('SELECT * FROM remote_jobs WHERE owner=? ORDER BY started_at,rowid').all(binding.id)
    return {jobs:rows.map(row=>this.jobView(row))}
   }
   const job_id=jobIdArg(args.job_id)
-  if(args.stream!==undefined&&args.stream!=='stdout'&&args.stream!=='stderr')throw new Error('invalid stream')
-  if(args.offset!==undefined&&(typeof args.offset!=='number'||!Number.isSafeInteger(args.offset)||args.offset<0))throw new Error('invalid offset')
-  if(action!=='output'&&(args.stream!==undefined||args.offset!==undefined))throw new Error('invalid remote_job args')
+  if(action==='output'){
+   if(args.stream!==undefined&&args.stream!=='stdout'&&args.stream!=='stderr')throw new Error('invalid stream')
+   if(args.offset!==undefined&&(typeof args.offset!=='number'||!Number.isSafeInteger(args.offset)||args.offset<0))throw new Error('invalid offset')
+  }
   const row=this.ownedRow(binding.id,job_id)
   if(action==='status'){
    if(isTerminal(row.state))return this.jobView(row)
