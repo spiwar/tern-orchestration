@@ -1991,8 +1991,8 @@ local names = labels(shown)
 assert(names["Cancel"] and names["Allow once"] and names["Allow for this session"] and names["Always allow for this project"])
 assert(shown[1].label == "Cancel" and names["Allow once"].confirm == true and names["Always allow for this project"].confirm == true)
 assert(names["Allow once"].detail == "Allows this one action only.")
-assert(names["Allow for this session"].detail == "Allows Codex session on pane 1 until it reconnects. Commands are not sandboxed.")
-assert(names["Always allow for this project"].detail == "All coordinator harnesses on this host, including after restart.")
+assert(names["Allow for this session"].detail == "Allows Codex session on pane 1 until it reconnects. Commands are not sandboxed. Grants include remote overwrites; explicit local overwrite remains once only.")
+assert(names["Always allow for this project"].detail == "All coordinator harnesses on this host, including after restart. Grants include remote overwrites; explicit local overwrite remains once only.")
 assert(not names["Allow once"].detail:find("Host:", 1, true) and not names["Always allow for this project"].detail:find(root, 1, true))
 assert(not names["Always allow for this project"].label:find("Codex", 1, true) and not names["Always allow for this project"].detail:find("Codex", 1, true))
 local preview = ""
@@ -2113,9 +2113,9 @@ for _, item in ipairs(shown) do names[item.label] = item end
 assert(names["Cancel"] and names["Allow once"] and not names["Allow for this session"])
 local session = names["Allow for Claude session · pane 2"]
 assert(session and session.confirm == true and session.decision == "session")
-assert(session.detail == "Allows Claude session on pane 2 until it reconnects. Commands are not sandboxed.")
+assert(session.detail == "Allows Claude session on pane 2 until it reconnects. Commands are not sandboxed. Grants include remote overwrites; explicit local overwrite remains once only.")
 assert(names["Always allow for this project"] and names["Always allow for this project"].confirm == true)
-assert(names["Always allow for this project"].detail == "All coordinator harnesses on this host, including after restart.")
+assert(names["Always allow for this project"].detail == "All coordinator harnesses on this host, including after restart. Grants include remote overwrites; explicit local overwrite remains once only.")
 assert(not names["Always allow for this project"].label:find("Claude", 1, true) and not names["Always allow for this project"].detail:find("Claude", 1, true))
 assert(ask("b2", {label = "Allow once", confirm = true, decision = "once"}, nil).error == "Focus the requesting pane and try again")
 local pending
@@ -2269,7 +2269,7 @@ for _, item in ipairs(shown) do
 	end
 end
 assert(chunks > 0 and preview == expected and shown[#shown].label == "Details " .. chunks .. "/" .. chunks)
-assert(project.detail == "All coordinator harnesses on this host, including after restart.")
+assert(project.detail == "All coordinator harnesses on this host, including after restart. Grants include remote overwrites; explicit local overwrite remains once only.")
 assert(not string.find(project.detail, "aaaa", 1, true))
 assert(not string.find(project.label, "\\r", 1, true) and not string.find(project.label, "\\n", 1, true))
 `))
@@ -2320,7 +2320,7 @@ local function check(items)
 	assert(names["Allow once"] and names["Allow for this session"] and names["Always allow for this project"])
 	assert(names["Allow once"].confirm == true and names["Allow for this session"].confirm == true and names["Always allow for this project"].confirm == true)
 	assert(names["Allow once"].detail == "Allows this one action only." and not names["Always allow for this project"].detail:find("aé", 1, true))
-	assert(names["Always allow for this project"].detail == "All coordinator harnesses on this host, including after restart.")
+	assert(names["Always allow for this project"].detail == "All coordinator harnesses on this host, including after restart. Grants include remote overwrites; explicit local overwrite remains once only.")
 	return names
 end
 assert(ask("p1"))
@@ -2450,6 +2450,119 @@ cx.window_key = function() return "stale" end
 pending({status = 200, body = {enabled = false}}, fresh)
 cx.window_key = original_window_key
 focused = 1
+assert(#menus == 0 and #actions == 0)
+`))
+
+test('remote jobs bind existing checkouts and restore managed workspaces with target warnings and stale guards',()=>run(`
+local fresh = table.clone(cx)
+fresh.window_key = function() return "win" end
+local actions, bodies, menus, prompts, values = {}, {}, {}, {}, {}
+local checkout_response = {enabled = false, checkouts = {{project = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", path = "/work/a"}}}
+local stale_prompt = false
+local function record_pick(_, options)
+	table.insert(menus, options.items)
+	local want = type(choice) == "table" and table.remove(choice, 1) or choice
+	return {next = function(_, callback)
+		for _, item in ipairs(options.items) do
+			if want == item.label then callback(item, nil, fresh); return end
+		end
+	end}
+end
+local function prompt_mock(_, options)
+	table.insert(prompts, options)
+	local value = table.remove(values, 1)
+	local context = fresh
+	if stale_prompt then
+		context = table.clone(fresh)
+		context.window_key = function() return "stale" end
+	end
+	return {next = function(_, callback) callback(value, nil, context) end}
+end
+cx.pick = record_pick
+fresh.pick = record_pick
+cx.prompt = prompt_mock
+fresh.prompt = prompt_mock
+tern.fetch = function(path, options, callback)
+	assert(path == "/api/remote/settings" and options.method == "POST")
+	assert(options.headers.authorization == "Bearer host")
+	local body = options.body
+	table.insert(actions, body.action)
+	table.insert(bodies, body)
+	local response = checkout_response
+	if body.action == "checkout" then
+		response = body.path == "" and {enabled = false} or {enabled = false, checkouts = {{project = body.project, path = body.path}}}
+	end
+	callback({status = 200, body = response}, fresh)
+end
+local function labels(items)
+	local out = {}
+	for _, item in ipairs(items) do out[item.label] = item end
+	return out
+end
+local warning = "Changing the workspace invalidates all grants to this receiver and disconnects existing remote job tracking (receiver ID rotates)."
+choice = nil
+commands.remote_jobs(cx)
+local first = labels(menus[1])
+assert(actions[1] == "status" and #actions == 1)
+assert(first["Local receiver: disabled"] and first["Use existing checkout…"])
+assert(first["Use existing checkout…"].action == "use_checkout")
+local listed = first["Restore managed workspace · aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+assert(listed and listed.detail == "/work/a" and listed.action == "restore")
+actions, bodies, menus, prompts, values = {}, {}, {}, {}, {" /managed/a ", " /checkout/a "}
+choice = {"Use existing checkout…", "Bind existing checkout"}
+commands.remote_jobs(cx)
+assert(actions[1] == "status" and actions[2] == "checkout" and #bodies == 2)
+assert(bodies[2].action == "checkout" and bodies[2].project == "/managed/a" and bodies[2].path == "/checkout/a")
+assert(#prompts == 2 and prompts[1].placeholder == "Managed workspace path or project ID" and prompts[2].placeholder == "Existing git checkout path")
+local confirm_menu = labels(menus[2])
+assert(confirm_menu["Cancel"] and confirm_menu["Bind existing checkout"] and confirm_menu["Bind existing checkout"].confirm == true)
+assert(string.find(confirm_menu["Bind existing checkout"].detail, "/managed/a", 1, true))
+assert(string.find(confirm_menu["Bind existing checkout"].detail, "/checkout/a", 1, true))
+assert(string.find(confirm_menu["Bind existing checkout"].detail, warning, 1, true))
+assert(toast == "Existing checkout bound" and string.find(fresh.detail, "/checkout/a", 1, true))
+actions, bodies, menus, prompts, values = {}, {}, {}, {}, {}
+choice = {"Restore managed workspace · aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "Restore managed workspace"}
+commands.remote_jobs(cx)
+assert(actions[1] == "status" and actions[2] == "checkout" and #bodies == 2)
+assert(bodies[2].action == "checkout" and bodies[2].project == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" and bodies[2].path == "")
+local restore_menu = labels(menus[2])
+assert(restore_menu["Restore managed workspace"] and restore_menu["Restore managed workspace"].confirm == true)
+assert(string.find(restore_menu["Restore managed workspace"].detail, "/work/a", 1, true))
+assert(string.find(restore_menu["Restore managed workspace"].detail, warning, 1, true))
+assert(toast == "Managed workspace restored")
+actions, menus, prompts, values = {}, {}, {}, {nil}
+choice = {"Use existing checkout…"}
+commands.remote_jobs(cx)
+assert(#actions == 1 and #prompts == 1 and toast ~= "Existing checkout bound")
+actions, menus, prompts, values = {}, {}, {}, {"   "}
+choice = {"Use existing checkout…"}
+commands.remote_jobs(cx)
+assert(#actions == 1 and #prompts == 1 and toast == "Remote jobs")
+actions, menus, prompts, values = {}, {}, {}, {"workspace", "checkout"}
+choice = {"Use existing checkout…", "Cancel"}
+commands.remote_jobs(cx)
+assert(#actions == 1 and #prompts == 2 and toast ~= "Existing checkout bound")
+actions, menus, prompts, values = {}, {}, {}, {"workspace"}
+choice = {"Use existing checkout…"}
+stale_prompt = true
+commands.remote_jobs(cx)
+stale_prompt = false
+assert(#actions == 1 and #prompts == 1 and toast ~= "Existing checkout bound")
+checkout_response = {enabled = false}
+actions, menus, prompts, values = {}, {}, {}, {}
+choice = nil
+commands.remote_jobs(cx)
+local empty_menu = labels(menus[1])
+assert(empty_menu["Local receiver: disabled"] and empty_menu["Enable local receiver"])
+assert(not empty_menu["Restore managed workspace · aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"])
+actions, menus = {}, {}
+local pending
+tern.fetch = function(_, _, callback) pending = callback end
+commands.remote_jobs(cx)
+assert(pending and #menus == 0)
+local stale = table.clone(fresh)
+stale.window_key = function() return "stale" end
+pending({status = 200, body = {enabled = false}}, stale)
 assert(#menus == 0 and #actions == 0)
 `))
 

@@ -3386,9 +3386,9 @@ function monitor.remote_approve(b, x, cx, pane)
 	local pages = math.ceil(#chunks / page_size)
 	local session_label = background and ("Allow for " .. provider_label .. " session · pane " .. pane_label) or "Allow for this session"
 	local session_detail = "Allows " .. provider_label .. " session on pane " .. pane_label
-		.. " until it reconnects. Commands are not sandboxed."
+		.. " until it reconnects. Commands are not sandboxed. Grants include remote overwrites; explicit local overwrite remains once only."
 	local project_label = "Always allow for this project"
-	local project_detail = "All coordinator harnesses on this host, including after restart."
+	local project_detail = "All coordinator harnesses on this host, including after restart. Grants include remote overwrites; explicit local overwrite remains once only."
 	local once_detail = once_only and "Overwrite approved once only." or "Allows this one action only."
 	local decision_labels = {once = "Allow once"}
 	if not once_only then
@@ -3517,8 +3517,11 @@ function monitor.remote_jobs(cx)
 		table.insert(items, {label = warning_clients})
 		table.insert(items, {label = warning_sandbox})
 	end
-	local function request(action, callback)
-		broker_request(b, "/api/remote/settings", {action = action}, function(result, next_cx)
+	local function request(action, extra, callback)
+		if type(extra) == "function" then callback, extra = extra, nil end
+		local payload = {action = action}
+		if type(extra) == "table" then for key, value in pairs(extra) do payload[key] = value end end
+		broker_request(b, "/api/remote/settings", payload, function(result, next_cx)
 			if stopped or not next_cx or not monitor.focus_unchanged(token, next_cx) then return end
 			local data, err = broker_result(result)
 			if not data or type(data.enabled) ~= "boolean" then
@@ -3527,6 +3530,56 @@ function monitor.remote_jobs(cx)
 			end
 			callback(data, next_cx)
 		end)
+	end
+	local function checkout_mappings(data)
+		local mappings = {}
+		if type(data.checkouts) ~= "table" then return mappings end
+		for _, mapping in ipairs(data.checkouts) do
+			if type(mapping) == "table" and type(mapping.project) == "string" and mapping.project ~= ""
+				and type(mapping.path) == "string" and mapping.path ~= "" then
+				table.insert(mappings, {project = mapping.project, path = mapping.path})
+			end
+		end
+		return mappings
+	end
+	local function checkout_flow(context_cx)
+		context_cx:prompt({placeholder = "Managed workspace path or project ID", action = "use"}):next(function(workspace, _, workspace_cx)
+			if workspace == nil or not workspace_cx or not monitor.focus_unchanged(token, workspace_cx) then return end
+			local project = string.match(workspace, "^%s*(.-)%s*$") or ""
+			if project == "" then
+				workspace_cx:toast("error", "Remote jobs", "Enter a managed workspace path or project ID")
+				return
+			end
+			workspace_cx:prompt({placeholder = "Existing git checkout path", action = "use"}):next(function(checkout, _, checkout_cx)
+				if checkout == nil or not checkout_cx or not monitor.focus_unchanged(token, checkout_cx) then return end
+				local path = string.match(checkout, "^%s*(.-)%s*$") or ""
+				if path == "" then
+					checkout_cx:toast("error", "Remote jobs", "Enter an existing git checkout path")
+					return
+				end
+				confirm(checkout_cx, "Use existing checkout?", "Bind existing checkout",
+					"Workspace: " .. project .. " · Checkout: " .. path
+					.. " · Changing the workspace invalidates all grants to this receiver and disconnects existing remote job tracking (receiver ID rotates).",
+					function(confirm_cx)
+						if not monitor.focus_unchanged(token, confirm_cx) then return end
+						request("checkout", {project = project, path = path}, function(_, done_cx)
+							done_cx:toast("success", "Existing checkout bound",
+								"Workspace: " .. project .. " · Checkout: " .. path)
+						end)
+					end)
+			end)
+		end)
+	end
+	local function restore_mapping(context_cx, mapping)
+		confirm(context_cx, "Restore managed workspace?", "Restore managed workspace",
+			"Workspace: " .. mapping.project .. " · Checkout: " .. mapping.path
+			.. " · Changing the workspace invalidates all grants to this receiver and disconnects existing remote job tracking (receiver ID rotates).",
+			function(confirm_cx)
+				if not monitor.focus_unchanged(token, confirm_cx) then return end
+				request("checkout", {project = mapping.project, path = ""}, function(_, done_cx)
+					done_cx:toast("success", "Managed workspace restored", "Workspace: " .. mapping.project)
+				end)
+			end)
 	end
 	local function confirm_enable(context_cx, callback)
 		local items = {{label = "Cancel"}}
@@ -3548,13 +3601,19 @@ function monitor.remote_jobs(cx)
 			end)
 		end)
 	end
-	local function open(next_cx, enabled)
+	local function open(next_cx, enabled, mappings)
 		local items = {
 			{label = "Cancel"},
 			{label = "Local receiver: " .. (enabled and "enabled" or "disabled"),
 				detail = enabled and "This machine accepts remote jobs." or "This local Tern installation does not accept remote jobs."},
 			{label = "Forget outbound grants", detail = "Clear saved remote job approvals on this machine."},
+			{label = "Use existing checkout…", action = "use_checkout",
+				detail = "Bind a remote project to an existing local git checkout."},
 		}
+		for _, mapping in ipairs(mappings) do
+			table.insert(items, {label = "Restore managed workspace · " .. mapping.project, action = "restore",
+				project = mapping.project, path = mapping.path, detail = mapping.path})
+		end
 		add_warnings(items)
 		if enabled then
 			table.insert(items, {label = "Disable local receiver",
@@ -3589,12 +3648,16 @@ function monitor.remote_jobs(cx)
 							done_cx:toast("success", "Local receiver enabled", warning)
 						end)
 					end)
+				elseif choice.action == "use_checkout" and choice.label == "Use existing checkout…" then
+					checkout_flow(result_cx)
+				elseif choice.action == "restore" and type(choice.project) == "string" and type(choice.path) == "string" then
+					restore_mapping(result_cx, choice)
 				end
 			end)
 		end)
 	end
 	request("status", function(data, next_cx)
-		open(next_cx, data.enabled == true)
+		open(next_cx, data.enabled == true, checkout_mappings(data))
 	end)
 end
 tern.command({id = "remote_jobs", title = "Orchestration: Remote jobs…", icon = "settings",
