@@ -7,7 +7,7 @@ import {matchCatalogModel,parseAgentCatalog} from '../src/agent-catalog'
 import {Broker} from '../src/broker'
 import {Store} from '../src/db'
 import {callTool} from '../src/mcp-server'
-import {defaultProfile,handoffMode,isTextOnlyMode,providerProfile,providerProfiles} from '../src/provider-profiles'
+import {defaultProfile,handoffLaunchMode,handoffMode,isTextOnlyMode,providerProfile,providerProfiles} from '../src/provider-profiles'
 import {inlineAgentNode,workerChatBlocks} from '../src/tsp-proxy'
 import {visualGuidance} from '../src/visual-guidance'
 import {settledWorker} from './helpers/settled-worker'
@@ -137,6 +137,45 @@ test('provider profiles own every built-in dialect and fall back cleanly for cus
  expect(providerProfile('claude').modeCandidates.auto.slice(0,2)).toEqual(['auto','bypassPermissions'])
  expect(providerProfile('codex').modeCandidates.auto.slice(0,3)).toEqual(['agent','auto','agent-full-access'])
  expect(defaultProfile.modeCandidates.auto.slice(0,4)).toEqual(['auto','agent','full-access','bypassPermissions'])
+})
+
+test('handoff launch policy uses raw ACP labels for omp targets and preserves restrictions',()=>{
+ for(const [source,label,expected] of [
+  ['agy','Default',undefined],['antigravity','Default',undefined],['claude','Default',undefined],['anthropic','Default',undefined],
+  ['zcode','Build',undefined],['custom','Build','ask'],
+  ['codex','Agent',undefined],['copilot','Agent',undefined],['agy','Auto',undefined],['devin','Smart',undefined],['devin','Smart Approval',undefined],
+  ['zcode','Guarded',undefined],['codex','Full access',undefined],['codex','Bypass Permissions',undefined],['codex','Approve All',undefined],
+  ['claude','Bypass Permissions',undefined],['claude','agent-full-access',undefined],['claude','Approve All',undefined],['codex','Agent (full access)',undefined],
+  ['devin','Bypass',undefined],['zcode','yolo',undefined],['copilot','Autopilot',undefined],['copilot','Allow all',undefined],['copilot','Full access',undefined],
+  ['devin','Ask','ask'],['copilot','Ask for approval','ask'],['codex','Workspace write','ask'],['claude','Ask','ask'],['agy','ask','ask'],
+  ['agy','Plan mode','read-only'],['claude','Plan','read-only'],['codex','Read-only','read-only'],['devin','Plan','read-only'],
+  ['devin','read-only','read-only'],['zcode','plan','read-only'],['zcode','read-only','read-only'],['custom','plan','read-only'],
+  ['claude','Accept Edits','accept-edits'],['agy','Accept Edits','accept-edits'],['zcode','Edit','accept-edits'],
+  ['devin','Code','accept-edits'],['devin','Accept Edits','accept-edits'],
+  ['custom','Mystery mode','ask'],['devin','Default','ask'],['custom','constructor','ask'],
+ ] as const) expect(handoffLaunchMode(source,'omp','auto',label)).toBe(expected)
+ for(const [source,mode,expected] of [
+  ['codex',undefined,'ask'],['custom',undefined,'ask'],['codex','full-access',undefined],['codex','auto',undefined],
+  ['codex','ask','ask'],['codex','read-only','read-only'],['codex','accept-edits','accept-edits'],
+ ] as const) expect(handoffLaunchMode(source,'omp',mode)).toBe(expected)
+})
+
+test('handoff launch policy maps native omp modes to ACP without elevating',()=>{
+ for(const [label,expected] of [
+  ['Normal','auto'],['Default','auto'],['Auto','auto'],['Full access','auto'],['yolo','auto'],
+  ['Always ask','ask'],['always-ask','ask'],['always-ask-cached','ask'],['--approval-mode=always-ask','ask'],
+  ['Write','accept-edits'],['Accept edits','accept-edits'],['Plan','read-only'],['Plan mode','read-only'],['Read-only','read-only'],
+  ['Mystery','accept-edits'],
+ ] as const) expect(handoffLaunchMode('omp','claude','accept-edits',label)).toBe(expected)
+ for(const [mode,expected] of [
+  [undefined,'auto'],['full-access','auto'],['auto','auto'],['ask','ask'],['read-only','read-only'],['accept-edits','accept-edits'],
+ ] as const) expect(handoffLaunchMode('omp','codex',mode)).toBe(expected)
+ expect([
+  handoffLaunchMode('agy','codex','full-access','Default'),
+  handoffLaunchMode('agy','codex',undefined,'Default'),
+  handoffLaunchMode('omp','omp','full-access','plan'),
+  handoffLaunchMode('omp','omp',undefined,'plan'),
+ ]).toEqual(['full-access','ask','full-access','ask'])
 })
 
 test('MCP probes only requested agents, caches discoveries, pins recent models, and routes model aliases',async()=>{

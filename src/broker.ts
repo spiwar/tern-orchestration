@@ -21,7 +21,7 @@ import {normalizePermissionMode,now,rid} from './types'
 import {fileURLToPath} from 'node:url'
 import {AcpWorkerRuntime,commandInput,isAllowOption,permissionOptions,permissionResult,type RuntimeHooks,type RuntimeStartOptions,type SteerResult} from './acp-runtime'
 import {discoverAgents,effortsForAgent,handoffAgents,type AgentSpec} from './agent-registry'
-import {isTextOnlyMode} from './provider-profiles'
+import {handoffLaunchMode,isTextOnlyMode,providerProfile} from './provider-profiles'
 import {CatalogProbeError,matchCatalogModel,ModelUnavailableError,probeAgentCatalog,unavailableModel} from './agent-catalog'
 import {buildHandoffPacket,captureGitSnapshot} from './handoff'
 import {Coordinators} from './coordinators'
@@ -67,7 +67,7 @@ const workerCompletion='Completion will wake this chat automatically — do not 
 type HandoffLaunch={ok:boolean;targetPane?:string;targetWindowKey?:string;connection?:string;error?:string}
 type DelegateReceipt={worker_id:string;dispatch_id:string;status:'running';idempotent_replay?:true}
 type HandoffReceipt={handoff_id:string;launched:boolean;source_pane?:string;target_pane?:string;agent:string;model?:string;effort?:string;placement:'tab'|'split';transcript_path:string;turns_included:number;turns_omitted:number;total_turns:number;workers_transferred:string[]}
-type CapturedTranscript={turns?:HandoffTurn[];cwd?:string;sourceAgent?:string}
+type CapturedTranscript={turns?:HandoffTurn[];cwd?:string;sourceAgent?:string;modeLabel?:string}
 type Caller={role:'host'}|{role:'coordinator'}|{role:'worker';dispatch:NonNullable<ReturnType<Store['dispatchForToken']>>}
 type Settlement={worker:WorkerRecord;questions:QuestionRecord[];retracted:WakeRow[];wake?:WakeRow;followUp?:DispatchRecord}
 type WorkerPinRange={node:string;from:number;to:number;of:string}
@@ -212,6 +212,7 @@ function visualMetaText(receipt:VisualReceipt){
  const meta={widgets:page.widgets,annotations:page.annotations,...(page.has_more?{widgets_total:receipt.widgets.length,next_offset:page.next_offset,has_more:true}:{})}
  return JSON.stringify(meta)
 }
+const launchModeRank:Record<NormalizedPermissionMode,number>={'read-only':0,ask:1,'accept-edits':2,auto:3,'full-access':3}
 
 export class Broker implements RuntimeHooks{
  server?:ReturnType<typeof Bun.serve>;token:string;url=''
@@ -784,7 +785,7 @@ export class Broker implements RuntimeHooks{
     if(capture.binding)this.requireBinding(capture.binding)
     else if(binding||this.coordinators.current(pane))throw new RequestError('stale transcript capture',409)
     this.transcriptCaptures.delete(String(b.request_id))
-    capture.resolve({turns:Array.isArray(b.turns)?b.turns:undefined,cwd:typeof b.cwd==='string'?b.cwd:undefined,sourceAgent:typeof b.source_agent==='string'?b.source_agent:undefined})
+    capture.resolve({turns:Array.isArray(b.turns)?b.turns:undefined,cwd:typeof b.cwd==='string'?b.cwd:undefined,sourceAgent:typeof b.source_agent==='string'?b.source_agent:undefined,modeLabel:typeof b.mode_label==='string'&&b.mode_label.trim()?b.mode_label.trim():undefined})
    }
    return json({ok:true})
   }
@@ -2708,11 +2709,30 @@ export class Broker implements RuntimeHooks{
   send(requestId)
   return promise
  }
- private async capturePaneContext(pane:string,windowKey:string,binding?:CoordinatorBinding,signal?:AbortSignal,sourceHint?:string){
-  let turns:HandoffTurn[]=[],cwd:string|undefined,sourceAgent:string|undefined
+ private async capturePaneContext(pane:string,windowKey:string,binding?:CoordinatorBinding,signal?:AbortSignal,sourceHint?:string,modeOnly=false){
+  let turns:HandoffTurn[]=[],cwd:string|undefined,sourceAgent:string|undefined,modeLabel:string|undefined
   const native=binding?.provider==='omp'||sourceHint==='omp'
+  let complete=false
+  if(modeOnly){
+   for(const windowFirst of [true,false]){
+    if(!pane||complete)break
+    this.checkHandoffSource(pane,binding,signal)
+    let r:CapturedTranscript
+    if(windowFirst){
+     const send=[...this.winSubs.get(windowKey)??[]].at(-1)
+     if(!send)continue
+     r=await this.requestCapture(pane,binding,requestId=>send({type:'capture_transcript',requestId,pane,modeOnly:true}))
+    }else{
+     if(!this.traySubs.get(pane)?.size)continue
+     r=await this.requestCapture(pane,binding,requestId=>this.emitMap(this.traySubs,pane,{type:'capture_transcript',requestId,modeOnly:true}))
+    }
+    modeLabel??=r.modeLabel
+    complete=!!modeLabel
+   }
+   return{turns,cwd,sourceAgent,modeLabel}
+  }
   for(const windowFirst of [native,!native]){
-   if(!pane||turns.length&&cwd&&sourceAgent)break
+   if(!pane||complete)break
    this.checkHandoffSource(pane,binding,signal)
    let r:CapturedTranscript
    if(windowFirst){
@@ -2724,9 +2744,14 @@ export class Broker implements RuntimeHooks{
     r=await this.requestCapture(pane,binding,requestId=>this.emitMap(this.traySubs,pane,{type:'capture_transcript',requestId}))
    }
    if(!turns.length&&r.turns?.length)turns=r.turns
-   cwd??=workspaceDirectory(r.cwd);sourceAgent||=r.sourceAgent
+   cwd??=workspaceDirectory(r.cwd);sourceAgent||=r.sourceAgent;modeLabel??=r.modeLabel
+   complete=!!(turns.length&&cwd&&(sourceAgent||(native&&(binding?.provider||sourceHint))))
+   if(windowFirst&&native&&complete&&!modeLabel&&this.traySubs.get(pane)?.size){
+    const trayMode=await this.requestCapture(pane,binding,requestId=>this.emitMap(this.traySubs,pane,{type:'capture_transcript',requestId,modeOnly:true}))
+    modeLabel??=trayMode.modeLabel
+   }
   }
-  return{turns,cwd,sourceAgent}
+  return{turns,cwd,sourceAgent,modeLabel}
  }
  private handoffSource(req:Request,input:Pick<HandoffInput,'pane'|'window_key'>,binding?:CoordinatorBinding){
   if(binding){
@@ -2779,19 +2804,27 @@ export class Broker implements RuntimeHooks{
   const transferWorkers=input.transfer_workers!==false
   const workers=source?this.store.workersForCoordinator(source.id):sourcePane?this.store.legacyWorkers(sourcePane):[]
   const selected=transferWorkers?workers.map(worker=>worker.id):[]
+  const suppliedModeOnly=!!input.transcript?.length&&(source?.provider??input.source_agent)==='omp'&&providerProfile(target.id).id!=='omp'
   const captured=input.transcript?.length
-   ?{turns:input.transcript,cwd:workspaceDirectory(input.cwd),sourceAgent:input.source_agent}
+   ?{turns:input.transcript,cwd:workspaceDirectory(input.cwd),sourceAgent:input.source_agent,modeLabel:suppliedModeOnly?(await this.capturePaneContext(sourcePane,sourceWindowKey,source,signal,input.source_agent,true)).modeLabel:undefined}
    :await this.capturePaneContext(sourcePane,sourceWindowKey,source,signal,input.source_agent)
   this.checkHandoffSource(sourcePane,source,signal)
   const cwd=captured.cwd??workspaceDirectory(source?.cwd)??workspaceDirectory(input.cwd)
   if(!cwd)throw new RequestError('Handoff cancelled: no existing working directory for the source conversation. Reopen it in the project folder and retry.',400)
   const sourceAgent=captured.sourceAgent||source?.provider||input.source_agent||'unknown'
+  const policySource=source?.provider||captured.sourceAgent||input.source_agent||'unknown'
   const git=await captureGitSnapshot(cwd)
   this.checkHandoffSource(sourcePane,source,signal)
   if(workspaceDirectory(cwd)!==cwd)throw new RequestError(`Handoff cancelled: working directory is no longer available: ${cwd}`,409)
   const handoffId=rid('h')
   const launch=[...this.winSubs.get(sourceWindowKey)??[]].at(-1)
-  const mode=normalizePermissionMode(input.mode)??this.paneModes.get(sourcePane)??(source?this.coordinators.modeOf(source.id):undefined)??'ask'
+  const explicitMode=normalizePermissionMode(input.mode)
+  const sourceMode=explicitMode??this.paneModes.get(sourcePane)??(source?this.coordinators.modeOf(source.id):undefined)
+  let mode=handoffLaunchMode(policySource,target.id,sourceMode,captured.modeLabel)
+  if(explicitMode!==undefined){
+   const explicitLaunch=handoffLaunchMode(policySource,target.id,explicitMode)
+   if(explicitLaunch!==undefined&&(mode===undefined||launchModeRank[explicitLaunch]<launchModeRank[mode]))mode=explicitLaunch
+  }
   let model=input.model,matched:CatalogModel|undefined
   if(model){
    const models=this.store.agentCatalog(target.id)[0]?.models??[]
@@ -2810,7 +2843,7 @@ export class Broker implements RuntimeHooks{
   })
   this.store.createHandoff({
    id:handoffId,sourcePane,sourceWindowKey,sourceAgent,sourceCoordinatorId:source?.id,
-   targetAgent:target.id,targetModel:model,targetEffort:input.effort,targetMode:mode,
+   targetAgent:target.id,targetModel:model,targetEffort:input.effort,...(mode!==undefined?{targetMode:mode}:{}),
    placement,cwd,brief:input.brief,nextStep:input.next_step,
    transcriptPath:packet.transcriptPath,turnsIncluded:packet.turnsIncluded,
    turnsOmitted:packet.turnsOmitted,totalTurns:packet.totalTurns,
@@ -2840,7 +2873,7 @@ export class Broker implements RuntimeHooks{
    signal?.addEventListener('abort',cancel,{once:true})
    launch({
     type:'launch_handoff',requestId:handoffId,
-    handoff:{id:handoffId,sourcePane,cwd,agent:target.id,model,effort:input.effort,mode,placement,prompt:packet.prompt},
+    handoff:{id:handoffId,sourcePane,sourceAgent:policySource,cwd,agent:target.id,model,effort:input.effort,...(mode!==undefined?{mode}:{}),placement,prompt:packet.prompt},
    })
    const launched=await promise.finally(()=>signal?.removeEventListener('abort',cancel))
    this.checkHandoffSource(sourcePane,source,signal)

@@ -287,10 +287,9 @@ local function shell_tokens(text)
 	end
 	return words
 end
-local function acp_source_from_args(acp)
+local function acp_source_from_tokens(tokens, start)
 	local session
-	local tokens = shell_tokens(acp)
-	local i = 1
+	local i = start or 1
 	while i <= #tokens do
 		local word = tokens[i]
 		local typed = string.match(word, "^%-%-typed=([%w_.-]+)$")
@@ -325,38 +324,63 @@ local function normalized_program(token)
 	base = string.gsub(base, "%.ps1$", "")
 	return base
 end
-local function command_provider(command)
-	local raw = text_value(command)
-	if not raw then return nil end
-	local acp = string.match(raw, "%f[%w]acp['\"]?%s+(.+)")
-	local source = acp and acp_source_from_args(acp)
-	if source then return string.lower(source) end
-	local tokens = shell_tokens(raw)
+local command_provider
+local function command_provider_tokens(tokens, inspect)
 	local i = 1
 	while i <= #tokens do
 		local word = tokens[i]
 		if word == "&" or word == "env" or string.match(word, "^[%w_]+=.*$") then
 			i += 1
-		elseif word == "tsp-wrap" then
+		elseif normalized_program(word) == "tsp-wrap" then
 			while i <= #tokens and tokens[i] ~= "--" do i += 1 end
 			i += 1
 		else
 			local prog = normalized_program(word)
 			if prog == "pwsh" or prog == "powershell" or prog == "cmd" or prog == "sh" or prog == "bash" or prog == "zsh" then
-				local sub
-				for j = i + 1, #tokens - 1 do
-					local opt = string.lower(tokens[j])
-					if opt == "-c" or opt == "-lc" or opt == "-cl" or opt == "-command" or opt == "/c" then
-						sub = tokens[j + 1]
-						break
+				local structured = prog == "pwsh" or prog == "powershell" or prog == "cmd"
+				local j = i + 1
+				if prog == "cmd" then
+					while j <= #tokens do
+						local opt = string.lower(tokens[j])
+						if opt == "/c" then break end
+						if string.sub(opt, 1, 1) ~= "/" then j = nil; break end
+						j += 1
+					end
+				elseif prog == "pwsh" or prog == "powershell" then
+					while j <= #tokens do
+						local opt = string.lower(tokens[j])
+						if opt == "-command" or opt == "-c" then break end
+						if opt == "-file" or opt == "-f" or opt == "-encodedcommand" or opt == "-e" or opt == "-ec" then j = nil; break end
+						j += 1
+					end
+				else
+					while j <= #tokens do
+						local arg = tokens[j]
+						if arg == "--" then j = nil; break end
+						local first = string.sub(arg, 1, 1)
+						if first == "-" or first == "+" then
+							local opt = string.lower(arg)
+							if first == "-" and (string.match(opt, "^%-[%a]*c[%a]*$") or opt == "--command") then break end
+							if opt == "-o" or opt == "+o" or opt == "--rcfile" or opt == "--init-file" then j += 1 end
+							j += 1
+						else
+							j = nil
+							break
+						end
 					end
 				end
-				return sub and command_provider(sub) or nil
+				if not j or j >= #tokens then return nil end
+				local nested = {}
+				for _, part in ipairs(shell_tokens(tokens[j + 1])) do table.insert(nested, part) end
+				if structured then
+					for k = j + 2, #tokens do table.insert(nested, tokens[k]) end
+				end
+				return command_provider_tokens(nested, inspect)
 			end
 			if prog == "bun" or prog == "node" then
 				local found = false
 				for j = i + 1, #tokens do
-					if tokens[j] == "tsp-wrap" then
+					if normalized_program(tokens[j]) == "tsp-wrap" then
 						i = j
 						found = true
 						break
@@ -364,14 +388,26 @@ local function command_provider(command)
 				end
 				if not found then break end
 			elseif provider_icon_aliases[prog] then
+				if inspect and prog == "omp" then inspect(tokens, i) end
 				return prog
+			elseif prog == "tern" and tokens[i + 1] == "acp" then
+				local source = acp_source_from_tokens(tokens, i + 2)
+				if source then return string.lower(source) end
+				break
 			else
 				break
 			end
 		end
 	end
+	return nil
+end
+command_provider = function(command, inspect)
+	local raw = text_value(command)
+	if not raw then return nil end
+	local source = command_provider_tokens(shell_tokens(raw), inspect)
+	if source then return source end
 	local tail = string.match(raw, "[;&|]+%s*([^;&|]+)$")
-	if tail and tail ~= raw then return command_provider(tail) end
+	if tail and tail ~= raw then return command_provider(tail, inspect) end
 	return nil
 end
 local function surface_provider(cx, num)
@@ -388,6 +424,14 @@ local function surface_provider(cx, num)
 	return nil
 end
 local known_coordinators, pane_sources = {}, {}
+local function pane_argv(p)
+	if type(p.args) ~= "table" then return nil end
+	local program = text_value(p.program) or text_value(p.command)
+	if not program then return nil end
+	local tokens = {program}
+	for _, value in ipairs(p.args) do table.insert(tokens, tostring(value)) end
+	return tokens
+end
 local function agent_lookup(cx)
 	local agents
 	return function(key)
@@ -408,7 +452,7 @@ local function pane_source(cx, key, p, lookup)
 	local provider = (binding and text_value(binding.provider)) or (owner and owner.provider)
 	local icon = resolve_provider_icon(owner and owner.icon, provider)
 	local line = type(p.running) == "table" and text_value(p.running.line) or nil
-	local args = type(p.args) == "table" and table.concat(p.args, " ") or text_value(p.args)
+	local args = type(p.args) == "table" and table.concat(p.args, "\0") or text_value(p.args)
 	local command = text_value(p.command)
 	local agent_command = type(p.agent) == "table" and text_value(p.agent.command) or text_value(p.agent)
 	local cached = pane_sources[key]
@@ -419,8 +463,10 @@ local function pane_source(cx, key, p, lookup)
 		local agent = lookup(key)
 		if cached.agent == (agent and agent.command) then return cached.source, cached.resolved end
 	end
+	local argv = pane_argv(p)
 	local source = provider or command_provider(line) or command_provider(agent_command)
-		or (args and command_provider((command or p.program or "") .. " " .. args))
+		or (argv and command_provider_tokens(argv))
+		or (type(p.args) ~= "table" and args and command_provider((command or p.program or "") .. " " .. args))
 		or command_provider(command) or command_provider(p.program)
 	local needs_agent = not source and not icon and p.kind ~= "terminal"
 	local agent = needs_agent and (lookup or agent_lookup(cx))(key) or nil
@@ -448,8 +494,95 @@ end
 local function capture_transcript(x, cx)
 	local b = read_broker()
 	if not b then return end
+	local function mode_inspect()
+		local label
+		local function inspect(tokens, index)
+			local value_flags = {}
+			for flag in string.gmatch("--model --smol --slow --preset --goal --prewalk-into --plan-yolo-into --provider --api-key --system-prompt --system-prompt-template --append-system-prompt --agent-name --profile --cwd --config --add-dir --resume -r --restore --fork --session-dir --session-id --models --tools --thinking --service-tier --hook --extension -e --skills --skill --only-mcp --spinner-interval --max-fps --motion --prepaint --max-time --warn-cost --max-cost --plugin-dir --effort --mode", "%S+") do
+				value_flags[flag] = true
+			end
+			local function boundary(token)
+				return token == "--" or token == ";" or token == "&&" or token == "||" or token == "|" or token == "&"
+			end
+			local plan, approval
+			local function apply(value)
+				if value == "always-ask" or value == "always-ask-cached" or value == "write" then approval = value
+				elseif value == "yolo" then approval = nil end
+			end
+			local k = index + 1
+			while k <= #tokens do
+				local arg = tokens[k]
+				if boundary(arg) then break end
+				if arg == "--plan" then
+					plan = true
+				elseif arg == "--approval-mode" then
+					local value = tokens[k + 1]
+					if boundary(value) then break end
+					apply(value)
+					k += 1
+				else
+					local value = string.match(arg, "^%-%-approval%-mode=(.*)$")
+					if value then
+						apply(value)
+					elseif value_flags[arg] then
+						if boundary(tokens[k + 1]) then break end
+						k += 1
+					end
+				end
+				k += 1
+			end
+			label = plan and "plan" or approval
+		end
+		return function() return label end, inspect
+	end
+	local function mode_label_from_command(raw)
+		local raw_text = text_value(raw)
+		if not raw_text then return nil end
+		local label, inspect = mode_inspect()
+		command_provider(raw_text, inspect)
+		return label()
+	end
+	local function mode_label_from_tokens(tokens)
+		local label, inspect = mode_inspect()
+		command_provider_tokens(tokens, inspect)
+		return label()
+	end
+	local lookup = agent_lookup(cx)
+	local cwd, source = pane_agent(cx, x.pane, lookup)
+	local mode_label
+	if source and string.lower(source) == "omp" then
+		local p = tonumber(x.pane) and cx.session:pane(tonumber(x.pane))
+		local agent = lookup(pane_key(x.pane))
+		local candidates = {}
+		local function add(value)
+			if value then table.insert(candidates, value) end
+		end
+		if type(p) == "table" then
+			add(type(p.running) == "table" and text_value(p.running.line) or nil)
+			add(type(p.agent) == "table" and text_value(p.agent.command) or text_value(p.agent))
+			local argv = pane_argv(p)
+			if argv then table.insert(candidates, argv) end
+			local command = text_value(p.command)
+			if type(p.args) ~= "table" then
+				local args = text_value(p.args)
+				if args then add((command or text_value(p.program) or "") .. " " .. args) end
+			end
+			add(command)
+			add(text_value(p.program))
+		end
+		if type(agent) == "table" then add(text_value(agent.command)) end
+		for _, candidate in ipairs(candidates) do
+			mode_label = type(candidate) == "table" and mode_label_from_tokens(candidate) or mode_label_from_command(candidate)
+			if mode_label then break end
+		end
+	end
+	if x.modeOnly then
+		local payload = {request_id = x.requestId}
+		if mode_label then payload.mode_label = mode_label end
+		broker_request(b, "/api/panes/" .. url_part(pane_key(x.pane)) .. "/transcript", payload)
+		return
+	end
 	local ok, rows = pcall(function() return cx.agents:transcript(tonumber(x.pane) or x.pane, {last = 200}) end)
-	local cwd, source = pane_agent(cx, x.pane)
 	local turns = {}
 	if ok and type(rows) == "table" then
 		for _, row in ipairs(rows) do
@@ -476,9 +609,9 @@ local function capture_transcript(x, cx)
 		end
 	end
 	if not source and #turns > 0 then source = "omp" end
-	broker_request(b, "/api/panes/" .. url_part(pane_key(x.pane)) .. "/transcript", {
-		request_id = x.requestId, turns = turns, cwd = cwd, source_agent = source,
-	})
+	local payload = {request_id = x.requestId, turns = turns, cwd = cwd, source_agent = source}
+	if mode_label then payload.mode_label = mode_label end
+	broker_request(b, "/api/panes/" .. url_part(pane_key(x.pane)) .. "/transcript", payload)
 end
 local handoff_modes = {
 	codex = {["full-access"] = "agent-full-access", auto = "agent", ["read-only"] = "read-only", ask = "workspace-write"},
@@ -536,7 +669,12 @@ local function handoff_command(h, cx)
 		if text_value(h.mode) then
 			table.insert(parts, "--mode")
 			local modes = handoff_modes[string.lower(h.agent)]
-			table.insert(parts, arg(modes and (modes[h.mode] or modes.ask) or h.mode))
+			local mode = modes and (modes[h.mode] or modes.ask) or h.mode
+			if string.lower(h.agent) == "claude" and h.mode == "accept-edits"
+				and string.lower(text_value(h.sourceAgent) or "") == "omp" then
+				mode = "acceptEdits"
+			end
+			table.insert(parts, arg(mode))
 		end
 		if text_value(h.effort) then table.insert(parts, "--effort"); table.insert(parts, arg(h.effort)) end
 	end

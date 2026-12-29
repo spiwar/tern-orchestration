@@ -108,3 +108,38 @@ export function handoffMode(agentId:string|undefined,label:string):NormalizedPer
  const key=label.replace(/[\s-]+/g,'').toLowerCase(),modes=providerProfile(agentId).handoffModes
  return Object.hasOwn(modes,key)?modes[key]:'ask'
 }
+const launchOrdinaryLabels:Readonly<Record<string,Readonly<Record<string,true>>>>={
+ codex:{bypasspermissions:true,approveall:true},
+ claude:{agentfullaccess:true,approveall:true},
+ copilot:{agent:true},
+}
+export function handoffLaunchMode(source:string,target:string,mode:NormalizedPermissionMode|undefined,label?:string):NormalizedPermissionMode|undefined{
+ const sourceProfile=providerProfile(source),targetProfile=providerProfile(target)
+ const sourceNative=sourceProfile.id==='omp',targetNative=targetProfile.id==='omp'
+ if(sourceNative===targetNative)return mode??'ask'
+ const raw=label?.trim()
+ if(!sourceNative){
+  if(!raw)return mode==='full-access'||mode==='auto'?undefined:mode??'ask'
+  const key=raw.replace(/[\s-]+/g,'').toLowerCase()
+  if(key==='acceptedits')return 'accept-edits'
+  if(key==='workspacewrite')return 'ask'
+  if(key==='plan'||key==='planmode'||key==='readonly'||key==='readonlymode')return 'read-only'
+  if((sourceProfile.id==='agy'||sourceProfile.id==='claude')&&key==='default')return undefined
+  if(sourceProfile.id==='zcode'&&key==='build')return undefined
+  if(Object.hasOwn(launchOrdinaryLabels[sourceProfile.id]??{},key))return undefined
+  const mapped=handoffMode(sourceProfile.id,raw)
+  return mapped==='full-access'||mapped==='auto'?undefined:mapped
+ }
+ if(raw){
+  const clean=raw.replace(/^--approval-mode=/i,'')
+  const key=clean.replace(/[\s-]+/g,'').toLowerCase()
+  if(key==='normal'||key==='default')return 'auto'
+  if(key==='acceptedits')return 'accept-edits'
+  if(key==='ask'||key==='askforapproval'||key==='workspacewrite')return 'ask'
+  if(Object.hasOwn(providerProfile('omp').handoffModes,key)){
+   const mapped=handoffMode('omp',clean)
+   return mapped==='full-access'||mapped==='auto'?'auto':mapped
+  }
+ }
+ return mode==='full-access'||mode==='auto'||mode===undefined?'auto':mode
+}

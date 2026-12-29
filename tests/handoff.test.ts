@@ -8,7 +8,7 @@ import {Broker,type RuntimeFactory} from '../src/broker'
 import {buildHandoffPacket,captureGitSnapshot,parseHandoffHeader,quoteSlashCommands,selectHandoffTurns} from '../src/handoff'
 import {callTool} from '../src/mcp-server'
 import {apc,TspProxy} from '../src/tsp-proxy'
-import type {CoordinatorBinding,DispatchRecord,HandoffTurn} from '../src/types'
+import type {CoordinatorBinding,DispatchRecord,HandoffInput,HandoffTurn} from '../src/types'
 
 let dir:string|undefined,broker:Broker|undefined
 const readers:ReadableStreamDefaultReader<string>[]=[]
@@ -24,9 +24,9 @@ afterEach(async()=>{
  }
 })
 function dataDir(){return dir??=mkdtempSync(join(tmpdir(),'orch-handoff-'))}
-async function setup(runtimeFactory:RuntimeFactory=()=>({async start(){},async stop(){}}),targetAgent='handoff-test'){
+async function setup(runtimeFactory:RuntimeFactory=()=>({async start(){},async stop(){}}),targetAgents:string|string[]='handoff-test'){
  const data=dataDir(),settingsPath=join(data,'settings.json')
- writeFileSync(settingsPath,JSON.stringify({agents:{custom:[{id:targetAgent,command:process.execPath}]}}))
+ writeFileSync(settingsPath,JSON.stringify({agents:{custom:(Array.isArray(targetAgents)?targetAgents:[targetAgents]).map(id=>({id,command:process.execPath}))}}))
  broker=new Broker({dataDir:data,settingsPath,quietGraceMs:1,runtimeFactory})
  return broker.start()
 }
@@ -58,6 +58,25 @@ async function subscribe(b:Broker,path:string){
 }
 function answerLaunch(b:Broker,launch:any,pane='target',windowKey='destination'){
  return request(b,`/api/handoffs/${launch.handoff.id}/launched`,{request_id:launch.requestId,ok:true,target_pane:pane,window_key:windowKey})
+}
+async function launchHandoff(b:Broker,opts:{
+ input:HandoffInput
+ source?:CoordinatorBinding
+ captures?:{next:(type:string)=>Promise<any>;body:Record<string,unknown>}[]
+ launchNext:(type:string)=>Promise<any>
+ target?:{pane:string;provider:string;windowKey?:string}
+}){
+ const pending=b.handoffSession(opts.input,opts.source)
+ for(const capture of opts.captures??[]){
+  const event=await capture.next('capture_transcript')
+  const pane=event.pane??opts.source?.pane??opts.input.pane??'source'
+  await request(b,`/api/panes/${encodeURIComponent(pane)}/transcript`,{request_id:event.requestId,...capture.body})
+ }
+ const launch=await opts.launchNext('launch_handoff')
+ const target=opts.target?b.attachCoordinator({pane:opts.target.pane,windowKey:opts.target.windowKey??'destination',provider:opts.target.provider,connection:`to-${opts.target.pane}`,sessionId:`t-${opts.target.pane}`,cwd:dir}):undefined
+ await answerLaunch(b,launch,target?.pane??'target',target?.windowKey??'destination')
+ const receipt=await pending
+ return{launch,receipt,target}
 }
 
 test('prioritizes first and latest user, latest assistant and latest tool outcome within a byte budget',()=>{
@@ -270,11 +289,13 @@ test('a managed launch in a different directory cannot take the source workers',
 
 test.each(['managed','hinted'])('native omp capture wins over stale tray text for a %s source',async kind=>{
  const b=await setup(),pane='source',window_key='win',captures:string[]=[]
+ let trayModeOnly=false
  const source=kind==='managed'?b.attachCoordinator({pane,windowKey:window_key,provider:'omp',connection:'from',sessionId:'s',cwd:dir}):undefined
  b.traySubs.set(pane,new Set([event=>{
   if(event.type!=='capture_transcript')return
   captures.push('tray')
-  void request(b,'/api/panes/source/transcript',{request_id:event.requestId,source_agent:'omp',cwd:source?dir:undefined,turns:[{role:'user',text:'Stale tray text'}]})
+  trayModeOnly=event.modeOnly===true
+  void request(b,'/api/panes/source/transcript',{request_id:event.requestId,source_agent:'omp',cwd:source?dir:undefined,turns:[{role:'user',text:'Stale tray text'}],mode_label:'plan'})
  }]))
  const window=await subscribe(b,'/window/stream?windowKey=win')
  const pending=b.handoffSession({agent:'handoff-test',pane,window_key,source_agent:source?undefined:'omp'},source)
@@ -285,9 +306,122 @@ test.each(['managed','hinted'])('native omp capture wins over stale tray text fo
  if(source)b.attachCoordinator({pane:'target',windowKey:'destination',provider:'handoff-test',connection:'to',sessionId:'t',cwd:dir})
  await answerLaunch(b,launch)
  expect((await pending).launched).toBe(true)
- expect(captures).toEqual(source?['window','tray']:['window'])
+ expect(captures).toEqual(['window','tray'])
+ expect(trayModeOnly).toBe(true)
+ expect(launch.handoff).toMatchObject({mode:'read-only',sourceAgent:'omp',cwd:dir})
  expect(launch.handoff.prompt).toContain('Native omp history')
  expect(launch.handoff.prompt).not.toContain('Stale tray text')
+})
+
+test('native omp mode lookup skips the tray when the window is labeled or no tray is connected',async()=>{
+ const b=await setup(undefined,['claude'])
+ for(const [kind,label,expected] of [['labeled','plan','read-only'],['no-tray',undefined,'auto']] as const){
+  const pane=`source-${kind}`,windowKey=`win-${kind}`,trayHits:string[]=[]
+  const source=b.attachCoordinator({pane,windowKey,provider:'omp',connection:`from-${kind}`,sessionId:`s-${kind}`,cwd:dir})
+  if(kind==='labeled')b.traySubs.set(pane,new Set([event=>{if(event.type==='capture_transcript')trayHits.push('tray')}]))
+  const window=await subscribe(b,`/window/stream?windowKey=${windowKey}`)
+  const {launch}=await launchHandoff(b,{
+   input:{agent:'claude',pane,window_key:windowKey,cwd:dir},
+   source,
+   captures:[{next:window,body:{turns:[{role:'user',text:'Continue'}],cwd:dir,source_agent:'omp',...(label?{mode_label:label}:{})}}],
+   launchNext:window,
+   target:{pane:`target-${kind}`,provider:'claude'},
+  })
+  expect(trayHits).toEqual([])
+  expect(launch.handoff.mode).toBe(expected)
+ }
+})
+
+test.each(['window','tray'] as const)('native omp supplied transcript captures only the plan restriction from the %s',async sourceKind=>{
+ const b=await setup(undefined,['claude'])
+ const pane=`source-${sourceKind}`,windowKey=`win-${sourceKind}`
+ const source=b.attachCoordinator({pane,windowKey,provider:'omp',connection:`from-${sourceKind}`,sessionId:`s-${sourceKind}`,cwd:dir})
+ const window=await subscribe(b,`/window/stream?windowKey=${windowKey}`)
+ let trayHits=0,trayModeOnly=false
+ b.traySubs.set(pane,new Set([event=>{
+  if(event.type!=='capture_transcript')return
+  trayHits++
+  trayModeOnly=event.modeOnly===true
+  void request(b,`/api/panes/${pane}/transcript`,{request_id:event.requestId,mode_label:'plan',turns:[{role:'user',text:'Stale tray text'}]})
+ }]))
+ const pending=b.handoffSession({agent:'claude',pane,window_key:windowKey,cwd:dir,transcript:[{role:'user',text:'Supplied caller text'}]},source)
+ const capture=await window('capture_transcript')
+ expect(capture.modeOnly).toBe(true)
+ await request(b,`/api/panes/${pane}/transcript`,{request_id:capture.requestId,...(sourceKind==='window'?{mode_label:'plan',turns:[{role:'user',text:'Stale window text'}]}:{})})
+ const launch=await window('launch_handoff')
+ const target=b.attachCoordinator({pane:`target-${sourceKind}`,windowKey:`dest-${sourceKind}`,provider:'claude',connection:`to-${sourceKind}`,sessionId:`t-${sourceKind}`,cwd:dir})
+ await answerLaunch(b,launch,target.pane,target.windowKey)
+ expect((await pending).launched).toBe(true)
+ expect(launch.handoff.mode).toBe('read-only')
+ expect(launch.handoff.prompt).toContain('Supplied caller text')
+ expect(launch.handoff.prompt).not.toContain('Stale')
+ expect(trayHits).toBe(sourceKind==='tray'?1:0)
+ if(sourceKind==='tray')expect(trayModeOnly).toBe(true)
+})
+
+test('native omp incomplete window capture falls back to the tray transcript',async()=>{
+ const b=await setup(undefined,['claude'])
+ const source=b.attachCoordinator({pane:'source',windowKey:'win',provider:'omp',connection:'from',sessionId:'s',cwd:dir})
+ const tray=await subscribe(b,`/tray/stream?${new URLSearchParams({pane:source.pane,windowKey:source.windowKey,connection:source.connection,generation:String(source.generation)})}`),window=await subscribe(b,'/window/stream?windowKey=win')
+ const {launch}=await launchHandoff(b,{
+  input:{agent:'claude',pane:source.pane,window_key:source.windowKey,cwd:dir},
+  source,
+  captures:[
+   {next:window,body:{turns:[],cwd:dir,source_agent:'omp'}},
+   {next:tray,body:{turns:[{role:'user',text:'From tray'}],cwd:dir,source_agent:'omp'}},
+  ],
+  launchNext:window,
+  target:{pane:'target',provider:'claude'},
+ })
+ expect(launch.handoff.prompt).toContain('From tray')
+ expect(launch.handoff.mode).toBe('auto')
+})
+
+test('explicit handoff restrictions win over ordinary labels without overriding captured restrictions',async()=>{
+ const original=process.env.TERN_OMP_BIN
+ process.env.TERN_OMP_BIN=process.execPath
+ try{
+  const b=await setup(undefined,['claude'])
+  const acpSource=b.attachCoordinator({pane:'acp',windowKey:'acp-win',provider:'codex',connection:'acp-from',sessionId:'acp-s',cwd:dir})
+  const acpTray=await subscribe(b,`/tray/stream?${new URLSearchParams({pane:acpSource.pane,windowKey:acpSource.windowKey,connection:acpSource.connection,generation:String(acpSource.generation)})}`),acpWindow=await subscribe(b,'/window/stream?windowKey=acp-win')
+  for(const [mode,label,expected,pane] of [
+   ['read-only','Agent','read-only','to-omp-readonly'],
+   ['ask','Agent','ask','to-omp-ask'],
+   ['auto','Plan mode','read-only','to-omp-auto-plan'],
+   ['full-access','Ask','ask','to-omp-full-ask'],
+  ] as const){
+   const {launch,receipt}=await launchHandoff(b,{
+    input:{agent:'omp',pane:acpSource.pane,window_key:acpSource.windowKey,cwd:dir,mode},
+    source:acpSource,
+    captures:[{next:acpTray,body:{turns:[{role:'user',text:'Continue'}],cwd:dir,source_agent:'codex',mode_label:label}}],
+    launchNext:acpWindow,
+    target:{pane,provider:'omp'},
+   })
+   expect(launch.handoff.mode).toBe(expected)
+   expect(b.store.handoff(receipt.handoff_id)?.targetMode).toBe(expected)
+  }
+  const ompSource=b.attachCoordinator({pane:'omp',windowKey:'omp-win',provider:'omp',connection:'omp-from',sessionId:'omp-s',cwd:dir})
+  const ompWindow=await subscribe(b,'/window/stream?windowKey=omp-win')
+  for(const [mode,label,expected,pane] of [
+   ['read-only','Default','read-only','to-claude-readonly'],
+   ['ask','Default','ask','to-claude-ask'],
+   ['auto','Plan mode','read-only','to-claude-auto-plan'],
+   ['full-access','Ask','ask','to-claude-full-ask'],
+  ] as const){
+   const {launch,receipt}=await launchHandoff(b,{
+    input:{agent:'claude',pane:ompSource.pane,window_key:ompSource.windowKey,cwd:dir,mode},
+    source:ompSource,
+    captures:[{next:ompWindow,body:{turns:[{role:'user',text:'Continue'}],cwd:dir,source_agent:'omp',mode_label:label}}],
+    launchNext:ompWindow,
+    target:{pane,provider:'claude'},
+   })
+   expect(launch.handoff.mode).toBe(expected)
+   expect(b.store.handoff(receipt.handoff_id)?.targetMode).toBe(expected)
+  }
+ }finally{
+  if(original===undefined)delete process.env.TERN_OMP_BIN
+  else process.env.TERN_OMP_BIN=original
+ }
 })
 
 test('captures ACP history from the tray and launches once in the source window',async()=>{
@@ -313,6 +447,143 @@ test('captures ACP history from the tray and launches once in the source window'
  const unrelated=await request(b,'/api/handoff',{agent:'handoff-test',pane:'missing',window_key:'missing',cwd:dir})
  expect(await unrelated.json()).toMatchObject({launched:false})
  expect((await other.drain()).filter(event=>event.type==='launch_handoff'||event.type==='capture_transcript')).toEqual([])
+})
+
+test('native omp handoff uses the verified source and defaults ordinary mode to auto',async()=>{
+ const b=await setup(undefined,['claude'])
+ const source=b.attachCoordinator({pane:'source',windowKey:'win',provider:'omp',connection:'from',sessionId:'s',cwd:dir})
+ const window=await subscribe(b,'/window/stream?windowKey=win')
+ const {launch,receipt,target}=await launchHandoff(b,{
+  input:{agent:'claude',pane:source.pane,window_key:source.windowKey,cwd:dir},
+  source,
+  captures:[{next:window,body:{turns:[{role:'user',text:'Continue'}],cwd:dir,source_agent:'codex'}}],
+  launchNext:window,
+  target:{pane:'target',provider:'claude'},
+ })
+ expect(launch.handoff).toMatchObject({mode:'auto',sourceAgent:'omp'})
+ expect(b.store.handoff(receipt.handoff_id)?.targetMode).toBe('auto')
+ expect(b.paneModes.get('target')).toBe('auto')
+ expect(b.coordinators.modeOf(target!.id)).toBe('auto')
+})
+
+test('AGY Default and Ask labels drive ACP to native omp launch mode',async()=>{
+ const original=process.env.TERN_OMP_BIN
+ process.env.TERN_OMP_BIN=process.execPath
+ try{
+  const b=await setup()
+  await request(b,'/api/panes/source/mode',{mode:'ask'})
+  const tray=await subscribe(b,'/tray/stream?pane=source'),window=await subscribe(b,'/window/stream?windowKey=win')
+  const run=(label:string)=>launchHandoff(b,{
+   input:{agent:'omp',pane:'source',window_key:'win',cwd:dir},
+   captures:[{next:tray,body:{turns:[{role:'user',text:label}],cwd:dir,source_agent:'agy',mode_label:label}}],
+   launchNext:window,
+  })
+  const ordinary=await run('Default')
+  expect(ordinary.launch.handoff).not.toHaveProperty('mode')
+  expect(ordinary.launch.handoff.sourceAgent).toBe('agy')
+  expect(b.store.handoff(ordinary.receipt.handoff_id)?.targetMode).toBeUndefined()
+  expect(b.paneModes.has('target')).toBe(false)
+  const ask=await run('Ask')
+  expect(ask.launch.handoff).toMatchObject({mode:'ask',sourceAgent:'agy'})
+  expect(b.store.handoff(ask.receipt.handoff_id)?.targetMode).toBe('ask')
+  expect(b.paneModes.has('target')).toBe(false)
+ }finally{
+  if(original===undefined)delete process.env.TERN_OMP_BIN
+  else process.env.TERN_OMP_BIN=original
+ }
+})
+
+test('ACP to native omp omits ordinary launch mode and preserves explicit restrictions',async()=>{
+ const original=process.env.TERN_OMP_BIN
+ process.env.TERN_OMP_BIN=process.execPath
+ try{
+  const b=await setup()
+  const source=b.attachCoordinator({pane:'source',windowKey:'win',provider:'codex',connection:'from',sessionId:'s',cwd:dir})
+  const window=await subscribe(b,'/window/stream?windowKey=win')
+  for(const [mode,pane,expected] of [
+   ['auto','target-auto',undefined],['full-access','target-full',undefined],['ask','target-ask','ask'],
+   ['read-only','target-readonly','read-only'],['accept-edits','target-edits','accept-edits'],['agent','target-agent','ask'],
+  ] as const){
+   const {launch,receipt,target}=await launchHandoff(b,{
+    input:{agent:'omp',pane:source.pane,window_key:source.windowKey,cwd:dir,transcript:[{role:'user',text:'Continue'}],mode},
+    source,
+    launchNext:window,
+    target:{pane,provider:'omp'},
+   })
+   expect(launch.handoff.sourceAgent).toBe('codex')
+   if(expected===undefined)expect(launch.handoff).not.toHaveProperty('mode')
+   else expect(launch.handoff.mode).toBe(expected)
+   expect(b.store.handoff(receipt.handoff_id)?.targetMode).toBe(expected)
+   expect(b.paneModes.has(pane)).toBe(false)
+   expect(b.coordinators.modeOf(target!.id)).toBeUndefined()
+  }
+ }finally{
+  if(original===undefined)delete process.env.TERN_OMP_BIN
+  else process.env.TERN_OMP_BIN=original
+ }
+})
+
+test('capture mode labels override stale ACP metadata and preserve the first valid label across fallback',async()=>{
+ const original=process.env.TERN_OMP_BIN
+ process.env.TERN_OMP_BIN=process.execPath
+ try{
+  const b=await setup()
+  await request(b,'/api/panes/source/mode',{mode:'auto'})
+  const tray=await subscribe(b,'/tray/stream?pane=source')
+  const window=await subscribe(b,'/window/stream?windowKey=win')
+  const run=(firstLabel:string,secondLabel:string,firstCwd:string,secondTurns:HandoffTurn[])=>launchHandoff(b,{
+   input:{agent:'omp',pane:'source',window_key:'win',cwd:dir},
+   captures:[
+    {next:tray,body:{turns:[{role:'user',text:'From tray'}],source_agent:'codex',cwd:firstCwd,mode_label:firstLabel}},
+    {next:window,body:{turns:secondTurns,cwd:dir,mode_label:secondLabel}},
+   ],
+   launchNext:window,
+  })
+  const firstValid=await run('Plan mode','Agent',join(dir!,'gone'),[])
+  expect(firstValid.launch.handoff).toMatchObject({mode:'read-only',sourceAgent:'codex'})
+  expect(b.store.handoff(firstValid.receipt.handoff_id)?.targetMode).toBe('read-only')
+  expect(b.paneModes.has('target')).toBe(false)
+  const skipInvalid=await run('   ','Plan mode',join(dir!,'gone'),[])
+  expect(skipInvalid.launch.handoff.mode).toBe('read-only')
+  expect(b.store.handoff(skipInvalid.receipt.handoff_id)?.targetMode).toBe('read-only')
+  expect(b.paneModes.has('target')).toBe(false)
+  await request(b,'/api/panes/source/mode',{mode:'read-only'})
+  const stale=await run('Agent','Agent',join(dir!,'gone'),[{role:'user',text:'From tray'}])
+  expect(stale.launch.handoff).not.toHaveProperty('mode')
+  expect(b.store.handoff(stale.receipt.handoff_id)?.targetMode).toBeUndefined()
+  expect(b.paneModes.has('target')).toBe(false)
+ }finally{
+  if(original===undefined)delete process.env.TERN_OMP_BIN
+  else process.env.TERN_OMP_BIN=original
+ }
+})
+
+test('ACP to ACP handoff preserves the source mode and falls back to ask',async()=>{
+ const b=await setup(undefined,['claude'])
+ const source=b.sessions.attach({pane:'source',windowKey:'win',provider:'codex',connection:'from',sessionId:'s',cwd:dir,mode:'accept-edits'})
+ const window=await subscribe(b,'/window/stream?windowKey=win')
+ const first=await launchHandoff(b,{
+  input:{agent:'claude',pane:source.pane,window_key:source.windowKey,cwd:dir,transcript:[{role:'user',text:'Continue'}]},
+  source,
+  launchNext:window,
+  target:{pane:'target',provider:'claude'},
+ })
+ expect(first.launch.handoff.mode).toBe('accept-edits')
+ expect(b.store.handoff(first.receipt.handoff_id)?.targetMode).toBe('accept-edits')
+ expect(b.paneModes.get('target')).toBe('accept-edits')
+ expect(b.coordinators.modeOf(first.target!.id)).toBe('accept-edits')
+ const source2=b.sessions.attach({pane:'source2',windowKey:'win2',provider:'agy',connection:'from2',sessionId:'s2',cwd:dir})
+ const window2=await subscribe(b,'/window/stream?windowKey=win2')
+ const second=await launchHandoff(b,{
+  input:{agent:'claude',pane:source2.pane,window_key:source2.windowKey,cwd:dir,transcript:[{role:'user',text:'Continue'}]},
+  source:source2,
+  launchNext:window2,
+  target:{pane:'target2',provider:'claude'},
+ })
+ expect(second.launch.handoff.mode).toBe('ask')
+ expect(b.store.handoff(second.receipt.handoff_id)?.targetMode).toBe('ask')
+ expect(b.paneModes.get('target2')).toBe('ask')
+ expect(b.coordinators.modeOf(second.target!.id)).toBe('ask')
 })
 
 test('falls back to the window transcript, transfers live workers and reroutes wakes and permission requests',async()=>{

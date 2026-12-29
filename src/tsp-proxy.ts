@@ -1757,6 +1757,13 @@ export class TspProxy{
  currentModel?:string
  get coordinatorMode(){return this.currentMode}
  get coordinatorModel(){return this.currentModel}
+ get coordinatorModeLabel():string|undefined{
+  if(this.surfaceKind==='acp'){
+   const acp=this.dockModeLabel(true)
+   if(acp)return acp
+  }
+  if(providerProfile(this.sourceAgent).id==='omp')return this.nativeModeLabel?.trim()||undefined
+ }
  private outBuf:Buffer<ArrayBufferLike>=Buffer.alloc(0)
  private activeChunk?:{id:string;verb:string;frames:Buffer[];bodies:Buffer[];sessionEnded?:boolean}
  private apcLimit=65_536
@@ -2051,7 +2058,7 @@ export class TspProxy{
  private discardPasteStart=0
  private discardPasteEnd:number|undefined
  private fetchedAt:number|undefined
- constructor(private events:TspEvents,private writeInjected:(s:string)=>void,private sessionIdentity?:SessionIdentityTracker,private sourceAgent?:string,emojiPack=loadEmojiPack()){
+ constructor(private events:TspEvents,private writeInjected:(s:string)=>void,private sessionIdentity?:SessionIdentityTracker,private sourceAgent?:string,emojiPack=loadEmojiPack(),private nativeModeLabel?:string){
   this.emojiPack=emojiPack?.size?emojiPack:undefined
   this.fleet=new FleetChrome(events,()=>this.refreshTray())
   this.markdownDisplay=new MarkdownDisplay(this.emojiPack,this.mainNodes,this.toolCandidates,
@@ -2984,6 +2991,29 @@ export class TspProxy{
   this.currentModel=model
   this.events.modelChanged?.(model)
  }
+ private dockInside(id:string,root:string|undefined,visible=false){
+  if(!root)return false
+  for(let node=this.dockNodes.get(id);node&&(!visible||!node.props.hidden);node=this.dockNodes.get(node.parent)){
+   if(node.parent===root)return true
+  }
+  return false
+ }
+ private dockPillLabel(pill:string,nodes:[string,DockNode][]){
+  let label=''
+  for(const [id,{props}] of nodes)if(id===pill||this.dockInside(id,pill,true)){
+   const text=props.text??(spanText(props.spans)||props.label)
+   if(text)label+=(label?' ':'')+text
+  }
+  return label
+ }
+ private dockModeLabel(requireText=false){
+  const nodes=[...this.dockNodes]
+  for(const [pill,node] of nodes){
+   if(node.props.role!=='omp.composer.mode'||!this.dockInside(pill,'dock',true))continue
+   const label=this.dockPillLabel(pill,nodes)
+   if(label||!requireText)return label
+  }
+ }
  private dockOrder(parent?:string){
   if(parent==='dock')return this.dockChildOrder
   if(parent&&this.dockNodes.get(parent)?.props.role==='omp.composer.chips')return this.composerChipOrder
@@ -3084,13 +3114,7 @@ export class TspProxy{
   if(hud!==this.nativeHudActivityId||hudTodo!==this.nativeHudTodoId||tray!==this.nativeTrayId||peek!==this.nativePeekId||this.nativeTrayOrderDirty){
    this.nativeHudActivityId=hud;this.nativeHudTodoId=hudTodo;this.nativeTrayId=tray;this.nativePeekId=peek;this.dirty=true
   }
-  const inside=(id:string,root:string|undefined,visible=false)=>{
-   if(!root)return false
-   for(let node=this.dockNodes.get(id);node&&(!visible||!node.props.hidden);node=this.dockNodes.get(node.parent)){
-    if(node.parent===root)return true
-   }
-   return false
-  }
+  const inside=(id:string,root:string|undefined,visible=false)=>this.dockInside(id,root,visible)
   if(this.surfaceKind==='acp'){
    const working=findRole('omp.working')
    const workingLabel=working?nodes.find(([id,node])=>node.props.role==='omp.working.label'&&inside(id,working))?.[0]:undefined
@@ -3104,13 +3128,7 @@ export class TspProxy{
     this.setWorkingBase(workingLabel?this.dockNodes.get(workingLabel)?.props:undefined)
    }
    this.composerImages.sync(nodes,ops)
-   const pill=nodes.find(([id,node])=>node.props.role==='omp.composer.mode'&&inside(id,'dock',true))?.[0]
-   let label=''
-   if(pill)for(const [id,{props}] of nodes)if(id===pill||inside(id,pill,true)){
-    const text=props.text??(spanText(props.spans)||props.label)
-    if(text)label+=(label?' ':'')+text
-   }
-   this.setCoordinatorMode(handoffMode(this.sourceAgent,label))
+   this.setCoordinatorMode(handoffMode(this.sourceAgent,this.dockModeLabel()??''))
   }
   const modelPill=nodes.find(([id,node])=>id!=='orch.worker.model'&&node.props.role==='omp.composer.model'&&inside(id,'dock',true))?.[0]
   if(modelPill){
@@ -7221,15 +7239,46 @@ export function createTrayBridge(o:{
    }
    if(m.type==='worker_dirty'&&m.workerId)proxy.workerDirty(m.workerId)
    if(m.type==='inspect_worker'&&m.workerId)void proxy.openWorkerChat(m.workerId)
-   if(m.type==='capture_transcript'&&m.requestId&&!o.isReadOnly())
-    void o.request(`/api/panes/${encodeURIComponent(o.pane)}/transcript`,{request_id:m.requestId,turns:proxy.captureTranscript(),cwd:proxy.currentCwd??process.cwd(),source_agent:o.sourceAgent})
+   if(m.type==='capture_transcript'&&m.requestId&&!o.isReadOnly()){
+    const modeLabel=proxy.coordinatorModeLabel
+    const body=m.modeOnly
+     ?{request_id:m.requestId,...(modeLabel?{mode_label:modeLabel}:{})}
+     :{request_id:m.requestId,turns:proxy.captureTranscript(),cwd:proxy.currentCwd??process.cwd(),source_agent:o.sourceAgent,...(modeLabel?{mode_label:modeLabel}:{})}
+    void o.request(`/api/panes/${encodeURIComponent(o.pane)}/transcript`,body)
+   }
    wakes?.tick()
   },
  }
 }
+export function nativeCommandModeLabel(argv:string[]){
+ const program=(argv[0]?.split(/[/\\]/).at(-1)??'').toLowerCase().replace(/\.(?:exe|cmd|bat|com|ps1)$/,'')
+ if(program!=='omp')return
+ const valueFlags=new Set('--model --smol --slow --preset --goal --prewalk-into --plan-yolo-into --provider --api-key --system-prompt --system-prompt-template --append-system-prompt --agent-name --profile --cwd --config --add-dir --resume -r --restore --fork --session-dir --session-id --models --tools --thinking --service-tier --hook --extension -e --skills --skill --only-mcp --spinner-interval --max-fps --motion --prepaint --max-time --warn-cost --max-cost --plugin-dir --effort --mode'.split(' '))
+ let plan=false,approval:string|undefined
+ for(let k=1;k<argv.length;k++){
+  const arg=argv[k]
+  if(arg==='--')break
+  if(arg==='--plan'){plan=true;continue}
+  if(valueFlags.has(arg)){
+   if(argv[k+1]==='--')break
+   k++
+   continue
+  }
+  let value:string|undefined
+  if(arg.startsWith('--approval-mode='))value=arg.slice('--approval-mode='.length)
+  else if(arg==='--approval-mode'){
+   if(argv[k+1]===undefined||argv[k+1]==='--')break
+   value=argv[++k]
+  }
+  if(value==='always-ask'||value==='always-ask-cached'||value==='write')approval=value
+  else if(value==='yolo')approval=undefined
+ }
+ return plan?'plan':approval
+}
 export async function runTspWrap(argv:string[]){
  const sourceAgent=acpArgvAgent(argv)
  const isOmp=sourceAgent?providerProfile(sourceAgent).id==='omp':false
+ const nativeModeLabel=isOmp?nativeCommandModeLabel(argv):undefined
  const debug=(x:any)=>{if(process.env.TERN_ORCH_DEBUG)try{appendFileSync(process.env.TERN_ORCH_DEBUG,JSON.stringify({t:Date.now(),...x})+'\n')}catch{}}
  debug({event:'start',argv,env:{pane:process.env.TERN_PANE,windowPane:process.env.TERN_WINDOW_PANE,broker:process.env.TERN_ORCH_BROKER,py:process.env.TERN_ORCH_PYTHON},stdin:{isTTY:(process.stdin as any).isTTY,hasRaw:typeof (process.stdin as any).setRawMode}})
  const stdinRaw=process.stdin as any
@@ -7353,7 +7402,7 @@ export async function runTspWrap(argv:string[]){
   writeChild:data=>{p.stdin.write(Buffer.from(data,'latin1'))},
  }
  const identity=sourceAgent&&!isOmp?new SessionIdentityTracker(sourceAgent,id=>{foreground?.select(id);bridge.switchSession();tray.switchTo(id)}):undefined
- const proxy=new TspProxy(events,s=>writer.writeInjected(s),identity,sourceAgent?.toLowerCase())
+ const proxy=new TspProxy(events,s=>writer.writeInjected(s),identity,sourceAgent?.toLowerCase(),undefined,nativeModeLabel)
  proxy.mediaGateway=!!sourceAgent&&!isOmp&&(providerProfile(sourceAgent).id==='copilot'||!!childEnv.TERN_ORCH_VISUAL_AGENT||!!cleanupCustomBridge)
  if(proxy.mediaGateway)proxy.imageRelay=foreground?.images
  const ticker=setInterval(()=>{proxy.tickTape();bridge.tick()},1000).unref()

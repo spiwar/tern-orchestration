@@ -1,7 +1,7 @@
 import {test,expect,vi,spyOn} from 'bun:test'
 import {wrappedReceipt} from '../omp-extension/tern-orchestration'
 import {markdownEmoji,withTemplate} from './helpers/emoji-template'
-import {TspProxy,type TspEvents,acpArgvAgent,acpChildEnv,apc,createInjectionWriter,createTrayBridge,inlineAgentNode,parseOsc7Path,stripShimsFromPath,tapeNode,trayFrame,trayNode,workerChatBlocks} from '../src/tsp-proxy'
+import {TspProxy,type TspEvents,acpArgvAgent,acpChildEnv,apc,createInjectionWriter,createTrayBridge,inlineAgentNode,nativeCommandModeLabel,parseOsc7Path,stripShimsFromPath,tapeNode,trayFrame,trayNode,workerChatBlocks} from '../src/tsp-proxy'
 import {providerProfile} from '../src/provider-profiles'
 import {mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync} from 'node:fs'
 import {createHash} from 'node:crypto'
@@ -163,6 +163,78 @@ test('ACP session switches retain an unchanged live mode pill until Tern updates
  acpOps(p,4,[['del','mode']])
  expect(p.coordinatorMode).toBe('ask')
  expect(modes).toEqual(['auto','full-access','ask'])
+})
+
+test('capture_transcript sends raw visible ACP mode labels across unchanged normalized modes and clears hidden, removed and reset labels',()=>{
+ const requests:any[]=[]
+ const p=new TspProxy({workers:()=>[],action(){}},()=>{},undefined,'codex')
+ const bridge=createTrayBridge({pane:'pane',sourceAgent:'codex',proxy:()=>p,onWorkers(){},isReadOnly:()=>false,
+  request:(path,body)=>{requests.push([path,body]);return undefined},
+ })
+ const capture=(requestId:string)=>{
+  bridge.event({type:'capture_transcript',requestId})
+  return requests.at(-1)![1]
+ }
+ acpOps(p,1,[composerMount,
+  ['add','gear','dock.composer.bar',null,{id:'gear',k:'row',p:{role:'omp.composer.mode'},c:[{id:'gear.icon',k:'icon',p:{name:'gear'}}]}],
+  ['add','mode','dock.composer.bar',null,{id:'mode',k:'text',p:{role:'omp.composer.mode',text:'Default'}}],
+ ])
+ expect(p.coordinatorMode).toBe('ask')
+ expect(p.coordinatorModeLabel).toBe('Default')
+ expect(capture('r1')).toMatchObject({request_id:'r1',source_agent:'codex',mode_label:'Default'})
+ acpOps(p,2,[['set','mode',{text:'Ask'}]])
+ expect(p.coordinatorMode).toBe('ask')
+ expect(capture('r2')).toMatchObject({request_id:'r2',mode_label:'Ask'})
+ acpOps(p,3,[['set','mode',{hidden:true}]])
+ expect(capture('r3')).not.toHaveProperty('mode_label')
+ acpOps(p,4,[['set','mode',{hidden:false}],['set','mode',{text:'Default'}]])
+ expect(capture('r4')).toMatchObject({mode_label:'Default'})
+ acpOps(p,5,[['del','mode']])
+ expect(capture('r5')).not.toHaveProperty('mode_label')
+ acpOps(p,6,[['add','mode','dock.composer.bar',null,{id:'mode',k:'text',p:{role:'omp.composer.mode',text:'Plan mode'}}]])
+ expect(capture('r6')).toMatchObject({mode_label:'Plan mode'})
+ p.output(Buffer.from(apc('x',{id:'acp'})))
+ expect(capture('r7')).not.toHaveProperty('mode_label')
+})
+
+test('capture_transcript uses native explicit command restrictions and ignores native composer mode text',()=>{
+ expect(nativeCommandModeLabel(['omp','--approval-mode=always-ask'])).toBe('always-ask')
+ expect(nativeCommandModeLabel(['C:\\Tools\\omp.exe','--approval-mode','write'])).toBe('write')
+ expect(nativeCommandModeLabel(['omp','--plan'])).toBe('plan')
+ expect(nativeCommandModeLabel(['omp','--approval-mode=always-ask-cached'])).toBe('always-ask-cached')
+ expect(nativeCommandModeLabel(['omp','--approval-mode=yolo'])).toBeUndefined()
+ expect(nativeCommandModeLabel(['omp','--model','--plan'])).toBeUndefined()
+ expect(nativeCommandModeLabel(['omp','--','--plan','--approval-mode=always-ask'])).toBeUndefined()
+ expect(nativeCommandModeLabel(['omp','--approval-mode=write','--plan'])).toBe('plan')
+ expect(nativeCommandModeLabel(['omp','--plan','--approval-mode=yolo'])).toBe('plan')
+ expect(nativeCommandModeLabel(['omp','--approval-mode','--','--plan'])).toBeUndefined()
+ expect(nativeCommandModeLabel(['omp','--model','--','--plan'])).toBeUndefined()
+ expect(nativeCommandModeLabel(['tern','acp','omp','--approval-mode=always-ask'])).toBeUndefined()
+ const requests:any[]=[]
+ const restricted=new TspProxy({workers:()=>[],action(){}},()=>{},undefined,'omp',undefined,'write')
+ const bridge=createTrayBridge({pane:'pane',sourceAgent:'omp',proxy:()=>restricted,onWorkers(){},isReadOnly:()=>false,
+  request:(path,body)=>{requests.push([path,body]);return undefined},
+ })
+ ompOpen(restricted)
+ ompOps(restricted,1,[...ompMount,['add','mode','dock.composer.bar',null,{id:'mode',k:'text',p:{role:'omp.composer.mode',text:'skips ask'}}]])
+ bridge.event({type:'capture_transcript',requestId:'n1'})
+ expect(requests.at(-1)![1]).toMatchObject({request_id:'n1',source_agent:'omp',mode_label:'write'})
+ const plain=new TspProxy({workers:()=>[],action(){}},()=>{},undefined,'omp')
+ const plainRequests:any[]=[]
+ const plainBridge=createTrayBridge({pane:'pane',sourceAgent:'omp',proxy:()=>plain,onWorkers(){},isReadOnly:()=>false,
+  request:(path,body)=>{plainRequests.push([path,body]);return undefined},
+ })
+ ompOpen(plain)
+ ompOps(plain,1,[...ompMount,['add','mode','dock.composer.bar',null,{id:'mode',k:'text',p:{role:'omp.composer.mode',text:'skips ask'}}]])
+ plainBridge.event({type:'capture_transcript',requestId:'n2'})
+ expect(plainRequests.at(-1)![1]).not.toHaveProperty('mode_label')
+ const restrictedCapture=spyOn(restricted,'captureTranscript')
+ restrictedCapture.mockClear()
+ bridge.event({type:'capture_transcript',requestId:'n3',modeOnly:true})
+ expect(requests.at(-1)![1]).toEqual({request_id:'n3',mode_label:'write'})
+ expect(restrictedCapture).not.toHaveBeenCalled()
+ plainBridge.event({type:'capture_transcript',requestId:'n4',modeOnly:true})
+ expect(plainRequests.at(-1)![1]).toEqual({request_id:'n4'})
 })
 
 test('tray cards omit activity sparkline charts so worker names stay readable',()=>{
