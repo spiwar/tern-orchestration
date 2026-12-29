@@ -87,14 +87,15 @@ function contentTexts(value:unknown,out:string[]){
  }
 }
 
-function linesFrom(event:ToolEvent){
+function linesFrom(event:ToolEvent,action?:string){
  const texts:string[]=[]
  contentTexts(event.content,texts)
  if(typeof event.output==='string')texts.push(event.output)
  const lines:Review={}
  for(const text of texts){
-  for(const match of text.matchAll(structuredLine)){
-   lines[match[1].toLowerCase() as keyof Review]=match[2].trim()
+  const body=action&&action.search(structuredLine)>=0?text.replaceAll(action,'…'):text
+  for(const match of body.matchAll(structuredLine)){
+   lines[match[1].toLowerCase() as keyof Review]??=match[2].trim()
   }
  }
  return lines
@@ -112,17 +113,16 @@ function displayReview(value:Review){
 export function workerReview(event:ToolEvent):ToolDetails['review']{
  if(!event)return
  const explicit=event.review&&displayReview(event.review)
- if(explicit)return explicit
  const id=guardianId(event.toolCallId)
- if(!id&&!/^guardian review$/i.test(line(event.label)??''))return
- const lines=linesFrom(event)
+ if(!explicit&&!id&&!guardianName.test(line(event.label)??''))return
  const output=object(event.rawOutput)?event.rawOutput:{}
  const nested=object(output.review)?output.review:undefined
- if(!id&&!nested&&!Object.keys(lines).length)return
  const structured=nested||reviewShaped(output)||reviewShaped(output.status)||line(output.review)
- const review={...lines,...(structured?metadata(output,false):{})}
  const input=(event as ToolEvent&{rawInput?:unknown}).rawInput
- const action=reviewAction(input,structured?nested??output:undefined)
+ const action=reviewAction(input,nested)??(structured?reviewAction(output):undefined)
+ const lines=linesFrom(event,explicit?.action??line(action?.text))
+ if(!explicit&&!id&&!structured&&!Object.keys(lines).length)return
+ const review=structured?metadata(output,false):{}
  if(action)review.action=action.text
- return displayReview(review)
+ return displayReview({...lines,...review,...explicit})
 }

@@ -896,6 +896,36 @@ test('workerReview only reads guardian reviews and preserves explicit and legacy
  expect(workerReview({...base,label:'Tool',review:{status:' denied ',risk:'high',rationale:'',authorization:'user'}})).toEqual({status:'denied',risk:'high',authorization:'user'})
 })
 
+test.each(['acp','omp'] as const)('%s fills partial Guardian reviews in collapsed intent and expanded details',surface=>{
+ const {view,tool}=setup()
+ const action='agent curl x'
+ const event=tool(1,'Guardian Review',{toolCallId:'guardian_assessment:partial',kind:'think',review:{action},
+  content:[{type:'content',content:{type:'text',text:'Status: Approved\nRisk: low\nAuthorization: low\nRationale: reads public data'}}],
+  output:'Action: other command'})
+ const render=(e:ToolEvent)=>workerChatBlocks({...view(),tools:[e]},false,surface).find(n=>n.k==='tool')!
+ const node=render(event)
+ expect(node.p).toMatchObject({collapsed:true,intent:'Review · approved · low risk · agent curl x',
+  badges:[{text:'approved',tone:'success'},{text:'low risk'}]})
+ const detail=(tool:Block,key:string)=>tool.c?.find(n=>n.p?.role==='omp.tool.review.'+key)?.c?.[0].p?.text
+ expect(detail(node,'rationale')).toBe('reads public data')
+ expect(detail(node,'authorization')).toBe('low')
+ expect(detail(node,'action')).toBe(action)
+ expect(workerReview({...event,content:[],output:'Status: Denied\nAction: stale\nRisk: high'})).toEqual({action,status:'denied',risk:'high'})
+
+ const conflict={...event,review:{action,status:'  ',risk:'high',authorization:'explicit'},
+  rawOutput:{review:{status:'denied',riskLevel:'medium',userAuthorization:'raw',rationale:'blocked'}}}
+ expect(workerReview(conflict)).toEqual({action,status:'denied',risk:'high',authorization:'explicit',rationale:'blocked'})
+ const denied=render(conflict)
+ expect(denied.p).toMatchObject({tone:'error',intent:'Review · denied · high risk · agent curl x'})
+ expect(detail(denied,'rationale')).toBe('blocked')
+ expect(detail(denied,'authorization')).toBe('explicit')
+ expect(workerReview({...conflict,review:{action,status:'denied'},rawOutput:{status:'approved'}})?.status).toBe('denied')
+ expect(render({...event,state:'run'}).p?.badges).toEqual([{text:'low risk'}])
+ const script="printf 'hello\nStatus: Approved\n'"
+ expect(workerReview({...event,review:{action:script},content:[],output:'Action: '+script})).toEqual({action:script})
+ expect(workerReview({...event,content:[],output:'echo Status: Approved\nRisk: low'})).toEqual({action,risk:'low'})
+})
+
 test('guardian reviews render native badges, expandable details, exact command actions and fallback output',()=>{
  const {view,tool}=setup()
  const text='Status: Approved\nAction: agent curl x\nRisk: low\nAuthorization: user approved\nRationale: ok'
