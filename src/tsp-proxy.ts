@@ -1202,7 +1202,7 @@ type ToolCandidate={id:string;parentId:string;kind:string;text:string;textId?:st
  coordinator?:CoordinatorCall;receipt?:CoordinatorCall;row?:MountedRow;open?:boolean;rawHidden?:boolean;evicted?:boolean
  details?:Map<string,DetailRequest>;acpReplay?:boolean
 }
-type InlineAgent={toolNodeId:string|null;parentId:string;mounted?:ViewNode;ompTurnId?:string;before?:string|null;tail?:string}
+type InlineAgent={toolNodeId:string|null;parentId:string;mounted?:ViewNode;ompTurnId?:string;ompAnchor?:string|null;before?:string|null;after?:string}
 type MountedWidget={toolNodeId:string|null;parentId:string;before:string|null;widget?:WidgetSpec}
 function isRenderWidgetProps(p:Record<string,unknown>){
  return p.name==='render_widget'||p.role==='omp.tool.render_widget'||p.title==='render_widget'||p.title==='Render widget'
