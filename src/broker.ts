@@ -40,6 +40,7 @@ import {RemoteController} from './remote-controller'
 import {RemotePolicy} from './remote-policy'
 import {RemoteReceiver} from './remote-receiver'
 import {RemoteWire} from './remote-wire'
+import {RemoteHeadless,type HeadlessEvent} from './remote-headless'
 const ompToolNames=new Set(toolsFor('coordinator').map(t=>t.name))
 const monitorHostActions:Record<Action['action'],boolean>={configure:true,pause:true,resume:true,disable:true,review:true,dismiss:true,send:true,override:true,interrupt:true}
 const monitorCoordinatorActions:Record<Action['action'],boolean>={configure:false,pause:true,resume:true,disable:false,review:true,dismiss:true,send:true,override:true,interrupt:true}
@@ -57,7 +58,7 @@ export interface RuntimeLike{
  waitForToolBoundary?(toolIds:Iterable<string>,signal?:AbortSignal):Promise<'settled'|'aborted'>
  readonly jobs?:TrayWorkerSnapshot['jobs'];start(d:DispatchRecord,prompt:string):Promise<void>;stop():Promise<void>;cancel?():Promise<void>;steer?(prompt:string):Promise<SteerResult>;supportsSteer?:boolean;sessionId?:string;readonly hasBackgroundWork?:boolean}
 export type RuntimeFactory=(w:WorkerRecord,h:RuntimeHooks,o:RuntimeStartOptions)=>RuntimeLike
-export interface BrokerOpts{dataDir:string;port?:number;token?:string;quietGraceMs?:number;idleRuntimeMs?:number;catalogProbeTimeoutMs?:number;catalogWaitMs?:number;runtimeFactory?:RuntimeFactory;cliPath?:string;bunExe?:string;settingsPath?:string;agentOverrides?:AgentSpec[];onShutdown?:()=>void}
+export interface BrokerOpts{dataDir:string;port?:number;token?:string;quietGraceMs?:number;idleRuntimeMs?:number;catalogProbeTimeoutMs?:number;catalogWaitMs?:number;runtimeFactory?:RuntimeFactory;cliPath?:string;bunExe?:string;settingsPath?:string;agentOverrides?:AgentSpec[];onShutdown?:()=>void;remoteTern?:string}
 const defaultCliPath=fileURLToPath(new URL('./cli.ts',import.meta.url))
 const defaultFactory:RuntimeFactory=(w,h,o)=>new AcpWorkerRuntime(w,h,o)
 const steerHeader='Steer sent to worker:\n\n'
@@ -254,6 +255,7 @@ export class Broker implements RuntimeHooks{
  private storeHandle?:Store
  private coordinatorHandle?:Coordinators
  private remoteWire?:RemoteWire
+ private remoteHeadless?:RemoteHeadless
  private remoteController?:RemoteController
  private remoteReceiver?:RemoteReceiver
  private remotePolicyHandle?:RemotePolicy
@@ -326,6 +328,7 @@ export class Broker implements RuntimeHooks{
   catch(error){server.stop(true);throw error}
   this.lockHeld=true;this.server=server;this.url=url
   this.storeHandle??=new Store(join(this.opts.dataDir,'orch.sqlite'))
+  if(this.opts.remoteTern)this.remoteHeadless=new RemoteHeadless(this.opts.remoteTern,url)
   this.remoteWire=new RemoteWire(this)
   this.remoteController=new RemoteController(this,this.remoteWire)
   this.remoteReceiver=new RemoteReceiver(this)
@@ -364,6 +367,8 @@ export class Broker implements RuntimeHooks{
   this.monitorHandle=undefined
   try{this.remoteController?.close()}catch{}
   try{this.remoteWire?.close()}catch{}
+  try{await this.remoteHeadless?.close()}catch{}
+  this.remoteHeadless=undefined
   this.remoteApprovalTrays.clear()
   this.trayEmitting.clear()
   this.trayQueued.clear()
@@ -429,6 +434,15 @@ export class Broker implements RuntimeHooks{
    if(req.method==='GET'&&u.pathname.startsWith('/artifacts/'))return this.artifact(u.pathname.slice('/artifacts/'.length),u.searchParams.get('grant')??undefined)
    const event=u.pathname.match(/^\/api\/widgets\/([^/]+)\/event$/)
    if(req.method==='POST'&&event)return await this.widgetEvent(req,u,event[1])
+   const bridgeMethod=u.pathname==='/api/remote/bridge/stream'?'GET':u.pathname==='/api/remote/bridge/reply'?'POST':undefined
+   if(bridgeMethod){
+    const headless=this.remoteHeadless
+    if(!headless)return json({error:'remote bridge unavailable'},{status:404})
+    if(req.method!==bridgeMethod)return new Response(null,{status:405,headers:{Allow:bridgeMethod}})
+    const response=await headless.fetch(req)
+    if(bridgeMethod==='GET'&&response.status===200)server?.timeout(req,0)
+    return response
+   }
    const caller=this.caller(req,u)
    if(!caller)return json({error:'unauthorized'},{status:401})
    if(caller.role==='worker'&&!u.pathname.startsWith('/api/worker/'))return json({error:'worker capability cannot call coordinator or host routes'},{status:403})
@@ -1727,6 +1741,9 @@ export class Broker implements RuntimeHooks{
   if(!send)return false
   send(event)
   return true
+ }
+ headlessRemote(event:HeadlessEvent,valid:()=>boolean,signal:AbortSignal){
+  return this.remoteHeadless?.request(event,valid,signal)
  }
  stream(map:Map<string,Set<(x:any)=>void>>,key:string,initial:()=>any,project?:(x:any)=>any,dispose?:()=>void,accept?:(x:any)=>boolean,hostOnly=false){
   let closed=false,ping:ReturnType<typeof setInterval>|undefined,send:(x:any)=>void=()=>{}

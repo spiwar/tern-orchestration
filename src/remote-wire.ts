@@ -1,4 +1,5 @@
 import type {Broker} from './broker'
+import type {HeadlessEvent} from './remote-headless'
 import {validHost,type Decision,type Hello,type Host,type Payload} from './remote-policy'
 import type {CoordinatorBinding} from './types'
 
@@ -156,6 +157,7 @@ export class RemoteWire{
  private readonly approvals=new Map<string,Approval>()
  private readonly approvalQueues=new Map<string,Approval[]>()
  private readonly activeApprovals=new Map<string,Approval>()
+ private readonly abort=new AbortController()
  private closed=false
 
  constructor(private b:Broker){}
@@ -339,6 +341,7 @@ export class RemoteWire{
  close():void{
   if(this.closed)return
   this.closed=true
+  this.abort.abort()
   const entries=[...this.pending.values()]
   this.pending.clear()
   for(const pending of entries){
@@ -406,14 +409,59 @@ export class RemoteWire{
    if(this.pending.get(pending.requestId)!==pending)return
    this.finish(pending,false,new Error('remote request timed out'))
   },requestTimeoutMs())
+  let sent:boolean
   try{
-   if(!this.b.sendWindowRemote(pending.windowKey,pending.event))throw new Error('coordinator window is not connected')
+   sent=this.b.sendWindowRemote(pending.windowKey,pending.event)
   }catch(error){
    pending.dispatched=false
    clearTimeout(pending.timer)
    pending.timer=undefined
    throw error instanceof Error?error:new Error(String(error))
   }
+  if(sent)return
+  const event:HeadlessEvent={requestId:pending.requestId,windowKey:pending.windowKey,action:pending.action}
+  if(pending.action==='send'){
+   event.host=pending.event.host
+   event.envelope=pending.event.envelope
+  }
+  const valid=()=>{
+   if(this.closed||this.pending.get(pending.requestId)!==pending)return false
+   try{this.assertOwner(pending.binding);return true}catch{return false}
+  }
+  let request:Promise<unknown>|undefined
+  try{request=this.b.headlessRemote(event,valid,this.abort.signal)}
+  catch(error){
+   pending.dispatched=false
+   clearTimeout(pending.timer)
+   pending.timer=undefined
+   throw error instanceof Error?error:new Error(String(error))
+  }
+  if(!request){
+   pending.dispatched=false
+   clearTimeout(pending.timer)
+   pending.timer=undefined
+   throw new Error('coordinator window is not connected')
+  }
+  request.then(reply=>{
+   if(this.pending.get(pending.requestId)!==pending)return
+   if(!isObject(reply)||reply.requestId!==pending.requestId){
+    this.finish(pending,false,new Error('malformed remote reply'))
+    return
+   }
+   if(reply.windowKey!==pending.windowKey){
+    this.finish(pending,false,new Error('remote reply window mismatch'))
+    return
+   }
+   try{this.reply(reply)}
+   catch(error){
+    if(this.pending.get(pending.requestId)===pending)this.finish(pending,false,error instanceof Error?error:new Error(String(error)))
+   }
+  },error=>{
+   if(this.pending.get(pending.requestId)!==pending)return
+   try{this.assertOwner(pending.binding)}
+   catch(stale){this.finish(pending,false,stale instanceof Error?stale:new Error(String(stale)));return}
+   this.finish(pending,false,error instanceof Error?error:new Error(String(error)))
+  })
  }
 
  private finish(pending:Pending,ok:boolean,value:unknown){

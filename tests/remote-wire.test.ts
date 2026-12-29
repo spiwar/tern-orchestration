@@ -40,11 +40,11 @@ function remoteWireFor(b:Broker){
  return owned
 }
 
-async function setup(timeout='5000'){
+async function setup(timeout='5000',extra:Record<string,unknown>={}){
  dir=mkdtempSync(join(tmpdir(),'orch-remote-wire-'))
  previousTimeout=process.env.TERN_ORCH_REMOTE_TIMEOUT_MS
  process.env.TERN_ORCH_REMOTE_TIMEOUT_MS=timeout
- broker=new Broker({dataDir:dir,runtimeFactory:()=>({async start(){},async stop(){}})})
+ broker=new Broker({dataDir:dir,runtimeFactory:()=>({async start(){},async stop(){}}),...extra})
  await broker.start()
  wire=remoteWireFor(broker)
  const binding=broker.attachCoordinator({provider:'codex',sessionId:'session',pane:'pane-1',windowKey:'window-1',connection:'connection-1'})
@@ -573,4 +573,130 @@ test('fails closed without a host window sender and preserves empty window keys'
  expect(JSON.parse(callEvent.envelope!.body)).toEqual(payload)
  wire!.reply({requestId:callEvent.requestId,windowKey:'',result:response(callEvent.envelope!,{version:2,receiver_id:receiverId,enabled:false})})
  expect(await call).toEqual({version:2,receiver_id:receiverId,enabled:false})
+})
+type HeadlessEvent={requestId:string;windowKey:string;action:'list'|'send';host?:string;envelope?:Envelope}
+type HeadlessCall={event:HeadlessEvent;valid:()=>boolean;signal:AbortSignal}
+
+function injectHeadless(b:Broker,handler:(call:HeadlessCall)=>Promise<unknown>){
+ const calls:HeadlessCall[]=[]
+ Reflect.set(b,'remoteHeadless',{
+  request(event:HeadlessEvent,valid:()=>boolean,signal:AbortSignal){
+   const call={event,valid,signal}
+   calls.push(call)
+   return handler(call)
+  },
+  async close(){},
+  fetch(){return new Response(null,{status:404})},
+ })
+ return calls
+}
+
+test('falls back to the headless bridge only when no desktop window stream is connected',async()=>{
+ const {b,binding}=await setup()
+ const calls=injectHeadless(b,call=>{
+  if(call.event.action==='list'){
+   const result:Host[]=[{id:7,name:'host-a',state:'connected',kind:'remote'}]
+   return Promise.resolve({requestId:call.event.requestId,windowKey:binding.windowKey,result})
+  }
+  const envelope=call.event.envelope!
+  return Promise.resolve({requestId:call.event.requestId,windowKey:binding.windowKey,result:response(envelope,{job_id:'rj_x',state:'running'})})
+ })
+ const listing=wire!.list(binding)
+ expect(calls).toHaveLength(1)
+ expect(calls[0]!.event).toMatchObject({windowKey:'window-1',action:'list'})
+ expect(calls[0]!.event).not.toHaveProperty('host')
+ expect(calls[0]!.valid()).toBe(true)
+ expect(calls[0]!.signal.aborted).toBe(false)
+ expect(await listing).toEqual([{id:7,name:'host-a',state:'connected',kind:'remote'}])
+ const payload:Payload={owner:binding.id,op:'exec',args:{job_id:'rj_x'},project,receiver_id:receiverId}
+ const result=await wire!.call(binding,'host-a',payload)
+ expect(calls).toHaveLength(2)
+ expect(calls[1]!.event).toMatchObject({windowKey:'window-1',action:'send',host:'host-a'})
+ expect(calls[1]!.event.envelope).toMatchObject({v:2,host:'host-a',requestId:calls[1]!.event.requestId})
+ expect(JSON.parse(calls[1]!.event.envelope!.body as string)).toEqual(payload)
+ expect(result).toEqual({job_id:'rj_x',state:'running'})
+})
+
+test('prefers the desktop window stream and never falls back on timeout or send failure',async()=>{
+ const {b,binding}=await setup('40')
+ const win=await hostWindow(b,binding.windowKey)
+ const calls=injectHeadless(b,()=>Promise.resolve({}))
+ await expect(wire!.list(binding)).rejects.toThrow('remote request timed out')
+ expect(win.events).toHaveLength(1)
+ expect(calls).toEqual([])
+ const original=b.sendWindowRemote.bind(b)
+ b.sendWindowRemote=()=>{throw new Error('send failed')}
+ try{
+  await expect(wire!.list(binding)).rejects.toThrow('send failed')
+ }finally{
+  b.sendWindowRemote=original
+ }
+ expect(calls).toEqual([])
+})
+
+test('rechecks binding ownership after headless startup and rejects stale headless replies',async()=>{
+ const {b,binding}=await setup()
+ const deferred=Promise.withResolvers<unknown>()
+ const calls=injectHeadless(b,()=>deferred.promise)
+ const listing=wire!.list(binding)
+ expect(calls).toHaveLength(1)
+ expect(calls[0]!.valid()).toBe(true)
+ b.coordinators.detach({pane:binding.pane,connection:binding.connection,generation:binding.generation})
+ expect(calls[0]!.valid()).toBe(false)
+ deferred.reject(new Error('remote request is no longer valid'))
+ await expect(listing).rejects.toThrow('stale coordinator attachment')
+ expect(()=>wire!.reply({requestId:calls[0]!.event.requestId,windowKey:binding.windowKey,result:[]})).toThrow('unknown remote request')
+ const replacement=b.attachCoordinator({provider:'codex',sessionId:'session',pane:'pane-1',windowKey:'window-1',connection:'connection-2'})
+ const mismatch=Promise.withResolvers<unknown>()
+ const badCalls=injectHeadless(b,()=>mismatch.promise)
+ const bad=wire!.list(replacement)
+ mismatch.resolve({requestId:badCalls[0]!.event.requestId,windowKey:'other-window',result:[]})
+ await expect(bad).rejects.toThrow('remote reply window mismatch')
+ const remoteError=Promise.withResolvers<unknown>()
+ const errorCalls=injectHeadless(b,()=>remoteError.promise)
+ const failed=wire!.call(replacement,'host-a',{owner:replacement.id,op:'hello',args:{},project})
+ remoteError.resolve({requestId:errorCalls[0]!.event.requestId,windowKey:replacement.windowKey,error:'receiver changed',remote:true})
+ const rejection=await failed.catch((error:unknown)=>error)
+ expect(rejection).toBeInstanceOf(Error)
+ if(!(rejection instanceof Error))throw new Error('expected Error')
+ expect(rejection.message).toBe('receiver changed')
+ expect(remoteFlag(rejection)).toBe(true)
+})
+
+test('headless requests share one abort signal and cancel pending work on close',async()=>{
+ const {b,binding}=await setup()
+ const pending:Array<{resolve:(value:unknown)=>void}>=[]
+ const calls=injectHeadless(b,()=>{
+  const deferred=Promise.withResolvers<unknown>()
+  pending.push(deferred)
+  return deferred.promise
+ })
+ const first=wire!.list(binding)
+ const second=wire!.list(binding)
+ const firstResult=first.catch((error:unknown)=>error)
+ const secondResult=second.catch((error:unknown)=>error)
+ expect(calls).toHaveLength(2)
+ expect(calls[0]!.signal).toBe(calls[1]!.signal)
+ expect(calls[0]!.signal.aborted).toBe(false)
+ wire!.close()
+ expect(calls[0]!.signal.aborted).toBe(true)
+ const firstError=await firstResult
+ const secondError=await secondResult
+ expect(firstError).toBeInstanceOf(Error)
+ expect(secondError).toBeInstanceOf(Error)
+ expect((firstError as Error).message).toBe('remote wire closed')
+ expect((secondError as Error).message).toBe('remote wire closed')
+ pending[0]!.resolve({requestId:calls[0]!.event.requestId,windowKey:binding.windowKey,result:[]})
+ await Promise.resolve()
+ expect(()=>wire!.reply({requestId:calls[0]!.event.requestId,windowKey:binding.windowKey,result:[]})).toThrow('remote wire closed')
+})
+
+test('headless replies arriving after timeout are ignored',async()=>{
+ const {b,binding}=await setup('40')
+ const deferred=Promise.withResolvers<unknown>()
+ const calls=injectHeadless(b,()=>deferred.promise)
+ await expect(wire!.list(binding)).rejects.toThrow('remote request timed out')
+ deferred.resolve({requestId:calls[0]!.event.requestId,windowKey:binding.windowKey,result:[]})
+ await Promise.resolve()
+ expect(()=>wire!.reply({requestId:calls[0]!.event.requestId,windowKey:binding.windowKey,result:[]})).toThrow('unknown remote request')
 })

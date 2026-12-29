@@ -105,7 +105,7 @@ async function main(){
   const {BrokerAlreadyRunningError}=await import('./broker-lock')
   const dataDir=dataDirOpt()
   try{
-   const b=await createBroker({dataDir,settingsPath:opt('settings',defaultSettingsPath()),port:Number(opt('port','0')),onShutdown:()=>process.exit(0)})
+   const b=await createBroker({dataDir,settingsPath:opt('settings',defaultSettingsPath()),port:Number(opt('port','0')),remoteTern:ternExe(),onShutdown:()=>process.exit(0)})
    void b.warmCatalog()
    console.log(JSON.stringify({url:b.url,pid:process.pid,epoch:b.epoch,dataDir}))
    await new Promise(()=>{})

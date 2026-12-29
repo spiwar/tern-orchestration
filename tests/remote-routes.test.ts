@@ -378,6 +378,35 @@ test('pending remote approvals cancel when the last trusted tray closes, the bin
  }finally{await revoked.cancel()}
 })
 
+test('remote bridge routes forward to the headless bridge before token auth and are disabled without opt-in',async()=>{
+ const b=await setup()
+ expect(Reflect.get(b,'remoteHeadless')).toBeUndefined()
+ expect((await b.fetch(new Request(b.url+'/api/remote/bridge/stream'))).status).toBe(404)
+ expect((await b.fetch(new Request(b.url+'/api/remote/bridge/reply',{method:'POST'}))).status).toBe(404)
+ const forwarded:Request[]=[]
+ Reflect.set(b,'remoteHeadless',{
+  request(){throw new Error('not used')},
+  async close(){},
+  fetch(req:Request){
+   forwarded.push(req)
+   return new Response('{"ok":true}',{status:200,headers:{'content-type':'application/json'}})
+  },
+ })
+ const stream=await b.fetch(new Request(b.url+'/api/remote/bridge/stream'))
+ expect(stream.status).toBe(200)
+ expect(forwarded).toHaveLength(1)
+ expect(new URL(forwarded[0]!.url).pathname).toBe('/api/remote/bridge/stream')
+ const reply=await b.fetch(new Request(b.url+'/api/remote/bridge/reply',{method:'POST',body:'{}'}))
+ expect(reply.status).toBe(200)
+ expect(forwarded).toHaveLength(2)
+ expect(new URL(forwarded[1]!.url).pathname).toBe('/api/remote/bridge/reply')
+ expect((await b.fetch(new Request(b.url+'/api/remote/bridge/stream',{method:'POST'}))).status).toBe(405)
+ expect((await b.fetch(new Request(b.url+'/api/remote/bridge/reply'))).status).toBe(405)
+ expect(forwarded).toHaveLength(2)
+ expect((await b.fetch(new Request(b.url+'/api/remote/settings',{method:'POST'}))).status).toBe(401)
+ expect((await b.fetch(new Request(b.url+'/api/remote/reply',{method:'POST'}))).status).toBe(401)
+})
+
 test('window stream forwards remote requests only to host-token subscribers including empty window keys',async()=>{
  const b=await setup()
  for(const windowKey of ['win','']){

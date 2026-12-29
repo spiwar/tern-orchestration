@@ -1,6 +1,6 @@
 # Remote execution
 
-Remote hosts are other Tern hosts where the user explicitly enabled remote jobs. There is no SSH transport and no standalone config files or keys. Only the controlling window on the coordinator machine and the enabled host half on the remote machine are needed; no remote Tern window needs to stay open after enabling. The controlling desktop's Tern window must stay open for the remote `list`/`send` transport. `list_hosts` discovers connected hosts, `remote_exec` runs an exact `argv` array, `remote_job` inspects or cancels jobs, and `remote_transfer` moves files or Git source.
+Remote hosts are other Tern hosts where the user explicitly enabled remote jobs. There is no SSH transport and no standalone config files or keys. The enabled host half on the remote machine and the coordinator broker are needed; no remote Tern window needs to stay open after enabling. Remote `list`/`send` prefers a matching connected desktop Tern window; without one, the broker starts a temporary offscreen Tern client on demand (where the installed Tern supports it), connects to saved trusted hosts with available noninteractive auth, and releases it when idle without closing user windows. It does not pair or trust hosts automatically, and shared chat approval is unchanged. `list_hosts` discovers connected hosts, `remote_exec` runs an exact `argv` array, `remote_job` inspects or cancels jobs, and `remote_transfer` moves files or Git source.
 
 ## Quick start
 
@@ -124,11 +124,11 @@ Exactly one endpoint has `host: "local"` (the controller) and the other names an
 
 - Remote commands are not sandboxed. The workspace bounds `cwd` and file operations, not what an approved command can read, write or execute; treat receiver enablement as trust in every authenticated Tern client for that machine user.
 - Policy and authentication failures return generic errors. Stale or disconnected hosts are rejected. To revoke access, disable the receiver on the host, change or clear a checkout mapping on the host, or forget outbound grants on the controller; disabling or remapping rotates the receiver ID and invalidates remote grants. A project grant for one worktree does not cover another worktree.
-- If a job is `unknown` after disconnect or restart, inspect its status and logs before retrying; do not assume it stopped.
+- If a job is `unknown` after disconnect or restart, or a remote request/helper ends with an uncertain result, inspect status/logs and rediscover hosts before retrying; do not assume it stopped or replay it automatically.
 - Clean up temporary source directories, archives and jobs when finished.
 
 ## Limits
 
-- Only connected Tern hosts with the receiver enabled are reachable; there is no SSH transport or automatic fallback. No remote Tern window needs to stay open after enabling. The workspace root may be a mapped existing Git checkout.
+- Only connected Tern hosts with the receiver enabled are reachable; there is no SSH transport or automatic fallback. No remote Tern window needs to stay open after enabling; without a matching desktop window, a temporary offscreen client handles transport using saved trusted hosts and available noninteractive auth. The workspace root may be a mapped existing Git checkout.
 - `delegate_task` has no host placement. Remote tools do not spawn workers on the remote machine; see [remote agents](remote-agents.md).
 - Output is bounded and paged; status carries a bounded, valid UTF-8 tail (omitting unchanged tails during incremental polling) and full logs are read from disk with byte offsets.
