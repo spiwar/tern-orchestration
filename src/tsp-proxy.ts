@@ -2667,8 +2667,15 @@ export class TspProxy{
   }
   for(const [workerId,agent] of this.inlineAgents){
    const turnRemoved=this.surfaceKind==='omp'&&!!agent.ompTurnId&&removed.has(agent.ompTurnId)
-   if(!turnRemoved&&!removed.has(agent.parentId)&&(!agent.toolNodeId||!removed.has(agent.toolNodeId))&&agent.mounted?.id!==id)continue
-   if(!evicted&&this.surfaceKind==='omp'&&id!=='main'&&!turnRemoved){agent.toolNodeId=null;continue}
+   const removedTool=agent.toolNodeId&&removed.has(agent.toolNodeId)?agent.toolNodeId:null
+   if(removedTool&&this.surfaceKind==='omp')agent.ompAnchor=this.ompRoot(removedTool)
+   const anchorRemoved=!!agent.ompAnchor&&removed.has(agent.ompAnchor)
+   if(!turnRemoved&&!anchorRemoved&&!removed.has(agent.parentId)&&!removedTool&&agent.mounted?.id!==id)continue
+   if(!evicted&&this.surfaceKind==='omp'&&id!=='main'&&!turnRemoved){
+    if(removedTool)agent.toolNodeId=null
+    if(anchorRemoved)agent.ompAnchor=undefined
+    continue
+   }
    if(agent.mounted&&!removed.has(agent.parentId)&&agent.mounted.id!==id)ops.push(['del',agent.mounted.id])
    this.inlineAgents.delete(workerId)
    if(id!=='main'){this.fallbackWorkers.delete(workerId);this.rewoundWorkers.add(workerId)}
@@ -2696,19 +2703,35 @@ export class TspProxy{
   return node?.chatPart==='prompt'||node?.chatPart===undefined&&node?.role==='omp.user'
    ||node?.role==='omp.custom'&&!!this.wakePrompts.get(id)?.ompReceipt
  }
- private ompTurnAt(id?:string){
-  const roots=[...this.mainChildIds]
-  if(!id)return roots.reverse().find(root=>this.ompTurnBoundary(root))
+ private ompRoot(id:string){
   while(this.nodeParent.has(id)&&this.nodeParent.get(id)!=='main')id=this.nodeParent.get(id)!
-  const index=roots.indexOf(id)
-  return roots.slice(0,index+1).reverse().find(root=>this.ompTurnBoundary(root))
+  return id
+ }
+ private ompTurnAt(root?:string){
+  let turn:string|undefined
+  for(const id of this.mainChildIds){
+   if(this.ompTurnBoundary(id))turn=id
+   if(id===root)break
+  }
+  return turn
  }
  private rememberOmpAgent(tool:ToolCandidate,workerId:string){
   const agent=this.inlineAgents.get(workerId)
   if(agent?.toolNodeId)return
-  const ompTurnId=this.ompTurnAt(tool.id)
-  if(agent){agent.toolNodeId=tool.id;agent.ompTurnId=ompTurnId}
-  else this.inlineAgents.set(workerId,{toolNodeId:tool.id,parentId:'main',ompTurnId})
+  const ompAnchor=this.ompRoot(tool.id)
+  this.inlineAgents.set(workerId,{...agent,toolNodeId:tool.id,parentId:'main',ompAnchor,ompTurnId:this.ompTurnAt(ompAnchor)})
+ }
+ private ompAgentSlot(agent:InlineAgent,roots:string[],turnStarts:number[]){
+  if(agent.toolNodeId)agent.ompAnchor=this.ompRoot(agent.toolNodeId)
+  if(agent.ompAnchor===null)return 0
+  const start=agent.ompTurnId?roots.indexOf(agent.ompTurnId):-1
+  const end=turnStarts.find(index=>index>start)??roots.length
+  const anchor=agent.ompAnchor?roots.indexOf(agent.ompAnchor):-1
+  return anchor>=Math.max(0,start)&&anchor<end?anchor+1:end
+ }
+ private ompWireAnchor(id?:string){
+  if(!id)return null
+  return this.wakePrompts.get(id)?.receipts[0]?.id??this.toolCandidates.get(id)?.row?.node.id??this.markdownDisplay.anchor(id)??id
  }
  private releaseRow(tool:ToolCandidate,ops:any[],removed?:Set<string>){
   const mounted=tool.row
@@ -2905,16 +2928,16 @@ export class TspProxy{
     if(agent.mounted)ops.push(['move',agent.mounted.id,tool.parentId,tool.id])
    }
   }
+  const omp=this.surfaceKind==='omp'
+  const roots=omp?[...this.mainChildIds]:[]
   if(this.mainSeen&&this.composerSeen)for(const worker of workers){
    if(isLive(worker.status)&&this.fallbackWorkers.has(worker.id)&&!this.inlineAgents.has(worker.id)){
-    this.inlineAgents.set(worker.id,{toolNodeId:null,parentId:'main',ompTurnId:this.surfaceKind==='omp'?this.ompTurnAt():undefined})
+    this.inlineAgents.set(worker.id,{toolNodeId:null,parentId:'main',...(omp?{ompTurnId:this.ompTurnAt(),ompAnchor:roots.at(-1)??null}:{})})
    }
   }
   const agents=[...this.inlineAgents]
-  const omp=this.surfaceKind==='omp'
-  const roots=omp?[...this.mainChildIds]:[]
   const turnStarts=roots.flatMap((root,index)=>this.ompTurnBoundary(root)?[index]:[])
-  const nextCard=new Map<string|undefined,string>()
+  const nextCard=new Map<number,{id:string;moved:boolean}>()
   if(omp)agents.reverse()
   for(const [id,agent] of agents){
    const worker=byId.get(id),mounted=agent.mounted,hidden=!!this.activeWorkerId
@@ -2928,15 +2951,13 @@ export class TspProxy{
    }
    let before=agent.toolNodeId
    if(omp){
-    const turn=agent.ompTurnId
-    const start=turn?roots.indexOf(turn):-1
-    const next=turnStarts.find(index=>index>(start<0?(turnStarts[0]??-1):start))??-1
-    const boundary=next>=0?roots[next]:undefined
-    const tail=roots.at(next<0?-1:next-1)
-    before=nextCard.get(turn)??(boundary?this.wakePrompts.get(boundary)?.receipts[0]?.id:undefined)??boundary??null
-    if(mounted&&(before!==agent.before||tail!==agent.tail))ops.push(['move',node.id,'main',before])
-    agent.before=before;agent.tail=tail
-    nextCard.set(turn,node.id)
+    const slot=this.ompAgentSlot(agent,roots,turnStarts)
+    const after=roots[slot-1],card=nextCard.get(slot)
+    before=card?.id??this.ompWireAnchor(roots[slot])
+    const moved=!mounted||before!==agent.before||after!==agent.after||!!card?.moved
+    if(mounted&&moved)ops.push(['move',node.id,'main',before])
+    agent.before=before;agent.after=after
+    nextCard.set(slot,{id:node.id,moved})
    }
    if(mounted)updateView(ops,mounted,node)
    else ops.push(['add',node.id,agent.parentId,before,node])
@@ -3424,6 +3445,9 @@ export class TspProxy{
     else this.forgetDockTree(id)
    }else if(op==='move'){
     const oldWake=this.wakeRoot(id)
+    if(this.surfaceKind==='omp'&&previousParent==='main'){
+     for(const agent of this.inlineAgents.values())if(agent.after===id)agent.before=undefined
+    }
     markRead(previousParent)
     markRead(parent)
     const dockNode=this.dockNodes.get(id)

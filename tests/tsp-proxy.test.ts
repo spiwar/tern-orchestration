@@ -1066,17 +1066,22 @@ function toggleRow(p:TspProxy,injected:string[],id:string,sf='acp'){
 test('native omp retains Fold work and upgrades only delegation tools and marked receipts',()=>{
  const id='w_123'
  const {p,injected,workers}=setup([])
+ const ui=wireTree()
  ompOpen(p)
  const nativeTool=['add','main/4','main',null,{id:'main/4',k:'tool',p:{
   name:'task',role:'omp.tool.task',collapsed:false,preview:{lines:10},
  }}]
- expect(ompOps(p,1,[...ompMount,nativeTool])).toContainEqual(nativeTool)
+ const mounted=ompOps(p,1,[...ompMount,nativeTool])
+ expect(mounted).toContainEqual(nativeTool)
+ ui.apply(mounted)
  const fold=['set','main/4',{collapsed:false,preview:{lines:2}}]
  expect(ompOps(p,2,[fold])).toEqual([fold])
+ ui.apply([fold])
  workers.push({...w(id,'running'),summary:'Checked the result.'})
  p.workersUpdated()
  const inline='orch.agent.wrap.'+id
- expect(frameOps(injected.at(-1)!).find(op=>op[0]==='add'&&op[1]===inline)?.slice(0,4)).toEqual(['add',inline,'main',null])
+ ui.apply(injected.splice(0).flatMap(frameOps))
+ expect(ui.children('main')).toEqual(['main/4',inline])
  const wake=`Worker ${id} done: Review complete. Checked the result.`
  const prompt=userPrompt('main/5',wake)
  const delegate=['add','main/6','main',null,{id:'main/6',k:'tool',p:{name:'delegate_task',role:'omp.tool.delegate_task'},c:[
@@ -1085,10 +1090,12 @@ test('native omp retains Fold work and upgrades only delegation tools and marked
  const receipt=['add','main/7','main',null,{id:'main/7',k:'col',p:{role:'omp.custom'},c:[
   {id:'main/7/0',k:'rows',p:{lines:['[tern-orch-receipt] '+wake]}},
  ]}]
- const updated=ompOps(p,3,[prompt,delegate,receipt])
+ const updated=ompOps(p,3,[prompt,delegate,ompReply('main/reply'),receipt,ompReply('main/after')])
+ ui.apply(updated)
+ ui.apply(injected.splice(0).flatMap(frameOps))
  expect(updated.some(op=>op[0]==='set'&&op[1]==='main/5')).toBe(false)
  expect(updated).toContainEqual(['set','main/6',{hidden:true}])
- expect(updated).toContainEqual(['move',inline,'main','orch.receipt.main/7.0'])
+ expect(ui.children('main')).toEqual(['main/4','main/5','main/6',inline,'main/reply','orch.receipt.main/7.0','main/7','main/after'])
  expect(updated).toContainEqual(['set','main/7',{hidden:true}])
  const card=updated.find(op=>op[0]==='add'&&op[1]==='orch.receipt.main/7.0')?.[4]
  expect(card.p).toMatchObject({role:'omp.fleet.receipt',ref:id})
@@ -1097,32 +1104,57 @@ test('native omp retains Fold work and upgrades only delegation tools and marked
  expect(card.c[1].c[0].p.text).toBe('Review complete. Checked the result.')
  expect(opened).toContainEqual(['set',card.id+'.detail',{role:'orch.receipt.detail.open'}])
  expect(card.c[0].c.at(-1).c[0].p.actions.click).toBe('tray.open='+id)
+ ui.apply(ompOps(p,4,[['del','main/6']]))
+ ui.apply(injected.splice(0).flatMap(frameOps))
+ expect(ui.children('main')).toEqual(['main/4','main/5','main/reply',inline,card.id,'main/7','main/after'])
 })
 
-test('native omp keeps delegation cards after their turns when tools move into folds or disappear',()=>{
- const first=workerId,second='w_fedcba9876543210'
- const {p,injected,workers}=setup([w(first,'running')])
- const ui=wireTree()
- const flush=()=>{for(const frame of injected.splice(0))ui.apply(frameOps(frame))}
- const send=(s:number,ops:any[])=>{ui.apply(ompOps(p,s,ops));flush()}
+function ompReply(id:string){
+ return ['add',id,'main',null,{id,k:'md',p:{role:'omp.assistant',text:'Final reply'}}]
+}
+
+test('native omp keeps six eval workers before the final reply through settlement and the next turn',()=>{
+ const {p,workers,ui,send,flush}=ompTray([])
+ send([...ompMount,userPrompt('main/1','Review'),['add','main/2','main',null,{id:'main/2',k:'tool',p:{role:'omp.tool.eval'}}]])
+ const ids=Array.from({length:6},(_,i)=>'w_'+String(i+1).repeat(16))
+ workers.push(...ids.map(id=>w(id,'running')))
+ p.workersUpdated();flush()
+ const batch=['main/1','main/2',...ids.map(id=>'orch.agent.wrap.'+id)]
+ expect(ui.children('main')).toEqual(batch)
+ send([ompReply('main/3')])
+ expect(ui.children('main')).toEqual([...batch,'main/3'])
+ for(const worker of workers)worker.status='done'
+ p.workersUpdated();flush()
+ expect(ui.children('main')).toEqual([...batch,'main/3'])
+ send([userPrompt('main/4','Next'),ompReply('main/5')])
+ expect(ui.children('main')).toEqual([...batch,'main/3','main/4','main/5'])
+})
+
+test('native omp keeps delegation cards beside their shared fold after tool deletion and across turns',()=>{
+ const first=workerId,second='w_fedcba9876543210',third='w_aaaaaaaaaaaaaaaa'
+ const {p,workers,ui,send,flush}=ompTray([w(first,'running'),w(second,'running')])
  const add=(id:string,p:Record<string,unknown>,before:string|null=null)=>['add',id,'main',before,{id,k:'col',p}]
  const delegate=(id:string,worker:string)=>['add',id,'main',null,{
   id,k:'tool',p:{role:'omp.tool.delegate_task'},c:[{id:id+'/result',k:'rows',p:{lines:[`delegate_task worker_id=${worker}`]}}],
  }]
  const firstCard='orch.agent.wrap.'+first,secondCard='orch.agent.wrap.'+second
- ompOpen(p)
- send(1,[...ompMount,add('main/0',{role:'omp.welcome.block'}),userPrompt('main/3','Find cats')])
- send(2,[delegate('main/4',first)])
- expect(ui.children('main')).toEqual(['main/0','main/3','main/4',firstCard])
- send(3,[add('main/5',{title:'Worked for 1m 03s'},'main/4'),['move','main/4','main/5',null]])
- expect(ui.children('main')).toEqual(['main/0','main/3','main/5',firstCard])
+ send([...ompMount,add('main/0',{role:'omp.welcome.block'}),userPrompt('main/3','Find cats')])
+ send([delegate('main/4',first),delegate('main/4b',second),ompReply('main/6')])
+ expect(ui.children('main')).toEqual(['main/0','main/3','main/4',firstCard,'main/4b',secondCard,'main/6'])
+ send([add('main/5',{title:'Worked for 1m 03s'},'main/4'),['move','main/4','main/5',null],['move','main/4b','main/5',null]])
+ const folded=['main/0','main/3','main/5',firstCard,secondCard,'main/6']
+ expect(ui.children('main')).toEqual(folded)
  expect(ui.nodes.get(firstCard)?.parent).toBe('main')
- send(4,[['del','main/4'],add('main/6',{role:'omp.assistant'})])
- expect(ui.children('main')).toEqual(['main/0','main/3','main/5','main/6',firstCard])
- send(5,[userPrompt('main/7','Find dogs'),delegate('main/8',second),['del','main/8'],
+ send([['del','main/4'],['del','main/4b']])
+ expect(ui.children('main')).toEqual(folded)
+ send([userPrompt('main/7','Find dogs'),delegate('main/8',third),['del','main/8'],
   add('main/9',{title:'Worked for 5s'}),userPrompt('main/10','New turn')])
- workers.push(w(second,'done'));p.workersUpdated();flush()
- expect(ui.children('main')).toEqual(['main/0','main/3','main/5','main/6',firstCard,'main/7','main/9',secondCard,'main/10'])
+ workers.push(w(third,'done'));p.workersUpdated();flush()
+ expect(ui.children('main')).toEqual([...folded,'main/7','main/9','orch.agent.wrap.'+third,'main/10'])
+ send([['del','main/10'],['del','main/9'],['del','main/7']])
+ p.workersUpdated();flush()
+ const shortcut='orch.roster.agent.'+third
+ expect(ui.children('main')?.filter(id=>id!==shortcut||!ui.props(id)?.hidden)).toEqual(folded)
 })
 
 test('tray insertion before dock.composer with urgent-first ordering',()=>{
@@ -6600,23 +6632,19 @@ test('broker refresh restores a settled delegate card at its older turn anchor',
   {id:'t1.r',k:'rows',p:{lines:[`delegate_task worker_id=${workerId}`]}},
  ]}]
  send(1,[...ompMount,userPrompt('u1','Older turn'),delegate,reply('r1','Older reply'),userPrompt('u2','Later turn'),reply('r2','Later reply')])
- expect(main()).toContain(card)
- expect(main().indexOf(card)).toBeLessThan(main().indexOf('u2'))
+ const anchored=['u1','t1',card,'r1','u2','r2']
+ expect(main()).toEqual(anchored)
  workers[0]={...w(workerId,'done'),name:'NeonParity',activityAt:Date.now()}
  p.workersUpdated();take()
+ expect(main()).toEqual(anchored)
  p.resetSession(false);take()
  expect(ui.nodes.has(card)).toBe(false)
- p.workersUpdated()
- const restored=take()
- expect(restored.some(op=>(op[0]==='add'||op[0]==='move')&&op[1]===card&&op[2]==='main'&&op[3]==='u2')).toBe(true)
- expect(main().indexOf(card)).toBeGreaterThan(main().indexOf('u1'))
- expect(main().indexOf(card)).toBeLessThan(main().indexOf('u2'))
+ p.workersUpdated();take()
+ expect(main()).toEqual(anchored)
  send(2,[userPrompt('u3','Newest turn'),reply('r3','Newest reply')])
  workers[0].name='NeonParity final'
- p.workersUpdated()
- const later=take()
- expect(later.some(op=>(op[0]==='add'||op[0]==='move')&&op[1]===card&&op[2]==='main'&&op[3]==='u3')).toBe(false)
- expect(main().indexOf(card)).toBeLessThan(main().indexOf('u2'))
+ p.workersUpdated();take()
+ expect(main()).toEqual([...anchored,'u3','r3'])
 })
 
 test('a live fallback admitted then finished stays at its historical turn across broker refresh',()=>{
