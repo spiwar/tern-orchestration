@@ -99,12 +99,14 @@ test('ACP remote_exec renders host, state, expandable output and failure details
 
 test('ACP list_hosts, remote_job and remote_transfer cards expose host, status and details',()=>{
  const v=view('acp')
- v.send(tool('hosts','list_hosts',JSON.stringify({toolchains:['bun']}),{hosts:[
+ v.send(tool('hosts','list_hosts',JSON.stringify({details:true,toolchains:['bun']}),{hosts:[
   {id:1,name:'alpha',state:'connected',kind:'local',rtt_ms:12,compatible:true,info:{os:'Windows',toolchains:{bun:'C:/bun.exe'}}},
   {id:2,name:'beta',state:'offline',kind:'remote',error:'timed out'},
+  {id:3,name:'gamma',state:'connected',kind:'remote',rtt_ms:5,compatible:true,enabled:true,workspace:'/var/tern/workspaces/abc',receiver_id:'r_secret',info:{os:'Linux',env:{TOKEN:'leak'}}},
+  {id:4,name:'delta',state:'connected',kind:'remote',compatible:true,enabled:false,receiver_id:'r_hidden'},
  ]}))
  expect(v.text('orch.row.hosts.verb')).toBe('Hosts')
- expect(v.text('orch.row.hosts.meta')).toBe('· 2 hosts · toolchains: bun')
+ expect(v.text('orch.row.hosts.meta')).toBe('· 4 hosts · toolchains: bun')
  expect(v.text('orch.row.hosts.preview')).toBe('beta · timed out')
  v.toggle('orch.row.hosts')
  expect(v.text('orch.row.hosts.host.0')).toBe('alpha · connected')
@@ -113,6 +115,11 @@ test('ACP list_hosts, remote_job and remote_transfer cards expose host, status a
  expect(v.text('orch.row.hosts.body')).toContain('beta · offline · remote · timed out')
  expect(v.text('orch.row.hosts.body')).toContain('os: Windows')
  expect(v.text('orch.row.hosts.body')).toContain('toolchains: {"bun":"C:/bun.exe"}')
+ expect(v.text('orch.row.hosts.body')).toContain('gamma · connected · remote · 5 ms · enabled · workspace: /var/tern/workspaces/abc · os: Linux')
+ expect(v.text('orch.row.hosts.body')).toContain('delta · connected · remote · disabled')
+ expect(v.text('orch.row.hosts.body')).not.toContain('r_secret')
+ expect(v.text('orch.row.hosts.body')).not.toContain('r_hidden')
+ expect(v.text('orch.row.hosts.body')).not.toContain('TOKEN')
 
  v.send(tool('jobs','remote_job',JSON.stringify({action:'list'}),{jobs:[
   {job_id:jobId,host:'alpha',state:'running',argv:['sleep','10']},
@@ -141,8 +148,14 @@ test('ACP list_hosts, remote_job and remote_transfer cards expose host, status a
   job_id:jobId,host:'alpha',stream:'stdout',offset:0,next_offset:16*1024,has_more:true,text:page,truncated:true,dropped_bytes:2048,
  }))
  expect(v.text('orch.row.page.badge')).toBe('more · 16384 · truncated · 2.0 KB')
+ expect(Array.from(v.text('orch.row.page.preview')!).length).toBe(140)
+ expect(v.text('orch.row.page.preview')!.endsWith('…')).toBe(true)
  v.toggle('orch.row.page')
  expect(v.text('orch.row.page.body')).toBe('job: '+jobId+'\n'+page)
+ v.send(tool('short','remote_job',JSON.stringify({action:'output',job_id:jobId,offset:0}),{
+  job_id:jobId,host:'alpha',stream:'stdout',offset:0,next_offset:6,has_more:false,text:'line\nx',
+ }))
+ expect(v.text('orch.row.short.badge')).toBe('6 B')
 
  v.send(tool('send','remote_transfer',JSON.stringify({
   source:{host:'local',path:'C:/repo'},destination:{host:'alpha',path:'/srv/app'},strategy:'snapshot',revision:'abc123456789',
@@ -174,6 +187,10 @@ test('wrapped native remote tools hydrate through omp tool detail',async()=>{
    args:{action:'output',job_id:jobId,stream:'stdout',offset:0},
    result:{job_id:jobId,host:'alpha',stream:'stdout',offset:0,next_offset:2,has_more:true,text:'ok',truncated:true,dropped_bytes:2048},
   }
+  if(query.tool==='omp'&&query.name==='list_hosts')return {
+   args:{details:true},
+   result:{hosts:[{id:1,name:'alpha',state:'connected',kind:'remote',compatible:true,enabled:true,workspace:'/srv/workspace',receiver_id:'r_secret',info:{os:'Linux',env:{SECRET:'leak'}}}]},
+  }
   return undefined
  })
  v.send(['add','main','omp',null,{id:'main',k:'col'}])
@@ -196,6 +213,15 @@ test('wrapped native remote tools hydrate through omp tool detail',async()=>{
  expect(v.text(jobRow+'.badge')).toBe('more · 2 · truncated · 2.0 KB')
  v.toggle(jobRow)
  expect(v.text(jobRow+'.body')).toBe('job: '+jobId+'\nok')
+ v.send(['add','main.tool:hosts','main',null,concise('main.tool:hosts','call_hosts','list_hosts','list_hosts intent')])
+ await v.settle()
+ expect(queries.at(-1)).toEqual({tool:'omp',id:'call_hosts',name:'list_hosts'})
+ const hostRow=v.ids().find(id=>id.startsWith('orch.row.')&&v.text(id+'.verb')==='Hosts')!
+ expect(hostRow).toBeDefined()
+ v.toggle(hostRow)
+ expect(v.text(hostRow+'.body')).toContain('enabled · workspace: /srv/workspace')
+ expect(v.text(hostRow+'.body')).not.toContain('r_secret')
+ expect(v.text(hostRow+'.body')).not.toContain('SECRET')
 })
 
 test('remote completion wakes render as expandable job receipts in ACP and wrapped omp',()=>{

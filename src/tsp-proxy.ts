@@ -289,6 +289,11 @@ function commandText(argv:unknown){
 function byteLabel(bytes:number){
  return bytes>=1024*1024?(bytes/(1024*1024)).toFixed(1)+' MB':bytes>=1024?(bytes/1024).toFixed(1)+' KB':bytes+' B'
 }
+function boundedPreview(text:string,limit=140){
+ const line=oneLine(text)
+ const characters=Array.from(line)
+ return characters.length>limit?characters.slice(0,limit-1).join('')+'…':line
+}
 function remoteState(value:unknown,settled?:boolean,result?:Props){
  const state=stringField(value)
  if(state)return state
@@ -320,7 +325,9 @@ function hostText(host:Props){
  function hostInfoText(host:Props){
   const info=host.info&&typeof host.info==='object'&&!Array.isArray(host.info)?host.info as Record<string,unknown>:undefined
   if(!info)return ''
-  return Object.entries(info).map(([key,value])=>key+': '+(typeof value==='string'?value:JSON.stringify(value))).join(' · ')
+  return Object.entries(info)
+   .filter(([key])=>!/^(?:env|environment|receiver_id)$/i.test(key))
+   .map(([key,value])=>key+': '+(typeof value==='string'?value:JSON.stringify(value))).join(' · ')
  }
 function jobOutput(job:Props){
  const stdout=rawField(job.stdout),stderr=rawField(job.stderr),error=stringField(job.error)
@@ -495,7 +502,7 @@ function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded,nat
    const toolchains=arrayArg(args.toolchains)
    if(!hosts){
     const error=stringField(r.error)
-    if(error){label('failed','error');preview=oneLine(error);body(error)}
+    if(error){label('failed','error');preview=boundedPreview(error);body(error)}
     else if(toolchains?.length)meta='toolchains: '+toolchains.join(', ')
     if(native&&!error)return
     break
@@ -505,11 +512,14 @@ function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded,nat
    const lines=hosts.map(host=>[
     hostText(host),stringField(host.state)||'unknown',stringField(host.kind),
     Number.isFinite(host.rtt_ms)?host.rtt_ms+' ms':undefined,
-    stringField(host.kind)!=='local'&&host.compatible===false?'incompatible':undefined,stringField(host.error),
+    host.enabled===true?'enabled':host.enabled===false?'disabled':undefined,
+    stringField(host.kind)!=='local'&&host.compatible===false?'incompatible':undefined,
+    stringField(host.workspace)?'workspace: '+stringField(host.workspace):undefined,
+    stringField(host.error),
     hostInfoText(host),
    ].filter(Boolean).join(' · '))
    const issue=hosts.find(host=>hostStateTone(host)==='error')
-   preview=issue?oneLine([hostText(issue),stringField(issue.error)||stringField(issue.state)].filter(Boolean).join(' · ')):hosts.map(hostText).join(', ')
+   preview=issue?boundedPreview([hostText(issue),stringField(issue.error)||stringField(issue.state)].filter(Boolean).join(' · ')):boundedPreview(hosts.map(hostText).join(', '))
    body(lines.join('\n'))
    details.push(row(id+'.hosts','orch.chips',hosts.map((host,i)=>badge(id+'.host.'+i,
     hostText(host)+' · '+(stringField(host.state)||'unknown'),hostStateTone(host))),{wrap:true}))
@@ -529,7 +539,7 @@ function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded,nat
    const command=commandText(r.argv??args.argv)
    const output=jobOutput(r)
    const fallback=stringField(r.error)||(exit!==undefined?'exit '+exit:remoteStateLabel(state))
-   preview=output?oneLine(output):command||fallback
+   preview=output?boundedPreview(output):boundedPreview(command||fallback)
    if(output||settled)body([
     jobId?'job: '+jobId:undefined,cwd?'cwd: '+cwd:undefined,
     command?'$ '+command:undefined,output||fallback,
@@ -544,14 +554,14 @@ function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded,nat
     const jobs=Array.isArray(r.jobs)?r.jobs.filter((job):job is Props=>!!job&&typeof job==='object'):undefined
     if(!jobs){
      const error=stringField(r.error)
-     if(error){label('failed','error');preview=oneLine(error);body(error)}
+     if(error){label('failed','error');preview=boundedPreview(error);body(error)}
      if(native&&!error)return
      break
     }
     const running=jobs.filter(job=>remoteState(job.state,true,job)==='running').length
     meta=[countLabel(jobs.length,'job'),running?running+' running':undefined].filter(Boolean).join(' · ')
     if(!jobs.length){preview='No jobs';break}
-    preview=jobs.map(job=>[stringField(job.host)||'host',remoteStateLabel(remoteState(job.state,true,job))].join(' · ')).join(', ')
+    preview=boundedPreview(jobs.map(job=>[stringField(job.host)||'host',remoteStateLabel(remoteState(job.state,true,job))].join(' · ')).join(', '))
     body(jobs.map(job=>{
      const state=remoteState(job.state,true,job)
      return [stringField(job.job_id),stringField(job.host),remoteStateLabel(state),
@@ -573,16 +583,16 @@ function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded,nat
     const jobId=stringField(r.job_id)||stringField(args.job_id)
     meta=[stream,offset!==undefined?'offset '+offset:undefined].filter(Boolean).join(' · ')
     const text=rawField(r.text),error=stringField(r.error)
-    if(!text&&error){label('failed','error');preview=oneLine(error);body([jobId?'job: '+jobId:undefined,error].filter(Boolean).join('\n'));break}
+    if(!text&&error){label('failed','error');preview=boundedPreview(error);body([jobId?'job: '+jobId:undefined,error].filter(Boolean).join('\n'));break}
     const dropped=Number.isFinite(r.dropped_bytes)&&r.dropped_bytes>0?r.dropped_bytes:undefined
     const truncated=r.truncated===true||dropped!==undefined
-    preview=oneLine(text)||'No output'
+    preview=boundedPreview(text)||'No output'
     if(text||jobId)body([jobId?'job: '+jobId:undefined,text?text.trimEnd():undefined].filter(Boolean).join('\n'))
     if(r.has_more===true||truncated)label([
      r.has_more===true?(nextOffset!==undefined?'more · '+nextOffset:'more'):undefined,
      truncated?(dropped!==undefined?'truncated · '+byteLabel(dropped):'truncated'):undefined,
     ].filter(Boolean).join(' · '),'accent')
-    else if(text)label(charLabel(text.length))
+    else if(text)label(byteLabel(Buffer.byteLength(text)))
     break
    }
    verb=action==='cancel'?'Cancel':'Status'
@@ -597,7 +607,7 @@ function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded,nat
    const command=commandText(r.argv??args.argv)
    const output=jobOutput(r)
    const fallback=stringField(r.error)||(exit!==undefined?'exit '+exit:remoteStateLabel(state))
-   preview=output?oneLine(output):command||fallback
+   preview=output?boundedPreview(output):boundedPreview(command||fallback)
    if(output||settled)body([
     jobId?'job: '+jobId:undefined,cwd?'cwd: '+cwd:undefined,
     command?'$ '+command:undefined,output||fallback,
@@ -621,7 +631,7 @@ function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded,nat
    const state=failed?'failed':transferId||settled?'done':'running'
    label(remoteStateLabel(state),remoteStateTone(state))
    const srcPath=stringField(source?.path),dstPath=stringField(destination?.path)||stringField(r.path)
-   preview=failed?oneLine(stringField(r.error)):''
+   preview=failed?boundedPreview(stringField(r.error)):''
    const lines=[
     transferId?'transfer: '+transferId:undefined,
     source?['from',srcHost,srcPath].filter(Boolean).join(' '):undefined,

@@ -291,12 +291,15 @@ test('remote native tools expose strict schemas, action cards, expanded output, 
  expect(transfer.parameters.properties.source.additionalProperties).toBe(false)
  expect(transfer.parameters.properties.destination.additionalProperties).toBe(false)
 
+ for(const name of remote)expect(mcp.find(item=>item.name===name)!.description).not.toMatch(/configured|remote\.json/i)
+ expect(mcp.find(item=>item.name==='list_hosts')!.description).toContain('workspace root')
+ expect(mcp.find(item=>item.name==='remote_job')!.description).toContain('byte offset')
  const list=mock.tools.get('list_hosts')
  expect(compactLine(list.renderCall({details:true,toolchains:['git','bun']}))).toBe('List hosts · details · git, bun')
  expect(compactLine(list.renderCall({}))).toBe('List hosts')
  const hosts={hosts:[
-  {id:1,name:'win',state:'running',kind:'windows',rtt_ms:12,compatible:true,info:{os:'Windows',toolchains:['git']}},
-  {id:2,name:'mac',state:'offline',kind:'darwin',error:'unreachable'},
+  {id:1,name:'win',state:'running',kind:'windows',rtt_ms:12,compatible:true,enabled:true,workspace:'/srv/workspace',receiver_id:'r_secret',info:{os:'Windows',env:{SECRET:'leak'},toolchains:['git']}},
+  {id:2,name:'mac',state:'offline',kind:'darwin',enabled:false,receiver_id:'r_hidden',error:'unreachable'},
  ]}
  expect(compactLine(list.renderResult({details:hosts}))).toBe('List hosts · 2 hosts · win running, mac offline')
  expect(compactLine(list.renderResult({details:{hosts:[]}}))).toBe('List hosts · no hosts')
@@ -305,10 +308,14 @@ test('remote native tools expose strict schemas, action cards, expanded output, 
  expect(expandedHosts.isTranscriptBlockCompact()).toBe(false)
  const hostLines:string[]=expandedHosts.render(200)
  expect(hostLines).toHaveLength(2)
- expect(hostLines[0]).toContain('win · running · windows · 12ms')
+ expect(hostLines[0]).toContain('win · running · windows · 12ms · enabled')
+ expect(hostLines[0]).toContain('workspace: /srv/workspace')
  expect(hostLines[0]).toContain('toolchains')
- expect(hostLines[1]).toContain('mac · offline · darwin')
+ expect(hostLines[0]).not.toContain('r_secret')
+ expect(hostLines[0]).not.toContain('SECRET')
+ expect(hostLines[1]).toContain('mac · offline · darwin · disabled')
  expect(hostLines[1]).toContain('error: unreachable')
+ expect(hostLines[1]).not.toContain('r_hidden')
 
  const exec=mock.tools.get('remote_exec')
  expect(compactLine(exec.renderCall({host:'win',argv:['git','status'],cwd:'C:/repo',background:true}))).toBe('Run on win · git status · background')
@@ -1154,7 +1161,7 @@ test('wrapped omp filters every coordinator detail shape without leaking secrets
   ['render_widget',{kind:'html',title:'T',html:'<p>Secret</p>',spec:'{"secret":1}'},{ok:true,widget_id:'a_1',kind:'html',title:'T',url:'http://secret',secret:'leak'}],
   ['message_session',{to:'Project',message:'Need details',client_request_id:'key'},{ok:true,message_id:'m',to:{id:'c',name:'Project',provider:'codex',cwd:'C:/secret'},next:'x',secret:'leak'}],
   ['annotate_chat',{action:'add',pins:[{id:'p',quote:'Q',badge:'B',note:'N',secret:'leak'}]},{ok:true,count:1,ids:['p'],secret:'leak'}],
-  ['list_hosts',{details:true,toolchains:['git']},{hosts:[{id:1,name:'alpha',state:'connected',kind:'remote',compatible:true,info:{os:'linux',toolchains:{git:'/usr/bin/git'}}},{id:2,name:'beta',state:'offline',kind:'remote',error:'down',secret:'leak'}],secret:'leak'}],
+  ['list_hosts',{details:true,toolchains:['git']},{hosts:[{id:1,name:'alpha',state:'connected',kind:'remote',compatible:true,enabled:true,workspace:'/srv/workspace',receiver_id:'r_secret',info:{os:'linux',env:{SECRET:'leak'},toolchains:{git:'/usr/bin/git'}}},{id:2,name:'beta',state:'offline',kind:'remote',error:'down',secret:'leak'}],secret:'leak'}],
   ['remote_exec',{host:'alpha',argv:['git','status'],cwd:'/repo'},{job_id:'rj_'+'a'.repeat(32),host:'alpha',argv:['git','status'],cwd:'/repo',state:'done',exitCode:0,stdout:'x'.repeat(16*1024),stderr:'',secret:'leak'}],
   ['remote_job',{action:'output',job_id:'rj_'+'a'.repeat(32),stream:'stdout',offset:0},{job_id:'rj_'+'a'.repeat(32),host:'alpha',stream:'stdout',offset:0,next_offset:16*1024,has_more:true,text:'y'.repeat(16*1024),truncated:true,dropped_bytes:2048,secret:'leak'}],
  ]
@@ -1176,7 +1183,7 @@ test('wrapped omp filters every coordinator detail shape without leaking secrets
  expect(byName.render_widget.result).toEqual({ok:true,widget_id:'a_1',kind:'html',title:'T'})
  expect(byName.read_worker.result).toMatchObject({summary:'ok',widgets:[{id:'a_123456789abcdef0',title:'Notes',summary:'Key points'}],annotations:2,widgets_total:5,next_offset:1,total_chars:40,has_more:true})
  expect(byName.stop_worker.result).toEqual({ok:true,status:'stopped',message:'Stopped'})
- expect(byName.list_hosts.result).toEqual({hosts:[{id:1,name:'alpha',state:'connected',kind:'remote',compatible:true,info:{os:'linux',toolchains:{git:'/usr/bin/git'}}},{id:2,name:'beta',state:'offline',kind:'remote',error:'down'}]})
+ expect(byName.list_hosts.result).toEqual({hosts:[{id:1,name:'alpha',state:'connected',kind:'remote',compatible:true,enabled:true,workspace:'/srv/workspace',info:{os:'linux',toolchains:{git:'/usr/bin/git'}}},{id:2,name:'beta',state:'offline',kind:'remote',error:'down'}]})
  expect(byName.remote_exec.result).toMatchObject({stdout:'x'.repeat(16*1024)})
  expect(byName.remote_job.result).toMatchObject({text:'y'.repeat(16*1024),next_offset:16*1024,has_more:true,truncated:true,dropped_bytes:2048})
  const refResult={ok:true,widget_id:'a_'+'3'.repeat(16),kind:'doc',title:'Notes'}

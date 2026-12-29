@@ -750,8 +750,18 @@ let beforeAgentStartRegistered=false
   return picked
  }
 
+ function clipBytes(text:string,limit:number){
+  const bytes=Buffer.from(text,'utf8')
+  if(bytes.length<=limit)return {text,clipped:false}
+  let end=limit
+  while(end>0&&(bytes[end]&0xc0)===0x80)end--
+  return {text:bytes.subarray(0,end).toString('utf8'),clipped:true}
+ }
+
  function bounded(value:unknown,limit=16*1024){
-  return typeof value==='string'&&value.length>limit?value.slice(0,limit)+'…':value
+  if(typeof value!=='string')return value
+  const {text,clipped}=clipBytes(value,limit)
+  return clipped?text+'…':value
  }
 
  function jobDetail(value:unknown){
@@ -807,7 +817,12 @@ let beforeAgentStartRegistered=false
    }
    case 'list_hosts':{
     const payload:Fields={}
-    if(Array.isArray(result.hosts))payload.hosts=result.hosts.map(host=>detailPick(host,['id','name','state','kind','rtt_ms','compatible','error','info']))
+    if(Array.isArray(result.hosts))payload.hosts=result.hosts.map(host=>{
+     const picked=detailPick(host,['id','name','state','kind','rtt_ms','compatible','enabled','workspace','error'])
+     const info=hostInfo(host)
+     if(info)picked.info=info
+     return picked
+    })
     return {args:detailPick(args,['details','toolchains']),result:payload}
    }
    case 'remote_exec':
@@ -1100,15 +1115,24 @@ let beforeAgentStartRegistered=false
   return String(host.name??(host.id!=null?'host '+host.id:'host'))
  }
 
+ function hostInfo(host:Fields){
+  const info=detailObject(host.info)
+  if(!info)return undefined
+  const entries=Object.entries(info).filter(([key])=>!/^(?:env|environment|receiver_id)$/i.test(key))
+  return entries.length?Object.fromEntries(entries):undefined
+ }
+
  function hostSummary(host:Fields){
   const rtt=typeof host.rtt_ms==='number'?host.rtt_ms+'ms':undefined
-  return [hostName(host),host.state??'unknown',host.kind,rtt,host.compatible===false?'incompatible':undefined].filter(Boolean).join(' · ')
+  const enabled=host.enabled===false?'disabled':host.enabled===true?'enabled':undefined
+  return [hostName(host),host.state??'unknown',host.kind,rtt,enabled,host.compatible===false?'incompatible':undefined].filter(Boolean).join(' · ')
  }
 
  function hostExpanded(host:Fields){
-  const info=detailObject(host.info)
+  const info=hostInfo(host)
   const parts=[hostSummary(host)]
   if(host.error)parts.push('error: '+host.error)
+  if(typeof host.workspace==='string'&&host.workspace)parts.push('workspace: '+host.workspace)
   if(info&&Object.keys(info).length){
    const pairs=Object.entries(info).map(([key,value])=>key+': '+(typeof value==='string'?value:JSON.stringify(value)))
    parts.push(pairs.join(' · '))
@@ -1124,8 +1148,8 @@ let beforeAgentStartRegistered=false
 
  function outputLines(text:unknown,limit=16*1024){
   if(typeof text!=='string'||!text)return []
-  const clipped=text.length>limit
-  const lines=(clipped?text.slice(0,limit):text).split(/\r?\n/).filter(line=>line.trim())
+  const {text:shown,clipped}=clipBytes(text,limit)
+  const lines=shown.split(/\r?\n/).filter(line=>line.trim())
   if(clipped)lines.push('… output truncated; use remote_job({action:"output"}) for more')
   return lines
  }
@@ -1149,8 +1173,8 @@ let beforeAgentStartRegistered=false
   return parts.filter(Boolean).join(' · ')
  }
 
- register('list_hosts','List hosts','List configured remote hosts and connected Tern peers. Set details to include system info and toolchains to probe specific toolchains.',object({
-  details:optional(Type.Boolean({description:'Include system info for each host'})),
+ register('list_hosts','List hosts','List this controller and connected Tern hosts. Remote hosts must enable remote access locally (Orchestration: Remote jobs…); details include enabled state, returned workspace root, and system info, with optional toolchains to probe.',object({
+  details:optional(Type.Boolean({description:'Include enabled state, returned workspace path, and system info for remote hosts'})),
   toolchains:optional(Type.Array(Type.String({description:'Toolchain name to probe.'}),{description:'Optional toolchain names to probe on hosts with details'})),
  }), (args,_ctx,request,signal)=>request('/api/remote/list_hosts',args,signal),{
   renderCall:(args:Fields={})=>toolLine('List hosts',args.details?'details':undefined,
@@ -1165,17 +1189,17 @@ let beforeAgentStartRegistered=false
    const hosts=Array.isArray(d.hosts)?d.hosts.filter(host=>host&&typeof host==='object') as Fields[]:[]
    const summary=toolLine('List hosts',hosts.length?quantity(hosts.length,'host'):'no hosts',
     preview(hosts.slice(0,3).map(host=>hostName(host)+' '+(host.state??'unknown')).join(', ')))
-   return expandedLines(summary.render()[0],hosts.length?hosts.map(hostExpanded):['No remote hosts configured'],options?.expanded,24)
+   return expandedLines(summary.render()[0],hosts.length?hosts.map(hostExpanded):['No remote hosts'],options?.expanded,24)
   },
  })
 
  const remoteExecCall=(args:Fields={})=>toolLine('Run on '+(args.host||'host'),
   preview(Array.isArray(args.argv)?args.argv.join(' '):undefined),args.background?'background':undefined)
 
- register('remote_exec','Run remote command','Run a command on a remote host without a shell. Provide argv, an absolute cwd, and optionally timeout_ms, background, or client_request_id for idempotency. Waits for a foreground job to finish or become unknown.',object({
-  host:Type.String({description:'Configured remote host name',minLength:1}),
+ register('remote_exec','Run remote command','Run a command on a connected remote host without a shell. The host must enable remote access; commands run with its user privileges and are not sandboxed. Provide argv, an absolute cwd under its returned workspace root, and optionally timeout_ms, background, or client_request_id for idempotency. Waits for a foreground job to finish or become unknown.',object({
+  host:Type.String({description:'Connected remote host name from list_hosts',minLength:1}),
   argv:Type.Array(Type.String({description:'Command argument.'}),{minItems:1,description:'Command and arguments to execute without a shell'}),
-  cwd:Type.String({description:'Absolute working directory on the host',minLength:1}),
+  cwd:Type.String({description:'Absolute working directory on the host, inside its returned workspace root',minLength:1}),
   timeout_ms:optional(Type.Integer({minimum:1,description:'Optional process timeout in milliseconds'})),
   background:optional(Type.Boolean({description:'Return immediately with a job id instead of waiting for completion',default:false})),
   client_request_id:optional(Type.String({description:'Idempotency key for safe retries'})),
@@ -1218,10 +1242,10 @@ let beforeAgentStartRegistered=false
   return expandedLines(summary.render()[0],lines,expanded,Math.max(28,lines.length))
  }
 
- register('remote_job','Remote job','Inspect or control remote jobs: list, status, output (paged by offset and stream), or cancel.',object({
+ register('remote_job','Remote job','Inspect or control remote jobs: list, status, output (paged by byte offset and stream), or cancel. Status returns bounded output previews; use output to page full stdout/stderr.',object({
   action:choice(['list','status','output','cancel'],'Operation to perform'),
   job_id:optional(Type.String({description:'Remote job id (rj_...) for status, output, or cancel'})),
-  offset:optional(Type.Integer({minimum:0,description:'Output offset for the output action'})),
+  offset:optional(Type.Integer({minimum:0,description:'Byte offset for the output action'})),
   stream:optional(choice(['stdout','stderr'],'Output stream for the output action')),
  }), (args,_ctx,request,signal)=>request('/api/remote/remote_job',args,signal),{
   renderCall:(args:Fields={})=>remoteJobAction(args),
@@ -1251,14 +1275,14 @@ let beforeAgentStartRegistered=false
   return value&&(value.host||value.path)?(value.host??'local')+':'+(value.path??''):'?'
  }
 
- register('remote_transfer','Transfer','Transfer a file or local Git revision/snapshot between the controller ("local") and one configured remote host. Defaults to a single file transfer with digest verification.',object({
+ register('remote_transfer','Transfer','Transfer a file or local Git revision/snapshot between the controller ("local") and one connected remote host. Remote paths must be absolute inside its returned workspace root; revision and snapshot extract into a fresh remote subdirectory. Defaults to a single file transfer with digest verification.',object({
   source:object({
-   host:Type.String({description:'Host alias: "local" for this controller or a configured remote host name',minLength:1}),
-   path:Type.String({description:'Absolute path on the endpoint host',minLength:1}),
+   host:Type.String({description:'Host alias from list_hosts: "local" for this controller or a connected remote host name',minLength:1}),
+   path:Type.String({description:'Absolute path on the endpoint host; remote paths must be inside its returned workspace root',minLength:1}),
   }),
   destination:object({
-   host:Type.String({description:'Host alias: "local" for this controller or a configured remote host name',minLength:1}),
-   path:Type.String({description:'Absolute path on the endpoint host',minLength:1}),
+   host:Type.String({description:'Host alias from list_hosts: "local" for this controller or a connected remote host name',minLength:1}),
+   path:Type.String({description:'Absolute path on the endpoint host; remote paths must be inside its returned workspace root',minLength:1}),
   }),
   strategy:optional(choice(['file','existing','revision','snapshot'],'Transfer strategy')),
   revision:optional(Type.String({description:'Commit or revision for existing and revision strategies'})),
