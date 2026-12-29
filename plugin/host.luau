@@ -146,6 +146,29 @@ end
 local function session_flag(arg)
 	return arg == "--resume" or arg == "--restore" or arg == "--fork"
 end
+local omp_switches = words_set("--advisor --allow-home --auto-approve --continue --external-thinking --from-agy --from-claude --from-codex --help --hide-thinking --no-context-files --no-extensions --no-judge --no-lsp --no-prewalk --no-pty --no-rules --no-session --no-skills --no-spotlight --no-title --no-tools --no-ui --offline --plan-yolo --prewalk --print --print-thoughts --untrusted-project --version --wait-async --yolo")
+local function persistent_omp_args(args)
+	local kept = {}
+	local i = 1
+	while i <= #args do
+		local arg = args[i]
+		if arg == "--" then break end
+		if arg == "--goal" then
+			i += 1
+		elseif string.sub(arg, 1, 1) == "-" then
+			local flag = string.match(arg, "^([^=]+)=") or arg
+			local keep = flag ~= "--goal" and not session_flag(flag) and flag ~= "-r" and flag ~= "--continue" and flag ~= "-c"
+			if keep then table.insert(kept, arg) end
+			local valued = arg == "-e" or arg == "-r" or (string.sub(arg, 1, 2) == "--" and flag == arg and not omp_switches[arg])
+			if valued and args[i + 1] and string.sub(args[i + 1], 1, 1) ~= "-" then
+				i += 1
+				if keep then table.insert(kept, args[i]) end
+			end
+		end
+		i += 1
+	end
+	return kept
+end
 local acp_values = words_set("--model --mode --prompt --add-dir --handoff --effort --orch-effort")
 local function acp_agent(args, session, emoji)
 	if args[1] ~= "acp" then return nil end
@@ -298,40 +321,85 @@ local function shell_kind(shell)
 	shell = string.gsub(basename(shell), "%.exe$", "")
 	if shell == "powershell" or shell == "pwsh" then return "powershell" end
 	if shell == "cmd" then return "cmd" end
-	if shell == "sh" or shell == "bash" or shell == "zsh" or shell == "dash" or shell == "ksh" or shell == "fish" then return "sh" end
+	if shell == "fish" then return "fish" end
+	if shell == "sh" or shell == "bash" or shell == "zsh" or shell == "dash" or shell == "ksh" or shell == "mksh" or shell == "ash" or shell == "yash" then return "sh" end
+end
+local smart_apostrophe = "\226\128[\152-\155]"
+local function quote_word(arg, shell)
+	if shell == "cmd" then return '"' .. string.gsub(arg, '"', '""') .. '"' end
+	if shell == "powershell" then
+		arg = string.gsub(arg, smart_apostrophe, "%0%0")
+		arg = string.gsub(arg, "'", "''")
+	elseif shell == "fish" then
+		arg = string.gsub(arg, "[\\']", "\\%0")
+	else
+		arg = string.gsub(arg, "'", "'\\''")
+	end
+	return "'" .. arg .. "'"
+end
+local function command_line(parts, shell, legacy)
+	for i, arg in ipairs(parts) do
+		if legacy and i > 1 then
+			if arg == "" then arg = '""' else arg = string.gsub(arg, '(\\*)"', '%1%1\\"') end
+		end
+		parts[i] = quote_word(arg, shell)
+	end
+	return (shell == "powershell" and "& " or "") .. table.concat(parts, " ")
 end
 local function command_words(command, shell)
-	if string.find(command, "[\r\n]") then return nil end
 	if shell == "cmd" and string.sub(command, 1, 2) == '""' and string.sub(command, -1) == '"' then command = string.sub(command, 2, -2) end
 	if shell == "cmd" and string.find(command, "[%%!]") then return nil end
 	local words = {}
 	local start = 1
 	while true do
-		local pos = string.find(command, "%S", start)
+		local pos = string.find(command, "[^ \t]", start)
 		if not pos then break end
 		local parts = {}
 		while pos <= #command do
 			local char = string.sub(command, pos, pos)
-			if string.match(char, "%s") then break end
+			if char == " " or char == "\t" then break end
+			if string.match(char, "%c") then return nil end
 			if char == '"' or (char == "'" and shell ~= "cmd") then
+				local escape = shell == "fish" and "\\" or char == '"' and (shell == "sh" and "\\" or shell == "powershell" and "`")
+				local boundary = escape and ("[" .. escape .. char .. "]") or char
 				local first = pos + 1
 				while true do
-					local last = string.find(command, char, first, true)
+					local last = string.find(command, boundary, first)
 					if not last then return nil end
 					local part = string.sub(command, first, last - 1)
-					if char == '"' and shell == "powershell" and string.find(part, "[`$]") then return nil end
-					if char == '"' and shell == "sh" and string.find(part, "[`$\\]") then return nil end
+					if shell == "powershell" then
+						if char == '"' and (string.find(part, "[`$]") or string.find(part, "\226\128[\156-\158]")) then return nil end
+						if char == "'" and string.find(part, smart_apostrophe) then
+							local pair = "(" .. smart_apostrophe .. ")%1"
+							if string.find(string.gsub(part, pair, ""), smart_apostrophe) then return nil end
+							part = string.gsub(part, pair, "%1")
+						end
+					elseif char == '"' and (shell == "sh" or shell == "fish") and string.find(part, "[`$]") then return nil end
 					table.insert(parts, part)
 					pos = last + 1
-					if shell == "sh" or string.sub(command, pos, pos) ~= char then break end
-					table.insert(parts, char)
-					first = pos + 1
+					if escape and string.sub(command, last, last) == escape then
+						local escaped = string.sub(command, pos, pos)
+						if escaped == char or escaped == escape or (char == '"' and escaped == "$") or (shell == "sh" and escaped == "`") then
+							table.insert(parts, escaped)
+							pos += 1
+						elseif shell == "powershell" or escaped == "\n" then
+							return nil
+						else
+							table.insert(parts, "\\")
+						end
+					else
+						if shell == "sh" or shell == "fish" or string.sub(command, pos, pos) ~= char then break end
+						table.insert(parts, char)
+						pos += 1
+					end
+					first = pos
 				end
-			elseif shell == "sh" and char == "\\" then
-				if pos == #command then return nil end
+			elseif (shell == "sh" or shell == "fish") and char == "\\" then
+				if pos == #command or string.match(string.sub(command, pos + 1, pos + 1), "[\r\n]") then return nil end
 				table.insert(parts, string.sub(command, pos + 1, pos + 1))
 				pos += 2
 			else
+				if shell == "powershell" and (char == "," or string.find(string.sub(command, pos, pos + 2), "\226\128[\152-\158]")) then return nil end
 				if string.find(char, "[|;<>`$()#*?%[%]{}~^]") or (char == "&" and not (shell == "powershell" and #words == 0 and #parts == 0 and string.match(string.sub(command, pos + 1), "^%s"))) then return nil end
 				table.insert(parts, char)
 				pos += 1
@@ -352,11 +420,14 @@ local function shell_agent(program, args)
 		if opt == "-c" or opt == "-lc" or opt == "-cl" or opt == "-command" or opt == "/c" then
 			local command = args[i + 1]
 			local suffix = {}
-			if shell == "sh" and #args > i + 1 then
+			local managed = args[i] == "-c" and shell ~= "cmd"
+			local tail_text = ""
+			if (shell == "sh" or shell == "fish") and #args > i + 1 then
 				if #args ~= i + 3 or args[i + 2] ~= "tern" then return nil end
-				local param = basename(program) == "fish" and "%$argv%[2%]" or "%$1"
+				local param = shell == "fish" and "%$argv%[2%]" or "%$1"
 				local prefix, flag, tail = string.match(command, '^(.*) (%-%-%a+) "' .. param .. '"(.*)$')
 				if not session_flag(flag) then return nil end
+				tail_text = string.sub(command, #prefix + 1)
 				command, suffix = prefix, {flag, args[i + 3]}
 				if tail ~= "" then
 					local token = string.match(tail, "^ %-%-handoff '([a-z0-9%-]+)'$")
@@ -365,12 +436,27 @@ local function shell_agent(program, args)
 					table.insert(suffix, token)
 				end
 			else
+				if #args > i + 1 then managed = false end
 				for j = i + 2, #args do table.insert(suffix, args[j]) end
 			end
 			local child, words = command_words(command, shell)
 			if not child or not words then return nil end
 			for _, arg in ipairs(suffix) do table.insert(words, arg) end
-			return shell_agent(child, words)
+			if managed and not shell_kind(child) then
+				local count = #suffix
+				if shell == "powershell" then
+					local n = #words
+					if words[n - 1] == "--handoff" and string.match(words[n], "^[a-z0-9][a-z0-9%-]*$") then n -= 2 end
+					if session_flag(words[n - 1]) then
+						local tail = " " .. words[n - 1] .. " " .. quote_word(words[n], shell)
+						if n < #words then tail ..= " --handoff '" .. words[n + 2] .. "'" end
+						if string.sub(command, -#tail) == tail then tail_text, count = tail, #words - n + 2 end
+					end
+				end
+				return child, words, i + 1, tail_text, count
+			end
+			local nested, nested_args = shell_agent(child, words)
+			return nested, nested_args
 		end
 	end
 	return nil
@@ -439,6 +525,19 @@ local function extract_effort(args)
 	end
 	return effort, had_legacy
 end
+local function wrapped_command(program, args, bun, env)
+	if not program or args[1] ~= "run" or args[3] ~= "tsp-wrap" or path_key(program) ~= path_key(bun)
+		or path_key(args[2]) ~= path_key(cli) then return nil end
+	local sep = args[4] == "--orch-effort" and 6 or 4
+	local child = args[sep + 1]
+	if args[sep] ~= "--" or not child or is_shim(child, env) then return nil end
+	if sep == 4 and (is_omp(child) or child == real_omp("omp", env)) then return child, sep + 2, true end
+	if args[sep + 2] == "acp" and (is_tern(child) or child == configured_tern(env)) then return child, sep + 2, false end
+end
+local function legacy_powershell(program)
+	local name = basename(program)
+	return name == "powershell" or name == "powershell.exe"
+end
 local known_emoji = {}
 local function mark_wrapped(env, emoji, acp)
 	env.TERN_ORCH_TSP_WRAPPED = "1"
@@ -460,14 +559,13 @@ tern.on("spawn", function(spec)
 	local acp = env.TERN_ACP
 	if acp and acp ~= "" then env.TERN_ACP = shims .. (windows and "\\tern.cmd" or "/tern") end
 
-	local child, words = shell_agent(spec.program, spec.args or {})
+	local child, words, at, tail, count = shell_agent(spec.program, spec.args or {})
 	if emoji_launcher(env) then
 		known_emoji = {TERN_EMOJI_BUN = env.TERN_EMOJI_BUN, TERN_EMOJI_LAUNCHER = env.TERN_EMOJI_LAUNCHER}
-		if child and path_key(child) == path_key(env.TERN_ORCH_BUN) and words[1] == "run"
-			and words[2] and path_key(words[2]) == path_key(cli) and words[3] == "tsp-wrap" then
-			mark_wrapped(env, true, acp)
-			return spec
-		end
+	end
+	if wrapped_command(child, words, env.TERN_ORCH_BUN, env) then
+		mark_wrapped(env, emoji_launcher(env), acp)
+		return spec
 	end
 	local program, args, emoji = agent_command(child, words, env)
 	if not program then return spec end
@@ -496,8 +594,13 @@ tern.on("spawn", function(spec)
 			return spec
 		end
 	end
-	spec.program = env.TERN_ORCH_BUN
-	spec.args = table.move(args, 1, #args, 6, {"run", cli, "tsp-wrap", "--", program})
+	if at then
+		local parts = table.move(args, 1, #args - count, 7, {env.TERN_ORCH_BUN, "run", cli, "tsp-wrap", "--", program})
+		spec.args[at] = command_line(parts, shell_kind(spec.program), legacy_powershell(spec.program)) .. tail
+	else
+		spec.program = env.TERN_ORCH_BUN
+		spec.args = table.move(args, 1, #args, 6, {"run", cli, "tsp-wrap", "--", program})
+	end
 	mark_wrapped(env, emoji, acp)
 	return spec
 end)
@@ -505,7 +608,6 @@ tern.on("reopen", function(ev)
 	local name = basename(ev.shell or "")
 	if name == "wsl" or name == "wsl.exe" then return nil end
 	if bypass({}) then return nil end
-	if string.find(ev.command, "tsp-wrap", 1, true) then return nil end
 	local shell = shell_kind(ev.shell) or (windows and "powershell" or "sh")
 	local program, args = command_words(ev.command, shell)
 	if not program then return nil end
@@ -516,36 +618,38 @@ tern.on("reopen", function(ev)
 	if not emoji_launcher(env) then
 		env.TERN_EMOJI_BUN, env.TERN_EMOJI_LAUNCHER = known_emoji.TERN_EMOJI_BUN, known_emoji.TERN_EMOJI_LAUNCHER
 	end
-	program, args = shell_agent(program, args)
+	local bun = find_bun()
+	local wrapped, first, omp = wrapped_command(program, args, bun, env)
 	local emoji
-	program, args, emoji = agent_command(program, args, env)
-	if not program then return nil end
-	local omp = is_omp(program)
+	if wrapped then
+		if ev.agent ~= "omp" or not omp then return nil end
+		program, args = wrapped, table.move(args, first, #args, 1, {})
+	else
+		program, args = shell_agent(program, args)
+		program, args, emoji = agent_command(program, args, env)
+		if not program then return nil end
+		omp = is_omp(program)
+	end
 	local agent, effort
 	if omp then
 		if tern.getenv("PI_TUI_NATIVE") == "0" or not interactive(args) then return nil end
 		agent = "omp"
+		if (wrapped or ev.session) and shell ~= "cmd" then args = persistent_omp_args(args) end
 	elseif args[1] == "acp" then
 		agent = acp_agent(args, ev.agent == "acp" and ev.session or nil, emoji)
 		effort = extract_effort(args)
 	else return nil end
 	if not wraps_agent(agent, tern.getenv("TERN_ORCH_NO_WRAP_AGENTS") or "") then return nil end
 
-	local cmd = shell == "cmd"
-	local function quote(arg)
-		if cmd then return '"' .. string.gsub(arg, '"', '""') .. '"' end
-		return "'" .. string.gsub(arg, "'", shell == "powershell" and "''" or "'\\''") .. "'"
-	end
-	local parts = {find_bun(), "run", cli, "tsp-wrap"}
+	local parts = {bun, "run", cli, "tsp-wrap"}
 	if effort and effort ~= "" then
 		table.insert(parts, "--orch-effort")
 		table.insert(parts, effort)
 	end
 	table.insert(parts, "--")
-	table.insert(parts, omp and real_omp(program, env) or console_tern(program, configured_tern(env)))
-	for _, arg in ipairs(args) do table.insert(parts, arg) end
-	for i, arg in ipairs(parts) do parts[i] = quote(arg) end
-	return (shell == "powershell" and "& " or "") .. table.concat(parts, " ")
+	table.insert(parts, wrapped or (omp and real_omp(program, env) or console_tern(program, configured_tern(env))))
+	table.move(args, 1, #args, #parts + 1, parts)
+	return command_line(parts, shell, not wrapped and legacy_powershell(ev.shell or ""))
 end)
 local ui = tern.ui
 local worker_tabs = {

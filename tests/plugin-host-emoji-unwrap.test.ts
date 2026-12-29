@@ -33,6 +33,36 @@ local function wrapped(program, args, env, ...)
 	assert(spec.env.TERN_EMOJI_PACK == "/packs/active")
 	return spec.env
 end
+local function invocation(child)
+	local call = tern.runtime.os == "windows" and "& " or ""
+	return call .. "'" .. inherited.TERN_ORCH_BUN .. "' 'run' '" .. cli .. "' 'tsp-wrap' '--' '" .. child .. "'"
+end
+local function managed(shell, args, env, command)
+	local expected = table.clone(args)
+	local at = table.find(args, "-c") + 1
+	expected[at] = command
+	local spec = events.spawn({program = shell, args = args, env = env})
+	assert(spec.program == shell, spec.program)
+	same(spec.args, expected)
+	assert(spec.env.TERN_ORCH_TSP_WRAPPED == "1")
+	return spec.args[at], spec.env
+end
+local function cycles(shell, option, command, persistent)
+	local powershell = tern.runtime.os == "windows"
+	local placeholder = shell == "fish" and '"$argv[2]"' or '"$1"'
+	for i, how in ipairs({"fork", "fork", "resume", "restore"}) do
+		local session = "sessions/it's $HOME " .. i .. ".jsonl"
+		local ev = {shell = shell, agent = "omp", session = session, how = how, command = command}
+		local base = events.reopen(ev) or command
+		assert(base == persistent, base)
+		local value = powershell and ("'sessions/it''s $HOME " .. i .. ".jsonl'") or placeholder
+		local suffix = " --" .. how .. " " .. value
+		local args = {option, "-c", base .. suffix}
+		if not powershell then args[4], args[5] = "tern", session end
+		local saved = managed(shell, args, {}, base .. suffix)
+		command = string.sub(saved, 1, -#suffix - 1)
+	end
+end
 local function untouched(program, args, env)
 	local before = table.clone(args)
 	local orch, emoji = env.TERN_ORCH_TSP_WRAPPED, env.TERN_EMOJI_WRAPPED
@@ -83,12 +113,15 @@ for _, key in ipairs({"TMUX", "STY", "ZELLIJ", "TERN_ORCH_TSP_WRAPPED", "TERN_EM
 	env[key] = key == "TERN_TSP" and "0" or "1"
 	untouched(bun, launch("tern", "acp", "agy"), env)
 	untouched(bun, launch("omp"), env)
+	untouched("bash", {"-l", "-c", "omp --model sample hello"}, env)
 end
 local env = environment()
 env.PI_TUI_NATIVE = "0"
 untouched(bun, launch("omp", "--resume", "some file"), env)
 env = environment()
 env.TERN_ORCH_NO_WRAP_AGENTS = "other, CoDeX OMP"
+untouched("bash", {"-c", "omp --model sample hello"}, env)
+untouched("bash", {"-c", prefix .. "tern acp codex"}, env)
 for _, args in ipairs({
 	launch("tern", "acp", "--orch-effort", "high", "codex"), launch("tern", "acp", "--restore=codex:id"),
 	launch("tern", "acp", "--typed=codex"), launch("omp", "--resume", "some file"),
@@ -171,10 +204,13 @@ assert(events.reopen(ev) == nil)
 for _, shell in ipairs({"bash", "fish"}) do
 	local placeholder = shell == "fish" and '"$argv[2]"' or '"$1"'
 	local session = "agy:don't expand $HOME"
-	wrapped(shell, {"-l", "-c", line .. " --resume " .. placeholder, "tern", session}, environment(), real, "acp", "--resume", session)
+	local suffix = " --resume " .. placeholder
+	local _, env = managed(shell, {"-l", "-c", line .. suffix, "tern", session}, environment(), invocation(real) .. " 'acp'" .. suffix)
+	assert(env.TERN_EMOJI_WRAPPED == "1" and env.TERN_EMOJI_PACK == "/packs/active")
 end
-wrapped("sh", {"-c", line .. [[ --fork "$1" --handoff 't-1']], "tern", "agy:one"}, environment(), real, "acp", "--fork", "agy:one", "--handoff", "t-1")
-wrapped("bash", {"-c", prefix .. [[omp --restore "$1"]], "tern", "/a b"}, environment(), "omp", "--restore", "/a b")
+local handoff = [[ --fork "$1" --handoff 't-1']]
+managed("sh", {"-c", line .. handoff, "tern", "agy:one"}, environment(), invocation(real) .. " 'acp'" .. handoff)
+managed("bash", {"-c", prefix .. [[omp --restore "$1"]], "tern", "/a b"}, environment(), invocation("omp") .. [[ --restore "$1"]])
 untouched("bash", {"-c", line .. [[ --resume "$1"]], "other", "agy:one"}, environment())
 untouched("bash", {"-c", line .. [[ --resume "$1"]], "tern", "agy:one"}, {})
 local env = environment()
@@ -205,7 +241,7 @@ for _, command in ipairs({
 	assert(not events.reopen(ev), command)
 end
 ev.agent, ev.command = "omp", prefix .. [['omp' '--restore' 'file with spaces']]
-assert(events.reopen(ev) == [['orch-bun' 'run' '/plugins/orch/src/cli.ts' 'tsp-wrap' '--' 'omp' '--restore' 'file with spaces']])
+assert(events.reopen(ev) == invocation("omp"))
 for _, key in ipairs({"PI_TUI_NATIVE", "TERN_TSP", "TERN_EMOJI_WRAPPED", "TERN_ORCH_TSP_WRAPPED", "STY", "TMUX", "ZELLIJ"}) do
 	inherited[key] = (key == "PI_TUI_NATIVE" or key == "TERN_TSP") and "0" or "1"
 	assert(not events.reopen(ev))
@@ -239,9 +275,12 @@ assert(rewritten == [["orch-bun" "run" "C:\Plugins\Orch\src\cli.ts" "tsp-wrap" "
 `,windows))
 
 test('ordinary agents and login shells keep the orchestration launch path',()=>run(String.raw`
-local plain = events.spawn({program = "sh", args = {"-c", "tern acp agy"}, env = {TERN_EXE = real}})
-same(plain.args, {"run", cli, "tsp-wrap", "--", real, "acp", "agy"})
-assert(plain.env.TERN_ORCH_TSP_WRAPPED == "1" and not plain.env.TERN_EMOJI_WRAPPED)
+local _, plain = managed("sh", {"-c", "tern acp agy"}, {TERN_EXE = real}, invocation(real) .. " 'acp' 'agy'")
+assert(not plain.TERN_EMOJI_WRAPPED)
+local fresh = events.reopen({shell = "sh", agent = "acp", session = "agy:new", how = "fork", command = "tern acp"})
+assert(fresh == invocation(real) .. " 'acp'", tostring(fresh))
+local suffix = [[ --fork "$1" --handoff 't-1']]
+managed("sh", {"-c", fresh .. suffix, "tern", "agy:new"}, {}, fresh .. suffix)
 local env = environment()
 env.TERN_ACP = "/Plugins Here/tern-emojis/shims/tern"
 env.TERN_PATH_PREPEND = "/Plugins Here/tern-emojis/shims:/tools"
@@ -249,9 +288,77 @@ untouched("bash", {"-l"}, env)
 assert(env.TERN_ACP == "/plugins/orch/shims/tern" and env.TERN_PATH_PREPEND == "/plugins/orch/shims:/tools")
 `))
 
-test('native agent blocks keep shell wrapping through the spawn hook',()=>run(String.raw`
+test('managed ACP preserves effort on launch and typed reopen leaves foreign wrappers alone',()=>run(String.raw`
+local line = prefix .. "tern acp --orch-effort high agy"
+local _, env = managed("bash", {"-l", "-c", line}, environment(), invocation(real) .. " 'acp' '--effort' 'high' 'agy'")
+assert(env.TERN_ORCH_EFFORT == "high" and env.TERN_EMOJI_WRAPPED == "1")
+local ev = {shell = "bash", agent = "omp", session = "/a b", how = "resume", command = "omp"}
+assert(events.reopen(ev) == invocation("omp"))
+for _, command in ipairs({
+	"other run " .. cli .. " tsp-wrap -- omp hello",
+	"orch-bun run /other/cli.ts tsp-wrap -- omp hello",
+	"orch-bun run " .. cli .. " tsp-wrap -- other hello",
+	invocation("omp") .. " hello | cat",
+}) do
+	ev.command = command
+	assert(not events.reopen(ev), command)
+end
+`))
+
+test('PowerShell forks and restores keep the model and literal flag values but not the task',()=>run(String.raw`
+inherited.TERN_ORCH_BUN = [[C:\Bun Tools\bun.exe]]
+local shell = "powershell.exe"
+local flags = [[--model 'sample model' --append-system-prompt 'it''s $(echo bad); $HOME' --no-lsp]]
+local saved = invocation("omp.exe") .. [[ '--model' 'sample model' '--append-system-prompt' 'it''s $(echo bad); $HOME' '--no-lsp']]
+for _, task in ipairs({
+	{"hello @note.txt", "'hello' '@note.txt'"},
+	{"--goal 'test task'", "'--goal' 'test task'"},
+	{"--goal '- ship it'", "'--goal' '- ship it'"},
+	{"--goal=test-task", "'--goal=test-task'"},
+	{"-- --model other", "'--' '--model' 'other'"},
+}) do
+	local line = "omp " .. flags .. " " .. task[1]
+	local initial = managed(shell, {"-NoLogo", "-c", line}, {}, saved .. " " .. task[2])
+	cycles(shell, "-NoLogo", initial, saved)
+end
+untouched(shell, {"-c", "omp --model $env:MODEL; echo bad"}, {})
+`,windows))
+
+test('PowerShell preserves empty and quoted argument boundaries across legacy and modern shells',()=>run(String.raw`
+local line = [[omp --model 'it’’s "quoted"' '' '$(echo bad)']]
 for _, case in ipairs({
-	{"sh", {"-c", "omp"}, {"run", cli, "tsp-wrap", "--", "omp"}},
+	{"powershell.exe", [[ '--model' 'it’’s \"quoted\"' '""' '$(echo bad)']]},
+	{"pwsh.exe", [[ '--model' 'it’’s "quoted"' '' '$(echo bad)']]},
+}) do
+	managed(case[1], {"-c", line}, {}, invocation("omp.exe") .. case[2])
+end
+`,windows))
+
+test('POSIX and fish forks retain persistent argv, discard old selectors and never replay the prompt',()=>run(String.raw`
+for _, shell in ipairs({"/bin/bash", "fish"}) do
+	local literal = shell == "fish" and [['it\'s $HOME; (echo bad)']] or [['it'\''s $HOME; (echo bad)']]
+	local env = environment()
+	env.TERN_OMP_BIN = "/other tools/omp"
+	local line = prefix .. "omp --model " .. literal .. " --yolo hello @note.txt -e ext.ts --theirs value --thinking=high -- --not-a-flag"
+	local base = invocation(env.TERN_OMP_BIN) .. " '--model' " .. literal .. " '--yolo'"
+	local flags = " '-e' 'ext.ts' '--theirs' 'value' '--thinking=high'"
+	local initial, wrappedEnv = managed(shell, {"-l", "-c", line}, env, base .. " 'hello' '@note.txt'" .. flags .. " '--' '--not-a-flag'")
+	assert(wrappedEnv.TERN_EMOJI_WRAPPED == "1")
+	cycles(shell, "-l", initial, base .. flags)
+	for _, selector in ipairs({"--resume old", "--fork=old", "--restore old", "-r old"}) do
+		local command = "omp --session-id x " .. selector .. " --model sample"
+		local spec = events.spawn({program = shell, args = {"-l", "-c", command}, env = {}})
+		assert(spec.program == shell)
+		cycles(shell, "-l", spec.args[3], invocation("omp") .. " '--session-id' 'x' '--model' 'sample'")
+	end
+end
+`))
+
+test('direct binaries and other shell command forms still launch Bun directly',()=>run(String.raw`
+managed("sh", {"-c", "omp"}, environment(), invocation("omp"))
+for _, case in ipairs({
+	{"omp", {"--model", "sample", "hello"}, {"run", cli, "tsp-wrap", "--", "omp", "--model", "sample", "hello"}},
+	{"cmd.exe", {"/c", "omp --resume session"}, {"run", cli, "tsp-wrap", "--", "omp", "--resume", "session"}},
 	{"bash", {"-lc", "omp --resume '/sessions/s.jsonl'"}, {"run", cli, "tsp-wrap", "--", "omp", "--resume", "/sessions/s.jsonl"}},
 	{"pwsh.exe", {"-NoProfile", "-Command", "omp --resume '/sessions/s.jsonl'"}, {"run", cli, "tsp-wrap", "--", "omp", "--resume", "/sessions/s.jsonl"}},
 }) do
