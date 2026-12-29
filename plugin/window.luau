@@ -3304,24 +3304,6 @@ function monitor.remote_target(cx, name)
 	if not found or type(found.id) ~= "number" or found.kind ~= "remote" or found.state ~= "connected" then return nil end
 	return found
 end
-function monitor.remote_visible(value)
-	local text = tostring(value or "")
-	text = string.gsub(text, "\r", "\\r")
-	text = string.gsub(text, "\n", "\\n")
-	return text
-end
-function monitor.remote_chunks(text, limit)
-	local chunks, pos = {}, 1
-	while pos <= #text do
-		local cut = utf8.offset(text, limit + 1, pos)
-		local next_pos = cut or (#text + 1)
-		if next_pos <= pos then next_pos = math.min(pos + limit, #text + 1) end
-		table.insert(chunks, string.sub(text, pos, next_pos - 1))
-		pos = next_pos
-	end
-	if #chunks == 0 then table.insert(chunks, "") end
-	return chunks
-end
 function monitor.remote_reply(b, x, result, err, remote)
 	if stopped or type(x) ~= "table" or type(x.requestId) ~= "string" then return end
 	if x.windowKey ~= window_key then return end
@@ -3354,106 +3336,6 @@ function monitor.remote_list(b, x, cx)
 		end
 	end
 	monitor.remote_reply(b, x, result)
-end
-function monitor.remote_approve(b, x, cx, pane)
-	local detail = x.detail
-	if type(detail) ~= "string" or detail == "" then monitor.remote_reply(b, x, nil, "Missing approval detail"); return end
-	local project_root = x.projectRoot
-	if type(project_root) ~= "string" or project_root == "" then monitor.remote_reply(b, x, nil, "Missing project workspace"); return end
-	local host = text_value(x.host)
-	if not host then monitor.remote_reply(b, x, nil, "Missing remote host"); return end
-	local target = monitor.remote_target(cx, host)
-	if not target then monitor.remote_reply(b, x, nil, "Remote host is not connected"); return end
-	if x.onceOnly ~= nil and type(x.onceOnly) ~= "boolean" then monitor.remote_reply(b, x, nil, "Invalid remote approval"); return end
-	local once_only = x.onceOnly == true
-	local provider = text_value(x.provider)
-	if not provider then monitor.remote_reply(b, x, nil, "Missing coordinator provider"); return end
-	local token = monitor.focus_token(cx)
-	if token.pane == "" then monitor.remote_reply(b, x, nil, "Focus the requesting pane and try again"); return end
-	local pane_label = monitor.remote_visible(pane)
-	local background = token.pane ~= pane
-	local target_id = target.id
-	local visible = monitor.remote_visible(detail)
-	local host_label = monitor.remote_visible(host)
-	local workspace = monitor.remote_visible(project_root)
-	local provider_label = monitor.remote_visible(provider)
-	provider_label = string.upper(string.sub(provider_label, 1, 1)) .. string.sub(provider_label, 2)
-	local source = provider_label .. " · " .. workspace .. " · pane " .. pane_label
-	local placeholder = source .. (background and " · background request" or " · authorize remote action")
-	local full = "Host: " .. host_label .. " · Workspace: " .. workspace .. " · " .. visible
-	local chunks = monitor.remote_chunks(full, 40)
-	local page_size = 20
-	local pages = math.ceil(#chunks / page_size)
-	local session_label = background and ("Allow for " .. provider_label .. " session · pane " .. pane_label) or "Allow for this session"
-	local session_detail = "Allows " .. provider_label .. " session on pane " .. pane_label
-		.. " until it reconnects. Commands are not sandboxed. Grants include remote overwrites; explicit local overwrite remains once only."
-	local project_label = "Always allow for this project"
-	local project_detail = "All coordinator harnesses on this host, including after restart. Grants include remote overwrites; explicit local overwrite remains once only."
-	local once_detail = once_only and "Overwrite approved once only." or "Allows this one action only."
-	local decision_labels = {once = "Allow once"}
-	if not once_only then
-		decision_labels.session = session_label
-		decision_labels.project = project_label
-	end
-	local settled = false
-	local function open(page, context_cx)
-		page = math.max(1, math.min(page, pages))
-		local items = {
-			{label = "Cancel"},
-			{label = "Allow once", detail = once_detail, decision = "once", confirm = true},
-		}
-		if not once_only then
-			table.insert(items, {label = session_label, detail = session_detail, decision = "session", confirm = true})
-			table.insert(items, {label = project_label, detail = project_detail, decision = "project", confirm = true})
-		end
-		if page > 1 then table.insert(items, {label = "Previous details", page = page - 1}) end
-		if page < pages then table.insert(items, {label = "Next details", page = page + 1}) end
-		local first = (page - 1) * page_size + 1
-		local last = math.min(#chunks, first + page_size - 1)
-		for i = first, last do
-			table.insert(items, {label = string.format("Details %d/%d", i, #chunks), detail = chunks[i]})
-		end
-		local ok, picker = pcall(function()
-			return context_cx:pick({placeholder = placeholder, items = items})
-		end)
-		if not ok then
-			if not settled then settled = true; monitor.remote_reply(b, x, "deny") end
-			return
-		end
-		local answered = false
-		local called = pcall(function()
-			picker:next(function(choice, _, pick_cx)
-				if settled or answered then return end
-				answered = true
-				local result_cx = pick_cx
-				if not monitor.focus_unchanged(token, result_cx) or not monitor.remote_binding(x) then
-					settled = true; monitor.remote_reply(b, x, nil, "Session changed"); return
-				end
-				local current = monitor.remote_target(result_cx, host)
-				if not current or current.id ~= target_id then
-					settled = true; monitor.remote_reply(b, x, nil, "Remote host is not connected"); return
-				end
-				if type(choice) == "table" and type(choice.page) == "number" then
-					local previous = page > 1 and choice.page == page - 1 and choice.label == "Previous details"
-					local following = page < pages and choice.page == page + 1 and choice.label == "Next details"
-					if previous or following then open(choice.page, result_cx); return end
-					settled = true; monitor.remote_reply(b, x, "deny"); return
-				end
-				local decision = type(choice) == "table" and choice.confirm == true and choice.decision
-				if type(decision) ~= "string" or decision_labels[decision] == nil or choice.label ~= decision_labels[decision] then
-					decision = "deny"
-				end
-				if once_only and decision ~= "once" then decision = "deny" end
-				settled = true
-				monitor.remote_reply(b, x, decision)
-			end)
-		end)
-		if not called and not settled then
-			settled = true
-			monitor.remote_reply(b, x, "deny")
-		end
-	end
-	open(1, cx)
 end
 function monitor.remote_send(b, x, binding, pane, cx)
 	if type(x.envelope) ~= "table" then monitor.remote_reply(b, x, nil, "Missing remote envelope"); return end
@@ -3496,11 +3378,10 @@ function monitor.remote_request(x, cx)
 	local binding, pane = monitor.remote_binding(x)
 	if not binding then monitor.remote_reply(b, x, nil, "Session changed"); return end
 	local action = x.action
-	if action ~= "list" and action ~= "approve" and action ~= "send" then
+	if action ~= "list" and action ~= "send" then
 		monitor.remote_reply(b, x, nil, "Unknown remote action"); return
 	end
 	if action == "list" then monitor.remote_list(b, x, cx)
-	elseif action == "approve" then monitor.remote_approve(b, x, cx, pane)
 	else monitor.remote_send(b, x, binding, pane, cx) end
 end
 function monitor.remote_jobs(cx)

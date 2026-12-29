@@ -6,6 +6,9 @@ export {tapeNode} from './fleet-chrome'
 import {WorkerReview,type PlanDecision} from './plan-review'
 import {ReviewEditor} from './review-notes'
 import {MONITOR_CARD_ID,MONITOR_EDITOR_ID,isActiveMonitorDecision,monitorCardNode,monitorPaused} from './monitor-card'
+import {remoteApprovalCard} from './remote-approval-card'
+import type {Decision} from './remote-policy'
+import type {RemoteApproval} from './remote-wire'
 import type {Snapshot} from './monitor-types'
 import {asBlob,thumbnails,WorkerImages} from './worker-images'
 import type {FollowUpMode,HandoffToolSummary,HandoffTurn,NativeAgent,NormalizedPermissionMode,PlanStep,TrayWorkerSnapshot,WorkerImage,WorkerStatus,WorkerView,WorkerThumbnail} from './types'
@@ -79,6 +82,7 @@ function tspOutput(verb:string,message:object,id:string,limit:number){
  return frames
 }
 const quietLimit=48
+const remoteDecisions:Record<string,true>={deny:true,once:true,session:true,project:true}
 const avatarStatus={queued:'pending',running:'pending',done:'success',failed:'error',stopped:'warning'} satisfies Record<WorkerStatus,string>
 const avatarCss=`[data-role="orch.agent.wrap"] { align-items: flex-start; gap: 8px; }
 [data-role="orch.agent.wrap"] > .sf-avatar { margin-top: 4px; flex-shrink: 0; }
@@ -1144,6 +1148,7 @@ export interface TspEvents extends ComposerEvents{
  modelChanged?(model:string):void
  nativeAgents?(agents:NativeAgent[]):void
  monitorAction?(action:'pause'|'resume'|'review'|'dismiss'|'send',input?:{id?:string;text?:string}):boolean|void|Promise<boolean|void|MonitorActionResult>
+ remoteDecision?(requestId:string,decision:Decision):Promise<boolean>
  resumeOutput?(bytes:Uint8Array):void
  loadReadImage?(path:string):Promise<LoadedReadImage|undefined>
  loadThumbnail?(workerId:string,thumbnail:WorkerThumbnail):Promise<Uint8Array|undefined>
@@ -1904,6 +1909,11 @@ export class TspProxy{
  private monitorActionToken=0
  private monitorMounted?:ViewNode
  private monitorAnchor:string|null=null
+ private remoteApproval?:RemoteApproval
+ private remoteApprovalMounted?:ViewNode
+ private remoteApprovalAnchor:string|null=null
+ private remoteApprovalTimer?:NodeJS.Timeout
+ private remoteApprovalPending?:{requestId:string;decision:Decision}
  private hudMounted=false
  private trayAnchor:string|null=null
  private nativeScreens=new Set<string>()
@@ -2144,6 +2154,7 @@ export class TspProxy{
   this.flushWidgets()
   this.flushReadPreviews()
   this.flushMonitor()
+  this.flushRemoteApproval()
   this.flushTray()
  }
  private nextOutS(childS?:number){
@@ -2201,6 +2212,8 @@ export class TspProxy{
      if(this.screen){this.screen=undefined;void this.refreshWorkerChat()}
      if(surfaceChanged){
       this.monitorMounted=undefined;this.monitorAnchor=null
+      this.remoteApprovalMounted=undefined;this.remoteApprovalAnchor=null
+      this.clearRemoteApproval(false)
       this.cancelSessionInput()
       this.dismissPreview()
       this.layerMounted=false
@@ -2231,10 +2244,14 @@ export class TspProxy{
       this.setCoordinatorMode()
      }else{
       this.outToChildS.clear();this.outstandingMain.clear()
+      this.remoteApprovalMounted=undefined;this.remoteApprovalAnchor=null
+      this.clearRemoteApproval(false)
       if(this.mainChildIds.size||this.mountedWidgets.size)this.mainSeen=true
      }
     }else if(verb==='x'&&j.id===this.surfaceId){
      this.monitorMounted=undefined;this.monitorAnchor=null
+     this.remoteApprovalMounted=undefined;this.remoteApprovalAnchor=null
+     this.clearRemoteApproval(false)
      const draining=this.rosterDrain?.sequence!==undefined
      this.acpUserSendPending=false
      this.paneVisible=true
@@ -3380,6 +3397,7 @@ export class TspProxy{
      this.forgetMainTree('main',ops,changedWakes)
      this.mainChildIds.clear();this.hiddenMainIds.clear()
      this.monitorMounted=undefined;this.monitorAnchor=null
+     this.remoteApprovalMounted=undefined;this.remoteApprovalAnchor=null
      this.mainSeen=true
      for(const child of node?.c??[]){add(child.id,child);this.trackMainTree(child,'main',changedWakes,changedReads,ops)}
      if(this.viewingWorkerId)this.workerDirty(this.viewingWorkerId)
@@ -3397,7 +3415,7 @@ export class TspProxy{
     if(id==='main'){this.wakePrompts.clear();changedWakes.clear()}
     if(id==='main'||this.nodeParent.has(id))this.forgetMainTree(id,ops,changedWakes)
     this.mainChildIds.delete(id);this.hiddenMainIds.delete(id);hide.delete(id)
-    if(id==='main'){this.mainSeen=false;this.mainChildIds.clear();this.hiddenMainIds.clear();hide.clear();this.monitorMounted=undefined;this.monitorAnchor=null}
+    if(id==='main'){this.mainSeen=false;this.mainChildIds.clear();this.hiddenMainIds.clear();hide.clear();this.monitorMounted=undefined;this.monitorAnchor=null;this.remoteApprovalMounted=undefined;this.remoteApprovalAnchor=null}
     if(id==='dock')this.resetDock()
     else this.forgetDockTree(id)
    }else if(op==='move'){
@@ -3607,7 +3625,7 @@ export class TspProxy{
   for(const id of hide)if(this.viewingWorkerId||this.wakePrompts.get(id)?.receipts.length)ops.push(['set',id,{hidden:true}])
   this.wakeReceiptOps(ops,changedWakes)
   if(changedWakes.size)this.toolDisplayHeads.refreshWorkers(ops)
-  ops.push(...this.inlineAgentOps(),...this.readPreviewOps(),...this.monitorOps())
+  ops.push(...this.inlineAgentOps(),...this.readPreviewOps(),...this.monitorOps(),...this.remoteApprovalOps())
   this.syncWorkingLabel(ops)
   if(!this.nativeTrayId)return changedWakes
   const native=this.dockNodes.get(this.nativeTrayId)!
@@ -4394,9 +4412,12 @@ export class TspProxy{
    this.nodeParent.delete(id);this.mainNodes.delete(id);this.toolDisplayHeads.delete(id)
   }
  }
- close(){this.clearWorkerPins();this.composerImages.close()}
+ close(){this.clearWorkerPins();this.clearRemoteApprovalTimer();this.remoteApprovalPending=undefined;this.composerImages.close()}
  resetSession(transcript=true){
   this.cancelSessionInput()
+  const remoteApprovalCardId=this.remoteApprovalMounted?.id
+  this.remoteApprovalMounted=undefined;this.remoteApprovalAnchor=null
+  this.clearRemoteApproval(false)
   this.acpUserSendPending=false
   this.composerChipOrder=[]
   const preservedRoots=transcript?this.preservedAcpReceiptRoots():undefined
@@ -4431,6 +4452,7 @@ export class TspProxy{
   const ops:any[]=[]
   if(this.monitorMounted){ops.push(['del',MONITOR_CARD_ID]);this.monitorMounted=undefined;this.monitorAnchor=null}
   this.monitor=undefined;this.monitorEdit=undefined;this.monitorNotice=undefined;this.monitorSendToken++;this.monitorActionToken++
+  if(remoteApprovalCardId)ops.push(['del',remoteApprovalCardId])
   this.dismissPreview(ops)
   this.retireRoster(ops,queuedPicker)
   for(const node of this.agents.shortcuts??[])ops.push(['del',node.id])
@@ -4806,6 +4828,115 @@ export class TspProxy{
    this.runMonitorAction(name==='monitor.pause'?'pause':name==='monitor.resume'?'resume':'review')
    return true
   }
+  return true
+ }
+ setRemoteApproval(value:RemoteApproval|null){
+  const next=value&&typeof value==='object'&&typeof value.requestId==='string'&&value.requestId&&typeof value.expiresAt==='number'&&Number.isFinite(value.expiresAt)?value:null
+  if(!next||next.expiresAt<=Date.now()){this.clearRemoteApproval(true);return}
+  const previous=this.remoteApproval
+  if(previous?.requestId===next.requestId)return
+  this.remoteApprovalPending=undefined
+  this.remoteApproval=next
+  this.scheduleRemoteApproval()
+  this.flushRemoteApproval()
+ }
+ private clearRemoteApprovalTimer(){
+  if(!this.remoteApprovalTimer)return
+  clearTimeout(this.remoteApprovalTimer)
+  this.remoteApprovalTimer=undefined
+ }
+ private clearRemoteApproval(flush:boolean){
+  this.clearRemoteApprovalTimer()
+  this.remoteApproval=undefined
+  this.remoteApprovalPending=undefined
+  if(flush)this.flushRemoteApproval()
+ }
+ private scheduleRemoteApproval(){
+  this.clearRemoteApprovalTimer()
+  const value=this.remoteApproval
+  if(!value)return
+  const delay=value.expiresAt-Date.now()
+  if(delay<=0){this.clearRemoteApproval(true);return}
+  const timer=setTimeout(()=>{
+   if(this.remoteApprovalTimer!==timer)return
+   this.remoteApprovalTimer=undefined
+   const current=this.remoteApproval
+   if(!current)return
+   if(current.expiresAt<=Date.now())this.clearRemoteApproval(true)
+   else this.scheduleRemoteApproval()
+  },Math.min(delay,2_147_483_647))
+  timer.unref?.()
+  this.remoteApprovalTimer=timer
+ }
+ private remoteApprovalOps(){
+  const ops:any[]=[]
+  const approval=this.remoteApproval
+  const mounted=this.remoteApprovalMounted
+  if(!approval||this.activeWorkerId||this.screen){
+   if(mounted){ops.push(['del',mounted.id]);this.remoteApprovalMounted=undefined;this.remoteApprovalAnchor=null}
+   return ops
+  }
+  if(!this.mainSeen)return ops
+  const root='orch.remote.approval.'+approval.requestId
+  if(mounted&&mounted.id===root){
+   const last=[...this.mainChildIds].at(-1)??null
+   if(this.remoteApprovalAnchor!==last){ops.push(['move',root,'main',null]);this.remoteApprovalAnchor=last}
+   return ops
+  }
+  if(mounted)ops.push(['del',mounted.id])
+  const desired=remoteApprovalCard(approval)
+  ops.push(['add',desired.id,'main',null,desired])
+  this.remoteApprovalMounted=desired
+  this.remoteApprovalAnchor=[...this.mainChildIds].at(-1)??null
+  return ops
+ }
+ private flushRemoteApproval(){
+  if(this.mainFull)return
+  const ops=this.remoteApprovalOps()
+  if(ops.length)this.injectOps(ops)
+ }
+ private finishRemoteDecision(pending:{requestId:string;decision:Decision},ok:boolean){
+  if(this.remoteApprovalPending!==pending)return
+  this.remoteApprovalPending=undefined
+  const approval=this.remoteApproval
+  if(approval?.requestId!==pending.requestId)return
+  if(approval.expiresAt<=Date.now()){this.clearRemoteApproval(true);return}
+  if(ok){this.clearRemoteApproval(true);return}
+  this.mediaToast('Approval failed','Try again')
+ }
+ private handleRemoteApprovalInput(j:Record<string,unknown>){
+  const id=typeof j?.id==='string'?j.id:''
+  const act=String(j?.act??j?.action??'')
+  const split=act.indexOf('=')
+  const name=split<0?act:act.slice(0,split)
+  const inline=split<0?undefined:act.slice(split+1)
+  const remoteId=id.startsWith('orch.remote.approval.')
+  const remoteAction=name==='orch.remote.decide'
+  if(!remoteId&&!remoteAction)return false
+  if(j.ev==='gone')return false
+  if(j.ev!=='action'&&j.ev!=='act'&&j.ev!=='click')return remoteId||remoteAction
+  const approval=this.remoteApproval
+  if(!approval)return true
+  if(j.sf!==this.surfaceId)return true
+  if(this.activeWorkerId||this.screen||this.donePage)return true
+  if(!this.remoteApprovalMounted||this.remoteApprovalMounted.id!=='orch.remote.approval.'+approval.requestId)return true
+  if(!remoteAction)return true
+  const value=typeof j.value==='string'?j.value:undefined
+  const decision=inline!==undefined?inline:value
+  if(!decision||!Object.hasOwn(remoteDecisions,decision))return true
+  if(inline!==undefined&&value!==undefined&&value!==inline)return true
+  if(approval.onceOnly&&decision!=='once'&&decision!=='deny')return true
+  if(approval.expiresAt<=Date.now()){this.setRemoteApproval(null);return true}
+  if(id!=='orch.remote.approval.'+approval.requestId+'.'+decision)return true
+  if(this.events.readOnly?.()||this.remoteApprovalPending)return true
+  const callback=this.events.remoteDecision
+  if(!callback)return true
+  const pending={requestId:approval.requestId,decision:decision as Decision}
+  this.remoteApprovalPending=pending
+  let outcome:Promise<boolean>
+  try{outcome=Promise.resolve(callback(pending.requestId,pending.decision))}
+  catch{this.finishRemoteDecision(pending,false);return true}
+  void outcome.then(ok=>this.finishRemoteDecision(pending,ok===true),()=>this.finishRemoteDecision(pending,false))
   return true
  }
  private appendTrayOps(ops:any[],dockReady:boolean){
@@ -5509,7 +5640,7 @@ export class TspProxy{
   this.review.unmount()
   const frame=apc('x',{id:this.screen.id})
   this.screen=undefined
-  this.injectOps([...this.receiptVisibilityOps(false),...this.inlineAgentOps()])
+  this.injectOps([...this.receiptVisibilityOps(false),...this.inlineAgentOps(),...this.remoteApprovalOps()])
   if(this.rawOutput&&!this.activeChunk)this.rawOutput.push(Buffer.from(frame))
   else this.writeInjected(frame)
  }
@@ -5617,7 +5748,7 @@ export class TspProxy{
   this.removeWorkerComposer(ops)
   for(const id of this.mainChildIds)ops.push(['set',id,{hidden:this.hiddenMainIds.has(id)}])
   for(const [id,hidden] of this.composerControls)ops.push(['set',id,{hidden}])
-  ops.push(...this.receiptVisibilityOps(false),...this.widgetOps(),...this.readPreviewOps(),...this.inlineAgentOps(),...this.monitorOps(),...this.trayOps())
+  ops.push(...this.receiptVisibilityOps(false),...this.widgetOps(),...this.readPreviewOps(),...this.inlineAgentOps(),...this.monitorOps(),...this.remoteApprovalOps(),...this.trayOps())
   this.restoreInputFocus(ops)
   return ops
  }
@@ -5657,7 +5788,7 @@ export class TspProxy{
    const line=this.composerLineId
    const anchor=line&&this.dockNodes.get(line)?.parent===this.composerId?line:null
    for(const node of this.composerRoots(composer))ops.push(['add',node.id,this.composerId,anchor,node])
-   ops.push(...this.widgetOps(),...this.readPreviewOps(),...this.inlineAgentOps(),...this.monitorOps(),...this.trayOps(),['focus',workerInputId(worker.id)])
+   ops.push(...this.widgetOps(),...this.readPreviewOps(),...this.inlineAgentOps(),...this.monitorOps(),...this.remoteApprovalOps(),...this.trayOps(),['focus',workerInputId(worker.id)])
    this.dirty=false
   }else if(this.workerComposer)updateView(ops,this.workerComposer,composer)
   this.workerComposer=composer
@@ -6261,7 +6392,7 @@ export class TspProxy{
    this.screenToastOps.length=0
    this.screen=undefined
    this.exitWorkerChat()
-   this.injectOps([...this.receiptVisibilityOps(false),...this.inlineAgentOps(),...this.monitorOps()])
+   this.injectOps([...this.receiptVisibilityOps(false),...this.inlineAgentOps(),...this.monitorOps(),...this.remoteApprovalOps()])
    this.flushWidgets()
    this.notifyWorkerPinsClosed()
    return true
@@ -6273,6 +6404,8 @@ export class TspProxy{
    this.workerRequest=undefined
    this.viewingWorkerId=null
    this.nativeScreens.clear()
+   this.remoteApprovalMounted=undefined;this.remoteApprovalAnchor=null
+   this.clearRemoteApproval(false)
   }
   if(this.nativeScreens.delete(sf)){
    this.flushWorkerChat()
@@ -6304,6 +6437,7 @@ export class TspProxy{
   }
   for(const id of ids){
    if(typeof id!=='string')continue
+   if(this.remoteApprovalMounted&&id===this.remoteApprovalMounted.id){this.remoteApprovalMounted=undefined;this.remoteApprovalAnchor=null}
    const workerWidget=parseWorkerWidgetId(id)
    if(workerWidget)this.unmountWorkerWidget(workerWidget.root)
    if(id==='main'){this.widgets.clear();this.liveWidgets.clear()}
@@ -6322,7 +6456,7 @@ export class TspProxy{
    }
    if(id==='main'||this.nodeParent.has(id)||id.startsWith('orch.agent.wrap.'))this.forgetMainTree(id,ops,changedWakes,true)
    this.mainChildIds.delete(id);this.hiddenMainIds.delete(id)
-   if(id==='main'){this.mainSeen=false;this.mainChildIds.clear();this.hiddenMainIds.clear();this.wakePrompts.clear()}
+   if(id==='main'){this.mainSeen=false;this.mainChildIds.clear();this.hiddenMainIds.clear();this.wakePrompts.clear();this.remoteApprovalMounted=undefined;this.remoteApprovalAnchor=null}
   }
   if(ids.has(this.surfaceId))this.resetBlobs()
   else this.retireBlobQueries(false)
@@ -6331,6 +6465,7 @@ export class TspProxy{
   ops.push(...this.readPreviewOps())
   this.injectOps(ops.filter(([,id])=>!ids.has(id)))
   this.flushTray()
+  this.flushRemoteApproval()
   return false
  }
  private routeBatch(action:'tray.stop'|'tray.kill',encoded:unknown){
@@ -6366,6 +6501,7 @@ export class TspProxy{
     return prefix+JSON.stringify(j)+suffix
    }
    if(workerSurface&&!screen)return true
+   if(this.handleRemoteApprovalInput(j))return true
    const page=this.donePage
    if(page&&page.id===(j.sf??j.id)&&j.ev!=='resize'){
     if(j.ev==='gone')this.closeDonePage(true,true)
@@ -7003,6 +7139,7 @@ export function createTrayBridge(o:{
    wakes?.event(m)
    const proxy=o.proxy()
    if(m.type==='monitor'){proxy.setMonitor(m.monitor??undefined);return}
+   if(m.type==='snapshot'||m.type==='update'&&'remoteApproval' in m)proxy.setRemoteApproval(m.remoteApproval??null)
    if(m.type==='snapshot')snapshot.resolve(true)
    if((m.type==='snapshot'||m.type==='update')&&Array.isArray(m.widgets))proxy.setWidgets(m.widgets)
    if(m.type==='render_widget'&&m.widget)proxy.mountWidget(m.widget)
@@ -7147,6 +7284,7 @@ export async function runTspWrap(argv:string[]){
     else if(action==='tray.dismiss')void tray.request(base+'/dismiss',{})
    },
    monitorAction:(action,input)=>tray.monitorAction(action,input),
+  remoteDecision:(requestId,decision)=>tray.remoteDecision(requestId,decision),
   resize:sendResize,traceAction:(act,id)=>debug({event:'tray-action',act,id}),
   modeChanged:bridge.modeChanged,
   modelChanged:bridge.modelChanged,

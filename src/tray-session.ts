@@ -1,11 +1,13 @@
 import {setTimeout as sleep} from 'node:timers/promises'
 import {normalizePermissionMode,type CoordinatorBinding,type NativeAgent,type NormalizedPermissionMode,type PermissionMode,type TrayWorkerSnapshot} from './types'
 import type {Action,Snapshot} from './monitor-types'
+import type {Decision} from './remote-policy'
+import type {RemoteApproval} from './remote-wire'
 
 type Route={pane:string;windowKey:string;connection:string;provider?:string}
-type Endpoint={url:string;token:string}
+type Endpoint={url:string;token:string;hostToken?:string}
 type TrayWake={id?:string;pane?:string;coordinatorId?:string;generation?:number;text?:string}
-type TrayMessage={type:string;workers?:TrayWorkerSnapshot[];binding?:CoordinatorBinding;workerId?:string;requestId?:string;wakes?:TrayWake[];wake?:TrayWake;monitor?:Snapshot|null|boolean}
+type TrayMessage={type:string;workers?:TrayWorkerSnapshot[];binding?:CoordinatorBinding;workerId?:string;requestId?:string;wakes?:TrayWake[];wake?:TrayWake;monitor?:Snapshot|null|boolean;remoteApproval?:RemoteApproval|null}
 export type MonitorActionResult={ok:true;snapshot?:Snapshot;delivery?:string}|{ok:false;error:string;stale?:boolean}
 
 function monitorDelivery(snapshot:Snapshot|undefined,id?:string){
@@ -48,6 +50,7 @@ export class TraySession{
  private monitorActionSeq=0
  private monitorAppliedSeq=0
  private monitorActions=new Map<string,Promise<MonitorActionResult>>()
+ private remoteApproval?:RemoteApproval
 
  constructor(private route:Route,private broker:()=>Promise<Endpoint>,private cwd:()=>string,
   private reset:(transcript:boolean)=>void,private event:(message:TrayMessage)=>void,private onError:(error:unknown)=>void,
@@ -123,8 +126,20 @@ export class TraySession{
   this.cancelExpiry()
   this.hasTray=false
   this.clearMonitorState()
+  this.clearRemoteApproval()
   this.abortRequests()
   this.reset(transcript)
+ }
+ private clearRemoteApproval(){
+  if(!this.remoteApproval)return
+  this.remoteApproval=undefined
+  this.event({type:'update',remoteApproval:null})
+ }
+ private trustedStream(endpoint:Endpoint,binding=this.binding){
+  return !!(this.managed&&binding&&typeof endpoint.hostToken==='string'&&endpoint.hostToken)
+ }
+ private bindingHeaders(binding:CoordinatorBinding){
+  return {'x-tern-pane':this.route.pane,'x-tern-connection':this.route.connection,'x-tern-generation':String(binding.generation)}
  }
 
  private accept(binding:CoordinatorBinding){
@@ -287,6 +302,30 @@ export class TraySession{
   return this.sendRequest(path,body,ordered,false)
  }
 
+ async remoteDecision(requestId:string,decision:Decision):Promise<boolean>{
+  const endpoint=this.endpoint,binding=this.binding,signal=this.scope.signal
+  if(!this.managed||!endpoint||!binding||this.closing||signal.aborted)return false
+  if(binding.readOnly||!this.trustedStream(endpoint,binding))return false
+  if(typeof requestId!=='string'||!requestId)return false
+  if(decision!=='deny'&&decision!=='once'&&decision!=='session'&&decision!=='project')return false
+  const approval=this.remoteApproval
+  if(!approval||approval.requestId!==requestId)return false
+  if(!Number.isFinite(approval.expiresAt)||approval.expiresAt<=Date.now())return false
+  if(approval.onceOnly&&decision!=='once'&&decision!=='deny')return false
+  try{
+   const response=await fetch(endpoint.url+'/api/remote/decision',{
+    method:'POST',redirect:'error',
+    headers:{...this.bindingHeaders(binding),authorization:`Bearer ${endpoint.hostToken}`,'content-type':'application/json'},
+    body:JSON.stringify({requestId,decision}),
+    signal:AbortSignal.any([signal,AbortSignal.timeout(10_000)]),
+   })
+   if(signal.aborted||!this.bindingCurrent(binding))return false
+   return response.ok
+  }catch{
+   return false
+  }
+ }
+
  async remoteJob(job_id:string):Promise<{ok:true;job?:unknown}|{ok:false;error:string}>{
   const endpoint=this.endpoint,binding=this.binding,signal=this.scope.signal
   if(!this.managed||!endpoint||!binding||this.closing||signal.aborted)return {ok:false,error:'Remote jobs unavailable'}
@@ -402,12 +441,15 @@ export class TraySession{
      if(this.mode&&!(await this.syncMode()))throw new Error('pane mode sync failed')
      if(this.model&&!(await this.syncModel()))throw new Error('pane model sync failed')
     }
-    const query=new URLSearchParams({pane:this.route.pane,windowKey:this.route.windowKey,token:endpoint.token})
+    const trusted=this.trustedStream(endpoint)
+    const query=new URLSearchParams({pane:this.route.pane,windowKey:this.route.windowKey})
+    if(!trusted)query.set('token',endpoint.token)
     if(this.binding){query.set('connection',this.binding.connection);query.set('generation',String(this.binding.generation))}
     if(this.acpWakes)query.set('acpWakes','1')
     let timeout=setTimeout(()=>stream.abort(),4000).unref()
     try{
-     const result=await fetch(`${endpoint.url}/tray/stream?${query}`,{headers:this.headers(endpoint,this.binding),signal:streamSignal})
+     const headers=trusted?{...this.bindingHeaders(this.binding!),authorization:`Bearer ${endpoint.hostToken}`,'x-tern-remote-approvals':'1'}:this.headers(endpoint,this.binding)
+     const result=await fetch(`${endpoint.url}/tray/stream?${query}`,{headers,redirect:trusted?'error':'follow',signal:streamSignal})
      if(!result.ok||!result.body)throw unavailable('tray stream unavailable',result.status)
      const reader=result.body.getReader(),decoder=new TextDecoder()
      let buf=''
@@ -445,6 +487,14 @@ export class TraySession{
         }
         if(this.acpWakes&&(message.type==='wake_coordinator'||message.type==='cancel_wake')&&!this.matchesWake(message.wake))continue
        }
+       if('remoteApproval' in message){
+        if(trusted){
+         const value=message.remoteApproval
+         if(value===null)this.remoteApproval=undefined
+         else if(value&&typeof value==='object'&&typeof value.requestId==='string'&&value.requestId)this.remoteApproval=value
+         else{delete message.remoteApproval;this.remoteApproval=undefined}
+        }else delete message.remoteApproval
+       }
        if(message.type==='snapshot'||Array.isArray(message.workers)){
         if(!this.managed&&this.scope.signal.aborted)this.scope=new AbortController()
         this.cancelExpiry()
@@ -466,6 +516,7 @@ export class TraySession{
     stream.abort()
     this.stream=undefined
     if(!signal.aborted){
+     this.clearRemoteApproval()
      this.abortRequests()
      if(this.hasTray&&!this.expiry)this.expiry=setTimeout(()=>this.clear(false),this.reconnectGraceMs).unref()
     }
@@ -482,6 +533,7 @@ export class TraySession{
   this.cancelExpiry()
   this.target.controller.abort()
   this.clearMonitorState(false)
+  this.clearRemoteApproval()
   this.abortRequests()
   return this.closing=this.detach(retire)
  }

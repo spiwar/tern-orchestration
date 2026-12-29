@@ -199,10 +199,10 @@ test('close aborts the live stream and pending requests without scheduling expir
  }finally{await f.stop()}
 })
 
-function transportFixture(provider:string|undefined,options:{current?:CoordinatorBinding;wakes?:unknown[]}={}){
+function transportFixture(provider:string|undefined,options:{current?:CoordinatorBinding;wakes?:unknown[];hostToken?:string;decision?:()=>Promise<Response>|Response}={}){
  const route={pane:'1',windowKey:'window',connection:'launch',...(provider===undefined?{}:{provider})}
  const binding:CoordinatorBinding={pane:'1',windowKey:'window',connection:'launch',provider:provider??'omp',id:'one',sessionId:'first',generation:1,readOnly:false}
- const attachBodies:Record<string,unknown>[]=[],streams:string[]=[],messages:Record<string,any>[]=[],resets:boolean[]=[],errors:unknown[]=[]
+ const attachBodies:Record<string,unknown>[]=[],streams:string[]=[],streamHeaders:Record<string,string>[]=[],decisionRequests:{headers:Record<string,string>;body:unknown}[]=[],messages:Record<string,any>[]=[],resets:boolean[]=[],errors:unknown[]=[]
  const state={current:options.current,attachBinding:binding,wakes:options.wakes??[] as unknown[]}
  const encoder=new TextEncoder()
  let stream:ReadableStreamDefaultController<Uint8Array>|undefined
@@ -214,16 +214,21 @@ function transportFixture(provider:string|undefined,options:{current?:Coordinato
    return Response.json(state.attachBinding)
   }
   if(url.pathname==='/api/coordinators/detach')return Response.json({ok:true})
+  if(url.pathname==='/api/remote/decision'){
+   decisionRequests.push({headers:Object.fromEntries(req.headers),body:await req.json()})
+   return options.decision?await options.decision():Response.json({ok:true})
+  }
   if(url.pathname!=='/tray/stream')return new Response(null,{status:404})
   streams.push(url.search)
+  streamHeaders.push(Object.fromEntries(req.headers))
   return new Response(new ReadableStream<Uint8Array>({start(controller){
    stream=controller
    controller.enqueue(encoder.encode(JSON.stringify({type:'snapshot',binding:provider===undefined?undefined:state.attachBinding,wakes:state.wakes})+'\n'))
   }}))
  }})
- const tray=new TraySession(route,async()=>({url:server.url.origin,token:'fixture'}),()=>'.',
+ const tray=new TraySession(route,async()=>({url:server.url.origin,token:'fixture',...(options.hostToken?{hostToken:options.hostToken}:{})}),()=>'.',
   transcript=>resets.push(transcript),message=>messages.push(message),error=>errors.push(error))
- return {tray,binding,state,attachBodies,streams,messages,resets,errors,
+ return {tray,binding,state,attachBodies,streams,streamHeaders,decisionRequests,messages,resets,errors,
   send:(message:unknown)=>stream?.enqueue(encoder.encode(JSON.stringify(message)+'\n')),
   drop:()=>stream?.close(),
   async stop(){
@@ -358,5 +363,127 @@ test('read-only takeover and reconnect drop stale ACP wakes and cancels',async()
   expect(f.messages.filter(m=>m.type==='wake_coordinator').map(m=>m.wake.id)).toEqual(['live'])
   expect(f.messages.filter(m=>m.type==='cancel_wake').map(m=>m.wake.id)).toEqual(['live'])
   expect(f.errors).toEqual([])
+ }finally{await f.stop()}
+})
+
+test('managed trusted tray streams and decides remote approvals with host auth only',async()=>{
+ for(const provider of ['codex','omp'] as const){
+  const f=transportFixture(provider,{hostToken:'host-secret'})
+  try{
+   f.tray.switchTo('first')
+   f.tray.start()
+   await until(()=>f.messages.some(m=>m.type==='snapshot'))
+   const baseline=f.resets.slice()
+   const query=new URLSearchParams(f.streams[0])
+   expect(query.has('token')).toBe(false)
+   expect(query.get('pane')).toBe('1')
+   expect(query.get('windowKey')).toBe('window')
+   expect(query.get('connection')).toBe('launch')
+   expect(query.get('generation')).toBe('1')
+   expect(f.streamHeaders[0].authorization).toBe('Bearer host-secret')
+   expect(f.streamHeaders[0]['x-tern-remote-approvals']).toBe('1')
+   expect(f.streamHeaders[0]['x-tern-pane']).toBe('1')
+   expect(f.streamHeaders[0]['x-tern-connection']).toBe('launch')
+   expect(f.streamHeaders[0]['x-tern-generation']).toBe('1')
+   const approval={requestId:'req-1',host:'laptop',projectRoot:'/project',provider,detail:'exact detail\nsecond line',onceOnly:false,expiresAt:Date.now()+60000}
+   f.send({type:'update',binding:f.binding,remoteApproval:approval})
+   await until(()=>f.messages.some(m=>m.remoteApproval?.requestId==='req-1'))
+   expect(f.messages.find(m=>m.remoteApproval?.requestId==='req-1')!.remoteApproval).toEqual(approval)
+   expect(await f.tray.remoteDecision('req-1','session')).toBe(true)
+   expect(f.decisionRequests).toHaveLength(1)
+   const request=f.decisionRequests[0]
+   expect(request.body).toEqual({requestId:'req-1',decision:'session'})
+   expect(request.headers.authorization).toBe('Bearer host-secret')
+   expect(request.headers['x-tern-pane']).toBe('1')
+   expect(request.headers['x-tern-connection']).toBe('launch')
+   expect(request.headers['x-tern-generation']).toBe('1')
+   expect(request.headers['x-tern-remote-approvals']).toBeUndefined()
+   expect(JSON.stringify(request.headers)).not.toContain('fixture')
+   expect(JSON.stringify(request.body)).not.toContain('host-secret')
+   f.send({type:'update',binding:f.binding,remoteApproval:null})
+   await until(()=>f.messages.some(m=>m.remoteApproval===null))
+   expect(f.resets).toEqual(baseline)
+   expect(f.errors).toEqual([])
+  }finally{await f.stop()}
+ }
+})
+
+test('ordinary tray transport ignores remote approvals and refuses decisions',async()=>{
+ for(const [provider,hostToken] of [['codex',undefined],[undefined,'host-secret']] as const){
+  const f=transportFixture(provider,hostToken?{hostToken}:{})
+  try{
+   if(provider)f.tray.switchTo('first')
+   f.tray.start()
+   await until(()=>f.messages.some(m=>m.type==='snapshot'))
+   const query=new URLSearchParams(f.streams[0])
+   expect(query.get('token')).toBe('fixture')
+   expect(f.streamHeaders[0].authorization).toBe('Bearer fixture')
+   expect(f.streamHeaders[0]['x-tern-remote-approvals']).toBeUndefined()
+   expect(JSON.stringify(f.streamHeaders[0])).not.toContain('host-secret')
+   const approval={requestId:'req-1',host:'laptop',projectRoot:'/project',provider:provider??'omp',detail:'exact',onceOnly:false,expiresAt:Date.now()+60000}
+   f.send({type:'update',...(provider?{binding:f.binding}:{}),remoteApproval:approval})
+   await until(()=>f.messages.some(m=>m.type==='update'))
+   expect('remoteApproval' in f.messages.find(m=>m.type==='update')!).toBe(false)
+   expect(await f.tray.remoteDecision('req-1','once')).toBe(false)
+   expect(f.decisionRequests).toEqual([])
+  }finally{await f.stop()}
+ }
+})
+
+test('stream disconnect clears active approval immediately and a stale binding resets it',async()=>{
+ const f=transportFixture('codex',{hostToken:'host-secret'})
+ try{
+  f.tray.switchTo('first')
+  f.tray.start()
+  await until(()=>f.messages.some(m=>m.type==='snapshot'))
+  const baseline=f.resets.slice()
+  const approval={requestId:'req-1',host:'laptop',projectRoot:'/project',provider:'codex',detail:'exact',onceOnly:false,expiresAt:Date.now()+60000}
+  f.send({type:'update',binding:f.binding,remoteApproval:approval})
+  await until(()=>f.messages.some(m=>m.remoteApproval?.requestId==='req-1'))
+  f.drop()
+  await until(()=>f.messages.some(m=>m.remoteApproval===null))
+  expect(f.resets).toEqual(baseline)
+  expect(await f.tray.remoteDecision('req-1','once')).toBe(false)
+  expect(f.decisionRequests).toEqual([])
+  await until(()=>f.messages.filter(m=>m.type==='snapshot').length===2)
+  f.send({type:'update',binding:f.binding,remoteApproval:{...approval,requestId:'req-2'}})
+  await until(()=>f.messages.some(m=>m.remoteApproval?.requestId==='req-2'))
+  f.send({type:'snapshot',binding:{...f.binding,generation:2},remoteApproval:{...approval,requestId:'req-3'}})
+  await until(()=>f.messages.some(m=>m.binding?.generation===2))
+  expect(f.resets.slice(baseline.length)).toEqual([false])
+  expect(f.messages.filter(m=>m.remoteApproval===null).length).toBeGreaterThanOrEqual(1)
+  expect(f.messages.at(-1)!.remoteApproval?.requestId).toBe('req-3')
+  expect(f.errors).toEqual([])
+ }finally{await f.stop()}
+})
+
+test('remote decisions reject broad onceOnly choices and never retry stale submissions',async()=>{
+ const gate=Promise.withResolvers<void>()
+ const f=transportFixture('codex',{hostToken:'host-secret',decision:async()=>{await gate.promise;return Response.json({ok:true})}})
+ try{
+  f.tray.switchTo('first')
+  f.tray.start()
+  await until(()=>f.messages.some(m=>m.type==='snapshot'))
+  const approval={requestId:'req-once',host:'laptop',projectRoot:'/project',provider:'codex',detail:'exact',onceOnly:true,expiresAt:Date.now()+60000}
+  f.send({type:'update',binding:f.binding,remoteApproval:approval})
+  await until(()=>f.messages.some(m=>m.remoteApproval?.requestId==='req-once'))
+  expect(await f.tray.remoteDecision('req-once','session')).toBe(false)
+  expect(await f.tray.remoteDecision('req-once','project')).toBe(false)
+  expect(f.decisionRequests).toEqual([])
+  f.send({type:'update',binding:f.binding,remoteApproval:{...approval,requestId:'req-expired',expiresAt:Date.now()-1}})
+  await until(()=>f.messages.some(m=>m.remoteApproval?.requestId==='req-expired'))
+  expect(await f.tray.remoteDecision('req-expired','once')).toBe(false)
+  expect(f.decisionRequests).toEqual([])
+  f.send({type:'update',binding:f.binding,remoteApproval:approval})
+  await until(()=>f.messages.at(-1)?.remoteApproval?.requestId==='req-once')
+  const pending=f.tray.remoteDecision('req-once','once')
+  await until(()=>f.decisionRequests.length===1)
+  f.send({type:'snapshot',binding:{...f.binding,generation:2}})
+  await until(()=>f.messages.some(m=>m.binding?.generation===2))
+  gate.resolve()
+  expect(await pending).toBe(false)
+  expect(f.decisionRequests).toHaveLength(1)
+  expect(f.decisionRequests[0].body).toEqual({requestId:'req-once',decision:'once'})
+  expect(f.decisionRequests[0].headers['x-tern-generation']).toBe('1')
  }finally{await f.stop()}
 })
