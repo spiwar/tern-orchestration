@@ -459,13 +459,24 @@ export class Broker implements RuntimeHooks{
    const input=await body(req)
    if(!input||typeof input!=='object'||Array.isArray(input))throw new RequestError('Invalid remote settings request',400)
    const keys=Object.keys(input),action=(input as Record<string,unknown>).action
-   if(keys.length!==1||keys[0]!=='action'||(action!=='status'&&action!=='enable'&&action!=='disable'&&action!=='revoke'))
-    throw new RequestError('Invalid remote settings request',400)
    const policy=this.remotePolicy
-   if(action==='enable')policy.enable(true)
-   else if(action==='disable')policy.enable(false)
-   else if(action==='revoke')policy.revoke()
-   return json({enabled:policy.settings().enabled})
+   const status=()=>{
+    const checkouts=policy.checkouts()
+    return json({enabled:policy.settings().enabled,...(checkouts.length?{checkouts}: {})})
+   }
+   if(keys.length===1&&keys[0]==='action'&&(action==='status'||action==='enable'||action==='disable'||action==='revoke')){
+    if(action==='enable')policy.enable(true)
+    else if(action==='disable')policy.enable(false)
+    else if(action==='revoke')policy.revoke()
+    return status()
+   }
+   if(keys.length===3&&keys.includes('action')&&keys.includes('project')&&keys.includes('path')&&action==='checkout'){
+    const {project,path}=input as Record<string,unknown>
+    try{policy.checkout(project,path)}
+    catch{throw new RequestError('Invalid remote settings request',400)}
+    return status()
+   }
+   throw new RequestError('Invalid remote settings request',400)
   }
   if(p==='/api/remote/reply'||p==='/api/remote/inbound'){
    if(req.method!=='POST')throw new RequestError('Method not allowed',405)

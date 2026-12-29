@@ -1,5 +1,5 @@
 import {afterEach,expect,test} from 'bun:test'
-import {mkdtempSync,rmSync} from 'node:fs'
+import {mkdirSync,mkdtempSync,realpathSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {Broker} from '../src/broker'
@@ -29,6 +29,10 @@ function post(b:Broker,path:string,payload:unknown,token?:string,headers:Record<
 }
 function readerFor(b:Broker,path:string,token:string){
  return b.fetch(new Request(b.url+path,{headers:{authorization:`Bearer ${token}`}}))
+}
+function git(cwd:string,args:string[]){
+ const proc=Bun.spawnSync({cmd:['git','-C',cwd,...args],stdout:'pipe',stderr:'pipe',env:{...process.env,GIT_TERMINAL_PROMPT:'0'},windowsHide:true})
+ if(proc.exitCode!==0)throw new Error(proc.stderr.toString()||`git ${args.join(' ')} failed`)
 }
 async function events(response:Response){
  const reader=response.body!.getReader(),decoder=new TextDecoder()
@@ -127,6 +131,77 @@ test('remote settings administration enables, disables and revokes outgoing gran
  expect(await (await settings('disable')).json()).toEqual({enabled:false})
  expect(b.remotePolicy.settings().enabled).toBe(false)
  expect(await (await settings('status')).json()).toEqual({enabled:false})
+})
+
+test('remote settings checkout maps managed workspaces, lists checkouts and rotates identity',async()=>{
+ const b=await setup()
+ const owner=b.attachCoordinator({pane:'p',sessionId:'s',windowKey:'win',connection:crypto.randomUUID(),provider:'codex',cwd:dir!})
+ const worker=b.store.createWorker({task:'Task',coordinatorId:owner.id,pane:owner.pane,cwd:dir!})
+ const workerToken=crypto.randomUUID()
+ b.store.createDispatch({workerId:worker.id,task:worker.task,token:workerToken})
+ const path='/api/remote/settings'
+ const settings=async(payload:unknown,token:string=b.hostToken,headers:Record<string,string>={})=>post(b,path,payload,token,headers)
+ const project=b.remotePolicy.project(owner),managed=b.remotePolicy.workspace(project.id,false)
+ const checkout=join(dir!,'checkout'),worktree=join(dir!,'worktree')
+ mkdirSync(checkout,{recursive:true})
+ git(checkout,['init','-q'])
+ mkdirSync(worktree,{recursive:true})
+ git(worktree,['init','-q',`--separate-git-dir=${join(dir!,'worktree-gitdir')}`])
+ const canonicalCheckout=realpathSync(checkout),canonicalWorktree=realpathSync(worktree)
+ expect((await post(b,path,{action:'checkout',project:project.id,path:checkout})).status).toBe(401)
+ expect((await settings({action:'checkout',project:project.id,path:checkout},b.token)).status).toBe(403)
+ expect((await settings({action:'checkout',project:project.id,path:checkout},b.hostToken,bindingHeaders(owner))).status).toBe(403)
+ expect((await settings({action:'checkout',project:project.id,path:checkout},workerToken)).status).toBe(403)
+ expect((await b.fetch(new Request(b.url+path+'?connection=x',{method:'POST',headers:{authorization:'Bearer '+b.hostToken,'content-type':'application/json'},body:JSON.stringify({action:'checkout',project:project.id,path:checkout})}))).status).toBe(403)
+ for(const payload of [
+  {action:'checkout'},
+  {action:'checkout',project:project.id},
+  {action:'checkout',project:project.id,path:checkout,extra:true},
+  {action:'checkout',project:'relative',path:checkout},
+  {action:'checkout',project:project.id,path:'relative'},
+  {action:'checkout',project:project.id,path:dir!},
+ ])expect((await settings(payload)).status).toBe(400)
+ expect(await (await settings({action:'status'})).json()).toEqual({enabled:false})
+ expect(await (await settings({action:'enable'})).json()).toEqual({enabled:true})
+ const initial=b.remotePolicy.settings().receiver_id,epoch=b.remotePolicy.epoch()
+ const otherHost='other-host',otherReceiver='e'.repeat(32)
+ const sessionHost='session-host',sessionReceiver='f'.repeat(32)
+ b.remotePolicy.grant(owner,project.root,'old-host',initial,'project')
+ b.remotePolicy.grant(owner,project.root,otherHost,otherReceiver,'project')
+ b.remotePolicy.grant(owner,project.root,sessionHost,sessionReceiver,'session')
+ const bound=await settings({action:'checkout',project:managed,path:checkout})
+ expect(bound.status).toBe(200)
+ expect(await bound.json()).toEqual({enabled:true,checkouts:[{project:project.id,path:canonicalCheckout}]})
+ const mapped=b.remotePolicy.settings().receiver_id
+ expect(mapped).not.toBe(initial)
+ expect(b.remotePolicy.epoch()).toBe(epoch)
+ expect(b.remotePolicy.granted(owner,project.root,'old-host',initial)).toBe(true)
+ expect(b.remotePolicy.granted(owner,project.root,'old-host',mapped)).toBe(false)
+ expect(b.remotePolicy.granted(owner,project.root,otherHost,otherReceiver)).toBe(true)
+ expect(b.remotePolicy.granted(owner,project.root,sessionHost,sessionReceiver)).toBe(true)
+ expect(b.remotePolicy.workspace(project.id,false)).toBe(canonicalCheckout)
+ expect(await (await settings({action:'status'})).json()).toEqual({enabled:true,checkouts:[{project:project.id,path:canonicalCheckout}]})
+ const disabled=await (await settings({action:'disable'})).json()
+ expect(disabled.enabled).toBe(false)
+ expect(disabled.checkouts).toEqual([{project:project.id,path:canonicalCheckout}])
+ expect(await (await settings({action:'enable'})).json()).toEqual({enabled:true,checkouts:[{project:project.id,path:canonicalCheckout}]})
+ const rebound=await settings({action:'checkout',project:project.id,path:worktree})
+ expect(rebound.status).toBe(200)
+ expect(await rebound.json()).toEqual({enabled:true,checkouts:[{project:project.id,path:canonicalWorktree}]})
+ expect(b.remotePolicy.epoch()).toBe(epoch)
+ expect(b.remotePolicy.granted(owner,project.root,'old-host',initial)).toBe(true)
+ expect(b.remotePolicy.granted(owner,project.root,'old-host',b.remotePolicy.settings().receiver_id)).toBe(false)
+ expect(b.remotePolicy.granted(owner,project.root,otherHost,otherReceiver)).toBe(true)
+ expect(b.remotePolicy.granted(owner,project.root,sessionHost,sessionReceiver)).toBe(true)
+ expect(b.remotePolicy.workspace(project.id,false)).toBe(canonicalWorktree)
+ const unbound=await settings({action:'checkout',project:managed,path:''})
+ expect(unbound.status).toBe(200)
+ expect(await unbound.json()).toEqual({enabled:true})
+ expect(b.remotePolicy.epoch()).toBe(epoch)
+ expect(b.remotePolicy.granted(owner,project.root,otherHost,otherReceiver)).toBe(true)
+ expect(b.remotePolicy.granted(owner,project.root,sessionHost,sessionReceiver)).toBe(true)
+ expect(b.remotePolicy.checkouts()).toEqual([])
+ expect(b.remotePolicy.workspace(project.id,false)).toBe(managed)
 })
 
 test('window stream forwards remote requests only to host-token subscribers including empty window keys',async()=>{

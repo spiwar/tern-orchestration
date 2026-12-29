@@ -1,6 +1,7 @@
 import type {Database} from 'bun:sqlite'
+import {spawnSync} from 'node:child_process'
 import {randomBytes} from 'node:crypto'
-import {lstatSync,mkdirSync,realpathSync,statSync} from 'node:fs'
+import {lstatSync,mkdirSync,readFileSync,realpathSync,statSync} from 'node:fs'
 import {basename,dirname,isAbsolute,join,parse,relative,resolve,sep} from 'node:path'
 import type {CoordinatorBinding} from './types'
 
@@ -9,6 +10,7 @@ export type Host={id:number,name:string,state:string,kind:string,rtt_ms?:number,
 export type Peer={name:string,roots:string[]}
 export type Payload={owner:string,op:string,args:any,project:string,receiver_id?:string}
 export type Decision='once'|'session'|'project'|'deny'
+export type Checkout={project:string,path:string}
 export type Hello={version:2,receiver_id:string,enabled:boolean,workspace?:string,info?:any}
 
 const controlPattern=/[\x00-\x1f\x7f]/
@@ -62,9 +64,10 @@ function unsafeSegment(segment:string):boolean{
  return false
 }
 
-function checkInput(input:unknown):string{
+function checkInput(input:unknown,root?:string):string{
  if(typeof input!=='string'||!isLocalAbsolute(input))throw new Error('unsafe path')
- const parsed=parse(input),root=parsed.root,rest=input.slice(root.length)
+ root??=parse(input).root
+ const rest=input.slice(root.length)
  if(isWindows){
   if(rest.includes(':'))throw new Error('unsafe path')
   for(const segment of rest.split(/[\\/]+/))if(segment&&unsafeSegment(segment))throw new Error('unsafe path')
@@ -121,6 +124,68 @@ function canonicalRoot(value:unknown):string{
  return canonical
 }
 
+function isGitCheckout(path:string):boolean{
+ const env:Record<string,string>={}
+ for(const [key,value] of Object.entries(process.env)){
+  if(value===undefined||key==='GIT_DIR'||key==='GIT_WORK_TREE'||key==='GIT_INDEX_FILE'||key==='GIT_COMMON_DIR'||key==='GIT_OBJECT_DIRECTORY'||key==='GIT_ALTERNATE_OBJECT_DIRECTORIES'||key==='GIT_NAMESPACE'||key==='GIT_PREFIX')continue
+  env[key]=value
+ }
+ env.GIT_TERMINAL_PROMPT='0'
+ const result=spawnSync('git',['--no-optional-locks','--literal-pathspecs','-C',path,'-c','core.fsmonitor=false','-c','submodule.recurse=false','rev-parse','--is-inside-work-tree','--show-toplevel'],{encoding:'utf8',env,windowsHide:true,timeout:5000})
+ if(result.error||result.status!==0||typeof result.stdout!=='string')return false
+ const lines=result.stdout.trimEnd().split(/\r?\n/)
+ if(lines.length<2||lines[0]?.trim()!=='true')return false
+ return samePath(path,resolve(lines[1]!.trim()))
+}
+
+function checkCheckoutMetadata(canonical:string):void{
+ const dotgit=join(canonical,'.git')
+ let gitStat
+ try{gitStat=lstatSync(dotgit)}catch{throw new Error('not a git checkout')}
+ if(gitStat.isSymbolicLink())throw new Error('unsafe checkout path')
+ let gitDir:string
+ if(gitStat.isDirectory()){
+  let real:string
+  try{real=realpathSync.native(dotgit)}catch{throw new Error('not a git checkout')}
+  if(!samePath(real,dotgit))throw new Error('unsafe checkout path')
+  gitDir=dotgit
+ }else if(gitStat.isFile()){
+  let content:string
+  try{content=readFileSync(dotgit,'utf8')}catch{throw new Error('not a git checkout')}
+  const match=/^gitdir:\s*(.+?)\s*$/m.exec(content)
+  if(!match||!match[1]||match[1].includes('\0'))throw new Error('not a git checkout')
+  const target=isAbsolute(match[1])?resolve(match[1]):resolve(canonical,match[1])
+  let targetStat
+  try{targetStat=lstatSync(target)}catch{throw new Error('not a git checkout')}
+  if(targetStat.isSymbolicLink())throw new Error('unsafe checkout path')
+  if(!targetStat.isDirectory())throw new Error('not a git checkout')
+  let real:string
+  try{real=realpathSync.native(target)}catch{throw new Error('not a git checkout')}
+  if(!samePath(real,target))throw new Error('unsafe checkout path')
+  gitDir=real
+ }else throw new Error('not a git checkout')
+ let headStat
+ try{headStat=lstatSync(join(gitDir,'HEAD'))}catch{throw new Error('not a git checkout')}
+ if(headStat.isSymbolicLink())throw new Error('unsafe checkout path')
+ if(!headStat.isFile())throw new Error('not a git checkout')
+}
+
+function checkoutRoot(value:unknown,verifyGit=false):string{
+ if(typeof value!=='string'||!value||controlPattern.test(value)||!isLocalAbsolute(value))throw new Error('invalid checkout path')
+ const parsed=parse(value)
+ if(value.length>parsed.root.length&&/[\\/]$/.test(value))throw new Error('invalid checkout path')
+ checkInput(value,parsed.root)
+ const normalized=resolve(value)
+ let canonical:string,stat
+ try{canonical=realpathSync.native(normalized)}catch{throw new Error('checkout unavailable')}
+ try{stat=statSync(canonical)}catch{throw new Error('checkout unavailable')}
+ if(!stat.isDirectory())throw new Error('checkout unavailable')
+ if(!samePath(normalized,canonical))throw new Error('unsafe checkout path')
+ checkCheckoutMetadata(canonical)
+ if(verifyGit&&!isGitCheckout(canonical))throw new Error('not a git checkout')
+ return canonical
+}
+
 export class RemotePolicy{
  private readonly sessions=new Set<string>()
  private ready=false
@@ -132,6 +197,7 @@ export class RemotePolicy{
   if(this.ready)return
   this.db.exec('CREATE TABLE IF NOT EXISTS remote_policy_settings (id INTEGER PRIMARY KEY CHECK (id = 1), enabled INTEGER NOT NULL, receiver_id TEXT NOT NULL)')
   this.db.exec('CREATE TABLE IF NOT EXISTS remote_projects (root_key TEXT PRIMARY KEY, root TEXT NOT NULL, project TEXT NOT NULL UNIQUE)')
+  this.db.exec('CREATE TABLE IF NOT EXISTS remote_checkouts (project TEXT PRIMARY KEY, path TEXT NOT NULL)')
   const grantColumns=this.db.query<{name:string},[]>('PRAGMA table_info(remote_grants)').all()
   if(grantColumns.some(column=>column.name==='provider'))this.db.exec('DROP TABLE remote_grants')
   this.db.exec('CREATE TABLE IF NOT EXISTS remote_grants (project TEXT NOT NULL, host TEXT NOT NULL, receiver_id TEXT NOT NULL, PRIMARY KEY (project, host, receiver_id))')
@@ -173,6 +239,75 @@ export class RemotePolicy{
   this.sessions.clear()
  }
 
+ checkouts():Checkout[]{
+  this.ensure()
+  return this.db.query<Checkout,[]>('SELECT project,path FROM remote_checkouts ORDER BY project').all().map(row=>({project:row.project,path:row.path}))
+ }
+
+ private mappedCheckout(project:string):string|undefined{
+  this.ensure()
+  return this.db.query<{path:string},[string]>('SELECT path FROM remote_checkouts WHERE project=?').get(project)?.path
+ }
+
+ private managedWorkspace(project:string,create:boolean):string{
+  let dataDir:string
+  try{dataDir=realpathSync.native(this.dir)}catch(error){
+   if(!isMissing(error))throw new Error('workspace unavailable')
+   if(create)throw new Error('workspace unavailable')
+   return join(resolve(this.dir),'workspaces',project)
+  }
+  let dataStat
+  try{dataStat=statSync(dataDir)}catch{throw new Error('workspace unavailable')}
+  if(!dataStat.isDirectory())throw new Error('workspace unavailable')
+  const base=join(dataDir,'workspaces'),target=join(base,project)
+  this.workspaceDirectory(base,create)
+  this.workspaceDirectory(target,create)
+  return target
+ }
+
+ private checkoutProject(value:unknown):string{
+  if(typeof value!=='string'||!value||controlPattern.test(value))throw new Error('invalid project')
+  if(projectPattern.test(value))return value
+  if(!isLocalAbsolute(value))throw new Error('invalid project')
+  const parsed=parse(value)
+  if(value.length>parsed.root.length&&/[\\/]$/.test(value))throw new Error('invalid project')
+  checkInput(value,parsed.root)
+  const normalized=resolve(value)
+  let dataDir:string
+  try{dataDir=realpathSync.native(this.dir)}catch{dataDir=resolve(this.dir)}
+  if(!samePath(dirname(normalized),join(dataDir,'workspaces')))throw new Error('invalid project')
+  const id=basename(normalized)
+  if(!projectPattern.test(id))throw new Error('invalid project')
+  let expected:string
+  try{expected=this.managedWorkspace(id,false)}catch{throw new Error('invalid project')}
+  if(!samePath(expected,normalized))throw new Error('invalid project')
+  return id
+ }
+
+ private rotateMapping(change:()=>void):void{
+  this.settings()
+  this.db.transaction(()=>{
+   change()
+   this.db.query('UPDATE remote_policy_settings SET receiver_id=? WHERE id=1').run(randomBytes(16).toString('hex'))
+  })()
+ }
+
+ checkout(projectInput:unknown,pathInput:unknown):void{
+  const project=this.checkoutProject(projectInput)
+  if(typeof pathInput!=='string'||controlPattern.test(pathInput))throw new Error('invalid checkout path')
+  if(pathInput===''){
+   if(this.mappedCheckout(project)===undefined)return
+   this.rotateMapping(()=>{this.db.query('DELETE FROM remote_checkouts WHERE project=?').run(project)})
+   return
+  }
+  const path=checkoutRoot(pathInput,true)
+  const existing=this.mappedCheckout(project)
+  if(existing!==undefined&&samePath(existing,path))return
+  this.rotateMapping(()=>{
+   this.db.query('INSERT INTO remote_checkouts(project,path) VALUES(?,?) ON CONFLICT(project) DO UPDATE SET path=excluded.path').run(project,path)
+  })
+ }
+
  private projectFor(canonical:string):{root:string,id:string}{
   this.ensure()
   const rootKey=pathKey(canonical)
@@ -208,19 +343,9 @@ export class RemotePolicy{
   if(typeof project!=='string'||!projectPattern.test(project))throw new Error('invalid project')
   if(typeof create!=='boolean')throw new Error('invalid workspace request')
   if(create&&!this.settings().enabled)throw new Error('remote disabled')
-  let dataDir:string
-  try{dataDir=realpathSync.native(this.dir)}catch(error){
-   if(!isMissing(error))throw new Error('workspace unavailable')
-   if(create)throw new Error('workspace unavailable')
-   return join(resolve(this.dir),'workspaces',project)
-  }
-  let dataStat
-  try{dataStat=statSync(dataDir)}catch{throw new Error('workspace unavailable')}
-  if(!dataStat.isDirectory())throw new Error('workspace unavailable')
-  const base=join(dataDir,'workspaces'),target=join(base,project)
-  this.workspaceDirectory(base,create)
-  this.workspaceDirectory(target,create)
-  return target
+  const mapped=this.mappedCheckout(project)
+  if(mapped!==undefined)return checkoutRoot(mapped,false)
+  return this.managedWorkspace(project,create)
  }
 
  private sessionKey(binding:CoordinatorBinding|undefined,rootKey:string,host:string,receiverId:string):string|undefined{
