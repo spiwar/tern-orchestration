@@ -64,7 +64,7 @@ export function transferArgs(args:Record<string,unknown>):TransferOptions{
   strategy=args.strategy as Strategy
  }
  let revision:string|undefined
- if(args.revision!==undefined){
+ if(args.revision!==undefined&&!(args.revision===''&&(strategy??'file')==='file')){
   revision=stringArg(args.revision,'revision')
   if(/[\x00-\x1f\x7f]/.test(revision))throw new Error('invalid revision')
  }

@@ -611,7 +611,7 @@ test('transfers a file to and from the remote root',async()=>{
  const content=Buffer.from('remote transfer payload\n'.repeat(10))
  const localSource=join(p.rootA,'source.txt')
  writeFileSync(localSource,content)
- const upload=await p.tool('remote_transfer',{source:{host:'local',path:localSource},destination:{host:'b',path:join(p.rootB,'uploaded.txt')}})
+ const upload=await p.tool('remote_transfer',{source:{host:'local',path:localSource},destination:{host:'b',path:join(p.rootB,'uploaded.txt')},strategy:'file',revision:'',untracked:[]})
  expect(upload.status).toBe(200)
  expect(upload.body).toMatchObject({host:'b',bytes:content.length,sha256:createHash('sha256').update(content).digest('hex'),path:join(p.rootB,'uploaded.txt'),strategy:'file'})
  expect(readFileSync(join(p.rootB,'uploaded.txt'))).toEqual(content)

@@ -319,6 +319,16 @@ test('transfers revision and snapshot trees and protects existing destinations',
  expect(readFileSync(join(revisionDest,'a.txt'),'utf8')).toBe('one\n')
 })
 
+test('only file transfers treat an empty revision as omitted',()=>{
+ const {localRoot,remoteRoot}=setup()
+ const args={source:{host:'local',path:join(localRoot,'a')},destination:{host:'box',path:join(remoteRoot,'a')}}
+ expect(transferArgs({...args,revision:''}).clean).toEqual(args)
+ for(const strategy of ['existing','revision','snapshot']){
+  expect(()=>transferArgs({...args,strategy,revision:''})).toThrow('invalid revision')
+ }
+ expect(()=>transferArgs({...args,strategy:'file',revision:42})).toThrow('invalid revision')
+})
+
 test('validates shared transfer arguments without arbitrary limits or local OS assumptions for remote paths',()=>{
  const{localRoot}=setup()
  const source=join(localRoot,'source.bin')
