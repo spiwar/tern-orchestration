@@ -88,6 +88,33 @@ async function run(checks:string,setup=''){
  }finally{state.destroy()}
 }
 
+test('new launches and reopens honor saved preferences without overriding the environment or forwarding private keys',()=>run(String.raw`
+local env = wrapped(bun, launch("tern","acp","agy"), environment(), real,"acp","agy")
+assert(env.TERN_ORCH_AUTOGRAPH == "0" and env.TERN_ORCH_EMBEDS == "0")
+assert(env.TERN_ORCH_VISUALS ~= "0" and env.TERN_ORCH_AUTO_APPROVE_MCP == "0")
+assert(env.TERN_ORCH_STEERING_BRIDGE == "0" and env.TERN_ORCH_REMEMBER_MODE == "0")
+assert(env.UNRELATED_SECRET == nil and env.TERN_ORCH_DISPATCH_TOKEN == nil)
+local excluded = events.spawn({program = "tern", args = {"acp","codex"}, env = {}})
+assert(excluded.program == "tern" and excluded.env.TERN_ORCH_TSP_WRAPPED == nil)
+assert(events.reopen({command = "tern acp codex", shell = "bash", agent = "acp", session = "codex:old", how = "resume"}) == nil)
+local explicit = environment()
+explicit.TERN_ORCH_AUTOGRAPH = "1"
+local nextEnv = wrapped(bun, launch("tern","acp","agy"), explicit, real,"acp","agy")
+assert(nextEnv.TERN_ORCH_AUTOGRAPH == "1")
+`,`
+local saved = {
+ TERN_ORCH_AUTOGRAPH = "0", TERN_ORCH_EMBEDS = "0", TERN_ORCH_VISUALS = "0",
+ TERN_ORCH_AUTO_APPROVE_MCP = "0", TERN_ORCH_STEERING_BRIDGE = "0", TERN_ORCH_REMEMBER_MODE = "0",
+ TERN_ORCH_NO_WRAP_AGENTS = "codex", UNRELATED_SECRET = "excluded", TERN_ORCH_DISPATCH_TOKEN = "excluded"
+}
+inherited.TERN_ORCH_VISUALS = "1"
+tern.kv = { get = function(key) if key == "preferences" then return saved end end }
+local function require(path)
+ assert(path == "./preferences")
+ ${readFileSync(new URL('../plugin/preferences.luau',import.meta.url),'utf8')}
+end
+`))
+
 test('spawn goes straight to tsp-wrap and preserves effort, prompt values and argv boundaries',()=>run(String.raw`
 wrapped(bun, launch("tern", "acp", "agy"), environment(), real, "acp", "agy")
 for _, flag in ipairs({"--effort", "--orch-effort"}) do

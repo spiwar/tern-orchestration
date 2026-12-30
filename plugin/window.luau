@@ -19,8 +19,9 @@ local function valid_window_key(key)
 	return type(key) == "string" and (key == "" or string.find(key, "%S")) and not string.find(key, "^@coordinator:")
 end
 local focus_epoch = 0
+local prefs = tern.kv and require("./preferences") or {get = function(key) return tern.getenv(key) end}
 local function find_bun()
-	local configured = tern.getenv("TERN_ORCH_BUN")
+	local configured = prefs.get("TERN_ORCH_BUN")
 	if configured and configured ~= "" then return configured end
 	if tern.runtime.os == "windows" then
 		local appdata = tern.getenv("APPDATA")
@@ -780,10 +781,8 @@ local function pick_handoff_model(b, input, options, scope, cx, save_defaults)
 		end
 	end)
 end
-tern.command({id = "worker_defaults", title = "Orchestration: Worker Defaults…", icon = "settings",
-	description = "Set or reset the default agent, model and effort for new workers.", run = function(cx)
-	local scope, b = focus_scope(cx), read_broker()
-	if not b or not scope.binding or scope.binding.readOnly then cx:toast("error", "Focus a session you control"); return end
+function overseer.pick_defaults(cx, scope, b)
+	if not focus_unchanged(scope, cx) then return end
 	local function save(input, save_cx)
 		if not focus_unchanged(scope, save_cx) then return end
 		broker_request(b, "/api/worker-defaults", input, function(result, next_cx)
@@ -814,7 +813,7 @@ tern.command({id = "worker_defaults", title = "Orchestration: Worker Defaults…
 			end, handoff_headers(scope))
 		end)
 	end)
-end})
+end
 tern.command({id = "handoff_session", title = "Orchestration: Handoff Session to Agent…", icon = "forward",
 	description = "Continue the focused chat with another agent or recover previous worker history.", run = function(cx)
 	local scope = focus_scope(cx)
@@ -846,7 +845,7 @@ tern.command({id = "handoff_session", title = "Orchestration: Handoff Session to
 	end)
 end})
 local function wraps_omp()
-	local excluded = tern.getenv("TERN_ORCH_NO_WRAP_AGENTS") or ""
+	local excluded = prefs.get("TERN_ORCH_NO_WRAP_AGENTS") or ""
 	for item in string.gmatch(excluded, "[^,%s;]+") do
 		if string.lower(item) == "omp" then return false end
 	end
@@ -1894,6 +1893,15 @@ tern.on("widget_action", function(ev, cx)
 	return true
 end)
 tern.route.link(function(link, cx)
+	if link.url == "tern-tern-orchestration:workers/ready" then
+		if stream_ready and overseer.local_panel(cx, link.pane) then refresh_panels(cx) end
+		return {handled = true}
+	end
+	local setting = string.match(link.url, "^tern%-tern%-orchestration:settings/([%w_]+)$")
+	if setting then
+		overseer.settings(setting, link.pane, cx)
+		return {handled = true}
+	end
 	local context, row, act = string.match(link.url, "^tern%-tern%-orchestration:workers/(%x+)/([%w:_%-]+)/(%w+)$")
 	if not context then return overseer.route(link, cx) end
 	if link.pane and link.pane == cx.session:focused() and table.find(local_panels(cx), link.pane) then
@@ -3423,12 +3431,96 @@ function overseer.focus_unchanged(token, cx)
 	if not ok or key ~= window_key then return false end
 	if token.epoch ~= focus_epoch then return false end
 	local ok2, pane = pcall(function() return cx.session:focused() end)
-	return ok2 and pane_key(pane) == token.pane
+	return ok2 and pane_key(pane) == token.pane and (not token.source or token.source(cx))
 end
 function overseer.current_window(cx)
 	if stopped or not cx then return false end
 	local ok, key = pcall(function() return cx:window_key() end)
 	return ok and key == window_key and window_key ~= nil
+end
+function overseer.local_panel(cx, pane)
+	if not pane or not overseer.current_window(cx) or pane ~= cx.session:focused()
+		or cx.hosts:current().kind ~= "local" or not table.find(local_host_panes(cx), pane) then return false end
+	local info = cx.session:pane(pane)
+	return pane_alive(info) and info.block == panel_kind
+end
+function overseer.worker_defaults(cx)
+	local scope, b = worker_scope(cx), read_broker()
+	if not b or not text_value(b.hostToken) or not stream_ready then
+		cx:toast("error", "Orchestration broker is unavailable")
+		return
+	end
+	local function controlled(current, pane, binding)
+		local id = tonumber(pane)
+		return id and binding and not binding.readOnly and binding.windowKey == window_key
+			and pane_alive(current.session:pane(id)) and table.find(local_host_panes(current), id)
+	end
+	function scope.source(current)
+		return overseer.current_window(current) and current.hosts:current().kind == "local"
+			and (not scope.panel or overseer.local_panel(current, tonumber(scope.panel)))
+			and controlled(current, scope.pane, scope.binding)
+	end
+	if not scope.panel then
+		if not scope.binding or scope.binding.readOnly then cx:toast("error", "Focus a session you control"); return end
+		overseer.pick_defaults(cx, scope, b)
+		return
+	end
+	if not overseer.local_panel(cx, tonumber(scope.panel)) then return end
+	local items = {}
+	for _, id in ipairs(local_host_panes(cx)) do
+		local pane = pane_key(id)
+		local binding = local_binding(pane)
+		if not binding or binding.readOnly then continue end
+		local info = cx.session:pane(id)
+		if not pane_alive(info) then continue end
+		local group = widget.groups[binding.id]
+		local name = (group and group.row.label) or project(binding.cwd or info.cwd) or binding.provider or "Coordinator"
+		table.insert(items, {label = concise(name, 44) .. " · Pane " .. pane, pane = pane, binding = binding,
+			current = scope.pane == pane, icon = resolve_provider_icon(nil, binding.provider)})
+	end
+	if #items == 0 then cx:toast("info", "Open a session you control to set worker defaults"); return end
+	if #items == 1 and items[1].current then overseer.pick_defaults(cx, scope, b); return end
+	cx:pick({placeholder = "Set worker defaults for which session?", items = items}):next(function(choice, _, next_cx)
+		if not choice or not next_cx or not table.find(items, choice) then return end
+		scope.pane, scope.binding = choice.pane, choice.binding
+		overseer.pick_defaults(next_cx, scope, b)
+	end)
+end
+tern.command({id = "worker_defaults", title = "Orchestration: Worker Defaults…", icon = "settings",
+	description = "Set or reset the default agent, model and effort for new workers in a session you control.", run = overseer.worker_defaults})
+function overseer.settings(key, pane, cx)
+	if not overseer.local_panel(cx, pane) then return end
+	if key == "defaults" then overseer.worker_defaults(cx); return end
+	local token = overseer.focus_token(cx)
+	function token.source(current) return overseer.local_panel(current, pane) end
+	if key == "remote" then overseer.remote_jobs(cx, token); return end
+	local names = {
+		TERN_ORCH_BUN = "Bun", TERN_ORCH_PYTHON = "Python", TERN_OMP_BIN = "OMP",
+		TERN_CODEX_ACP = "Codex ACP", TERN_CLAUDE_ACP = "Claude ACP", TERN_COPILOT_BIN = "Copilot",
+		TERN_AGY_BIN = "Antigravity", CODEX_PATH = "Codex",
+	}
+	local executable = names[key]
+	local hint = executable and ("Absolute path to " .. executable)
+		or key == "TERN_ORCH_DEFAULT_MODE" and "Provider mode ID"
+		or key == "TERN_ORCH_NO_WRAP_AGENTS" and "Agent IDs separated by commas"
+	if not hint or not tern.kv or prefs.locked(key) then return end
+	cx:prompt({placeholder = hint .. " (blank to reset)", action = executable and "review" or "save"}):next(function(text, _, next_cx)
+		if text == nil or not overseer.focus_unchanged(token, next_cx) then return end
+		local value = text_value(string.match(text, "^%s*(.-)%s*$"))
+		local function save(save_cx)
+			if not overseer.focus_unchanged(token, save_cx) or prefs.locked(key) then return end
+			local ok, err = prefs.set(key, value)
+			if not ok then save_cx:toast("error", "Cannot update Workers setting", err); return end
+			save_cx:toast("success", value and "Workers setting saved" or "Workers setting reset")
+			refresh_panels(save_cx)
+		end
+		if executable then
+			confirm(next_cx, (value and "Change " or "Reset ") .. executable .. " executable?",
+				value and "Use executable" or "Reset path", value or "Use automatic discovery", save)
+		else
+			save(next_cx)
+		end
+	end)
 end
 function overseer.route(link, cx)
 	local path = string.match(link.url, "^tern%-tern%-orchestration:(overseer.*)$")
@@ -3585,13 +3677,13 @@ function overseer.remote_request(x, cx)
 	if action == "list" then overseer.remote_list(b, x, cx)
 	else overseer.remote_send(b, x, binding, pane, cx) end
 end
-function overseer.remote_jobs(cx)
+function overseer.remote_jobs(cx, token)
 	local b = read_broker()
 	if not b or not text_value(b.hostToken) then
 		cx:toast("error", "Orchestration broker is unavailable")
 		return
 	end
-	local token = overseer.focus_token(cx)
+	token = token or overseer.focus_token(cx)
 	local warning = "Trusts all Tern clients authorized for this machine user. Remote commands are NOT sandboxed."
 	local warning_clients = "Trusts all Tern clients authorized for this machine user"
 	local warning_sandbox = "Remote commands are NOT sandboxed"
@@ -4250,56 +4342,6 @@ tern.on("pane_closed", function(ev, cx)
 	if update_pane_icon(cx, pane, nil) then render_pane_icons() end
 	post_event("pane_closed", ev)
 end)
-local worker_panel_css = {[[
-.sf-main[data-surface="plugin.tern-orchestration.workers"] {
-	align-items: center !important;
-	gap: 20px !important;
-	padding: 32px 32px 28px !important;
-}
-.sf-main[data-surface="plugin.tern-orchestration.workers"] > * {
-	align-self: center;
-	width: 100%;
-	max-width: var(--rd-measure, 880px);
-}
-.sf-main[data-surface="plugin.tern-orchestration.workers"] [data-role="orch.panel.item"] {
-	padding: 12px 14px;
-	border-radius: 10px;
-	background: var(--bg-3);
-	box-shadow: inset 0 0 0 1px var(--l1);
-}
-.sf-main[data-surface="plugin.tern-orchestration.workers"] [data-role="orch.panel.group"] {
-	padding-top: 4px;
-}
-.sf-main[data-surface="plugin.tern-orchestration.workers"] .sf-agent[data-role^="orch.panel.model."] .sf-agent-stats .model {
-	display: inline-flex;
-	align-items: center;
-	gap: 5px;
-}
-.sf-main[data-surface="plugin.tern-orchestration.workers"] .sf-agent[data-role^="orch.panel.model."] .sf-agent-stats .model::before {
-	content: "";
-	flex: none;
-	width: 13px;
-	height: 13px;
-}
-.sf-dock[data-surface="plugin.tern-orchestration.workers"] {
-	align-items: center !important;
-	padding: 10px 32px 14px !important;
-	border-top: 1px solid var(--l1);
-}
-.sf-dock[data-surface="plugin.tern-orchestration.workers"] > * {
-	align-self: center;
-	width: 100%;
-	max-width: var(--rd-measure, 880px);
-}
-]]}
-for icon_name, spec in pairs(card_icons) do
-	local role = "orch.panel.model." .. string.gsub(icon_name, "[^%w%-]", "-")
-	table.insert(worker_panel_css, string.format(
-		'.sf-main[data-surface="plugin.tern-orchestration.workers"] .sf-agent[data-role="%s"] .sf-agent-stats .model::before { %s }',
-		role, icon_paint_css(spec)
-	))
-end
-tern.css("worker-panel", table.concat(worker_panel_css, "\n"))
 tern.css("orch-widgets", [[
 .sf-card[data-role="orch.widget"] .sf-chart:not([data-kind="spark"]) {
 	--ph: 220px;

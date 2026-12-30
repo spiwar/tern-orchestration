@@ -1,12 +1,17 @@
 local unloaded = false
 local broker_timer = nil
+local prefs = tern.kv and require("./preferences")
+local function preference(key)
+	if prefs then return prefs.get(key) end
+	return tern.getenv(key)
+end
 local windows = tern.runtime.os == "windows"
 local root = tern.fs.exists(tern.plugin.dir .. "/src/cli.ts") and tern.plugin.dir or (tern.plugin.dir .. "/..")
 local cli = windows and (string.gsub(root, "/", "\\") .. "\\src\\cli.ts") or (root .. "/src/cli.ts")
 local shims = windows and (string.gsub(root, "/", "\\") .. "\\shims") or (root .. "/shims")
 local function broker_path() return tern.plugin.data .. "/broker.json" end
-local function find_bun()
-	local configured = tern.getenv("TERN_ORCH_BUN")
+local function find_bun(configured)
+	configured = configured or tern.getenv("TERN_ORCH_BUN")
 	if configured and configured ~= "" then return configured end
 	if windows then
 		local appdata = tern.getenv("APPDATA")
@@ -17,8 +22,8 @@ local function find_bun()
 	end
 	return "bun"
 end
-local function find_python()
-	local configured = tern.getenv("TERN_ORCH_PYTHON")
+local function find_python(env)
+	local configured = env.TERN_ORCH_PYTHON or tern.getenv("TERN_ORCH_PYTHON")
 	if configured and configured ~= "" then return configured end
 	if windows then
 		local localappdata = tern.getenv("LOCALAPPDATA")
@@ -35,7 +40,9 @@ local function ensure_broker()
 	local function again(delay)
 		if not unloaded then broker_timer = tern.timer(delay, ensure_broker) end
 	end
-	local ok, err = pcall(tern.process.run, {find_bun(), "run", cli, "ensure-broker", "--data-dir", tern.plugin.data}, {timeout_ms = 15000}, function(result)
+	local opts = {timeout_ms = 15000, env = prefs and prefs.executableEnv()}
+	local bun = find_bun(opts.env and opts.env.TERN_ORCH_BUN)
+	local ok, err = pcall(tern.process.run, {bun, "run", cli, "ensure-broker", "--data-dir", tern.plugin.data}, opts, function(result)
 		if result.status ~= 0 then tern.log.warn("broker", result.stderr or "ensure-broker failed") end
 		again(result.status == 0 and 60000 or 5000)
 	end)
@@ -277,10 +284,9 @@ local function sync_references(dir)
 		end
 	end
 end
-local function sync_skill(name, source)
+local function sync_skill(name, source, disabled)
 	local home = tern.getenv(windows and "USERPROFILE" or "HOME")
 	if not home or home == "" then return end
-	local disabled = name == "tern-visuals" and tern.getenv("TERN_ORCH_VISUALS") == "0"
 	local text = not disabled and tern.fs.read(root .. source, 1048576)
 	local function sync(base)
 		local dir = base .. "/skills/" .. name
@@ -304,9 +310,15 @@ local function sync_skill(name, source)
 end
 local skill_synced, skill_sync_error = pcall(sync_skill, "tern-orchestration", "/skill/SKILL.md")
 if not skill_synced then tern.log.warn("skill", tostring(skill_sync_error)) end
-local visuals_synced, visuals_error = pcall(sync_skill, "tern-visuals", "/skill/visuals/SKILL.md")
-if not visuals_synced then tern.log.warn("visuals skill", tostring(visuals_error)) end
-tern.process.run({find_bun(), "run", cli, "sync-shell-hook"}, function() end)
+local visuals_disabled
+local function sync_visuals()
+	local disabled = preference("TERN_ORCH_VISUALS") == "0"
+	if disabled == visuals_disabled then return end
+	local ok, err = pcall(sync_skill, "tern-visuals", "/skill/visuals/SKILL.md", disabled)
+	if ok then visuals_disabled = disabled else tern.log.warn("visuals skill", tostring(err)) end
+end
+sync_visuals()
+tern.process.run({find_bun(preference("TERN_ORCH_BUN")), "run", cli, "sync-shell-hook"}, function() end)
 local function prepend_shims(path, emoji_dir)
 	local separator = windows and ";" or ":"
 	local entries = {shims}
@@ -548,11 +560,12 @@ local function mark_wrapped(env, emoji, acp)
 end
 tern.on("spawn", function(spec)
 	local env = spec.env or {}
+	if prefs then prefs.apply(env) end
 	spec.env = env
 	env.TERN_ORCH_BROKER = broker_path()
-	env.TERN_ORCH_BUN = find_bun()
+	env.TERN_ORCH_BUN = find_bun(env.TERN_ORCH_BUN)
 	env.TERN_ORCH_CLI = cli
-	env.TERN_ORCH_PYTHON = find_python()
+	env.TERN_ORCH_PYTHON = find_python(env)
 	env.TERN_ORCH_REAL_TERN = configured_tern(env)
 	env.TERN_PATH_PREPEND = prepend_shims(env.TERN_PATH_PREPEND or tern.getenv("TERN_PATH_PREPEND"), emoji_shims(env))
 	if bypass(env) then return spec end
@@ -618,7 +631,8 @@ tern.on("reopen", function(ev)
 	if not emoji_launcher(env) then
 		env.TERN_EMOJI_BUN, env.TERN_EMOJI_LAUNCHER = known_emoji.TERN_EMOJI_BUN, known_emoji.TERN_EMOJI_LAUNCHER
 	end
-	local bun = find_bun()
+	if prefs then prefs.apply(env) end
+	local bun = find_bun(env.TERN_ORCH_BUN)
 	local wrapped, first, omp = wrapped_command(program, args, bun, env)
 	local emoji
 	if wrapped then
@@ -639,7 +653,7 @@ tern.on("reopen", function(ev)
 		agent = acp_agent(args, ev.agent == "acp" and ev.session or nil, emoji)
 		effort = extract_effort(args)
 	else return nil end
-	if not wraps_agent(agent, tern.getenv("TERN_ORCH_NO_WRAP_AGENTS") or "") then return nil end
+	if not wraps_agent(agent, env.TERN_ORCH_NO_WRAP_AGENTS or tern.getenv("TERN_ORCH_NO_WRAP_AGENTS") or "") then return nil end
 
 	local parts = {bun, "run", cli, "tsp-wrap"}
 	if effort and effort ~= "" then
@@ -655,16 +669,17 @@ local ui = tern.ui
 local worker_tabs = {
 	{id = "all", label = "Live"},
 	{id = "history", label = "Recent"},
-	{id = "overseer", label = "Overseer", icon = "eye"},
+	{id = "overseer", label = "Overseer"},
+	{id = "settings", label = "Settings"},
 }
 local worker_states = {
-	Running = {status = "running", tone = "pending"},
-	Queued = {status = "pending", tone = "muted"},
-	Waiting = {status = "pending", tone = "warning"},
-	Interrupted = {status = "aborted", tone = "warning"},
-	Done = {status = "done", tone = "success"},
-	Failed = {status = "failed", tone = "error"},
-	Stopped = {status = "aborted", tone = "muted"},
+	Running = {tone = "pending", live = true},
+	Queued = {tone = "muted", live = true},
+	Waiting = {tone = "warning", live = true, label = "Needs input"},
+	Interrupted = {tone = "warning"},
+	Done = {tone = "success", label = "Finished"},
+	Failed = {tone = "error"},
+	Stopped = {tone = "muted"},
 }
 local function worker_buttons(state, entry)
 	local buttons = {}
@@ -672,41 +687,42 @@ local function worker_buttons(state, entry)
 		local route = state.data.context .. "/" .. entry.id .. "/" .. action.id
 		state.routes[route] = true
 		table.insert(buttons, ui.button(action.label, {
-			key = action.id, size = "sm", actions = {click = "worker=" .. route},
+			key = action.id, size = "sm", variant = action.id == "review" and "primary" or "quiet",
+			actions = {click = "worker=" .. route},
 		}))
 	end
 	if #buttons == 0 then return nil end
-	return ui.node("buttons", {label = entry.name or entry.label}, buttons)
+	return ui.node("row", {key = "actions", gap = "xs", wrap = true}, buttons)
 end
-local function worker_view(state, worker)
+local function worker_duration(ms)
+	local seconds = math.floor(ms / 1000)
+	if seconds < 60 then return seconds .. "s" end
+	if seconds < 3600 then return string.format("%dm %02ds", math.floor(seconds / 60), seconds % 60) end
+	return string.format("%dh %02dm", math.floor(seconds / 3600), math.floor(seconds / 60) % 60)
+end
+local function worker_view(state, worker, recent)
 	local status = worker_states[worker.status]
-	local stats = {tools = worker.tools}
-	if status.status == "running" or status.status == "pending" then
-		stats.age = worker.elapsed + math.floor(tern.now() - state.received)
-	else
-		stats.took = worker.elapsed
-	end
-	local harness = {ui.node("avatar", {icon = worker.icon, text = worker.agent, size = "sm"}), ui.text(ui.span(worker.agent, "strong"))}
-	local meta = {}
-	if worker.effort then table.insert(meta, ui.span(worker.effort, "muted")) end
-	if worker.project then
-		if #meta > 0 then table.insert(meta, ui.span(" · ", "muted")) end
-		table.insert(meta, ui.span(worker.project, "muted"))
-	end
-	if #meta > 0 then
-		table.insert(harness, ui.text(ui.span("·", "muted")))
-		table.insert(harness, ui.text(meta))
-	end
-	local model_label = worker.modelLabel or worker.model
-	local agent = ui.node("agent", {
-		role = worker.modelIcon and model_label and ("orch.panel.model." .. string.gsub(worker.modelIcon, "[^%w%-]", "-")) or nil,
-		name = worker.name, status = status.status, badges = {{text = worker.status, tone = status.tone}},
-		model = model_label, stats = stats, task = worker.detail,
-	})
-	return ui.node("col", {key = worker.id, role = "orch.panel.item", gap = "sm"}, {
-		agent,
-		ui.node("row", {gap = "sm", justify = "between", align = "center", wrap = true}, {
-			ui.node("row", {gap = "sm", align = "center", wrap = true}, harness),
+	local elapsed = worker.elapsed + (status.live and tern.now() - state.received or 0)
+	local model = worker.modelLabel or worker.model or worker.agent
+	local meta = recent and worker.project or model
+	if not recent and worker.effort then meta ..= " · " .. worker.effort end
+	local details = {worker.agent}
+	if model ~= worker.agent then table.insert(details, model) end
+	if worker.project then table.insert(details, worker.project) end
+	if worker.effort then table.insert(details, worker.effort) end
+	if worker.tools then table.insert(details, worker.tools .. (worker.tools == 1 and " tool" or " tools")) end
+	return ui.node("col", {key = worker.id, role = "orch.panel.item", gap = "xs"}, {
+		ui.node("row", {key = "identity", gap = "sm", align = "center"}, {
+			ui.node("avatar", {icon = worker.icon or worker.modelIcon, text = worker.agent, title = worker.agent, size = "sm"}),
+			ui.node("text", {spans = {ui.span(worker.name, "strong")}, grow = 1, lines = 1}),
+			ui.node("text", {key = "status", basis = "content", spans = {ui.span(status.label or worker.status, status.tone)}}),
+		}),
+		ui.node("text", {key = "task", text = worker.detail or "", lines = 2}),
+		ui.node("row", {key = "foot", gap = "sm", align = "center", justify = "between", wrap = true}, {
+			ui.node("row", {gap = "xs", align = "center", grow = 1, title = table.concat(details, " · ")}, {
+				ui.node("text", {spans = {ui.span(meta, "muted")}, lines = 1}),
+				ui.node("text", {key = "elapsed", basis = "content", spans = {ui.span("· " .. worker_duration(elapsed), "muted")}}),
+			}),
 			worker_buttons(state, worker),
 		}),
 	})
@@ -1013,7 +1029,7 @@ local function normalize_snapshot(raw)
 	return {
 		coordinatorId = id,
 		generation = tonumber(raw.generation) or 0,
-		pane = overseer_text(raw.pane) or "",
+		pane = not string.match(tostring(raw.pane), "^@coordinator:") and overseer_text(raw.pane) or "",
 		provider = overseer_providers[raw.provider] or "Coordinator",
 		workers = workers,
 		state = overseer_text(raw.state) or "off",
@@ -1570,23 +1586,26 @@ local function overseer_session_view(state, session)
 	local overseer = ensure_overseer(state)
 	local coord = session.coordinatorId
 	local state_label, state_tone, paused = overseer_state_badge(session)
-	local model_label = "—"
-	if session.config then
-		local config = session.config
-		model_label = config.backend == "local" and "Local rules" or config.model
-		if config.backend == "acp" and config.agent then
-			model_label = (option_label(overseer_reviewers, config.agent) or "Reviewer") .. " / " .. model_label .. (config.effort and (" · " .. config.effort) or "")
-		end
+	local children = {
+		ui.node("row", {key = "status", justify = "between", gap = "sm", align = "center", wrap = true}, {
+			ui.text({ui.span(session.provider, "strong"), ui.span(session.pane ~= "" and (" · pane " .. session.pane) or " · Detached", "muted")}),
+			ui.text(ui.span(state_label, state_tone)),
+		}),
+	}
+	local config = session.config
+	if config then
+		local model = config.backend == "local" and "Local rules" or config.model
+		local reviewer = config.backend == "acp" and option_label(overseer_reviewers, config.agent)
+		local label = {ui.span(model, "strong")}
+		if reviewer then table.insert(label, ui.span(" via " .. reviewer, "muted")) end
+		if config.effort then table.insert(label, ui.span(" · " .. config.effort, "muted")) end
+		table.insert(children, ui.node("text", {key = "model", spans = label}))
+		table.insert(children, ui.node("text", {key = "config", spans = {ui.span("Config " .. config_summary(session), "muted")}}))
 	end
-	local children = {}
-	table.insert(children, ui.node("row", {key = "status", gap = "sm", align = "center", wrap = true}, {
-		ui.badge(state_label, state_tone),
-		ui.text({ui.span("Coverage ", "muted"), ui.span(session.coverage ~= "" and session.coverage or "unknown", "strong")}),
-		ui.text({ui.span("Model ", "muted"), ui.span(model_label, "strong")}),
-		ui.text({ui.span(tostring(#session.workers) .. (#session.workers == 1 and " worker" or " workers"), "muted")}),
-	}))
-	table.insert(children, ui.node("text", {key = "usage", spans = {ui.span("Usage ", "muted"), ui.span(format_usage(session.usage), "num")}}))
-	table.insert(children, ui.node("text", {key = "config", spans = {ui.span("Config ", "muted"), ui.span(config_summary(session), "muted")}}))
+	table.insert(children, ui.node("text", {key = "coverage", spans = {ui.span("Coverage " .. (session.coverage ~= "" and session.coverage or "unknown"), "muted")}}))
+	if config or session.usage.calls > 0 or session.usage.tokens or session.usage.tokensUnknown or session.usage.latencyMs > 0 then
+		table.insert(children, ui.node("text", {key = "usage", spans = {ui.span(format_usage(session.usage), "muted")}}))
+	end
 	table.insert(children, ui.node("text", {key = "workers", spans = {ui.span(workers_summary(session), "muted")}}))
 	if session.error then
 		table.insert(children, ui.node("text", {key = "session-error", spans = {ui.span("Error ", "muted"), ui.span(session.error, "warning")}}))
@@ -1597,51 +1616,35 @@ local function overseer_session_view(state, session)
 		table.insert(buttons, ui.button("Configure", {key = "overseer-configure", size = "sm", icon = "gear", actions = {click = "overseer-config=" .. coord}}))
 	else
 		if session.generation > 0 and session.pane ~= "" then
-			table.insert(buttons, ui.button("Open chat", {key = "overseer-chat", size = "sm", actions = {click = "overseer-chat=" .. pair_value(coord, session.generation)}}))
+			table.insert(buttons, ui.button("Open chat", {key = "overseer-chat", size = "sm", variant = paused and "quiet" or "primary", actions = {click = "overseer-chat=" .. pair_value(coord, session.generation)}}))
 		end
 		if paused then
 			table.insert(buttons, ui.button("Resume", {key = "overseer-resume", size = "sm", variant = "primary", icon = "play", actions = {click = "overseer-resume=" .. coord}}))
 		else
-			table.insert(buttons, ui.button("Pause", {key = "overseer-pause", size = "sm", icon = "pause", actions = {click = "overseer-pause=" .. coord}}))
-			table.insert(buttons, ui.button("Review", {key = "overseer-review", size = "sm", icon = "eye", actions = {click = "overseer-review=" .. coord}}))
+			table.insert(buttons, ui.button("Pause", {key = "overseer-pause", size = "sm", variant = "quiet", actions = {click = "overseer-pause=" .. coord}}))
+			table.insert(buttons, ui.button("Review", {key = "overseer-review", size = "sm", variant = "quiet", actions = {click = "overseer-review=" .. coord}}))
 		end
-		table.insert(buttons, ui.button("Configure", {key = "overseer-configure", size = "sm", icon = "gear", actions = {click = "overseer-config=" .. coord}}))
-		table.insert(buttons, ui.button("Disable", {key = "overseer-disable", size = "sm", icon = "x", actions = {click = "overseer-disable=" .. coord}}))
+		table.insert(buttons, ui.button("Configure", {key = "overseer-configure", size = "sm", variant = "quiet", actions = {click = "overseer-config=" .. coord}}))
+		table.insert(buttons, ui.button("Disable", {key = "overseer-disable", size = "sm", variant = "quiet", actions = {click = "overseer-disable=" .. coord}}))
 	end
-	table.insert(children, ui.node("row", {key = "actions", gap = "sm", align = "center", wrap = true}, buttons))
+	table.insert(children, ui.node("row", {key = "actions", gap = "xs", align = "center", wrap = true}, buttons))
 	if overseer.config and overseer.config.coordinatorId == coord then
 		table.insert(children, overseer_config_form(overseer.config, session))
 	end
-	if #session.history == 0 then
-		table.insert(children, ui.node("text", {key = "no-decisions", spans = {ui.span("No decisions yet", "muted")}}))
-	else
+	if #session.history > 0 then
 		local rows = {}
 		for _, decision in ipairs(session.history) do
 			table.insert(rows, overseer_decision_view(state, session, decision))
 		end
 		table.insert(children, ui.node("col", {key = "decisions", gap = "sm"}, rows))
 	end
-	local head = {
-		ui.span(session.provider, "strong"),
-		ui.span(session.pane ~= "" and (" · pane " .. session.pane) or " · Detached", "muted"),
-	}
-	return ui.card(head, children, {key = "overseer-session-" .. coord, icon = "eye"})
+	return ui.node("col", {key = "overseer-session-" .. coord, role = "orch.panel.session", gap = "xs"}, children)
 end
 
-local function overseer_badge(state)
-	local overseer = state.overseer
-	if type(overseer) ~= "table" or type(overseer.sessions) ~= "table" or #overseer.sessions == 0 then return nil end
-	return tostring(#overseer.sessions)
-end
-
-local function append_overseer(main, state, cx)
+local function append_overseer(main, state)
 	local overseer = ensure_overseer(state)
 	if not overseer.loaded and not overseer.loading and not overseer.error then load_overseer(state, false) end
 	local children = {}
-	table.insert(children, ui.node("row", {key = "overseer-head", justify = "between", align = "center", wrap = true, gap = "sm"}, {
-		ui.text({ui.span(overseer.loading and "Refreshing Overseer…" or "Session and fleet supervision", "muted")}),
-		ui.button("Refresh", {key = "overseer-refresh", size = "sm", icon = "refresh", actions = {click = "overseer-refresh"}}),
-	}))
 	if overseer.error then
 		table.insert(children, ui.node("row", {key = "overseer-error", gap = "sm", align = "center", wrap = true}, {
 			ui.text({ui.span("Overseer: " .. overseer.error, "warning")}),
@@ -1660,8 +1663,9 @@ local function append_overseer(main, state, cx)
 		table.insert(children, ui.node("empty", {key = "overseer-empty", icon = "eye", title = "No active sessions", text = "Open a coordinator session or attach workers; Overseer stays off until you configure it.", grow = 1}))
 	else
 		local more = false
-		for _, session in ipairs(sessions) do
+		for index, session in ipairs(sessions) do
 			if session.hasMore then more = true end
+			if index > 1 then table.insert(children, ui.rule()) end
 			table.insert(children, overseer_session_view(state, session))
 		end
 		if more then
@@ -1921,128 +1925,132 @@ local function worker_dock()
 			ui.span("Shift Tab", "key"), ui.span(" Previous view", "muted")}),
 	})
 end
+local function panel_head(state, active, data)
+	local items = {ui.node("text", {spans = {ui.span("Workers", "title")}, lines = 1, shrink = 0})}
+	local summary
+	if active == "settings" then
+		summary = "This machine"
+	elseif active == "overseer" then
+		local overseer = state.overseer
+		local count = overseer.sessions and #overseer.sessions or 0
+		summary = overseer.error and "Offline" or overseer.loading and "Refreshing…" or count .. (count == 1 and " session" or " sessions")
+	elseif data and not data.offline then
+		if data.target then
+			if data.targetIcon then table.insert(items, ui.node("avatar", {icon = data.targetIcon, text = data.target, size = "sm"})) end
+			table.insert(items, ui.node("text", {spans = {ui.span(data.target, "muted")}, title = data.target, grow = 1, basis = 0, min = {w = 0}, lines = 1}))
+		end
+		if active == "history" then
+			summary = #data.recent .. (#data.recent == 1 and " result" or " results")
+		else
+			local count = 0
+			for _, group in ipairs(data.groups) do count += #group.workers end
+			summary = count .. " active"
+		end
+	end
+	if summary then table.insert(items, ui.node("text", {key = "summary", shrink = 0, spans = {ui.span(summary, "muted")}})) end
+	if active == "overseer" then
+		table.insert(items, ui.button("Refresh", {key = "overseer-refresh", size = "sm", variant = "quiet", icon = "refresh", actions = {click = "overseer-refresh"}}))
+	end
+	return ui.node("row", {key = "head", role = "orch.panel.head", gap = "sm", align = "center"}, items)
+end
 local function worker_panel_view(state, cx)
 	state.routes = {}
 	if cx and cx.pane then block_contexts[cx.pane] = cx end
 	local data = state.data
-	local active = worker_tabs[state.tab] and worker_tabs[state.tab].id or "all"
-	local target_node
-	if data and data.target then
-		local target_children = {}
-		if data.targetIcon then
-			table.insert(target_children, ui.node("avatar", {icon = data.targetIcon, text = data.target, size = "sm"}))
+	local active = worker_tabs[state.tab].id
+	local main = {
+		panel_head(state, active, data),
+		ui.node("tabs", {key = "tabs", items = worker_tabs, active = active}),
+	}
+	if active == "settings" then
+		if prefs then
+			table.insert(main, require("./settings-view").view(state, prefs))
+		else
+			table.insert(main, ui.node("empty", {title = "Settings unavailable", text = "This version of Tern does not support saved preferences."}))
 		end
-		table.insert(target_children, ui.text(ui.span(data.target, "muted")))
-		target_node = ui.node("row", {gap = "sm", align = "center"}, target_children)
-	end
-	local main = {ui.node("row", {key = "head", justify = "between", align = "center", wrap = true, gap = "sm"}, {
-		ui.text({ui.span("Workers", "title")}), target_node,
-	})}
-	if not data or data.offline then
-		local tabs = {}
-		for _, tab in ipairs(worker_tabs) do table.insert(tabs, {id = tab.id, label = tab.label}) end
-		table.insert(main, ui.node("tabs", {key = "tabs", items = tabs, active = active}))
-		if active == "overseer" then
-			append_overseer(main, state, cx)
-			return {main = ui.col(main), dock = worker_dock()}
-		end
+	elseif active == "overseer" then
+		append_overseer(main, state)
+	elseif not data or data.offline then
 		table.insert(main, ui.node("empty", {
-			key = "offline",
-			icon = "sparkle",
+			key = "offline", icon = "sparkle", grow = 1,
 			title = data and "Reconnecting to broker…" or "Connecting to broker…",
 			text = "Live worker status will appear once the orchestration broker responds.",
-			grow = 1,
 		}))
-		return {main = ui.col(main)}
-	end
-	table.insert(main, ui.stats({
-		{label = "Running", value = tostring(data.running), tone = data.running > 0 and "pending" or nil},
-		{label = "Done", value = tostring(data.done), sub = "Recent history"},
-	}))
-	local active_count = 0
-	for _, group in ipairs(data.groups) do active_count += #group.workers end
-	local tabs = {
-		{id = "all", label = "Live", badge = active_count > 0 and tostring(active_count) or nil},
-		{id = "history", label = "Recent", badge = #data.recent > 0 and tostring(#data.recent) or nil},
-		{id = "overseer", label = "Overseer", icon = "eye", badge = overseer_badge(state)},
-	}
-	table.insert(main, ui.node("tabs", {key = "tabs", items = tabs, active = active}))
-	if active == "overseer" then
-		append_overseer(main, state, cx)
-		return {main = ui.col(main), dock = worker_dock()}
-	end
-	local entries = {}
-	if active == "history" then
-		for _, worker in ipairs(data.recent) do table.insert(entries, worker_view(state, worker)) end
 	else
-		local group_count = 0
-		for _, group in ipairs(data.groups) do
-			group_count += 1
-			if group_count > 1 then table.insert(entries, ui.rule()) end
-			local label = {ui.span(group.label, "strong")}
-			if group.state ~= "" then table.insert(label, ui.span(" · " .. group.state, "warning")) end
-			local group_lead = {}
-			if group.icon then
-				table.insert(group_lead, ui.node("avatar", {icon = group.icon, text = group.provider or group.label, size = "sm"}))
+		local entries = {}
+		if active == "history" then
+			if #data.recent > 0 then table.insert(entries, ui.text(ui.span("Latest results", "strong"))) end
+			for index, worker in ipairs(data.recent) do
+				if index > 1 then table.insert(entries, ui.rule()) end
+				table.insert(entries, worker_view(state, worker, true))
 			end
-			table.insert(group_lead, ui.text(label))
-			if group.modelLabel then
-				table.insert(group_lead, ui.text(ui.span("·", "muted")))
-				if group.modelIcon then
-					table.insert(group_lead, ui.node("avatar", {icon = group.modelIcon, text = group.modelLabel, size = "sm"}))
+		else
+			for index, group in ipairs(data.groups) do
+				if index > 1 then table.insert(entries, ui.rule()) end
+				local count = #group.workers
+				local label = {ui.span(group.label, "strong")}
+				if group.state ~= "" then table.insert(label, ui.span(" · " .. group.state, "warning")) end
+				local group_row = {}
+				if group.icon then table.insert(group_row, ui.node("avatar", {icon = group.icon, text = group.provider or group.label, size = "sm"})) end
+				table.insert(group_row, ui.node("text", {spans = label, grow = 1, lines = 2, title = group.modelLabel}))
+				table.insert(group_row, ui.text(ui.span(count .. (count == 1 and " worker" or " workers"), "muted")))
+				if #group.actions > 0 then table.insert(group_row, worker_buttons(state, group)) end
+				table.insert(entries, ui.node("row", {key = group.id, role = "orch.panel.group", gap = "sm", align = "center", wrap = true}, group_row))
+				for i, worker in ipairs(group.workers) do
+					if i > 1 then table.insert(entries, ui.rule()) end
+					table.insert(entries, worker_view(state, worker))
 				end
-				table.insert(group_lead, ui.text(ui.span(group.modelLabel, "muted")))
-			end
-			table.insert(entries, ui.node("row", {key = group.id, role = "orch.panel.group", gap = "sm", justify = "between", align = "center", wrap = true}, {
-				ui.node("row", {gap = "sm", align = "center"}, group_lead),
-				worker_buttons(state, group),
-			}))
-			for _, worker in ipairs(group.workers) do
-				table.insert(entries, worker_view(state, worker))
 			end
 		end
-	end
-	if #entries == 0 then
-		local empty = empty_views[active]
-		table.insert(main, ui.node("empty", {key = "empty-" .. active, icon = empty.icon, title = empty.title, text = empty.text, grow = 1}))
-	else
-		table.insert(main, ui.node("col", {key = active, gap = "md"}, entries))
+		if #entries == 0 then
+			local empty = empty_views[active]
+			table.insert(main, ui.node("empty", {key = "empty-" .. active, icon = empty.icon, title = empty.title, text = empty.text, grow = 1}))
+		else
+			table.insert(main, ui.node("col", {key = active, role = "orch.panel.list", gap = "md"}, entries))
+		end
 	end
 	return {main = ui.col(main), dock = worker_dock()}
+end
+local function select_worker_tab(state, index)
+	state.tab = index
+	if overseer_active(state) then
+		ensure_overseer_loaded(state)
+		schedule_overseer_poll(state)
+	end
 end
 tern.block.define("workers", {
 	font = "sans",
 	init = function(cx)
-		return mount_panel({tab = 1, overseer = new_overseer_state()}, cx)
+		local state = mount_panel({tab = 1, overseer = new_overseer_state()}, cx)
+		tern.timer(0, function()
+			if active_blocks[cx.pane] == state and not state.data then cx:open("tern-tern-orchestration:workers/ready") end
+		end)
+		return state
 	end,
 	unmount = unmount_panel,
 	view = worker_panel_view,
 	key = function(state, key)
 		if overseer_active(state) and overseer_key(state, key) then return true end
 		if key.name ~= "tab" or key.ctrl or key.alt or key.meta then return false end
-		state.tab = (state.tab - 1 + (key.shift and -1 or 1)) % #worker_tabs + 1
-		if overseer_active(state) then
-			ensure_overseer_loaded(state)
-			schedule_overseer_poll(state)
-		end
+		select_worker_tab(state, (state.tab - 1 + (key.shift and -1 or 1)) % #worker_tabs + 1)
 		return true
 	end,
 	event = function(state, ev, cx)
-		if ev.ev == "select" and ev.id == "main.tabs" then
+		local settings = worker_tabs[state.tab].id == "settings"
+		local to_overseer = settings and ev.ev == "action" and ev.act == "settings-overseer"
+		if to_overseer or (ev.ev == "select" and ev.id == "main.tabs") then
+			local item = to_overseer and "overseer" or ev.item
 			for index, tab in ipairs(worker_tabs) do
-				if ev.item == tab.id then
-					state.tab = index
-					if tab.id == "overseer" then
-						ensure_overseer_loaded(state)
-						schedule_overseer_poll(state)
-					end
-					break
-				end
+				if item == tab.id then select_worker_tab(state, index); break end
 			end
 		elseif ev.ev == "action" and ev.id == "main" and ev.act == "workers_snapshot" then
 			local ok, data = pcall(tern.json.decode, ev.value)
 			if ok and type(data) == "table" and (data.offline or type(data.groups) == "table") then
 				state.data, state.received = data, tern.now()
+			end
+		elseif settings then
+			if prefs and active_blocks[cx.pane] == state and require("./settings-view").event(state, ev, cx, prefs) then
+				sync_visuals()
 			end
 		elseif ev.ev == "action" and ev.act == "worker" and state.routes[ev.value] then
 			cx:open("tern-tern-orchestration:workers/" .. ev.value)

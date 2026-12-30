@@ -4,7 +4,9 @@ import {LuauState} from 'luau-web'
 import {workerPanelUI} from './helpers/worker-panel-ui'
 
 const plugin = readFileSync(new URL('../plugin/host.luau', import.meta.url), 'utf8')
-const chatView = readFileSync(new URL('../plugin/overseer-view.luau', import.meta.url), 'utf8')
+const modules = ['overseer-view', 'preferences', 'settings-view'].map(name =>
+	`['./${name}'] = function()\n${readFileSync(new URL(`../plugin/${name}.luau`, import.meta.url), 'utf8')}\nend,`
+).join('\n')
 
 const harness = String.raw`
 local events, blocks, requests, timers, panes = {}, {}, {}, {}, {{pane = 7}}
@@ -152,10 +154,12 @@ end
 
 ${workerPanelUI}
 
+local kv = {}
 local tern = {
 	runtime = {os = 'linux'}, plugin = {dir = '/plugins/orch', data = '/data'},
 	on = function(name, fn) events[name] = fn end,
 	getenv = function() return nil end,
+	kv = {get = function(key) return kv[key] end, set = function(key, value) kv[key] = value end},
 	now = function() return 1000 end,
 	log = {warn = noop},
 	timer = function(ms, fn)
@@ -187,9 +191,12 @@ local tern = {
 	block = {define = function(id, def) blocks[id] = def end},
 }
 
-local function require(path)
-	assert(path == './overseer-view')
-	${chatView}
+local require
+local modules = {${modules}}
+local loaded = {}
+function require(path)
+	if not loaded[path] then loaded[path] = assert(modules[path], path)() end
+	return loaded[path]
 end
 
 local function new_cx(pane)
@@ -621,19 +628,33 @@ assert(find_button(view, 'Edit & send', pair('coord-detached', 'd1')))
 assert(not find_button(view, 'Dismiss', pair('coord-detached', 'd2')))
 assert(not find_button(view, 'Edit & send', pair('coord-detached', 'd2')))
 local tabs = by_key(view, 'tabs')
-assert(tabs and tabs.p.items[3].id == 'overseer' and tabs.p.items[3].badge == nil and tabs.p.active == 'overseer')
+assert(tabs and tabs.p.items[3].id == 'overseer' and tabs.p.active == 'overseer')
+assert(tabs.p.items[4].id == 'settings')
 local snapshot = json.encode({running = 1, done = 0, recent = {}, context = 'ctx', groups = {{
 	id = 'g1', label = 'Claude', state = '', actions = {},
-	workers = {{id = 'w1', name = 'Alice', status = 'Running', agent = 'claude', elapsed = 5, tools = 1, actions = {}}},
+	workers = {{id = 'w1', name = 'Alice', status = 'Running', agent = 'claude', elapsed = 5, tools = 1,
+		actions = {{id = 'inspect', label = 'Open'}, {id = 'stop', label = 'Stop'}}}},
 }}})
 blocks.workers.event(state, {ev = 'action', id = 'main', act = 'workers_snapshot', value = snapshot}, cx)
 view = blocks.workers.view(state, cx)
 assert(string.find(view_text(view), 'Claude · pane 12', 1, true))
-assert(by_key(view, 'tabs').p.items[3].badge == '2')
+assert(by_key(view, 'tabs').p.items[3].badge == nil)
+assert(string.find(view_text(view), '2 sessions', 1, true))
+select_tab(state, cx, 'settings')
+view = blocks.workers.view(state, cx)
+assert(by_key(view, 'tabs').p.active == 'settings')
+local manage = assert(by_key(view, 'settings-overseer'))
+blocks.workers.event(state, {ev = 'action', act = manage.p.actions.click}, cx)
+view = blocks.workers.view(state, cx)
+assert(by_key(view, 'tabs').p.active == 'overseer' and find_button(view, 'Resume', 'coord-detached'))
 select_tab(state, cx, 'all')
 view = blocks.workers.view(state, cx)
 assert(string.find(view_text(view), 'Alice'))
 assert(not string.find(view_text(view), 'Claude · pane 12', 1, true))
+press(state, cx, view, 'Open', 'ctx/w1/inspect')
+press(state, cx, view, 'Stop', 'ctx/w1/stop')
+assert(cx.opened[1] == 'tern-tern-orchestration:workers/ctx/w1/inspect')
+assert(cx.opened[2] == 'tern-tern-orchestration:workers/ctx/w1/stop')
 `))
 
 test('pause, resume, review and disable post scoped actions with generation', () => run(String.raw`
@@ -1295,5 +1316,9 @@ assert(state2.tab == 1)
 assert(key(state2, cx2, 'tab', nil) == true and state2.tab == 2)
 assert(key(state2, cx2, 'tab', nil) == true and state2.tab == 3)
 assert(state2.overseer.loaded == true)
+assert(key(state2, cx2, 'tab', nil) == true and state2.tab == 4)
+assert(key(state2, cx2, 'tab', nil) == true and state2.tab == 1)
+assert(key(state2, cx2, 'tab', nil, {shift = true}) == true and state2.tab == 4)
+assert(key(state2, cx2, 'tab', nil, {shift = true}) == true and state2.tab == 3)
 assert(key(state2, cx2, 'tab', nil, {shift = true}) == true and state2.tab == 2)
 `))

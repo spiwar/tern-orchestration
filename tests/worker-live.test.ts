@@ -5,9 +5,13 @@ import {workerPanelUI} from './helpers/worker-panel-ui'
 
 const hostPlugin=readFileSync(new URL('../plugin/host.luau',import.meta.url),'utf8')
 const windowPlugin=readFileSync(new URL('../plugin/window.luau',import.meta.url),'utf8')
+const preferences=readFileSync(new URL('../plugin/preferences.luau',import.meta.url),'utf8')
+const settingsView=readFileSync(new URL('../plugin/settings-view.luau',import.meta.url),'utf8')
 
 const panelHarness=String.raw`
 local events, blocks, panes = {}, {}, {{pane = 7}}
+local saved = {TERN_ORCH_VISUALS = '0', TERN_ORCH_AUTO_APPROVE_MCP = '0', TERN_ORCH_BUN = '/runtime/bun'}
+local bootstrap
 local function noop() end
 ${workerPanelUI}
 local tern = {
@@ -19,7 +23,13 @@ local tern = {
 	timer = function()
 		return {cancel = function(self) self.cancelled = true end}
 	end,
-	process = {run = function() return true end},
+	process = {run = function(args, opts)
+		if args[4] == 'ensure-broker' then bootstrap = {program = args[1], env = opts.env} end
+	end},
+	kv = {
+		get = function() return saved end,
+		set = function(_, value) saved = value end,
+	},
 	pane = {list = function() return panes end},
 	fs = {exists = function() return false end, read = function() return nil end, mkdir = noop, write = noop, remove = noop},
 	json = {decode = function(value) return value end, encode = function(value) return value end},
@@ -29,20 +39,56 @@ local tern = {
 	end,
 	block = {define = function(id, def) blocks[id] = def end},
 }
+local function require(path)
+	if path == './preferences' then
+		${preferences}
+	elseif path == './settings-view' then
+		${settingsView}
+	end
+	error(path)
+end
 `
 
 const panelChecks=String.raw`
-local cx = {pane = 7, render = noop, frame = noop, open = noop, toast = noop}
-local state = blocks.workers.init(cx)
+assert(bootstrap.program == '/runtime/bun' and bootstrap.env.TERN_ORCH_BUN == '/runtime/bun')
+assert(bootstrap.env.TERN_ORCH_VISUALS == nil and bootstrap.env.TERN_ORCH_AUTO_APPROVE_MCP == nil)
+local opened = {}
+local cx = {pane = 7, render = noop, frame = noop, open = function(_, url) table.insert(opened, url) end, toast = noop}
+local panel = blocks.workers
+local state = panel.init(cx)
+local function find(root, key)
+	for _, item in ipairs(view_nodes({main = root})) do
+		if item.p and item.p.key == key then return item end
+	end
+	error('Missing ' .. key)
+end
+local function active()
+	return find(panel.view(state, cx).main, 'tabs').p.active
+end
+assert(panel.key(state, {name = 'tab', shift = true}, cx) and active() == 'settings')
+assert(panel.key(state, {name = 'tab'}, cx) and active() == 'all')
+panel.event(state, {ev = 'action', id = 'main', act = 'workers_snapshot', value = {offline = true}}, cx)
+panel.event(state, {ev = 'select', id = 'main.tabs', item = 'settings'}, cx)
+assert(active() == 'settings')
+assert(not find(panel.view(state, cx).main, 'settings-visuals').p.on)
+local toggle = {ev = 'change', id = 'main.settings.visuals.settings-visuals', value = true}
+panel.event(state, toggle, cx)
+assert(saved.TERN_ORCH_VISUALS == '1')
+panel.event(state, {ev = 'action', act = 'settings-overseer'}, cx)
+assert(active() == 'overseer')
+toggle.value = false
+panel.event(state, toggle, cx)
+assert(saved.TERN_ORCH_VISUALS == '1')
+panel.event(state, {ev = 'select', id = 'main.tabs', item = 'all'}, cx)
 local payload = {
 	context = 'ctx', running = 1, done = 2, recent = {
 		{id = 'w-done', name = 'Done', status = 'Done', agent = 'codex', model = 'gpt-5', modelLabel = 'GPT-5', project = 'work', detail = 'Finished work', elapsed = 5, tools = 1, actions = {}},
 		{id = 'w-stopped', name = 'Stopped', status = 'Stopped', agent = 'codex', model = 'gpt-5', modelLabel = 'GPT-5', project = 'work', detail = 'Stopped work', elapsed = 5, tools = 1, actions = {}},
 	},
 	groups = {{
-		id = 'g1', label = 'Coord', state = '', actions = {},
+		id = 'g1', label = 'Coord', state = '', actions = {{id = 'go', label = 'Go to'}},
 		workers = {
-			{id = 'w-run', name = 'Runner', status = 'Running', agent = 'codex', model = 'gpt-5', modelLabel = 'GPT-5', project = 'work', detail = 'Running work', elapsed = 5, tools = 1, actions = {}},
+			{id = 'w-run', name = 'Runner', status = 'Running', agent = 'codex', model = 'gpt-5', modelLabel = 'GPT-5', project = 'work', detail = 'Running work', elapsed = 126000, tools = 1, actions = {{id = 'inspect', label = 'Open'}, {id = 'stop', label = 'Stop'}}},
 			{id = 'w-queue', name = 'Queued', status = 'Queued', agent = 'codex', model = 'gpt-5', modelLabel = 'GPT-5', project = 'work', detail = 'Queued work', elapsed = 5, tools = 1, actions = {}},
 			{id = 'w-wait', name = 'Waiting', status = 'Waiting', agent = 'codex', model = 'gpt-5', modelLabel = 'GPT-5', project = 'work', detail = 'Waiting for input', elapsed = 5, tools = 1, actions = {}},
 			{id = 'w-fail', name = 'Failed', status = 'Failed', agent = 'codex', model = 'gpt-5', modelLabel = 'GPT-5', project = 'work', detail = 'Failed work', elapsed = 5, tools = 1, actions = {}},
@@ -50,36 +96,41 @@ local payload = {
 	}},
 }
 blocks.workers.event(state, {ev = 'action', id = 'main', act = 'workers_snapshot', value = payload}, cx)
-local view = blocks.workers.view(state, cx)
-local stats
-for _, item in ipairs(view_nodes(view)) do
-	if item.k == 'stats' then stats = item end
+tern.now = function() return 2000 end
+local view = panel.view(state, cx)
+local tabs = find(view.main, 'tabs').p.items
+for index, name in ipairs({'Live', 'Recent', 'Overseer', 'Settings'}) do
+	assert(tabs[index].label == name and not tabs[index].icon and not tabs[index].badge)
 end
-assert(stats, 'missing stats')
-local totals = {}
-for _, item in ipairs(stats.p.items) do totals[item.label] = item end
-assert(totals.Running.value == '1' and totals.Running.tone == 'pending', tostring(totals.Running.tone))
-assert(totals.Done.tone == nil)
-local function agent(name)
-	for _, item in ipairs(view_nodes(view)) do
-		if item.k == 'agent' and item.p.name == name then return item end
-	end
+local function status(id, label, tone)
+	local row = find(view.main, id)
+	local span = find(row, 'status').p.spans[1]
+	assert(span.t == label and span.s == tone, span.t)
+	return row
 end
-local run = assert(agent('Runner'))
-assert(run.p.status == 'running' and run.p.badges[1].tone == 'pending', tostring(run.p.badges[1].tone))
-local queued = assert(agent('Queued'))
-assert(queued.p.status == 'pending' and queued.p.badges[1].tone == 'muted', tostring(queued.p.badges[1].tone))
-local waiting = assert(agent('Waiting'))
-assert(waiting.p.status == 'pending' and waiting.p.badges[1].tone == 'warning', tostring(waiting.p.badges[1].tone))
-assert(run.p.badges[1].tone ~= waiting.p.badges[1].tone)
-local failed = assert(agent('Failed'))
-assert(failed.p.status == 'failed' and failed.p.badges[1].tone == 'error', tostring(failed.p.badges[1].tone))
-blocks.workers.event(state, {ev = 'select', id = 'main.tabs', item = 'history'}, cx)
-view = blocks.workers.view(state, cx)
-local done = assert(agent('Done'))
-assert(done.p.status == 'done' and done.p.badges[1].tone == 'success', tostring(done.p.badges[1].tone))
-local stopped = assert(agent('Stopped'))
-assert(stopped.p.status == 'aborted' and stopped.p.badges[1].tone == 'muted', tostring(stopped.p.badges[1].tone))
+local run = status('w-run', 'Running', 'pending')
+assert(find(run, 'elapsed').p.spans[1].t == utf8.char(0xb7) .. ' 2m 07s')
+assert(find(run, 'task').p.text == 'Running work')
+status('w-queue', 'Queued', 'muted')
+status('w-wait', 'Needs input', 'warning')
+status('w-fail', 'Failed', 'error')
+local function click(root, key)
+	local action = find(root, key).p.actions.click
+	local act, value = string.match(action, '^([^=]+)=(.*)$')
+	panel.event(state, {ev = 'action', act = act, value = value}, cx)
+end
+click(find(view.main, 'g1'), 'go')
+click(run, 'inspect')
+click(run, 'stop')
+assert(opened[1] == 'tern-tern-orchestration:workers/ctx/g1/go')
+assert(opened[2] == 'tern-tern-orchestration:workers/ctx/w-run/inspect')
+assert(opened[3] == 'tern-tern-orchestration:workers/ctx/w-run/stop')
+panel.event(state, {ev = 'select', id = 'main.tabs', item = 'history'}, cx)
+view = panel.view(state, cx)
+click(run, 'stop')
+assert(#opened == 3)
+status('w-done', 'Finished', 'success')
+status('w-stopped', 'Stopped', 'muted')
 `
 
 const widgetHarness=String.raw`
@@ -208,7 +259,7 @@ async function run(parts:string[],name:string){
  }finally{state.destroy()}
 }
 
-test('workers panel renders running status and total in live ink while keeping other state tones',()=>run([
+test('workers panel switches tabs offline and preserves live timing, status tones and scoped actions',()=>run([
  panelHarness,
  'do',
  hostPlugin,

@@ -1,0 +1,33 @@
+.sf-main[data-surface="plugin.tern-orchestration.workers"] {
+	align-items: center;
+	gap: 12px !important;
+	padding: 14px 10px 22px !important;
+}
+.sf-main[data-surface="plugin.tern-orchestration.workers"] > *,
+.sf-dock[data-surface="plugin.tern-orchestration.workers"] > * {
+	align-self: center;
+	width: 100%;
+	max-width: var(--rd-measure, 880px);
+}
+.sf-main[data-surface="plugin.tern-orchestration.workers"] [data-role="orch.panel.head"] > :first-child {
+	margin-right: auto;
+}
+.sf-main[data-surface="plugin.tern-orchestration.workers"] .sf-tabs > .sf-tab {
+	flex: 1 1 0;
+	justify-content: center;
+	min-width: 0;
+	padding: 0 2px;
+}
+.sf-main[data-surface="plugin.tern-orchestration.workers"] [data-role="orch.panel.item"] {
+	gap: 5px;
+	padding: 4px 0;
+}
+.sf-main[data-surface="plugin.tern-orchestration.workers"] [data-role="orch.panel.session"],
+.sf-main[data-surface="plugin.tern-orchestration.workers"] [data-role="orch.panel.overseer.decision"] {
+	gap: 5px;
+	padding: 6px 0;
+}
+.sf-dock[data-surface="plugin.tern-orchestration.workers"] {
+	padding: 8px 10px;
+	border-top: 1px solid var(--l1);
+}

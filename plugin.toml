@@ -6,6 +6,7 @@ description = "Native multi-agent orchestration and cross-agent session handoff 
 icon = "mark"
 host = "plugin/host.luau"
 window = "plugin/window.luau"
+styles = ["plugin/workers.css"]
 
 [icons]
 mark = "plugin/icons/mark.svg"
