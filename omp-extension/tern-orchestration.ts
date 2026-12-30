@@ -39,6 +39,7 @@ interface Context {
   getSessionId():string
  }
  isIdle():boolean
+ hasPendingMessages?():boolean
  ui:{
   setWidget(id:string,lines:string[]|undefined,options:{placement:'belowEditor'}):void
   notify(message:string,level:'info'):void
@@ -672,6 +673,7 @@ let active:{
   stop():void
  }|undefined
 let beforeAgentStartRegistered=false
+ let waitInput:{controller:AbortController;interrupt?:Promise<unknown>}|undefined
 
  function serializeRegistration<T>(operation:()=>Promise<T>){
   const next=registrationLane.then(operation)
@@ -680,9 +682,10 @@ let beforeAgentStartRegistered=false
  }
 
  const ndjson='application/x-ndjson'
- function send(broker:BrokerInfo,path:string,payload?:unknown,signal?:AbortSignal,access?:Access,stream=false){
+ function send(broker:BrokerInfo,path:string,payload?:unknown,signal?:AbortSignal,access?:Access,stream=false,auto=false){
   const headers:Record<string,string>={authorization:'Bearer '+broker.token,'content-type':'application/json'}
   if(stream)headers.accept=ndjson
+  if(auto)headers['x-tern-remote-auto']='1'
   if(access){
    headers['x-tern-pane']=pane
    headers['x-tern-connection']=connection
@@ -740,10 +743,10 @@ let beforeAgentStartRegistered=false
   }
  }
 
- async function api(path:string,payload?:unknown,signal?:AbortSignal,access?:Access,update?:Update){
+ async function api(path:string,payload?:unknown,signal?:AbortSignal,access?:Access,update?:Update,auto=false){
   const broker=access?.broker??readBroker(brokerPath)
   if(!broker)throw new Error('Tern orchestration broker is unavailable')
-  const response=await send(broker,path,payload,signal,access,!!update)
+  const response=await send(broker,path,payload,signal,access,!!update,auto)
   if(update&&response.ok&&response.headers.get('content-type')?.split(';')[0].trim().toLowerCase()===ndjson)
    return remoteResult(response,update,signal)
   return json(response)
@@ -874,7 +877,7 @@ let beforeAgentStartRegistered=false
     const payload:Fields={}
     if(Array.isArray(result.jobs))payload.jobs=result.jobs.map(jobDetail)
     else if(typeof result.text==='string')payload.text=bounded(result.text)
-    if(!Array.isArray(result.jobs))Object.assign(payload,detailPick(result,['job_id','host','stream','offset','next_offset','has_more','truncated','dropped_bytes']))
+    if(!Array.isArray(result.jobs))Object.assign(payload,detailPick(result,['job_id','host','stream','offset','next_offset','has_more','truncated','dropped_bytes','wait_interrupted','note']))
     if(!Array.isArray(result.jobs)&&typeof result.text!=='string')Object.assign(payload,jobDetail(result))
     return {args:detailPick(args,['action','job_id','offset','stream']),result:payload}
    }
@@ -941,22 +944,44 @@ let beforeAgentStartRegistered=false
   }
  }
 
- type Execute=(args:Record<string,any>,ctx:Context,request:Request,signal?:AbortSignal)=>Promise<any>
+ type Execute=(args:Record<string,any>,ctx:Context,request:Request,signal?:AbortSignal,input?:AbortSignal)=>Promise<any>
  function register(name:string,label:string,description:string,parameters:unknown,execute:Execute,renderers={},describe?:(args:Fields,details:Fields)=>Fields){
   pi.registerTool({
    name,label,description,parameters,loadMode:'essential',...renderers,
    async execute(id:string,args:Record<string,any>,signal:AbortSignal|undefined,onUpdate:Update|undefined,ctx:Context){
-    if(ctx.agent?.kind==='sub')throw new Error('Tern orchestration requires the main omp session')
+    if(isSubagentContext(ctx))throw new Error('Tern orchestration requires the main omp session')
     const session=active
     if((ctx.sessionManager||wrappedConnection)&&!session)throw new Error('Tern orchestration session is not active')
     if(ctx.sessionManager&&session?.sessionId!==sessionIdentity(ctx))throw new Error('Tern orchestration session changed')
     const cancellation=session?(signal?AbortSignal.any([signal,session.signal]):session.signal):signal
     cancellation?.throwIfAborted()
+    const auto=name==='remote_exec'&&args.background===undefined
+    const source=auto||name==='remote_job'&&args.action==='wait'?waitInputFor(ctx):undefined
+    const input=source?.controller.signal
     const access=await session?.authorize(cancellation!)
     cancellation?.throwIfAborted()
     if(ctx.sessionManager&&session?.sessionId!==sessionIdentity(ctx))throw new Error('Tern orchestration session changed')
-    const details=await execute(args,ctx,(path,payload,signal)=>api(path,payload,signal,access,
-     path.startsWith('/api/remote/')&&typeof onUpdate==='function'?onUpdate:undefined),cancellation)
+    const details=await execute(args,ctx,(path,payload,signal)=>{
+     const update=path.startsWith('/api/remote/')&&typeof onUpdate==='function'?onUpdate:undefined
+     if(!auto||!source||!input||input.aborted)return api(path,payload,signal,access,update)
+     const sessionId=access?.binding.sessionId
+     if(!sessionId||access?.binding.readOnly)return api(path,payload,signal,access,update,true)
+     let ready=false
+     let pending:Promise<unknown>|undefined
+     const release=()=>api('/api/remote/interrupt',{sessionId},AbortSignal.timeout(1500),access).catch(()=>{})
+     const interrupt=()=>{pending=source.interrupt??=release()}
+     return api(path,payload,signal,access,partial=>{
+      if(!ready){
+       ready=true
+       if(input.aborted)pending=release()
+       else input.addEventListener('abort',interrupt,{once:true})
+      }
+      update?.(partial)
+     },true).finally(()=>{
+      input.removeEventListener('abort',interrupt)
+      return pending
+     })
+    },cancellation,input)
     cancellation?.throwIfAborted()
     if(wrapped)await publishToolDetail(id,name,args,details,access,cancellation)
     cancellation?.throwIfAborted()
@@ -1213,12 +1238,20 @@ let beforeAgentStartRegistered=false
   return lines
  }
 
+ function jobState(job:Fields){
+  if(job.state==='awaiting_approval')return 'awaiting approval'
+  if(job.state==='unknown')return 'unknown (disconnected)'
+  return job.state??'unknown'
+ }
+
+ const settledStates:Record<string,true>={done:true,failed:true,cancelled:true,timed_out:true}
+
  function jobLines(job:Fields){
   const lines=['job: '+(job.job_id??'?')+' · host: '+(job.host??'?')]
   if(Array.isArray(job.argv))lines.push('argv: '+job.argv.join(' '))
   if(job.cwd)lines.push('cwd: '+job.cwd)
-  const timing=typeof job.startedAt==='number'&&typeof job.endedAt==='number'?' · '+elapsed(job.endedAt-job.startedAt):''
-  lines.push('state: '+(job.state??'unknown')+(job.exitCode!=null?' · exit '+job.exitCode:'')+timing)
+  const timing=settledStates[job.state]&&typeof job.startedAt==='number'&&typeof job.endedAt==='number'?' · '+elapsed(job.endedAt-job.startedAt):''
+  lines.push('state: '+jobState(job)+(job.exitCode!=null?' · exit '+job.exitCode:'')+timing)
   if(job.error)lines.push('error: '+job.error)
   if(job.stdout)lines.push('stdout:',...outputLines(job.stdout))
   if(job.stderr)lines.push('stderr:',...outputLines(job.stderr))
@@ -1226,7 +1259,7 @@ let beforeAgentStartRegistered=false
  }
 
  function jobSummary(job:Fields,label='Job'){
-  const parts=[label,job.job_id,job.host,job.state]
+  const parts=[label,job.job_id,job.host,jobState(job)]
   if(job.exitCode!=null)parts.push('exit '+job.exitCode)
   if(job.error)parts.push(preview(job.error))
   return parts.filter(Boolean).join(' · ')
@@ -1254,27 +1287,27 @@ let beforeAgentStartRegistered=false
  })
 
  const remoteExecCall=(args:Fields={})=>toolLine('Run on '+(args.host||'host'),
-  preview(Array.isArray(args.argv)?args.argv.join(' '):undefined),args.background?'background':undefined)
+  preview(Array.isArray(args.argv)?args.argv.join(' '):undefined),args.background===undefined?'auto':args.background?'background':'foreground')
 
- register('remote_exec','Run remote command','Run a command on a connected remote host without a shell. The host must enable remote access; commands run with its user privileges and are not sandboxed. Provide argv, an absolute cwd under its returned workspace root (which may map to an existing checkout), and optionally timeout_ms, background, or client_request_id for idempotency. Waits for a foreground job to finish or become unknown. Optional env sets per-process string overrides; do not pass secrets.',object({
+ register('remote_exec','Run remote command','Run argv without a shell in an absolute cwd under the connected host’s workspace. The host must enable remote access; commands run with its user privileges and are not sandboxed. Never put secrets in env. By default, return quick results inline or a job id when approval is needed, user input arrives or the wait ends (up to 60 seconds). For pending jobs, continue other work or end your turn; completion wakes this chat once.',object({
   host:Type.String({description:'Connected remote host name from list_hosts',minLength:1}),
   argv:Type.Array(Type.String({description:'Command argument.'}),{minItems:1,description:'Command and arguments to execute without a shell'}),
   cwd:Type.String({description:'Absolute working directory on the host, inside its returned workspace root, which may map to an existing checkout',minLength:1}),
-  timeout_ms:optional(Type.Integer({minimum:1,description:'Optional process timeout in milliseconds'})),
-  background:optional(Type.Boolean({description:'Return immediately with a job id instead of waiting for completion',default:false})),
+  timeout_ms:optional(Type.Integer({minimum:1,description:'Process timeout in milliseconds, excluding connection and approval.'})),
+  background:optional(Type.Boolean({description:'Omit for automatic mode. Set true to get a job id immediately or false to wait for completion or unknown status.'})),
   client_request_id:optional(Type.String({description:'Idempotency key for safe retries'})),
   env:optional(object({},{additionalProperties:Type.String(),description:'Per-process string overrides shown as JSON for approval. Do not pass secrets.'})),
- }), (args,_ctx,request,signal)=>request('/api/remote/remote_exec',args,signal),{
+ }), (args,_ctx,request,signal)=>request('/api/remote/remote_exec',args.background===undefined?{...args,background:true}:args,signal),{
   renderCall:remoteExecCall,
   renderResult:(response:ToolResult,options?:{expanded?:boolean})=>{
    const d=resultFields(response)
    if(stages.has(d?.progress))return component(response.content?.[0]?.text??'')
-   if(!d||response.isError||d.ok===false||d.error){
+   if(!d||response.isError||d.ok===false||d.error&&!d.state){
     const text=response.content?.[0]?.text?.trim()
     const reason=preview(d?.error)||(!text?.startsWith('{')&&!text?.startsWith('[')&&preview(text))
     return toolLine('Run on '+(d?.host||'host'),reason||'failed')
    }
-   const summary=toolLine('Run on '+(d.host||'host'),d.state,
+   const summary=toolLine('Run on '+(d.host||'host'),jobState(d),settledStates[d.state]?undefined:d.job_id,
     d.exitCode!=null?'exit '+d.exitCode:undefined,preview(d.error||d.stderr||d.stdout))
    const lines=jobLines(d)
    return expandedLines(summary.render()[0],lines,options?.expanded,Math.max(32,lines.length))
@@ -1305,30 +1338,50 @@ let beforeAgentStartRegistered=false
   return expandedLines(summary.render()[0],lines,expanded,Math.max(28,lines.length))
  }
 
- register('remote_job','Remote job','Inspect or control remote jobs: list, status, output (paged by byte offset and stream), or cancel. Status returns bounded output previews; use output to page full stdout/stderr. Use wait with job_id instead of native wait to block until terminal or unknown; cancelling the wait leaves the job running.',object({
+ function waitInputFor(ctx:Context){
+  if(!waitInput||waitInput.controller.signal.aborted&&!ctx.hasPendingMessages?.())waitInput={controller:new AbortController()}
+  return waitInput
+ }
+
+ async function remoteJob(args:Fields,_ctx:Context,request:Request,signal?:AbortSignal,input?:AbortSignal){
+  const path='/api/remote/remote_job'
+  if(!input)return request(path,args,signal)
+  const observer=signal?AbortSignal.any([signal,input]):input
+  try{
+   observer.throwIfAborted()
+   return await request(path,args,observer)
+  }catch(error){
+   signal?.throwIfAborted()
+   if(!input.aborted||error!==input.reason&&!(error instanceof Error&&error.name==='AbortError'))throw error
+   return {job_id:args.job_id,wait_interrupted:true,note:'User input interrupted the wait. The remote job was not cancelled.'}
+  }
+ }
+
+ register('remote_job','Remote job','List, inspect or cancel remote jobs. Status includes output previews; use output to page stdout or stderr by byte offset. Only if blocked, use wait with job_id instead of native wait. Cancelling the wait leaves the job running. A terminal status, wait or cancel result consumes the pending wake.',object({
   action:choice(['list','status','wait','output','cancel'],'Operation to perform'),
   job_id:optional(Type.String({description:'Remote job id (rj_...) for status, wait, output, or cancel'})),
   offset:optional(Type.Integer({minimum:0,description:'Byte offset for the output action'})),
   stream:optional(choice(['stdout','stderr'],'Output stream for the output action')),
- }), (args,_ctx,request,signal)=>request('/api/remote/remote_job',args,signal),{
+ }), remoteJob,{
   renderCall:(args:Fields={})=>remoteJobAction(args),
   renderResult:(response:ToolResult,options?:{expanded?:boolean})=>{
    const d=resultFields(response)
    if(stages.has(d?.progress))return component(response.content?.[0]?.text??'')
-   if(!d||response.isError||d.ok===false||d.error){
+   if(!d||response.isError||d.ok===false||d.error&&!d.state){
     const text=response.content?.[0]?.text?.trim()
     const reason=preview(d?.error)||(!text?.startsWith('{')&&!text?.startsWith('[')&&preview(text))
     return toolLine('Remote job',reason||'failed')
    }
+   if(d.wait_interrupted)return toolLine('Wait interrupted',d.job_id,'Remote job not cancelled')
    if(Array.isArray(d.jobs)){
     const jobs=d.jobs.filter(job=>job&&typeof job==='object') as Fields[]
     const summary=toolLine('List jobs',jobs.length?quantity(jobs.length,'job'):'no jobs',
-     preview(jobs.slice(0,3).map(job=>(job.host??'host')+' '+(job.state??'unknown')).join(', ')))
+     preview(jobs.slice(0,3).map(job=>(job.host??'host')+' '+jobState(job)).join(', ')))
     const lines=jobs.length?jobs.map(job=>jobSummary(job)):['No remote jobs']
     return expandedLines(summary.render()[0],lines,options?.expanded,24)
    }
    if(typeof d.text==='string'||d.next_offset!==undefined||d.has_more!==undefined)return remoteJobOutput(d,options?.expanded)
-   const summary=toolLine('Job '+(d.job_id||'job'),d.host,d.state,d.exitCode!=null?'exit '+d.exitCode:undefined,preview(d.error))
+   const summary=toolLine('Job '+(d.job_id||'job'),d.host,jobState(d),d.exitCode!=null?'exit '+d.exitCode:undefined,preview(d.error))
    const lines=jobLines(d)
    return expandedLines(summary.render()[0],lines,options?.expanded,Math.max(32,lines.length))
   },
@@ -1437,6 +1490,7 @@ let beforeAgentStartRegistered=false
   const sessionId=sessionIdentity(ctx)
   if(managed&&active&&active.ctx.sessionManager===ctx.sessionManager&&active.sessionId===sessionId)return
   active?.stop()
+  waitInput=undefined
   lastReportedModel=undefined
   const controller=new AbortController()
   const {signal}=controller
@@ -1948,13 +2002,23 @@ let beforeAgentStartRegistered=false
  function beforeAgentStart(event:{prompt?:string;systemPrompt?:string[]},ctx:Context){
   const result=emojis?{systemPrompt:[...(event?.systemPrompt??[]),emojis]}:undefined
   const session=active
-  if(session)void session.overseerIntent(event?.prompt,ctx)
+  if(session){
+   if(ctx&&!isSubagentContext(ctx)&&session.sessionId===sessionIdentity(ctx)&&waitInput?.controller.signal.aborted)waitInput=undefined
+   void session.overseerIntent(event?.prompt,ctx)
+  }
   return result
  }
  if(emojis){
   beforeAgentStartRegistered=true
   pi.on('before_agent_start',beforeAgentStart)
  }
+ pi.on('input',(event:{source:string;text?:string;images?:unknown[];streamingBehavior?:string},ctx:Context)=>{
+  if(event.source!=='interactive'&&event.source!=='rpc'||event.streamingBehavior==='followUp'||isSubagentContext(ctx))return
+  const text=event.text?.trim()
+  if(text?.startsWith('/')||!text&&!event.images?.length)return
+  if(active?.sessionId!==sessionIdentity(ctx))return
+  waitInputFor(ctx).controller.abort()
+ })
  pi.on('tool_call',async(event:unknown,ctx:Context)=>{
   const session=active
   if(!session)return
@@ -1980,6 +2044,7 @@ let beforeAgentStartRegistered=false
   lastReportedModel=undefined
   active.stop()
   active=undefined
+  waitInput=undefined
   return serializeRegistration(async()=>{
    if(active||!registration)return
    const access=registration

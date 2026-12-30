@@ -345,6 +345,15 @@ test('remote native tools expose strict schemas, action cards, expanded output, 
  expect(compactLine(jobTool.renderCall({action:'cancel',job_id:job.job_id}))).toBe('Cancel '+job.job_id)
  expect(compactLine(jobTool.renderResult({details:{jobs:[job,{...job,job_id:'rj_'+'b'.repeat(32),host:'mac',state:'running'}]}}))).toBe('List jobs · 2 jobs · win done, mac running')
  expect(compactLine(jobTool.renderResult({details:job}))).toBe('Job '+job.job_id+' · win · done · exit 0')
+ for(const state of ['connecting','awaiting_approval','dispatching','running','unknown']){
+  const details={job_id:job.job_id,host:job.host,state}
+  for(const tool of [exec,jobTool]){
+   const line=compactLine(tool.renderResult({details}))
+   expect(line).toContain(state.replace('_',' '))
+   if(state==='unknown')expect(line).toContain('disconnected')
+   if(state!=='running'&&state!=='unknown')expect(line).toContain(job.job_id)
+  }
+ }
  const output={job_id:job.job_id,host:'win',stream:'stdout',offset:0,next_offset:4096,has_more:true,text:'line1\nline2'}
  expect(compactLine(jobTool.renderResult({details:output}))).toBe('Output '+job.job_id+' · win · stdout · more available · line1 line2')
  const outputLines:string[]=jobTool.renderResult({details:output},{expanded:true}).render(200)
@@ -395,16 +404,220 @@ test('remote native tools expose strict schemas, action cards, expanded output, 
  })
 })
 
-test('native remote execution forwards env and renders safe streamed progress before the final result',async()=>{
+test('native auto execution gets a background receipt from brokers that ignore the auto header',async()=>{
+ const {broker,dir}=await setup()
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'background'})
+ const mock=mockPi(dir)
+ const exec=mock.tools.get('remote_exec')
+ const args={host:'build',argv:['git','status'],cwd:'/repo'}
+ const job={job_id:'rj_'+'c'.repeat(32),host:args.host,state:'connecting'}
+ const requests:unknown[]=[]
+ broker.fetch=async req=>{
+  requests.push(await req.json())
+  return Response.json(job)
+ }
+ expect(exec.parameters.properties.background.optional).toBe(true)
+ expect(exec.parameters.properties.background.default).toBeUndefined()
+ expect(compactLine(exec.renderCall(args))).not.toContain('background')
+ const result=await mock.call('remote_exec',args)
+ expect(requests).toEqual([{...args,background:true}])
+ expect(JSON.parse(result.content[0].text)).toMatchObject(job)
+ expect(compactLine(exec.renderResult(result))).toContain(job.job_id)
+})
+
+async function nativeExec(){
+ const {broker,dir}=await setup()
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'auto'})
+ const session=(id:string)=>({getSessionFile:()=>undefined,getSessionId:()=>id})
+ const mock=mockPi(dir,session('current'))
+ const args={host:'build',argv:['git','status'],cwd:'/repo',timeout_ms:30_000,client_request_id:'status'}
+ const job={job_id:'rj_'+'f'.repeat(32),host:args.host,state:'running'}
+ const controller=Reflect.get(broker,'remoteController')
+ const input=async(source:string,text:string,ctx=mock.context)=>{
+  const response=await mock.handlers.get('input')!({type:'input',source,text},ctx)
+  expect(response?.action??'continue').toBe('continue')
+ }
+ return {mock,session,args,job,controller,input,broker}
+}
+
+test('native auto execution returns fast results inline and keeps explicit background and foreground distinct',async()=>{
+ const {mock,args,job,controller}=await nativeExec()
+ const done={...job,state:'done',exitCode:0,stdout:'clean\n',stderr:''}
+ const calls:unknown[]=[]
+ Reflect.set(controller,'tool',async(_binding:unknown,name:string,payload:{background:boolean},_signal:unknown,_progress:unknown,auto=false)=>{
+  calls.push({name,payload,auto})
+  return auto||!payload.background?done:job
+ })
+ mock.start()
+ const result=await mock.call('remote_exec',args)
+ expect(result.details).toEqual(done)
+ expect(JSON.parse(result.content[0].text)).toEqual(done)
+ expect((await mock.call('remote_exec',{...args,background:true})).details).toEqual(job)
+ expect((await mock.call('remote_exec',{...args,background:false})).details).toEqual(done)
+ expect(calls).toEqual([
+  {name:'remote_exec',payload:{...args,background:true},auto:true},
+  {name:'remote_exec',payload:{...args,background:true},auto:false},
+  {name:'remote_exec',payload:{...args,background:false},auto:false},
+ ])
+})
+
+test('native prompt admission clears consumed input but preserves subsequent steering before a tool',async()=>{
+ const {mock,session,args,job,controller,input}=await nativeExec()
+ const calls:unknown[]=[]
+ Reflect.set(controller,'tool',async(_binding:unknown,name:string,_payload:unknown,_signal:unknown,_progress:unknown,auto=false)=>{
+  calls.push({name,auto})
+  return job
+ })
+ mock.start()
+ const ctx={...mock.context,hasPendingMessages:()=>true}
+ const start=mock.handlers.get('before_agent_start')!
+ await input('interactive','Run the command')
+ await start({reason:'prompt',prompt:'Run the command'},mock.context)
+ await mock.handlers.get('input')!({source:'interactive',text:'Later',streamingBehavior:'followUp'},ctx)
+ const exec=()=>mock.tools.get('remote_exec').execute('run',args,undefined,undefined,ctx)
+ const wait=()=>mock.tools.get('remote_job').execute('wait',{action:'wait',job_id:job.job_id},undefined,undefined,ctx)
+ expect((await exec()).details).toEqual(job)
+ expect((await wait()).details).toEqual(job)
+ await input('rpc','Change course',ctx)
+ await start({reason:'prompt',prompt:'Other'},{...ctx,sessionManager:session('other')})
+ await start({reason:'prompt',prompt:'Child'},{...ctx,agent:{kind:'sub'}})
+ expect((await exec()).details).toEqual(job)
+ expect((await wait()).details.wait_interrupted).toBe(true)
+ expect(calls).toEqual([{name:'remote_exec',auto:true},{name:'remote_job',auto:false},{name:'remote_exec',auto:false}])
+})
+
+test('native auto latches steering until observer readiness without an update callback',async()=>{
+ const {mock,args,job,controller,input,broker}=await nativeExec()
+ const receive=Promise.withResolvers<void>(),deliver=Promise.withResolvers<void>(),release=Promise.withResolvers<void>()
+ cleanups.push(()=>{deliver.resolve();release.resolve()})
+ const fetch=broker.fetch.bind(broker)
+ const requests:(string|null)[]=[]
+ broker.fetch=async(req,server)=>{
+  if(new URL(req.url).pathname==='/api/remote/remote_exec'){
+   requests.push(req.headers.get('accept'))
+   receive.resolve()
+   await deliver.promise
+  }
+  return fetch(req,server)
+ }
+ let ready=false
+ const interrupts:boolean[]=[]
+ Reflect.set(controller,'tool',async(_binding:unknown,_name:string,_payload:unknown,_signal:unknown,progress:(stage:string,host:string)=>void)=>{
+  ready=true
+  progress('connecting',job.host)
+  progress('waiting',job.host)
+  await release.promise
+  return job
+ })
+ Reflect.set(controller,'interrupt',()=>{
+  interrupts.push(ready)
+  if(ready)release.resolve()
+ })
+ mock.start()
+ const pending=mock.call('remote_exec',args)
+ await receive.promise
+ await input('interactive','What is running?')
+ deliver.resolve()
+ expect((await pending).details).toEqual(job)
+ expect(requests).toEqual(['application/x-ndjson'])
+ expect(interrupts).toEqual([true])
+})
+
+test('native auto only interrupts live observers once when calls overlap',async()=>{
+ const {mock,args,job,controller,input}=await nativeExec()
+ const release=Promise.withResolvers<void>()
+ cleanups.push(()=>release.resolve())
+ let calls=0,interrupts=0
+ Reflect.set(controller,'tool',async(_binding:unknown,_name:string,_payload:unknown,_signal:unknown,progress:(stage:string,host:string)=>void)=>{
+  progress('connecting',job.host)
+  if(++calls>1)await release.promise
+  return job
+ })
+ Reflect.set(controller,'interrupt',()=>{interrupts++;release.resolve()})
+ mock.start()
+ expect((await mock.call('remote_exec',args)).details).toEqual(job)
+ await input('interactive','Next command')
+ await mock.handlers.get('before_agent_start')!({reason:'prompt',prompt:'Next command'},mock.context)
+ const ready=Promise.withResolvers<void>()
+ let updates=0
+ const pending=['first','second'].map(id=>mock.tools.get('remote_exec').execute(id,{...args,client_request_id:id},undefined,()=>{
+  if(++updates===2)ready.resolve()
+ },mock.context))
+ await ready.promise
+ expect(interrupts).toBe(0)
+ await input('interactive','Show progress')
+ await Promise.all(pending)
+ expect(interrupts).toBe(1)
+ expect(calls).toBe(3)
+})
+
+for(const queued of [true,false])test(`native auto launches once without observing input queued ${queued?'before':'during'} authorization`,async()=>{
+ const {mock,args,job,controller,input}=await nativeExec()
+ const calls:unknown[]=[]
+ Reflect.set(controller,'tool',async(_binding:unknown,name:string,payload:unknown,_signal:unknown,_progress:unknown,auto=false)=>{
+  calls.push({name,payload,auto})
+  return job
+ })
+ mock.start()
+ const ctx={...mock.context,hasPendingMessages:()=>queued}
+ if(queued)await input('interactive','Change course',ctx)
+ const pending=mock.tools.get('remote_exec').execute('run',args,undefined,undefined,ctx)
+ if(!queued)await input('rpc','Change course',ctx)
+ expect((await pending).details).toEqual(job)
+ expect(calls).toEqual([{name:'remote_exec',payload:{...args,background:true},auto:false}])
+})
+
+for(const interrupt of [false,true])test(`native auto ${interrupt?'releases on same-session human input':'ignores unrelated and synthetic input'} without cancelling or relaunching`,async()=>{
+ const {mock,session,args,job,controller,input}=await nativeExec()
+ const calls:unknown[]=[],interrupts:unknown[]=[]
+ const release=Promise.withResolvers<void>()
+ cleanups.push(()=>release.resolve())
+ let observer:AbortSignal|undefined
+ Reflect.set(controller,'tool',async(binding:{sessionId:string},name:string,payload:unknown,signal:AbortSignal,progress:(stage:string,host:string)=>void,auto=false)=>{
+  calls.push({sessionId:binding.sessionId,name,payload,auto})
+  observer=signal
+  progress('waiting',job.host)
+  await release.promise
+  return job
+ })
+ Reflect.set(controller,'interrupt',(binding:{sessionId:string})=>{
+  interrupts.push(binding.sessionId)
+  release.resolve()
+ })
+ mock.start()
+ const ready=Promise.withResolvers<void>()
+ const external=new AbortController()
+ const pending=mock.tools.get('remote_exec').execute('run',args,external.signal,()=>ready.resolve(),mock.context)
+ await ready.promise
+ if(interrupt){
+  await input('interactive','What is running?')
+ }else{
+  await input('interactive','Other session',{...mock.context,sessionManager:session('other')})
+  await input('extension','Synthetic message')
+  await input('rpc','  /workers')
+  await input('interactive','  ')
+  release.resolve()
+ }
+ const result=await pending
+ expect(result.details).toEqual(job)
+ expect(JSON.parse(result.content[0].text)).toEqual(job)
+ expect(interrupts).toEqual(interrupt?['current']:[])
+ expect(calls).toEqual([{sessionId:'current',name:'remote_exec',payload:{...args,background:true},auto:true}])
+ expect(observer?.aborted).toBe(false)
+ expect(external.signal.aborted).toBe(false)
+})
+
+test('explicit foreground remote execution streams safe progress and returns both output streams and exit code',async()=>{
  const {broker,dir}=await setup()
  env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'progress'})
  const mock=mockPi(dir)
  const exec=mock.tools.get('remote_exec')
- const args={host:'build',argv:['git','status'],cwd:'/repo',env:{LANG:'C',LABEL:'a\nb'}}
- const job={job_id:'rj_'+'a'.repeat(32),host:'build',state:'done',exitCode:0}
+ const args={host:'build',argv:['git','status'],cwd:'/repo',background:false,env:{LANG:'C',LABEL:'a\nb'}}
+ expect(compactLine(exec.renderCall(args))).not.toContain('background')
+ const job={job_id:'rj_'+'a'.repeat(32),host:'build',state:'done',exitCode:7,stdout:'partial\n',stderr:'warning\n'}
  const requests:unknown[]=[]
  broker.fetch=async req=>{
-  requests.push({accept:req.headers.get('accept'),args:await req.json()})
+  requests.push({accept:req.headers.get('accept'),auto:req.headers.get('x-tern-remote-auto'),args:await req.json()})
   const frames=['connecting','awaiting_approval','executing','waiting'].map(progress=>
    JSON.stringify({progress,host:'build\n\u001b\u202e'}))
   return new Response([...frames,JSON.stringify({result:job})].join('\n'),{
@@ -415,10 +628,11 @@ test('native remote execution forwards env and renders safe streamed progress be
  const result=await exec.execute('run',args,undefined,(partial:any)=>{
   updates.push(compactLine(exec.renderResult(partial,{isPartial:true})))
  },mock.context)
- expect(requests).toEqual([{accept:'application/x-ndjson',args}])
+ expect(requests).toEqual([{accept:'application/x-ndjson',auto:null,args}])
  expect(updates).toEqual(['Connecting to build','Awaiting approval on build','Dispatching command to build','Waiting for job on build'])
  expect(result.details).toEqual(job)
- expect(compactLine(exec.renderResult(result))).toContain('done · exit 0')
+ expect(JSON.parse(result.content[0].text)).toEqual(job)
+ expect(compactLine(exec.renderResult(result))).toContain('exit 7')
 })
 
 test('native remote wait accepts JSON fallback, surfaces stream errors and aborts without sending cancel',async()=>{
@@ -442,6 +656,75 @@ test('native remote wait accepts JSON fallback, surfaces stream errors and abort
  await expect(wait()).rejects.toThrow('job missing')
  await expect(wait()).rejects.toThrow('stop waiting')
  expect(requests).toEqual([args,args,args])
+})
+
+test('native remote wait yields to already queued human input before opening an observer',async()=>{
+ const {broker,dir}=await setup()
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'queued'})
+ const mock=mockPi(dir)
+ const ctx={...mock.context,hasPendingMessages:()=>true}
+ const args={action:'wait',job_id:'rj_'+'e'.repeat(32)}
+ const requests:unknown[]=[]
+ broker.fetch=async req=>{
+  requests.push(await req.json())
+  return Response.json({job_id:args.job_id,state:'done'})
+ }
+ await mock.handlers.get('input')!({type:'input',source:'interactive',text:'Please change course'},ctx)
+ const result=await mock.tools.get('remote_job').execute('wait',args,undefined,undefined,ctx)
+ expect(result.details).toMatchObject({job_id:args.job_id,wait_interrupted:true})
+ expect(requests).toEqual([])
+})
+
+test('only human input in the waiting session interrupts the observer without consuming input or cancelling the job',async()=>{
+ const {broker,dir}=await setup()
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'interrupt'})
+ const session=(id:string)=>({getSessionFile:()=>undefined,getSessionId:()=>id})
+ const mock=mockPi(dir,session('current'))
+ mock.start()
+ const tool=mock.tools.get('remote_job')
+ const args={action:'wait',job_id:'rj_'+'d'.repeat(32)}
+ const job={job_id:args.job_id,host:'build',state:'done',exitCode:0}
+ const requests:unknown[]=[]
+ const input=async(source:string,text:string,ctx=mock.context)=>{
+  const response=await mock.handlers.get('input')!({type:'input',source,text},ctx)
+  expect(response?.action??'continue').toBe('continue')
+ }
+ for(const source of [undefined,'interactive','rpc']){
+  const release=Promise.withResolvers<void>()
+  cleanups.push(()=>release.resolve())
+  let observer:AbortSignal|undefined
+  Reflect.set(Reflect.get(broker,'remoteController'),'tool',async(_binding:unknown,name:string,payload:unknown,signal:AbortSignal,progress:(stage:string,host:string)=>void)=>{
+   requests.push({name,payload})
+   observer=signal
+   progress('waiting',job.host)
+   await release.promise
+   return job
+  })
+  const external=new AbortController()
+  const ready=Promise.withResolvers<void>()
+  const pending=tool.execute('wait',args,external.signal,()=>ready.resolve(),mock.context)
+  await ready.promise
+  if(!source){
+   await input('interactive','another conversation',{...mock.context,sessionManager:session('other')})
+   await input('extension','synthetic message')
+   await input('rpc','  /workers')
+   await input('interactive','  ')
+   release.resolve()
+   expect((await pending).details).toEqual(job)
+  }else{
+   await input(source,'What has finished so far?')
+   const result=await pending
+   expect(JSON.parse(result.content[0].text)).toMatchObject({job_id:args.job_id,wait_interrupted:true})
+   expect(result.details).not.toHaveProperty('state')
+   const line=compactLine(tool.renderResult(result))
+   expect(line).toMatch(/interrupt/i)
+   expect(line).toContain(args.job_id)
+   await eventually(()=>observer?.aborted)
+   release.resolve()
+  }
+  expect(external.signal.aborted).toBe(false)
+ }
+ expect(requests).toEqual(Array(3).fill({name:'remote_job',payload:args}))
 })
 
 async function workerTools(sessionId?:string){

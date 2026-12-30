@@ -48,17 +48,41 @@ const data=(result:any)=>{
  return JSON.parse(result.content[0].text)
 }
 
-test('HTTP remote progress needs both SSE and a token, and accepts a legacy JSON broker without retry',async()=>{
- const requests:{stream:boolean;args:unknown}[]=[]
+test.each(['current','legacy'])('HTTP remote_exec sends one request per mode to a %s broker',async mode=>{
+ const args={host:'win',argv:['check'],cwd:'/work',timeout_ms:10000}
+ const receipt={job_id:'rj_'+'a'.repeat(32),state:'connecting'}
+ const completed={...receipt,state:'failed',exitCode:2,stdout:'out',stderr:'err'}
+ const requests:unknown[]=[]
+ const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
+  const body=await req.json(),auto=req.headers.get('x-tern-remote-auto')
+  requests.push({body,auto})
+  return Response.json(!body.background||mode==='current'&&auto==='1'?completed:receipt)
+ }})
+ try{
+  const env={mcpBroker:{url:server.url.origin,token:'test',signal:new AbortController().signal}}
+  for(const [input,expected] of [[args,mode==='current'?completed:receipt],[{...args,background:true},receipt],[{...args,background:false},completed]] as const){
+   const response=await handleMcpHttp(JSON.stringify(call('remote_exec',input)),env)
+   expect(data((await response.json()).result)).toEqual(expected)
+  }
+  expect(requests).toEqual([
+   {body:{...args,background:true},auto:'1'},
+   {body:{...args,background:true},auto:null},
+   {body:{...args,background:false},auto:null},
+  ])
+ }finally{await server.stop(true)}
+})
+
+test.each(['auto','foreground'])('HTTP %s remote progress needs both SSE and a token, and accepts a legacy JSON broker without retry',async mode=>{
+ const requests:{stream:boolean;args:unknown;auto:string|null}[]=[]
  const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
   const stream=req.headers.get('accept')==='application/x-ndjson'
-  requests.push({stream,args:await req.json()})
+  requests.push({stream,args:await req.json(),auto:req.headers.get('x-tern-remote-auto')})
   if(!stream||requests.length===2)return Response.json({status:'legacy'})
   return new Response('{"progress":"executing","host":"win"}\n{"result":{"status":"completed"}}\n',{headers:{'content-type':'application/x-ndjson; charset=utf-8'}})
  }})
  try{
   const env={mcpBroker:{url:server.url.origin,token:'test',signal:new AbortController().signal}}
-  const args={host:'win',argv:['echo','ok'],cwd:'/work',env:{MODE:'test'}}
+  const args={host:'win',argv:['echo','ok'],cwd:'/work',env:{MODE:'test'},background:mode==='auto'?undefined:false}
   const payload=JSON.stringify(rpc('tools/call',{name:'remote_exec',arguments:args,_meta:{progressToken:'run'}}))
   const accept='application/json, text/event-stream'
   async function events(){
@@ -82,7 +106,7 @@ test('HTTP remote progress needs both SSE and a token, and accepts a legacy JSON
    expect(response.headers.get('content-type')).toContain('application/json')
    expect(data((await response.json()).result)).toEqual({status:'legacy'})
   }
-  expect(requests).toEqual([true,true,false,false,false].map(stream=>({stream,args})))
+  expect(requests).toEqual([true,true,false,false,false].map(stream=>({stream,args:{...args,background:mode==='auto'},auto:mode==='auto'?'1':null})))
  }finally{await server.stop(true)}
 })
 
@@ -265,6 +289,9 @@ test('worker and coordinator MCP tools are scoped to the authenticated role and 
    expect(tools).not.toContain('answer_worker')
    expect(tools).toContain('list_agents')
    expect(tools.slice(-4)).toEqual(['list_hosts','remote_exec','remote_job','remote_transfer'])
+   const invalid=await send(call('remote_exec',{host:'win',argv:['x'],cwd:'/tmp',background:null}))
+   expect(invalid.isError).toBe(true)
+   expect(invalid.content[0].text).toContain('invalid background')
    expect(data(await send(call('list_agents')))).toHaveProperty('workers')
    expect((await send(call('report_done'))).isError).toBe(true)
    expect(data(await send(call('render_widget',{kind:'doc',title:'Shared',spec:{text:'Hello'}})))).toMatchObject({ok:true,kind:'doc',title:'Shared'})

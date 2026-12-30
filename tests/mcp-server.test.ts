@@ -75,6 +75,7 @@ test('coordinator exposes exactly the coordinator tools with strict remote schem
   type:'object',additionalProperties:false,required:['host','argv','cwd'],
   properties:{host:{type:'string'},argv:{type:'array',items:{type:'string'}},cwd:{type:'string'},timeout_ms:{type:'integer',minimum:1},background:{type:'boolean'},client_request_id:{type:'string'},env:{type:'object',additionalProperties:{type:'string'}}},
  })
+ expect(exec.properties.background).not.toHaveProperty('default')
  const job=schema('remote_job')
  expect(job).toMatchObject({type:'object',additionalProperties:false,required:['action'],properties:{action:{type:'string',enum:['list','status','wait','output','cancel']},job_id:{type:'string'},offset:{type:'integer',minimum:0},stream:{type:'string',enum:['stdout','stderr']}}})
  const transfer=schema('remote_transfer')
@@ -397,7 +398,8 @@ test('stdio MCP cancels in-flight remote calls before dispatch and while awaitin
    releaseLookup.resolve()
    child.stdin.write(JSON.stringify(rpc(2,'remote_exec',{host:'two',argv:['x'],cwd:'/tmp'}))+'\n')
    await within(dispatchSeen.promise,'remote dispatch')
-   expect(requests.filter(r=>r.path==='/api/remote/remote_exec').map(r=>r.body.host)).toEqual(['two'])
+   expect(requests.filter(r=>r.path==='/api/remote/remote_exec').map(r=>r.body)).toEqual([{host:'two',argv:['x'],cwd:'/tmp',background:true}])
+   expect(requests.at(-1)?.headers.get('x-tern-remote-auto')).toBe('1')
    child.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/cancelled',params:{requestId:2}})+'\n')
    await within(dispatchAborted.promise,'remote dispatch abort')
    releaseDispatch.resolve()
@@ -407,8 +409,10 @@ test('stdio MCP cancels in-flight remote calls before dispatch and while awaitin
    expect([...replies.keys()]).toEqual([0,3])
    expect(requests.filter(r=>r.path==='/api/remote/remote_exec').map(r=>r.body.host)).toEqual(['two'])
    expect(requests.filter(r=>r.path==='/api/remote/remote_job')).toHaveLength(1)
-   child.stdin.write(JSON.stringify(rpc(4,'remote_exec',{host:'four',argv:['x'],cwd:'/tmp'}))+'\n')
+   child.stdin.write(JSON.stringify(rpc(4,'remote_exec',{host:'four',argv:['x'],cwd:'/tmp',background:false}))+'\n')
    await within(closeSeen.promise,'remote dispatch before stdin close')
+   expect(requests.at(-1)?.body).toMatchObject({host:'four',background:false})
+   expect(requests.at(-1)?.headers.has('x-tern-remote-auto')).toBe(false)
    child.stdin.end()
    await closeAborted.promise
    await child.exited
