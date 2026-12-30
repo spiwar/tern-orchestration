@@ -261,7 +261,7 @@ local function owns_visuals_skill(current)
 	if not header or string.match(header .. "\n", "^%-%-%-\r?\n") then return false end
 	return string.find("\n" .. header .. "\n", "\n  managed%-by: tern%-orchestration\r?\n") ~= nil
 end
-local reference_files = {"remote-execution.md", "distributed-builds.md", "remote-agents.md"}
+local reference_files = {"remote-execution.md"}
 local function sync_references(dir)
 	local source = root .. "/skill/references"
 	local destination = dir .. "/references"

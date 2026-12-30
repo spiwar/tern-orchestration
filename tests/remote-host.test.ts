@@ -174,15 +174,11 @@ files['/plugins/orch/skill/SKILL.md'] = 'skill body'
 files[base .. '/SKILL.md'] = 'skill body'
 files[base .. '/references/remote-execution.md'] = 'old'
 files['/plugins/orch/skill/references/remote-execution.md'] = 'new'
-files['/plugins/orch/skill/references/distributed-builds.md'] = 'builds'
-files['/plugins/orch/skill/references/remote-agents.md'] = 'agents'
 `,String.raw`
 local base = env.HOME .. '/.agents/skills/tern-orchestration'
 assert(files[base .. '/SKILL.md'] == 'skill body')
 assert(files[base .. '/references/remote-execution.md'] == 'new')
-assert(files[base .. '/references/distributed-builds.md'] == 'builds')
-assert(files[base .. '/references/remote-agents.md'] == 'agents')
-assert(#writes == 3)
+assert(#writes == 1)
 `))
 
 test('CLI install copies and refreshes skill references and removes them on uninstall',()=>{
@@ -193,12 +189,12 @@ test('CLI install copies and refreshes skill references and removes them on unin
   const run=(operation:string)=>execFileSync(process.execPath,['run',cli,operation,'--settings',join(home,'settings.json'),'--skip-link','--skip-shell-hook'],{env})
   const references=join(home,'.agents','skills','tern-orchestration','references')
   run('install')
-  for(const name of ['remote-execution.md','distributed-builds.md','remote-agents.md']){
-   expect(readFileSync(join(references,name),'utf8')).toBe(readFileSync(new URL(`../skill/references/${name}`,import.meta.url),'utf8'))
-  }
-  writeFileSync(join(references,'remote-agents.md'),'stale')
+  const guide=join(references,'remote-execution.md')
+  const source=readFileSync(new URL('../skill/references/remote-execution.md',import.meta.url),'utf8')
+  expect(readFileSync(guide,'utf8')).toBe(source)
+  writeFileSync(guide,'stale')
   run('install')
-  expect(readFileSync(join(references,'remote-agents.md'),'utf8')).toBe(readFileSync(new URL('../skill/references/remote-agents.md',import.meta.url),'utf8'))
+  expect(readFileSync(guide,'utf8')).toBe(source)
   run('uninstall')
   expect(existsSync(join(home,'.agents','skills','tern-orchestration'))).toBe(false)
  }finally{rmSync(home,{recursive:true,force:true,maxRetries:5})}
