@@ -184,7 +184,8 @@ test('resolves proc refs and unique job ids with canonical job hrefs',()=>{
   job({id:'bg_hide',label:'Job unlisted',status:'unlisted'}),
  ]})
  const foreground=job({id:'bg_done',sessionId:'s_fg',label:'Job done',status:'done'})
- const fleet=fleetJobs([workerWithJobs],[foreground])
+ const remote=job({kind:'remote',id:'rj_'+'b'.repeat(32),label:'Remote build',status:'paused'})
+ const fleet=fleetJobs([workerWithJobs],[foreground,remote])
  const ref=(id:string)=>fleet.find(entry=>entry.id===id)!.ref
  const text=[
   `proc://${ref('bg_run')}`,
@@ -193,10 +194,11 @@ test('resolves proc refs and unique job ids with canonical job hrefs',()=>{
   `proc://${ref('bg_stop')}`,
   `proc://${ref('bg_hide')}`,
   `proc://${ref('bg_done')}`,
+  `proc://${remote.id}`,
   'proc://bg_run',
  ].join(' ')
  const expected={
-  text:'Job running Job paused Job failed Job stopped Job unlisted Job done Job running',
+  text:'Job running Job paused Job failed Job stopped Job unlisted Job done Remote build Job running',
   marks:[
    {t:'Job running',href:`job://${ref('bg_run')}`,status:'running'},
    {t:'Job paused',href:`job://${ref('bg_pause')}`,status:'running'},
@@ -204,10 +206,11 @@ test('resolves proc refs and unique job ids with canonical job hrefs',()=>{
    {t:'Job stopped',href:`job://${ref('bg_stop')}`,status:'stopped'},
    {t:'Job unlisted',href:`job://${ref('bg_hide')}`,status:'stopped'},
    {t:'Job done',href:`job://${ref('bg_done')}`,status:'done'},
+   {t:'Remote build',href:`job://${ref(remote.id)}`,status:'unknown'},
   ],
  }
  expect(fleetMentions(text,[workerWithJobs],fleet)).toEqual(expected)
- expect(fleetMentions(text,[workerWithJobs],[foreground])).toEqual(expected)
+ expect(fleetMentions(text,[workerWithJobs],[foreground,remote])).toEqual(expected)
 })
 
 test('does not resolve ambiguous job ids or wrong schemes',()=>{

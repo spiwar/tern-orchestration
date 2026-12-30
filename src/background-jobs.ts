@@ -11,8 +11,18 @@ export interface BackgroundJob{
  endedAt?:number
  exitCode?:number
  status:'running'|'paused'|'done'|'failed'|'stopped'|'unlisted'
+ remoteStage?:'connecting'|'awaiting_approval'|'dispatching'
  output:string
  cancellable:boolean
+}
+
+export function jobDisplayStatus(job:BackgroundJob){
+ if(job.status==='paused')return job.kind==='remote'?job.remoteStage??'unknown':'running'
+ return job.status==='unlisted'?'stopped':job.status
+}
+
+export function isActiveJob(job:BackgroundJob){
+ return job.endedAt==null&&jobDisplayStatus(job)==='running'
 }
 
 export function jobPublisher(endpoint?:string){

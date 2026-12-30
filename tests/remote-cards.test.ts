@@ -191,6 +191,23 @@ test('ACP transfer cards show the requested folder until the receiver resolves i
  expect(v.text('orch.row.upload.body')).toContain('from local /build/app.zip\nto alpha D:\\Incoming\\release.zip')
 })
 
+test('wrapped native interrupted wait does not report a command outcome',async()=>{
+ const note='User input interrupted the wait. The remote job was not cancelled.'
+ const v=view('omp',async()=>({
+  args:{action:'wait',job_id:jobId},
+  result:{job_id:jobId,wait_interrupted:true,note},
+ }))
+ v.send(['add','main','omp',null,{id:'main',k:'col'}])
+ v.send(['add','main.tool:wait','main',null,concise('main.tool:wait','call_wait','remote_job','remote_job intent')])
+ await v.settle()
+ const row=v.ids().find(id=>id.startsWith('orch.row.')&&v.text(id+'.verb')==='Wait')!
+ expect(v.text(row+'.target')).toBe(jobId)
+ expect(v.props(row+'.badge')).toMatchObject({text:'interrupted',tone:'warning'})
+ expect(v.text(row+'.preview')).toContain('not cancelled')
+ v.toggle(row)
+ expect(v.text(row+'.body')).toBe(note)
+})
+
 test('wrapped native remote tools hydrate through omp tool detail',async()=>{
  const queries:unknown[]=[]
  const v=view('omp',async query=>{

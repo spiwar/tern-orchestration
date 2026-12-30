@@ -1,4 +1,4 @@
-import type {BackgroundJob} from './background-jobs'
+import {jobDisplayStatus,type BackgroundJob} from './background-jobs'
 import {fleetJobs} from './fleet-chrome'
 import type {TrayWorkerSnapshot} from './types'
 
@@ -226,11 +226,10 @@ export function fleetMentions(text:string,workers:readonly TrayWorkerSnapshot[],
   let entry=jobEntriesByRef.get(ref)
   if(!entry){
    const label=job.label.replace(/\s+/g,' ').trim()
-   const status=job.status==='paused'?'running':job.status==='unlisted'?'stopped':job.status
    entry={
     kind:'job',
     href:'job://'+ref,
-    status,
+    status:jobDisplayStatus(job),
     preferred:label||ref,
     fallback:job.kind==='remote'&&/^(?:rj_[0-9a-f]{32}|rt_[0-9a-f]+(?:_\d+)?)$/.test(job.id)?'proc://'+job.id:'proc://'+ref,
     occurrences:[],

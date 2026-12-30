@@ -1,5 +1,5 @@
 import {FleetChrome,btn,col,doneGroup,donePageOps,doneRef,fleetJobs,isLive,modelLine,oneLine,row,txt,updateChildren,updateView,workerActions,type FleetJob,type ProviderDone,type ViewNode} from './fleet-chrome'
-import {foregroundJobs,outputLimit,type BackgroundJob} from './background-jobs'
+import {foregroundJobs,isActiveJob,jobDisplayStatus,outputLimit,type BackgroundJob} from './background-jobs'
 import {InspectorIdentity} from './inspector-identity'
 import {jobWidgetNode,parseJobProgress} from './job-progress'
 export {tapeNode} from './fleet-chrome'
@@ -314,10 +314,11 @@ function remoteStateTone(state:string){
  if(state==='done')return 'success'
  if(state==='failed'||state==='timed_out')return 'error'
  if(state==='cancelled'||state==='canceled')return 'muted'
- if(state==='running')return 'accent'
+ if(state==='running'||state==='connecting'||state==='dispatching')return 'accent'
  return 'warning'
 }
 function remoteStateLabel(state:string){
+ if(state==='awaiting_approval')return 'awaiting approval'
  return state==='timed_out'?'timeout':state==='canceled'?'cancelled':state
 }
 function hostText(host:Props){
@@ -620,12 +621,19 @@ function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded,nat
     else if(text)label(byteLabel(Buffer.byteLength(text)))
     break
    }
+   const jobId=stringField(r.job_id)||stringField(args.job_id)
+   if(r.wait_interrupted===true){
+    verb='Wait'
+    target=jobId
+    label('interrupted','warning')
+    preview='Remote job not cancelled'
+    body(stringField(r.note)||preview)
+    break
+   }
    verb=action==='cancel'?'Cancel':action==='wait'?'Wait':'Status'
-   const host=stringField(r.host)||stringField(args.host)||'remote'
-   target=host
+   target=stringField(r.host)||stringField(args.host)||'remote'
    const state=remoteState(r.state??args.state,settled,r)
    label(remoteStateLabel(state),remoteStateTone(state))
-   const jobId=stringField(r.job_id)||stringField(args.job_id)
    const exit=Number.isFinite(r.exitCode)?r.exitCode:undefined
    meta=exit!==undefined?'exit '+exit:''
    const cwd=stringField(r.cwd)||stringField(args.cwd)
@@ -754,7 +762,13 @@ function eventRows(w:TrayWorkerSnapshot){
  ],{state:e.state}))
 }
 function peekNode(w:TrayWorkerSnapshot,ref:string,readOnly:boolean){
- const activeJob=w.jobs?.find(j=>j.endedAt==null)??w.jobs?.at(-1)
+ let activeJob=w.jobs?.find(isActiveJob)
+ if(!activeJob&&w.jobs){
+  for(let i=w.jobs.length-1;i>=0;i--){
+   const job=w.jobs[i]
+   if(job.kind!=='remote'){activeJob=job;break}
+  }
+ }
  const progress=parseJobProgress(activeJob?.output??'')??parseJobProgress(w.output??'')
  return col('orch.tray.peek','omp.tray.peek',[
   row('orch.tray.peek.head','omp.tray.peek.head',[
@@ -3778,7 +3792,7 @@ export class TspProxy{
    if(!this.dockVisible(jobs))return false
    if(visibleName(jobs))return true
   }
-  return foreground?.filter(job=>job.endedAt==null).slice(0,3).some(job=>matches(job.label))??false
+  return foreground?.filter(isActiveJob).slice(0,3).some(job=>matches(job.label))??false
  }
  private activeWorkingLabel(){
   if(this.surfaceKind!=='acp'||this.viewingWorkerId)return
@@ -3829,13 +3843,13 @@ export class TspProxy{
    if(progress)return progress
   }
   for(const job of this.events.jobs?.()??[]){
-   if(job.endedAt!=null)continue
+   if(!isActiveJob(job))continue
    const progress=parseJobProgress(job.output)
    if(progress)return progress
   }
   if(runningWorkers.length===1){
    const w=runningWorkers[0]
-   const job=w.jobs?.find(j=>j.endedAt==null)
+   const job=w.jobs?.find(isActiveJob)
    return parseJobProgress(job?.output??'')??parseJobProgress(w.output??'')
   }
  }
@@ -4744,8 +4758,8 @@ export class TspProxy{
   const workers=this.events.workers()
   const jobs=this.events.jobs?.()??[]
   return JSON.stringify([
-   workers.map(worker=>[worker.id,worker.name,worker.status,(worker.jobs??[]).map(job=>[job.id,job.sessionId,job.kind,job.label,job.status])]),
-   jobs.map(job=>[job.id,job.sessionId,job.kind,job.label,job.status,(job as BackgroundJob&{ref?:string}).ref]),
+   workers.map(worker=>[worker.id,worker.name,worker.status,(worker.jobs??[]).map(job=>[job.id,job.sessionId,job.kind,job.label,jobDisplayStatus(job)])]),
+   jobs.map(job=>[job.id,job.sessionId,job.kind,job.label,jobDisplayStatus(job),(job as BackgroundJob&{ref?:string}).ref]),
   ])
  }
  private refreshMarks(ops:any[][]){
@@ -5547,7 +5561,7 @@ export class TspProxy{
   const anchor=native?this.nativePeekId??null:this.composerId??null
   const activityId='orch.hud.activity'
   const dockTodos=this.dockTodoNodes()
-  const hasActiveJobs=this.fleet.jobsEnabled&&!this.viewingWorkerId&&(!!this.events.jobs?.().some(j=>j.endedAt==null)||workers.some(w=>w.jobs?.some(j=>j.endedAt==null)))
+  const hasActiveJobs=this.fleet.jobsEnabled&&!this.viewingWorkerId&&(!!this.events.jobs?.().some(isActiveJob)||workers.some(w=>w.jobs?.some(isActiveJob)))
   const showHud=(workers.length>0||dockTodos.length>0||hasActiveJobs)&&!this.nativeHudActivityId
   const sameTray=previous?.id===tray.id?previous:undefined
   const oldChildren=sameTray?.c??[]
@@ -7250,8 +7264,9 @@ function remoteJobsFrom(value:unknown):BackgroundJob[]|undefined{
   if(!('startedAt' in raw)||typeof raw.startedAt!=='number'||!Number.isFinite(raw.startedAt)||!('status' in raw))continue
   const status=raw.status
   if(status!=='running'&&status!=='paused'&&status!=='done'&&status!=='failed'&&status!=='stopped'&&status!=='unlisted')continue
-  const active=status==='running'||status==='paused'
-  const endedAt=active?undefined:'endedAt' in raw&&typeof raw.endedAt==='number'&&Number.isFinite(raw.endedAt)?raw.endedAt:raw.startedAt
+  const unsettled=status==='running'||status==='paused'
+  const stage=status==='paused'&&raw.id.startsWith('rj_')&&'remoteStage' in raw?raw.remoteStage:undefined
+  const endedAt=!unsettled&&'endedAt' in raw&&typeof raw.endedAt==='number'&&Number.isFinite(raw.endedAt)?raw.endedAt:undefined
   const key='remote\0'+raw.id
   if(seen.has(key))continue
   seen.add(key)
@@ -7263,7 +7278,8 @@ function remoteJobsFrom(value:unknown):BackgroundJob[]|undefined{
    id:raw.id,sessionId:raw.sessionId,kind:'remote',label:raw.label.trim().slice(0,200),
    ...(command?{command}:{}),...(cwd?{cwd}:{}),startedAt:raw.startedAt,
    ...(endedAt!=null?{endedAt}:{}),...(exitCode!=null?{exitCode}:{}),
-   status,output:raw.output.slice(-outputLimit),cancellable:active&&cancellable,
+   ...(stage==='connecting'||stage==='awaiting_approval'||stage==='dispatching'?{remoteStage:stage}:{}),
+   status,output:raw.output.slice(-outputLimit),cancellable:unsettled&&cancellable,
   })
  }
  return jobs

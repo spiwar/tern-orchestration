@@ -1,5 +1,5 @@
 import type {TrayWorkerSnapshot,WorkerStatus} from './types'
-import type {BackgroundJob} from './background-jobs'
+import {isActiveJob,jobDisplayStatus,type BackgroundJob} from './background-jobs'
 import {jobHovercardNode,jobWidgetNode,parseJobProgress} from './job-progress'
 import {providerProfile} from './provider-profiles'
 import {formatModelLabel} from './model-icons'
@@ -148,6 +148,16 @@ export function fleetJobs(workers:TrayWorkerSnapshot[],foreground:BackgroundJob[
  return jobs
 }
 
+function remotePauseLabel(job:FleetJob){
+ if(job.kind!=='remote'||job.status!=='paused')return
+ switch(job.remoteStage){
+  case 'connecting':return 'Connecting'
+  case 'awaiting_approval':return 'Awaiting approval'
+  case 'dispatching':return 'Dispatching'
+  default:return 'Unknown'
+ }
+}
+
 function span(id:string,label:string,t0:number,t1:number|undefined,state:string,kind:string|undefined,target:object,exitCode?:number,command?:string){
  const timing={t0,t1:t1??undefined,state:exitCode!=null&&exitCode!==0?'err':state,exitCode}
  return row(id,'omp.tape.span',command?[row(id+'.cmd','omp.tape.cmd',[],{...timing,label:oneLine(command)})]:[],{...timing,label,kind,target})
@@ -170,20 +180,28 @@ export function tapeNode(workers:TrayWorkerSnapshot[],jobs=fleetJobs(workers),fo
  })
  for(const j of jobs){
   const id='orch.tape.'+j.ref
-  const status=j.status==='paused'?'running':j.status==='unlisted'?'stopped':j.status
+  const status=jobDisplayStatus(j)
+  const lane={kind:'job',ref:j.ref,status,name:j.label,meta:j.cwd,actions:{click:'tray.open='+j.ref}}
+  const pause=remotePauseLabel(j)
+  if(pause||(status!=='running'&&j.endedAt==null)){
+   if(pause)lane.meta=j.cwd?pause+' · '+j.cwd:pause
+   lanes.push(col(id,'omp.tape.lane',[],lane))
+   continue
+  }
   const command=j.command&&unwrapShellCommand(j.command)
   const label=j.command&&j.label===j.command?summarizeShellCommand(j.command):j.label
   lanes.push(col(id,'omp.tape.lane',[
    span(id+'.run',label,j.startedAt,j.endedAt,status==='running'?'run':status==='done'?'ok':'err',j.kind,{kind:'job',value:j.ref},j.exitCode,command)
-  ],{kind:'job',ref:j.ref,status,name:j.label,meta:j.cwd,actions:{click:'tray.open='+j.ref}}))
+  ],lane))
  }
  const first=Math.min(start??now,...lanes.flatMap(l=>l.c.map(s=>s.p.t0)))
  return {id:'orch.overlay.tape',k:'overlay',p:{role:'omp.overlay.tape',size:'full',modal:true},c:[col('orch.tape','omp.tape',lanes,{start:first,now,follow,actions:{menu:actions}})]}
 }
 
 export function jobsStrip(jobs:FleetJob[],enabled:boolean){
- const active=jobs.filter(j=>j.endedAt==null&&!j.owner)
- if(!enabled||!active.length)return
+ if(!enabled)return
+ const active=jobs.filter(j=>!j.owner&&isActiveJob(j))
+ if(!active.length)return
  const rows=active.slice(0,3).map(j=>{
   const id='orch.job.'+j.ref,progress=parseJobProgress(j.output)
   const tail=progress?[progress.label,progress.stage].filter(Boolean).join(' · '):oneLine(j.output.slice(-80))
@@ -206,10 +224,11 @@ function jobTabTone(status:FleetJob['status']){
  return status==='failed'?'error':status==='done'?'success':status==='running'?'accent':'muted'
 }
 export function jobsOverlay(jobs:FleetJob[],selected:FleetJob,follow:boolean,output:string,canCancel:boolean|((job:FleetJob)=>boolean),notice?:{text:string;tone?:string}){
- const id='orch.jobs',progress=parseJobProgress(output)
+ const pause=remotePauseLabel(selected)
+ const id='orch.jobs',progress=pause?undefined:parseJobProgress(output)
  const canCancelJob=(job:FleetJob)=>typeof canCancel==='function'?canCancel(job):canCancel
  const items=jobs.map(j=>({
-  id:j.ref,label:oneLine(j.label),badge:j.exitCode==null?j.status:'exit '+j.exitCode,tone:jobTabTone(j.status),
+  id:j.ref,label:oneLine(j.label),badge:remotePauseLabel(j)??(j.exitCode==null?j.status:'exit '+j.exitCode),tone:jobTabTone(j.status),
   title:j.command??j.label,
   ...(j.cancellable&&j.endedAt==null&&canCancelJob(j)?{close:'Cancel '+oneLine(j.label)}:{}),
  }))
@@ -225,8 +244,8 @@ export function jobsOverlay(jobs:FleetJob[],selected:FleetJob,follow:boolean,out
     txt(id+'.command','omp.jobs.command',selected.command??selected.label),
     ...(selected.cwd?[txt(id+'.cwd','omp.jobs.cwd',selected.cwd)]:[]),
     row(id+'.controls','omp.jobs.controls',[
-     txt(id+'.status','omp.jobs.status',selected.status+(selected.exitCode==null?'':' · exit '+selected.exitCode)),
-     elapsed(id+'.time',selected.startedAt,selected.endedAt),
+     txt(id+'.status','omp.jobs.status',pause??selected.status+(selected.exitCode==null?'':' · exit '+selected.exitCode)),
+     ...(!pause&&(selected.endedAt!=null||isActiveJob(selected))?[elapsed(id+'.time',selected.startedAt,selected.endedAt)]:[]),
      ...(selected.cancellable&&selected.endedAt==null&&canCancelJob(selected)?[btn(id+'.cancel','Cancel job','orch.jobs.cancel='+selected.ref)]:[]),
     ]),
     ...(notice?[txt(id+'.notice','',notice.text,{tone:notice.tone??'error'})]:[]),

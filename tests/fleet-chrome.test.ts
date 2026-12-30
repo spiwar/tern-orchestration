@@ -213,6 +213,31 @@ test('Jobs strip requires jobs and dock, withdraws when empty and the viewer fre
  expect(ops()).toContainEqual(['del','orch.hud.jobs'])
 })
 
+test('unknown remote jobs stay in Jobs and Tape without a running or stopped timer',()=>{
+ for(const endedAt of [undefined,200]){
+  const remote=job({kind:'remote',id:'rj_'+'a'.repeat(32),label:'Remote build',status:'paused',endedAt})
+  const native=job({status:'paused'})
+  const jobs=[remote,native]
+  const [entry,queued]=fleetJobs([],jobs)
+  const {p,ops,act}=setup([],{jobs:()=>jobs})
+  p.input(event({ev:'features',features:['dock','jobs']}))
+  const strip=ops().find(op=>op[0]==='add'&&op[1]==='orch.hud.jobs')![4]
+  expect(strip.c.map((row:any)=>row.p.ref)).toEqual([queued.ref])
+  act('tray.open='+entry.ref)
+  const body=ops().find(op=>op[0]==='add'&&op[1]==='orch.overlay.jobs')![4].c[0]
+  const tabs=body.c[0].c.find((n:any)=>n.p.role==='omp.jobs.tabs')
+  expect(tabs.p.items.find((item:any)=>item.id===entry.ref)).toMatchObject({label:remote.label,badge:'Unknown'})
+  const controls=body.c[1].c.find((n:any)=>n.p.role==='omp.jobs.controls')
+  expect(controls.c.find((n:any)=>n.p.role==='omp.jobs.status').p.text).toBe('Unknown')
+  expect(controls.c.some((n:any)=>n.k==='elapsed')).toBe(false)
+  const lanes=tapeNode([],[entry,queued]).c[0].c
+  expect(lanes[0].p).toMatchObject({ref:entry.ref,status:'unknown',actions:{click:'tray.open='+entry.ref}})
+  expect(lanes[0].p.meta).toContain('Unknown')
+  expect(lanes[0].c).toEqual([])
+  expect(lanes[1].c[0].p.state).toBe('run')
+ }
+})
+
 test('Only an active, specifically cancellable job with a handler can be cancelled',()=>{
  const cancelled:string[]=[]
  let readOnly=false
