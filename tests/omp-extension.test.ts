@@ -450,10 +450,27 @@ async function workerTools(sessionId?:string){
  const mock=mockPi(dir,sessionId?{getSessionFile:()=>undefined,getSessionId:()=>sessionId}:undefined)
  mock.start()
  await eventually(()=>mock.widgets.length>0)
- const {worker_id,dispatch_id}=(await mock.call('delegate_task',{task:'Review changes',name:'Review'})).details
+ const delegated=await mock.call('delegate_task',{task:'Review changes',name:'Review'})
+ const {worker_id,dispatch_id}=delegated.details
  await eventually(()=>mock.widgets.at(-1)?.[0]?.startsWith('Review · '))
- return {broker,mock,worker_id,dispatch_id}
+ return {broker,mock,worker_id,dispatch_id,delegated}
 }
+
+test('native delegate includes coordination only in the parallel worker receipt',async()=>{
+ const {mock,delegated}=await workerTools('native-parallel')
+ const first=JSON.parse(delegated.content[0].text)
+ expect(first).not.toHaveProperty('coordination')
+ const result=await mock.call('delegate_task',{task:'Check coverage',name:'Coverage'})
+ const second=JSON.parse(result.content[0].text)
+ expect(second).toMatchObject({
+  worker_id:result.details.worker_id,dispatch_id:result.details.dispatch_id,worker:{name:'Coverage',status:'running'},
+  next:first.next,coordination:expect.stringMatching(/^2 workers run together.*send_to_worker.*never to announce edits.*list_agents/),
+ })
+ expect(result.content).toHaveLength(1)
+ await eventually(()=>mock.widgets.at(-1)?.some(line=>line.includes('Coverage')))
+ expect(mock.messages).toEqual([])
+ expect(mock.notices).toEqual([])
+})
 
 function compactLine(component:any){
  expect(component.isTranscriptBlockCompact()).toBe(true)

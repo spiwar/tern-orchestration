@@ -667,7 +667,13 @@ export class Broker implements RuntimeHooks{
    if(binding)this.requireBinding(binding)
    this.sessions.guardWorker(binding,result.worker_id)
    const worker=u.searchParams.get('worker')==='1'?this.store.worker(result.worker_id):undefined
-   return json(worker?{...result,worker:ompWorker(worker)}:result)
+   const active=binding&&!result.idempotent_replay?this.store.db.query<{n:number},[string,string]>(`
+    SELECT COUNT(*) AS n FROM workers
+    WHERE coordinatorId=? AND status IN ('running','queued') AND NOT dismissed AND interruptedAt IS NULL
+    HAVING MAX(id=(SELECT workerId FROM dispatches WHERE id=? AND status='running'))
+   `).get(binding.id,result.dispatch_id)?.n:undefined
+   const coordination=active&&active>=2?`${active} workers run together. Overlapping files? Give each file one owner via send_to_worker; siblings message only to unblock, never to announce edits. list_agents shows active workers.`:undefined
+   return json({...result,worker:worker?ompWorker(worker):undefined,coordination})
   }
   if((p==='/api/window/delegate'||p==='/api/window/message')&&req.method==='POST'){
    this.requireWindow(req)

@@ -219,6 +219,26 @@ test('JSON-RPC responses receive empty acknowledgments and are omitted from batc
  expect(await mixed.json()).toEqual([{jsonrpc:'2.0',id:3,result:{}}])
 })
 
+test('MCP delegate advises once when a second worker is active under the same coordinator',async()=>{
+ const b=await start()
+ const binding=b.attachCoordinator({pane:'p',windowKey:'win',connection:'conn',provider:'codex',sessionId:'s'})
+ const send=client(b.url+'/mcp',{...bearer(b.token),'x-tern-pane':binding.pane,'x-tern-connection':binding.connection,'x-tern-generation':String(binding.generation)})
+ const delegate=async(task:string)=>data(await send(call('delegate_task',{task,client_request_id:task})))
+ const done=await delegate('Research')
+ expect(done).not.toHaveProperty('coordination')
+ b.reportDone(done.worker_id,done.dispatch_id,{outcome:'done',subject:'Finished',summary:'Research complete'})
+ await b.delegate({task:'Foreign'},b.attachCoordinator({pane:'other',windowKey:'win',connection:'other',provider:'codex',sessionId:'other'}))
+ const first=await delegate('Implement')
+ expect(first).not.toHaveProperty('coordination')
+ const second=await delegate('Review')
+ expect(second.coordination).toMatch(/^2 workers run together.*send_to_worker.*never to announce edits.*list_agents/)
+ expect(second.next).toBe(first.next)
+ expect(second.next).toContain('Completion will wake this chat automatically.')
+ expect(await delegate('Review')).toEqual({
+  worker_id:second.worker_id,dispatch_id:second.dispatch_id,status:'running',idempotent_replay:true,next:first.next,
+ })
+})
+
 test('worker and coordinator MCP tools are scoped to the authenticated role and active worker',async()=>{
  const tokens=new Map<string,string>()
  const b=await start((w,_,opts)=>{
