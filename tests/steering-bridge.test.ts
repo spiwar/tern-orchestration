@@ -24,8 +24,9 @@ const endTurn=(id:AcpId=1)=>({jsonrpc:'2.0',id,result:{stopReason:'end_turn'}})
 const cancelError=wire({id:1,error:{code:-32800,message:'Cancelled'}})
 
 async function setup(agent='devin',initialize:AcpMessage={},options:SteeringBridgeOptions={},extra:AcpMiddleware[]=[]){
- const toAgent:(AcpFrame|AcpMessage)[]=[],toClient:(AcpFrame|AcpMessage)[]=[]
+ const toAgent:(AcpFrame|AcpMessage)[]=[],toClient:(AcpFrame|AcpMessage)[]=[],interrupts:string[]=[]
  const gateway=new AcpGateway({
+  onInterrupt:sessionId=>interrupts.push(sessionId),
   middleware:[steeringBridgeMiddleware(agent,options),...extra],
   sendToAgent:value=>toAgent.push(value),sendToClient:value=>toClient.push(value),
  })
@@ -41,7 +42,7 @@ async function setup(agent='devin',initialize:AcpMessage={},options:SteeringBrid
   void gateway.fromAgent(frame)
   expect(toClient.at(-1)).toBe(frame)
  }
- return {gateway,toAgent,toClient,init,initialized,prompt,tool}
+ return {gateway,toAgent,toClient,init,initialized,prompt,tool,interrupts}
 }
 
 test('native providers, aliases and advertised capabilities pass through byte-for-byte',async()=>{
@@ -72,6 +73,21 @@ test('non-native agents advertise top-level steering and let idle Tern submit th
   expect(h.toAgent).toEqual([])
   expect(h.gateway.router.pending.toAgent.size).toBe(0)
  }
+})
+
+test('Copilot steering releases the wait before the tool boundary and bridge cancellation does not repeat it',async()=>{
+ const h=await setup('copilot',{},{batchSettleMs:0})
+ await h.prompt()
+ h.tool('remote','in_progress','tool_call')
+ await h.gateway.fromClient(steer(2))
+ expect(h.interrupts).toEqual(['s'])
+ expect(h.toAgent.slice(1)).toEqual([])
+ h.tool('remote','completed')
+ expect(h.toAgent.slice(1)).toEqual([cancel()])
+ await h.gateway.fromAgent(end())
+ expect(h.toClient.slice(-2)).toEqual([endTurn(),result(2)])
+ await h.prompt(3)
+ expect(h.interrupts).toEqual(['s'])
 })
 
 test('no tools cancels immediately once and waits for the forwarded prompt even across async middleware',async()=>{

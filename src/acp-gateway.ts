@@ -2,6 +2,7 @@ import {BackgroundJobs,jobPublisher,type BackgroundJob} from './background-jobs'
 import {publishFork,validFork,type ForkEdge} from './session-lineage'
 import {spawn,type ChildProcess} from 'node:child_process'
 import {overseerGatewayConfigured,overseerGatewayMiddleware,overseerGatewayStatus} from './overseer-gateway'
+import {interruptRemote,isUserPrompt} from './remote-input'
 import {coverage,launchHooks} from './overseer-hooks'
 import {randomUUID} from 'node:crypto'
 import type {Readable,Writable} from 'node:stream'
@@ -225,7 +226,9 @@ export class AcpGateway{
  private readonly middleware:AcpMiddleware[]
  private readonly out:Record<AcpDirection,Send>
  private closedReason?:string
- constructor(opts:{sendToAgent:Send;sendToClient:Send;middleware?:AcpMiddleware[];facts?:AcpStateFacts}){
+ private readonly onInterrupt?:(sessionId:string)=>void
+ constructor(opts:{sendToAgent:Send;sendToClient:Send;middleware?:AcpMiddleware[];facts?:AcpStateFacts;onInterrupt?:(sessionId:string)=>void}){
+  this.onInterrupt=opts.onInterrupt
   this.out={toAgent:opts.sendToAgent,toClient:opts.sendToClient}
   this.middleware=opts.middleware??[]
   this.facts=opts.facts??new AcpStateFacts()
@@ -363,6 +366,19 @@ export class AcpGateway{
  private observeClientResponse(message:AcpMessage){
   for(const middleware of this.middleware)middleware.onClientResponse?.(message)
  }
+ private observeInterrupt(message:AcpMessage){
+  if(!this.onInterrupt)return
+  const sessionId=sessionOf(message.params)
+  if(!sessionId||message.replay===true||message.params.replay===true||message.params._meta?.replay===true)return
+  if(message.method!=='session/cancel'&&(!isRequest(message)||!turnMethods.has(message.method)||this.router.get('toAgent',message.id)))return
+  let active=false
+  for(const entry of this.router.pending.toAgent.values()){
+   if(entry.sessionId!==sessionId||entry.settle)continue
+   if(entry.method==='session/load'||entry.method==='session/resume')return
+   if(entry.method==='session/prompt'&&!entry.cancelled)active=true
+  }
+  if(active&&(message.method==='session/cancel'||isUserPrompt(message.params.prompt)))this.onInterrupt(sessionId)
+ }
  fromClient(frame:AcpFrame):Promise<void>{
   const message=parse(frame)
   if(!message){this.out.toAgent(frame);return Promise.resolve()}
@@ -375,6 +391,7 @@ export class AcpGateway{
    }
    return Promise.resolve()
   }
+  this.observeInterrupt(message)
   if(isCancel(message))return this.cancel('toAgent',message,frame)
   if(!isRequest(message)){this.out.toAgent(frame);return Promise.resolve()}
   let current=message,optional:PendingAcpRequest['optional']
@@ -509,8 +526,8 @@ export async function runAcpGateway(command:string[],opts:AcpGatewayRunOptions={
  const provider=opts.provider?.toLowerCase()
  const baseEnv=opts.env??process.env
  const {TERN_ORCH_JOB_SINK,TERN_ORCH_MCP_URL,TERN_ORCH_MCP_TOKEN,...env}=baseEnv
- const overseerEnabled=overseerGatewayConfigured(baseEnv)
- const initialStatus=overseerEnabled&&provider==='claude'?await overseerGatewayStatus(baseEnv):undefined
+ const managed=overseerGatewayConfigured(baseEnv)
+ const initialStatus=managed&&provider==='claude'?await overseerGatewayStatus(baseEnv):undefined
  const initialEnforcing=initialStatus?.enabled===true&&initialStatus.mode==='enforce'
  const hook=initialEnforcing&&provider?launchHooks(provider,{kind:'coordinator',env,cliPath:env.TERN_ORCH_CLI,bunExe:env.TERN_ORCH_BUN}):undefined
  if(hook&&!hook.installed&&hook.note)stderr.write(`acp-gateway: overseer hooks: ${hook.note}\n`)
@@ -536,7 +553,7 @@ export async function runAcpGateway(command:string[],opts:AcpGatewayRunOptions={
  let finished=false
  let statusCheck:Promise<void>|undefined
  const checkCoverage=()=>{
-  if(!overseerEnabled||provider!=='claude'||hook?.installed)return Promise.resolve()
+  if(!managed||provider!=='claude'||hook?.installed)return Promise.resolve()
   if(statusCheck)return statusCheck
   statusCheck=(async()=>{
    const status=await overseerGatewayStatus(baseEnv)
@@ -548,7 +565,7 @@ export async function runAcpGateway(command:string[],opts:AcpGatewayRunOptions={
  }
  const coverageMiddleware:AcpMiddleware={
   async onClientRequest(message){
-   if(!overseerEnabled||provider!=='claude'||hook?.installed)return
+   if(!managed||provider!=='claude'||hook?.installed)return
    if(typeof message.method!=='string'||!/^session\/(new|load|fork|resume|prompt)$/.test(message.method))return
    await checkCoverage()
   },
@@ -561,7 +578,7 @@ export async function runAcpGateway(command:string[],opts:AcpGatewayRunOptions={
    if(params!==message.params)return {...message,params}
   },
  }:undefined
- const overseer=overseerEnabled?overseerGatewayMiddleware(provider??'',overseerEnv,{
+ const overseer=managed?overseerGatewayMiddleware(provider??'',overseerEnv,{
   onError:message=>stderr.write(`acp-gateway: overseer: ${message}\n`),
  }):undefined
  const middleware=[
@@ -572,6 +589,9 @@ export async function runAcpGateway(command:string[],opts:AcpGatewayRunOptions={
  ]
  const gateway=new AcpGateway({
   middleware,facts:opts.facts,
+  onInterrupt:managed&&provider&&provider!=='omp'
+   ?sessionId=>{void interruptRemote(provider,baseEnv,sessionId)}
+   :undefined,
   sendToAgent:value=>{if(!finished&&!agentIn.destroyed&&!agentIn.writableEnded&&!agentIn.write(encode(value)))input.pause()},
   sendToClient:value=>{if(!finished&&!output.destroyed&&!output.writableEnded&&!output.write(encode(value)))agentOut.pause()},
  })

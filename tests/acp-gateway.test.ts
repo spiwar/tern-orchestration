@@ -9,14 +9,15 @@ import {embedManifest,extractManifest,mediaAttachmentMiddleware,type MediaManife
 import {foregroundJobs} from '../src/background-jobs'
 import {imageBlob} from '../src/read-image-preview'
 import {RELAY_MIN_BYTES} from '../src/image-relay'
+import {interruptRemote} from '../src/remote-input'
 
 const decode=(value:AcpMessage|AcpFrame)=>{
  try{return typeof value==='string'||Buffer.isBuffer(value)?JSON.parse(String(value)):value}catch{return {raw:String(value)}}
 }
-function harness(middleware:AcpMiddleware[]=[]){
+function harness(middleware:AcpMiddleware[]=[],onInterrupt?:(sessionId:string)=>void){
  const agent:AcpMessage[]=[],client:AcpMessage[]=[],raw:{agent:(AcpMessage|AcpFrame)[];client:(AcpMessage|AcpFrame)[]}={agent:[],client:[]}
  const gateway=new AcpGateway({
-  middleware,
+  middleware,onInterrupt,
   sendToAgent:value=>{raw.agent.push(value);agent.push(decode(value))},
   sendToClient:value=>{raw.client.push(value);client.push(decode(value))},
  })
@@ -117,6 +118,90 @@ test('cancellation marks only the matching direction and session and reaches onC
  expect(seen).toEqual([[7],[8],[7]])
  expect(h.agent.at(-1)).toEqual({jsonrpc:'2.0',method:'session/cancel',params:{sessionId:'b'}})
  expect(h.client.at(-1)).toEqual({jsonrpc:'2.0',method:'$/cancelRequest',params:{id:7}})
+})
+
+test('Codex steering and AGY overlapping prompts interrupt only a pending same-session prompt',async()=>{
+ for(const method of ['_session/steering','session/prompt']){
+  const interrupts:string[]=[]
+  const h=harness([],id=>interrupts.push(id))
+  const params={sessionId:'s',prompt:[{type:'text',text:'adjust the command'}]}
+  await h.fromClient({id:1,method:'session/prompt',params})
+  await h.fromClient({id:2,method,params:{...params,sessionId:'other'}})
+  expect(interrupts).toEqual([])
+  await h.fromClient({id:3,method,params})
+  expect(interrupts).toEqual(['s'])
+  await h.fromAgent({id:3,result:{}})
+  await h.fromAgent({id:1,result:{stopReason:'end_turn'}})
+  await h.fromClient({id:4,method,params})
+  expect(interrupts).toEqual(['s'])
+  expect(h.agent.map(m=>m.id)).toEqual([1,2,3,4])
+ }
+})
+
+test('empty input, replay, notifications and synthetic wakes do not interrupt; user Stop interrupts once',async()=>{
+ const interrupts:string[]=[]
+ const h=harness([],id=>interrupts.push(id))
+ const params={sessionId:'s',prompt:[{type:'text',text:'work'}]}
+ await h.fromClient({id:1,method:'session/prompt',params})
+ await h.fromClient({id:2,method:'session/resume',params:{sessionId:'s'}})
+ await h.fromClient({id:3,method:'_session/steering',params})
+ await h.fromAgent({id:2,result:{}})
+ await h.fromClient({id:4,method:'session/prompt',params:{...params,_meta:{replay:true}}})
+ await h.fromClient({method:'_session/steering',params})
+ await h.fromAgent({method:'session/cancel',params:{sessionId:'s'}})
+ const wakes=['','  ','[Overseer] adjust','Peer message msg_abc (thread thr_def, 1/6) from peer',
+  'Worker w_ab12 done: built.','Worker w_ab12 asks: Continue?','[Remote job rj_ab12 done on host] exit 0.',
+  'Follow-up instructions queued while you were working:\n\n1. [Overseer] adjust']
+ for(const [id,text] of wakes.entries()){
+  await h.fromClient({id:10+id,method:'session/prompt',params:{sessionId:'s',prompt:[{type:'text',text}]}})
+ }
+ expect(interrupts).toEqual([])
+ await h.fromClient({id:20,method:'_session/steering',params:{sessionId:'s',prompt:[{type:'image',data:'AQ=='}]}})
+ expect(interrupts).toEqual(['s'])
+ await h.fromClient({method:'session/cancel',params:{sessionId:'s'}})
+ await h.fromClient({method:'session/cancel',params:{sessionId:'s'}})
+ expect(interrupts).toEqual(['s','s'])
+})
+
+test('remote interruption requires the current writable managed session and sends no prompt data',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'acp-interrupt-'))
+ const env={TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_WINDOW_PANE:'pane',TERN_ORCH_CONNECTION:'conn'}
+ const binding={sessionId:'s',generation:7,provider:'codex',readOnly:false}
+ const sent:{method:string;path:string;body:unknown;headers:Headers}[]=[]
+ const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
+  const url=new URL(req.url)
+  if(url.pathname==='/api/coordinators/current'&&url.searchParams.get('pane')==='pane'&&url.searchParams.get('connection')==='conn')return Response.json(binding)
+  sent.push({method:req.method,path:url.pathname,body:await req.json(),headers:req.headers})
+  return Response.json({ok:true})
+ }})
+ try{
+  writeFileSync(env.TERN_ORCH_BROKER,JSON.stringify({url:server.url.origin,token:'coord-token'}))
+  await interruptRemote('codex',{...env,TERN_ORCH_WORKER_ID:'worker'},'s')
+  await interruptRemote('codex',{...env,TERN_ORCH_GENERATION:'6'},'s')
+  await interruptRemote('agy',env,'s')
+  await interruptRemote('codex',env,'other')
+  binding.readOnly=true
+  await interruptRemote('codex',env,'s')
+  expect(sent).toEqual([])
+  binding.readOnly=false
+  binding.provider='Custom'
+  await interruptRemote('custom',env,'s')
+  expect(sent).toEqual([])
+  binding.provider='github-copilot'
+  await interruptRemote('copilot',env,'s')
+  expect(sent).toHaveLength(1)
+  expect(sent[0]).toMatchObject({method:'POST',path:'/api/remote/interrupt'})
+  expect(sent[0].body).toEqual({sessionId:'s'})
+  expect(Object.fromEntries(sent[0].headers)).toMatchObject({
+   authorization:'Bearer coord-token','x-tern-pane':'pane','x-tern-connection':'conn','x-tern-generation':'7',
+  })
+  binding.provider='codex'
+  await interruptRemote('codex',env,'s')
+  expect(sent).toHaveLength(2)
+ }finally{
+  server.stop(true)
+  rmSync(dir,{recursive:true,force:true})
+ }
 })
 
 test('unchanged frames pass through byte-for-byte while replacements and drops apply in order',async()=>{

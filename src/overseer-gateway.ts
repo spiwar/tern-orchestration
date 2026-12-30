@@ -115,7 +115,7 @@ function hasImageBlocks(content:unknown):boolean{
  return false
 }
 
-function readBrokerFile(path:string):Broker|undefined{
+export function readBrokerFile(path:string):Broker|undefined{
  try{
   const parsed=JSON.parse(readFileSync(path,'utf8'))
   if(isObject(parsed)&&typeof parsed.url==='string'&&/^http:\/\/127\.0\.0\.1:\d+$/.test(parsed.url)
@@ -129,7 +129,7 @@ export function overseerGatewayConfigured(env:NodeJS.ProcessEnv=process.env):boo
  return !!(env.TERN_ORCH_BROKER&&env.TERN_ORCH_CONNECTION&&(env.TERN_PANE||env.TERN_WINDOW_PANE))
 }
 
-export interface OverseerBinding{generation:string;sessionId?:string;readOnly:boolean}
+export interface OverseerBinding{generation:string;sessionId?:string;provider?:string;readOnly:boolean}
 
 export interface OverseerGatewayStatus{enabled:boolean;mode?:Mode;binding:OverseerBinding}
 
@@ -160,9 +160,9 @@ export async function overseerGatewayStatus(env:NodeJS.ProcessEnv=process.env,op
  return
 }
 
-export async function resolveOverseerBinding(env:NodeJS.ProcessEnv=process.env,opts:OverseerGatewayOptions={}):Promise<OverseerBinding|undefined>{
+export async function resolveOverseerBinding(env:NodeJS.ProcessEnv=process.env,opts:OverseerGatewayOptions&{broker?:Broker}={}):Promise<OverseerBinding|undefined>{
  if(!overseerGatewayConfigured(env))return
- const info=readBrokerFile(opts.brokerPath??env.TERN_ORCH_BROKER!)
+ const info=opts.broker??readBrokerFile(opts.brokerPath??env.TERN_ORCH_BROKER!)
  if(!info)return
  const query=new URLSearchParams({pane:env.TERN_PANE||env.TERN_WINDOW_PANE!,connection:env.TERN_ORCH_CONNECTION!})
  try{
@@ -180,6 +180,7 @@ export async function resolveOverseerBinding(env:NodeJS.ProcessEnv=process.env,o
    return{
     generation:String(data.generation),
     sessionId:typeof data.sessionId==='string'&&data.sessionId?data.sessionId:undefined,
+    provider:typeof data.provider==='string'?data.provider:undefined,
     readOnly:data.readOnly===true,
    }
   }
