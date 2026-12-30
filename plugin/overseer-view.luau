@@ -17,10 +17,10 @@ local function header(state, summary, reviewer)
 	elseif state.disconnected then
 		table.insert(items, ui.badge("Disconnected", "warning"))
 	elseif session then
-		if session.error or session.state == "error" or session.state == "degraded" then
-			table.insert(items, ui.badge("Degraded", "warning"))
-		elseif session.state == "paused" then
+		if session.state == "paused" then
 			table.insert(items, ui.badge("Paused", "warning"))
+		elseif session.error or session.state == "error" or session.state == "degraded" then
+			table.insert(items, ui.badge("Degraded", "warning"))
 		elseif state.live then
 			table.insert(items, ui.badge("Active", "success"))
 		else

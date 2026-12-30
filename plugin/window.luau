@@ -3367,6 +3367,7 @@ function overseer.summary(snapshot)
 	if not config then return "Off" end
 	local scope = config.scope == "worker" and ("Worker " .. config.workerId) or config.scope == "fleet" and "Fleet" or "This session"
 	local reviewer = config.backend == "local" and "Local rules" or (config.agent .. " · " .. config.model .. (config.effort and (" · " .. config.effort) or ""))
+	if config.backend == "acp" then reviewer ..= config.workspace == true and " · Workspace Auto" or " · Evidence only" end
 	return table.concat({overseer.modes[config.mode], scope, reviewer, config.cadence}, " · ")
 end
 function overseer.usage_text(usage)
@@ -3927,14 +3928,19 @@ function overseer.save_config(scope, b, cfg, cx)
 		next_cx:toast("success", "Overseer configured", overseer.summary(snapshot))
 	end)
 end
-function overseer.confirm_config(scope, b, cfg, cx)
-	if cfg.backend == "local" then overseer.save_config(scope, b, cfg, cx); return end
-	local detail = "Redacted evidence leaves this machine. Harness: " .. cfg.agent .. " · Model: " .. cfg.model
-		.. (cfg.effort and (" · Effort: " .. cfg.effort) or "")
-	confirm(cx, "Confirm what leaves this machine?", "Save Overseer configuration", clip(detail), function(confirm_cx)
-		if not focus_unchanged(scope, confirm_cx) then return end
-		overseer.save_config(scope, b, cfg, confirm_cx)
-	end)
+function overseer.supports_evidence(agent)
+	local id = string.lower(agent)
+	return id == "omp" or id == "claude"
+end
+function overseer.needs_consent(previous, cfg)
+	if cfg.backend ~= "acp" then return false end
+	local agent = string.lower(cfg.agent)
+	if not previous or previous.backend ~= "acp" or string.lower(previous.agent) ~= agent
+		or (previous.workspace == true) ~= (cfg.workspace == true) then return true end
+	if previous.scope ~= "fleet" and (previous.scope ~= cfg.scope or previous.workerId ~= cfg.workerId) then return true end
+	if agent ~= "omp" or previous.model == cfg.model then return false end
+	local provider = string.match(previous.model, "^([^/]+)/")
+	return not provider or provider ~= string.match(cfg.model, "^([^/]+)/")
 end
 function overseer.configure_acp(scope, b, snapshot, cfg, cx)
 	handoff_options(b, scope, nil, function(result, fetch_cx)
@@ -3945,21 +3951,22 @@ function overseer.configure_acp(scope, b, snapshot, cfg, cx)
 		for _, agent in ipairs(options.agents or {}) do
 			if type(agent) == "table" and agent.ready then
 				local id = text_value(agent.id)
-				local lower = id and string.lower(id) or ""
-				if id and (lower == "omp" or lower == "claude") then
-					table.insert(agents, {act = "agent", agent = agent, label = agent.name or id, detail = id .. " · verified tool-free reviewer", icon = agent.icon})
+				if id then
+					local access = overseer.supports_evidence(id) and "Evidence only or workspace access" or "Requires workspace access"
+					table.insert(agents, {act = "agent", agent = agent, label = agent.name or id, detail = id .. " · " .. access, icon = agent.icon})
 				end
 			end
 		end
 		if #agents == 0 then
-			fetch_cx:toast("info", "Overseer", "ACP monitoring supports only omp and claude harnesses with verified tool-free isolation")
+			fetch_cx:toast("info", "Overseer", "No ACP harness is ready. Use local rules or set up a harness first.")
 			return
 		end
 		fetch_cx:pick({placeholder = "Overseer harness", items = agents}):next(function(choice, _, agent_cx)
 			if not choice or not focus_unchanged(scope, agent_cx) then return end
 			local agent_id = text_value(choice.agent.id)
-			local old_model = cfg.agent == agent_id and cfg.model or nil
-			local old_effort = cfg.agent == agent_id and cfg.effort or nil
+			local same_agent = cfg.backend == "acp" and string.lower(cfg.agent) == string.lower(agent_id)
+			local old_model = same_agent and cfg.model or nil
+			local old_effort = same_agent and cfg.effort or nil
 			handoff_options(b, scope, agent_id, function(agent_result, model_cx)
 				if stopped or not model_cx or not focus_unchanged(scope, model_cx) then return end
 				local catalog, problem = broker_result(agent_result)
@@ -3994,6 +4001,7 @@ function overseer.configure_acp(scope, b, snapshot, cfg, cx)
 						end
 						pick_cx:pick({placeholder = "Overseer effort", items = efforts}):next(function(effort_choice, _, final_cx)
 							if not effort_choice or not focus_unchanged(scope, final_cx) then return end
+							if not same_agent then cfg.workspace = nil end
 							cfg.backend, cfg.agent, cfg.model, cfg.effort = "acp", agent_id, model, effort_choice.value
 							overseer.configure(scope, b, snapshot, cfg, final_cx)
 						end)
@@ -4111,22 +4119,45 @@ end
 function overseer.configure(scope, b, snapshot, cfg, cx)
 	local mode = overseer.modes[cfg.mode]
 	local items = {
-		{act = "save", label = snapshot.config and "Save changes" or ("Enable " .. mode), detail = overseer.summary({config = cfg})},
+		{act = "save", label = snapshot.config and "Save changes" or ("Enable " .. mode)},
 		{act = "steer", label = "Autopilot", detail = "Send corrections automatically"},
 		{act = "advise", label = "Snitch", detail = "Notify me without sending corrections"},
 		{act = "scope", label = "Scope…", detail = "Fleet, this session or one worker"},
-		{act = "acp", label = "Harness, model and effort…", detail = "Tool-free omp or Claude · redacted evidence leaves this machine"},
+		{act = "acp", label = "Harness, model and effort…", detail = "Choose a reviewer and see its access requirements"},
 		{act = "advanced", label = "Advanced…", detail = "Review cadence, call limit, rules and Autopilot guards"},
 	}
-	if cfg.backend == "acp" then table.insert(items, {act = "local", label = "Use local rules", detail = "Check locally without a model"}) end
+	if cfg.backend == "acp" then
+		if overseer.supports_evidence(cfg.agent) then
+			table.insert(items, cfg.workspace == true
+				and {act = "access", label = "Use evidence only", detail = "Review redacted evidence without tools"}
+				or {act = "access", label = "Allow workspace access", detail = "Let the reviewer inspect project files and send data to its provider"})
+		else
+			cfg.workspace = true
+		end
+		table.insert(items, {act = "local", label = "Use local rules", detail = "Check locally without a model"})
+	end
+	local summary = overseer.summary({config = cfg})
+	if overseer.needs_consent(snapshot.config, cfg) then
+		local action = snapshot.config and "Save & share" or "Enable & share"
+		items[1].label = action .. " · " .. summary
+		items[1].detail = "Redacted evidence leaves this machine for the reviewer's provider."
+		if cfg.workspace then
+			local tools = string.lower(cfg.agent) == "omp" and "omp Auto approves all tool calls, including commands and edits."
+				or "Auto may run commands and edit files under the harness policy."
+			items[1].detail = "Unredacted project files may reach the provider. " .. tools
+		end
+	else
+		items[1].detail = summary
+	end
 	cx:pick({placeholder = "Overseer · " .. mode, items = items}):next(function(choice, _, next_cx)
 		if not choice or not focus_unchanged(scope, next_cx) then return end
 		local act = choice.act
-		if act == "save" then overseer.confirm_config(scope, b, cfg, next_cx); return end
+		if act == "save" then overseer.save_config(scope, b, cfg, next_cx); return end
 		if act == "scope" then overseer.pick_scope(scope, b, snapshot, cfg, next_cx); return end
 		if act == "acp" then overseer.configure_acp(scope, b, snapshot, cfg, next_cx); return end
 		if act == "advanced" then overseer.advanced(scope, b, snapshot, cfg, next_cx); return end
-		if act == "local" then cfg.backend, cfg.model, cfg.agent, cfg.effort = "local", "rules", nil, nil
+		if act == "local" then cfg.backend, cfg.model, cfg.agent, cfg.effort, cfg.workspace = "local", "rules", nil, nil, nil
+		elseif act == "access" then cfg.workspace = cfg.workspace ~= true or nil
 		else cfg.mode = act end
 		overseer.configure(scope, b, snapshot, cfg, next_cx)
 	end)

@@ -407,7 +407,7 @@ handle(event, cx)
 assert(#cx.notifications == 0)
 `))
 
-test('ACP backend restricts picker to verified tool-free omp and claude harnesses',()=>run(`
+test('ACP picker lists ready harnesses and defaults omp to evidence only',()=>run(`
 replies["/api/handoff/options?window_key=win"] = {agents = {
 	{id = "codex", name = "Codex", ready = true},
 	{id = "omp", name = "omp", ready = true, source = "native"},
@@ -415,7 +415,7 @@ replies["/api/handoff/options?window_key=win"] = {agents = {
 	{id = "offline", name = "Claude Offline", ready = false},
 }}
 replies["/api/handoff/options?agent=omp&window_key=win"] = {models = {{id = "gpt-x", name = "GPT X", efforts = {"low", "high"}}}, efforts = {"low"}}
-choices("Enable Overseer…", "Harness, model and effort…", "omp", "gpt-x", "high", "save", "Save Overseer configuration")
+choices("Enable Overseer…", "Harness, model and effort…", "omp", "gpt-x", "high", "save")
 commands.overseer(cx)
 local harness_call
 for _, req in ipairs(requests) do
@@ -423,45 +423,107 @@ for _, req in ipairs(requests) do
 end
 assert(harness_call and harness_call.options.headers["x-tern-generation"] == "7")
 local agent_pick = pick_calls[3]
-assert(#agent_pick.items == 2)
-assert(agent_pick.items[1].label == "omp" and agent_pick.items[2].label == "Claude Code")
-assert(string.find(agent_pick.items[1].detail, "verified tool-free reviewer", 1, true))
-local confirm = pick_calls[#pick_calls]
-assert(confirm.placeholder == "Confirm what leaves this machine?")
-local detail = confirm.items[2].detail
-assert(string.find(detail, "omp", 1, true) and string.find(detail, "gpt-x", 1, true))
-assert(string.find(detail, "Effort: high", 1, true) and string.find(detail, "leaves this machine", 1, true))
+local ready = labels(agent_pick.items)
+assert(ready.Codex and ready.omp and ready["Claude Code"] and not ready["Claude Offline"])
+local save = pick_calls[#pick_calls].items[1]
+assert(string.find(save.label, "Enable & share", 1, true) and string.find(save.label, "omp · gpt-x · high", 1, true))
+assert(string.find(save.detail, "Redacted evidence leaves this machine", 1, true))
 local config = posts()[1].options.body.config
 assert(config.backend == "acp" and config.scope == "fleet" and config.workerId == nil)
 assert(config.agent == "omp" and config.model == "gpt-x" and config.effort == "high")
+assert(config.workspace == nil)
 assert(config.maxCalls == nil and #prompt_calls == 0)
-choices("configure", "save", "Cancel")
+choices("configure", "Save changes")
 commands.overseer(cx)
-assert(#posts() == 1)
+assert(#posts() == 2)
 choices("configure", "Use local rules", "save")
 commands.overseer(cx)
-local local_cfg = posts()[2].options.body.config
+local local_cfg = posts()[3].options.body.config
 assert(local_cfg.backend == "local" and local_cfg.model == "rules" and not local_cfg.agent and not local_cfg.effort)
 `))
 
-test('ACP picker explains when no verified tool-free harness is available',()=>run(`
-replies["/api/handoff/options?window_key=win"] = {agents = {{id = "codex", name = "Codex", ready = true}, {id = "claude", name = "Claude Code", ready = false}}}
+test('AGY requires explicit workspace consent and changing reviewers resets access',()=>run(`
+replies["/api/handoff/options?window_key=win"] = {agents = {
+	{id = "agy", name = "AGY", ready = true},
+	{id = "omp", name = "omp", ready = true},
+}}
+replies["/api/handoff/options?agent=agy&window_key=win"] = {models = {{id = "gemini", efforts = {"high"}}}}
+replies["/api/handoff/options?agent=omp&window_key=win"] = {models = {{id = "gpt-x"}}}
+choices("configure", "acp", "AGY", "gemini", "high", "!cancel")
+commands.overseer(cx)
+assert(#posts() == 0 and current_snapshot.config == nil)
+local save = pick_calls[#pick_calls].items[1]
+assert(string.find(save.detail, "Unredacted project files may reach the provider", 1, true))
+assert(string.find(save.detail, "Auto may run commands and edit files", 1, true))
+assert(string.find(save.label, "Enable & share", 1, true) and string.find(save.label, "agy · gemini · high", 1, true))
+choices("configure", "acp", "AGY", "gemini", "high", "save")
+commands.overseer(cx)
+local cfg = posts()[1].options.body.config
+assert(cfg.agent == "agy" and cfg.workspace == true and cfg.model == "gemini" and cfg.effort == "high")
+assert(not labels(pick_calls[#pick_calls].items)["Use evidence only"])
+choices("configure", "acp", "omp", "gpt-x", "Default effort", "save")
+commands.overseer(cx)
+local omp = posts()[2].options.body.config
+assert(omp.agent == "omp" and omp.workspace == nil)
+choices("configure", "Allow workspace access", "save")
+commands.overseer(cx)
+assert(posts()[3].options.body.config.workspace == true)
+local opt_in = pick_calls[#pick_calls].items[1]
+assert(string.find(opt_in.label, "Save & share", 1, true))
+assert(string.find(opt_in.detail, "omp Auto approves all tool calls, including commands and edits", 1, true))
+choices("configure", "Use local rules", "save")
+commands.overseer(cx)
+local rules = posts()[4].options.body.config
+assert(rules.backend == "local" and rules.workspace == nil)
+`))
+
+test('ACP consent follows provider, access and scope rather than model, effort or cadence',()=>run(`
+current_snapshot = make_snapshot({state = "active", config = {
+	scope = "fleet", mode = "advise", cadence = "manual", backend = "acp", agent = "OMP",
+	model = "one/a", workspace = true, maxCalls = 5,
+}})
+replies["/api/handoff/options?window_key=win"] = {agents = {{id = "omp", name = "omp", ready = true}}}
+replies["/api/handoff/options?agent=omp&window_key=win"] = {models = {
+	{id = "one/b", efforts = {"high"}}, {id = "two/b"}, {id = "custom"},
+}}
+choices("configure", "acp", "omp", "one/b", "high", "advanced", "cadence", "Checkpoints", "Done", "scope", "This session", "Save changes")
+commands.overseer(cx)
+local saved = posts()[1].options.body.config
+assert(saved.workspace and saved.model == "one/b" and saved.effort == "high" and saved.maxCalls == 5)
+assert(saved.scope == "session" and saved.cadence == "checkpoints")
+for _, change in ipairs({
+	{"acp", "omp", "two/b", "Default effort"}, {"acp", "omp", "custom", "Default effort"},
+	{"scope", "Fleet"}, {"Use evidence only"},
+}) do
+	choices("configure", table.unpack(change))
+	commands.overseer(cx)
+	assert(string.find(pick_calls[#pick_calls].items[1].label, "Save & share", 1, true))
+	assert(#posts() == 1)
+end
+`))
+
+test('ACP picker explains when no harness is ready',()=>run(`
+replies["/api/handoff/options?window_key=win"] = {agents = {{id = "claude", name = "Claude Code", ready = false}}}
 choices("Enable Overseer…", "acp")
 commands.overseer(cx)
 assert(#posts() == 0)
-assert(string.find(last_toast().detail, "only omp and claude", 1, true))
+assert(string.find(last_toast().detail, "No ACP harness is ready", 1, true))
 `))
 
 test('ACP backend accepts a custom model and default effort',()=>run(`
 replies["/api/handoff/options?window_key=win"] = {agents = {{id = "claude", name = "Claude Code", ready = true}}}
 replies["/api/handoff/options?agent=claude&window_key=win"] = {models = {}, efforts = {"low"}}
-choices("Enable Overseer…", "Scope…", "This session", "acp", "Claude Code", "Custom model ID…", "Default effort", "save", "Save Overseer configuration")
+choices("Enable Overseer…", "Scope…", "This session", "acp", "Claude Code", "Custom model ID…", "Default effort", "save")
 prompts("custom-model")
 commands.overseer(cx)
 assert(#prompt_calls == 1)
 local config = posts()[1].options.body.config
 assert(config.backend == "acp" and config.agent == "claude" and config.model == "custom-model")
 assert(config.effort == nil and config.scope == "session")
+assert(config.workspace == nil)
+choices("configure", "Allow workspace access", "!cancel")
+commands.overseer(cx)
+assert(#posts() == 1 and current_snapshot.config.workspace == nil)
 `))
 
 test('pause, resume, review and confirmed disable send binding-scoped actions',()=>run(`
