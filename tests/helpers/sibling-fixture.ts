@@ -17,6 +17,7 @@ class SiblingRuntime implements RuntimeLike{
  starts:string[]=[]
  steers:string[]=[]
  peers:string[]=[]
+ steer?:RuntimeLike['steer']
  onSteer=async(_text:string)=>true
  onPeer=async(_text:string,_signal:AbortSignal)=>'Peer answer'
  constructor(readonly worker:WorkerRecord,private hooks:RuntimeHooks,readonly options:RuntimeStartOptions,private restore:{answer:SiblingRuntime['onPeer']}){

@@ -1531,7 +1531,9 @@ export class Broker implements RuntimeHooks{
    const rt=this.runtimes.get(target.worker.id),turn=this.inFlight.get(target.worker.id)
    if(rt?.supportsSteer&&rt.steer&&turn){
     let result:SteerResult=false
+    const invalidate=this.siblings.captureActivity(target.worker.id)
     try{result=await rt.steer(text)}catch{}
+    if(result)invalidate()
     if(this.closed)throw new RequestError('broker stopped',409)
     const next=this.workerWidgetTarget(widget,binding)
     if(next.worker.coordinatorId!==target.worker.coordinatorId||next.active.id!==target.active.id)throw new RequestError('widget interaction is stale',409)
@@ -2149,6 +2151,7 @@ export class Broker implements RuntimeHooks{
  startRuntime(workerId:string,dispatchId:string,preferences?:WorkerPreferences){
   this.evictedPeers.delete(workerId)
   this.stoppedPeers.delete(workerId)
+  this.siblings.clearActivity(workerId)
   this.clearWorkerPinViews(workerId)
   const w=this.store.worker(workerId)!,d=this.store.dispatch(dispatchId)!
   this.clearRuntimeTimer(workerId)
@@ -2286,6 +2289,7 @@ export class Broker implements RuntimeHooks{
    }
    return{worker,questions,retracted,wake:this.recordWake(worker.pane,'wake_coordinator',wake,workerId,{dispatchId})}
   }).immediate()
+  this.siblings.clearActivity(workerId,dispatchId)
   for(const {id} of settled.questions){
    this.questions.get(id)?.resolve('error: worker turn ended')
    this.questions.delete(id)
@@ -2355,6 +2359,7 @@ export class Broker implements RuntimeHooks{
   if(!w)return
   const {inserted,event}=this.store.upsertTool({...e,workerId})
   this.store.recordToolActivity(workerId,event.dispatchId,inserted,formatWorkerToolRow(event).activity)
+  if(inserted&&w.coordinatorId&&w.status==='running'&&this.store.activeDispatchFor(workerId)?.id===event.dispatchId)this.siblings.observeTool(event)
   this.scheduleTray(workerId)
   this.workerDirty(workerId)
   this.queueWorkerThumbnail(w,event)
@@ -2439,7 +2444,9 @@ export class Broker implements RuntimeHooks{
  progress(workerId:string,dispatchId:string|undefined,b:any){
   const rr=this.activeOrResolve(workerId,dispatchId)
   if('error'in rr)return{ok:false,error:rr.error}
-  this.store.updateWorker(workerId,{currentDoing:String(b.text??b.doing??'progress')})
+  const text=b.text??b.doing
+  const worker=this.store.updateWorker(workerId,{currentDoing:String(text??'progress')})
+  if(worker.coordinatorId&&typeof text==='string'&&(dispatchId===undefined||dispatchId===rr.dispatch.id))this.siblings.observeProgress(workerId,rr.dispatch.id,text)
   this.scheduleTray(workerId)
   return{ok:true,dispatch_id:rr.dispatch.id}
  }
@@ -2606,7 +2613,9 @@ export class Broker implements RuntimeHooks{
    const turn=this.inFlight.get(workerId),active=this.store.activeDispatchFor(workerId)
    if(!images.length&&turn&&active&&!this.interrupting.has(workerId)&&rt?.supportsSteer&&rt.steer){
     let result:SteerResult=false
+    const invalidate=this.siblings.captureActivity(workerId)
     try{result=await rt.steer(task)}catch{}
+    if(result)invalidate()
     if(this.closed)return{error:'broker stopped'}
     if(result&&overseer){
      if(binding)this.requireBinding(binding)
@@ -2817,6 +2826,7 @@ export class Broker implements RuntimeHooks{
   this.siblings.cancel(id)
   this.clearSteer(id)
   const active=this.store.activeDispatchFor(id),rt=this.runtimes.get(id)
+  this.siblings.clearActivity(id,active?.id)
   const close=o.close
   const turn=this.inFlight.get(id)
   if(turn)this.stoppedTurns.add(turn)

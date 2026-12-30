@@ -1,6 +1,9 @@
+import {win32} from 'node:path'
 import type {Broker,RuntimeLike} from './broker'
+import {redact} from './overseer-evidence'
+import {shellIntent,unwrapShellCommand} from './shell-intent'
 import {allowsSiblingDelivery,liveSibling,siblingScope} from './sibling-scope'
-import {now,rid,type WorkerPeerMessage,type WorkerRecord} from './types'
+import {now,rid,type ToolEvent,type WorkerPeerMessage,type WorkerRecord} from './types'
 
 type Mail={message:WorkerPeerMessage;owner:string;fromDispatch:string;toDispatch:string;state:'steering'|'queued'|'delivered'}
 type Turn={mail:Mail;abort:AbortController}
@@ -17,15 +20,90 @@ function prompt(m:WorkerPeerMessage,idle:boolean){
  return `${header}\n\n${m.body}\n\n${instructions}${side}`
 }
 
+const activityLimit=200
+const lineBreak=/[\r\n\u0085\u2028\u2029]/
+function normalizeActivity(text:string){
+ return text.replace(/\s/gu,' ').replace(/[\p{Cf}\p{Cc}]/gu,'').replace(/ +/g,' ').trim()
+}
+
+function activityLabel(text?:string,target?:string){
+ if(!text)return
+ const prefix=text.slice(0,activityLimit+1)
+ const whole=prefix.length>activityLimit?prefix.replace(/[^\s\u0085]+$/,''):prefix
+ const line=whole.trimStart().split(lineBreak,1)[0]
+ const label=redact(normalizeActivity(line)).split(/(?<=[.!?])\s/,1)[0]
+ if(!label||label.length>activityLimit||/\[overseer\]|[\\/`<>|;&${}]|(?:^|\s)--?\w|\b(?:echo|printf|cd|write-host|write-output)\s/i.test(label))return
+ if(target){
+  const hint=label.replace(/[.!?]$/,'')
+  const matches=(command:string)=>{
+   const key=normalizeActivity(command)
+   return key&&(key.includes(hint)||hint.includes(key))
+  }
+  if(target.length>16_384||matches(target))return
+  const script=unwrapShellCommand(target)
+  if(script!==target&&matches(script))return
+  if(lineBreak.test(script)&&script.split(lineBreak).some(matches))return
+ }
+ if(!shellIntent(label))return label
+}
+
+function toolActivity(event:ToolEvent){
+ const {kind,label,intent,target}=event
+ const hint=!event.commandTruncated&&activityLabel(intent,target)
+ if(hint)return hint
+ const op=kind??label.split(/\s/,1)[0].toLowerCase()
+ if(event.exitCode!=null||/^(?:bash|shell|terminal|run|execute|command|powershell)$/i.test(op))return 'Running a command'
+ if(op==='search'||op==='grep'||op==='glob')return 'Searching'
+ const verb=op==='read'||op==='read_file'?'Reading':op==='edit'?'Editing':op==='write'?'Writing':undefined
+ if(!verb)return
+ const path=event.locations?.[0]?.path??event.files?.[0]??target
+ const file=typeof path==='string'&&win32.basename(path)
+ const name=file&&file.length<=activityLimit&&/^[\p{L}\p{N}_.-]+$/u.test(file)&&redact(file)
+ return name&&verb.length+1+name.length<=activityLimit?`${verb} ${name}`:verb
+}
+
 export class SiblingMail{
  private readonly pending=new Map<string,Mail>()
  private readonly turns=new Map<string,Turn>()
+ private readonly activities=new Map<string,{dispatchId:string;activity:string}>()
  constructor(private readonly broker:Broker){}
+
+ observeTool(event:ToolEvent){
+  const activity=toolActivity(event)
+  if(activity)this.activities.set(event.workerId,{dispatchId:event.dispatchId,activity})
+  else this.clearActivity(event.workerId,event.dispatchId)
+ }
+
+ observeProgress(workerId:string,dispatchId:string,text:string){
+  const activity=activityLabel(text)
+  if(activity)this.activities.set(workerId,{dispatchId,activity})
+  else this.clearActivity(workerId,dispatchId)
+ }
+
+ clearActivity(workerId:string,dispatchId?:string){
+  if(dispatchId===undefined||this.activities.get(workerId)?.dispatchId===dispatchId)this.activities.delete(workerId)
+ }
+
+ captureActivity(workerId:string){
+  const before=this.activities.get(workerId)
+  return ()=>{
+   if(before&&this.activities.get(workerId)===before)this.activities.delete(workerId)
+  }
+ }
+
+ private activity(worker:WorkerRecord){
+  if(!liveSibling(this.broker,worker))return
+  if(worker.status==='running')return this.activities.get(worker.id)?.activity
+  if(worker.status==='done')return activityLabel(worker.summary)
+ }
 
  roster(workerId:string){
   const scope=siblingScope(this.broker,workerId)
   if(!scope)return []
-  return this.broker.store.workersForCoordinator(scope.owner).filter(scope.allows).map(({id,name,agent,status})=>({id,name,agent,status}))
+  return this.broker.store.workersForCoordinator(scope.owner).filter(scope.allows).map(worker=>{
+   const {id,name,agent,status}=worker,activity=this.activity(worker)
+   return {id,name,agent,status,...(activity?{activity}:{})}
+  })
  }
 
  read(workerId:string,targetId:string,view='summary',offset=0){
@@ -174,6 +252,7 @@ export class SiblingMail{
 
  close(){
   this.pending.clear()
+  this.activities.clear()
   for(const {abort} of this.turns.values())abort.abort()
  }
 }

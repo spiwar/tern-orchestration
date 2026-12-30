@@ -17,13 +17,17 @@ async function unavailable(response:Response){
 
 scope('the start snapshot and live sibling routes exclude self, other owners, dismissed and higher-privilege workers',async({b,owner,spawn,finish,post})=>{
  const foreign=await spawn('Foreign',otherOwner(b,owner)),hidden=await spawn('Hidden'),admin=await spawn('Admin'),peer=await spawn('Peer')
+ for(const worker of [foreign,admin])await post(worker,'progress',{text:'Restricted activity'})
+ await post(peer,'progress',{text:'Checking route handlers'})
  await finish(hidden)
  expect(b.dismissWorker(hidden.id).ok).toBe(true)
  b.store.updateWorker(admin.id,{mode:'full-access'})
  const sender=await spawn('Sender')
  expect(sender.rt.prompt).toContain(peer.id)
+ expect(sender.rt.prompt).toContain('Checking route handlers')
+ expect(sender.rt.prompt).not.toMatch(/Restricted activity|Original summary/)
  for(const target of [foreign,hidden,admin])expect(sender.rt.prompt).not.toContain(target.id)
- expect(await (await post(sender,'siblings')).json()).toEqual({workers:[{id:peer.id,name:'Peer',agent:'codex',status:'running'}]})
+ expect(await (await post(sender,'siblings')).json()).toEqual({workers:[{id:peer.id,name:'Peer',agent:'codex',status:'running',activity:'Checking route handlers'}]})
  for(const target of [sender,foreign,hidden,admin]){
   const read=await post(sender,'read',{target_id:target.id,view:'transcript'})
   expect([400,403,404]).toContain(read.status)

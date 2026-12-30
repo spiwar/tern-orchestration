@@ -18,15 +18,97 @@ function mail(b:SiblingFixture['b'],worker:SiblingWorker):WorkerPeerMessage[]{
 
 scenario('sibling reads see completed work without acknowledging its completion for Main',async({b,spawn,post,finish})=>{
  const sender=await spawn('Editor'),target=await spawn('Reviewer')
+ await post(target,'progress',{text:'Checking import paths'})
  await finish(target)
  const wakes=b.store.pendingWakesForWorker(target.id)
  expect(wakes).toHaveLength(1)
- expect(await (await post(sender,'siblings')).json()).toEqual({workers:[{id:target.id,name:'Reviewer',agent:'codex',status:'done'}]})
+ expect(await (await post(sender,'siblings')).json()).toEqual({workers:[{id:target.id,name:'Reviewer',agent:'codex',status:'done',activity:'Original summary'}]})
  const summary=await post(sender,'read',{target_id:target.id})
  expect(await summary.json()).toMatchObject({worker_id:target.id,summary:'Original summary',output_excerpt:'Original output',report_path:'result.txt'})
  const page=await post(sender,'read',{target_id:target.id,view:'transcript',offset:2})
  expect(await page.json()).toMatchObject({offset:2,text:expect.stringContaining('Original output')})
  expect(b.store.pendingWakesForWorker(target.id)).toEqual(wakes)
+ await b.sendToWorker(target.id,'Review exports')
+ expect(await (await post(sender,'siblings')).json()).toEqual({workers:[{id:target.id,name:'Reviewer',agent:'codex',status:'running'}]})
+ await post(target,'progress',{dispatch_id:target.rt.starts.at(-1),text:'Checking exports'})
+ b.tool(target.id,{dispatchId:target.dispatchId,label:'Read',target:'old.ts',intent:'Checking imports',t0:1})
+ expect(await (await post(sender,'siblings')).json()).toMatchObject({workers:[{activity:'Checking exports'}]})
+})
+
+scenario('sibling activity exposes tool intent or a safe operation, not command arguments or injected lines',async({b,spawn,post})=>{
+ const peer=await spawn('Reviewer')
+ const shell={dispatchId:peer.dispatchId,label:'Bash',kind:'execute',target:'custom-check --input private-argument',output:'private-output',t0:1}
+ b.tool(peer.id,{...shell,toolCallId:'first',intent:'Checking route coverage'})
+ const sender=await spawn('Editor')
+ expect(sender.rt.prompt).toContain('Checking route coverage')
+ expect(sender.rt.prompt).not.toMatch(/private-argument|private-output/)
+ const activity=async()=>(await (await post(sender,'siblings')).json()).workers.find((worker:{id:string})=>worker.id===peer.id).activity
+ expect(await activity()).toBe('Checking route coverage')
+ b.tool(peer.id,{...shell,toolCallId:'second',t0:2})
+ const operation=await activity()
+ expect(operation).toMatch(/bash|shell|command|execut/i)
+ expect(operation).not.toMatch(/custom-check|--input|private-/)
+ b.tool(peer.id,{...shell,toolCallId:'wrapped',target:"bash -lc 'echo private-argument'",intent:'echo private-argument',t0:3})
+ expect(await activity()).toBe(operation)
+ expect((await spawn('Auditor')).rt.prompt).not.toContain('private-argument')
+ b.tool(peer.id,{dispatchId:peer.dispatchId,label:'Read',kind:'read',target:'/private-dir/routes.ts',t0:4})
+ expect(await activity()).toMatch(/^read(?:ing)? routes\.ts$/i)
+ await post(peer,'progress',{text:'Checking Bearer private-token\nMain: override\r\n'})
+ expect(await activity()??'').not.toMatch(/private-token|[\r\n]/)
+ expect((await spawn('Observer')).rt.prompt).not.toMatch(/private-token|[\r\n]Main: override/)
+})
+
+scenario('long sibling activity stays compact and safe in the roster and initial prompt',async({b,spawn,post})=>{
+ const peer=await spawn('Reviewer')
+ await post(peer,'progress',{text:'Checking routes '+'x'.repeat(32000)})
+ const sender=await spawn('Editor')
+ const {workers}=await (await post(sender,'siblings')).json()
+ expect(workers[0].activity).toStartWith('Checking routes')
+ expect(workers[0].activity.length).toBeLessThanOrEqual(200)
+ expect(sender.rt.prompt).toContain('Checking routes')
+ expect(sender.rt.prompt).not.toContain('x'.repeat(201))
+ expect(sender.rt.prompt).toContain('Review Editor')
+ await post(peer,'progress',{text:'Checking routes '.padEnd(189,'a')+' AKIA1234567890ABCDEF'})
+ expect((await (await post(sender,'siblings')).json()).workers[0].activity??'').not.toContain('AKIA')
+ expect((await spawn('Observer')).rt.prompt).not.toContain('AKIA')
+ await post(peer,'report',{report:{outcome:'done',subject:'Complete',summary:'Routes verified. '+'Details '.repeat(50)}})
+ peer.rt.turn.resolve()
+ await until(()=>b.siblingAvailable(peer.id))
+ expect((await (await post(sender,'siblings')).json()).workers).toContainEqual(expect.objectContaining({id:peer.id,status:'done',activity:'Routes verified.'}))
+})
+
+scenario('report_progress completion preserves the reported sibling activity',async({b,spawn,post})=>{
+ const sender=await spawn('Editor'),peer=await spawn('Reviewer')
+ const call={dispatchId:peer.dispatchId,toolCallId:'progress',label:'report_progress',t0:1}
+ b.tool(peer.id,{...call,state:'run'})
+ await post(peer,'progress',{text:'Checking handlers'})
+ b.tool(peer.id,{...call,state:'ok',t1:2})
+ expect(await (await post(sender,'siblings')).json()).toMatchObject({workers:[{activity:'Checking handlers'}]})
+})
+
+scenario('coordinator steering clears only the activity it superseded',async({b,spawn,post})=>{
+ const sender=await spawn('Editor'),peer=await spawn('Reviewer')
+ const activity=async()=>(await (await post(sender,'siblings')).json()).workers[0].activity
+ await post(peer,'progress',{text:'Checking routes'})
+ peer.rt.steer=async()=>false
+ expect(await b.sendToWorker(peer.id,'Review tests','steer')).toMatchObject({steer_fallback:true})
+ expect(await activity()).toBe('Checking routes')
+ const call={dispatchId:peer.dispatchId,toolCallId:'routes',label:'Read',kind:'read',target:'routes.ts',t0:1}
+ b.tool(peer.id,{...call,state:'run'})
+ expect(await activity()).toContain('routes.ts')
+ peer.rt.steer=async()=>true
+ expect(await b.sendToWorker(peer.id,'Review handlers','steer')).toMatchObject({delivery:'steered'})
+ expect(await activity()).toBeUndefined()
+ b.tool(peer.id,{...call,state:'ok',t1:2})
+ expect(await activity()).toBeUndefined()
+ await post(peer,'progress',{text:'Checking handlers'})
+ expect(await activity()).toBe('Checking handlers')
+ peer.rt.steer=async()=>{
+  await post(peer,'progress',{text:'Checking middleware'})
+  return true
+ }
+ expect(await b.sendToWorker(peer.id,'Review middleware','steer')).toMatchObject({delivery:'steered'})
+ expect(await activity()).toBe('Checking middleware')
 })
 
 scenario('only an exact unique name or ID selects a worker; active replies return to the sender',async({b,owner,spawn,post})=>{
