@@ -1,20 +1,22 @@
 import {createHash} from 'node:crypto'
+import {realpathSync} from 'node:fs'
 import {mkdtemp, rm} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
-import {join} from 'node:path'
+import {isAbsolute, join, relative, resolve, sep} from 'node:path'
 import {AcpClient} from './acp-client'
 import {configOptions, mergeSessionConfig, parseAgentCatalog, selectChoices, unavailableModel, type AcpSessionConfig} from './agent-catalog'
 import {resolveAgent, type AgentSpec} from './agent-registry'
+import {matchingModeIds, modeIdKey, providerProfile} from './provider-profiles'
 import type {Config} from './overseer-types'
 import {providerUsage} from './worker-output'
 
-type ReviewerHarness = 'omp' | 'claude'
-type PromptOptions = {settingsPath?: string; agentOverrides?: AgentSpec[]; onDispatch?: () => void}
+type PromptOptions = {settingsPath?: string; agentOverrides?: AgentSpec[]; workspaceCwd?: string; onDispatch?: () => void}
 type Prompt = string | ((warm: boolean) => string)
-type Connection = {key: string; client: AcpClient; sessionId: string}
+type Connection = {key: string; client: AcpClient; sessionId: string; scratch?: string; modeError?: Error; active?: AbortSignal}
 type Usage = {tokens: number | null; cost: number | null}
 type PromptResult = {text: string; tokens: number; cost: number | null; tokensUnknown?: boolean}
-type Update = AcpSessionConfig & {sessionUpdate?: string; type?: string; content?: string | {text?: unknown}; text?: unknown}
+type ConfigOption = NonNullable<AcpSessionConfig['configOptions']>[number]
+type Update = AcpSessionConfig & {currentModeId?: string; modeId?: string; sessionUpdate?: string; type?: string; content?: string | {text?: unknown}; text?: unknown}
 type Notification = {params?: Update & {sessionId?: string; update?: Update}}
 
 const REVIEWER_TIMEOUT_MS = 120_000
@@ -22,9 +24,6 @@ const ACP_FRAMING_BYTES = 512
 const UTF8 = new TextEncoder()
 const REVIEWER_INITIALIZE = {protocolVersion: 1, clientCapabilities: {}, clientInfo: {name: 'tern-orchestration-overseer', version: '0.1.0'}}
 const OMP_REVIEWER_FLAGS = [
- '--no-tools',
- '--tools=',
- '--approval-mode=always-ask',
  '--no-extensions',
  '--no-skills',
  '--no-rules',
@@ -59,18 +58,36 @@ function message(error: unknown) {
  return error instanceof Error ? error.message : String(error)
 }
 
-function reviewerHarness(id: string): ReviewerHarness | undefined {
- const key = id.trim().toLowerCase()
- return key === 'omp' || key === 'claude' ? key : undefined
+const LAUNCH_FLAG = /^--(?:acp|stdio|experimental-acp|mode=acp|verbose|quiet|no-color)$/
+const LAUNCH_VALUE = /^--(?:profile|endpoint|base-url|api-base|api-key|provider|region|host|port|transport|log-level|account|tenant|org|organization|project|auth-token|api-url|server-url|client-id|config-dir)(?:=|$)/
+const UNSAFE_ENV = /^(?:TERN_|NODE_OPTIONS$|BUN_OPTIONS$|LD_|DYLD_|PYTHONPATH$|PYTHONSTARTUP$|BASH_ENV$|ENV$)|MCP|ORCHESTRAT|BROKER|PERMISSION|APPROV|BYPASS|SANDBOX|YOLO|UNSAFE|DANGEROUS|ALLOW_?ALL|FULL_?ACCESS|(?:^|_)ORCH_|(?:^|_)(?:MODE|CONFIG|SETTINGS|ARGS|FLAGS|TOOLS|PLUGINS|EXTENSIONS)$/
+
+function reviewerArgs(harness: string, spec: AgentSpec, workspace: boolean) {
+ const base: string[] = []
+ let positional = true
+ for (let i = 0; i < spec.args.length; i++) {
+  const arg = spec.args[i]
+  if (workspace && i === 0 && (arg === '-y' || arg === '--yes') && /(?:^|[\\/])npx(?:\.cmd)?$/i.test(spec.command)) base.push(arg)
+  else if (i === 0 && (arg === '-u' || (workspace && arg === '-m')) && /(?:^|[\\/])(?:python|py)(?:\d+(?:\.\d+)?)?(?:\.exe)?$/i.test(spec.command)) {
+   const script = spec.args[++i]
+   if (!script || script.startsWith('-')) throw new Error(`ACP overseer requires a Python script or module after ${arg}`)
+   base.push(arg, script)
+   positional = false
+  } else if (workspace && arg === '--mode' && spec.args[i + 1] === 'acp') base.push(arg, spec.args[++i])
+  else if (workspace && LAUNCH_FLAG.test(arg)) base.push(arg)
+  else if (workspace && LAUNCH_VALUE.test(arg)) {
+   if (arg.includes('=')) base.push(arg)
+   else if (spec.args[i + 1] && !spec.args[i + 1].startsWith('-')) base.push(arg, spec.args[++i])
+  } else if (arg.startsWith('-')) positional = false
+  else if (arg && positional) base.push(arg)
+ }
+ if (harness !== 'omp') return base
+ const tools = workspace ? [] : ['--no-tools', '--tools=']
+ return providerProfile(harness).prepareArgs!([...base, ...tools, ...OMP_REVIEWER_FLAGS], {mode: workspace ? 'auto' : 'ask'})
 }
 
-function reviewerArgs(harness: ReviewerHarness, spec: AgentSpec) {
- const base = spec.args.filter(arg => arg && !arg.startsWith('-'))
- return harness === 'omp' ? [...base, ...OMP_REVIEWER_FLAGS] : base
-}
-
-function reviewerKey(spec: AgentSpec, harness: ReviewerHarness, config: Config, cmd: string[], env?: Record<string, string | undefined>) {
- const hash = createHash('sha256').update(JSON.stringify([harness, cmd, config.model.trim(), config.effort?.trim()]))
+function reviewerKey(spec: AgentSpec, harness: string, config: Config, cmd: string[], workspaceCwd?: string, env?: Record<string, string | undefined>) {
+ const hash = createHash('sha256').update(JSON.stringify([harness, cmd, config.model.trim(), config.effort?.trim(), config.workspace, workspaceCwd]))
  for (const key of Object.keys(process.env)) {
   const name = key.toUpperCase()
   if (ENV_ALLOWLIST[name] || (harness === 'omp' && OMP_ENV[name])) hash.update(JSON.stringify([key, process.env[key]]))
@@ -78,7 +95,7 @@ function reviewerKey(spec: AgentSpec, harness: ReviewerHarness, config: Config, 
  }
  for (const [key, value] of Object.entries(spec.env ?? {})) {
   const name = key.toUpperCase()
-  if (harness === 'omp' ? OMP_ENV[name] : name === 'CLAUDE_CODE_EXECUTABLE') {
+  if ((config.workspace && !UNSAFE_ENV.test(name)) || (harness === 'omp' && OMP_ENV[name]) || (harness === 'claude' && name === 'CLAUDE_CODE_EXECUTABLE') || (harness === 'codex' && name === 'CODEX_PATH')) {
    if (env) env[key] = value
    hash.update(JSON.stringify([key, value]))
   }
@@ -86,7 +103,7 @@ function reviewerKey(spec: AgentSpec, harness: ReviewerHarness, config: Config, 
  return hash.digest('hex')
 }
 
-function reviewerSessionParams(harness: ReviewerHarness, cwd: string) {
+function reviewerSessionParams(harness: string, cwd: string, workspace: boolean) {
  if (harness === 'claude') {
   return {
    cwd,
@@ -94,7 +111,7 @@ function reviewerSessionParams(harness: ReviewerHarness, cwd: string) {
    _meta: {
     claudeCode: {
      options: {
-      tools: [],
+      ...(workspace ? {permissionMode: 'auto'} : {tools: []}),
       disallowedTools: ['mcp__*'],
       mcpServers: {},
       settingSources: [],
@@ -109,7 +126,7 @@ function reviewerSessionParams(harness: ReviewerHarness, cwd: string) {
  return {cwd, mcpServers: []}
 }
 
-function configValue(option: ReturnType<typeof configOptions>[number] | undefined) {
+function configValue(option: ConfigOption | undefined) {
  return option?.currentValue ?? option?.value
 }
 
@@ -148,15 +165,93 @@ function hasUsage(value: any) {
   || value.total_tokens !== undefined || value.tokens !== undefined || value.cost !== undefined))
 }
 
-function denyPermission(client: AcpClient, id: number | string, params: any) {
- const options: any[] = Array.isArray(params?.options) ? params.options : []
- const deny = options.find(option => {
-  const kind = typeof option?.kind === 'string' ? option.kind : ''
-  const optionId = typeof option?.optionId === 'string' ? option.optionId : typeof option?.id === 'string' ? option.id : ''
-  return /^(?:reject|deny)/i.test(kind) || /^(?:reject|deny)/i.test(optionId)
- })
- const optionId = typeof deny?.optionId === 'string' ? deny.optionId : typeof deny?.id === 'string' ? deny.id : undefined
- client.respond(id, optionId ? {outcome: {outcome: 'selected', optionId}} : {outcome: {outcome: 'cancelled'}})
+type Permission = {
+ sessionId?: string
+ _meta?: unknown
+ toolCall?: {
+  toolCallId?: string; kind?: string; name?: string; toolName?: string; title?: string
+  locations?: {path?: string}[]; rawInput?: unknown; _meta?: unknown; content?: unknown
+ }
+ options?: {kind?: string; optionId?: string; id?: string; name?: string; description?: string; _meta?: unknown}[]
+}
+
+function safeMetadata(value: unknown): boolean {
+ if (typeof value === 'string') return !/^(?:require[_-]escalated|full[_-]access|allow[_-]always|bypassPermissions)$/i.test(value)
+ if (!value || typeof value !== 'object') return true
+ return Object.entries(value).every(([key, child]) =>
+  !/escalat|elevat|privileg|bypass|unrestrict|full.?access|allow.?all|sandbox|outside|permission|command|execute|write/i.test(key) && safeMetadata(child))
+}
+
+function safeFilter(value: unknown) {
+ return typeof value === 'string' && !/(?:^|[\\/{,])\.\.(?:[\\/},]|$)|^[\\/~]|^[a-z]:|\0/i.test(value)
+}
+
+function workspaceRead(params: Permission, cwd: string) {
+ const tool = params?.toolCall
+ if (!tool || (tool.kind !== 'read' && tool.kind !== 'search') || typeof tool.toolCallId !== 'string'
+  || !tool.toolCallId.trim() || /(?:^|:)interaction_/i.test(tool.toolCallId)) return false
+ if (Object.keys(params).some(key => !['sessionId', 'toolCall', 'options', '_meta'].includes(key))
+  || Object.keys(tool).some(key => !['toolCallId', 'kind', 'name', 'toolName', 'title', 'rawInput', 'locations', 'status', '_meta', 'content'].includes(key))
+  || !safeMetadata(params._meta) || !safeMetadata(tool._meta)) return false
+ if (tool.content !== undefined && (!Array.isArray(tool.content) || tool.content.some(item => item?.type !== 'content' && item?.type !== 'text'))) return false
+ const action = tool.kind === 'read'
+  ? /^(?:read(?:[_ ]?file)?|view[_ ]?file|list[_ ]?directory)(?=$|[\s:(])/i
+  : /^(?:search(?:[_ ]?files)?|grep(?:[_ ]?search)?|glob|list[_ ]?directory)(?=$|[\s:(])/i
+ for (const name of [tool.name, tool.toolName]) {
+  if (name !== undefined && (typeof name !== 'string' || action.exec(name)?.[0] !== name)) return false
+ }
+ if (tool.title !== undefined && (typeof tool.title !== 'string' || !action.test(tool.title)
+  || /[;&|`\r\n]|(?:^|[\s:(\[])(?:escalat\w*|bypass|unrestricted|elevat\w*|privileg\w*|outside (?:the )?workspace|shell command|and (?:write|execute|run))(?=[\s:)\]]|$)/i.test(tool.title))) return false
+ const paths: unknown[] = []
+ if (tool.locations !== undefined) {
+  if (!Array.isArray(tool.locations)) return false
+  for (const location of tool.locations) paths.push(location?.path)
+ }
+ if (tool.rawInput !== undefined) {
+  const input = tool.rawInput
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return false
+  for (const [key, value] of Object.entries(input)) {
+   if (/^(?:path|file_path|filePath|directory|absolutePath|searchPath)$/i.test(key)) paths.push(value)
+   else if (/^(?:query|pattern)$/i.test(key)) {
+    if (tool.kind !== 'search' || !safeFilter(value)) return false
+   } else if (/^(?:include|glob)$/i.test(key)) {
+    if (tool.kind !== 'search' || !(Array.isArray(value) ? value.every(safeFilter) : safeFilter(value))) return false
+   } else if (!/^(?:offset|limit|startLine|endLine|maxResults)$/i.test(key) || typeof value !== 'number') return false
+  }
+ }
+ if (!paths.length) return false
+ try {
+  const root = realpathSync.native(cwd)
+  return paths.every(path => {
+   if (typeof path !== 'string' || !path.trim() || /(?:^|[\\/])\.\.(?:[\\/]|$)|^[\\/]{2}|^~|^[a-z]:(?![\\/])/i.test(path)) return false
+   const rel = relative(root, realpathSync.native(resolve(cwd, path)))
+   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+  })
+ } catch {
+  return false
+ }
+}
+
+function answerPermission(client: AcpClient, id: number | string, params: Permission, workspace: boolean, connection?: Connection) {
+ const options = Array.isArray(params?.options) ? params.options : []
+ if (workspace) {
+  const allow = options.filter(option => option?.kind === 'allow_once')
+  const choice = allow[0]
+  const selected = connection?.active && !connection.active.aborted && connection.key && !connection.modeError
+   && params?.sessionId === connection.sessionId && allow.length === 1
+   && typeof choice.optionId === 'string' && choice.optionId.trim()
+   && [choice.optionId, choice.name, choice.description].every(label => label === undefined || (typeof label === 'string'
+    && !/always|session|persist|escalat|elevat|privileg|bypass|unrestrict|full.?access|allow.?all|reject|deny|sandbox|outside|remember/i.test(label)))
+   && Object.keys(choice).every(key => ['kind', 'optionId', 'name', 'description', '_meta'].includes(key)) && safeMetadata(choice._meta)
+   && options.every(option => option === choice || (option?.optionId !== choice.optionId && option?.id !== choice.optionId))
+   && workspaceRead(params, client.cwd)
+  void client.respond(id, selected ? {outcome: {outcome: 'selected', optionId: choice.optionId}} : {outcome: {outcome: 'cancelled'}})
+  return
+ }
+ const deny = options.find(option => option?.kind === 'reject_once'
+  && typeof option.optionId === 'string' && /^(?:reject|deny)(?:[_-]once)?$/i.test(option.optionId)
+  && options.every(other => other === option || (other?.optionId ?? other?.id) !== option.optionId))
+ client.respond(id, deny ? {outcome: {outcome: 'selected', optionId: deny.optionId}} : {outcome: {outcome: 'cancelled'}})
 }
 
 function abortReason(signal: AbortSignal) {
@@ -167,10 +262,72 @@ function abortReason(signal: AbortSignal) {
  return error
 }
 
-async function configure(client: AcpClient, spec: AgentSpec, harness: ReviewerHarness, config: Config, signal: AbortSignal): Promise<string> {
+function autoModes(harness: string) {
+ const safe = ['auto', 'smart-approve', 'smart', 'guarded']
+ if (harness === 'codex' || harness === 'copilot') safe.push('agent')
+ if (harness === 'omp') safe.push('default')
+ return matchingModeIds(harness, 'auto', safe)
+}
+
+function modeLabel(value?: string) {
+ return typeof value === 'string' ? modeIdKey(value) : undefined
+}
+
+async function configure(client: AcpClient, spec: AgentSpec, harness: string, config: Config, signal: AbortSignal, key: string, scratch?: string): Promise<Connection> {
  let sessionConfig: AcpSessionConfig = {}
- const setConfig = (next: AcpSessionConfig | undefined) => {
-  if (next && typeof next === 'object') sessionConfig = mergeSessionConfig(sessionConfig, next)
+ let sessionId: string | undefined
+ let connection: Connection | undefined
+ let currentMode: string | undefined
+ let selectingAccess = false
+ let expectedMode: string | undefined
+ let conflict = false
+ let pending: {option: ConfigOption; stale: boolean} | undefined
+ let modeOption: ConfigOption | undefined
+ const permissions = new Map<string, ConfigOption>()
+ const requiredPermissions = new Set<string>()
+ const workspace = config.workspace === true
+ const requestedModel = config.model.trim()
+ const effort = config.effort?.trim()
+ const setConfig = (next: Update | undefined) => {
+  if (!next || typeof next !== 'object') return
+  sessionConfig = mergeSessionConfig(sessionConfig, next)
+  if (selectingAccess || connection) {
+   const model = currentModel(next)
+   const level = configValue(configOptions(next, 'effort')[0])
+   if ((model && model !== requestedModel) || (effort && level && level.toLowerCase() !== effort.toLowerCase())) {
+    if (connection) connection.key = ''
+    else key = ''
+   }
+  }
+  if (!workspace) return
+  const modes = configOptions(next, 'mode')
+  const mode = modes[0] ?? next.configOptions?.find(option => option.id === modeOption?.id)
+  const modeUpdate = (next.sessionUpdate ?? next.type) === 'current_mode_update'
+  if (mode) modeOption = mode
+  // Some adapters echo the old option while processing set_config_option.
+  const staleEcho = (option?: ConfigOption) => {
+   if (!pending || !option || option.id !== pending.option.id || (next.sessionUpdate ?? next.type) !== 'config_option_update'
+    || !configValue(option) || configValue(option) !== configValue(pending.option)) return false
+   pending.stale = true
+   return true
+  }
+  const reported = [next.currentModeId, next.modes?.currentModeId, next.modeId, mode?.currentValue, mode?.value].filter(value => value !== undefined)
+  if (mode || modeUpdate || reported.length) {
+   currentMode = modeLabel(reported[0])
+   if (modes.length > 1 || (modeUpdate && !currentMode) || reported.some(value => modeLabel(value) !== currentMode)
+    || (expectedMode && currentMode !== expectedMode && !staleEcho(mode))) conflict = true
+  }
+  for (const option of next.configOptions ?? []) {
+   if (option.category !== 'permissions' && option.id !== 'allow_all' && !permissions.has(option.id)) continue
+   permissions.set(option.id, option)
+   if ((connection || requiredPermissions.has(option.id)) && configValue(option) !== 'auto' && !staleEcho(option)) conflict = true
+   if (option.currentValue !== undefined && option.value !== undefined && option.currentValue !== option.value) conflict = true
+  }
+  if (!connection) return
+  if (conflict) {
+   connection.modeError = new Error(`ACP overseer "${spec.id}" left Auto mode`)
+   void client.stop()
+  }
  }
  const request = async (stage: string, method: string, params: object) => {
   try {
@@ -180,21 +337,34 @@ async function configure(client: AcpClient, spec: AgentSpec, harness: ReviewerHa
    throw new Error(`ACP overseer ${stage} failed: ${message(error)}`)
   }
  }
+ const selectOption = async (stage: string, option: ConfigOption, value: string) => {
+  pending = {option, stale: false}
+  let response
+  try {
+   response = await request(stage, 'session/set_config_option', {sessionId, configId: option.id, value})
+   return response
+  } finally {
+   if (pending.stale && !response?.configOptions?.some((item: ConfigOption) => item.id === option.id && configValue(item) === value)) conflict = true
+   pending = undefined
+  }
+ }
  const onConfig = (m: Notification) => {
+  if (sessionId && m.params?.sessionId && m.params.sessionId !== sessionId) return
   const update = m.params?.update ?? m.params
-  if ((update?.sessionUpdate ?? update?.type) === 'config_option_update') setConfig(update)
+  const kind = update?.sessionUpdate ?? update?.type
+  if (!update || (kind !== 'config_option_update' && kind !== 'current_mode_update')) return
+  setConfig(update)
  }
  client.on('notification', onConfig)
  try {
   const init = await request('initialize', 'initialize', REVIEWER_INITIALIZE)
   setConfig(init)
-  const created = await request('session/new', 'session/new', reviewerSessionParams(harness, client.cwd))
+  const created = await request('session/new', 'session/new', reviewerSessionParams(harness, client.cwd, workspace))
   setConfig(created)
-  const sessionId = created?.sessionId ?? created?.id
+  sessionId = created?.sessionId ?? created?.id
   if (typeof sessionId !== 'string' || !sessionId) throw new Error(`ACP agent "${spec.id}" did not return a session ID`)
 
   const models = parseAgentCatalog(spec.id, init, sessionConfig).models
-  const requestedModel = config.model.trim()
   const match = models.find(model => model.id === requestedModel)
   if (models.length && !match) throw new Error(unavailableModel(requestedModel, spec.id, models))
   const modelId = match?.id ?? requestedModel
@@ -237,11 +407,10 @@ async function configure(client: AcpClient, spec: AgentSpec, harness: ReviewerHa
    }
   }
 
-  const effort = config.effort?.trim()
   if (effort) {
    const options = configOptions(sessionConfig, 'effort')
-   let option: ReturnType<typeof configOptions>[number] | undefined
-   let freeform: ReturnType<typeof configOptions>[number] | undefined
+   let option: ConfigOption | undefined
+   let freeform: ConfigOption | undefined
    let selected: string | undefined
    for (const candidate of options) {
     const choices = selectChoices(candidate)
@@ -273,50 +442,92 @@ async function configure(client: AcpClient, spec: AgentSpec, harness: ReviewerHa
    }
   }
 
-  return sessionId
+  if (workspace) {
+   selectingAccess = true
+   const candidates = autoModes(harness)
+   const choices = modeOption ? selectChoices(modeOption).map(choice => choice.value) : []
+   const legacy = sessionConfig.modes?.availableModes?.map(mode => mode.id) ?? []
+   const launchAuto = (harness === 'omp' || harness === 'claude') && !modeOption && !sessionConfig.modes && currentMode === undefined
+   let failure: unknown
+   selectMode: for (const candidate of candidates) {
+    if (conflict || launchAuto) break
+    expectedMode = modeIdKey(candidate)
+    if (currentMode === expectedMode) break
+    for (const available of [choices, legacy]) {
+     const target = available.find(value => modeLabel(value) === expectedMode)
+     if (!target) continue
+     const viaLegacy = available === legacy
+     currentMode = undefined
+     let response
+     try {
+      response = viaLegacy
+       ? await request('mode selection', 'session/set_mode', {sessionId, modeId: target})
+       : await selectOption('mode selection', modeOption!, target)
+     } catch (error) {
+      signal.throwIfAborted()
+      failure = error
+      currentMode = undefined
+      if (conflict) break selectMode
+      continue
+     }
+     setConfig(response)
+     if (viaLegacy && response && typeof response === 'object' && !Array.isArray(response) && !Object.keys(response).length) currentMode = expectedMode
+     break selectMode
+    }
+   }
+   if (launchAuto) expectedMode = modeLabel(candidates[0])
+   if (conflict || (!launchAuto && (!currentMode || currentMode !== expectedMode))) {
+    throw new Error(`Agent "${spec.id}" could not confirm Auto mode "${candidates.join('" or "')}"${failure ? `: ${message(failure)}` : ''}.`)
+   }
+   if (harness === 'copilot' && !permissions.has('allow_all')) throw new Error(`Agent "${spec.id}" did not advertise Auto permissions.`)
+   for (const [id, option] of permissions) {
+    requiredPermissions.add(id)
+    if (configValue(option) === 'auto') continue
+    setConfig(await selectOption('Auto permissions', option, 'auto'))
+   }
+   if ([...permissions.values()].some(option => configValue(option) !== 'auto')) {
+    throw new Error(`Agent "${spec.id}" could not confirm Auto permissions.`)
+   }
+   if (conflict) throw new Error(`Agent "${spec.id}" left Auto mode during permission selection.`)
+   if (!key) throw new Error(`Agent "${spec.id}" changed model or effort during mode selection.`)
+  }
+  connection = {client, sessionId, key, scratch}
+  return connection
  } finally {
-  client.off('notification', onConfig)
+  if (!connection) client.off('notification', onConfig)
  }
 }
 
-async function stop(cwd: string, client?: AcpClient) {
+async function stop(scratch?: string, client?: AcpClient) {
  await client?.stop().catch(() => {})
- await rm(cwd, {recursive: true, force: true, maxRetries: 3}).catch(() => {})
+ if (scratch) await rm(scratch, {recursive: true, force: true, maxRetries: 3}).catch(() => {})
 }
 
-async function connect(spec: AgentSpec, harness: ReviewerHarness, cmd: string[], config: Config, signal: AbortSignal): Promise<Connection> {
- const cwd = await mkdtemp(join(tmpdir(), 'tern-overseer-'))
+async function connect(spec: AgentSpec, harness: string, cmd: string[], config: Config, signal: AbortSignal, workspaceCwd?: string): Promise<Connection> {
+ const scratch = workspaceCwd ? undefined : await mkdtemp(join(tmpdir(), 'tern-overseer-'))
  let client: AcpClient | undefined
  try {
   signal.throwIfAborted()
   const env: Record<string, string | undefined> = {}
-  const key = reviewerKey(spec, harness, config, cmd, env)
-  const acp = new AcpClient(cmd, cwd, env)
+  const key = reviewerKey(spec, harness, config, cmd, workspaceCwd, env)
+  const acp = new AcpClient(cmd, workspaceCwd ?? scratch!, env)
   client = acp
+  let connection: Connection | undefined
   acp.on('request', m => {
-   if (m.method === 'session/request_permission') denyPermission(acp, m.id, m.params)
+   if (m.method === 'session/request_permission') answerPermission(acp, m.id, m.params, config.workspace === true, connection)
+   else if (m.method === 'elicitation/create') void acp.respond(m.id, {action: 'cancel'})
    else acp.respondError(m.id, -32601, 'Overseer reviewer does not support client methods')
   })
-  const sessionId = await configure(acp, spec, harness, config, signal)
-  const connection = {key, client: acp, sessionId}
-  const model = config.model.trim()
-  const effort = config.effort?.trim().toLowerCase()
-  acp.on('notification', (m: Notification) => {
-   if (m.params?.sessionId && m.params.sessionId !== sessionId) return
-   const update = m.params?.update ?? m.params
-   if (!update || (update.sessionUpdate ?? update.type) !== 'config_option_update') return
-   const nextModel = currentModel(update)
-   const nextEffort = configValue(configOptions(update, 'effort')[0])
-   if ((nextModel && nextModel !== model) || (effort && nextEffort && nextEffort.toLowerCase() !== effort)) connection.key = ''
-  })
+  connection = await configure(acp, spec, harness, config, signal, key, scratch)
   return connection
  } catch (error) {
-  await stop(cwd, client)
+  await stop(scratch, client)
   throw error
  }
 }
 
-async function dispatch({client, sessionId}: Connection, agent: string, prompt: string, signal: AbortSignal, opts: PromptOptions) {
+async function dispatch(connection: Connection, agent: string, prompt: string, signal: AbortSignal, opts: PromptOptions) {
+ const {client, sessionId} = connection
  let output = ''
  let usage: Usage = {tokens: null, cost: null}
  const applyUsage = (value: unknown) => {
@@ -335,6 +546,7 @@ async function dispatch({client, sessionId}: Connection, agent: string, prompt: 
  signal.throwIfAborted()
  opts.onDispatch?.()
  client.on('notification', onUpdate)
+ connection.active = signal
  try {
   const result = await client.request('session/prompt', {sessionId, prompt: [{type: 'text', text: prompt}]}, {signal})
   signal.throwIfAborted()
@@ -351,6 +563,7 @@ async function dispatch({client, sessionId}: Connection, agent: string, prompt: 
  } catch (error) {
   throw new Error(`ACP overseer prompt failed: ${message(error)}`)
  } finally {
+  connection.active = undefined
   client.off('notification', onUpdate)
  }
 }
@@ -388,9 +601,9 @@ export class OverseerAcpSession {
  private async reset() {
   clearTimeout(this.idle)
   this.idle = undefined
-  const client = this.connection?.client
+  const connection = this.connection
   this.connection = undefined
-  if (client) await stop(client.cwd, client)
+  if (connection) await stop(connection.scratch, connection.client)
  }
 
  private async run(config: Config, prompt: Prompt, signal: AbortSignal, opts: PromptOptions) {
@@ -404,14 +617,17 @@ export class OverseerAcpSession {
    if (config.backend !== 'acp') throw new Error('overseer ACP review requires the acp backend')
    if (!config.agent?.trim()) throw new Error('overseer ACP review requires an agent')
    const spec = resolveAgent(config.agent, opts)
-   const harness = reviewerHarness(spec.id)
-   if (!harness) throw new Error(`ACP overseer harness "${spec.id}" does not provide verified tool-free isolation. Supported harnesses: omp, claude.`)
-   const cmd = [spec.command, ...reviewerArgs(harness, spec)]
+   const workspace = config.workspace === true
+   const harness = workspace ? providerProfile(spec.id).id : spec.id.trim().toLowerCase()
+   const workspaceCwd = workspace ? opts.workspaceCwd : undefined
+   if (workspace && (!workspaceCwd || !isAbsolute(workspaceCwd))) throw new Error('ACP overseer requires an absolute workspace directory')
+   if (!workspace && harness !== 'omp' && harness !== 'claude') throw new Error(`ACP overseer harness "${spec.id}" does not provide verified tool-free isolation. Supported harnesses: omp, claude.`)
+   const cmd = [spec.command, ...reviewerArgs(harness, spec, workspace)]
    const previous = this.connection
-   if (previous && (previous.client.closed || !previous.client.proc.running || previous.key !== reviewerKey(spec, harness, config, cmd))) await this.reset()
+   if (previous && (previous.client.closed || !previous.client.proc.running || previous.key !== reviewerKey(spec, harness, config, cmd, workspaceCwd))) await this.reset()
    const warm = !!this.connection
    if (!this.connection) {
-    const opened = await connect(spec, harness, cmd, config, turn)
+    const opened = await connect(spec, harness, cmd, config, turn, workspaceCwd)
     this.connection = opened
     void opened.client.proc.exited.then(() => {
      if (this.idle && this.connection === opened) void this.reset()
@@ -419,9 +635,11 @@ export class OverseerAcpSession {
    }
    const connection = this.connection
    turn.throwIfAborted()
+   if (connection.modeError) throw connection.modeError
    const text = typeof prompt === 'function' ? prompt(warm) : prompt
    const result = await dispatch(connection, spec.id, text, turn, opts)
    turn.throwIfAborted()
+   if (connection.modeError) throw connection.modeError
    if (!connection.key) throw new Error('Overseer ACP model or effort changed during the prompt')
    if (!this.idleMs || connection.client.closed || !connection.client.proc.running) {
     await this.reset()
@@ -429,9 +647,10 @@ export class OverseerAcpSession {
    } else this.idle = setTimeout(() => void this.reset(), this.idleMs).unref()
    return result
   } catch (error) {
+   const modeError = this.connection?.modeError
    await this.reset()
    if (turn.aborted) throw abortReason(turn)
-   throw error
+   throw modeError ?? error
   } finally {
    clearTimeout(timer)
   }

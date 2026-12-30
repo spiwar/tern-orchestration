@@ -1,5 +1,5 @@
 import {afterEach, expect, test} from 'bun:test'
-import {existsSync, mkdtempSync, readFileSync, rmSync} from 'node:fs'
+import {existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {OverseerAcpSession, reviewAcp} from '../src/overseer-acp'
@@ -17,9 +17,20 @@ function config(patch: Partial<Config> = {}): Config {
  return {scope: 'session', mode: 'advise', cadence: 'manual', backend: 'acp', model: 'review-model', agent: 'omp', effort: 'high', ...patch}
 }
 
-function reviewer(agent: string, mode: string, extraArgs: string[] = []) {
+function tempDir() {
  const dir = mkdtempSync(join(tmpdir(), 'tern-overseer-test-'))
  scratch.push(dir)
+ return dir
+}
+
+function workspace() {
+ const cwd = tempDir()
+ writeFileSync(join(cwd, 'source.txt'), 'keep')
+ return cwd
+}
+
+function reviewer(agent: string, mode: string, extraArgs: string[] = []) {
+ const dir = tempDir()
  const recordPath = join(dir, 'record.jsonl')
  const settingsPath = join(dir, 'settings.json')
  const spec: AgentSpec = {
@@ -72,8 +83,9 @@ async function waitForEvent(recordPath: string, type: string) {
 test('omp reviewer runs tool-free in an empty temp dir with a clean environment and confirmed model and effort', async () => {
  const restore = setEnv({OVERSEER_TEST_SECRET: 'secret', TERN_ORCH_BROKER: 'broker.json', TERN_ORCH_MCP_URL: 'http://mcp', CODEX_CONFIG: '{"approval_policy":"never"}'})
  try {
-  const opts = reviewer('omp', 'ok', ['--auto-approve', '--tools=bash', '--mcp-config=inherited'])
-  const result = await reviewAcp(config(), 'review prompt', new AbortController().signal, opts)
+  const opts = reviewer('omp', 'ok', ['--auto-approve', '--tools=bash', '--mcp-config=inherited', '--profile', 'review'])
+  opts.agentOverrides[0].env = {REVIEWER_PROFILE: 'private'}
+  const result = await reviewAcp(config(), 'review prompt', new AbortController().signal, {...opts, workspaceCwd: workspace()})
   expect(result).toEqual({text: '{"findings":[]}', tokens: 18, cost: 0.25})
   const log = events(opts.recordPath)
   const start = log.find(event => event.type === 'start')
@@ -86,7 +98,8 @@ test('omp reviewer runs tool-free in an empty temp dir with a clean environment 
   for (const flag of ['--no-extensions', '--no-skills', '--no-rules', '--no-context-files', '--no-lsp', '--no-pty', '--no-session', '--untrusted-project']) {
    expect(start.argv).toContain(flag)
   }
-  for (const flag of ['--auto-approve', '--tools=bash', '--mcp-config=inherited']) expect(start.argv).not.toContain(flag)
+  for (const flag of ['--auto-approve', '--tools=bash', '--mcp-config=inherited', '--profile', 'review']) expect(start.argv).not.toContain(flag)
+  expect(start.profile).toBeUndefined()
   expect(start.forbiddenEnv).toEqual({broker: null, mcp: null, secret: null, codex: null})
   expect(start.envKeys.some((key: string) => key.startsWith('TERN_') || key === 'OVERSEER_TEST_SECRET' || key === 'CODEX_CONFIG')).toBe(false)
   expect(start.envKeys.some((key: string) => key.toUpperCase() === 'PATH')).toBe(true)
@@ -105,11 +118,14 @@ test('omp reviewer runs tool-free in an empty temp dir with a clean environment 
 
 test('claude reviewer uses tool-free session metadata and denies permissions and client requests', async () => {
  const opts = reviewer('claude', 'permission')
- const result = await reviewAcp(config({agent: 'claude'}), 'review prompt', new AbortController().signal, opts)
+ const workspaceCwd = workspace()
+ const result = await reviewAcp(config({agent: 'claude'}), 'review prompt', new AbortController().signal, {...opts, workspaceCwd})
  expect(result).toEqual({text: '{"findings":[]}', tokens: 18, cost: 0.25})
  const log = events(opts.recordPath)
  const params = log.find(event => event.type === 'session/new').params
  expect(params.mcpServers).toEqual([])
+ expect(params.cwd).not.toBe(workspaceCwd)
+ expect(log.find(event => event.type === 'start').entries).toEqual([])
  expect(params._meta.claudeCode.options).toEqual({
   tools: [],
   disallowedTools: ['mcp__*'],
@@ -119,15 +135,173 @@ test('claude reviewer uses tool-free session metadata and denies permissions and
   allowDangerouslySkipPermissions: false,
   skills: [],
  })
- expect(log.find(event => event.type === 'permission-response').response).toEqual({outcome: {outcome: 'selected', optionId: 'deny'}})
+ expect(log.filter(event => event.type === 'permission').map(event => event.response)).toEqual([
+  {outcome: {outcome: 'selected', optionId: 'deny'}},
+  {outcome: {outcome: 'cancelled'}},
+ ])
  expect(log.find(event => event.type === 'fs-response').response.code).toBe(-32601)
 })
 
-test('rejects harnesses without verified tool-free isolation before spawning', async () => {
- for (const agent of ['codex', 'custom-reviewer']) {
-  const opts = reviewer(agent, 'ok')
-  await expect(reviewAcp(config({agent}), 'review prompt', new AbortController().signal, opts)).rejects.toThrow(/does not provide verified tool-free isolation/)
+test('workspace reviewers require both explicit consent and a bound cwd before spawning', async () => {
+ const signal = new AbortController().signal
+ for (const agent of ['agy', 'codex', 'custom-reviewer']) {
+  const opts = reviewer(agent, 'workspace')
+  await expect(reviewAcp(config({agent}), 'private evidence', signal, {...opts, workspaceCwd: workspace()})).rejects.toThrow(/workspace|tool-free/i)
+  await expect(reviewAcp(config({agent, workspace: true}), 'private evidence', signal, opts)).rejects.toThrow(/workspace|cwd/i)
   expect(existsSync(opts.recordPath)).toBe(false)
+ }
+})
+
+test('workspace Auto leaves native Git tools available without granting MCP or bypass permissions', async () => {
+ for (const agent of ['omp', 'claude']) {
+  const opts = reviewer(agent, 'workspace')
+  const workspaceCwd = workspace()
+  await reviewAcp(config({agent, workspace: true}), 'review', new AbortController().signal, {...opts, workspaceCwd})
+  const log = events(opts.recordPath)
+  const params = log.find(event => event.type === 'session/new').params
+  expect(params).toMatchObject({cwd: workspaceCwd, mcpServers: []})
+  if (agent === 'omp') {
+   const {argv} = log.find(event => event.type === 'start')
+   expect(argv).toContain('--approval-mode=yolo')
+   expect(argv.some((arg: string) => /^--(?:no-)?tools(?:=|$)/.test(arg))).toBe(false)
+  } else {
+   const options = params._meta.claudeCode.options
+   expect(options).not.toHaveProperty('tools')
+   expect(options).toMatchObject({permissionMode: 'auto', disallowedTools: ['mcp__*'], strictMcpConfig: true, mcpServers: {}, allowDangerouslySkipPermissions: false})
+  }
+ }
+})
+
+test('custom workspace reviewers keep adapter arguments and explicit environment but not permission overrides or orchestration', async () => {
+ const restore = setEnv({OVERSEER_TEST_SECRET: 'secret'})
+ try {
+  const args = ['--profile', 'review', '--endpoint=https://adapter.example']
+  const opts = reviewer('custom-reviewer', 'legacy-empty', [...args, '--approval-mode', 'yolo', '--auto-approve', '--mcp-config=inherited'])
+  opts.agentOverrides[0].env = {REVIEWER_PROFILE: 'review', TERN_ORCH_BROKER: 'broker.json', TERN_ORCH_MCP_URL: 'http://mcp', CODEX_CONFIG: '{"approval_policy":"never"}'}
+  await reviewAcp(config({agent: 'custom-reviewer', workspace: true}), 'review', new AbortController().signal, {...opts, workspaceCwd: workspace()})
+  const log = events(opts.recordPath)
+  const start = log.find(event => event.type === 'start')
+  expect(start.argv.slice(2)).toEqual(args)
+  expect(start.profile).toBe('review')
+  expect(start.forbiddenEnv).toEqual({broker: null, mcp: null, secret: null, codex: null})
+  expect(log.find(event => event.type === 'prompt').access).toBe('auto')
+ } finally {
+  restore()
+ }
+})
+
+test('AGY Auto allows only one-time workspace reads and searches during the active review', async () => {
+ const restore = setEnv({TERN_ORCH_BROKER: 'broker.json', TERN_ORCH_MCP_URL: 'http://mcp'})
+ const workspaceCwd = workspace()
+ const opts = reviewer('agy', 'legacy-permission')
+ try {
+  const result = await reviewAcp(config({agent: 'agy', workspace: true}), 'review', new AbortController().signal, {...opts, workspaceCwd})
+  expect(result.text).toBe('{"findings":[]}')
+  const log = events(opts.recordPath)
+  const start = log.find(event => event.type === 'start')
+  expect(start.cwd).toBe(workspaceCwd)
+  expect(start.envKeys.some((key: string) => key.startsWith('TERN_'))).toBe(false)
+  expect(log.find(event => event.type === 'session/new').params).toMatchObject({cwd: workspaceCwd, mcpServers: []})
+  expect(log.find(event => event.type === 'prompt').access).toBe('auto')
+  const responses = Object.fromEntries(log.filter(event => event.type === 'permission').map(event => [event.name, event.response]))
+  for (const name of ['read', 'search', 'agy-read', 'agy-search']) expect(responses[name]).toEqual({outcome: {outcome: 'selected', optionId: 'allow'}})
+  for (const name of ['preflight', 'persistent', 'escalated', 'outside', 'agy-outside', 'execute', 'write', 'title-only', 'duplicate', 'other-session']) {
+   expect(responses[name]).toEqual({outcome: {outcome: 'cancelled'}})
+  }
+  expect(log.find(event => event.type === 'fs-response').response.code).toBe(-32601)
+  expect(readFileSync(join(workspaceCwd, 'source.txt'), 'utf8')).toBe('keep')
+ } finally {
+  restore()
+ }
+})
+
+test('Codex selects agent mode and reuses context only within the same workspace', async () => {
+ const session = new OverseerAcpSession()
+ const opts = reviewer('codex', 'workspace-turns')
+ const cfg = config({agent: 'codex', workspace: true})
+ const signal = new AbortController().signal
+ const first = workspace()
+ const second = workspace()
+ const review = (workspaceCwd: string) => session.prompt(cfg, warm => warm ? 'warm' : 'cold', signal, {...opts, workspaceCwd})
+ try {
+  const initial = await review(first)
+  const reused = await review(first)
+  const switched = await review(second)
+  const [failure] = await Promise.allSettled([session.prompt(cfg, 'fail', signal, {...opts, workspaceCwd: second})])
+  expect(failure.status).toBe('rejected')
+  if (failure.status === 'rejected') expect(failure.reason.message).toMatch(/turn failed/)
+  expect([initial.text, reused.text, switched.text]).toEqual(['cold', 'warm', 'cold'])
+  const log = events(opts.recordPath)
+  expect(log.filter(event => event.type === 'session/new').map(event => event.params.cwd)).toEqual([first, second])
+  for (const event of log) if (event.type === 'prompt') expect(event.access).toBe('agent')
+  for (const cwd of [first, second]) expect(readFileSync(join(cwd, 'source.txt'), 'utf8')).toBe('keep')
+ } finally {
+  session.close()
+ }
+})
+
+test('Codex falls back to advertised Auto and accepts an empty successful legacy set_mode result', async () => {
+ const opts = reviewer('codex', 'legacy-empty')
+ await reviewAcp(config({agent: 'codex', workspace: true}), 'review', new AbortController().signal, {...opts, workspaceCwd: workspace()})
+ const log = events(opts.recordPath)
+ expect(log.find(event => event.type === 'set_mode').params.modeId).toBe('auto')
+ expect(log.find(event => event.type === 'prompt').access).toBe('auto')
+})
+
+test('workspace reviewers select provider Auto modes and restrict Copilot permissions before dispatch', async () => {
+ for (const [agent, access] of [
+  ['copilot', 'https://agentclientprotocol.com/protocol/session-modes#agent'],
+  ['vibe', 'smart-approve'],
+  ['custom-smart', 'Smart_Approve'],
+  ['devin', 'smart'],
+  ['zcode', 'guarded'],
+ ]) {
+  const opts = reviewer(agent, `workspace-${agent}`)
+  await reviewAcp(config({agent, workspace: true}), 'review', new AbortController().signal, {...opts, workspaceCwd: workspace()})
+  const prompt = events(opts.recordPath).find(event => event.type === 'prompt')
+  expect(prompt.access).toBe(access)
+  if (agent === 'copilot') expect(prompt.allowAll).toBe('auto')
+ }
+})
+
+test('legacy modeId confirms Auto and rejects a switch to full access during review', async () => {
+ const opts = {...reviewer('custom-reviewer', 'legacy-mode-id'), workspaceCwd: workspace()}
+ const cfg = config({agent: 'custom-reviewer', workspace: true})
+ const signal = new AbortController().signal
+ const session = new OverseerAcpSession()
+ try {
+  expect((await session.prompt(cfg, 'review', signal, opts)).text).toBe('{"findings":[]}')
+  const [failure] = await Promise.allSettled([session.prompt(cfg, 'drift', signal, opts)])
+  expect(failure.status).toBe('rejected')
+  if (failure.status === 'rejected') expect(failure.reason.message).toMatch(/left Auto mode/)
+  expect(events(opts.recordPath).filter(event => event.type === 'prompt').map(event => event.access)).toEqual(['auto', 'auto'])
+ } finally {
+  session.close()
+ }
+})
+
+test('reviewers cannot receive evidence under unsafe, conflicting or missing Auto settings', async () => {
+ for (const [agent, mode] of [
+  ['agy', 'default-only'],
+  ['codex', 'default-only'],
+  ['custom-reviewer', 'workspace-custom-unsafe'],
+  ['custom-reviewer', 'workspace-mismatch'],
+  ['custom-reviewer', 'legacy-conflict'],
+  ['copilot', 'workspace-copilot-no-permissions'],
+ ] as const) {
+  const opts = reviewer(agent, mode)
+  const workspaceCwd = workspace()
+  let dispatched = false
+  const [failure] = await Promise.allSettled([reviewAcp(config({agent, workspace: true}), 'private evidence', new AbortController().signal, {
+   ...opts, workspaceCwd, onDispatch: () => { dispatched = true },
+  })])
+  expect(failure.status).toBe('rejected')
+  if (failure.status === 'rejected') expect(failure.reason.message).toMatch(/mode|permissions/i)
+  expect(dispatched).toBe(false)
+  const log = events(opts.recordPath)
+  expect(log.some(event => event.type === 'session/new')).toBe(true)
+  expect(log.some(event => event.type === 'prompt')).toBe(false)
+  expect(readFileSync(join(workspaceCwd, 'source.txt'), 'utf8')).toBe('keep')
  }
 })
 

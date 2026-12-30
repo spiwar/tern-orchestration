@@ -1,3 +1,4 @@
+import {isAbsolute} from 'node:path'
 import type {Broker} from './broker'
 import type {CoordinatorBinding} from './types'
 import {rid} from './types'
@@ -23,6 +24,24 @@ const BATCH_DEBOUNCE_MS=150
 const zeroUsage=():Usage=>({calls:0,tokens:0,cost:null,latencyMs:0})
 const unknownUsage:Usage={calls:1,tokens:0,cost:null,latencyMs:0,tokensUnknown:true,costUnknown:true}
 
+const WORKSPACE_ERROR='Overseer workspace is missing or changed. Configure the reviewer for the current project.'
+function projectKey(path:string){
+ if(process.platform==='win32')path=path.replace(/\\/g,'/').replace(/^[A-Z]:/,drive=>drive.toLowerCase())
+ return path.replace(/\/+$/,'')
+}
+function sameProject(project:string,cwd?:string){
+ return !!cwd&&isAbsolute(cwd)&&(project===cwd||isAbsolute(project)&&projectKey(project)===projectKey(cwd))
+}
+function matchesWorkspace(policy:Policy,binding:CoordinatorBinding){
+ return !policy.config.workspace||sameProject(policy.project,binding.cwd)
+}
+function sameConversation(a:Config,b:Config){
+ const agent=a.agent?.toLowerCase()
+ if(a.backend!==b.backend||agent!==b.agent?.toLowerCase()||a.workspace!==b.workspace||a.scope!==b.scope||a.workerId!==b.workerId)return false
+ if(agent!=='omp'||a.model===b.model)return true
+ const slash=a.model.indexOf('/')
+ return slash>0&&b.model.startsWith(a.model.slice(0,slash+1))
+}
 function supported(config:Config){
  try{validateConfig(config);return true}
  catch{return false}
@@ -99,7 +118,7 @@ export class Overseer{
    this.clearRuntime(binding.id)
    this.invalidateDecisions(binding.id)
    this.store.save(next)
-   if(supported(next.config))this.watch(next)
+   if(supported(next.config)&&matchesWorkspace(next,binding))this.watch(next)
    return next
   }
   return undefined
@@ -141,9 +160,9 @@ export class Overseer{
   const stored=this.store.get(id)
   if(!stored)throw new Error('overseer is not configured')
   validateConfig(stored.config)
+  if(!matchesWorkspace(stored,binding))throw new Error(WORKSPACE_ERROR)
   const policy=this.syncPolicy(binding,stored)
   if(!policy)throw new Error('stale overseer generation')
-  if(policy.paused)throw new Error('overseer is paused')
   if(policy.config.scope==='worker'){
    const worker=this.b.store.worker(policy.config.workerId!)
    if(!worker||worker.dismissed||worker.coordinatorId!==id)throw new Error('worker does not belong to this coordinator')
@@ -164,12 +183,13 @@ export class Overseer{
   if(policy.config.backend==='acp'&&maxCalls!=null&&policy.usage.calls>=maxCalls)return 'overseer call budget exhausted'
  }
 
- reserveCall(policy:Policy){
+ reserveCall(policy:Policy,source:'review'|'chat'='review'){
   const id=policy.coordinatorId
   if(this.closed)throw new Error('overseer closed')
   const current=this.store.get(id)
   const binding=this.b.coordinators.byId(id)
-  if(!current||current.paused||current.epoch!==policy.epoch||!binding?.connection||binding.readOnly||binding.generation!==policy.generation)throw new Error('stale overseer call')
+  if(!current||(current.paused&&source!=='chat')||current.epoch!==policy.epoch||!binding?.connection||binding.readOnly||binding.generation!==policy.generation)throw new Error('stale overseer call')
+  if(!matchesWorkspace(current,binding))throw new Error(WORKSPACE_ERROR)
   const budget=this.budgetReason(current)
   if(budget){
    this.setError(current,budget)
@@ -268,7 +288,7 @@ export class Overseer{
    if((event.kind==='tool'||event.kind==='permission')&&event.tool==='message_worker')return {block:false,enabled:false}
    if((event.kind==='assignment'||event.kind==='intent')&&typeof event.text==='string'&&event.text.trimStart().startsWith('[Overseer]'))return {block:false,enabled:false}
    const initial=this.store.get(current.id)
-   if(!initial||!supported(initial.config))return {block:false,enabled:false}
+   if(!initial||!supported(initial.config)||!matchesWorkspace(initial,current))return {block:false,enabled:false}
    if(initial.paused)return {block:false,enabled:false,mode:initial.config.mode}
    const policy=this.syncPolicy(current,initial)
    if(!policy)return {block:false,enabled:false}
@@ -383,7 +403,7 @@ export class Overseer{
   for(const [id,states] of this.activities){
    const binding=this.b.coordinators.byId(id)
    const policy=this.store.get(id)
-   if(!binding?.connection||binding.readOnly||!policy||policy.paused||policy.generation!==binding.generation){
+   if(!binding?.connection||binding.readOnly||!policy||policy.paused||policy.generation!==binding.generation||!matchesWorkspace(policy,binding)){
     this.clearRuntime(id)
     continue
    }
@@ -547,7 +567,7 @@ export class Overseer{
   if(!current)return
   const id=current.id
   const stored=this.store.get(id)
-  if(!stored||stored.paused||!supported(stored.config))return
+  if(!stored||stored.paused||!supported(stored.config)||!matchesWorkspace(stored,current))return
   const policy=this.syncPolicy(current,stored)
   if(!policy)return
   const {config,epoch,revision}=policy
@@ -594,6 +614,7 @@ export class Overseer{
    result=await review(config,events,controller.signal,{
     settingsPath:this.b.opts.settingsPath,
     agentOverrides:this.b.opts.agentOverrides,
+    workspaceCwd:config.workspace?current.cwd:undefined,
     session:this.reviewSession(id),
     delta:changed.map(entry=>entry.event),
     corrections:injected,
@@ -612,7 +633,7 @@ export class Overseer{
   if(!latest||latest.epoch!==epoch||latest.paused||controller.signal.aborted)return
   const actualUsage=result?.usage??unknownUsage
   const live=this.liveBinding(binding,true)
-  if(!live||!this.validTarget(id,target)){
+  if(!live||!matchesWorkspace(latest,live)||!this.validTarget(id,target)){
    this.resetSession(id)
    return
   }
@@ -706,7 +727,7 @@ export class Overseer{
   const current=this.liveBinding(binding,false)
   if(!current)return {enabled:false}
   let policy=this.store.get(current.id)
-  if(!policy||!supported(policy.config))return {enabled:false}
+  if(!policy||!supported(policy.config)||!matchesWorkspace(policy,current))return {enabled:false}
   if(!current.readOnly&&policy.generation!==current.generation){
    if(policy.generation>current.generation)return {enabled:false}
    policy=this.syncPolicy(current,policy)
@@ -736,7 +757,10 @@ export class Overseer{
    pendingCount:this.store.pendingCount(coordinatorId,generation),
   }
   if(policy){
-   if(supported(policy.config)){
+   if(binding?.connection&&policy.config?.workspace&&!matchesWorkspace(policy,binding)){
+    snapshot.state='error'
+    snapshot.error=WORKSPACE_ERROR
+   }else if(supported(policy.config)){
     snapshot.config=policy.config
     if(policy.error)snapshot.error=policy.error
    }else{
@@ -820,6 +844,19 @@ export class Overseer{
   this.rerun.delete(id)
  }
 
+ private replacePolicy(binding:CoordinatorBinding,previous:Policy|undefined,next:Policy){
+  const {id}=binding
+  this.clearRuntime(id)
+  this.invalidateDecisions(id)
+  this.store.save(next)
+  if(previous&&previous.generation===binding.generation&&sameProject(previous.project,binding.cwd)&&
+   supported(previous.config)&&sameConversation(previous.config,next.config)){
+   this.chat.carryHistory(id,previous.epoch,next.epoch)
+  }
+  this.watch(next)
+  this.emit(binding.pane)
+ }
+
  private cancelPendingWakes(id:string,decisionIds?:readonly string[]){
   if(cancelOverseerWakes(this.b,id,decisionIds)>0)this.emit(this.b.coordinators.byId(id)?.pane)
  }
@@ -842,44 +879,32 @@ export class Overseer{
   const expected=attached?binding!.generation:(policy?.generation??binding?.generation)
   if(expected!==undefined&&expected!==a.generation)throw new Error('stale overseer generation')
   const writable=attached&&!binding!.readOnly
-  if(policy&&kind!=='configure'&&kind!=='disable'&&kind!=='dismiss')validateConfig(policy.config)
+  if(policy&&kind!=='configure'&&kind!=='disable'&&kind!=='dismiss'){
+   validateConfig(policy.config)
+   if(kind!=='pause'&&binding?.connection&&!matchesWorkspace(policy,binding))throw new Error(WORKSPACE_ERROR)
+  }
   if(kind!=='dismiss'&&kind!=='disable'&&!writable)throw new Error('overseer action requires an attached controller')
   const finish=(delivery?:string)=>this.buildSnapshot(id,this.b.coordinators.byId(id)??binding,this.store.get(id),0,{delivery})
   switch(kind){
    case 'configure':{
     const config=validateConfig(a.config)
+    if(config.workspace&&(!binding?.cwd||!isAbsolute(binding.cwd)))throw new Error(WORKSPACE_ERROR)
     if(config.scope==='worker'){
      const worker=config.workerId?this.b.store.worker(config.workerId):undefined
      if(!worker||worker.dismissed||worker.coordinatorId!==id)throw new Error('worker does not belong to this coordinator')
     }
     const next:Policy={
-     coordinatorId:id,config,paused:false,epoch:crypto.randomUUID(),usage:policy?.usage??zeroUsage(),
+     coordinatorId:id,config,paused:policy?.paused??false,epoch:crypto.randomUUID(),usage:policy?.usage??zeroUsage(),
      revision:policy?.revision??0,generation:a.generation,project:binding?.cwd??policy?.project??'unknown',
     }
-    this.clearRuntime(id)
-    this.invalidateDecisions(id)
-    this.store.save(next)
-    this.watch(next)
-    this.emit(binding?.pane)
+    this.replacePolicy(binding!,policy,next)
     return finish()
    }
-   case 'pause':{
-    if(!policy)throw new Error('overseer is not configured')
-    const next:Policy={...policy,paused:true,epoch:crypto.randomUUID()}
-    this.clearRuntime(id)
-    this.store.save(next)
-    this.invalidateDecisions(id)
-    this.emit(binding?.pane)
-    return finish()
-   }
+   case 'pause':
    case 'resume':{
     if(!policy)throw new Error('overseer is not configured')
-    const next:Policy={...policy,paused:false,epoch:crypto.randomUUID(),error:undefined}
-    this.clearRuntime(id)
-    this.invalidateDecisions(id)
-    this.store.save(next)
-    this.watch(next)
-    this.emit(binding?.pane)
+    const paused=kind==='pause'
+    this.replacePolicy(binding!,policy,{...policy,paused,epoch:crypto.randomUUID(),error:paused?policy.error:undefined})
     return finish()
    }
    case 'disable':{

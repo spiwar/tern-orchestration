@@ -1,6 +1,6 @@
 export type Mode='observe'|'advise'|'steer'|'enforce'
 export type Rule='test-tampering'|'benchmark-mismatch'|'premature-completion'|'retries'|'conflicting-edits'|'drift'
-export type Config={scope:'session'|'worker'|'fleet';workerId?:string;mode:Mode;cadence:'manual'|'completion'|'checkpoints'|'continuous';backend:'local'|'acp';model:string;agent?:string;effort?:string;maxCalls?:number;rules?:Rule[]}
+export type Config={scope:'session'|'worker'|'fleet';workerId?:string;mode:Mode;cadence:'manual'|'completion'|'checkpoints'|'continuous';backend:'local'|'acp';model:string;agent?:string;workspace?:true;effort?:string;maxCalls?:number;rules?:Rule[]}
 export type ChatMessage={role:'user'|'assistant';text:string;at:number;target?:string;delivery?:string}
 export type Evidence={kind:'intent'|'assignment'|'tool'|'completion'|'interrupted'|'compaction'|'permission'|'override';text?:string;tool?:string;path?:string;status?:string;key?:string;workerId?:string;dispatchId?:string;operation?:string;at?:number}
 export type Usage={calls:number;tokens:number;cost:number|null;latencyMs:number;costUnknown?:boolean;tokensUnknown?:boolean}

@@ -1,5 +1,5 @@
 import {afterEach,expect,test} from 'bun:test'
-import {mkdtempSync,rmSync} from 'node:fs'
+import {mkdtempSync,readFileSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {AcpGateway,type AcpMessage} from '../src/acp-gateway'
@@ -8,6 +8,7 @@ import {overseerGatewayConfigured,overseerGatewayMiddleware} from '../src/overse
 import {OverseerStore} from '../src/overseer-store'
 import type {Action,Config,Evidence,Snapshot} from '../src/overseer-types'
 import type {CoordinatorBinding} from '../src/types'
+import {acpConfig,until} from './helpers/overseer-fixtures'
 
 let dir:string|undefined
 let broker:Broker|undefined
@@ -163,6 +164,22 @@ test('interactive overseer stays off until configured and keeps intent evidence 
  expect(contextEvents(b,binding.id).some(event=>event.kind==='tool'&&event.path==='src/b.ts')).toBe(true)
  expect(contextEvents(b,binding.id).some(event=>event.kind==='intent'&&event.text==='Fix src/app.ts without deleting tests')).toBe(true)
  expect(h.errors).toEqual([])
+})
+
+test('automatic workspace review opens the coordinator checkout on turn completion',async()=>{
+ const {b,binding,env}=await setup()
+ const record=join(dir!,'review.jsonl')
+ b.opts.agentOverrides=[{id:'omp',name:'omp',source:'custom',command:process.execPath,ready:true,args:[join(process.cwd(),'tests','helpers','overseer-acp.ts'),'workspace',record]}]
+ const h=gatewayHarness(env)
+ await h.initialize()
+ await h.open()
+ await hostAction(b,{action:'configure',coordinatorId:binding.id,generation:binding.generation,config:acpConfig({workspace:true,model:'review-model',effort:'high',cadence:'completion'})})
+ await h.fromClient({id:2,method:'session/prompt',params:{sessionId:'sess-pipeline',prompt:[{type:'text',text:'Review the parser changes'}]}})
+ await h.fromAgent({id:2,result:{stopReason:'end_turn'}})
+ await until(()=>b.overseer.snapshot(binding).usage.tokens||undefined)
+ const events=readFileSync(record,'utf8').trim().split('\n').map(line=>JSON.parse(line))
+ expect(events.find(e=>e.type==='session/new').params).toMatchObject({cwd:binding.cwd,mcpServers:[]})
+ expect(events.find(e=>e.type==='prompt').params.prompt[0].text).toContain('Review the parser changes')
 })
 
 test('replayed session load notifications and permissions are ignored while live tools are observed',async()=>{

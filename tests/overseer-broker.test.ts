@@ -526,17 +526,34 @@ test('host chat keeps older evidence available separately from the latest page',
  expect((await page(latest.history.length)).history).toMatchObject([{evidence:'Evidence 1'}])
 })
 
-test('paused and detached chat stays readable and only the reattached generation can resume sending',async()=>{
+test('workspace consent tolerates equivalent paths but not a different project',async()=>{
+ const {broker,owner,dir}=await setup(false)
+ const scope={coordinatorId:owner.id,generation:owner.generation}
+ await broker.overseer.action({...scope,action:'configure',config:acpConfig({workspace:true})})
+ const store=new OverseerStore(broker.store.db)
+ const policy=store.get(owner.id)!
+ const equivalent=process.platform==='win32'?dir.replace(/\\/g,'/').replace(/^[a-z]:/i,drive=>drive===drive.toLowerCase()?drive.toUpperCase():drive.toLowerCase()):dir
+ store.save({...policy,project:equivalent+'/'})
+ expect(broker.overseer.snapshot(owner).state).toBe('active')
+ store.save({...policy,project:join(dir,'other')})
+ expect(broker.overseer.snapshot(owner).error).toMatch(/workspace/i)
+ expect(()=>broker.overseer.chatContext(owner.id)).toThrow(/workspace/i)
+})
+
+test('paused chat accepts messages but detached and stale controllers cannot send',async()=>{
  const {broker,owner}=await setup(false)
  const scope={coordinatorId:owner.id,generation:owner.generation}
  const path='/api/overseer/chat',token=broker.hostToken
  const read=async()=>(await call(broker,path+'?coordinatorId='+owner.id,{token})).json()
  const send=(generation:number,text:string)=>call(broker,path,{method:'POST',token,body:{...scope,generation,text}})
  await broker.overseer.action({...scope,action:'configure',config:localConfig()})
- const {messages}=await (await send(owner.generation,'Before pause')).json()
+ const before=await (await send(owner.generation,'Before pause')).json()
  await broker.overseer.action({...scope,action:'pause'})
- expect(await read()).toMatchObject({messages,session:{...scope,state:'paused'}})
- expect((await send(owner.generation,'While paused')).status).toBe(400)
+ expect(await read()).toMatchObject({messages:before.messages,session:{...scope,state:'paused'}})
+ const edited=await broker.overseer.action({...scope,action:'configure',config:localConfig({cadence:'completion'})})
+ expect(edited.state).toBe('paused')
+ const {messages}=await (await send(owner.generation,'While paused')).json()
+ expect(messages).toMatchObject([...before.messages,{role:'user',text:'While paused'},{role:'assistant'}])
  await broker.overseer.action({...scope,action:'resume'})
  expect(broker.sessions.detach(owner)).toBe(true)
  expect(await read()).toMatchObject({messages,session:{...scope,pane:'',state:'active'}})

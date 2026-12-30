@@ -57,6 +57,24 @@ test('preflight failures leave the last call available for a successful retry',a
  expect(fake.calls()).toBe(1)
 })
 
+test('paused chat shares the review budget and rejects stale reservations',async()=>{
+ const {broker,binding}=await setupBudget()
+ const {overseer}=broker
+ const scope={coordinatorId:binding.id,generation:binding.generation}
+ await configure(broker,binding,acpConfig({mode:'observe',maxCalls:1}))
+ const before=overseer.chatContext(binding.id).policy
+ await overseer.action({...scope,action:'pause'})
+ const paused=overseer.chatContext(binding.id).policy
+ expect(()=>overseer.reserveCall(before,'chat')).toThrow(/stale/)
+ expect(()=>overseer.reserveCall(paused)).toThrow(/stale/)
+ const settle=overseer.reserveCall(paused,'chat')
+ settle({calls:1,tokens:12,cost:0.01,latencyMs:10})
+ expect(()=>overseer.reserveCall(paused,'chat')).toThrow(/budget/)
+ expect(overseer.snapshot(binding)).toMatchObject({state:'paused',usage:{calls:1,tokens:12}})
+ await overseer.action({...scope,action:'resume'})
+ await expect(overseer.action({...scope,action:'review'})).rejects.toThrow(/budget/)
+})
+
 test('pause cancels a dispatched review without refunding its call on resume',async()=>{
  const {broker,binding,fake}=await setupBudget()
  fake.hold(true)

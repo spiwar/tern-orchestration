@@ -96,6 +96,7 @@ export async function relay(b:Broker,binding:CoordinatorBinding,text:string,work
  if(!isCurrent(b,binding,target))return 'unavailable'
  let policy
  try{policy=b.overseer.chatContext(binding.id).policy}catch{return 'unavailable'}
+ if(policy.paused)return 'unavailable'
  const {config}=policy
  if(config.scope==='session'&&workerId||config.scope==='worker'&&(!workerId||config.workerId!==workerId))return 'unavailable'
  return deliverOnce(b,binding,target,message,false,policy.epoch)

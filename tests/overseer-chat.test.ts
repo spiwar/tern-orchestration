@@ -1,5 +1,5 @@
 import {expect,test} from 'bun:test'
-import {existsSync,readFileSync} from 'node:fs'
+import {existsSync,mkdtempSync,readFileSync} from 'node:fs'
 import {join} from 'node:path'
 import type {Broker} from '../src/broker'
 import type {CoordinatorBinding} from '../src/types'
@@ -61,6 +61,10 @@ test('relay accepts conversational bodies, but never guesses at recipients or co
   'Tell AGY stop, but don’t actually send this','message CacheFix stop do not ever forward this',
   'tell AGY stop and keep this private','message CacheFix pause. Please keep this between us',
   'tell AGY stop — on second thought no','message CacheFix pause never mind',
+  'tell AGY, CacheFix: stop','tell AGY, @CacheFix stop','tell AGY, and CacheFix stop',
+  'tell AGY stop! Also message CacheFix pause','message CacheFix ready? Then tell AGY to wait',
+  'tell AGY, pause. Actually, please don’t send this.','tell AGY, “pause.” Keep this private.',
+  'tell AGY stop, CacheFix too','tell AGY pause! I changed my mind.','tell AGY stop. This is private.',
   'tell AGY “stop” but keep this “private”','message CacheFix pause; scratch that',
   "tell AGY 'stop' but don't 'send'","message CacheFix 'pause' then 'cancel'",
  ])expect((await send(text)).at(-1)?.text).toStartWith('Nothing sent.')
@@ -74,12 +78,17 @@ test('relay accepts conversational bodies, but never guesses at recipients or co
   ['tell AGY we are both disappointed','we are both disappointed'],
   ['please tell @AGY: “Could you review the fix?”','Could you review the fix?'],
   ['tell AGY "Don’t change the fixture; rerun instead."','Don’t change the fixture; rerun instead.'],
+  ['tell AGY can you retry?','can you retry?'],
+  ['tell AGY, pause, but keep the logs!','pause, but keep the logs!'],
+  ['please tell @AGY: Are we ready? If so, proceed. Otherwise, wait.','Are we ready? If so, proceed. Otherwise, wait.'],
+  ['tell AGY, “Ready? Go!”','Ready? Go!'],
  ]){
   expect((await send(text)).at(-1)?.delivery).toBe('queued')
   expect(broker.store.pendingWakesForCoordinator(binding.id).some(w=>w.text===`[Overseer] ${body}`)).toBe(true)
  }
  await send('message CacheFix rerun tests if needed')
- expect(broker.store.queuedWorkerMessages(worker).map(m=>m.task)).toEqual(['[Overseer] rerun tests if needed'])
+ await send('message CacheFix, check the cache; report back. Did it help?')
+ expect(broker.store.queuedWorkerMessages(worker).map(m=>m.task)).toEqual(['[Overseer] rerun tests if needed','[Overseer] check the cache; report back. Did it help?'])
 })
 
 test('restart discards queued coordinator interventions and preserves ordinary mail',async()=>{
@@ -119,6 +128,10 @@ test('worker relay resolves one exact current recipient by name or id and refuse
  expect(broker.store.queuedWorkerMessages(duplicate)).toEqual([])
  await configure(broker,binding,localConfig({scope:'worker',workerId:left}))
  await send(`message ${right} stop`)
+ await send(`message ${right}, stop now!`)
+ await send(`message ${left}, ReviewWorker: stop now!`)
+ await send('tell coordinator, stop now!')
+ expect(broker.store.pendingWakesForCoordinator(binding.id)).toEqual([])
  await send(`message ${left}: verify the fix`)
  expect(broker.store.queuedWorkerMessages(right)).toEqual([])
  expect(broker.store.queuedWorkerMessages(left).map(m=>m.task)).toEqual(['[Overseer] verify the fix'])
@@ -170,6 +183,44 @@ test('chat reuses a private lazy ACP process, shares call limits, and never exec
  expect(broker.overseer.snapshot(binding).usage.calls).toBe(3)
 })
 
+test('workspace chat and reviews share the bound directory but not a reviewer session or private context',async()=>{
+ const {broker,dir}=await setup()
+ const cwd=mkdtempSync(join(dir,'checkout-'))
+ const binding=attach(broker,'pane','win','sess',cwd)
+ const log=harness(broker,dir,'workspace','{"findings":[]}')
+ await configure(broker,binding,acpConfig({workspace:true,model:'review-model',effort:'high'}))
+ broker.overseer.event(binding,{kind:'intent',text:'Inspect the cache invalidation logic'})
+ await broker.overseer.chat.send(binding.id,binding.generation,'Private concern about stale entries')
+ await broker.overseer.action({action:'review',coordinatorId:binding.id,generation:binding.generation})
+ const events=log()
+ expect(events.filter(e=>e.type==='session/new').map(e=>e.params.cwd)).toEqual([cwd,cwd])
+ const [chat,review]=events.filter(e=>e.type==='prompt').map(e=>e.params.prompt[0].text)
+ expect(chat).toContain('Private concern about stale entries')
+ expect(review).toContain('Inspect the cache invalidation logic')
+ expect(review).not.toContain('Private concern about stale entries')
+})
+
+test('workspace consent requires a checkout and does not follow a coordinator to a different one',async()=>{
+ const {broker,dir}=await setup()
+ const log=harness(broker,dir,'workspace','{"findings":[]}')
+ const config=acpConfig({workspace:true,model:'review-model',effort:'high',cadence:'completion'})
+ const unbound=attach(broker,'unbound','win','unbound')
+ await expect(configure(broker,unbound,config)).rejects.toThrow(/workspace/i)
+ const binding=attach(broker,'pane','win','sess',mkdtempSync(join(dir,'first-')))
+ await configure(broker,binding,config)
+ expect(broker.sessions.detach(binding)).toBe(true)
+ const current=attach(broker,'pane','win','sess',mkdtempSync(join(dir,'second-')))
+ expect(current.id).toBe(binding.id)
+ const {overseer}=broker
+ const snapshot=overseer.snapshot(current)
+ expect(snapshot.config).toBeUndefined()
+ expect(snapshot.error).toMatch(/workspace/i)
+ expect(overseer.event(current,{kind:'completion',text:'Ready for review'}).enabled).toBe(false)
+ await expect(overseer.action({action:'review',coordinatorId:current.id,generation:current.generation})).rejects.toThrow(/workspace/i)
+ await expect(overseer.chat.send(current.id,current.generation,'Inspect this checkout')).rejects.toThrow(/workspace/i)
+ expect(log()).toEqual([])
+})
+
 test('cold private chat retains long turns and earlier scoped evidence without losing the end',async()=>{
  const {broker,dir}=await setup()
  const binding=agy(broker)
@@ -188,6 +239,68 @@ test('cold private chat retains long turns and earlier scoped evidence without l
  expect(prompt).toContain(question)
  expect(prompt).toContain(answer)
  expect(broker.store.pendingWakesForCoordinator(binding.id)).toEqual([])
+})
+
+test('private prompts carry across cadence edits and pause/resume but never into a different reviewer',async()=>{
+ const {broker,dir}=await setup()
+ const binding=attach(broker,'pane','win','sess',dir)
+ const {id,generation}=binding
+ const log=harness(broker,dir,'response','Original private reply')
+ const config=acpConfig({model:'review-model',maxCalls:5})
+ const {overseer}=broker
+ await configure(broker,binding,config)
+ await overseer.chat.send(id,generation,'Original private question')
+ await configure(broker,binding,{...config,cadence:'completion'})
+ await overseer.chat.send(id,generation,'After cadence change')
+ await overseer.action({action:'pause',coordinatorId:id,generation})
+ const blocked=(await overseer.chat.send(id,generation,'tell coordinator check the plan')).at(-1)
+ expect(blocked?.delivery).toBe('unavailable')
+ expect(blocked?.text).toMatch(/paused.*resume/i)
+ expect(broker.store.pendingWakesForCoordinator(id)).toEqual([])
+ await overseer.chat.send(id,generation,'While paused')
+ await overseer.action({action:'resume',coordinatorId:id,generation})
+ await overseer.chat.send(id,generation,'After resume')
+ const prompts=log().filter(e=>e.type==='prompt').map(e=>e.params.prompt[0].text)
+ expect(prompts[1]).toContain('Original private question')
+ expect(prompts[2]).toContain('Original private reply')
+ expect(prompts[2]).toContain('After cadence change')
+ expect(prompts[2]).toContain('Automatic supervision paused')
+ expect(prompts[3]).toContain('While paused')
+ expect(overseer.snapshot(binding).usage.calls).toBe(4)
+ broker.opts.agentOverrides=[{...broker.opts.agentOverrides![0],id:'claude',name:'claude'}]
+ await configure(broker,binding,{...config,agent:'claude',cadence:'completion'})
+ await overseer.action({action:'pause',coordinatorId:id,generation})
+ await overseer.chat.send(id,generation,'New reviewer question')
+ const last=log().filter(e=>e.type==='prompt').at(-1).params.prompt[0].text
+ expect(last).toContain('New reviewer question')
+ expect(last).not.toContain('Original private')
+ expect(last).not.toContain('While paused')
+ expect(last).not.toContain('After resume')
+ expect((await overseer.chat.send(id,generation,'Any more?')).at(-1)?.text).toContain('budget exhausted')
+ expect(overseer.snapshot(binding).usage.calls).toBe(5)
+})
+
+test('chat distinguishes setup errors from provider refusals without echoing diagnostics or private context',async()=>{
+ const {broker,dir}=await setup()
+ const binding=attach(broker)
+ const {id,generation}=binding
+ const {overseer}=broker
+ harness(broker,dir,'no-model')
+ await configure(broker,binding,acpConfig({model:'review-model'}))
+ const setupError=(await overseer.chat.send(id,generation,'Private setup question')).at(-1)!.text
+ expect(setupError).toContain('model')
+ expect(setupError).not.toContain('Private setup question')
+ expect(overseer.snapshot(binding).usage.calls).toBe(0)
+ broker.opts.agentOverrides=[{...broker.opts.agentOverrides![0],ready:false,detail:`${dir} secret diagnostic`}]
+ const unavailable=(await overseer.chat.send(id,generation,'Why?')).at(-1)!.text
+ expect(unavailable).toContain('ACP agent')
+ expect(unavailable).not.toContain('secret diagnostic')
+ expect(unavailable).not.toContain(dir)
+ harness(broker,dir,'refused')
+ const refusal=(await overseer.chat.send(id,generation,'Private provider question')).at(-1)!.text
+ expect(refusal).toContain('refused')
+ expect(refusal).not.toContain('Private provider question')
+ expect(overseer.snapshot(binding).usage.calls).toBe(1)
 })
 
 test('pause aborts a pending private prompt and discards stale replies',async()=>{
