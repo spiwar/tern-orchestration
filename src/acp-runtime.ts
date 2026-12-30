@@ -29,7 +29,7 @@ export interface RuntimeHooks{
  overseerEvent?(workerId:string,dispatchId:string,event:Evidence):{block:boolean;reason?:string}
  overseerEnforcing?(workerId:string):boolean
 }
-export interface RuntimeStartOptions{brokerJsonPath:string;cliPath:string;bunExe:string;settingsPath?:string;agentOverrides?:AgentSpec[];codexAcpPath?:string;command?:string[];catalog?:AgentCatalogEntry;priorContext?:string;dispatchToken?:string;brokerUrl?:string;mcpHttp?:boolean}
+export interface RuntimeStartOptions{brokerJsonPath:string;cliPath:string;bunExe:string;settingsPath?:string;agentOverrides?:AgentSpec[];codexAcpPath?:string;command?:string[];catalog?:AgentCatalogEntry;priorContext?:string;dispatchToken?:string;brokerUrl?:string;mcpHttp?:boolean;autoApproveMcp?:boolean}
 export function mapMode(mode:PermissionMode='ask',agent='codex'){return modeCandidates(agent,mode)[0]}
 
 export function permissionOptions(request:any){
@@ -173,7 +173,9 @@ export class AcpWorkerRuntime{
  private readonly codexChildren=new Set<string>()
  private readonly agyCommands=new Set<string>()
  private readonly agyBackground=new Set<string>()
+ private readonly autoApproveMcp:boolean
  constructor(public worker:WorkerRecord,private hooks:RuntimeHooks,private opts:RuntimeStartOptions){
+  this.autoApproveMcp=opts.autoApproveMcp??(process.env.TERN_ORCH_AUTO_APPROVE_MCP!=='0')
   this.jobTracker=new BackgroundJobs(this.profile.backgroundDialect==='claude')
  }
  private get profile(){return providerProfile(this.worker.agent||'codex')}
@@ -921,7 +923,7 @@ export class AcpWorkerRuntime{
    if(plan){
     if(requester||this.opening||this.cancelled||!this.prompting)return client.respond(m.id,permissionResult())
     result=await askPermission()
-   }else if(!remote&&process.env.TERN_ORCH_AUTO_APPROVE_MCP!=='0'&&isOrchestrationMcpCall(correlatedTitle??'',m.params,this.profile,cached)){
+   }else if(!remote&&this.autoApproveMcp&&isOrchestrationMcpCall(correlatedTitle??'',m.params,this.profile,cached)){
     result=permissionResult(selectLeastPrivilegedAllow(m.params))
    }else if(interaction)result=await this.trackRequest(m,(signal,onAnswer)=>this.interaction(m,title,signal,onAnswer),permissionResult())
    else if(fullAccess&&!strict&&!remote)result=permissionResult(selectLeastPrivilegedAllow(m.params))

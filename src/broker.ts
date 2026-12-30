@@ -7,6 +7,7 @@ import type {NativeAgent,WidgetRecord} from './types'
 import {questionSuffix,Store,type OverseerMessageProvenance,type WakeLink,type WakeRow} from './db'
 import {acquireBrokerLock,releaseBrokerLock,writeJsonAtomic} from './broker-lock'
 import {compactWake,fallbackWake,workerPreamble} from './preamble'
+import {workerPreferences,type WorkerPreferences} from './preferences'
 import {createWorktree,removeWorktree} from './worktree'
 import {orderedEvents} from './worker-transcript'
 import type {WorkerUsage} from './worker-output'
@@ -221,6 +222,7 @@ export class Broker implements RuntimeHooks{
  readonly hostToken=crypto.randomUUID()
  readonly sessions:SessionRouter
  runtimes=new Map<string,RuntimeLike>();questions=new Map<string,{resolve:(x:string)=>void;accept?:(x:string)=>boolean;plan?:ReturnType<typeof planPermission>}>()
+ private readonly mutedVisuals=new WeakSet<RuntimeLike>()
  traySubs=new Map<string,Set<(x:any)=>void>>();winSubs=new Map<string,Set<(x:any)=>void>>()
  private hostWinSubs=new Map<string,Set<(x:any)=>void>>()
  ompSubs=new Map<string,Set<(x:any)=>void>>()
@@ -2037,10 +2039,9 @@ export class Broker implements RuntimeHooks{
    if(worktreePath)await removeWorktree(cwd,worktreePath)
    throw error
   }
-  const requestedOverride=process.env.TERN_ORCH_WORKER_MODE
-  const override=normalizePermissionMode(requestedOverride)
+  const preferences=workerPreferences(this.opts.dataDir)
   const paneMode=binding?this.paneModes.get(pane)??this.coordinators.modeOf(binding.id):!this.coordinators.current(pane)?this.paneModes.get(pane):undefined
-  const mode=(override===requestedOverride?override:undefined)??normalizePermissionMode(input.mode)??paneMode??'ask'
+  const mode=preferences.mode??normalizePermissionMode(input.mode)??paneMode??'ask'
   const receipt=this.store.db.transaction(()=>{
    const name=sanitizeWorkerName(input.name)??generateWorkerName(this.workerNames(pane,windowKey,binding))
    const w=this.store.createWorker({id:workerId,name,windowKey,task:input.task,pane,cwd,agent,model,effort:input.effort,mode,status:'queued',worktreePath,worktreeBranch,coordinatorId:binding?.id})
@@ -2049,7 +2050,7 @@ export class Broker implements RuntimeHooks{
    if(key)this.store.putIdempotent(key,receipt)
    return receipt
   }).immediate()
-  this.startRuntime(receipt.worker_id,receipt.dispatch_id)
+  this.startRuntime(receipt.worker_id,receipt.dispatch_id,preferences)
   return receipt
  }
  private workerNames(pane:string,windowKey:string,binding?:CoordinatorBinding){
@@ -2069,7 +2070,7 @@ export class Broker implements RuntimeHooks{
   this.runtimes.delete(workerId)
   this.dispatchTokens.delete(workerId)
  }
- startRuntime(workerId:string,dispatchId:string){
+ startRuntime(workerId:string,dispatchId:string,preferences?:WorkerPreferences){
   this.clearWorkerPinViews(workerId)
   const w=this.store.worker(workerId)!,d=this.store.dispatch(dispatchId)!
   this.clearRuntimeTimer(workerId)
@@ -2087,7 +2088,7 @@ export class Broker implements RuntimeHooks{
    this.reconcileRuntime(workerId,dispatchId)
   }))
   this.emitWorkerTray(w)
-  void this.runPrompt(w,d).finally(resolve)
+  void this.runPrompt(w,d,preferences).finally(resolve)
  }
  private clearRuntimeTimer(workerId:string){
   const timer=this.idleTimers.get(workerId)
@@ -2121,20 +2122,22 @@ export class Broker implements RuntimeHooks{
    this.timers.add(timer)
   }
  }
- private async runPrompt(w:WorkerRecord,d:DispatchRecord){
+ private async runPrompt(w:WorkerRecord,d:DispatchRecord,preferences?:WorkerPreferences){
   try{
    if(this.closed||this.store.activeDispatchFor(w.id)?.id!==d.id)return
    let rt=this.runtimes.get(w.id)
    if(!rt){
+    preferences??=workerPreferences(this.opts.dataDir)
     const priorContext=d.followUpOf?this.followUpContext(w,d):undefined
     const ro={brokerJsonPath:join(this.opts.dataDir,'broker.json'),cliPath:cliPath(this.opts),bunExe:this.opts.bunExe??process.execPath,
      settingsPath:this.opts.settingsPath,agentOverrides:this.opts.agentOverrides,catalog:this.store.agentCatalog(w.agent)[0],priorContext,
-     dispatchToken:this.dispatchTokens.get(w.id),brokerUrl:this.url,mcpHttp:this.mcpHttp}
+     dispatchToken:this.dispatchTokens.get(w.id),brokerUrl:this.url,mcpHttp:this.mcpHttp,autoApproveMcp:preferences.autoApproveMcp}
     rt=this.opts.runtimeFactory?.(w,this,ro)??defaultFactory(w,this,ro)
+    if(!preferences.visuals)this.mutedVisuals.add(rt)
     this.runtimes.set(w.id,rt)
    }
    d.images=this.store.dispatchImages(d.id)
-   await rt.start(d,workerPreamble({workerId:w.id,dispatchId:d.id,task:d.task,textOnly:textOnlyReport(w)}))
+   await rt.start(d,workerPreamble({workerId:w.id,dispatchId:d.id,task:d.task,textOnly:textOnlyReport(w),visuals:!this.mutedVisuals.has(rt)}))
   }catch(error){this.error(w,d,error instanceof Error?error.message:String(error))}
  }
  private followUpContext(worker:WorkerRecord,dispatch:DispatchRecord){

@@ -1,8 +1,10 @@
 import {isTextOnlyMode,providerProfile} from './provider-profiles'
 import {visualGuidance} from './visual-guidance'
 
-export function workerPreamble(o:{workerId:string;dispatchId:string;task:string;textOnly?:boolean;agent?:string;mode?:string}){
- const guidance=visualGuidance(process.env,{worker:true})
+export function workerPreamble(o:{workerId:string;dispatchId:string;task:string;textOnly?:boolean;agent?:string;mode?:string;visuals?:boolean}){
+ const guidance=visualGuidance(o.visuals===undefined?process.env:{
+  TERN_ORCH_VISUALS:o.visuals?'1':'0',TERN_EMOJI_GUIDANCE:process.env.TERN_EMOJI_GUIDANCE,
+ },{worker:true})
  const visuals=guidance?`For user-facing Tern chat output only, not completion reports or project files:\n${guidance}\n`:''
  if(o.textOnly??isTextOnlyMode(o.agent,o.mode))return `You are worker ${o.workerId}, dispatch ${o.dispatchId}.
 You are in a text-only${o.agent?` ${providerProfile(o.agent).name}`:''} session. Work independently without modifying files or spawning agents.
