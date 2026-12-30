@@ -88,9 +88,13 @@ test('worker exposes scoped sibling tools, worker-specific visuals and annotatio
  expect(roleFor({TERN_ORCH_WORKER_ID:'w'})).toBe('worker')
  const tools=toolsFor('worker'),coordinator=toolsFor('coordinator')
  expect(tools.map(x=>x.name).sort()).toEqual(['annotate_chat','ask_coordinator','list_agents','message_worker','read_worker','render_widget','report_done','report_progress'])
- expect(tools.find(tool=>tool.name==='list_agents')!.inputSchema.properties).toEqual({})
+ const roster=tools.find(tool=>tool.name==='list_agents')!
+ expect(roster.inputSchema.properties).toEqual({})
+ expect(roster.description).toMatch(/status.*activity.*untrusted/i)
+ const message=tools.find(tool=>tool.name==='message_worker')!
+ expect(message.description).toMatch(/directly.*unblock.*done.*read_worker/i)
  expect(tools.find(tool=>tool.name==='read_worker')!.inputSchema.required).toEqual(['worker_id'])
- expect(Object.keys(tools.find(tool=>tool.name==='message_worker')!.inputSchema.properties).sort()).toEqual(['message','reply_to','to'])
+ expect(Object.keys(message.inputSchema.properties).sort()).toEqual(['message','reply_to','to'])
  const report=tools.find(tool=>tool.name==='report_done')!
  expect(report.inputSchema.required).toEqual(['outcome','subject','summary'])
  expect(report.inputSchema.properties.dispatch_id.type).toBe('string')
