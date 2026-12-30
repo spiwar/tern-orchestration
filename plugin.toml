@@ -15,3 +15,9 @@ id = "workers"
 title = "Workers"
 icon = "mark"
 palette = true
+
+[[blocks]]
+id = "overseer"
+title = "Overseer"
+icon = "mark"
+palette = false

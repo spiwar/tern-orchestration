@@ -105,7 +105,8 @@ local function focus_unchanged(scope, cx)
 	if stopped or not cx then return false end
 	if stream_ready and scope.epoch == focus_epoch and scope.windowKey == cx:window_key()
 		and (scope.panel or scope.pane) == pane_key(cx.session:focused()) and same_binding(scope.binding, local_binding(scope.pane))
-		and (not scope.panel or cx.session:pane(tonumber(scope.pane))) then
+		and (not scope.panel or cx.session:pane(tonumber(scope.pane)))
+		and (not scope.source or scope.source(cx)) then
 		return true
 	end
 	cx:toast("info", "Workers: context changed", "Refocus the intended pane and try again.")
@@ -154,7 +155,7 @@ local function confirm(cx, title, label, detail, callback)
 		if choice and choice.confirm and next_cx then callback(next_cx) end
 	end)
 end
-local monitor = {}
+local overseer = {}
 local function widget_request(b, scope, input, cx, callback)
 	if not focus_unchanged(scope, cx) then return end
 	input.pane, input.windowKey = scope.pane, scope.windowKey
@@ -710,23 +711,23 @@ local function handoff_options(b, scope, agent, callback)
 	if scope.binding then path ..= (agent and "&" or "?") .. "window_key=" .. url_part(scope.windowKey) end
 	broker_request(b, path, nil, callback, handoff_headers(scope))
 end
-local function pick_handoff_model(b, input, options, scope, cx, save_defaults)
-	local function efforts_for(model)
-		local key = string.lower(string.match(text_value(model) or "", "^%s*(.-)%s*$") or "")
-		if key ~= "" then
-			for _, rows in ipairs({options.models or {}, options.recent_models or {}}) do
-				for _, row in ipairs(rows) do
-					local id = text_value(row.id) or text_value(row.model)
-					local name = text_value(row.name)
-					if (id and string.lower(id) == key) or (name and string.lower(name) == key) then
-						if type(row.efforts) == "table" then return row.efforts end
-					end
+function overseer.catalog_efforts(options, model)
+	local key = string.lower(string.match(text_value(model) or "", "^%s*(.-)%s*$") or "")
+	if key ~= "" then
+		for _, rows in ipairs({options.models or {}, options.recent_models or {}}) do
+			for _, row in ipairs(rows) do
+				local id = text_value(row.id) or text_value(row.model)
+				local name = text_value(row.name)
+				if (id and string.lower(id) == key) or (name and string.lower(name) == key) then
+					if type(row.efforts) == "table" then return row.efforts end
 				end
 			end
 		end
-		local fallback = options.efforts
-		return type(fallback) == "table" and fallback or {}
 	end
+	local fallback = options.efforts
+	return type(fallback) == "table" and fallback or {}
+end
+local function pick_handoff_model(b, input, options, scope, cx, save_defaults)
 	local function continue_handoff(next_cx)
 		if save_defaults then save_defaults(input, next_cx); return end
 		next_cx:prompt({placeholder = "Optional next step (Enter to continue where you left off)", action = "handoff"}):next(function(step, _, step_cx)
@@ -742,7 +743,7 @@ local function pick_handoff_model(b, input, options, scope, cx, save_defaults)
 	end
 	local function pick_effort(model, model_cx)
 		input.model = text_value(model)
-		local choices = efforts_for(model)
+		local choices = overseer.catalog_efforts(options, model)
 		if #choices == 0 then
 			input.effort = nil
 			continue_handoff(model_cx)
@@ -885,6 +886,7 @@ tern.override("new_tab", function(cx)
 	return open_wrapped_omp(cx, "new_tab")
 end)
 local panel_kind = "tern-orchestration.workers"
+overseer.kind = "tern-orchestration.overseer"
 local panel_target, focused_panel
 local last_focused_pane = ""
 local function remember_target(cx)
@@ -892,7 +894,7 @@ local function remember_target(cx)
 	last_focused_pane = pane_key(pane)
 	local info = pane and cx.session:pane(pane)
 	focused_panel = info and info.block == panel_kind and pane_key(pane) or nil
-	if info and not focused_panel and cx.hosts:current().kind == "local" then panel_target = last_focused_pane end
+	if info and not focused_panel and info.block ~= overseer.kind and cx.hosts:current().kind == "local" then panel_target = last_focused_pane end
 	return pane, info
 end
 local function local_host_panes(cx)
@@ -1893,7 +1895,7 @@ tern.on("widget_action", function(ev, cx)
 end)
 tern.route.link(function(link, cx)
 	local context, row, act = string.match(link.url, "^tern%-tern%-orchestration:workers/(%x+)/([%w:_%-]+)/(%w+)$")
-	if not context then return nil end
+	if not context then return overseer.route(link, cx) end
 	if link.pane and link.pane == cx.session:focused() and table.find(local_panels(cx), link.pane) then
 		local scope = worker_scope(cx)
 		if scope.panel and context == panel_context(scope.binding) and widget.entries[row] then
@@ -2278,7 +2280,33 @@ local function remove_worker_notice(cx, worker)
 	end
 	worker.notice = nil
 end
+overseer.alerts = {}
+function overseer.clear_alert(cx, pane)
+	local alert = overseer.alerts[pane]
+	if alert then
+		remove_worker_notice(cx, alert)
+		overseer.alerts[pane] = nil
+	end
+end
+function overseer.alert(x, cx)
+	if not stream_ready or not overseer.current_window(cx) or type(cx.notify) ~= "function" then return end
+	if not text_value(x.coordinatorId) or not text_value(x.title) or not text_value(x.body) then return end
+	for pane, binding in pairs(bindings) do
+		if binding.id ~= x.coordinatorId or binding.windowKey ~= window_key or binding.readOnly then continue end
+		local target = tonumber(pane)
+		if not target or not pane_alive(cx.session:pane(target)) then return end
+		local previous = overseer.alerts[pane]
+		if previous and previous.title == x.title and previous.body == x.body then return end
+		local id = "orch:overseer:" .. binding.id
+		local ok, posted = pcall(function()
+			return cx:notify({id = id, title = concise(x.title, 64), body = concise(x.body, 180), pane = target})
+		end)
+		if ok and posted ~= false then overseer.alerts[pane] = {notice = id, title = x.title, body = x.body} end
+		return
+	end
+end
 local function clear_pane_notices(cx, pane, include_waiting)
+	overseer.clear_alert(cx, pane)
 	for _, worker in pairs(seen_workers or {}) do
 		if worker.pane == pane and (include_waiting or not worker.waiting) then remove_worker_notice(cx, worker) end
 	end
@@ -3062,6 +3090,9 @@ local function update_snapshot(x, cx)
 	local old = bindings
 	bindings = {}
 	for _, binding in ipairs(x.bindings or {}) do bindings[pane_key(binding.pane)] = binding end
+	for pane in pairs(overseer.alerts) do
+		if not same_binding(old[pane], bindings[pane]) then overseer.clear_alert(cx, pane) end
+	end
 	if x.type == "snapshot" then
 		reset_adoptions()
 		stream_ready = true
@@ -3205,7 +3236,8 @@ local function handle(line, cx)
 	elseif x.type == "worker_pins" and cx then chat_pins.apply_worker(cx, x)
 	elseif x.type == "worker_pins_clear" and cx and x.windowKey == window_key and tonumber(x.pane) then
 		chat_pins.clear_worker(cx, tonumber(x.pane), text_value(x.workerId), text_value(x.id))
-	elseif x.type == "remote_request" and cx then monitor.remote_request(x, cx)
+	elseif x.type == "remote_request" and cx then overseer.remote_request(x, cx)
+	elseif x.type == "overseer_alert" and cx then overseer.alert(x, cx)
 	elseif x.type == "status_snapshot" or x.type == "snapshot" then update_snapshot(x, cx) end
 	return true
 end
@@ -3321,52 +3353,23 @@ sync_panes = function(cx, lookup, previous)
 	end
 	if changed then render_pane_icons() end
 end
-function monitor.copy_config(config)
-	if type(config) ~= "table" then return nil end
-	local copy = {}
-	for key, value in pairs(config) do
-		if type(value) == "table" then
-			local items = {}
-			for i, item in ipairs(value) do items[i] = item end
-			copy[key] = items
-		else
-			copy[key] = value
-		end
-	end
-	return copy
+overseer.modes = {steer = "Autopilot", enforce = "Autopilot with guards", advise = "Snitch", observe = "Observe"}
+function overseer.summary(snapshot)
+	local config = snapshot.config
+	if not config then return "Off" end
+	local scope = config.scope == "worker" and ("Worker " .. config.workerId) or config.scope == "fleet" and "Fleet" or "This session"
+	local reviewer = config.backend == "local" and "Local rules" or (config.agent .. " · " .. config.model .. (config.effort and (" · " .. config.effort) or ""))
+	return table.concat({overseer.modes[config.mode], scope, reviewer, config.cadence}, " · ")
 end
-function monitor.default_config()
-	return {scope = "session", mode = "advise", cadence = "checkpoints", backend = "local", model = "rules"}
-end
-function monitor.summary(snapshot)
-	local config = type(snapshot) == "table" and snapshot.config or nil
-	if type(config) ~= "table" then return "Off" end
-	local scope = config.scope == "worker" and ("worker " .. tostring(config.workerId or "?")) or tostring(config.scope or "session")
-	local parts = {tostring(config.mode or "advise"), tostring(config.cadence or "manual"), scope, tostring(config.backend or "local")}
-	if text_value(config.model) then table.insert(parts, config.model) end
-	return table.concat(parts, " · ")
-end
-function monitor.usage_text(usage)
+function overseer.usage_text(usage)
 	if type(usage) ~= "table" then return "" end
 	local calls = tonumber(usage.calls)
 	local tokens = tonumber(usage.tokens)
-	local cost = tonumber(usage.cost)
-	local calls_text = calls and (tostring(math.floor(calls)) .. " calls") or "calls unknown"
-	local tokens_text
-	if tokens then
-		tokens_text = tostring(math.floor(tokens)) .. " tokens" .. (usage.tokensUnknown == true and " (partial)" or "")
-	else
-		tokens_text = "tokens unknown"
-	end
-	local cost_text
-	if cost then
-		cost_text = string.format("$%.4f", cost) .. (usage.costUnknown == true and " (partial)" or "")
-	else
-		cost_text = usage.costUnknown == true and "cost unknown" or "cost n/a"
-	end
-	return calls_text .. " · " .. tokens_text .. " · " .. cost_text
+	local calls_text = calls and (tostring(math.floor(calls)) .. (calls == 1 and " call" or " calls")) or "calls unknown"
+	if not tokens or (tokens == 0 and usage.tokensUnknown) then return calls_text .. " · tokens unknown" end
+	return calls_text .. " · " .. tostring(math.floor(tokens)) .. " tokens" .. (usage.tokensUnknown and " (partial)" or "")
 end
-function monitor.delivery(snapshot, decision_id)
+function overseer.delivery(snapshot, decision_id)
 	local function normalize(value)
 		if value == "queued" or value == "injected" or value == "interrupted" or value == "unavailable" then return value end
 		return nil
@@ -3385,12 +3388,12 @@ function monitor.delivery(snapshot, decision_id)
 	end
 	return "unknown"
 end
-function monitor.delivery_toast(label, outcome)
-	if outcome == "unavailable" then return "error", "Monitor " .. label .. " unavailable" end
-	if outcome == "unknown" then return "info", "Monitor " .. label .. " delivery unknown" end
-	return "success", "Monitor " .. label .. " " .. outcome
+function overseer.delivery_toast(label, outcome)
+	if outcome == "unavailable" then return "error", "Overseer " .. label .. " unavailable" end
+	if outcome == "unknown" then return "info", "Overseer " .. label .. " delivery unknown" end
+	return "success", "Overseer " .. label .. " " .. outcome
 end
-function monitor.require_scope(cx)
+function overseer.require_scope(cx)
 	local b = read_broker()
 	if not b or not text_value(b.hostToken) then cx:toast("error", "Orchestration broker is unavailable"); return nil end
 	if not stream_ready then cx:toast("error", "Orchestration broker is unavailable"); return nil end
@@ -3398,7 +3401,7 @@ function monitor.require_scope(cx)
 	if not scope.binding or scope.binding.readOnly then cx:toast("error", "Focus a session you control"); return nil end
 	return scope, b
 end
-function monitor.remote_binding(x)
+function overseer.remote_binding(x)
 	if stopped or not stream_ready then return nil end
 	if type(x) ~= "table" or type(x.requestId) ~= "string" or x.requestId == "" then return nil end
 	if x.windowKey ~= window_key or window_key == nil then return nil end
@@ -3410,11 +3413,11 @@ function monitor.remote_binding(x)
 	if binding.pane ~= nil and pane_key(binding.pane) ~= pane then return nil end
 	return binding, pane
 end
-function monitor.focus_token(cx)
+function overseer.focus_token(cx)
 	local ok, pane = pcall(function() return cx.session:focused() end)
 	return {windowKey = window_key, epoch = focus_epoch, pane = ok and pane_key(pane) or ""}
 end
-function monitor.focus_unchanged(token, cx)
+function overseer.focus_unchanged(token, cx)
 	if stopped or not cx or token.windowKey ~= window_key then return false end
 	local ok, key = pcall(function() return cx:window_key() end)
 	if not ok or key ~= window_key then return false end
@@ -3422,12 +3425,72 @@ function monitor.focus_unchanged(token, cx)
 	local ok2, pane = pcall(function() return cx.session:focused() end)
 	return ok2 and pane_key(pane) == token.pane
 end
-function monitor.current_window(cx)
+function overseer.current_window(cx)
 	if stopped or not cx then return false end
 	local ok, key = pcall(function() return cx:window_key() end)
 	return ok and key == window_key and window_key ~= nil
 end
-function monitor.remote_target(cx, name)
+function overseer.route(link, cx)
+	local path = string.match(link.url, "^tern%-tern%-orchestration:(overseer.*)$")
+	if not path then return nil end
+	local handled = {handled = true}
+	local id, gen, worker_id = string.match(path, "^overseer%-worker/([%w_%-]+)/([1-9]%d*)/([%w_%-]+)$")
+	if not id then id, gen = string.match(path, "^overseer/([%w_%-]+)/([1-9]%d*)$") end
+	local pane = link.pane
+	if not id or not pane or pane ~= cx.session:focused() or not overseer.current_window(cx) then return handled end
+	local scope = focus_scope(cx)
+	scope.panel = scope.pane
+	local owner
+	function scope.source(current)
+		if current.hosts:current().kind ~= "local" or not table.find(local_host_panes(current), pane) then return false end
+		local info = current.session:pane(pane)
+		if not pane_alive(info) or info.block ~= (worker_id and overseer.kind or panel_kind) then return false end
+		if owner and not same_binding(owner, bindings[pane_key(owner.pane)]) then return false end
+		if not worker_id then return true end
+		local root = "main.overseer:" .. id .. ":" .. gen
+		local ok, tree = pcall(function() return current.session:surface(pane, {root = root, depth = 0, nodes = 1}) end)
+		return ok and tree and tree.main and tree.main.id == root
+	end
+	if not focus_unchanged(scope, cx) then return handled end
+	local b = read_broker()
+	if not b or not text_value(b.hostToken) then cx:toast("error", "Orchestration broker is unavailable"); return handled end
+	broker_request(b, "/api/overseer/chat?coordinatorId=" .. id .. "&sessionOnly=1", nil, function(result, next_cx)
+		if not focus_unchanged(scope, next_cx) then return end
+		local data, err = broker_result(result)
+		if not data then next_cx:toast("error", "Cannot load Overseer", err); return end
+		local session = data.session
+		local target = type(session) == "table" and text_value(session.pane)
+		owner = target and bindings[target]
+		local target_pane = tonumber(target)
+		if not owner or owner.readOnly or owner.id ~= id or tostring(owner.generation) ~= gen
+			or session.coordinatorId ~= id or session.generation ~= owner.generation
+			or (owner.windowKey == window_key and not pane_alive(target_pane and next_cx.session:pane(target_pane))) then
+			next_cx:toast("info", "Overseer: session changed", "Open the current session from Workers.")
+			return
+		end
+		if not worker_id then
+			if not next_cx:new_block(overseer.kind, {id, gen}, "tab") then
+				next_cx:toast("error", "Cannot open Overseer", "Enable Tern Orchestration on the local host.")
+			end
+			return
+		end
+		for _, worker in ipairs(session.workers or {}) do
+			if worker.id ~= worker_id then continue end
+			widget_request(b, scope, {action = "inspect", coordinatorId = id, generation = owner.generation, workerId = worker_id}, next_cx, function(detail, detail_cx)
+				if not focus_unchanged(scope, detail_cx) then return end
+				if pane_key(detail.pane) == target and detail.windowKey == owner.windowKey then
+					go_to(b, scope, detail_cx, target, owner.windowKey, owner)
+				else
+					show_details({row = {label = clip(text_value(worker.name) or worker_id)}}, scope, detail, detail_cx)
+				end
+			end)
+			return
+		end
+		next_cx:toast("info", "Worker no longer available", "Check the current workers for this session.")
+	end)
+	return handled
+end
+function overseer.remote_target(cx, name)
 	if type(name) ~= "string" or name == "" or name == "local" or name == "@current" then return nil end
 	local ok, hosts = pcall(function() return cx.hosts:list() end)
 	if not ok or type(hosts) ~= "table" then return nil end
@@ -3442,7 +3505,7 @@ function monitor.remote_target(cx, name)
 	if not found or type(found.id) ~= "number" or found.kind ~= "remote" or found.state ~= "connected" then return nil end
 	return found
 end
-function monitor.remote_reply(b, x, result, err, remote)
+function overseer.remote_reply(b, x, result, err, remote)
 	if stopped or type(x) ~= "table" or type(x.requestId) ~= "string" then return end
 	if x.windowKey ~= window_key then return end
 	local body = {requestId = x.requestId, windowKey = x.windowKey}
@@ -3454,9 +3517,9 @@ function monitor.remote_reply(b, x, result, err, remote)
 	end
 	broker_request(b, "/api/remote/reply", body)
 end
-function monitor.remote_list(b, x, cx)
+function overseer.remote_list(b, x, cx)
 	local ok, hosts = pcall(function() return cx.hosts:list() end)
-	if not ok or type(hosts) ~= "table" then monitor.remote_reply(b, x, nil, "Cannot list hosts"); return end
+	if not ok or type(hosts) ~= "table" then overseer.remote_reply(b, x, nil, "Cannot list hosts"); return end
 	local result = {}
 	for _, host in ipairs(hosts) do
 		if type(host) == "table" and type(host.id) == "number"
@@ -3473,62 +3536,62 @@ function monitor.remote_list(b, x, cx)
 			table.insert(result, row)
 		end
 	end
-	monitor.remote_reply(b, x, result)
+	overseer.remote_reply(b, x, result)
 end
-function monitor.remote_send(b, x, binding, pane, cx)
-	if type(x.envelope) ~= "table" then monitor.remote_reply(b, x, nil, "Missing remote envelope"); return end
-	local target = monitor.remote_target(cx, x.host)
-	if not target then monitor.remote_reply(b, x, nil, "Remote host is not connected"); return end
-	if stopped or not stream_ready or x.windowKey ~= window_key or not same_binding(binding, bindings[pane]) or not monitor.current_window(cx) then
-		monitor.remote_reply(b, x, nil, "Session changed"); return
+function overseer.remote_send(b, x, binding, pane, cx)
+	if type(x.envelope) ~= "table" then overseer.remote_reply(b, x, nil, "Missing remote envelope"); return end
+	local target = overseer.remote_target(cx, x.host)
+	if not target then overseer.remote_reply(b, x, nil, "Remote host is not connected"); return end
+	if stopped or not stream_ready or x.windowKey ~= window_key or not same_binding(binding, bindings[pane]) or not overseer.current_window(cx) then
+		overseer.remote_reply(b, x, nil, "Session changed"); return
 	end
 	local target_id = target.id
 	local ok, pending = pcall(function()
 		return cx.hosts:send(target_id, {protocol = "tern-orch-remote-v2", envelope = x.envelope}, {timeout_ms = 300000})
 	end)
-	if not ok then monitor.remote_reply(b, x, nil, tostring(pending)); return end
+	if not ok then overseer.remote_reply(b, x, nil, tostring(pending)); return end
 	local settled = false
 	local function finish(answer, failure, fresh_cx)
 		if settled then return end
 		settled = true
 		if stopped then return end
-		if x.windowKey ~= window_key or not same_binding(binding, bindings[pane]) or not monitor.current_window(fresh_cx) then
-			monitor.remote_reply(b, x, nil, "Session changed"); return
+		if x.windowKey ~= window_key or not same_binding(binding, bindings[pane]) or not overseer.current_window(fresh_cx) then
+			overseer.remote_reply(b, x, nil, "Session changed"); return
 		end
-		if failure then monitor.remote_reply(b, x, nil, tostring(failure)); return end
+		if failure then overseer.remote_reply(b, x, nil, tostring(failure)); return end
 		if type(answer) == "table" and type(answer.error) == "string" and answer.error ~= "" then
-			monitor.remote_reply(b, x, nil, answer.error, true); return
+			overseer.remote_reply(b, x, nil, answer.error, true); return
 		end
-		if answer == nil then monitor.remote_reply(b, x, nil, "Remote host returned no response"); return end
-		monitor.remote_reply(b, x, answer)
+		if answer == nil then overseer.remote_reply(b, x, nil, "Remote host returned no response"); return end
+		overseer.remote_reply(b, x, answer)
 	end
 	local called = pcall(function()
 		pending:next(function(answer, failure, fresh_cx) finish(answer, failure, fresh_cx) end)
 	end)
-	if not called and not settled then monitor.remote_reply(b, x, nil, "Remote host send failed") end
+	if not called and not settled then overseer.remote_reply(b, x, nil, "Remote host send failed") end
 end
-function monitor.remote_request(x, cx)
+function overseer.remote_request(x, cx)
 	if type(x) ~= "table" or type(x.requestId) ~= "string" or x.requestId == "" then return end
 	if x.windowKey ~= window_key or not cx then return end
 	local b = read_broker()
 	if not b or not text_value(b.hostToken) then return end
-	if not monitor.current_window(cx) then monitor.remote_reply(b, x, nil, "Session changed"); return end
-	local binding, pane = monitor.remote_binding(x)
-	if not binding then monitor.remote_reply(b, x, nil, "Session changed"); return end
+	if not overseer.current_window(cx) then overseer.remote_reply(b, x, nil, "Session changed"); return end
+	local binding, pane = overseer.remote_binding(x)
+	if not binding then overseer.remote_reply(b, x, nil, "Session changed"); return end
 	local action = x.action
 	if action ~= "list" and action ~= "send" then
-		monitor.remote_reply(b, x, nil, "Unknown remote action"); return
+		overseer.remote_reply(b, x, nil, "Unknown remote action"); return
 	end
-	if action == "list" then monitor.remote_list(b, x, cx)
-	else monitor.remote_send(b, x, binding, pane, cx) end
+	if action == "list" then overseer.remote_list(b, x, cx)
+	else overseer.remote_send(b, x, binding, pane, cx) end
 end
-function monitor.remote_jobs(cx)
+function overseer.remote_jobs(cx)
 	local b = read_broker()
 	if not b or not text_value(b.hostToken) then
 		cx:toast("error", "Orchestration broker is unavailable")
 		return
 	end
-	local token = monitor.focus_token(cx)
+	local token = overseer.focus_token(cx)
 	local warning = "Trusts all Tern clients authorized for this machine user. Remote commands are NOT sandboxed."
 	local warning_clients = "Trusts all Tern clients authorized for this machine user"
 	local warning_sandbox = "Remote commands are NOT sandboxed"
@@ -3541,7 +3604,7 @@ function monitor.remote_jobs(cx)
 		local payload = {action = action}
 		if type(extra) == "table" then for key, value in pairs(extra) do payload[key] = value end end
 		broker_request(b, "/api/remote/settings", payload, function(result, next_cx)
-			if stopped or not next_cx or not monitor.focus_unchanged(token, next_cx) then return end
+			if stopped or not next_cx or not overseer.focus_unchanged(token, next_cx) then return end
 			local data, err = broker_result(result)
 			if not data or type(data.enabled) ~= "boolean" then
 				next_cx:toast("error", "Cannot update remote receiver settings", err or "Invalid response")
@@ -3563,14 +3626,14 @@ function monitor.remote_jobs(cx)
 	end
 	local function checkout_flow(context_cx)
 		context_cx:prompt({placeholder = "Managed workspace path or project ID", action = "use"}):next(function(workspace, _, workspace_cx)
-			if workspace == nil or not workspace_cx or not monitor.focus_unchanged(token, workspace_cx) then return end
+			if workspace == nil or not workspace_cx or not overseer.focus_unchanged(token, workspace_cx) then return end
 			local project = string.match(workspace, "^%s*(.-)%s*$") or ""
 			if project == "" then
 				workspace_cx:toast("error", "Remote jobs", "Enter a managed workspace path or project ID")
 				return
 			end
 			workspace_cx:prompt({placeholder = "Existing git checkout path", action = "use"}):next(function(checkout, _, checkout_cx)
-				if checkout == nil or not checkout_cx or not monitor.focus_unchanged(token, checkout_cx) then return end
+				if checkout == nil or not checkout_cx or not overseer.focus_unchanged(token, checkout_cx) then return end
 				local path = string.match(checkout, "^%s*(.-)%s*$") or ""
 				if path == "" then
 					checkout_cx:toast("error", "Remote jobs", "Enter an existing git checkout path")
@@ -3580,7 +3643,7 @@ function monitor.remote_jobs(cx)
 					"Workspace: " .. project .. " · Checkout: " .. path
 					.. " · Changing the workspace invalidates all grants to this receiver and disconnects existing remote job tracking (receiver ID rotates).",
 					function(confirm_cx)
-						if not monitor.focus_unchanged(token, confirm_cx) then return end
+						if not overseer.focus_unchanged(token, confirm_cx) then return end
 						request("checkout", {project = project, path = path}, function(_, done_cx)
 							done_cx:toast("success", "Existing checkout bound",
 								"Workspace: " .. project .. " · Checkout: " .. path)
@@ -3594,7 +3657,7 @@ function monitor.remote_jobs(cx)
 			"Workspace: " .. mapping.project .. " · Checkout: " .. mapping.path
 			.. " · Changing the workspace invalidates all grants to this receiver and disconnects existing remote job tracking (receiver ID rotates).",
 			function(confirm_cx)
-				if not monitor.focus_unchanged(token, confirm_cx) then return end
+				if not overseer.focus_unchanged(token, confirm_cx) then return end
 				request("checkout", {project = mapping.project, path = ""}, function(_, done_cx)
 					done_cx:toast("success", "Managed workspace restored", "Workspace: " .. mapping.project)
 				end)
@@ -3613,7 +3676,7 @@ function monitor.remote_jobs(cx)
 			picker:next(function(choice, _, pick_cx)
 				if settled then return end
 				settled = true
-				if not choice or not pick_cx or not monitor.focus_unchanged(token, pick_cx) then return end
+				if not choice or not pick_cx or not overseer.focus_unchanged(token, pick_cx) then return end
 				if choice.action == "enable" and choice.confirm == true and choice.label == "Enable receiver" then
 					callback(pick_cx)
 				end
@@ -3650,7 +3713,7 @@ function monitor.remote_jobs(cx)
 				if settled then return end
 				settled = true
 				local result_cx = pick_cx
-				if not choice or not result_cx or not monitor.focus_unchanged(token, result_cx) then return end
+				if not choice or not result_cx or not overseer.focus_unchanged(token, result_cx) then return end
 				if choice.label == "Forget outbound grants" then
 					request("revoke", function(data, done_cx)
 						done_cx:toast("success", "Outbound remote grants forgotten",
@@ -3662,7 +3725,7 @@ function monitor.remote_jobs(cx)
 					end)
 				elseif choice.action == "enable" and choice.confirm == true and choice.label == "Enable local receiver" then
 					confirm_enable(result_cx, function(confirm_cx)
-						if not monitor.focus_unchanged(token, confirm_cx) then return end
+						if not overseer.focus_unchanged(token, confirm_cx) then return end
 						request("enable", function(_, done_cx)
 							done_cx:toast("success", "Local receiver enabled", warning)
 						end)
@@ -3680,13 +3743,13 @@ function monitor.remote_jobs(cx)
 	end)
 end
 tern.command({id = "remote_jobs", title = "Orchestration: Remote jobs…", icon = "settings",
-	description = "Manage this local remote jobs receiver and forget outbound grants.", run = function(cx) monitor.remote_jobs(cx) end})
-function monitor.load(scope, b, offset, callback)
-	broker_request(b, "/api/monitor?offset=" .. tostring(offset or 0), nil, function(result, next_cx)
+	description = "Manage this local remote jobs receiver and forget outbound grants.", run = function(cx) overseer.remote_jobs(cx) end})
+function overseer.load(scope, b, offset, callback)
+	broker_request(b, "/api/overseer?offset=" .. tostring(offset or 0), nil, function(result, next_cx)
 		if stopped or not next_cx or not focus_unchanged(scope, next_cx) then return end
 		local data, err = broker_result(result)
 		if not data or type(data.sessions) ~= "table" then
-			next_cx:toast("error", "Cannot load monitor", err or (type(data) == "table" and text_value(data.error)) or nil)
+			next_cx:toast("error", "Cannot load Overseer", err or (type(data) == "table" and text_value(data.error)) or nil)
 			return
 		end
 		local binding = scope.binding
@@ -3697,219 +3760,95 @@ function monitor.load(scope, b, offset, callback)
 				break
 			end
 		end
-		if not found then next_cx:toast("info", "Monitor: session changed", "Refocus the intended session and try again."); return end
+		if not found then next_cx:toast("info", "Overseer: session changed", "Refocus the intended session and try again."); return end
 		callback(found, next_cx)
 	end)
 end
-function monitor.action(scope, b, input, cx, callback)
+function overseer.action(scope, b, input, cx, callback)
 	if not focus_unchanged(scope, cx) then return end
 	local binding = scope.binding
 	if not binding then return end
 	input.coordinatorId, input.generation = binding.id, binding.generation
 	local timeout = input.action == "review" and 130000 or nil
-	broker_request(b, "/api/monitor", input, function(result, next_cx)
+	broker_request(b, "/api/overseer", input, function(result, next_cx)
 		if stopped or not next_cx or not focus_unchanged(scope, next_cx) then return end
 		local snapshot, err = broker_result(result)
-		if not snapshot or type(snapshot) ~= "table" then next_cx:toast("error", "Monitor", err); return end
+		if not snapshot or type(snapshot) ~= "table" then next_cx:toast("error", "Overseer", err); return end
 		if snapshot.coordinatorId ~= binding.id or snapshot.generation ~= binding.generation then
-			next_cx:toast("info", "Monitor: session changed", "Refocus the intended session and try again.")
+			next_cx:toast("info", "Overseer: session changed", "Refocus the intended session and try again.")
 			return
 		end
 		if callback then callback(snapshot, next_cx) end
 	end, nil, timeout)
 end
-function monitor.open(cx)
-	local scope, b = monitor.require_scope(cx)
+function overseer.open(cx)
+	local scope, b = overseer.require_scope(cx)
 	if not scope then return end
-	monitor.load(scope, b, 0, function(snapshot, next_cx) monitor.menu(scope, b, snapshot, next_cx) end)
+	overseer.load(scope, b, 0, function(snapshot, next_cx) overseer.menu(scope, b, snapshot, next_cx) end)
 end
-function monitor.menu(scope, b, snapshot, cx)
+function overseer.menu(scope, b, snapshot, cx)
 	local items = {}
 	local configured = type(snapshot.config) == "table"
-	table.insert(items, {act = "configure", label = configured and "Configure monitor…" or "Enable monitor…", detail = monitor.summary(snapshot)})
+	table.insert(items, {act = "configure", label = configured and "Configure Overseer…" or "Enable Overseer…", detail = overseer.summary(snapshot)})
 	if configured then
 		local paused = snapshot.state == "paused"
-		table.insert(items, {act = paused and "resume" or "pause", label = paused and "Resume monitoring" or "Pause monitoring",
+		table.insert(items, {act = paused and "resume" or "pause", label = paused and "Resume Overseer" or "Pause Overseer",
 			detail = snapshot.error and clip(tostring(snapshot.error)) or nil})
 		if not paused then table.insert(items, {act = "review", label = "Review now", detail = "Run a manual review"}) end
 	end
 	local history = type(snapshot.history) == "table" and snapshot.history or {}
-	local usage = monitor.usage_text(snapshot.usage)
+	local usage = overseer.usage_text(snapshot.usage)
 	table.insert(items, {act = "history", label = "Decision history",
 		detail = (#history > 0 and (#history .. " recent") or "No decisions") .. (usage ~= "" and (" · " .. usage) or "")})
 	if configured then
-		table.insert(items, {act = "disable", label = "Disable monitor", detail = "Stop monitoring and clear events, checkpoints and policy · decision history is retained"})
+		table.insert(items, {act = "disable", label = "Disable Overseer", detail = "Stop monitoring and clear events, checkpoints and policy · decision history is retained"})
 	end
-	cx:pick({placeholder = "Monitor · " .. monitor.summary(snapshot), items = items}):next(function(choice, _, next_cx)
+	cx:pick({placeholder = "Overseer · " .. overseer.summary(snapshot), items = items}):next(function(choice, _, next_cx)
 		if not choice or not focus_unchanged(scope, next_cx) then return end
 		local act = choice.act
 		if act == "configure" then
-			monitor.configure(scope, b, snapshot, next_cx)
+			local cfg = configured and table.clone(snapshot.config) or {scope = "fleet", mode = "steer", cadence = "checkpoints", backend = "local", model = "rules"}
+			overseer.configure(scope, b, snapshot, cfg, next_cx)
 		elseif act == "pause" or act == "resume" then
-			monitor.action(scope, b, {action = act}, next_cx, function(next_snapshot, done_cx)
-				done_cx:toast("success", act == "pause" and "Monitor paused" or "Monitor resumed", monitor.summary(next_snapshot))
+			overseer.action(scope, b, {action = act}, next_cx, function(next_snapshot, done_cx)
+				done_cx:toast("success", act == "pause" and "Overseer paused" or "Overseer resumed", overseer.summary(next_snapshot))
 			end)
 		elseif act == "review" then
-			monitor.action(scope, b, {action = "review"}, next_cx, function(next_snapshot, done_cx)
-				if next_snapshot.error then done_cx:toast("error", "Monitor review failed", clip(tostring(next_snapshot.error)))
-				else done_cx:toast("success", "Monitor review complete", monitor.summary(next_snapshot)) end
+			overseer.action(scope, b, {action = "review"}, next_cx, function(next_snapshot, done_cx)
+				if next_snapshot.error then done_cx:toast("error", "Overseer review failed", clip(tostring(next_snapshot.error)))
+				else done_cx:toast("success", "Overseer review complete", overseer.summary(next_snapshot)) end
 			end)
 		elseif act == "disable" then
-			confirm(next_cx, "Disable monitor?", "Disable monitor", "Monitoring stops for this session. Events, checkpoints and policy are cleared; decision history and its stored evidence are retained.", function(confirm_cx)
+			confirm(next_cx, "Disable Overseer?", "Disable Overseer", "Monitoring stops for this session. Events, checkpoints and policy are cleared; decision history and its stored evidence are retained.", function(confirm_cx)
 				if not focus_unchanged(scope, confirm_cx) then return end
-				monitor.action(scope, b, {action = "disable"}, confirm_cx, function(_, done_cx)
-					done_cx:toast("success", "Monitor disabled")
+				overseer.action(scope, b, {action = "disable"}, confirm_cx, function(_, done_cx)
+					done_cx:toast("success", "Overseer disabled")
 				end)
 			end)
 		elseif act == "history" then
-			monitor.history(scope, b, 0, next_cx)
+			overseer.history(scope, b, 0, next_cx)
 		end
 	end)
 end
-function monitor.ask_text(cx, placeholder, value, required, validate, callback)
-	cx:prompt({placeholder = placeholder, value = value or "", action = "use"}):next(function(text, _, next_cx)
-		if not next_cx or text == nil then return end
-		local trimmed = string.match(text, "^%s*(.-)%s*$") or ""
-		if trimmed == "" then
-			if required then
-				next_cx:toast("error", "Monitor", "A value is required")
-				monitor.ask_text(next_cx, placeholder, "", required, validate, callback)
-			else
-				callback(nil, next_cx)
-			end
-			return
-		end
-		if validate and not validate(trimmed) then
-			next_cx:toast("error", "Monitor", "That value is not valid")
-			monitor.ask_text(next_cx, placeholder, trimmed, required, validate, callback)
-			return
-		end
-		callback(trimmed, next_cx)
+function overseer.save_config(scope, b, cfg, cx)
+	overseer.action(scope, b, {action = "configure", config = cfg}, cx, function(snapshot, next_cx)
+		next_cx:toast("success", "Overseer configured", overseer.summary(snapshot))
 	end)
 end
-function monitor.ask_number(cx, placeholder, value, integer, callback)
-	cx:prompt({placeholder = placeholder, value = value ~= nil and tostring(value) or "", action = "use"}):next(function(text, _, next_cx)
-		if not next_cx or text == nil then return end
-		local trimmed = string.match(text, "^%s*(.-)%s*$") or ""
-		if trimmed == "" then callback(nil, next_cx); return end
-		local number = tonumber(trimmed)
-		if not number or number ~= number or number < 0 or number == math.huge or (integer and number ~= math.floor(number)) then
-			next_cx:toast("error", "Monitor", integer and "Enter a whole number" or "Enter a non-negative number")
-			monitor.ask_number(next_cx, placeholder, trimmed, integer, callback)
-			return
-		end
-		callback(number, next_cx)
-	end)
-end
-function monitor.save_config(scope, b, cfg, cx)
-	monitor.action(scope, b, {action = "configure", config = cfg}, cx, function(snapshot, next_cx)
-		next_cx:toast("success", "Monitor configured", monitor.summary(snapshot))
-	end)
-end
-function monitor.confirm_config(scope, b, cfg, cx)
-	if cfg.backend == "local" then monitor.save_config(scope, b, cfg, cx); return end
-	local detail
-	if cfg.backend == "http" then
-		detail = "Endpoint: " .. tostring(cfg.endpoint) .. " · Model: " .. tostring(cfg.model)
-			.. (text_value(cfg.keyEnv) and (" · Key env: " .. cfg.keyEnv) or "") .. " · Redacted evidence leaves this machine. · Token counts and cost budgets are estimates."
-	else
-		detail = "Harness: " .. tostring(cfg.agent) .. " · Model: " .. tostring(cfg.model)
-			.. (text_value(cfg.effort) and (" · Effort: " .. cfg.effort) or "") .. " · Redacted evidence leaves this machine."
-	end
-	confirm(cx, "Confirm what leaves this machine?", "Save monitor configuration", clip(detail), function(confirm_cx)
+function overseer.confirm_config(scope, b, cfg, cx)
+	if cfg.backend == "local" then overseer.save_config(scope, b, cfg, cx); return end
+	local detail = "Redacted evidence leaves this machine. Harness: " .. cfg.agent .. " · Model: " .. cfg.model
+		.. (cfg.effort and (" · Effort: " .. cfg.effort) or "")
+	confirm(cx, "Confirm what leaves this machine?", "Save Overseer configuration", clip(detail), function(confirm_cx)
 		if not focus_unchanged(scope, confirm_cx) then return end
-		monitor.save_config(scope, b, cfg, confirm_cx)
+		overseer.save_config(scope, b, cfg, confirm_cx)
 	end)
 end
-function monitor.configure_budget(scope, b, snapshot, cfg, cx)
-	monitor.ask_number(cx, "Max monitor calls (blank = unlimited)", cfg.maxCalls, true, function(calls, calls_cx)
-		cfg.maxCalls = calls
-		if cfg.backend == "acp" then
-			cfg.maxTokens, cfg.maxCost = nil, nil
-			monitor.confirm_config(scope, b, cfg, calls_cx)
-			return
-		end
-		monitor.ask_number(calls_cx, cfg.backend == "http" and "Max monitor tokens (estimated for HTTP; blank = unlimited)" or "Max monitor tokens (blank = unlimited)", cfg.maxTokens, true, function(tokens, tokens_cx)
-			cfg.maxTokens = tokens
-			if cfg.backend == "http" then
-				monitor.ask_number(tokens_cx, "Input rate USD per million tokens (used to estimate HTTP cost; blank = 0)", cfg.inputRate, false, function(input_rate, input_cx)
-					cfg.inputRate = input_rate
-					monitor.ask_number(input_cx, "Output rate USD per million tokens (used to estimate HTTP cost; blank = 0)", cfg.outputRate, false, function(output_rate, output_cx)
-						cfg.outputRate = output_rate
-						local function ask_cost(cost_cx)
-							monitor.ask_number(cost_cx, "Max cost in USD (estimated from token rates; blank = unlimited)", cfg.maxCost, false, function(cost, done_cx)
-								if cost ~= nil and (cfg.inputRate == nil or cfg.outputRate == nil) then
-									done_cx:toast("error", "Monitor", "A cost budget requires both input and output rates")
-									cfg.maxCost = nil
-									ask_cost(done_cx)
-									return
-								end
-								cfg.maxCost = cost
-								monitor.confirm_config(scope, b, cfg, done_cx)
-							end)
-						end
-						ask_cost(output_cx)
-					end)
-				end)
-			else
-				monitor.ask_number(tokens_cx, "Max cost in USD (blank = unlimited)", cfg.maxCost, false, function(cost, cost_cx)
-					cfg.maxCost = cost
-					monitor.confirm_config(scope, b, cfg, cost_cx)
-				end)
-			end
-		end)
-	end)
-end
-function monitor.configure_local(scope, b, snapshot, cfg, cx)
-	cfg.backend, cfg.model = "local", "rules"
-	cfg.agent, cfg.effort, cfg.endpoint, cfg.keyEnv, cfg.inputRate, cfg.outputRate = nil, nil, nil, nil, nil, nil
-	monitor.configure_budget(scope, b, snapshot, cfg, cx)
-end
-function monitor.configure_http(scope, b, snapshot, cfg, cx)
-	local previous = cfg.backend == "http"
-	local old_endpoint = previous and text_value(cfg.endpoint) or nil
-	local old_model = previous and text_value(cfg.model) or nil
-	local old_key = previous and text_value(cfg.keyEnv) or nil
-	local function valid_endpoint(value)
-		local rest
-		if string.match(value, "^https://") then
-			rest = string.sub(value, 9)
-		elseif string.match(value, "^http://") then
-			rest = string.sub(value, 8)
-			local host = string.match(rest, "^%[[^%]]+%]") or string.match(rest, "^[^/:]+") or ""
-			if host ~= "localhost" and host ~= "[::1]" and not string.match(host, "^127%.%d+%.%d+%.%d+$") then
-				return false
-			end
-		else
-			return false
-		end
-		local authority = string.match(rest, "^[^/?#]+")
-		if rest == "" or not authority then return false end
-		if string.find(value, "%s") or string.find(authority, "@") or string.find(value, "#") then return false end
-		return true
-	end
-	monitor.ask_text(cx, "Chat completions URL (https://…)", old_endpoint, true, valid_endpoint, function(endpoint, next_cx)
-		cfg.backend, cfg.endpoint = "http", endpoint
-		cfg.agent, cfg.effort = nil, nil
-		monitor.ask_text(next_cx, "Monitor model ID", old_model, true, nil, function(model, model_cx)
-			cfg.model = model
-			monitor.ask_text(model_cx, "API key environment variable ending _API_KEY (optional)", old_key, false, function(value)
-				return string.match(value, "^[A-Z][A-Z0-9_]*_API_KEY$") ~= nil
-			end, function(key_env, key_cx)
-				cfg.keyEnv = key_env
-				monitor.configure_budget(scope, b, snapshot, cfg, key_cx)
-			end)
-		end)
-	end)
-end
-function monitor.configure_acp(scope, b, snapshot, cfg, cx)
-	local previous = cfg.backend == "acp"
-	local old_model = previous and text_value(cfg.model) or nil
-	local old_effort = previous and text_value(cfg.effort) or nil
+function overseer.configure_acp(scope, b, snapshot, cfg, cx)
 	handoff_options(b, scope, nil, function(result, fetch_cx)
 		if stopped or not fetch_cx or not focus_unchanged(scope, fetch_cx) then return end
 		local options, err = broker_result(result)
-		if not options then fetch_cx:toast("error", "Cannot load monitor harnesses", err); return end
+		if not options then fetch_cx:toast("error", "Cannot load Overseer harnesses", err); return end
 		local agents = {}
 		for _, agent in ipairs(options.agents or {}) do
 			if type(agent) == "table" and agent.ready then
@@ -3921,16 +3860,18 @@ function monitor.configure_acp(scope, b, snapshot, cfg, cx)
 			end
 		end
 		if #agents == 0 then
-			fetch_cx:toast("info", "Monitor", "ACP monitoring supports only omp and claude harnesses with verified tool-free isolation")
+			fetch_cx:toast("info", "Overseer", "ACP monitoring supports only omp and claude harnesses with verified tool-free isolation")
 			return
 		end
-		fetch_cx:pick({placeholder = "Monitor harness", items = agents}):next(function(choice, _, agent_cx)
+		fetch_cx:pick({placeholder = "Overseer harness", items = agents}):next(function(choice, _, agent_cx)
 			if not choice or not focus_unchanged(scope, agent_cx) then return end
 			local agent_id = text_value(choice.agent.id)
+			local old_model = cfg.agent == agent_id and cfg.model or nil
+			local old_effort = cfg.agent == agent_id and cfg.effort or nil
 			handoff_options(b, scope, agent_id, function(agent_result, model_cx)
 				if stopped or not model_cx or not focus_unchanged(scope, model_cx) then return end
 				local catalog, problem = broker_result(agent_result)
-				if not catalog then model_cx:toast("error", "Cannot load monitor models", problem); return end
+				if not catalog then model_cx:toast("error", "Cannot load Overseer models", problem); return end
 				local models = {}
 				for _, row in ipairs(catalog.models or {}) do
 					if type(row) == "table" then
@@ -3943,12 +3884,12 @@ function monitor.configure_acp(scope, b, snapshot, cfg, cx)
 				end
 				if old_model then table.insert(models, 1, {act = "model", value = old_model, label = "Current model · " .. old_model}) end
 				table.insert(models, {act = "model", custom = true, label = "Custom model ID…"})
-				model_cx:pick({placeholder = "Monitor model", items = models}):next(function(model_choice, _, effort_cx)
+				model_cx:pick({placeholder = "Overseer model", items = models}):next(function(model_choice, _, effort_cx)
 					if not model_choice or not focus_unchanged(scope, effort_cx) then return end
 					local function pick_effort(model, pick_cx)
 						local efforts = {{act = "effort", label = "Default effort"}}
 						local seen = {}
-						for _, effort in ipairs(catalog.efforts or {}) do
+						for _, effort in ipairs(overseer.catalog_efforts(catalog, model)) do
 							local value = type(effort) == "table"
 								and (text_value(effort.id) or text_value(effort.name) or text_value(effort.value)) or text_value(effort)
 							if value and not seen[value] then
@@ -3956,21 +3897,20 @@ function monitor.configure_acp(scope, b, snapshot, cfg, cx)
 								table.insert(efforts, {act = "effort", value = value, label = value})
 							end
 						end
-						if old_effort and not seen[old_effort] then
+						if model == old_model and old_effort and not seen[old_effort] then
 							table.insert(efforts, 2, {act = "effort", value = old_effort, label = "Current effort · " .. old_effort})
 						end
-						pick_cx:pick({placeholder = "Monitor effort", items = efforts}):next(function(effort_choice, _, final_cx)
+						pick_cx:pick({placeholder = "Overseer effort", items = efforts}):next(function(effort_choice, _, final_cx)
 							if not effort_choice or not focus_unchanged(scope, final_cx) then return end
 							cfg.backend, cfg.agent, cfg.model, cfg.effort = "acp", agent_id, model, effort_choice.value
-							cfg.endpoint, cfg.keyEnv, cfg.inputRate, cfg.outputRate, cfg.maxTokens, cfg.maxCost = nil, nil, nil, nil, nil, nil
-							monitor.configure_budget(scope, b, snapshot, cfg, final_cx)
+							overseer.configure(scope, b, snapshot, cfg, final_cx)
 						end)
 					end
 					if model_choice.custom then
-						effort_cx:prompt({placeholder = "Monitor model ID", value = old_model or "", action = "use"}):next(function(text, _, custom_cx)
+						effort_cx:prompt({placeholder = "Overseer model ID", value = old_model or "", action = "use"}):next(function(text, _, custom_cx)
 							if not custom_cx or text == nil or not focus_unchanged(scope, custom_cx) then return end
 							local trimmed = string.match(text, "^%s*(.-)%s*$") or ""
-							if trimmed == "" then custom_cx:toast("error", "Monitor", "A model is required"); return end
+							if trimmed == "" then custom_cx:toast("error", "Overseer", "A model is required"); return end
 							pick_effort(trimmed, custom_cx)
 						end)
 					else
@@ -3981,82 +3921,132 @@ function monitor.configure_acp(scope, b, snapshot, cfg, cx)
 		end)
 	end)
 end
-function monitor.pick_mode(scope, b, snapshot, cfg, cx)
-	local modes = {
-		{value = "observe", label = "Observe", detail = "Record evidence and findings only"},
-		{value = "advise", label = "Advise", detail = "Suggest interventions for you to review"},
-		{value = "steer", label = "Steer", detail = "Send interventions into the session"},
-		{value = "enforce", label = "Enforce", detail = "Apply deterministic checks before tools run"},
-	}
-	cx:pick({placeholder = "Monitor mode", items = modes}):next(function(choice, _, next_cx)
-		if not choice or not focus_unchanged(scope, next_cx) then return end
-		cfg.mode = choice.value
-		monitor.pick_cadence(scope, b, snapshot, cfg, next_cx)
-	end)
-end
-function monitor.pick_cadence(scope, b, snapshot, cfg, cx)
-	local cadences = {
-		{value = "manual", label = "Manual", detail = "Review only when you ask"},
-		{value = "completion", label = "On completion", detail = "Review when a worker or turn completes"},
-		{value = "checkpoints", label = "Checkpoints", detail = "Recommended · review at checkpoints"},
-		{value = "continuous", label = "Continuous", detail = "Review as evidence arrives"},
-	}
-	cx:pick({placeholder = "Monitor cadence", items = cadences}):next(function(choice, _, next_cx)
-		if not choice or not focus_unchanged(scope, next_cx) then return end
-		cfg.cadence = choice.value
-		monitor.pick_backend(scope, b, snapshot, cfg, next_cx)
-	end)
-end
-function monitor.pick_backend(scope, b, snapshot, cfg, cx)
-	local backends = {
-		{value = "local", label = "Local rules", detail = "Deterministic checks only · nothing leaves this machine"},
-		{value = "http", label = "HTTP endpoint…", detail = "OpenAI-compatible chat completions · redacted evidence leaves this machine"},
-		{value = "acp", label = "Catalog harness…", detail = "Only omp and claude (verified tool-free) · redacted evidence leaves this machine"},
-	}
-	cx:pick({placeholder = "Monitor backend", items = backends}):next(function(choice, _, next_cx)
-		if not choice or not focus_unchanged(scope, next_cx) then return end
-		if choice.value == "local" then monitor.configure_local(scope, b, snapshot, cfg, next_cx)
-		elseif choice.value == "http" then monitor.configure_http(scope, b, snapshot, cfg, next_cx)
-		else monitor.configure_acp(scope, b, snapshot, cfg, next_cx) end
-	end)
-end
-function monitor.configure(scope, b, snapshot, cx)
-	local cfg = monitor.copy_config(snapshot.config) or monitor.default_config()
-	local workers = type(snapshot.workers) == "table" and snapshot.workers or {}
-	cx:pick({placeholder = "Monitor scope", items = {
-		{act = "scope", value = "session", label = "This session", detail = "Coordinator session only"},
-		{act = "scope", value = "worker", label = "One worker", detail = #workers > 0 and "Monitor a single worker" or "No workers in this session"},
-		{act = "scope", value = "fleet", label = "Coordinator and fleet", detail = "Coordinator and all of its workers"},
+function overseer.pick_scope(scope, b, snapshot, cfg, cx)
+	local workers = snapshot.workers or {}
+	cx:pick({placeholder = "Overseer scope", items = {
+		{value = "fleet", label = "Fleet", detail = "Coordinator and all its workers"},
+		{value = "session", label = "This session", detail = "Coordinator only"},
+		{value = "worker", label = "One worker", detail = #workers > 0 and "Watch a single worker" or "No workers in this session"},
 	}}):next(function(choice, _, next_cx)
 		if not choice or not focus_unchanged(scope, next_cx) then return end
 		if choice.value == "worker" then
-			if #workers == 0 then next_cx:toast("info", "Monitor", "No workers in this session to monitor"); return end
+			if #workers == 0 then next_cx:toast("info", "Overseer", "No workers in this session"); return end
 			local items = {}
 			for _, worker in ipairs(workers) do
 				if type(worker) == "table" and text_value(worker.id) then
 					table.insert(items, {act = "worker", worker = worker, label = clip(text_value(worker.name) or worker.id), detail = worker.id})
 				end
 			end
-			if #items == 0 then next_cx:toast("info", "Monitor", "No workers in this session to monitor"); return end
-			next_cx:pick({placeholder = "Monitor worker", items = items}):next(function(worker_choice, _, worker_cx)
+			if #items == 0 then next_cx:toast("info", "Overseer", "No workers in this session"); return end
+			next_cx:pick({placeholder = "Overseer worker", items = items}):next(function(worker_choice, _, worker_cx)
 				if not worker_choice or not focus_unchanged(scope, worker_cx) then return end
 				cfg.scope, cfg.workerId = "worker", worker_choice.worker.id
-				monitor.pick_mode(scope, b, snapshot, cfg, worker_cx)
+				overseer.configure(scope, b, snapshot, cfg, worker_cx)
 			end)
 		else
 			cfg.scope, cfg.workerId = choice.value, nil
-			monitor.pick_mode(scope, b, snapshot, cfg, next_cx)
+			overseer.configure(scope, b, snapshot, cfg, next_cx)
 		end
 	end)
 end
-function monitor.history(scope, b, offset, cx)
-	monitor.load(scope, b, offset, function(snapshot, next_cx)
+function overseer.pick_rules(scope, cfg, cx, back)
+	local rules = {"test-tampering", "benchmark-mismatch", "premature-completion", "retries", "conflicting-edits", "drift"}
+	local selected = table.clone(cfg.rules or rules)
+	local function pick(context)
+		local items = {{act = "done", label = "Done"}, {act = "all", label = "Use all rules"}}
+		for _, rule in ipairs(rules) do
+			table.insert(items, {value = rule, label = string.gsub(rule, "-", " "), detail = table.find(selected, rule) and "On" or "Off"})
+		end
+		context:pick({placeholder = "Overseer rules", items = items}):next(function(choice, _, next_cx)
+			if not choice or not focus_unchanged(scope, next_cx) then return end
+			if choice.act == "all" or choice.act == "done" then
+				cfg.rules = choice.act == "done" and #selected < #rules and selected or nil
+				back(next_cx)
+				return
+			end
+			local index = table.find(selected, choice.value)
+			if not index then table.insert(selected, choice.value)
+			elseif #selected > 1 then table.remove(selected, index)
+			else next_cx:toast("info", "Overseer", "Keep at least one rule enabled") end
+			pick(next_cx)
+		end)
+	end
+	pick(cx)
+end
+function overseer.advanced(scope, b, snapshot, cfg, cx)
+	local items = {
+		{act = "done", label = "Done"},
+		{act = "cadence", label = "Review cadence…", detail = cfg.cadence},
+		{act = "calls", label = "Call limit…", detail = cfg.maxCalls and tostring(cfg.maxCalls) or "Unlimited"},
+		{act = "rules", label = "Rules…", detail = cfg.rules and table.concat(cfg.rules, ", ") or "All rules"},
+	}
+	if cfg.mode == "steer" or cfg.mode == "enforce" then
+		table.insert(items, {act = "guards", label = cfg.mode == "enforce" and "Disable guards" or "Enable guards",
+			detail = "Block tool calls that fail deterministic checks"})
+	end
+	local function back(next_cx) overseer.advanced(scope, b, snapshot, cfg, next_cx) end
+	cx:pick({placeholder = "Advanced settings", items = items}):next(function(choice, _, next_cx)
+		if not choice or not focus_unchanged(scope, next_cx) then return end
+		if choice.act == "done" then overseer.configure(scope, b, snapshot, cfg, next_cx)
+		elseif choice.act == "guards" then
+			cfg.mode = cfg.mode == "enforce" and "steer" or "enforce"
+			back(next_cx)
+		elseif choice.act == "rules" then overseer.pick_rules(scope, cfg, next_cx, back)
+		elseif choice.act == "cadence" then
+			next_cx:pick({placeholder = "Review cadence", items = {
+				{value = "checkpoints", label = "Checkpoints", detail = "Recommended"},
+				{value = "completion", label = "On completion", detail = "When a worker or turn finishes"},
+				{value = "continuous", label = "Continuous", detail = "As evidence arrives"},
+				{value = "manual", label = "Manual", detail = "Only when you ask"},
+			}}):next(function(cadence, _, context)
+				if not cadence or not focus_unchanged(scope, context) then return end
+				cfg.cadence = cadence.value
+				back(context)
+			end)
+		elseif choice.act == "calls" then
+			next_cx:prompt({placeholder = "Maximum calls (blank for unlimited)", value = tostring(cfg.maxCalls or ""), action = "use"}):next(function(text, _, context)
+				if not text or not focus_unchanged(scope, context) then return end
+				local value = string.match(text, "^%s*(.-)%s*$")
+				local calls = tonumber(value)
+				if value ~= "" and (not calls or calls < 0 or calls == math.huge or calls ~= math.floor(calls)) then
+					context:toast("error", "Overseer", "Enter a whole number of zero or more")
+				else cfg.maxCalls = calls end
+				back(context)
+			end)
+		end
+	end)
+end
+function overseer.configure(scope, b, snapshot, cfg, cx)
+	local mode = overseer.modes[cfg.mode]
+	local items = {
+		{act = "save", label = snapshot.config and "Save changes" or ("Enable " .. mode), detail = overseer.summary({config = cfg})},
+		{act = "steer", label = "Autopilot", detail = "Send corrections automatically"},
+		{act = "advise", label = "Snitch", detail = "Notify me without sending corrections"},
+		{act = "scope", label = "Scope…", detail = "Fleet, this session or one worker"},
+		{act = "acp", label = "Harness, model and effort…", detail = "Tool-free omp or Claude · redacted evidence leaves this machine"},
+		{act = "advanced", label = "Advanced…", detail = "Review cadence, call limit, rules and Autopilot guards"},
+	}
+	if cfg.backend == "acp" then table.insert(items, {act = "local", label = "Use local rules", detail = "Check locally without a model"}) end
+	cx:pick({placeholder = "Overseer · " .. mode, items = items}):next(function(choice, _, next_cx)
+		if not choice or not focus_unchanged(scope, next_cx) then return end
+		local act = choice.act
+		if act == "save" then overseer.confirm_config(scope, b, cfg, next_cx); return end
+		if act == "scope" then overseer.pick_scope(scope, b, snapshot, cfg, next_cx); return end
+		if act == "acp" then overseer.configure_acp(scope, b, snapshot, cfg, next_cx); return end
+		if act == "advanced" then overseer.advanced(scope, b, snapshot, cfg, next_cx); return end
+		if act == "local" then cfg.backend, cfg.model, cfg.agent, cfg.effort = "local", "rules", nil, nil
+		else cfg.mode = act end
+		overseer.configure(scope, b, snapshot, cfg, next_cx)
+	end)
+end
+function overseer.history(scope, b, offset, cx)
+	overseer.load(scope, b, offset, function(snapshot, next_cx)
 		local history = type(snapshot.history) == "table" and snapshot.history or {}
 		local items = {}
 		if offset > 0 then table.insert(items, {act = "page", page = math.max(0, offset - 20), label = "Newer history"}) end
 		for _, decision in ipairs(history) do
 			if type(decision) == "table" and text_value(decision.id) then
-				local message = text_value(decision.message) or "Monitor finding"
+				local message = text_value(decision.message) or "Overseer finding"
 				local label = tostring(decision.rule or "finding") .. " · " .. clip(message)
 				local detail = (text_value(decision.workerId) or "session") .. " · " .. (text_value(decision.model) or "")
 					.. " · " .. (text_value(decision.action) or "")
@@ -4064,30 +4054,30 @@ function monitor.history(scope, b, offset, cx)
 			end
 		end
 		if #history >= 20 then table.insert(items, {act = "page", page = offset + 20, label = "Older history"}) end
-		table.insert(items, {act = "back", label = "Back to monitor"})
+		table.insert(items, {act = "back", label = "Back to Overseer"})
 		if #history == 0 then
-			next_cx:toast("info", "Monitor", offset > 0 and "No older monitor decisions" or "No monitor decisions yet")
+			next_cx:toast("info", "Overseer", offset > 0 and "No older Overseer decisions" or "No Overseer decisions yet")
 		end
-		next_cx:pick({placeholder = "Monitor history", items = items}):next(function(choice, _, pick_cx)
+		next_cx:pick({placeholder = "Overseer history", items = items}):next(function(choice, _, pick_cx)
 			if not choice or not focus_unchanged(scope, pick_cx) then return end
-			if choice.act == "page" then monitor.history(scope, b, choice.page, pick_cx)
+			if choice.act == "page" then overseer.history(scope, b, choice.page, pick_cx)
 			elseif choice.act == "decision" then
 				local decision = choice.decision
 				if decision.generation ~= snapshot.generation then
-					pick_cx:toast("info", "Monitor", "Decision is stale")
+					pick_cx:toast("info", "Overseer", "Decision is stale")
 				elseif decision.action ~= "pending" and decision.action ~= "blocked" then
-					pick_cx:toast("info", "Monitor", "Decision is final")
+					pick_cx:toast("info", "Overseer", "Decision is final")
 				else
-					monitor.decision(scope, b, decision, offset, snapshot, pick_cx)
+					overseer.decision(scope, b, decision, offset, snapshot, pick_cx)
 				end
 			elseif choice.act == "back" then
-				monitor.load(scope, b, 0, function(loaded, back_cx) monitor.menu(scope, b, loaded, back_cx) end)
+				overseer.load(scope, b, 0, function(loaded, back_cx) overseer.menu(scope, b, loaded, back_cx) end)
 			end
 		end)
 	end)
 end
-function monitor.decision(scope, b, decision, offset, snapshot, cx)
-	local message = text_value(decision.message) or "Monitor finding"
+function overseer.decision(scope, b, decision, offset, snapshot, cx)
+	local message = text_value(decision.message) or "Overseer finding"
 	local configured = type(snapshot.config) == "table" and snapshot.state ~= "paused"
 	local pending = decision.action == "pending"
 	local blocked = decision.action == "blocked"
@@ -4108,58 +4098,58 @@ function monitor.decision(scope, b, decision, offset, snapshot, cx)
 		local stale = decision.generation ~= snapshot.generation
 		if choice.act == "dismiss" then
 			if stale or (decision.action ~= "pending" and decision.action ~= "blocked") then
-				next_cx:toast("info", "Monitor", stale and "Decision is stale" or "Decision is final")
+				next_cx:toast("info", "Overseer", stale and "Decision is stale" or "Decision is final")
 				return
 			end
-			monitor.action(scope, b, {action = "dismiss", id = decision.id}, next_cx, function(_, done_cx)
+			overseer.action(scope, b, {action = "dismiss", id = decision.id}, next_cx, function(_, done_cx)
 				done_cx:toast("success", "Decision dismissed")
 			end)
 		elseif choice.act == "send" then
 			if stale or not pending or not configured then
-				next_cx:toast("info", "Monitor", stale and "Decision is stale" or "Decision is not actionable")
+				next_cx:toast("info", "Overseer", stale and "Decision is stale" or "Decision is not actionable")
 				return
 			end
 			next_cx:prompt({placeholder = "Intervention text", value = message, action = "send"}):next(function(text, _, prompt_cx)
 				if not prompt_cx or text == nil or not focus_unchanged(scope, prompt_cx) then return end
 				local trimmed = string.match(text, "^%s*(.-)%s*$") or ""
-				if trimmed == "" then prompt_cx:toast("error", "Monitor", "Intervention text is required"); return end
-				monitor.action(scope, b, {action = "send", id = decision.id, text = trimmed, confirmed = true}, prompt_cx, function(next_snapshot, done_cx)
-					local outcome = monitor.delivery(next_snapshot, decision.id)
-					local kind, title = monitor.delivery_toast("intervention", outcome)
-					done_cx:toast(kind, title, monitor.summary(next_snapshot))
+				if trimmed == "" then prompt_cx:toast("error", "Overseer", "Intervention text is required"); return end
+				overseer.action(scope, b, {action = "send", id = decision.id, text = trimmed, confirmed = true}, prompt_cx, function(next_snapshot, done_cx)
+					local outcome = overseer.delivery(next_snapshot, decision.id)
+					local kind, title = overseer.delivery_toast("intervention", outcome)
+					done_cx:toast(kind, title, overseer.summary(next_snapshot))
 				end)
 			end)
 		elseif choice.act == "override" then
 			if stale or not blocked or not configured then
-				next_cx:toast("info", "Monitor", stale and "Decision is stale" or "Decision is not actionable")
+				next_cx:toast("info", "Overseer", stale and "Decision is stale" or "Decision is not actionable")
 				return
 			end
-			confirm(next_cx, "Override this monitor finding?", "Override", clip(message), function(confirm_cx)
+			confirm(next_cx, "Override this Overseer finding?", "Override", clip(message), function(confirm_cx)
 				if not focus_unchanged(scope, confirm_cx) then return end
-				monitor.action(scope, b, {action = "override", id = decision.id, confirmed = true}, confirm_cx, function(_, done_cx)
-					done_cx:toast("success", "Monitor override applied")
+				overseer.action(scope, b, {action = "override", id = decision.id, confirmed = true}, confirm_cx, function(_, done_cx)
+					done_cx:toast("success", "Overseer override applied")
 				end)
 			end)
 		elseif choice.act == "interrupt" then
 			if stale or not pending or not configured or not text_value(decision.workerId) then
-				next_cx:toast("info", "Monitor", stale and "Decision is stale" or "Decision is not actionable")
+				next_cx:toast("info", "Overseer", stale and "Decision is stale" or "Decision is not actionable")
 				return
 			end
 			confirm(next_cx, "Interrupt the monitored target?", "Interrupt", clip(message), function(confirm_cx)
 				if not focus_unchanged(scope, confirm_cx) then return end
-				monitor.action(scope, b, {action = "interrupt", id = decision.id, confirmed = true}, confirm_cx, function(next_snapshot, done_cx)
-					local outcome = monitor.delivery(next_snapshot, decision.id)
-					local kind, title = monitor.delivery_toast("interrupt", outcome)
-					done_cx:toast(kind, title, monitor.summary(next_snapshot))
+				overseer.action(scope, b, {action = "interrupt", id = decision.id, confirmed = true}, confirm_cx, function(next_snapshot, done_cx)
+					local outcome = overseer.delivery(next_snapshot, decision.id)
+					local kind, title = overseer.delivery_toast("interrupt", outcome)
+					done_cx:toast(kind, title, overseer.summary(next_snapshot))
 				end)
 			end)
 		elseif choice.act == "back" then
-			monitor.history(scope, b, offset or 0, next_cx)
+			overseer.history(scope, b, offset or 0, next_cx)
 		end
 	end)
 end
-tern.command({id = "monitor", title = "Orchestration: Monitor…", icon = "settings",
-	description = "Configure, pause, review and inspect optional session and fleet supervision.", run = function(cx) monitor.open(cx) end})
+tern.command({id = "overseer", title = "Orchestration: Overseer…", icon = "eye",
+	description = "Configure, pause, review and inspect optional session and fleet supervision.", run = function(cx) overseer.open(cx) end})
 local function boot(cx)
 	if booted or stopped or not cx then return end
 	local ok, key = pcall(function() return cx:window_key() end)
@@ -4392,6 +4382,7 @@ tern.chrome.widget("worker", {
 tern.on("unload", function(_, cx)
 	stopped = true
 	for _, worker in pairs(seen_workers or {}) do remove_worker_notice(cx, worker) end
+	for pane in pairs(overseer.alerts) do overseer.clear_alert(cx, pane) end
 	reset_adoptions()
 	for pane in pairs(chat_pins.panes) do clear_pin(cx, tonumber(pane)) end
 	for pane in pairs(chat_pins.workers) do chat_pins.clear_worker(cx, tonumber(pane)) end

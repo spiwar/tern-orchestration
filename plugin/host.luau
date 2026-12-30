@@ -655,7 +655,7 @@ local ui = tern.ui
 local worker_tabs = {
 	{id = "all", label = "Live"},
 	{id = "history", label = "Recent"},
-	{id = "monitor", label = "Monitor"},
+	{id = "overseer", label = "Overseer", icon = "eye"},
 }
 local worker_states = {
 	Running = {status = "running", tone = "pending"},
@@ -711,14 +711,27 @@ local function worker_view(state, worker)
 		}),
 	})
 end
-local monitor_page_size = 20
-local monitor_poll_ms = 5000
-local monitor_rules = {"test-tampering", "benchmark-mismatch", "premature-completion", "retries", "conflicting-edits", "drift"}
-local monitor_modes = {"observe", "advise", "steer", "enforce"}
-local monitor_cadences = {"manual", "completion", "checkpoints", "continuous"}
-local monitor_backends = {"local", "http", "acp"}
-local monitor_scopes = {"session", "worker", "fleet"}
-local monitor_rule_labels = {
+local overseer_page_size = 20
+local overseer_poll_ms = 5000
+local overseer_rules = {"test-tampering", "benchmark-mismatch", "premature-completion", "retries", "conflicting-edits", "drift"}
+local overseer_modes = {"Autopilot", "Snitch"}
+local overseer_mode_labels = {steer = "Autopilot", advise = "Snitch", enforce = "Autopilot + guards", observe = "Observe (passive)"}
+local overseer_cadences = {
+	{value = "manual", label = "Manual"}, {value = "completion", label = "On completion"},
+	{value = "checkpoints", label = "At checkpoints"}, {value = "continuous", label = "Continuous"},
+}
+local overseer_scopes = {
+	{value = "session", label = "Coordinator"}, {value = "worker", label = "One worker"}, {value = "fleet", label = "Fleet"},
+}
+local overseer_providers = {claude = "Claude", codex = "Codex", agy = "AGY", antigravity = "AGY", omp = "omp"}
+local overseer_reviewers = {{value = "omp", label = overseer_providers.omp}, {value = "claude", label = overseer_providers.claude}}
+local function option_label(options, value)
+	for _, option in ipairs(options) do
+		if option.value == value then return option.label end
+	end
+	return nil
+end
+local overseer_rule_labels = {
 	["test-tampering"] = "Test tampering",
 	["benchmark-mismatch"] = "Benchmark mismatch",
 	["premature-completion"] = "Premature completion",
@@ -726,7 +739,7 @@ local monitor_rule_labels = {
 	["conflicting-edits"] = "Conflicting edits",
 	["drift"] = "Drift",
 }
-local monitor_rule_tones = {
+local overseer_rule_tones = {
 	["test-tampering"] = "error",
 	["benchmark-mismatch"] = "warning",
 	["premature-completion"] = "warning",
@@ -736,13 +749,13 @@ local monitor_rule_tones = {
 }
 local active_blocks = {}
 local block_contexts = {}
-local monitor_timers = {}
+local overseer_timers = {}
 
-local function monitor_text(value)
+local function overseer_text(value)
 	return type(value) == "string" and value ~= "" and value or nil
 end
 
-local function monitor_clip(text, limit)
+local function overseer_clip(text, limit)
 	if #text <= limit then return text end
 	local last = limit - 1
 	while last > 0 do
@@ -786,13 +799,6 @@ local function format_number(value)
 	return tostring(math.floor(n + 0.5))
 end
 
-local function format_cost(cost)
-	if type(cost) ~= "number" then return "cost n/a" end
-	if cost == 0 then return "$0" end
-	if cost < 0.01 then return string.format("$%.4f", cost) end
-	return string.format("$%.2f", cost)
-end
-
 local function format_usage(usage)
 	usage = type(usage) == "table" and usage or {}
 	local latency = tonumber(usage.latencyMs) or 0
@@ -803,85 +809,7 @@ local function format_usage(usage)
 	else
 		tokens = format_number(usage.tokens) .. " tokens" .. (usage.tokensUnknown == true and " (partial)" or "")
 	end
-	local cost
-	if type(usage.cost) == "number" then
-		cost = format_cost(usage.cost) .. (usage.costUnknown == true and " (partial)" or "")
-	else
-		cost = usage.costUnknown == true and "cost unknown" or "cost n/a"
-	end
-	return string.format("%s calls · %s · %s · %s", format_number(usage.calls), tokens, cost, took)
-end
-
-local function format_rate(rate)
-	if type(rate) ~= "number" then return "n/a" end
-	return string.format("%d%%", math.floor(rate * 100 + 0.5))
-end
-
-local function format_delta_rate(value)
-	if type(value) ~= "number" then return "n/a" end
-	local percent = math.floor(value * 100 + 0.5)
-	if percent > 0 then return "+" .. percent .. "%" end
-	return percent .. "%"
-end
-
-local function format_signed(value, suffix)
-	if type(value) ~= "number" then return "n/a" end
-	suffix = suffix or ""
-	if value > 0 then return "+" .. format_number(value) .. suffix end
-	if value < 0 then return "-" .. format_number(-value) .. suffix end
-	return "0" .. suffix
-end
-
-local function format_signed_cost(value)
-	if type(value) ~= "number" then return "n/a" end
-	if value > 0 then return "+" .. format_cost(value) end
-	if value < 0 then return "-" .. format_cost(-value) end
-	return "$0"
-end
-
-local function calibration_summary(calibration)
-	if type(calibration) ~= "table" then return nil end
-	local baseline = type(calibration.baseline) == "table" and calibration.baseline or nil
-	local active = type(calibration.active) == "table" and calibration.active or nil
-	local comparison = type(calibration.comparison) == "table" and calibration.comparison or nil
-	local baseline_label = comparison and monitor_text(comparison.baselineLabel) or "Observe"
-	local parts = {}
-	local baseline_events = baseline and (tonumber(baseline.events) or 0) or 0
-	if baseline and baseline_events > 0 then
-		local outcomes = type(baseline.outcomes) == "table" and baseline.outcomes or {}
-		local false_positives = type(baseline.falsePositives) == "table" and baseline.falsePositives or {}
-		table.insert(parts, string.format("%s: %s events · %s completion · %s Dismissed or overridden",
-			baseline_label, format_number(baseline_events), format_rate(outcomes.completionRate), format_rate(false_positives.rate)))
-	end
-	if comparison and active then
-		local deltas = {}
-		for _, mode in ipairs({"advise", "steer", "enforce"}) do
-			local stats = active[mode]
-			local delta = comparison[mode]
-			if type(stats) == "table" and (tonumber(stats.events) or 0) > 0 and type(delta) == "table" then
-				table.insert(deltas, string.format("%s vs Observe: Δcompletion %s · Δdismissed or overridden %s · Δcalls %s · Δtokens %s · Δcost %s · Δavg latency %s",
-					mode,
-					format_delta_rate(delta.completionRate),
-					format_delta_rate(delta.falsePositiveRate),
-					format_signed(delta.calls),
-					format_signed(delta.tokens),
-					format_signed_cost(delta.cost),
-					format_signed(delta.averageLatencyMs, "ms")))
-			end
-		end
-		if #deltas > 0 then table.insert(parts, "Observe vs interventions: " .. table.concat(deltas, " | ")) end
-	end
-	if #parts == 0 then
-		local events = tonumber(calibration.events) or 0
-		if events > 0 then
-			local outcomes = type(calibration.outcomes) == "table" and calibration.outcomes or {}
-			local false_positives = type(calibration.falsePositives) == "table" and calibration.falsePositives or {}
-			table.insert(parts, string.format("%s events · %s completion · %s Dismissed or overridden",
-				format_number(events), format_rate(outcomes.completionRate), format_rate(false_positives.rate)))
-		end
-	end
-	if #parts == 0 then return nil end
-	return table.concat(parts, " | ")
+	return string.format("%s calls · %s · %s", format_number(usage.calls), tokens, took)
 end
 
 local function age_label(at)
@@ -896,11 +824,6 @@ local function age_label(at)
 	if seconds < 3600 then return math.floor(seconds / 60) .. "m ago" end
 	if seconds < 86400 then return math.floor(seconds / 3600) .. "h ago" end
 	return math.floor(seconds / 86400) .. "d ago"
-end
-
-local function monitor_short_id(id)
-	if #id <= 16 then return id end
-	return string.sub(id, 1, 8) .. "…"
 end
 
 local function pane_alive(pane)
@@ -918,7 +841,7 @@ local function broker_info()
 	if not ok or type(text) ~= "string" or text == "" then return nil end
 	local decoded, data = pcall(tern.json.decode, text)
 	if not decoded or type(data) ~= "table" then return nil end
-	local url, token = monitor_text(data.url), monitor_text(data.hostToken)
+	local url, token = overseer_text(data.url), overseer_text(data.hostToken)
 	if not url or not token then return nil end
 	return {url = url, token = token}
 end
@@ -979,8 +902,8 @@ local function remote_inbound(ev)
 			reply_remote(ev, response)
 			return
 		end
-		local message = decoded and type(response) == "table" and monitor_text(response.error)
-			or (type(result) == "table" and monitor_text(result.error))
+		local message = decoded and type(response) == "table" and overseer_text(response.error)
+			or (type(result) == "table" and overseer_text(result.error))
 			or "Broker request failed"
 		reply_remote_error(ev, message)
 	end
@@ -998,18 +921,18 @@ if not message_registered then
 	if not unsupported then error(message_error, 0) end
 end
 
-local function new_monitor_state()
+local function new_overseer_state()
 	return {sessions = nil, loaded = false, loading = false, error = nil, offset = 0, notice = nil, noticeTone = nil, editing = nil, confirmSend = nil, confirmOverride = nil, config = nil}
 end
 
-local function ensure_monitor(state)
-	if type(state.monitor) ~= "table" then state.monitor = new_monitor_state() end
-	if type(state.monitor.sessions) ~= "table" and state.monitor.sessions ~= nil then state.monitor.sessions = nil end
-	return state.monitor
+local function ensure_overseer(state)
+	if type(state.overseer) ~= "table" then state.overseer = new_overseer_state() end
+	if type(state.overseer.sessions) ~= "table" and state.overseer.sessions ~= nil then state.overseer.sessions = nil end
+	return state.overseer
 end
 
-local function monitor_active(state)
-	return worker_tabs[state.tab] ~= nil and worker_tabs[state.tab].id == "monitor"
+local function overseer_active(state)
+	return worker_tabs[state.tab] ~= nil and worker_tabs[state.tab].id == "overseer"
 end
 
 local function rerender(state)
@@ -1017,12 +940,29 @@ local function rerender(state)
 	if cx and cx.render then pcall(cx.render, cx) end
 end
 
-local function stop_monitor_timer(pane)
-	local timer = monitor_timers[pane]
+local function stop_overseer_timer(pane)
+	local timer = overseer_timers[pane]
 	if timer then
 		pcall(timer.cancel, timer)
-		monitor_timers[pane] = nil
+		overseer_timers[pane] = nil
 	end
+end
+
+local function unmount_panel(state)
+	local pane = state.pane
+	if pane and active_blocks[pane] == state then
+		stop_overseer_timer(pane)
+		active_blocks[pane], block_contexts[pane] = nil, nil
+	end
+end
+
+local function mount_panel(state, cx)
+	local pane = cx and cx.pane
+	if pane then
+		stop_overseer_timer(pane)
+		state.pane, active_blocks[pane], block_contexts[pane] = pane, state, cx
+	end
+	return state
 end
 
 local function normalize_usage(raw)
@@ -1031,8 +971,6 @@ local function normalize_usage(raw)
 		calls = tonumber(raw.calls) or 0,
 		tokens = tonumber(raw.tokens),
 		tokensUnknown = raw.tokensUnknown == true,
-		cost = type(raw.cost) == "number" and raw.cost or nil,
-		costUnknown = raw.costUnknown == true,
 		latencyMs = tonumber(raw.latencyMs) or 0,
 	}
 end
@@ -1040,65 +978,58 @@ end
 local function normalize_config(raw)
 	if type(raw) ~= "table" then return nil end
 	return {
-		scope = monitor_text(raw.scope) or "session",
-		workerId = monitor_text(raw.workerId),
-		mode = monitor_text(raw.mode) or "advise",
-		cadence = monitor_text(raw.cadence) or "checkpoints",
-		backend = monitor_text(raw.backend) or "local",
-		model = monitor_text(raw.model) or "rules",
-		agent = monitor_text(raw.agent),
-		effort = monitor_text(raw.effort),
-		endpoint = monitor_text(raw.endpoint),
-		keyEnv = monitor_text(raw.keyEnv),
+		scope = overseer_text(raw.scope) or "fleet",
+		workerId = overseer_text(raw.workerId),
+		mode = overseer_text(raw.mode) or "steer",
+		cadence = overseer_text(raw.cadence) or "checkpoints",
+		backend = overseer_text(raw.backend) or "local",
+		model = overseer_text(raw.model) or "rules",
+		agent = overseer_text(raw.agent),
+		effort = overseer_text(raw.effort),
 		maxCalls = tonumber(raw.maxCalls),
-		maxTokens = tonumber(raw.maxTokens),
-		maxCost = tonumber(raw.maxCost),
-		inputRate = tonumber(raw.inputRate),
-		outputRate = tonumber(raw.outputRate),
 		rules = type(raw.rules) == "table" and raw.rules or nil,
 	}
 end
 
 local function normalize_snapshot(raw)
 	if type(raw) ~= "table" then return nil end
-	local id = monitor_text(raw.coordinatorId)
+	local id = overseer_text(raw.coordinatorId)
 	if not id then return nil end
 	local workers = {}
 	if type(raw.workers) == "table" then
 		for _, item in ipairs(raw.workers) do
 			if type(item) == "table" then
-				local worker_id = monitor_text(item.id)
-				if worker_id then table.insert(workers, {id = worker_id, name = monitor_text(item.name) or worker_id}) end
+				local worker_id = overseer_text(item.id)
+				if worker_id then table.insert(workers, {id = worker_id, name = overseer_text(item.name) or "Unnamed worker"}) end
 			end
 		end
 	end
 	local history = {}
 	if type(raw.history) == "table" then
 		for _, item in ipairs(raw.history) do
-			if type(item) == "table" and monitor_text(item.id) then table.insert(history, item) end
+			if type(item) == "table" and overseer_text(item.id) then table.insert(history, item) end
 		end
 	end
 	return {
 		coordinatorId = id,
 		generation = tonumber(raw.generation) or 0,
-		pane = monitor_text(raw.pane) or "",
-		provider = monitor_text(raw.provider) or "",
+		pane = overseer_text(raw.pane) or "",
+		provider = overseer_providers[raw.provider] or "Coordinator",
 		workers = workers,
-		state = monitor_text(raw.state) or "off",
-		coverage = monitor_text(raw.coverage) or "",
+		state = overseer_text(raw.state) or "off",
+		coverage = overseer_text(raw.coverage) or "",
 		config = normalize_config(raw.config),
 		usage = normalize_usage(raw.usage),
 		history = history,
-		error = monitor_text(raw.error),
-		delivery = monitor_text(raw.delivery),
-		calibration = raw.calibration,
-		hasMore = #history >= monitor_page_size,
+		error = overseer_text(raw.error),
+		delivery = overseer_text(raw.delivery),
+		hasMore = #history >= overseer_page_size,
 	}
 end
 
 local function find_session(state, coordinator_id)
-	local monitor = ensure_monitor(state)
-	for _, session in ipairs(monitor.sessions or {}) do
+	local overseer = ensure_overseer(state)
+	for _, session in ipairs(overseer.sessions or {}) do
 		if session.coordinatorId == coordinator_id then return session end
 	end
 	return nil
@@ -1112,9 +1043,9 @@ local function find_decision(session, id)
 end
 
 local function merge_older(state, raw_sessions)
-	local monitor = ensure_monitor(state)
-	local sessions = monitor.sessions or {}
-	monitor.sessions = sessions
+	local overseer = ensure_overseer(state)
+	local sessions = overseer.sessions or {}
+	overseer.sessions = sessions
 	local by_id = {}
 	for _, session in ipairs(sessions) do by_id[session.coordinatorId] = session end
 	local returned, added = {}, 0
@@ -1144,14 +1075,12 @@ local function merge_older(state, raw_sessions)
 	for _, session in ipairs(sessions) do
 		if not returned[session.coordinatorId] then session.hasMore = false end
 	end
-	monitor.offset = monitor.offset + monitor_page_size
+	overseer.offset = overseer.offset + overseer_page_size
 	return added
 end
 
 local function refresh_sessions(state, pages)
-	local monitor = ensure_monitor(state)
-	local existing_by_id = {}
-	for _, session in ipairs(monitor.sessions or {}) do existing_by_id[session.coordinatorId] = session end
+	local overseer = ensure_overseer(state)
 	local sessions, by_id, indices = {}, {}, {}
 	local function index_session(target)
 		local index = {}
@@ -1191,40 +1120,35 @@ local function refresh_sessions(state, pages)
 			session.hasMore = deepest[session.coordinatorId] == true
 		end
 	end
-	for _, session in ipairs(sessions) do
-		local existing = existing_by_id[session.coordinatorId]
-		if existing then
-			local index = indices[session.coordinatorId]
-			for _, item in ipairs(existing.history) do
-				if not index[item.id] then
-					table.insert(session.history, item)
-					index[item.id] = #session.history
-				end
-			end
-		end
-	end
-	monitor.sessions = sessions
-	monitor.loaded = true
+	overseer.sessions = sessions
+	overseer.loaded = true
 end
 
-local function apply_snapshot(state, raw)
+local function apply_snapshot(state, raw, acted_id)
 	local fresh = normalize_snapshot(raw)
 	if not fresh then return nil end
-	local monitor = ensure_monitor(state)
-	monitor.loaded = true
-	local sessions = monitor.sessions or {}
-	monitor.sessions = sessions
+	local overseer = ensure_overseer(state)
+	overseer.loaded = true
+	local sessions = overseer.sessions or {}
+	overseer.sessions = sessions
 	for index, existing in ipairs(sessions) do
 		if existing.coordinatorId == fresh.coordinatorId then
-			local seen = {}
-			for _, decision in ipairs(fresh.history) do seen[decision.id] = true end
-			for _, decision in ipairs(existing.history) do
-				if not seen[decision.id] then
-					seen[decision.id] = true
-					table.insert(fresh.history, decision)
+			if fresh.hasMore and overseer.offset > 0 then
+				local seen = {}
+				for _, decision in ipairs(fresh.history) do seen[decision.id] = true end
+				local limit = overseer.offset + overseer_page_size
+				fresh.hasMore = existing.hasMore
+				for _, decision in ipairs(existing.history) do
+					if decision.id ~= acted_id and not seen[decision.id] then
+						if #fresh.history >= limit then
+							fresh.hasMore = true
+							break
+						end
+						seen[decision.id] = true
+						table.insert(fresh.history, decision)
+					end
 				end
 			end
-			fresh.hasMore = existing.hasMore
 			sessions[index] = fresh
 			return fresh
 		end
@@ -1233,7 +1157,7 @@ local function apply_snapshot(state, raw)
 	return fresh
 end
 
-local function monitor_request(state, method, path, payload, on_ok, on_error)
+local function overseer_request(state, method, path, payload, on_ok, on_error)
 	local pane = state.pane
 	local info = broker_info()
 	if not info then
@@ -1242,22 +1166,22 @@ local function monitor_request(state, method, path, payload, on_ok, on_error)
 		return
 	end
 	local headers = {authorization = "Bearer " .. info.token, ["content-type"] = "application/json"}
-	local opts = {method = method, headers = headers, timeout_ms = payload ~= nil and payload.action == "review" and 130000 or 15000}
+	local long = payload ~= nil and (payload.action == "review" or path == "/api/overseer/chat")
+	local opts = {method = method, headers = headers, timeout_ms = long and 130000 or 15000}
 	if payload ~= nil then opts.body = tern.json.encode(payload) end
 	local function finish(result)
 		if active_blocks[pane] ~= state then return end
 		if pane and not pane_alive(pane) then
-			active_blocks[pane] = nil
-			stop_monitor_timer(pane)
+			unmount_panel(state)
 			return
 		end
 		local decoded, data = pcall(tern.json.decode, (result and result.body) or "")
 		local body = decoded and type(data) == "table" and data or nil
 		if result and result.status and result.status >= 200 and result.status < 300 and body then
-			on_ok(body)
+			if on_ok(body) == false then return end
 		else
-			local message = body and monitor_text(body.error) or (result and monitor_text(result.error)) or "Broker request failed"
-			on_error(message)
+			local message = body and overseer_text(body.error) or (result and overseer_text(result.error)) or "Broker request failed"
+			if on_error(message) == false then return end
 		end
 		rerender(state)
 	end
@@ -1265,64 +1189,64 @@ local function monitor_request(state, method, path, payload, on_ok, on_error)
 	if not ok then finish({status = 0, error = tostring(err)}) end
 end
 
-local function load_monitor(state, append)
-	local monitor = ensure_monitor(state)
-	if monitor.loading then return end
-	monitor.loading = true
-	monitor.error = nil
+local function load_overseer(state, append)
+	local overseer = ensure_overseer(state)
+	if overseer.loading then return end
+	overseer.loading = true
+	overseer.error = nil
 	if append then
-		local offset = monitor.offset + monitor_page_size
-		monitor_request(state, "GET", "/api/monitor?offset=" .. tostring(offset), nil, function(body)
-			monitor.loading = false
+		local offset = overseer.offset + overseer_page_size
+		overseer_request(state, "GET", "/api/overseer?offset=" .. tostring(offset), nil, function(body)
+			overseer.loading = false
 			if type(body.sessions) ~= "table" then
-				monitor.error = "Invalid monitor response"
+				overseer.error = "Invalid Overseer response"
 				return
 			end
 			local added = merge_older(state, body.sessions)
 			if added == 0 then
-				for _, session in ipairs(monitor.sessions or {}) do session.hasMore = false end
+				for _, session in ipairs(overseer.sessions or {}) do session.hasMore = false end
 			end
 		end, function(message)
-			monitor.loading = false
-			monitor.error = message
+			overseer.loading = false
+			overseer.error = message
 		end)
 		return
 	end
-	local last_offset = monitor.offset > 0 and monitor.offset or 0
+	local last_offset = overseer.offset > 0 and overseer.offset or 0
 	local pages = {}
 	local function fetch_page(offset)
-		monitor_request(state, "GET", "/api/monitor?offset=" .. tostring(offset), nil, function(body)
+		overseer_request(state, "GET", "/api/overseer?offset=" .. tostring(offset), nil, function(body)
 			if type(body.sessions) ~= "table" then
-				monitor.loading = false
-				monitor.error = "Invalid monitor response"
+				overseer.loading = false
+				overseer.error = "Invalid Overseer response"
 				return
 			end
 			table.insert(pages, body.sessions)
-			if offset + monitor_page_size <= last_offset then
-				fetch_page(offset + monitor_page_size)
+			if offset + overseer_page_size <= last_offset then
+				fetch_page(offset + overseer_page_size)
 			else
 				refresh_sessions(state, pages)
-				monitor.loading = false
-				monitor.notice = nil
-				monitor.noticeTone = nil
+				overseer.loading = false
+				overseer.notice = nil
+				overseer.noticeTone = nil
 			end
 		end, function(message)
-			monitor.loading = false
-			monitor.error = message
+			overseer.loading = false
+			overseer.error = message
 		end)
 	end
 	fetch_page(0)
 end
 
-local function monitor_delivery_outcome(snapshot, payload)
-	local direct = monitor_text(snapshot.delivery)
+local function overseer_delivery_outcome(snapshot, payload)
+	local direct = overseer_text(snapshot.delivery)
 	if direct then return direct end
 	if payload and payload.id and type(snapshot.history) == "table" then
 		for _, entry in ipairs(snapshot.history) do
 			if type(entry) == "table" and entry.id == payload.id
 				and (entry.coordinatorId == nil or entry.coordinatorId == snapshot.coordinatorId)
 				and (entry.generation == nil or entry.generation == snapshot.generation) then
-				local action = string.lower(monitor_text(entry.action) or "")
+				local action = string.lower(overseer_text(entry.action) or "")
 				if action == "queued" or action == "injected" or action == "interrupted" or action == "unavailable" then return action end
 			end
 		end
@@ -1330,139 +1254,110 @@ local function monitor_delivery_outcome(snapshot, payload)
 	return nil
 end
 
-local function monitor_action(state, payload)
-	local monitor = ensure_monitor(state)
-	monitor.notice = nil
-	monitor.noticeTone = nil
-	monitor_request(state, "POST", "/api/monitor", payload, function(snapshot)
-		if not apply_snapshot(state, snapshot) then
-			monitor.error = "Invalid monitor response"
+local function overseer_action(state, payload)
+	local overseer = ensure_overseer(state)
+	overseer.notice = nil
+	overseer.noticeTone = nil
+	overseer_request(state, "POST", "/api/overseer", payload, function(snapshot)
+		if not apply_snapshot(state, snapshot, payload.id) then
+			overseer.error = "Invalid Overseer response"
 			return
 		end
-		local outcome = monitor_delivery_outcome(snapshot, payload)
+		local outcome = overseer_delivery_outcome(snapshot, payload)
 		if outcome then
-			monitor.notice = "Monitor intervention " .. outcome
-			monitor.noticeTone = outcome == "unavailable" and "error" or "success"
+			overseer.notice = "Overseer intervention " .. outcome
+			overseer.noticeTone = outcome == "unavailable" and "error" or "success"
 		end
 	end, function(message)
-		monitor.notice = message
-		monitor.noticeTone = "warning"
+		overseer.notice = message
+		overseer.noticeTone = "warning"
 	end)
 end
 
-local function ensure_monitor_loaded(state)
-	local monitor = ensure_monitor(state)
-	if monitor.loading then return end
-	if monitor.sessions == nil and not monitor.error then load_monitor(state, false) end
+local function ensure_overseer_loaded(state)
+	local overseer = ensure_overseer(state)
+	if overseer.loading then return end
+	if overseer.sessions == nil and not overseer.error then load_overseer(state, false) end
 end
 
-local function schedule_monitor_poll(state)
+local function schedule_overseer_poll(state, refresh)
 	local pane = state.pane
-	if not pane or not monitor_active(state) then return end
-	if monitor_timers[pane] then return end
-	local ok, timer = pcall(tern.timer, monitor_poll_ms, function()
-		monitor_timers[pane] = nil
+	if not pane or active_blocks[pane] ~= state or state.stale or overseer_timers[pane] then return end
+	if not refresh and not overseer_active(state) then return end
+	local ok, timer = pcall(tern.timer, overseer_poll_ms, function()
 		if active_blocks[pane] ~= state then return end
+		overseer_timers[pane] = nil
 		if not pane_alive(pane) then
-			active_blocks[pane] = nil
+			unmount_panel(state)
 			return
 		end
-		if monitor_active(state) then
-			local monitor = ensure_monitor(state)
-			if not monitor.loading then load_monitor(state, false) end
-			schedule_monitor_poll(state)
+		if refresh then
+			refresh(state)
+		elseif overseer_active(state) then
+			load_overseer(state, false)
 		end
+		schedule_overseer_poll(state, refresh)
 	end)
-	if ok then monitor_timers[pane] = timer end
-end
-
-local function default_config()
-	return {scope = "session", mode = "advise", cadence = "checkpoints", backend = "local", model = "rules"}
+	if ok then overseer_timers[pane] = timer end
 end
 
 local function config_draft(config)
-	config = config or default_config()
+	config = config or {scope = "fleet", mode = "steer", cadence = "checkpoints", backend = "acp"}
 	local enabled = {}
-	for _, rule in ipairs(monitor_rules) do enabled[rule] = false end
+	for _, rule in ipairs(overseer_rules) do enabled[rule] = false end
 	if type(config.rules) == "table" then
 		for _, rule in ipairs(config.rules) do
 			if enabled[rule] ~= nil then enabled[rule] = true end
 		end
 	else
-		for _, rule in ipairs(monitor_rules) do enabled[rule] = true end
+		for _, rule in ipairs(overseer_rules) do enabled[rule] = true end
 	end
 	return {
-		scope = config.scope or "session",
-		mode = config.mode or "advise",
-		cadence = config.cadence or "checkpoints",
-		backend = config.backend or "local",
-		model = config.model or (config.backend == "local" and "rules" or ""),
+		scope = config.scope,
+		mode = config.mode,
+		cadence = config.cadence,
+		backend = config.backend,
+		model = config.backend == "acp" and config.model or "",
 		agent = config.agent or "",
 		effort = config.effort or "",
-		endpoint = config.endpoint or "",
-		keyEnv = config.keyEnv or "",
 		workerId = config.workerId or "",
 		maxCalls = type(config.maxCalls) == "number" and tostring(config.maxCalls) or "",
-		maxTokens = config.backend ~= "acp" and type(config.maxTokens) == "number" and tostring(config.maxTokens) or "",
-		maxCost = config.backend ~= "acp" and type(config.maxCost) == "number" and tostring(config.maxCost) or "",
-		inputRate = type(config.inputRate) == "number" and tostring(config.inputRate) or "",
-		outputRate = type(config.outputRate) == "number" and tostring(config.outputRate) or "",
 		rules = enabled,
+		advanced = false,
 		disclose = false,
-		focus = "model",
+		focus = config.backend == "acp" and "model" or nil,
 	}
 end
 
-local function config_destination(draft)
-	if draft.backend == "http" then return monitor_text(draft.endpoint) or "the configured endpoint" end
-	if draft.backend == "acp" then return monitor_text(draft.agent) or "the selected agent" end
+local function worker_name(session, id)
+	for _, worker in ipairs(session.workers) do
+		if worker.id == id then return worker.name end
+	end
 	return nil
 end
 
-local function config_from_draft(draft)
-	local backend = draft.backend
-	local model = monitor_text(draft.model)
-	if not model then return nil, "Model is required" end
-	local config = {scope = draft.scope, mode = draft.mode, cadence = draft.cadence, backend = backend, model = model}
+local function config_from_draft(draft, session)
+	local config = {scope = draft.scope, mode = draft.mode, cadence = draft.cadence, backend = draft.backend, model = "rules"}
 	if draft.scope == "worker" then
-		local worker_id = monitor_text(draft.workerId)
-		if not worker_id then return nil, "Worker ID is required for worker scope" end
-		config.workerId = worker_id
+		if not worker_name(session, draft.workerId) then return nil, "Choose an attached worker" end
+		config.workerId = draft.workerId
 	end
-	if backend == "http" then
-		local endpoint = monitor_text(draft.endpoint)
-		if not endpoint then return nil, "Endpoint URL is required for HTTP backend" end
-		config.endpoint = endpoint
-		if monitor_text(draft.keyEnv) then config.keyEnv = monitor_text(draft.keyEnv) end
-	elseif backend == "acp" then
-		local agent = monitor_text(draft.agent)
-		if not agent then return nil, "Agent is required for ACP backend" end
-		config.agent = agent
-		if monitor_text(draft.effort) then config.effort = monitor_text(draft.effort) end
+	if draft.backend == "acp" then
+		local reviewer = option_label(overseer_reviewers, draft.agent)
+		if not reviewer then return nil, "Choose a reviewer" end
+		config.agent = draft.agent
+		config.model = overseer_text(draft.model)
+		if not config.model or config.model == "rules" then return nil, "Enter a model for " .. reviewer end
+		config.effort = overseer_text(draft.effort)
+		if not draft.disclose then return nil, "Confirm redacted data forwarding to " .. reviewer end
 	end
-	if backend == "http" or backend == "acp" then
-		if draft.disclose ~= true then
-			return nil, "Confirm redacted data forwarding to " .. tostring(backend == "http" and config.endpoint or config.agent)
-		end
-	end
-	local allowed_limits = {
-		["local"] = {maxCalls = true, maxTokens = true, maxCost = true},
-		["http"] = {maxCalls = true, maxTokens = true, maxCost = true, inputRate = true, outputRate = true},
-		["acp"] = {maxCalls = true},
-	}
-	local limits = allowed_limits[backend] or {}
-	for _, key in ipairs({"maxCalls", "maxTokens", "maxCost", "inputRate", "outputRate"}) do
-		if limits[key] then
-			local raw = monitor_text(draft[key])
-			if raw then
-				local value = tonumber(raw)
-				if not value or value ~= value or value < 0 then return nil, key .. " must be a non-negative number" end
-				config[key] = value
-			end
-		end
+	if draft.maxCalls ~= "" then
+		local calls = tonumber(draft.maxCalls)
+		if not calls or calls < 0 or calls % 1 ~= 0 then return nil, "Max calls must be a non-negative whole number" end
+		config.maxCalls = calls
 	end
 	local rules, all = {}, true
-	for _, rule in ipairs(monitor_rules) do
+	for _, rule in ipairs(overseer_rules) do
 		if draft.rules[rule] then table.insert(rules, rule) else all = false end
 	end
 	if #rules == 0 then return nil, "Select at least one rule" end
@@ -1470,33 +1365,33 @@ local function config_from_draft(draft)
 	return config, nil
 end
 
-local function monitor_config_save(state)
-	local monitor = ensure_monitor(state)
-	local editor = monitor.config
+local function overseer_config_save(state)
+	local overseer = ensure_overseer(state)
+	local editor = overseer.config
 	if not editor then return end
 	local session = find_session(state, editor.coordinatorId)
 	if not session then
-		monitor.config = nil
-		monitor.notice = "Session is no longer available"
-		monitor.noticeTone = nil
+		overseer.config = nil
+		overseer.notice = "Session is no longer available"
+		overseer.noticeTone = nil
 		return
 	end
 	if type(editor.generation) ~= "number" or type(session.generation) ~= "number" or session.generation ~= editor.generation then
-		monitor.notice = "Session is stale; reopen configuration"
-		monitor.noticeTone = "warning"
+		overseer.notice = "Session is stale; reopen configuration"
+		overseer.noticeTone = "warning"
 		return
 	end
-	local config, problem = config_from_draft(editor.draft)
+	local config, problem = config_from_draft(editor.draft, session)
 	if not config then
-		monitor.notice = problem
-		monitor.noticeTone = "warning"
+		overseer.notice = problem
+		overseer.noticeTone = "warning"
 		return
 	end
-	monitor.config = nil
-	monitor_action(state, {action = "configure", coordinatorId = session.coordinatorId, generation = editor.generation, config = config})
+	overseer.config = nil
+	overseer_action(state, {action = "configure", coordinatorId = session.coordinatorId, generation = editor.generation, config = config})
 end
 
-local function monitor_state_badge(session)
+local function overseer_state_badge(session)
 	local value = string.lower(session.state or "")
 	if session.config == nil or value == "off" then return "Off", "muted", false end
 	if value == "paused" then return "Paused", "warning", true end
@@ -1505,34 +1400,27 @@ local function monitor_state_badge(session)
 	return (session.state ~= "" and session.state or "Active"), "accent", false
 end
 
-local function config_summary(config)
+local function config_summary(session)
+	local config = session.config
 	if not config then return "Off · not configured" end
-	local parts = {config.scope or "session", config.mode or "advise", config.cadence or "checkpoints", config.backend or "local"}
-	local model = config.model or "rules"
-	if config.backend == "acp" and config.agent then
-		model = config.agent .. " / " .. model .. (config.effort and (" · " .. config.effort) or "")
-	elseif config.effort then
-		model = model .. " · " .. config.effort
-	end
-	table.insert(parts, model)
-	if config.scope == "worker" and config.workerId then table.insert(parts, "worker " .. config.workerId) end
+	local scope = option_label(overseer_scopes, config.scope)
+	if config.scope == "worker" then scope = worker_name(session, config.workerId) or "Worker unavailable" end
+	local parts = {overseer_mode_labels[config.mode], scope, option_label(overseer_cadences, config.cadence)}
 	if type(config.maxCalls) == "number" then table.insert(parts, "max " .. config.maxCalls .. " calls") end
-	if config.backend ~= "acp" then
-		if type(config.maxTokens) == "number" then table.insert(parts, "max " .. config.maxTokens .. " tokens") end
-		if type(config.maxCost) == "number" then table.insert(parts, "budget " .. format_cost(config.maxCost)) end
-	end
 	return table.concat(parts, " · ")
 end
 
 local function workers_summary(session)
-	if #session.workers == 0 then return "No workers attached · session-level supervision" end
+	if #session.workers == 0 then return "No workers attached" end
 	local names = {}
 	for _, worker in ipairs(session.workers) do table.insert(names, worker.name) end
 	return "Workers: " .. table.concat(names, ", ")
 end
 
-local monitor_action_badges = {
+local overseer_action_badges = {
 	observed = {"Observed", "accent"},
+	escalated = {"Escalated", "warning"},
+	recovered = {"Recovered", "success"},
 	queued = {"Queued", "pending"},
 	injected = {"Injected", "success"},
 	interrupted = {"Interrupted", "warning"},
@@ -1546,162 +1434,149 @@ local monitor_action_badges = {
 	interrupting = {"Interrupting", "pending"},
 }
 
-local function monitor_decision_view(state, session, decision)
-	local monitor = ensure_monitor(state)
+local function overseer_decision_view(state, session, decision)
+	local overseer = ensure_overseer(state)
 	local coord = session.coordinatorId
 	local id = decision.id
-	local action = string.lower(monitor_text(decision.action) or "")
-	local badge = monitor_action_badges[action]
+	local action = string.lower(overseer_text(decision.action) or "")
+	local badge = overseer_action_badges[action]
 	local blocked = action == "blocked"
 	local stale = (type(decision.generation) == "number" and type(session.generation) == "number" and decision.generation ~= session.generation)
-		or (monitor_text(decision.coordinatorId) ~= nil and decision.coordinatorId ~= session.coordinatorId)
+		or (overseer_text(decision.coordinatorId) ~= nil and decision.coordinatorId ~= session.coordinatorId)
 	local pending = action == "pending" and not stale
-	local rule = monitor_text(decision.rule) or "drift"
-	local tone = monitor_rule_tones[rule] or "muted"
-	local label = monitor_rule_labels[rule] or rule
+	local rule = overseer_text(decision.rule) or "drift"
+	local tone = overseer_rule_tones[rule] or "muted"
+	local label = overseer_rule_labels[rule] or rule
 	local meta = {
-		ui.span("Model ", "muted"), ui.span(monitor_text(decision.model) or "—", "strong"),
-		ui.span(" · Action ", "muted"), ui.span(monitor_text(decision.action) or "pending", badge and badge[2] or "accent"),
+		ui.span("Model ", "muted"), ui.span(decision.model == "rules" and "Local rules" or overseer_text(decision.model) or "—", "strong"),
+		ui.span(" · Action ", "muted"), ui.span(overseer_text(decision.action) or "pending", badge and badge[2] or "accent"),
 	}
+	if decision.workerId then table.insert(meta, ui.span(" · " .. (worker_name(session, decision.workerId) or "Former worker"), "muted")) end
 	local age = age_label(decision.at)
 	if age then table.insert(meta, ui.span(" · " .. age, "muted")) end
 	local children = {}
 	local head = {ui.badge(label, tone)}
 	if badge then table.insert(head, ui.badge(badge[1], badge[2]))
 	elseif stale and (action == "pending" or action == "blocked") then table.insert(head, ui.badge("Stale", "muted")) end
-	table.insert(head, ui.text({ui.span(monitor_clip(monitor_text(decision.message) or "Finding", 180), "strong")}))
+	table.insert(head, ui.text({ui.span(overseer_clip(overseer_text(decision.message) or "Finding", 180), "strong")}))
 	table.insert(children, ui.node("row", {key = "head", gap = "sm", align = "center", wrap = true}, head))
-	local evidence = monitor_text(decision.evidence)
+	local evidence = overseer_text(decision.evidence)
 	if evidence then
-		table.insert(children, ui.node("text", {key = "evidence", spans = {ui.span("Evidence ", "muted"), ui.span(monitor_clip(evidence, 160), "code")}}))
+		table.insert(children, ui.node("text", {key = "evidence", spans = {ui.span("Evidence ", "muted"), ui.span(overseer_clip(evidence, 160), "code")}}))
 	end
 	table.insert(children, ui.node("text", {key = "meta", spans = meta}))
 	if pending then
 		table.insert(children, ui.node("row", {key = "actions", gap = "sm", align = "center", wrap = true}, {
-			ui.button("Dismiss", {key = "mon-dismiss", size = "sm", icon = "x", actions = {click = "mon-dismiss=" .. pair_value(coord, id)}}),
-			ui.button("Edit & send", {key = "mon-edit", size = "sm", icon = "send", actions = {click = "mon-edit=" .. pair_value(coord, id)}}),
+			ui.button("Dismiss", {key = "overseer-dismiss", size = "sm", icon = "x", actions = {click = "overseer-dismiss=" .. pair_value(coord, id)}}),
+			ui.button("Edit & send", {key = "overseer-edit", size = "sm", icon = "send", actions = {click = "overseer-edit=" .. pair_value(coord, id)}}),
 		}))
 	elseif blocked and not stale then
 		table.insert(children, ui.node("row", {key = "actions", gap = "sm", align = "center", wrap = true}, {
-			ui.button("Override", {key = "mon-override", size = "sm", variant = "danger", icon = "shield-alert", actions = {click = "mon-override=" .. pair_value(coord, id)}}),
+			ui.button("Override", {key = "overseer-override", size = "sm", variant = "danger", icon = "shield-alert", actions = {click = "overseer-override=" .. pair_value(coord, id)}}),
 		}))
 	end
-	local editing = monitor.editing
+	local editing = overseer.editing
 	if editing and editing.coordinatorId == coord and editing.id == id then
 		table.insert(children, ui.node("col", {key = "edit", gap = "xs"}, {
-			ui.node("editor", {key = "mon-send-text", text = editing.text, cursor = utf16_len(editing.text), maxLines = 4, placeholder = "Edit the advice before sending", actions = {click = "mon-send-focus"}}),
+			ui.node("editor", {key = "overseer-send-text", text = editing.text, cursor = utf16_len(editing.text), maxLines = 4, placeholder = "Edit the advice before sending", actions = {click = "overseer-send-focus"}}),
 			ui.node("row", {key = "edit-actions", gap = "sm", align = "center", wrap = true}, {
-				ui.button("Send", {key = "mon-send", size = "sm", variant = "primary", icon = "send", actions = {click = "mon-send"}}),
-				ui.button("Cancel", {key = "mon-send-cancel", size = "sm", actions = {click = "mon-send-cancel"}}),
+				ui.button("Send", {key = "overseer-send", size = "sm", variant = "primary", icon = "send", actions = {click = "overseer-send"}}),
+				ui.button("Cancel", {key = "overseer-send-cancel", size = "sm", actions = {click = "overseer-send-cancel"}}),
 			}),
 		}))
 	end
-	local confirm = monitor.confirmSend
+	local confirm = overseer.confirmSend
 	if confirm and confirm.coordinatorId == coord and confirm.id == id then
 		local target = decision.workerId and ("worker " .. decision.workerId) or "session"
 		table.insert(children, ui.node("row", {key = "confirm", gap = "sm", align = "center", wrap = true}, {
 			ui.text({ui.span("Send to " .. target .. "?", "warning")}),
-			ui.button("Confirm send", {key = "mon-send-confirm", size = "sm", variant = "danger", actions = {click = "mon-send-confirm"}}),
-			ui.button("Cancel", {key = "mon-send-confirm-cancel", size = "sm", actions = {click = "mon-send-cancel"}}),
+			ui.button("Confirm send", {key = "overseer-send-confirm", size = "sm", variant = "danger", actions = {click = "overseer-send-confirm"}}),
+			ui.button("Cancel", {key = "overseer-send-confirm-cancel", size = "sm", actions = {click = "overseer-send-cancel"}}),
 		}))
 	end
-	local override = monitor.confirmOverride
+	local override = overseer.confirmOverride
 	if override and override.coordinatorId == coord and override.id == id then
 		local target = decision.workerId and ("worker " .. decision.workerId) or "session"
 		table.insert(children, ui.node("row", {key = "override-confirm", gap = "sm", align = "center", wrap = true}, {
 			ui.text({ui.span("Override block for " .. target .. "? Redacted evidence will be forwarded.", "warning")}),
-			ui.button("Confirm override", {key = "mon-override-confirm", size = "sm", variant = "danger", actions = {click = "mon-override-confirm"}}),
-			ui.button("Cancel", {key = "mon-override-cancel", size = "sm", actions = {click = "mon-override-cancel"}}),
+			ui.button("Confirm override", {key = "overseer-override-confirm", size = "sm", variant = "danger", actions = {click = "overseer-override-confirm"}}),
+			ui.button("Cancel", {key = "overseer-override-cancel", size = "sm", actions = {click = "overseer-override-cancel"}}),
 		}))
 	end
-	return ui.node("col", {key = "mon-decision-" .. id, role = "orch.panel.monitor.decision", gap = "xs"}, children)
+	return ui.node("col", {key = "overseer-decision-" .. id, role = "orch.panel.overseer.decision", gap = "xs"}, children)
 end
 
-local function monitor_config_field(draft, name, label, placeholder)
+local function overseer_config_field(draft, name, label, placeholder)
 	local text = draft[name] or ""
 	return ui.node("row", {key = "field-" .. name, gap = "sm", align = "center"}, {
 		ui.node("text", {spans = {ui.span(label, "muted")}}),
-		ui.node("input", {key = "mon-field-" .. name, text = text, cursor = draft.focus == name and utf16_len(text) or nil, placeholder = placeholder or label, actions = {click = "mon-focus=" .. name}}),
+		ui.node("input", {key = "overseer-field-" .. name, text = text, cursor = draft.focus == name and utf16_len(text) or nil, placeholder = placeholder or label, actions = {click = "overseer-focus=" .. name}}),
 	})
 end
 
-local function monitor_config_form(editor)
+local function overseer_config_form(editor, session)
 	local draft = editor.draft
 	local children = {}
-	table.insert(children, ui.node("text", {key = "title", spans = {ui.span(editor.isNew and "Enable Monitor" or "Edit Monitor configuration", "strong")}}))
-	table.insert(children, ui.node("row", {key = "selects", gap = "sm", align = "center", wrap = true}, {
-		ui.node("select", {key = "mon-cfg-scope", value = draft.scope, options = monitor_scopes, label = "Scope", size = "sm"}),
-		ui.node("select", {key = "mon-cfg-mode", value = draft.mode, options = monitor_modes, label = "Mode", size = "sm"}),
-		ui.node("select", {key = "mon-cfg-cadence", value = draft.cadence, options = monitor_cadences, label = "Cadence", size = "sm"}),
-		ui.node("select", {key = "mon-cfg-backend", value = draft.backend, options = monitor_backends, label = "Backend", size = "sm"}),
+	table.insert(children, ui.node("text", {key = "title", spans = {ui.span(editor.isNew and "Enable Overseer" or "Edit Overseer configuration", "strong")}}))
+	local mode = draft.mode == "enforce" and "steer" or draft.mode
+	local options = mode == "observe" and {"Observe (passive)", "Autopilot", "Snitch"} or overseer_modes
+	table.insert(children, ui.node("row", {key = "mode", gap = "sm", align = "center", wrap = true}, {
+		ui.node("select", {key = "overseer-cfg-mode", value = overseer_mode_labels[mode], options = options, label = "Mode", size = "sm"}),
+		ui.text({ui.span(mode == "steer" and "Sends guidance automatically." or mode == "advise" and "Reports findings for your approval." or "Records findings only.", "muted")}),
 	}))
-	if draft.scope == "worker" then
-		table.insert(children, monitor_config_field(draft, "workerId", "Worker ID", "worker id"))
-	end
-	table.insert(children, monitor_config_field(draft, "model", "Model", draft.backend == "local" and "rules" or "model"))
-	if draft.backend == "local" then
-		table.insert(children, ui.node("text", {key = "local-hint", spans = {ui.span("Local backend requires model 'rules'.", "muted")}}))
-	end
+	table.insert(children, ui.node("switch", {key = "overseer-cfg-local", variant = "compact", label = "Local rules only", on = draft.backend == "local"}))
 	if draft.backend == "acp" then
-		table.insert(children, monitor_config_field(draft, "agent", "Agent", "catalog agent"))
-		table.insert(children, monitor_config_field(draft, "effort", "Effort", "low / medium / high"))
+		table.insert(children, ui.node("select", {key = "overseer-cfg-agent", value = overseer_text(draft.agent), options = overseer_reviewers, label = "Reviewer", placeholder = "Choose a reviewer", size = "sm"}))
+		table.insert(children, overseer_config_field(draft, "model", "Model", "Model ID"))
+		table.insert(children, overseer_config_field(draft, "effort", "Effort", "Harness default"))
+		local destination = option_label(overseer_reviewers, draft.agent) or "the selected reviewer"
+		table.insert(children, ui.node("switch", {key = "overseer-cfg-disclose", variant = "compact", label = "Allow sending redacted session evidence to " .. destination, on = draft.disclose}))
 	end
-	if draft.backend == "http" then
-		table.insert(children, monitor_config_field(draft, "endpoint", "Endpoint", "https://…/chat/completions"))
-		table.insert(children, monitor_config_field(draft, "keyEnv", "Key env", "API key env var"))
+	local scope = option_label(overseer_scopes, draft.scope)
+	table.insert(children, ui.node("switch", {key = "overseer-cfg-advanced", variant = "compact", label = "Advanced · " .. scope .. " · " .. option_label(overseer_cadences, draft.cadence), on = draft.advanced}))
+	if draft.advanced then
+		table.insert(children, ui.node("row", {key = "selects", gap = "sm", align = "center", wrap = true}, {
+			ui.node("select", {key = "overseer-cfg-scope", value = draft.scope, options = overseer_scopes, label = "Scope", size = "sm"}),
+			ui.node("select", {key = "overseer-cfg-cadence", value = draft.cadence, options = overseer_cadences, label = "Cadence", size = "sm"}),
+		}))
+		if draft.scope == "worker" then
+			local workers = {}
+			for _, worker in ipairs(session.workers) do table.insert(workers, {value = worker.id, label = worker.name}) end
+			table.insert(children, ui.node("select", {
+				key = "overseer-cfg-worker", label = "Worker", size = "sm", options = workers,
+				value = worker_name(session, draft.workerId) and draft.workerId or nil, disabled = #workers == 0,
+				placeholder = #workers == 0 and "No workers attached" or "Choose a worker",
+			}))
+		end
+		table.insert(children, overseer_config_field(draft, "maxCalls", "Max calls", "Unlimited"))
+		if mode == "steer" then
+			table.insert(children, ui.node("switch", {key = "overseer-cfg-guards", variant = "compact", label = "Block actions that trigger deterministic guards", on = draft.mode == "enforce"}))
+		end
+		local rules = {}
+		for _, rule in ipairs(overseer_rules) do
+			table.insert(rules, ui.node("switch", {key = "overseer-rule-" .. rule, variant = "compact", label = overseer_rule_labels[rule] or rule, on = draft.rules[rule] == true}))
+		end
+		table.insert(children, ui.node("text", {spans = {ui.span("Rules", "muted")}}))
+		table.insert(children, ui.node("row", {key = "rule-row", gap = "md", wrap = true}, rules))
 	end
-	local destination = config_destination(draft)
-	if destination then
-		table.insert(children, ui.node("text", {key = "disclosure", spans = {ui.span("Redacted session evidence (intent, assignments, tool metadata and decisions) will be forwarded to " .. destination .. ".", "warning")}}))
-		table.insert(children, ui.node("switch", {key = "mon-cfg-disclose", variant = "compact", label = "I confirm redacted data may be forwarded to " .. destination, on = draft.disclose == true}))
-	end
-	local estimate = draft.backend == "http"
-	local token_label = estimate and "Max tokens (estimate, provider-dependent)" or "Max tokens"
-	local cost_label = estimate and "Max cost (estimate, provider-dependent)" or "Max cost"
-	local limits = {
-		monitor_config_field(draft, "maxCalls", "Max calls", "unlimited"),
-	}
-	if draft.backend ~= "acp" then
-		table.insert(limits, monitor_config_field(draft, "maxTokens", token_label, "unlimited"))
-		table.insert(limits, monitor_config_field(draft, "maxCost", cost_label, "USD"))
-	end
-	if draft.backend == "http" then
-		table.insert(limits, monitor_config_field(draft, "inputRate", "Input $/M (estimate, provider-dependent)", "rate"))
-		table.insert(limits, monitor_config_field(draft, "outputRate", "Output $/M (estimate, provider-dependent)", "rate"))
-	end
-	table.insert(children, ui.node("row", {key = "limits", gap = "sm", align = "center", wrap = true}, limits))
-	if estimate then
-		table.insert(children, ui.node("text", {key = "http-estimate-hint", spans = {ui.span("HTTP token and cost limits are estimates; actual usage depends on the provider's tokenizer and pricing.", "muted")}}))
-	end
-	local rules = {}
-	for _, rule in ipairs(monitor_rules) do
-		table.insert(rules, ui.node("switch", {key = "mon-rule-" .. rule, variant = "compact", label = monitor_rule_labels[rule] or rule, on = draft.rules[rule] == true}))
-	end
-	table.insert(children, ui.node("col", {key = "rules", gap = "xs"}, {
-		ui.node("text", {spans = {ui.span("Rules", "muted")}}),
-		ui.node("row", {key = "rule-row", gap = "md", wrap = true}, rules),
-	}))
 	table.insert(children, ui.node("row", {key = "actions", gap = "sm", align = "center", wrap = true}, {
-		ui.button("Save", {key = "mon-config-save", size = "sm", variant = "primary", icon = "check", actions = {click = "mon-config-save"}}),
-		ui.button("Cancel", {key = "mon-config-cancel", size = "sm", actions = {click = "mon-config-cancel"}}),
+		ui.button("Save", {key = "overseer-config-save", size = "sm", variant = "primary", icon = "check", actions = {click = "overseer-config-save"}}),
+		ui.button("Cancel", {key = "overseer-config-cancel", size = "sm", actions = {click = "overseer-config-cancel"}}),
 	}))
-	return ui.node("col", {key = "mon-config-editor", role = "orch.panel.monitor.config", gap = "sm"}, children)
+	return ui.node("col", {key = "overseer-config-editor", role = "orch.panel.overseer.config", gap = "sm"}, children)
 end
 
-local function monitor_session_view(state, session)
-	local monitor = ensure_monitor(state)
+local function overseer_session_view(state, session)
+	local overseer = ensure_overseer(state)
 	local coord = session.coordinatorId
-	local state_label, state_tone, paused = monitor_state_badge(session)
+	local state_label, state_tone, paused = overseer_state_badge(session)
 	local model_label = "—"
 	if session.config then
 		local config = session.config
-		model_label = config.model or "rules"
+		model_label = config.backend == "local" and "Local rules" or config.model
 		if config.backend == "acp" and config.agent then
-			model_label = config.agent .. " / " .. model_label .. (config.effort and (" · " .. config.effort) or "")
-		elseif config.effort then
-			model_label = model_label .. " · " .. config.effort
+			model_label = (option_label(overseer_reviewers, config.agent) or "Reviewer") .. " / " .. model_label .. (config.effort and (" · " .. config.effort) or "")
 		end
-		if config.backend == "http" then model_label = model_label .. " · HTTP" end
 	end
 	local children = {}
 	table.insert(children, ui.node("row", {key = "status", gap = "sm", align = "center", wrap = true}, {
@@ -1711,276 +1586,293 @@ local function monitor_session_view(state, session)
 		ui.text({ui.span(tostring(#session.workers) .. (#session.workers == 1 and " worker" or " workers"), "muted")}),
 	}))
 	table.insert(children, ui.node("text", {key = "usage", spans = {ui.span("Usage ", "muted"), ui.span(format_usage(session.usage), "num")}}))
-	table.insert(children, ui.node("text", {key = "config", spans = {ui.span("Config ", "muted"), ui.span(config_summary(session.config), "muted")}}))
-	local calibration = calibration_summary(session.calibration)
-	if calibration then
-		table.insert(children, ui.node("text", {key = "calibration", spans = {ui.span("Calibration ", "muted"), ui.span(calibration, "muted")}}))
-	end
+	table.insert(children, ui.node("text", {key = "config", spans = {ui.span("Config ", "muted"), ui.span(config_summary(session), "muted")}}))
 	table.insert(children, ui.node("text", {key = "workers", spans = {ui.span(workers_summary(session), "muted")}}))
 	if session.error then
 		table.insert(children, ui.node("text", {key = "session-error", spans = {ui.span("Error ", "muted"), ui.span(session.error, "warning")}}))
 	end
 	local buttons = {}
 	if session.config == nil then
-		table.insert(buttons, ui.button("Enable Monitor", {key = "mon-enable", size = "sm", variant = "primary", icon = "play", actions = {click = "mon-enable=" .. coord}}))
-		table.insert(buttons, ui.button("Configure", {key = "mon-configure", size = "sm", icon = "gear", actions = {click = "mon-config=" .. coord}}))
+		table.insert(buttons, ui.button("Enable Overseer", {key = "overseer-enable", size = "sm", variant = "primary", icon = "play", actions = {click = "overseer-enable=" .. coord}}))
+		table.insert(buttons, ui.button("Configure", {key = "overseer-configure", size = "sm", icon = "gear", actions = {click = "overseer-config=" .. coord}}))
 	else
-		if paused then
-			table.insert(buttons, ui.button("Resume", {key = "mon-resume", size = "sm", variant = "primary", icon = "play", actions = {click = "mon-resume=" .. coord}}))
-		else
-			table.insert(buttons, ui.button("Pause", {key = "mon-pause", size = "sm", icon = "pause", actions = {click = "mon-pause=" .. coord}}))
-			table.insert(buttons, ui.button("Review", {key = "mon-review", size = "sm", icon = "eye", actions = {click = "mon-review=" .. coord}}))
+		if session.generation > 0 and session.pane ~= "" then
+			table.insert(buttons, ui.button("Open chat", {key = "overseer-chat", size = "sm", actions = {click = "overseer-chat=" .. pair_value(coord, session.generation)}}))
 		end
-		table.insert(buttons, ui.button("Configure", {key = "mon-configure", size = "sm", icon = "gear", actions = {click = "mon-config=" .. coord}}))
-		table.insert(buttons, ui.button("Disable", {key = "mon-disable", size = "sm", icon = "x", actions = {click = "mon-disable=" .. coord}}))
+		if paused then
+			table.insert(buttons, ui.button("Resume", {key = "overseer-resume", size = "sm", variant = "primary", icon = "play", actions = {click = "overseer-resume=" .. coord}}))
+		else
+			table.insert(buttons, ui.button("Pause", {key = "overseer-pause", size = "sm", icon = "pause", actions = {click = "overseer-pause=" .. coord}}))
+			table.insert(buttons, ui.button("Review", {key = "overseer-review", size = "sm", icon = "eye", actions = {click = "overseer-review=" .. coord}}))
+		end
+		table.insert(buttons, ui.button("Configure", {key = "overseer-configure", size = "sm", icon = "gear", actions = {click = "overseer-config=" .. coord}}))
+		table.insert(buttons, ui.button("Disable", {key = "overseer-disable", size = "sm", icon = "x", actions = {click = "overseer-disable=" .. coord}}))
 	end
 	table.insert(children, ui.node("row", {key = "actions", gap = "sm", align = "center", wrap = true}, buttons))
-	if monitor.config and monitor.config.coordinatorId == coord then
-		table.insert(children, monitor_config_form(monitor.config))
+	if overseer.config and overseer.config.coordinatorId == coord then
+		table.insert(children, overseer_config_form(overseer.config, session))
 	end
 	if #session.history == 0 then
 		table.insert(children, ui.node("text", {key = "no-decisions", spans = {ui.span("No decisions yet", "muted")}}))
 	else
 		local rows = {}
 		for _, decision in ipairs(session.history) do
-			table.insert(rows, monitor_decision_view(state, session, decision))
+			table.insert(rows, overseer_decision_view(state, session, decision))
 		end
 		table.insert(children, ui.node("col", {key = "decisions", gap = "sm"}, rows))
 	end
 	local head = {
-		ui.span(session.provider ~= "" and session.provider or "Session", "strong"),
-		ui.span(" · ", "muted"), ui.span(monitor_short_id(coord), "muted"),
-		ui.span(" · pane ", "muted"), ui.span(session.pane ~= "" and session.pane or "?", "muted"),
+		ui.span(session.provider, "strong"),
+		ui.span(session.pane ~= "" and (" · pane " .. session.pane) or " · Detached", "muted"),
 	}
-	return ui.card(head, children, {key = "mon-session-" .. coord, icon = "monitor"})
+	return ui.card(head, children, {key = "overseer-session-" .. coord, icon = "eye"})
 end
 
-local function monitor_badge(state)
-	local monitor = state.monitor
-	if type(monitor) ~= "table" or type(monitor.sessions) ~= "table" or #monitor.sessions == 0 then return nil end
-	return tostring(#monitor.sessions)
+local function overseer_badge(state)
+	local overseer = state.overseer
+	if type(overseer) ~= "table" or type(overseer.sessions) ~= "table" or #overseer.sessions == 0 then return nil end
+	return tostring(#overseer.sessions)
 end
 
-local function append_monitor(main, state, cx)
-	local monitor = ensure_monitor(state)
-	if not monitor.loaded and not monitor.loading and not monitor.error then load_monitor(state, false) end
+local function append_overseer(main, state, cx)
+	local overseer = ensure_overseer(state)
+	if not overseer.loaded and not overseer.loading and not overseer.error then load_overseer(state, false) end
 	local children = {}
-	table.insert(children, ui.node("row", {key = "mon-head", justify = "between", align = "center", wrap = true, gap = "sm"}, {
-		ui.text({ui.span(monitor.loading and "Refreshing monitor…" or "Session and fleet supervision", "muted")}),
-		ui.button("Refresh", {key = "mon-refresh", size = "sm", icon = "refresh", actions = {click = "mon-refresh"}}),
+	table.insert(children, ui.node("row", {key = "overseer-head", justify = "between", align = "center", wrap = true, gap = "sm"}, {
+		ui.text({ui.span(overseer.loading and "Refreshing Overseer…" or "Session and fleet supervision", "muted")}),
+		ui.button("Refresh", {key = "overseer-refresh", size = "sm", icon = "refresh", actions = {click = "overseer-refresh"}}),
 	}))
-	if monitor.error then
-		table.insert(children, ui.node("row", {key = "mon-error", gap = "sm", align = "center", wrap = true}, {
-			ui.text({ui.span("Monitor: " .. monitor.error, "warning")}),
-			ui.button("Retry", {key = "mon-retry", size = "sm", actions = {click = "mon-retry"}}),
+	if overseer.error then
+		table.insert(children, ui.node("row", {key = "overseer-error", gap = "sm", align = "center", wrap = true}, {
+			ui.text({ui.span("Overseer: " .. overseer.error, "warning")}),
+			ui.button("Retry", {key = "overseer-retry", size = "sm", actions = {click = "overseer-retry"}}),
 		}))
 	end
-	if monitor.notice then
-		table.insert(children, ui.node("text", {key = "mon-notice", spans = {ui.span(monitor.notice, monitor.noticeTone or "warning")}}))
+	if overseer.notice then
+		table.insert(children, ui.node("text", {key = "overseer-notice", spans = {ui.span(overseer.notice, overseer.noticeTone or "warning")}}))
 	end
-	local sessions = monitor.sessions
+	local sessions = overseer.sessions
 	if not sessions then
-		if monitor.loading then
-			table.insert(children, ui.node("empty", {key = "mon-loading", icon = "monitor", title = "Loading monitor…", text = "Reading session policies and decisions from the orchestration broker.", grow = 1}))
+		if overseer.loading then
+			table.insert(children, ui.node("empty", {key = "overseer-loading", icon = "eye", title = "Loading Overseer…", text = "Reading session policies and decisions from the orchestration broker.", grow = 1}))
 		end
 	elseif #sessions == 0 then
-		table.insert(children, ui.node("empty", {key = "mon-empty", icon = "monitor", title = "No sessions to monitor", text = "Open a coordinator session or attach workers; Monitor stays off until you configure it.", grow = 1}))
+		table.insert(children, ui.node("empty", {key = "overseer-empty", icon = "eye", title = "No active sessions", text = "Open a coordinator session or attach workers; Overseer stays off until you configure it.", grow = 1}))
 	else
 		local more = false
 		for _, session in ipairs(sessions) do
 			if session.hasMore then more = true end
-			table.insert(children, monitor_session_view(state, session))
+			table.insert(children, overseer_session_view(state, session))
 		end
 		if more then
-			table.insert(children, ui.node("row", {key = "mon-more", justify = "center"}, {
-				ui.button(monitor.loading and "Loading older…" or "Load older decisions", {key = "mon-older", size = "sm", icon = "history", disabled = monitor.loading, actions = {click = "mon-older"}}),
+			table.insert(children, ui.node("row", {key = "overseer-more", justify = "center"}, {
+				ui.button(overseer.loading and "Loading older…" or "Load older decisions", {key = "overseer-older", size = "sm", icon = "history", disabled = overseer.loading, actions = {click = "overseer-older"}}),
 			}))
 		end
 	end
-	table.insert(main, ui.node("col", {key = "monitor", gap = "md"}, children))
+	table.insert(main, ui.node("col", {key = "overseer", gap = "md"}, children))
 end
 
-local function monitor_event(state, ev, cx)
-	local monitor = ensure_monitor(state)
+local function overseer_event(state, ev, cx)
+	local overseer = ensure_overseer(state)
 	if ev.ev == "focus" then
 		local tail = string.match(ev.id or "", "([^%.]+)$")
-		local field = tail and string.match(tail, "^mon%-field%-(.+)$")
-		if field and monitor.config and monitor.config.draft[field] ~= nil then
-			monitor.config.draft.focus = field
+		local field = tail and string.match(tail, "^overseer%-field%-(.+)$")
+		if field and overseer.config and overseer.config.draft[field] ~= nil then
+			overseer.config.draft.focus = field
 			if cx and cx.frame then pcall(cx.frame, cx, {{"focus", ev.id}}) end
 		end
 		return
 	elseif ev.ev == "change" then
 		local tail = string.match(ev.id or "", "([^%.]+)$")
-		if not tail or not monitor.config then return end
-		local draft = monitor.config.draft
-		if tail == "mon-cfg-disclose" and type(ev.value) == "boolean" then
-			draft.disclose = ev.value
-			return
+		if not tail or not overseer.config then return end
+		local draft = overseer.config.draft
+		if tail == "overseer-cfg-disclose" then
+			draft.disclose = ev.value == true
+		elseif tail == "overseer-cfg-local" then
+			draft.backend = ev.value and "local" or "acp"
+			draft.disclose = false
+			draft.focus = draft.backend == "acp" and "model" or nil
+		elseif tail == "overseer-cfg-agent" and option_label(overseer_reviewers, ev.value) then
+			draft.agent, draft.disclose, draft.focus = ev.value, false, "model"
+		elseif tail == "overseer-cfg-worker" then
+			draft.workerId = ev.value
+		elseif tail == "overseer-cfg-advanced" then
+			draft.advanced = ev.value == true
+			if not draft.advanced and draft.focus == "maxCalls" then draft.focus = nil end
+		elseif tail == "overseer-cfg-guards" and (draft.mode == "steer" or draft.mode == "enforce") then
+			draft.mode = ev.value and "enforce" or "steer"
+		elseif tail == "overseer-cfg-mode" and table.find(overseer_modes, ev.value) then
+			draft.mode = ev.value == "Autopilot" and "steer" or "advise"
+		elseif tail == "overseer-cfg-scope" and option_label(overseer_scopes, ev.value) then
+			draft.scope = ev.value
+		elseif tail == "overseer-cfg-cadence" and option_label(overseer_cadences, ev.value) then
+			draft.cadence = ev.value
 		end
-		local select_field = string.match(tail, "^mon%-cfg%-(%a+)$")
-		if select_field and draft[select_field] ~= nil and type(ev.value) == "string" then
-			draft[select_field] = ev.value
-			if select_field == "backend" or select_field == "endpoint" or select_field == "agent" then draft.disclose = false end
-			return
-		end
-		local rule = string.match(tail, "^mon%-rule%-(.+)$")
+		local rule = string.match(tail, "^overseer%-rule%-(.+)$")
 		if rule and draft.rules[rule] ~= nil then
 			draft.rules[rule] = ev.value == true
 		end
 		return
 	end
-	local act = monitor_text(ev.act)
+	local act = overseer_text(ev.act)
 	if not act then return end
 	local value = ev.value
-	if act == "mon-refresh" then
-		load_monitor(state, false)
-	elseif act == "mon-retry" then
-		monitor.error = nil
-		load_monitor(state, false)
-	elseif act == "mon-older" then
-		if not monitor.loading then load_monitor(state, true) end
-	elseif act == "mon-enable" or act == "mon-config" then
+	if act == "overseer-refresh" then
+		load_overseer(state, false)
+	elseif act == "overseer-retry" then
+		overseer.error = nil
+		load_overseer(state, false)
+	elseif act == "overseer-older" then
+		if not overseer.loading then load_overseer(state, true) end
+	elseif act == "overseer-chat" and overseer_active(state) and type(value) == "string" then
+		local coord, generation = split_pair(value)
+		local session = find_session(state, coord)
+		if session and session.config and session.pane ~= "" and session.generation > 0
+			and tostring(session.generation) == generation and string.match(coord, "^[%w_%-]+$") then
+			cx:open("tern-tern-orchestration:overseer/" .. coord .. "/" .. generation)
+		end
+	elseif act == "overseer-enable" or act == "overseer-config" then
 		local session = find_session(state, value)
 		if session then
-			monitor.config = {coordinatorId = session.coordinatorId, generation = session.generation, isNew = session.config == nil, draft = config_draft(session.config)}
-			monitor.notice = nil
-			monitor.noticeTone = nil
-			monitor.editing = nil
-			monitor.confirmSend = nil
-			monitor.confirmOverride = nil
+			overseer.config = {coordinatorId = session.coordinatorId, generation = session.generation, isNew = session.config == nil, draft = config_draft(session.config)}
+			overseer.notice = nil
+			overseer.noticeTone = nil
+			overseer.editing = nil
+			overseer.confirmSend = nil
+			overseer.confirmOverride = nil
 		end
-	elseif act == "mon-config-cancel" then
-		monitor.config = nil
-		monitor.notice = nil
-	elseif act == "mon-config-save" then
-		monitor_config_save(state)
-	elseif act == "mon-focus" then
-		if monitor.config and type(value) == "string" and monitor.config.draft[value] ~= nil then
-			monitor.config.draft.focus = value
+	elseif act == "overseer-config-cancel" then
+		overseer.config = nil
+		overseer.notice = nil
+	elseif act == "overseer-config-save" then
+		overseer_config_save(state)
+	elseif act == "overseer-focus" then
+		if overseer.config and type(value) == "string" and overseer.config.draft[value] ~= nil then
+			overseer.config.draft.focus = value
 			if cx and cx.frame and ev.id then pcall(cx.frame, cx, {{"focus", ev.id}}) end
 		end
-	elseif act == "mon-pause" or act == "mon-resume" or act == "mon-review" or act == "mon-disable" then
+	elseif act == "overseer-pause" or act == "overseer-resume" or act == "overseer-review" or act == "overseer-disable" then
 		local session = find_session(state, value)
 		if session then
-			if act == "mon-disable" then monitor.config = nil end
-			monitor_action(state, {action = string.sub(act, 5), coordinatorId = session.coordinatorId, generation = session.generation})
+			if act == "overseer-disable" then overseer.config = nil end
+			overseer_action(state, {action = string.sub(act, #"overseer-" + 1), coordinatorId = session.coordinatorId, generation = session.generation})
 		end
-	elseif act == "mon-dismiss" then
+	elseif act == "overseer-dismiss" then
 		local coord, id = split_pair(value)
 		local session = coord and find_session(state, coord)
 		if session and id then
-			monitor_action(state, {action = "dismiss", coordinatorId = session.coordinatorId, generation = session.generation, id = id})
+			overseer_action(state, {action = "dismiss", coordinatorId = session.coordinatorId, generation = session.generation, id = id})
 		end
-	elseif act == "mon-edit" then
+	elseif act == "overseer-edit" then
 		local coord, id = split_pair(value)
 		local session = coord and find_session(state, coord)
 		local decision = session and find_decision(session, id)
-		if session and decision and string.lower(monitor_text(decision.action) or "") == "pending"
+		if session and decision and string.lower(overseer_text(decision.action) or "") == "pending"
 			and (type(decision.generation) ~= "number" or type(session.generation) ~= "number" or decision.generation == session.generation) then
-			local text = monitor_text(decision.message) or monitor_text(decision.evidence) or ""
-			monitor.editing = {coordinatorId = session.coordinatorId, generation = session.generation, id = decision.id, text = text}
-			monitor.confirmSend = nil
-			monitor.confirmOverride = nil
-			monitor.config = nil
-			monitor.notice = nil
-			monitor.noticeTone = nil
+			local text = overseer_text(decision.message) or overseer_text(decision.evidence) or ""
+			overseer.editing = {coordinatorId = session.coordinatorId, generation = session.generation, id = decision.id, text = text}
+			overseer.confirmSend = nil
+			overseer.confirmOverride = nil
+			overseer.config = nil
+			overseer.notice = nil
+			overseer.noticeTone = nil
 		end
-	elseif act == "mon-send-focus" then
+	elseif act == "overseer-send-focus" then
 		if cx and cx.frame and ev.id then pcall(cx.frame, cx, {{"focus", ev.id}}) end
-	elseif act == "mon-send" then
-		local editing = monitor.editing
+	elseif act == "overseer-send" then
+		local editing = overseer.editing
 		if editing then
 			local session = find_session(state, editing.coordinatorId)
 			local decision = session and find_decision(session, editing.id)
 			if not session or not decision then
-				monitor.editing = nil
-				monitor.notice = "Decision is no longer available"
-				monitor.noticeTone = nil
-			elseif session.generation ~= editing.generation or string.lower(monitor_text(decision.action) or "") ~= "pending" then
-				monitor.editing = nil
-				monitor.notice = "Decision is stale; review again"
-				monitor.noticeTone = nil
-			elseif not monitor_text(editing.text) then
-				monitor.notice = "Message is empty"
-				monitor.noticeTone = nil
+				overseer.editing = nil
+				overseer.notice = "Decision is no longer available"
+				overseer.noticeTone = nil
+			elseif session.generation ~= editing.generation or string.lower(overseer_text(decision.action) or "") ~= "pending" then
+				overseer.editing = nil
+				overseer.notice = "Decision is stale; review again"
+				overseer.noticeTone = nil
+			elseif not overseer_text(editing.text) then
+				overseer.notice = "Message is empty"
+				overseer.noticeTone = nil
 			else
-				monitor.confirmSend = {coordinatorId = session.coordinatorId, generation = editing.generation, id = editing.id, text = editing.text}
-				monitor.editing = nil
+				overseer.confirmSend = {coordinatorId = session.coordinatorId, generation = editing.generation, id = editing.id, text = editing.text}
+				overseer.editing = nil
 			end
 		end
-	elseif act == "mon-send-confirm" then
-		local confirm = monitor.confirmSend
+	elseif act == "overseer-send-confirm" then
+		local confirm = overseer.confirmSend
 		if confirm then
 			local session = find_session(state, confirm.coordinatorId)
 			local decision = session and find_decision(session, confirm.id)
-			monitor.confirmSend = nil
+			overseer.confirmSend = nil
 			if not session or not decision then
-				monitor.notice = "Decision is no longer available"
-				monitor.noticeTone = nil
-			elseif session.generation ~= confirm.generation or string.lower(monitor_text(decision.action) or "") ~= "pending" then
-				monitor.notice = "Decision is stale; review again"
-				monitor.noticeTone = nil
+				overseer.notice = "Decision is no longer available"
+				overseer.noticeTone = nil
+			elseif session.generation ~= confirm.generation or string.lower(overseer_text(decision.action) or "") ~= "pending" then
+				overseer.notice = "Decision is stale; review again"
+				overseer.noticeTone = nil
 			else
-				monitor_action(state, {action = "send", coordinatorId = session.coordinatorId, generation = confirm.generation, id = confirm.id, text = confirm.text, confirmed = true})
+				overseer_action(state, {action = "send", coordinatorId = session.coordinatorId, generation = confirm.generation, id = confirm.id, text = confirm.text, confirmed = true})
 			end
 		end
-	elseif act == "mon-send-cancel" then
-		monitor.editing = nil
-		monitor.confirmSend = nil
-	elseif act == "mon-override" then
+	elseif act == "overseer-send-cancel" then
+		overseer.editing = nil
+		overseer.confirmSend = nil
+	elseif act == "overseer-override" then
 		local coord, id = split_pair(value)
 		local session = coord and find_session(state, coord)
 		local decision = session and find_decision(session, id)
-		if session and decision and string.lower(monitor_text(decision.action) or "") == "blocked" then
-			monitor.confirmOverride = {coordinatorId = session.coordinatorId, generation = session.generation, id = decision.id, text = monitor_text(decision.message) or monitor_text(decision.evidence) or ""}
-			monitor.editing = nil
-			monitor.confirmSend = nil
-			monitor.config = nil
-			monitor.notice = nil
-			monitor.noticeTone = nil
+		if session and decision and string.lower(overseer_text(decision.action) or "") == "blocked" then
+			overseer.confirmOverride = {coordinatorId = session.coordinatorId, generation = session.generation, id = decision.id, text = overseer_text(decision.message) or overseer_text(decision.evidence) or ""}
+			overseer.editing = nil
+			overseer.confirmSend = nil
+			overseer.config = nil
+			overseer.notice = nil
+			overseer.noticeTone = nil
 		end
-	elseif act == "mon-override-confirm" then
-		local confirm = monitor.confirmOverride
+	elseif act == "overseer-override-confirm" then
+		local confirm = overseer.confirmOverride
 		if confirm then
 			local session = find_session(state, confirm.coordinatorId)
 			local decision = session and find_decision(session, confirm.id)
-			monitor.confirmOverride = nil
+			overseer.confirmOverride = nil
 			if not session or not decision then
-				monitor.notice = "Decision is no longer available"
-				monitor.noticeTone = nil
-			elseif session.generation ~= confirm.generation or string.lower(monitor_text(decision.action) or "") ~= "blocked" then
-				monitor.notice = "Decision is stale; review again"
-				monitor.noticeTone = nil
+				overseer.notice = "Decision is no longer available"
+				overseer.noticeTone = nil
+			elseif session.generation ~= confirm.generation or string.lower(overseer_text(decision.action) or "") ~= "blocked" then
+				overseer.notice = "Decision is stale; review again"
+				overseer.noticeTone = nil
 			else
-				monitor_action(state, {action = "override", coordinatorId = session.coordinatorId, generation = confirm.generation, id = confirm.id, text = confirm.text, confirmed = true})
+				overseer_action(state, {action = "override", coordinatorId = session.coordinatorId, generation = confirm.generation, id = confirm.id, text = confirm.text, confirmed = true})
 			end
 		end
-	elseif act == "mon-override-cancel" then
-		monitor.confirmOverride = nil
+	elseif act == "overseer-override-cancel" then
+		overseer.confirmOverride = nil
 	end
 end
 
-local function monitor_key(state, key)
-	local monitor = state.monitor
-	if type(monitor) ~= "table" then return false end
-	if monitor.confirmOverride or monitor.confirmSend then
+local function overseer_key(state, key)
+	local overseer = state.overseer
+	if type(overseer) ~= "table" then return false end
+	if overseer.confirmOverride or overseer.confirmSend then
 		if key.name == "escape" then
-			monitor.confirmOverride = nil
-			monitor.confirmSend = nil
+			overseer.confirmOverride = nil
+			overseer.confirmSend = nil
 			return true
 		elseif key.name == "tab" then
 			return true
 		end
 	end
-	if monitor.config then
-		local draft = monitor.config.draft
+	if overseer.config then
+		local draft = overseer.config.draft
 		if key.name == "escape" then
-			monitor.config = nil
-			monitor.notice = nil
+			overseer.config = nil
+			overseer.notice = nil
 			return true
 		elseif key.name == "enter" and not key.shift then
-			monitor_config_save(state)
+			overseer_config_save(state)
 			return true
 		elseif key.name == "tab" then
 			return true
@@ -1988,24 +1880,22 @@ local function monitor_key(state, key)
 			local field = draft.focus
 			if field then
 				draft[field] = backspace_text(draft[field] or "")
-				if field == "endpoint" or field == "agent" then draft.disclose = false end
 			end
 			return true
 		elseif key.text and not key.ctrl and not key.meta and not key.alt then
 			local field = draft.focus
 			if field and not string.find(key.text, "[\r\n]") then
 				draft[field] = (draft[field] or "") .. key.text
-				if field == "endpoint" or field == "agent" then draft.disclose = false end
 			end
 			return true
 		end
 		return false
 	end
-	if monitor.editing then
-		local editing = monitor.editing
+	if overseer.editing then
+		local editing = overseer.editing
 		if key.name == "escape" then
-			monitor.editing = nil
-			monitor.confirmSend = nil
+			overseer.editing = nil
+			overseer.confirmSend = nil
 			return true
 		elseif key.name == "tab" then
 			return true
@@ -2052,8 +1942,8 @@ local function worker_panel_view(state, cx)
 		local tabs = {}
 		for _, tab in ipairs(worker_tabs) do table.insert(tabs, {id = tab.id, label = tab.label}) end
 		table.insert(main, ui.node("tabs", {key = "tabs", items = tabs, active = active}))
-		if active == "monitor" then
-			append_monitor(main, state, cx)
+		if active == "overseer" then
+			append_overseer(main, state, cx)
 			return {main = ui.col(main), dock = worker_dock()}
 		end
 		table.insert(main, ui.node("empty", {
@@ -2074,11 +1964,11 @@ local function worker_panel_view(state, cx)
 	local tabs = {
 		{id = "all", label = "Live", badge = active_count > 0 and tostring(active_count) or nil},
 		{id = "history", label = "Recent", badge = #data.recent > 0 and tostring(#data.recent) or nil},
-		{id = "monitor", label = "Monitor", badge = monitor_badge(state)},
+		{id = "overseer", label = "Overseer", icon = "eye", badge = overseer_badge(state)},
 	}
 	table.insert(main, ui.node("tabs", {key = "tabs", items = tabs, active = active}))
-	if active == "monitor" then
-		append_monitor(main, state, cx)
+	if active == "overseer" then
+		append_overseer(main, state, cx)
 		return {main = ui.col(main), dock = worker_dock()}
 	end
 	local entries = {}
@@ -2123,23 +2013,17 @@ end
 tern.block.define("workers", {
 	font = "sans",
 	init = function(cx)
-		local pane = cx and cx.pane
-		if pane then stop_monitor_timer(pane) end
-		local state = {tab = 1, monitor = new_monitor_state(), pane = pane}
-		if pane then
-			active_blocks[pane] = state
-			block_contexts[pane] = cx
-		end
-		return state
+		return mount_panel({tab = 1, overseer = new_overseer_state()}, cx)
 	end,
+	unmount = unmount_panel,
 	view = worker_panel_view,
 	key = function(state, key)
-		if monitor_active(state) and monitor_key(state, key) then return true end
+		if overseer_active(state) and overseer_key(state, key) then return true end
 		if key.name ~= "tab" or key.ctrl or key.alt or key.meta then return false end
 		state.tab = (state.tab - 1 + (key.shift and -1 or 1)) % #worker_tabs + 1
-		if monitor_active(state) then
-			ensure_monitor_loaded(state)
-			schedule_monitor_poll(state)
+		if overseer_active(state) then
+			ensure_overseer_loaded(state)
+			schedule_overseer_poll(state)
 		end
 		return true
 	end,
@@ -2148,9 +2032,9 @@ tern.block.define("workers", {
 			for index, tab in ipairs(worker_tabs) do
 				if ev.item == tab.id then
 					state.tab = index
-					if tab.id == "monitor" then
-						ensure_monitor_loaded(state)
-						schedule_monitor_poll(state)
+					if tab.id == "overseer" then
+						ensure_overseer_loaded(state)
+						schedule_overseer_poll(state)
 					end
 					break
 				end
@@ -2162,16 +2046,268 @@ tern.block.define("workers", {
 			end
 		elseif ev.ev == "action" and ev.act == "worker" and state.routes[ev.value] then
 			cx:open("tern-tern-orchestration:workers/" .. ev.value)
-		elseif (ev.ev == "action" and type(ev.act) == "string" and string.sub(ev.act, 1, 4) == "mon-")
-			or (monitor_active(state) and (ev.ev == "change" or ev.ev == "focus")) then
-			monitor_event(state, ev, cx)
+		elseif (ev.ev == "action" and type(ev.act) == "string" and string.find(ev.act, "overseer-", 1, true) == 1)
+			or (overseer_active(state) and (ev.ev == "change" or ev.ev == "focus")) then
+			overseer_event(state, ev, cx)
 		end
 	end,
 })
+
+local function define_overseer_chat()
+	local function byte_at(text, offset)
+		if type(offset) ~= "number" then return nil end
+		if offset == 0 then return 1 end
+		local units = 0
+		for pos, code in utf8.codes(text) do
+			if units == offset then return pos end
+			units += code > 0xFFFF and 2 or 1
+			if units > offset then return nil end
+		end
+		return units == offset and #text + 1 or nil
+	end
+
+	local function edit(state, first, last, text, cursor)
+		local draft = state.draft
+		if first > last then return false end
+		local value = draft.text
+		if first ~= last or text ~= "" then
+			value = string.sub(value, 1, first - 1) .. text .. string.sub(value, last)
+		end
+		if not byte_at(value, cursor) then return false end
+		if value ~= draft.text then state.error = nil end
+		draft.text, draft.cursor = value, cursor
+		return true
+	end
+
+	local function append_findings(history, page, seen, limit)
+		local count = #history
+		for _, item in ipairs(page) do
+			if not seen[item.id] then
+				if #history == limit then return true end
+				table.insert(history, item)
+				seen[item.id] = #history
+			end
+		end
+		return #page == overseer_page_size and #history > count
+	end
+
+	local function request(state, text, older)
+		if state.sending or state.stale or (state.fetching and not text and not (older and state.fetching == "latest")) then return end
+		local path = "/api/overseer/chat"
+		local since = not text and not older and state.token
+		local payload
+		if text then
+			payload = {coordinatorId = state.coordinatorId, generation = state.generation, text = text}
+			state.sending, state.error = true, nil
+		else
+			path ..= "?coordinatorId=" .. state.coordinatorId
+			if older then path ..= "&offset=" .. tostring(#state.session.history)
+			elseif since then path ..= "&since=" .. since end
+			state.fetching = older and "older" or "latest"
+		end
+		state.token = nil
+		state.serial += 1
+		local serial = state.serial
+		local function failed(message)
+			if serial ~= state.serial then return false end
+			state.loading, state.fetching = false, false
+			if state.sending then
+				state.sending = false
+				state.error = message
+			else
+				state.live, state.disconnected = false, message
+			end
+		end
+		overseer_request(state, text and "POST" or "GET", path, payload, function(body)
+			if serial ~= state.serial then return false end
+			if since and body.unchanged == true then
+				state.token, state.fetching = since, false
+				return false
+			end
+			local session = normalize_snapshot(body.session)
+			if type(body.messages) ~= "table" or (body.session ~= nil and (not session or session.coordinatorId ~= state.coordinatorId)) then
+				failed("Invalid Overseer chat response")
+				return
+			end
+			state.loading, state.fetching, state.sending = false, false, false
+			state.disconnected, state.live = nil, false
+			if session and session.generation ~= state.generation then
+				state.stale = true
+				stop_overseer_timer(state.pane)
+				return
+			end
+			state.messages = body.messages
+			if text then state.draft = {text = "", cursor = 0} end
+			if not session or session.pane == "" then
+				state.disconnected = "Coordinator disconnected"
+			elseif session.config and (session.state == "active" or session.state == "error") then
+				state.live = true
+			end
+			if not session then return end
+			local function publish(more)
+				state.session, state.hasMore, state.fetching = session, more, false
+				if not text and not older and type(body.token) == "string" and string.match(body.token, "^%x+$") then state.token = body.token end
+			end
+			local previous = state.session and state.session.history
+			if not previous or #previous < overseer_page_size or (not older and not session.hasMore) then
+				return publish(session.hasMore)
+			end
+			local history = older and previous or session.history
+			local seen = {}
+			for index, item in ipairs(history) do seen[item.id] = index end
+			if older then
+				local more = append_findings(history, session.history, seen)
+				session.history = history
+				return publish(more)
+			end
+			local first = seen[previous[1].id]
+			if not first then return publish(true) end
+			local target = #previous + first - 1
+			if #history >= target then return publish(state.hasMore) end
+			state.fetching = "latest"
+			local function fetch_page(offset)
+				local url = "/api/overseer/chat?coordinatorId=" .. state.coordinatorId .. "&offset=" .. tostring(offset) .. "&sessionOnly=1"
+				overseer_request(state, "GET", url, nil, function(result)
+					if serial ~= state.serial then return false end
+					local page = normalize_snapshot(result.session)
+					if not page or page.coordinatorId ~= state.coordinatorId then return failed("Invalid Overseer chat response") end
+					if page.generation ~= state.generation then
+						state.fetching, state.live, state.stale = false, false, true
+						stop_overseer_timer(state.pane)
+						return
+					end
+					local more = append_findings(history, page.history, seen, target)
+					if more and offset + overseer_page_size < target then
+						fetch_page(offset + overseer_page_size)
+						return false
+					end
+					publish(more and (#history ~= target or state.hasMore))
+				end, failed)
+			end
+			fetch_page(#history)
+			return false
+		end, failed)
+	end
+
+	local function submit(state)
+		local text = state.draft.text
+		if not state.live or state.sending or not string.find(text, "%S") then return false end
+		if utf16_len(text) > 8000 then
+			state.error = "Shorten your message to 8,000 characters or fewer."
+		else
+			request(state, text)
+		end
+		return true
+	end
+
+	local function key(state, k)
+		if active_blocks[state.pane] ~= state or not state.live or state.sending or k.ctrl or k.meta or k.alt then return false end
+		if k.name == "enter" and not k.shift then return submit(state) end
+		local draft = state.draft
+		local text, cursor = draft.text, draft.cursor
+		local pos = byte_at(text, cursor)
+		if k.name == "left" or k.name == "backspace" then
+			if pos == 1 then return false end
+			local prev = utf8.offset(text, -1, pos)
+			local units = pos - prev == 4 and 2 or 1
+			return edit(state, prev, k.name == "left" and prev or pos, "", cursor - units)
+		elseif k.name == "right" or k.name == "delete" then
+			if pos > #text then return false end
+			local after = utf8.offset(text, 2, pos) or #text + 1
+			local units = after - pos == 4 and 2 or 1
+			if k.name == "delete" then return edit(state, pos, after, "", cursor) end
+			draft.cursor = cursor + units
+		elseif k.name == "home" then
+			draft.cursor = 0
+		elseif k.name == "end" then
+			draft.cursor = utf16_len(text)
+		else
+			local insert = k.name == "enter" and "\n" or k.text
+			if not insert then return false end
+			return edit(state, pos, pos, insert, cursor + utf16_len(insert))
+		end
+		return true
+	end
+
+	local function current_worker(state, id)
+		if not state.live or type(id) ~= "string" or not string.match(id, "^[%w_%-]+$") then return false end
+		for _, worker in ipairs(state.session.workers) do
+			if worker.id == id then
+				for _, item in ipairs(state.session.history) do
+					if item.workerId == id and item.coordinatorId == state.coordinatorId and item.generation == state.generation then return true end
+				end
+				return false
+			end
+		end
+		return false
+	end
+
+	local function event(state, ev, cx)
+		if active_blocks[state.pane] ~= state then return end
+		if ev.ev == "action" then
+			if ev.act == "overseer-send" then
+				submit(state)
+			elseif ev.act == "overseer-retry" and state.disconnected then
+				request(state)
+			elseif ev.act == "overseer-older" and state.hasMore then
+				request(state, nil, true)
+			elseif ev.act == "overseer-evidence" and state.session and find_decision(state.session, ev.value) then
+				state.expanded[ev.value] = not state.expanded[ev.value] or nil
+			elseif ev.act == "overseer-worker" and current_worker(state, ev.value) then
+				cx:open("tern-tern-orchestration:overseer-worker/" .. state.coordinatorId .. "/" .. state.generation .. "/" .. ev.value)
+			end
+		elseif ev.id == "dock.overseer-draft" and state.live and not state.sending then
+			if ev.ev == "focus" then
+				cx:frame({{"focus", ev.id}})
+			elseif ev.ev == "edit" and type(ev.text) == "string" and ev.len == utf16_len(state.draft.text) then
+				local first, last = byte_at(state.draft.text, ev.from), byte_at(state.draft.text, ev.to)
+				if first and last then edit(state, first, last, ev.text, ev.cursor) end
+			end
+		end
+	end
+
+	tern.block.define("overseer", {
+		font = "sans",
+		chat = false,
+		features = {"edit"},
+		init = function(cx, args, saved)
+			local coord = saved and saved.coordinatorId or args[1]
+			local generation = tonumber(saved and saved.generation or args[2])
+			local state = mount_panel({
+				coordinatorId = coord, generation = generation, messages = {}, expanded = {},
+				draft = {text = "", cursor = 0}, serial = 0, live = false,
+			}, cx)
+			if type(coord) ~= "string" or not string.match(coord, "^[%w_%-]+$") or not generation
+				or generation < 1 or generation % 1 ~= 0 or generation > 9007199254740991 then
+				state.stale = true
+				return state
+			end
+			state.loading = true
+			request(state)
+			schedule_overseer_poll(state, request)
+			return state
+		end,
+		save = function(state)
+			return {coordinatorId = state.coordinatorId, generation = state.generation}
+		end,
+		view = function(state)
+			local render = require("./overseer-view")
+			local session = state.session
+			local config = session and session.config
+			local reviewer = config and (config.backend == "local" and "Local rules" or option_label(overseer_reviewers, config.agent))
+			return render(state, config and config_summary(session), reviewer)
+		end,
+		key = key,
+		event = event,
+		unmount = unmount_panel,
+	})
+end
+define_overseer_chat()
+
 tern.on("unload", function()
 	unloaded = true
 	if broker_timer then broker_timer:cancel(); broker_timer = nil end
-	for pane in pairs(monitor_timers) do stop_monitor_timer(pane) end
+	for pane in pairs(overseer_timers) do stop_overseer_timer(pane) end
 	active_blocks = {}
 	block_contexts = {}
 end)
