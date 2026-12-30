@@ -236,7 +236,7 @@ test('only standalone shortcodes in prose expand across Markdown and HTML bounda
  for(const name of ['win','vec','30','bb'])writeFileSync(join(dir,name+'.png'),bytes)
  const pack=loadEmojiPack(dir)
  const protectedText=[
-  'std::vec std::vec: ::win: :win:: a:b:c a:bb:c 12:30:00 12:30: :30:00 中文:win: :win:β \\:win: :unknown:',
+  'std::vec std::vec: ::win: :win::identifier a:b:c a:bb:c 12:30:00 12:30: :30:00 中文:win: :win:β \\:win: :unknown:',
   'http:// https://site/path/:win:/img?q=:win: http://site/#:win: <https://site/:win:>',
   '[a](folder/(nested)/:win: "title :win:") ![alt](img/:win:)',
   '<span title="> :win:" data-code=\':win:\'></span> <!-- :win: -->',
@@ -250,6 +250,16 @@ test('only standalone shortcodes in prose expand across Markdown and HTML bounda
  expect(tag).toStartWith('<img ')
  expect(expandEmojiMarkdown(':win:\n'+protectedText+'\n**:win:**',pack)).toBe(tag+'\n'+protectedText+'\n**'+tag+'**')
  expect(expandEmojiMarkdown('~~~\n:win:',pack)).toBe('~~~\n:win:')
+})
+
+test('a sentence colon after a shortcode stays outside the image before whitespace or end of text',()=>{
+ const dir=tempDir()
+ writeFileSync(join(dir,'win.png'),bytes)
+ const pack=loadEmojiPack(dir),image=tag('win','png')
+ expect(expandEmojiMarkdown('updated auto permissions :win::\n:win:: next :win:, :win::',pack))
+  .toBe(`updated auto permissions ${image}:\n${image}: next ${image}, ${image}:`)
+ const literal='::namespace ::win:: :win::: :win::win: :unknown:: \\:win:: https://site/:win:: `:win:: `'
+ expect(expandEmojiMarkdown(literal,pack)).toBe(literal)
 })
 
 test('inline code stops at paragraph breaks and quoted link titles keep closing parentheses',()=>{

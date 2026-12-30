@@ -167,7 +167,7 @@ const markdownParts=[
  /\]\(/,
  /<!--[\s\S]*?-->|<\/?[a-zA-Z!?](?:[^<>"']|"[^"]*"|'[^']*')*>/,
  /\b[a-zA-Z][\w+.-]{0,31}:\/\/[^\s<>`]+/,
- /(?<![\p{L}\p{N}\p{M}_:\\]):([a-z0-9][a-z0-9_-]{1,31}):(?![\p{L}\p{N}\p{M}_:])/u,
+ /(?<![\p{L}\p{N}\p{M}_:\\]):([a-z0-9][a-z0-9_-]{1,31}):(?![\p{L}\p{N}\p{M}_]|:\S)/u,
 ].map(part=>part.source).join('|')
 
 export function expandEmojiMarkdown(text:string,pack?:EmojiPack){
