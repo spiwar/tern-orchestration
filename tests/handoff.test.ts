@@ -377,6 +377,38 @@ test('native omp incomplete window capture falls back to the tray transcript',as
  expect(launch.handoff.mode).toBe('auto')
 })
 
+test('Vibe handoffs use native approval modes and refuse read-only without a catalog',async()=>{
+ const b=await setup(undefined,['vibe','vibe-acp'])
+ const source=b.attachCoordinator({pane:'source',windowKey:'win',provider:'codex',connection:'from',sessionId:'s',cwd:dir})
+ const input:HandoffInput={agent:'vibe',pane:source.pane,window_key:source.windowKey,cwd:dir,transcript:[{role:'user',text:'Continue'}]}
+ await expect(b.handoffSession({...input,mode:'read-only'},source)).rejects.toThrow(/read-only.*vibe/)
+ const launchNext=await subscribe(b,'/window/stream?windowKey=win')
+ for(const [mode,nativeMode] of [['auto','smart-approve'],['full-access','auto-approve'],['ask','ask'],['accept-edits','accept-edits']] as const){
+  const agent=mode==='auto'?'vibe-acp':'vibe'
+  const {launch,receipt}=await launchHandoff(b,{input:{...input,agent,mode},source,launchNext,target:{pane:`target-${mode}`,provider:agent}})
+  expect(launch.handoff).toMatchObject({mode,nativeMode})
+  expect(b.store.handoff(receipt.handoff_id)?.targetMode).toBe(mode)
+ }
+ b.catalog({agentId:'vibe',models:[],efforts:[],modes:['read-only','auto-approve'],capabilities:{},updatedAt:1})
+ await expect(b.handoffSession({...input,mode:'read-only'},source)).rejects.toThrow(/read-only.*vibe/)
+ await expect(b.handoffSession({...input,mode:'auto'},source)).rejects.toThrow(/auto.*vibe/)
+})
+
+test('custom handoffs preserve advertised IDs without widening Auto',async()=>{
+ const b=await setup()
+ const agent='handoff-test',nativeMode='https://agentclientprotocol.com/protocol/v1/session-modes#Smart_Approve'
+ const source=b.attachCoordinator({pane:'source',windowKey:'win',provider:'codex',connection:'from',sessionId:'s',cwd:dir})
+ const input:HandoffInput={agent,pane:source.pane,window_key:source.windowKey,cwd:dir,mode:'auto',transcript:[{role:'user',text:'Continue'}]}
+ const catalog={agentId:agent,models:[],efforts:[],modes:['auto-approve'],capabilities:{},updatedAt:1}
+ b.catalog(catalog)
+ await expect(b.handoffSession(input,source)).rejects.toThrow(/auto.*handoff-test/)
+ b.catalog({...catalog,modes:['auto-approve',nativeMode],updatedAt:2})
+ const launchNext=await subscribe(b,'/window/stream?windowKey=win')
+ const {launch,receipt}=await launchHandoff(b,{input,source,launchNext,target:{pane:'custom',provider:agent}})
+ expect(launch.handoff).toMatchObject({mode:'auto',nativeMode})
+ expect(b.store.handoff(receipt.handoff_id)?.targetMode).toBe('auto')
+})
+
 test('explicit handoff restrictions win over ordinary labels without overriding captured restrictions',async()=>{
  const original=process.env.TERN_OMP_BIN
  process.env.TERN_OMP_BIN=process.execPath

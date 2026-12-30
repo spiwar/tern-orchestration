@@ -2034,6 +2034,8 @@ expect({agent = "zcode", mode = "accept-edits"}, 'tern acp zcode --mode edit')
 expect({agent = "zcode", mode = "ask"}, 'tern acp zcode --mode build')
 expect({agent = "zcode", mode = "read-only"}, 'tern acp zcode --mode plan')
 expect({agent = "other", mode = "accept-edits"}, 'tern acp other --mode accept-edits')
+expect({agent = "vibe", mode = "auto", nativeMode = "smart-approve"}, 'tern acp vibe --mode smart-approve')
+expect({agent = "other", mode = "auto", nativeMode = "https://agentclientprotocol.com/protocol/session-modes#Smart_Approve"}, 'tern acp other --mode "https://agentclientprotocol.com/protocol/session-modes#Smart_Approve"')
 `))
 
 test('remote host list returns filtered fields and requires the active binding',()=>run(`

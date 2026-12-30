@@ -671,7 +671,7 @@ local function handoff_command(h, cx)
 		if text_value(h.mode) then
 			table.insert(parts, "--mode")
 			local modes = handoff_modes[string.lower(h.agent)]
-			local mode = modes and (modes[h.mode] or modes.ask) or h.mode
+			local mode = modes and (modes[h.mode] or modes.ask) or text_value(h.nativeMode) or h.mode
 			if string.lower(h.agent) == "claude" and h.mode == "accept-edits"
 				and string.lower(text_value(h.sourceAgent) or "") == "omp" then
 				mode = "acceptEdits"

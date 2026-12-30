@@ -24,7 +24,7 @@ import {normalizePermissionMode,now,rid} from './types'
 import {fileURLToPath} from 'node:url'
 import {AcpWorkerRuntime,commandInput,isAllowOption,permissionOptions,permissionResult,type RuntimeHooks,type RuntimeStartOptions,type SteerResult} from './acp-runtime'
 import {discoverAgents,effortsForAgent,handoffAgents,type AgentSpec} from './agent-registry'
-import {handoffLaunchMode,isTextOnlyMode,providerProfile} from './provider-profiles'
+import {handoffLaunchMode,isGenericProvider,isTextOnlyMode,matchingModeIds,providerProfile} from './provider-profiles'
 import {CatalogProbeError,matchCatalogModel,ModelUnavailableError,probeAgentCatalog,unavailableModel} from './agent-catalog'
 import {buildHandoffPacket,captureGitSnapshot} from './handoff'
 import {Coordinators} from './coordinators'
@@ -3067,7 +3067,8 @@ export class Broker implements RuntimeHooks{
   const transferWorkers=input.transfer_workers!==false
   const workers=source?this.store.workersForCoordinator(source.id):sourcePane?this.store.legacyWorkers(sourcePane):[]
   const selected=transferWorkers?workers.map(worker=>worker.id):[]
-  const suppliedModeOnly=!!input.transcript?.length&&(source?.provider??input.source_agent)==='omp'&&providerProfile(target.id).id!=='omp'
+  const profile=providerProfile(target.id)
+  const suppliedModeOnly=!!input.transcript?.length&&(source?.provider??input.source_agent)==='omp'&&profile.id!=='omp'
   const captured=input.transcript?.length
    ?{turns:input.transcript,cwd:workspaceDirectory(input.cwd),sourceAgent:input.source_agent,modeLabel:suppliedModeOnly?(await this.capturePaneContext(sourcePane,sourceWindowKey,source,signal,input.source_agent,true)).modeLabel:undefined}
    :await this.capturePaneContext(sourcePane,sourceWindowKey,source,signal,input.source_agent)
@@ -3088,9 +3089,19 @@ export class Broker implements RuntimeHooks{
    const explicitLaunch=handoffLaunchMode(policySource,target.id,explicitMode)
    if(explicitLaunch!==undefined&&(mode===undefined||launchModeRank[explicitLaunch]<launchModeRank[mode]))mode=explicitLaunch
   }
+  const mapMode=profile.id==='vibe'||isGenericProvider(target.id)
+  const catalog=input.model||mapMode?this.store.agentCatalog(target.id)[0]:undefined
+  let nativeMode:string|undefined
+  if(mapMode&&mode!==undefined){
+   const vibe=profile.id==='vibe'
+   if(catalog)nativeMode=matchingModeIds(target.id,mode,catalog.modes)[0]
+   else if(vibe)nativeMode=profile.modeCandidates[mode][0]
+   if((vibe&&mode==='read-only')||(!nativeMode&&(vibe||catalog?.modes.length)))
+    throw new RequestError(`Mode "${mode}" is not available for agent "${target.id}".`,400)
+  }
   let model=input.model,matched:CatalogModel|undefined
   if(model){
-   const models=this.store.agentCatalog(target.id)[0]?.models??[]
+   const models=catalog?.models??[]
    const match=matchCatalogModel(model,models)
    if(!match&&models.filter(candidate=>matchCatalogModel(model!,[candidate])).length>1)
     throw new RequestError(`Ambiguous model "${model}" for ${target.id}. Use the full model ID.`,400)
@@ -3136,7 +3147,7 @@ export class Broker implements RuntimeHooks{
    signal?.addEventListener('abort',cancel,{once:true})
    launch({
     type:'launch_handoff',requestId:handoffId,
-    handoff:{id:handoffId,sourcePane,sourceAgent:policySource,cwd,agent:target.id,model,effort:input.effort,...(mode!==undefined?{mode}:{}),placement,prompt:packet.prompt},
+    handoff:{id:handoffId,sourcePane,sourceAgent:policySource,cwd,agent:target.id,model,effort:input.effort,...(mode!==undefined?{mode}:{}),...(nativeMode?{nativeMode}:{}),placement,prompt:packet.prompt},
    })
    const launched=await promise.finally(()=>signal?.removeEventListener('abort',cancel))
    this.checkHandoffSource(sourcePane,source,signal)
