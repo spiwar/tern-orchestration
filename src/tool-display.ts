@@ -431,7 +431,7 @@ function normalizeShellSetup(props:Props,execute:boolean,intent:ShellIntentFn){
  if(props.targetKind!==undefined&&props.targetKind!=='command'&&props.targetKind!=='text')return
  const command=typeof props.command==='string'?props.command:undefined
  const script=typeof props.target==='string'?props.target:command&&unwrapShellCommand(command)
- if(!script||!setupTarget(script))return
+ if(!script||!setupTarget(script)&&!(/^(?:if|while|switch)\s*\(/i.test(script.trimStart())&&props.title===props.intent))return
  const inferred=intent(command??script)
  props.target=inferred&&props.title!==inferred?inferred:undefined
 }

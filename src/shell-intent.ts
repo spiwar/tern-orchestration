@@ -1,6 +1,6 @@
 type Token={value:string;quoted?:boolean;dynamic?:boolean;unresolved?:boolean}
 type ShellWrapper={script:string;powershell:boolean}
-type Analysis={actions:string[];unknown:boolean;dynamic:boolean;control:boolean;meaningful:number;segments:number;hint?:string}
+type Analysis={actions:string[];unknown:boolean;dynamic:boolean;control:boolean;meaningful:number;segments:number;hint?:string;excerpt?:string}
 
 const dict=(text:string)=>{const out:Record<string,true>=Object.create(null);for(const word of text.split(/\s+/))if(word)out[word]=true;return out}
 const codexQuote=`'"'"'`,codexEscaped=`'\\''`
@@ -474,10 +474,24 @@ function extractAssignments(tokens:Token[]){
  return {consumed,unsafe}
 }
 
+function commandExcerpt(first:Token,base:string,segment:string){
+ if(controlWords[base]){
+  const condition=/^(if|while|switch)\s*\(\s*(\$[\w:]+)\s*\)/i.exec(segment)
+  if(condition)return `PowerShell · ${condition[1]} (${condition[2]}) { … }`
+  if(/^[a-z]+$/i.test(first.value))return first.value+' …'
+  return
+ }
+ if(first.dynamic)return
+ if(/^\$\w+$/.test(first.value))return `Run ${first.value} + …`
+ const name=fileName(first)
+ if(name&&/^[\p{L}\p{N}_][\p{L}\p{N}_. -]*$/u.test(name))return name+' + …'
+}
+
 function analyzeScript(script:string):Analysis{
  const segments=splitScript(script)
  const result:Analysis={actions:[],unknown:false,dynamic:false,control:false,meaningful:0,segments:segments.length}
  let preferredHint:string|undefined,hint:string|undefined
+ let hintedAction:number|undefined
  for(const segment of segments){
   let {tokens,writes}=tokenize(segment)
   const {consumed,unsafe}=extractAssignments(tokens)
@@ -489,11 +503,20 @@ function analyzeScript(script:string):Analysis{
   const first=tokens[0]
   const command=first&&commandDetails(first,tokens.slice(1))
   preferredHint??=command?.preferred
-  hint??=command?.hint
+  if(!hint&&command?.hint){
+   hint=command.hint
+   if(!unsafe&&!first.dynamic&&!first.unresolved&&(command.action==='Read'||command.action==='Search'))hintedAction=result.actions.length
+  }
   for(let i=1;i<tokens.length&&!preferredHint;i++){
-   if(tokens[i-1].value!=='{'&&tokens[i-1].value!=='&')continue
+   if(tokens[i-1].quoted||tokens[i-1].value!=='{'&&tokens[i-1].value!=='&')continue
    const nested=commandDetails(tokens[i],tokens.slice(i+1))
-   preferredHint=nested.preferred
+   preferredHint??=nested.preferred
+   if(command&&controlWords[command.base]&&!tokens[i].quoted&&!tokens[i].unresolved&&!tokens[i].dynamic&&nested.action){
+    if(!hint&&nested.hint&&(nested.action==='Read'||nested.action==='Search'))hintedAction=result.actions.length
+    hint??=nested.hint
+    result.actions.push(nested.action)
+    break
+   }
    hint??=nested.hint
   }
   const fallback=first?.value==='&'?tokens[1]:first
@@ -510,10 +533,14 @@ function analyzeScript(script:string):Analysis{
   else if(command.action)result.actions.push(command.action)
   else if(writes.length)meaningful=false
   else result.unknown=true
+  if(!unsafe&&meaningful&&first&&!result.actions.length&&!hint)result.excerpt??=commandExcerpt(first,command.base,segment)
   if(meaningful||writeActions.length)result.meaningful++
   result.actions.push(...writeActions)
  }
  result.hint=preferredHint??hint
+ if(hintedAction!==undefined&&!preferredHint&&(result.control||result.dynamic||result.unknown)){
+  result.actions[hintedAction]+=' '+hint
+ }
  return result
 }
 
@@ -542,22 +569,19 @@ function compoundSummary(actions:string[],hint:string|undefined,mixed:boolean){
   parts.push(count>1?`${action} ×${count}`:action)
  }
  if(!parts.length)return
- return `${mixed?'Mixed · ':''}${parts.join(' + ')}${remaining?` (+${remaining} more)`:''}`
+ return `${parts.join(' + ')}${remaining?` (+${remaining} more)`:''}${mixed?' + …':''}`
 }
 
 export function shellIntent(command:string){
  if(typeof command!=='string'||!command.trim())return
  const analysis=analyzeScript(unwrapShellCommand(command))
- const compound=(mixed:boolean)=>{
-  if(mixed&&!analysis.hint)return 'Compound command'
-  const summary=compoundSummary(analysis.actions,analysis.hint,mixed)
-  return summary??'Compound command'
+ if(analysis.control||analysis.unknown||analysis.dynamic){
+  if(!analysis.control&&!analysis.actions.length&&analysis.meaningful<=1&&analysis.segments<=1)return
+  return compoundSummary(analysis.actions,analysis.hint,true)??analysis.excerpt??'Run script'
  }
- if(analysis.control)return compound(true)
  const actions=[...new Set(analysis.actions)]
- if(analysis.unknown||analysis.dynamic)return actions.length||analysis.meaningful>1||analysis.segments>1?compound(true):undefined
  if(!actions.length)return
  if(actions.length===1)return actions[0]
  if(actions.length<=3)return actions.join(' + ')
- return compound(false)
+ return compoundSummary(analysis.actions,analysis.hint,false)
 }

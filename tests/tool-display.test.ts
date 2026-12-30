@@ -458,13 +458,16 @@ test('shell intent unwraps call operators, nested wrappers and literal setup wit
  expect(shellIntent("$gitdir='safe.directory=C:/repo';$g='C:/repo';$o=\"$g/build\";git -c $gitdir diff --stat")).toBe('Git diff')
  const setup="$gitdir='safe.directory=C:/repo';$g='C:/repo'; Get-Content \"$g/log.txt\""
  expect(shellIntent(setup)).toBe('Read log.txt')
- expect(shellIntent("$gitdir='safe.directory=C:/repo'; foo; bar")).toBe('Compound command')
+ expect(shellIntent("$gitdir='safe.directory=C:/repo'; foo; bar")).toBe('foo + …')
  expect(shellIntent("$x = 'literal'; git status && bun test")).toBe('Git status + Run tests')
- expect(shellIntent('$x = Get-Date; git status')).toBe('Compound command')
- expect(shellIntent('git status && unknown-command')).toBe('Compound command')
+ expect(shellIntent('$x = Get-Date; git status')).toBe('Git status + …')
+ expect(shellIntent('git status && unknown-command')).toBe('Git status + …')
  expect(shellIntent('Invoke-Expression "git status"')).toBeUndefined()
  expect(shellIntent('bash -c "$(cat script.sh)"')).toBeUndefined()
- expect(shellIntent('if ($true) { git status }')).toBe('Compound command')
+ expect(shellIntent('if ($true) { git status }')).toBe('Git status + …')
+ expect(shellIntent('pwsh -Command "if ($running) { custom-tool }"')).toBe('PowerShell · if ($running) { … }')
+ expect(shellIntent('Get-Process; custom-tool')).toBe('List processes + …')
+ expect(shellIntent('pwsh -File benchmark.ps1; custom-tool')).toBe('Run benchmark.ps1 + …')
  expect(shellIntent('python -c "import os; os.remove(\'x\')"')).toBe('Run Python code')
  expect(shellIntent('node -e "require(\'fs\').rmSync(\'x\')"')).toBe('Run Node code')
 })
@@ -495,13 +498,14 @@ test('compound shell headings group repeats, lead with file hints and keep write
  expect(shellIntent('Get-Content a.ts; Get-Content b.ts; Get-Content c.ts; Get-Content d.ts; git status; git diff; git log'))
   .toBe('a.ts + Read ×4 + Git status (+2 more)')
  expect(shellIntent('Get-Content src/app.ts; unknown-command'))
-  .toBe('Mixed · app.ts + Read')
+  .toBe('Read app.ts + …')
+ expect(shellIntent('Get-Content ReShade.log; ls; ls; custom-tool')).toBe('Read ReShade.log + List ×2 + …')
  expect(shellIntent('git status; git diff; git log; git show; Set-Content -Path out.txt -Value hi'))
   .toBe('Write out.txt + Git status + Git diff (+2 more)')
  expect(shellIntent('Get-Content a.ts; git status; git diff; git log; Remove-Item tmp.ts'))
   .toBe('a.ts + Read + Delete (+3 more)')
- expect(shellIntent('if ($true) { Get-Content a.ts }')).toBe('Mixed · a.ts')
- expect(shellIntent('foo; bar')).toBe('Compound command')
+ expect(shellIntent('if ($true) { Get-Content a.ts }')).toBe('Read a.ts + …')
+ expect(shellIntent('foo; bar')).toBe('foo + …')
 })
 
 test('normalized shell props carry inferred intent while preserving explicit intent and raw commands',()=>{
@@ -529,13 +533,17 @@ test('normalized shell props carry inferred intent while preserving explicit int
   label:'Read log.txt',activity:'Read log.txt',command:setup,
  })
  expect(formatWorkerToolRow({workerId:'w',dispatchId:'d',state:'ok',t0:1,label:setup,target:wrapped,kind:'execute'}).target).toBeUndefined()
+ const conditional='pwsh -Command "if ($running) { custom-tool }"'
+ const condition=workerToolProps({workerId:'w',dispatchId:'d',state:'ok',t0:1,label:'Bash',target:conditional,kind:'execute'})
+ expect(condition).toMatchObject({title:'PowerShell · if ($running) { … }',command:conditional})
+ expect(condition.target).toBeUndefined()
  const compound="$gitdir='safe.directory=C:/repo'; foo; bar"
  const compoundWrapped="pwsh -NoProfile -Command '"+compound+"'"
  expect(workerToolProps({workerId:'w',dispatchId:'d',state:'ok',t0:1,label:compound,target:compoundWrapped,kind:'execute'})).toMatchObject({
-  title:'Compound command',intent:'Compound command',command:compoundWrapped,
+  title:'foo + …',intent:'foo + …',command:compoundWrapped,
  })
  expect(workerToolProps({workerId:'w',dispatchId:'d',state:'ok',t0:1,label:compound,target:compoundWrapped,kind:'execute'}).target).toBeUndefined()
- expect(formatWorkerToolRow({workerId:'w',dispatchId:'d',state:'ok',t0:1,label:compound,target:compoundWrapped,kind:'execute'}).activity).toBe('Compound command')
+ expect(formatWorkerToolRow({workerId:'w',dispatchId:'d',state:'ok',t0:1,label:compound,target:compoundWrapped,kind:'execute'}).activity).toBe('foo + …')
  const prose={workerId:'w',dispatchId:'d',state:'ok' as const,t0:1,label:'Check changes',target:wrapped,kind:'execute'}
  expect(workerToolProps(prose)).toMatchObject({title:'Check changes',intent:'Check changes',target:'Read log.txt',command:wrapped})
  expect(formatWorkerToolRow(prose).activity).toBe('Check changes')
