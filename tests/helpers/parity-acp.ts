@@ -12,12 +12,14 @@ const initialEffort=agent==='devin'?'medium':agent==='zcode'?'low':'High'
 const modeBehavior=process.env.PARITY_MODE
 const effortBehavior=process.env.PARITY_EFFORT
 const uri='https://agentclientprotocol.com/protocol/session-modes#'
-const modes=[{id:uri+'agent'},{id:uri+'plan'}]
+const modes=(process.env.PARITY_MODES?.split(',')??[uri+'agent',uri+'plan']).map(id=>({id}))
 const nativeModes=agent==='devin'?['accept-edits','smart','ask','plan','bypass']:['yolo','plan','build','edit','guarded']
-const initialMode=nativeMode?nativeModes[0]:uri+'agent'
+const initialMode=nativeMode?nativeModes[0]:modes[0].id
+const vibe=agent==='vibe'
 const configOptions=[
  {id:modelId,category:'model',currentValue:'default-model',options:[{options:[{value:vendorModel,name:vendorName},{value:'default-model'}]}]},
  {id:effortId,category:nativeMode?'thought_level':'thinking',currentValue:initialEffort,options:nativeMode?[{value:initialEffort},{value:'high'}]:[{value:'Low'},{value:'High'}]},
+ ...(vibe?[{id:'mode',category:'mode',currentValue:process.env.PARITY_INITIAL_MODE??'ask',options:['ask','accept-edits','auto-approve','smart-approve'].map(value=>({value}))}]:[]),
  ...(nativeMode||process.env.PARITY_PERMISSIONS?[
   {id:'mode',category:'mode',currentValue:initialMode,options:nativeMode?(modeBehavior==='missing'?[initialMode]:nativeModes).map(value=>({value})):modes.map(mode=>({value:mode.id}))},
  ]:[]),
@@ -91,7 +93,7 @@ process.stdin.setEncoding('utf8').on('data',(chunk:string)=>{
   if(m.method)appendFileSync(process.env.PARITY_RECEIPT!,JSON.stringify(m)+'\n')
   switch(m.method){
    case 'initialize': reply(m.id,{protocolVersion:1,agentCapabilities:{loadSession:!!resume,sessionCapabilities:{fork:{}}}});break
-   case 'session/new': reply(m.id,{sessionId,...(!nativeMode?{modes:{availableModes:modes,currentModeId:initialMode}}:{}),...(process.env.PARITY_LAZY?{}:{configOptions:options(),models:agent==='agy'?{availableModels:[{modelId:'gemini-3-pro-low',name:'Gemini 3 Pro (Low)'}]}:undefined})});break
+   case 'session/new': reply(m.id,{sessionId,...(!nativeMode&&!vibe?{modes:{availableModes:modes,currentModeId:initialMode}}:{}),...(process.env.PARITY_LAZY?{}:{configOptions:options(),models:agent==='agy'?{availableModels:[{modelId:'gemini-3-pro-low',name:'Gemini 3 Pro (Low)'}]}:undefined})});break
    case 'session/load':
     if(resume==='fail')send({id:m.id,error:{code:-32002,message:'Session missing'}})
     else{loaded=true;message('Replayed history.');reply(m.id,{configOptions:options()})}
@@ -103,6 +105,7 @@ process.stdin.setEncoding('utf8').on('data',(chunk:string)=>{
      send({id:m.id,error:{code:-32602,message:'Selection rejected'}});break
     }
     if(configId==='mode'&&modeBehavior==='unconfirmed'){reply(m.id,{});break}
+    if(vibe&&configId==='mode')update('config_option_update',{configOptions:options()})
     if(configId===modelId&&process.env.PARITY_REFUSE_MODEL)selected.set(configId,'default-model')
     else if(!(configId==='mode'&&modeBehavior==='ignore'||configId===effortId&&effortBehavior==='ignore'))selected.set(configId,value)
     if(configId===modelId&&modeBehavior==='reset')selected.delete('mode')

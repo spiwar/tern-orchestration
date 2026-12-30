@@ -1,5 +1,5 @@
 import {afterEach,expect,spyOn,test} from 'bun:test'
-import {mkdtempSync,readFileSync,rmSync} from 'node:fs'
+import {existsSync,mkdtempSync,readFileSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {fileURLToPath} from 'node:url'
@@ -70,7 +70,7 @@ test('catalog combines legacy models, modes, and grouped config options',()=>{
 })
 
 test('provider profiles own every built-in dialect and fall back cleanly for custom agents',()=>{
- const known=['codex','claude','copilot','agy','devin','zcode','omp']
+ const known=['codex','claude','copilot','agy','vibe','devin','zcode','omp']
  expect(providerProfiles.map(profile=>profile.id)).toEqual(expect.arrayContaining(known))
  for(const profile of providerProfiles){
   expect(providerProfile(profile.id.toUpperCase())).toBe(profile)
@@ -134,9 +134,12 @@ test('provider profiles own every built-in dialect and fall back cleanly for cus
  expect(ompArgs('read-only')).toEqual(['acp','--approval-mode=always-ask'])
  expect(ompArgs(undefined)).toEqual(['acp','--approval-mode=always-ask'])
  expect(ompArgs('auto',['acp','--approval-mode=write'])).toEqual(['acp','--approval-mode=write'])
- expect(providerProfile('claude').modeCandidates.auto.slice(0,2)).toEqual(['auto','bypassPermissions'])
- expect(providerProfile('codex').modeCandidates.auto.slice(0,3)).toEqual(['agent','auto','agent-full-access'])
- expect(defaultProfile.modeCandidates.auto.slice(0,4)).toEqual(['auto','agent','full-access','bypassPermissions'])
+ expect(providerProfile('claude').modeCandidates.auto[0]).toBe('auto')
+ expect(providerProfile('codex').modeCandidates.auto.slice(0,2)).toEqual(['agent','auto'])
+ expect(defaultProfile.modeCandidates.auto).toContain('smart-approve')
+ for(const profile of [providerProfile('claude'),providerProfile('codex'),defaultProfile]){
+  expect(profile.modeCandidates.auto.filter(id=>profile.modeCandidates['full-access'].includes(id))).toEqual([])
+ }
 })
 
 test('handoff launch policy uses raw ACP labels for omp targets and preserves restrictions',()=>{
@@ -241,6 +244,77 @@ test.each([
   expect.objectContaining({method:'session/set_config_option',params:{sessionId:'parity-session',configId:'allow_all',value:permission}}),
   expect.objectContaining({method:'session/prompt'}),
  ])
+})
+
+test('AGY Auto selects Vibe smart-approve before prompting on new and loaded sessions despite stale mode updates',async()=>{
+ const {b,env,calls}=await setup({vibe:{PARITY_LOAD:'load'}})
+ const source=b.attachCoordinator({provider:'agy',pane:'source',windowKey:'win',connection:'from',sessionId:'agy-session',cwd:dir})
+ b.paneModes.set(source.pane,'auto')
+ b.coordinators.setMode(source.id,'auto')
+ const first=await callTool('delegate_task',{agent:'vibe',task:'Use inherited permissions',cwd:dir},{
+  ...env,TERN_PANE:source.pane,TERN_WINDOW_KEY:source.windowKey,TERN_ORCH_CONNECTION:source.connection,
+ })
+ const applied={status:'done',mode:'auto',currentMode:'smart-approve'}
+ expect(await settledWorker(b,first.dispatch_id)).toMatchObject(applied)
+ await b.stopWorker(first.worker_id,{close:true})
+ const follow=await b.sendToWorker(first.worker_id,'Resume with inherited permissions')
+ if(follow.delivery!=='started')throw new Error(JSON.stringify(follow))
+ expect(await settledWorker(b,follow.dispatch_id)).toMatchObject(applied)
+ const receipt=calls('vibe').filter(call=>['session/new','session/load','session/set_config_option','session/set_mode','session/prompt'].includes(call.method))
+ expect(receipt.map(call=>[call.method,call.params.configId,call.params.value])).toEqual([
+  ['session/new',undefined,undefined],
+  ['session/set_config_option','mode','smart-approve'],
+  ['session/prompt',undefined,undefined],
+  ['session/load',undefined,undefined],
+  ['session/set_config_option','mode','smart-approve'],
+  ['session/prompt',undefined,undefined],
+ ])
+})
+
+test.each([
+ ['ask','ask'],['accept-edits','accept-edits'],['full-access','auto-approve'],
+] as const)('Vibe %s selects and confirms %s',async(mode,currentMode)=>{
+ const {b,calls}=await setup({vibe:{PARITY_INITIAL_MODE:'smart-approve'}})
+ const {dispatch_id}=await b.delegate({agent:'vibe',mode,task:'Use requested permissions'})
+ expect(await settledWorker(b,dispatch_id)).toMatchObject({status:'done',mode,currentMode})
+ expect(calls('vibe').filter(call=>call.method==='session/set_config_option'||call.method==='session/prompt')).toMatchObject([
+  {method:'session/set_config_option',params:{configId:'mode',value:currentMode}},
+  {method:'session/prompt'},
+ ])
+})
+
+test.each([
+ ['read-only','','does not support read-only'],
+ ['auto','ignore','reported'],
+ ['full-access','unconfirmed','did not confirm'],
+] as const)('Vibe fails before prompting when %s is unsupported or not confirmed',async(mode,behavior,error)=>{
+ const {b,calls}=await setup({vibe:{PARITY_MODE:behavior}})
+ const {dispatch_id}=await b.delegate({agent:'vibe',mode,task:'Do not silently use ask'})
+ expect(await settledWorker(b,dispatch_id)).toMatchObject({status:'failed',error:expect.stringContaining(error)})
+ if(mode==='read-only')expect(existsSync(join(b.opts.dataDir,'vibe.jsonl'))).toBe(false)
+ else expect(calls('vibe').map(call=>call.method)).toEqual(['initialize','session/new','session/set_config_option'])
+})
+
+test.each([
+ ['auto','https://agentclientprotocol.com/protocol/session-modes#Smart_Approve','Smart_Approve'],
+ ['accept-edits','acceptEdits','acceptEdits'],
+ ['read-only','plan','plan'],
+ ['full-access','yolo','yolo'],
+] as const)('custom %s preserves the exact advertised legacy mode %s',async(mode,modeId,currentMode)=>{
+ const {b,calls}=await setup({custom:{PARITY_MODES:`ask,${modeId}`}})
+ const {dispatch_id}=await b.delegate({agent:'custom',mode,task:'Use advertised mode'})
+ expect(await settledWorker(b,dispatch_id)).toMatchObject({status:'done',mode,currentMode})
+ expect(calls('custom').filter(call=>call.method==='session/set_mode'||call.method==='session/prompt')).toMatchObject([
+  {method:'session/set_mode',params:{modeId}},
+  {method:'session/prompt'},
+ ])
+})
+
+test('custom Auto cannot use unrestricted modes or a partial smart match',async()=>{
+ const {b,calls}=await setup({custom:{PARITY_MODES:'auto-approve,yolo,bypassPermissions,full-access,smart-approve-all'}})
+ const {dispatch_id}=await b.delegate({agent:'custom',mode:'auto',task:'Do not escalate'})
+ expect(await settledWorker(b,dispatch_id)).toMatchObject({status:'failed',error:expect.stringContaining('auto')})
+ expect(calls('custom').map(call=>call.method)).toEqual(['initialize','session/new'])
 })
 
 test.each([

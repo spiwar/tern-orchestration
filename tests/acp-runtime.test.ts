@@ -5,6 +5,7 @@ import {Broker} from '../src/broker'
 import {Store} from '../src/db'
 import {AcpClient} from '../src/acp-client'
 import {AcpWorkerRuntime,mapMode,type RuntimeStartOptions} from '../src/acp-runtime'
+import {handoffMode,isGenericProvider,matchingModeIds} from '../src/provider-profiles'
 import {callTool} from '../src/mcp-server'
 import {SupervisedProcess} from '../src/supervised-process'
 import {WorkerQuestion} from '../src/worker-questions'
@@ -207,6 +208,39 @@ test.each([['devin','ask','smart','bypass'],['zcode','build','guarded','yolo']] 
  expect(mapMode('accept-edits',agent)).toBe(agent==='devin'?'accept-edits':'edit')
  expect(mapMode('read-only',agent)).toBe('plan')
  expect(mapMode('full-access',agent)).toBe(full)
+})
+
+test.each(['vibe','mistral','vibe-acp','Mistral Vibe'])('%s separates smart approval from unrestricted approval',agent=>{
+ expect(isGenericProvider(agent)).toBe(false)
+ expect(mapMode('ask',agent)).toBe('ask')
+ expect(mapMode('accept-edits',agent)).toBe('accept-edits')
+ expect(mapMode('auto',agent)).toBe('smart-approve')
+ expect(mapMode('full-access',agent)).toBe('auto-approve')
+ expect(matchingModeIds(agent,'read-only',['ask','plan'])).toEqual([])
+ expect(matchingModeIds(agent,'auto',['auto','auto-approve','guarded'])).toEqual([])
+ expect(handoffMode(agent,'Smart Approval')).toBe('auto')
+ expect(handoffMode(agent,'auto_approve')).toBe('full-access')
+})
+
+test('custom ACP modes preserve advertised identifiers and use only exact normalized aliases',()=>{
+ const agent='custom-acp'
+ const smart='https://agentclientprotocol.com/protocol/v1/session-modes#Smart_Approve'
+ const available=['auto-approve','yolo','guarded','Smart',smart,'acceptEdits','ASK','Plan','Auto approve all','https://other.example/#auto']
+ expect(isGenericProvider(agent)).toBe(true)
+ expect(matchingModeIds(agent,'auto',available)).toEqual([smart,'Smart','guarded'])
+ expect(matchingModeIds(agent,'full-access',available)).toEqual(['auto-approve','yolo'])
+ expect(matchingModeIds(agent,'accept-edits',available)).toEqual(['acceptEdits'])
+ expect(matchingModeIds(agent,'ask',available)).toEqual(['ASK'])
+ expect(matchingModeIds(agent,'read-only',available)).toEqual(['Plan'])
+ expect(handoffMode(agent,smart)).toBe('auto')
+ expect(handoffMode(agent,'Auto Approve')).toBe('full-access')
+ expect(handoffMode(agent,'Accept_Edits')).toBe('accept-edits')
+ expect(handoffMode(agent,'Smart approval with bypass')).toBe('ask')
+ for(const label of ['smart','guarded','yolo','Bypass Permissions','unrestricted'])expect(handoffMode(agent,label)).toBe('ask')
+})
+
+test.each(['custom-acp','codex','claude'])('%s never matches unrestricted modes for Auto',agent=>{
+ expect(matchingModeIds(agent,'auto',['full-access','bypassPermissions','agent-full-access','approveAll','yolo','auto-approve','bypass','unrestricted'])).toEqual([])
 })
 
 test('mode mapping and follow-up reuses live runtime/session',async()=>{

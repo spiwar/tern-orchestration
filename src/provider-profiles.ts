@@ -1,3 +1,4 @@
+import {modeName} from './agent-catalog'
 import {normalizePermissionMode,type NormalizedPermissionMode} from './types'
 
 export type SteeringDialect='acp-steering'|'session-prompt'|'none'
@@ -33,8 +34,18 @@ export function codexConfig(raw?:string,effort?:string){
 function modes(full:string[],auto:string[],ask:string[],readOnly:string[],acceptEdits=ask):ModeCandidates{
  return {'full-access':full,auto,'accept-edits':acceptEdits,ask,'read-only':readOnly}
 }
-const genericHandoff={fullaccess:'full-access',readonly:'read-only'} as const
-const assistedHandoff={...genericHandoff,plan:'read-only',planmode:'read-only',readonlymode:'read-only',
+export function modeIdKey(value:string){
+ return modeName(value.trim()).replace(/[\s_-]+/g,'').toLowerCase()
+}
+const vibeHandoff={ask:'ask',acceptedits:'accept-edits',smartapprove:'auto',smartapproval:'auto',
+ autoapprove:'full-access',fullaccess:'full-access',readonly:'read-only'} as const
+const genericModes=modes(
+ ['full-access','auto-approve','bypassPermissions','agent-full-access','approveAll','yolo','bypass','unrestricted'],
+ ['auto','smart-approve','smart-approval','smart','guarded'],
+ ['ask','default','agent'],['read-only','plan'],['accept-edits'],
+)
+const vibeModes=modes(['auto-approve'],['smart-approve'],['ask'],['read-only'],['accept-edits'])
+const assistedHandoff={fullaccess:'full-access',readonly:'read-only',plan:'read-only',planmode:'read-only',readonlymode:'read-only',
  auto:'auto',autoreview:'auto',assisted:'auto',acceptedits:'auto',workspacewrite:'auto',smart:'auto',smartapproval:'auto'} as const
 const ompApprovalModes:Readonly<Record<NormalizedPermissionMode,string>>={
  'full-access':'yolo',auto:'yolo','accept-edits':'write',ask:'always-ask','read-only':'always-ask',
@@ -42,20 +53,21 @@ const ompApprovalModes:Readonly<Record<NormalizedPermissionMode,string>>={
 
 export const defaultProfile:ProviderProfile={
  id:'',name:'',aliases:[],icon:'user',efforts:['xhigh','high','medium','low'],
- modeCandidates:modes(['full-access','bypassPermissions','agent-full-access','approveAll','yolo','auto'],['auto','agent','full-access','bypassPermissions','agent-full-access','approveAll','yolo','default'],['default','agent'],['read-only','plan']),
- strictOptions:false,steering:'none',asyncTasks:false,textOnlyModes:[],backgroundDialect:'standard',handoffModes:genericHandoff,
+ modeCandidates:genericModes,
+ strictOptions:false,steering:'none',asyncTasks:false,textOnlyModes:[],backgroundDialect:'standard',
+ handoffModes:{...vibeHandoff,auto:'auto',plan:'read-only',default:'ask',agent:'ask'},
 }
 const define=(profile:Pick<ProviderProfile,'id'|'name'|'icon'>&Partial<ProviderProfile>):ProviderProfile=>({...defaultProfile,...profile})
 
 export const providerProfiles:readonly ProviderProfile[]=[
  define({id:'codex',name:'Codex',aliases:['openai'],icon:'provider:openai',efforts:['xhigh','high','medium','low','minimal'],
-  modeCandidates:modes(['agent-full-access','full-access','bypassPermissions','approveAll'],['agent','auto','agent-full-access','full-access'],['workspace-write','agent','default'],['read-only','plan']),
+  modeCandidates:modes(['agent-full-access','full-access','bypassPermissions','approveAll'],['agent','auto'],['workspace-write','agent','default'],['read-only','plan']),
   steering:'acp-steering',asyncTasks:true,backgroundDialect:'codex',
   handoffModes:{...assistedHandoff,agent:'auto',workspacewrite:'ask',agentfullaccess:'full-access','agent(fullaccess)':'full-access'},
   prepareEnv(env,{effort,baseEnv}){env.CODEX_CONFIG=codexConfig(env.CODEX_CONFIG??baseEnv?.CODEX_CONFIG,effort)},
  }),
  define({id:'claude',name:'Claude Code',aliases:['anthropic'],icon:'provider:anthropic',
-  modeCandidates:modes(['bypassPermissions','full-access','agent-full-access','approveAll'],['auto','bypassPermissions','acceptEdits','default'],['default'],['plan','read-only'],['acceptEdits','default']),
+  modeCandidates:modes(['bypassPermissions','full-access','agent-full-access','approveAll'],['auto','acceptEdits','default'],['default'],['plan','read-only'],['acceptEdits','default']),
   steering:'acp-steering',asyncTasks:true,backgroundDialect:'claude',
   handoffModes:{...assistedHandoff,bypass:'full-access',bypasspermissions:'full-access'},
  }),
@@ -67,7 +79,9 @@ export const providerProfiles:readonly ProviderProfile[]=[
   modeCandidates:modes(['auto','full-access','default'],['auto','accept-edits','default'],['default'],['plan','read-only']),
   steering:'session-prompt',backgroundDialect:'agy',handoffModes:assistedHandoff,
  }),
- define({id:'vibe',name:'Mistral Vibe',aliases:['mistral','vibe-acp','mistral vibe'],icon:'provider:mistral'}),
+ define({id:'vibe',name:'Mistral Vibe',aliases:['mistral','vibe-acp','mistral vibe'],icon:'provider:mistral',
+  modeCandidates:vibeModes,handoffModes:vibeHandoff,
+ }),
  define({id:'devin',name:'Devin',aliases:['devin-acp'],icon:'provider:devin',
   modeCandidates:modes(['bypass'],['smart'],['ask'],['plan'],['accept-edits']),
   strictOptions:true,textOnlyModes:['ask','read-only'],
@@ -90,6 +104,9 @@ export const providerProfiles:readonly ProviderProfile[]=[
 ]
 const byId=new Map(providerProfiles.flatMap(profile=>[profile.id,...profile.aliases].map(id=>[id,profile] as const)))
 
+export function isGenericProvider(agentId:string|undefined){
+ return !byId.has(agentId?.trim().toLowerCase()??'')
+}
 export function providerProfile(agentId?:string):ProviderProfile{
  const id=agentId?.trim().toLowerCase()??''
  const known=byId.get(id)
@@ -100,12 +117,20 @@ export function providerProfile(agentId?:string):ProviderProfile{
 export function modeCandidates(agentId:string|undefined,mode:unknown){
  return providerProfile(agentId).modeCandidates[normalizePermissionMode(mode)??'ask']
 }
+export function matchingModeIds(agentId:string|undefined,mode:unknown,available:readonly string[]):string[]{
+ const matches:string[]=[]
+ for(const candidate of modeCandidates(agentId,mode)){
+  const key=modeIdKey(candidate)
+  for(const id of available)if(modeIdKey(id)===key&&!matches.includes(id))matches.push(id)
+ }
+ return matches
+}
 export function isTextOnlyMode(agentId:string|undefined,mode:unknown){
  const normalized=normalizePermissionMode(mode)
  return !!normalized&&providerProfile(agentId).textOnlyModes.includes(normalized)
 }
 export function handoffMode(agentId:string|undefined,label:string):NormalizedPermissionMode{
- const key=label.replace(/[\s-]+/g,'').toLowerCase(),modes=providerProfile(agentId).handoffModes
+ const key=modeIdKey(label),modes=providerProfile(agentId).handoffModes
  return Object.hasOwn(modes,key)?modes[key]:'ask'
 }
 const launchOrdinaryLabels:Readonly<Record<string,Readonly<Record<string,true>>>>={
@@ -120,7 +145,7 @@ export function handoffLaunchMode(source:string,target:string,mode:NormalizedPer
  const raw=label?.trim()
  if(!sourceNative){
   if(!raw)return mode==='full-access'||mode==='auto'?undefined:mode??'ask'
-  const key=raw.replace(/[\s-]+/g,'').toLowerCase()
+  const key=modeIdKey(raw)
   if(key==='acceptedits')return 'accept-edits'
   if(key==='workspacewrite')return 'ask'
   if(key==='plan'||key==='planmode'||key==='readonly'||key==='readonlymode')return 'read-only'

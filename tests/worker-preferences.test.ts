@@ -28,7 +28,7 @@ async function machine(){
  const receipt=join(dataDir,'acp.jsonl'),kv=join(dataDir,'kv.json')
  const broker=new Broker({dataDir,settingsPath:join(dataDir,'settings.json'),agentOverrides:[{
   id:'fixture',name:'Fixture',source:'custom',ready:true,command:process.execPath,args:[resolve('tests/helpers/mock-worker-acp.ts')],
-  env:{MOCK_WORKER_BEHAVIOR:'report-permission',MOCK_WORKER_RECEIPT:receipt},
+  env:{MOCK_WORKER_BEHAVIOR:'report-permission',MOCK_WORKER_RECEIPT:receipt,MOCK_WORKER_ASK_MODE:'1'},
  }]})
  brokers.push(broker)
  await broker.start()
@@ -45,7 +45,11 @@ async function machine(){
   expect(worker).toMatchObject({status:'done',summary:'Finished prompt 1.'})
   const messages=readFileSync(receipt,'utf8')
   expect(messages).not.toContain('not-for-workers')
-  const prompt=messages.trim().split('\n').reverse().map(line=>JSON.parse(line)).find(call=>call.method==='session/prompt').params.prompt[0].text
+  const calls=messages.trim().split('\n').reverse().map(line=>JSON.parse(line))
+  if(worker.mode==='ask')expect(calls.slice(0,calls.findIndex(call=>call.method==='session/new'))).toContainEqual(
+   expect.objectContaining({method:'session/set_mode',params:{sessionId:'sess-1',modeId:'ask'}})
+  )
+  const prompt=calls.find(call=>call.method==='session/prompt').params.prompt[0].text
   return {mode:worker.mode,asked,visuals:prompt.includes('::::tabs')}
  }
  return {kv,save,delegate}

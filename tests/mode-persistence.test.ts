@@ -32,7 +32,7 @@ const config=(...ids:string[])=>({
  configOptions:[{id:'mode',currentValue:ids[0],options:ids.map(value=>({value}))},{id:'model',currentValue:'keep'}],
 })
 
-function harness(agent:string,opts:Parameters<typeof modePersistenceMiddleware>[1]={},fail=false){
+function harness(agent:string,opts:Parameters<typeof modePersistenceMiddleware>[1]={},response:AcpMessage={result:{}}){
  const client:any[]=[],internal:AcpMessage[]=[]
  const gateway=new AcpGateway({
   middleware:[modePersistenceMiddleware(agent,{storePath,...opts})],
@@ -41,7 +41,7 @@ function harness(agent:string,opts:Parameters<typeof modePersistenceMiddleware>[
    if(typeof value==='string'||Buffer.isBuffer(value))return
    internal.push(value)
    expect(client).toHaveLength(0)
-   void gateway.fromAgent(JSON.stringify({id:value.id,...(fail?{error:{code:-32602}}:{result:{}})}))
+   void gateway.fromAgent(JSON.stringify({id:value.id,...response}))
   },
  })
  const exchange=async(method:string,params:object={},result:object={},error?:object)=>{
@@ -99,9 +99,46 @@ test('config-only sessions restore from grouped choices and rejected RPCs preser
  const result={sessionId:'s',configOptions:[{id:'mode',currentValue:'ask',options:[{options:[{value:'smart'}]}]}]}
  const opened=await harness('devin').exchange('session/new',{},result)
  expect(opened.result.configOptions[0].currentValue).toBe('smart')
- const failed=harness('devin',{},true)
+ const failed=harness('devin',{},{error:{code:-32602}})
  expect(await failed.exchange('session/new',{},result)).toEqual({id:1,result})
  expect(failed.internal).toHaveLength(1)
+})
+
+test.each(['mistral','custom-client'])('%s applies Auto via the advertised config ID and exact native value',async agent=>{
+ const desired=uri+'Smart_Approve'
+ const result={sessionId:'s',configOptions:[{id:'approvalPolicy',category:'mode',currentValue:'ask',options:['ask','auto-approve',desired].map(value=>({value}))}]}
+ const h=harness(agent,{defaultMode:'auto'})
+ const opened=await h.exchange('session/new',{},result)
+ expect(h.internal).toMatchObject([{method:'session/set_config_option',params:{sessionId:'s',configId:'approvalPolicy',value:desired}}])
+ expect(opened.result.configOptions[0].currentValue).toBe(desired)
+ const mismatch=harness(agent,{defaultMode:'auto'},{result})
+ expect(await mismatch.exchange('session/new',{},result)).toEqual({id:1,result})
+ await mismatch.exchange('session/set_config_option',{configId:'approvalPolicy',value:desired},result)
+ expect(existsSync(storePath)).toBe(false)
+ await h.exchange('session/set_config_option',{configId:'approvalPolicy',value:desired},opened.result)
+ expect(read()).toEqual({[agent==='mistral'?'vibe':agent]:desired})
+})
+
+test('an explicit legacy mode mismatch does not change the displayed or saved mode',async()=>{
+ const result=config('ask','smart')
+ const h=harness('custom-client',{defaultMode:'auto'},{result:{modes:{currentModeId:'ask'}}})
+ expect(await h.exchange('session/new',{},result)).toEqual({id:1,result})
+ await h.exchange('session/set_mode',{modeId:'smart'},result)
+ expect(existsSync(storePath)).toBe(false)
+})
+
+test('Vibe and custom Auto never fall back to unrestricted options',()=>{
+ for(const agent of ['vibe','custom-client']){
+  expect(resolveDesiredMode(agent,['auto-approve','yolo','full-access'],{defaultMode:'auto'})).toBeUndefined()
+ }
+})
+
+test('Vibe ignores read-only defaults without overriding saved modes or custom IDs',()=>{
+ const ids=['ask','read-only','custom']
+ expect(resolveDesiredMode('vibe',ids,{defaultMode:'read-only'})).toBeUndefined()
+ expect(resolveDesiredMode('mistral',ids,{defaultMode:'read-only',savedMode:'missing'})).toBeUndefined()
+ expect(resolveDesiredMode('vibe',ids,{defaultMode:'read-only',savedMode:'ask'})).toBe('ask')
+ expect(resolveDesiredMode('vibe',ids,{defaultMode:'custom'})).toBe('custom')
 })
 
 test('resume, load, fork, explicit mode, stale or current mode do not trigger an RPC',async()=>{

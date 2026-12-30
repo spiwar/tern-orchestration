@@ -6,7 +6,7 @@ import {AcpClient} from './acp-client'
 import {questionFields,elicitationValue,requesterLabel} from './worker-questions'
 import {acpInitialize,configOptions,matchCatalogModel,mergeSessionConfig,modeName,parseAgentCatalog,selectChoices,unavailableModel,type AcpSessionConfig,type ModelSuggestion} from './agent-catalog'
 import {resolveAgent,type AgentSpec} from './agent-registry'
-import {modeCandidates,providerProfile} from './provider-profiles'
+import {isGenericProvider,matchingModeIds,modeCandidates,modeIdKey,providerProfile} from './provider-profiles'
 import {isOrchestrationMcpCall,isRemoteOrchestrationMcpCall,RecentToolCalls,selectLeastPrivilegedAllow} from './orch-mcp-approve'
 import {toolEvidence} from './overseer-evidence'
 import {launchHooks} from './overseer-hooks'
@@ -164,6 +164,7 @@ export class AcpWorkerRuntime{
  private replaying=false
  private resumed=false
  private modelApplied=false
+ private requiredMode?:string
  private effortApplied?:string
  private optionError?:Error
  private optionUpdate=Promise.resolve()
@@ -276,15 +277,13 @@ export class AcpWorkerRuntime{
    if(!this.client||this.client.closed){
     await this.open()
     if(dispatch.followUpOf&&!this.resumed&&this.opts.priorContext)prompt+=`\n\nPrior work (saved reference only):\n${this.opts.priorContext}`
+   }else if(this.profile.id==='vibe'||isGenericProvider(this.worker.agent)){
+    this.opening=true
+    await this.applyMode(this.worker.agent)
+    this.opening=false
    }
    if(this.cancelled)return
-   if(this.strictOptions){
-    const mode=mapMode(this.worker.mode,this.worker.agent)
-    if(currentMode(this.config)!==mode){
-     this.optionError=new Error(`Agent "${this.worker.agent}" did not retain permission mode "${mode}".`)
-     throw this.optionError
-    }
-   }
+   this.checkMode()
    try{await this.prompt(prompt,dispatch.images)}finally{
     while(this.steers.size)await Promise.all(this.steers)
    }
@@ -342,6 +341,7 @@ export class AcpWorkerRuntime{
    client.send({jsonrpc:'2.0',method:'session/cancel',params:{sessionId}})
    timer=setTimeout(()=>void client.stop(),1000)
   }
+  this.checkMode()
   const peer=this.peer={output:'',cancel}
   signal.addEventListener('abort',cancel,{once:true})
   try{
@@ -372,6 +372,7 @@ export class AcpWorkerRuntime{
   this.planApproval=undefined
   this.init=undefined
   this.sessionId=undefined
+  this.requiredMode=undefined
   const hadJobs=!this.peerOnly&&(this.backgroundSources>0||this.jobs.length>0)
   this.children.clear();this.activeChildren.clear();this.asyncTasks.clear();this.backgroundInventory.clear()
   this.jobTracker.clear()
@@ -384,6 +385,7 @@ export class AcpWorkerRuntime{
   this.resumed=false;this.modelApplied=false;this.effortApplied=undefined;this.optionError=undefined;this.optionUpdate=Promise.resolve();this.config={}
   const agent=(this.worker.agent||'codex').toLowerCase()
   const profile=this.profile
+  if(profile.id==='vibe'&&normalizePermissionMode(this.worker.mode)==='read-only')throw new Error('Mistral Vibe does not support read-only permission mode.')
   const override=this.opts.command??(profile.id==='codex'&&this.opts.codexAcpPath
    ?[Bun.which('node')??process.execPath,this.opts.codexAcpPath]:undefined)
   const spec=override?undefined:resolveAgent(agent,this.opts)
@@ -463,7 +465,7 @@ export class AcpWorkerRuntime{
   this.config=mergeSessionConfig(mergeSessionConfig(strict?{}:this.init??{},res),this.config)
   this.publishConfig()
   if(!strict)await this.applyRequestedOptions(true)
-  if(strict||!this.resumed||this.peerOnly)await this.applyMode(agent)
+  await this.applyMode(agent)
   await this.applyRequestedOptions(strict)
   if(!this.peerOnly)this.hooks.sessionReady?.(this.worker.id,{acpSessionId:this.sessionId})
   this.opening=false
@@ -567,45 +569,66 @@ export class AcpWorkerRuntime{
   }
   if(strict)throw new Error(`Effort "${effort}" is not available for the active model on agent "${this.worker.agent}".`)
  }
+ private checkMode(){
+  if(this.requiredMode&&modeIdKey(currentMode(this.config))!==modeIdKey(this.requiredMode)){
+   this.optionError=new Error(`Agent "${this.worker.agent}" did not retain permission mode "${this.requiredMode}".`)
+   throw this.optionError
+  }
+ }
  private async applyMode(agent:string){
-  const strict=this.strictOptions
-  const candidates=modeCandidates(agent,this.worker.mode)
-  if(strict&&currentMode(this.config)===candidates[0])return
+  const strict=this.strictOptions,vibe=this.profile.id==='vibe',generic=isGenericProvider(agent)
+  const mode=normalizePermissionMode(this.worker.mode)??'ask'
+  const candidates=modeCandidates(agent,mode)
   const config=this.config
   const option=configOptions(config,'mode')[0]
-  const available=option?selectChoices(option).map(choice=>choice.value):config.modes?.availableModes?.map(mode=>mode.id)
-  const advertised=!!available?.length
-  const normalized=normalizePermissionMode(this.worker.mode)??'ask'
-  const failClosed=!strict&&advertised&&(normalized==='read-only'||normalized==='ask'||normalized==='accept-edits')
-  const matched=advertised?candidates.flatMap(candidate=>{const modeId=available.find(id=>modeName(id)===candidate);return modeId?[{candidate,modeId}]:[]}):[]
-  const attempts=strict||matched.length?matched:!advertised||failClosed?candidates.map(candidate=>({candidate,modeId:candidate})):[]
-  let applied=false
+  const choices=option&&selectChoices(option)
+  const available=choices?.length?choices.map(choice=>choice.value):config.modes?.availableModes?.map(mode=>mode.id)??[]
+  const current=currentMode(config)
+  const advertised=available.length>0
+  const matched=matchingModeIds(agent,mode,available)
+  const hasMode=!!(advertised||option||current||this.requiredMode)
+  const enforce=strict||vibe||generic&&hasMode
+  const retain=enforce||mode==='auto'&&hasMode
+  const failClosed=retain||advertised&&mode!=='full-access'
+  const target=matched[0]??candidates[0]
+  const permission=configOptions(config,'permissions').find(option=>option.id==='allow_all')
+  let applied=enforce&&!!current&&(matched.length?modeIdKey(current)===modeIdKey(target):matchingModeIds(agent,mode,[current]).length>0)
+  if(applied)this.requiredMode=current
+  if(!applied&&enforce&&!matched.length)throw new Error(`Agent "${agent}" did not advertise permission mode "${target}" for "${mode}".`)
+  const fallback=!advertised||mode!=='auto'&&mode!=='full-access'
+  const attempts=applied||generic&&!hasMode?[]:!matched.length&&fallback?candidates:matched
   let failure:Error|undefined
-  for(const {candidate,modeId} of attempts){
+  for(const modeId of attempts){
+   const candidate=modeName(modeId)
    try{
     const params={sessionId:this.sessionId}
+    const before=this.config
     const response=option
      ?await this.client!.request('session/set_config_option',{...params,configId:option.id,value:modeId})
      :await this.client!.request('session/set_mode',{...params,modeId})
+    const update=this.config!==before&&!(vibe&&option)?reportedMode(this.config):undefined
     this.config=mergeSessionConfig(this.config,response)
     if(!option&&typeof response?.currentModeId==='string')this.config=mergeSessionConfig(this.config,{modes:{currentModeId:response.currentModeId}})
     if(strict){
      const selected=currentMode(this.config)
-     if(selected!==candidate)throw new Error(`Agent reported "${selected||'unknown'}".`)
+     if(modeIdKey(selected)!==modeIdKey(candidate))throw new Error(`Agent reported "${selected||'unknown'}".`)
+     this.requiredMode=selected
      this.publishConfig()
      return
     }
-    const reported=reportedMode(response)
-    if(!this.peerOnly)this.hooks.sessionReady?.(this.worker.id,{currentMode:reported??candidate})
-    if(reported&&reported!==candidate&&failClosed){
+    const reported=reportedMode(response)??update
+    if(reported&&modeIdKey(reported)!==modeIdKey(candidate)&&failClosed){
      failure=new Error(`Agent "${agent}" reported "${reported}" instead of permission mode "${candidate}".`)
      continue
     }
-    const empty=!response||typeof response==='object'&&!Array.isArray(response)&&Object.keys(response).length===0
-    if(!reported&&failClosed&&(option||!empty)){
+    const legacy=!option&&!vibe&&response&&typeof response==='object'&&!Array.isArray(response)&&Object.keys(response).length===0
+    if(!reported&&failClosed&&!legacy){
      failure=new Error(`Agent "${agent}" did not confirm permission mode "${candidate}".`)
      continue
     }
+    if(!reported&&legacy)this.config=mergeSessionConfig(this.config,{modes:{currentModeId:modeId}})
+    if(retain)this.requiredMode=reported??candidate
+    if(!this.peerOnly&&(reported||legacy))this.hooks.sessionReady?.(this.worker.id,{currentMode:reported??candidate})
     applied=true
     break
    }catch(e){
@@ -614,12 +637,8 @@ export class AcpWorkerRuntime{
     if(strict)throw new Error(`Agent "${agent}" could not enforce permission mode "${candidate}": ${failure.message}`)
    }
   }
-  if(strict)throw new Error(`Agent "${agent}" did not advertise permission mode "${candidates[0]}".`)
-  if(failClosed&&!applied)throw new Error(`Agent "${agent}" could not enforce permission mode "${candidates[0]}": ${failure?.message??'no advertised mode was accepted'}`)
-  const permissions=configOptions(config,'permissions')
-  const permission=permissions.find(option=>option.id==='allow_all')??permissions[0]
-  if(permission){
-   const mode=normalizePermissionMode(this.worker.mode)
+  if(failClosed&&!applied)throw new Error(`Agent "${agent}" could not enforce permission mode "${target}": ${failure?.message??'no advertised mode was accepted'}`)
+  if(permission&&!strict){
    const value=mode==='full-access'?'on':mode==='auto'?'auto':'off'
    const response=await this.client!.request('session/set_config_option',{sessionId:this.sessionId,configId:permission.id,value})
    this.config=mergeSessionConfig(this.config,response)

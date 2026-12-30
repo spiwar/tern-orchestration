@@ -1,5 +1,5 @@
 import type {Broker} from './broker'
-import {isTextOnlyMode,providerProfile} from './provider-profiles'
+import {isTextOnlyMode,modeIdKey,providerProfile} from './provider-profiles'
 import {normalizePermissionMode,type NormalizedPermissionMode,type WorkerPeerMessage,type WorkerRecord} from './types'
 
 const rank:Record<NormalizedPermissionMode,number>={'read-only':0,ask:1,'accept-edits':2,auto:3,'full-access':3}
@@ -9,12 +9,11 @@ function access(worker:WorkerRecord){
  if(!requested||isTextOnlyMode(worker.agent,requested))return
  const label=worker.currentMode?.trim()
  if(!label)return rank[requested]
- const profile=providerProfile(worker.agent)
+ const profile=providerProfile(worker.agent),key=modeIdKey(label)
  // Copilot sets approval through allow_all, separately from its shared agent mode.
- if(profile.id==='copilot'&&label.toLowerCase()==='agent'&&profile.modeCandidates[requested].includes('agent'))return rank[requested]
- const key=label.replace(/[\s-]+/g,'').toLowerCase()
+ if(profile.id==='copilot'&&key==='agent'&&profile.modeCandidates[requested].includes('agent'))return rank[requested]
  const mapped=profile.id==='claude'&&key==='acceptedits'?'accept-edits':Object.hasOwn(profile.handoffModes,key)?profile.handoffModes[key]:undefined
- const actual=mapped??normalizePermissionMode(label)??(profile.modeCandidates[requested].includes(label)?requested:undefined)
+ const actual=mapped??normalizePermissionMode(label)??(profile.modeCandidates[requested].some(id=>modeIdKey(id)===key)?requested:undefined)
  if(!actual||isTextOnlyMode(worker.agent,actual)||rank[actual]>rank[requested])return
  return rank[actual]
 }

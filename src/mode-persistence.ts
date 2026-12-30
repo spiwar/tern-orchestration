@@ -5,7 +5,7 @@ import type {AcpMessage,AcpMiddleware,AcpMiddlewareContext} from './acp-gateway'
 import {configOptions,modeName,selectChoices} from './agent-catalog'
 import {modes as copilotModes,sessionModes} from './copilot-modes'
 import {defaultBrokerPath} from './mcp-server'
-import {modeCandidates,providerProfile} from './provider-profiles'
+import {matchingModeIds,providerProfile} from './provider-profiles'
 import {normalizePermissionMode} from './types'
 
 function readModes(path:string):Record<string,string>{
@@ -36,14 +36,20 @@ export function resolveDesiredMode(agent:string,availableIds:string[],{savedMode
   if(saved)return saved
  }
  if(!defaultMode)return
- if(availableIds.includes(defaultMode))return defaultMode
  const normalized=normalizePermissionMode(defaultMode)
- if(!normalized)return
- if(providerProfile(agent).id==='copilot'&&availableIds.includes('copilot:'+normalized))return 'copilot:'+normalized
- for(const candidate of modeCandidates(agent,normalized)){
-  const id=find(candidate)
-  if(id)return id
- }
+ if(!normalized)return find(defaultMode)
+ const provider=providerProfile(agent).id
+ if(provider==='vibe'&&normalized==='read-only')return
+ if(provider==='copilot'&&availableIds.includes('copilot:'+normalized))return 'copilot:'+normalized
+ return matchingModeIds(agent,normalized,availableIds)[0]
+}
+
+function matchesSelection(result:AcpMessage|undefined,expected:string,configId='mode',permission=false){
+ const current=result?.modes?.currentModeId??result?.currentModeId
+ if(!permission&&current!==undefined&&current!==expected)return false
+ const option=result?.configOptions?.find((item:AcpMessage)=>item.id===configId)
+ const value=option?.currentValue??option?.value
+ return value===undefined||value===expected
 }
 
 interface ModeOptions{
@@ -68,24 +74,27 @@ export function modePersistenceMiddleware(agent:string,opts:ModeOptions={}):AcpM
   if(typeof sessionId!=='string'||!sessionId)return
   const mode=configOptions(result,'mode')[0]
   const copilot=provider==='copilot'?sessionModes(result):undefined
-  const available=copilot?copilotModes.map(item=>item.id):[
-   ...(result.modes?.availableModes??[]).map((item:any)=>item?.id).filter((id:unknown)=>typeof id==='string'),
-   ...(mode?selectChoices(mode).map(choice=>choice.value):[]),
-  ]
-  const current=copilot?.current??result.modes?.currentModeId??mode?.currentValue??mode?.value
+  const legacy:string[]=(result.modes?.availableModes??[]).map((item:any)=>item?.id).filter((id:unknown)=>typeof id==='string')
+  const choices=mode?selectChoices(mode).map(choice=>choice.value):[]
+  const available=copilot?copilotModes.map(item=>item.id):[...legacy,...choices]
   const desired=resolveDesiredMode(provider,available,{savedMode:readModes(path)[provider],defaultMode:opts.defaultMode??env.TERN_ORCH_DEFAULT_MODE})
-  if(!desired||desired===current)return
-  const allowAll=provider==='copilot'&&configOptions(result,'permissions').find(option=>option.id==='allow_all')
+  if(!desired)return
+  const useLegacy=legacy.includes(desired)
+  const current=copilot?.current??(useLegacy?result.modes?.currentModeId:undefined)??mode?.currentValue??mode?.value
+  if(desired===current)return
+  const allowAll=provider==='copilot'?configOptions(result,'permissions').find(option=>option.id==='allow_all'):undefined
   const permission=allowAll&&copilotModes.find(item=>item.id===desired)?.permission
-  const response=permission
-   ?await context.requestAgent('session/set_config_option',{sessionId,configId:'allow_all',value:permission},5000)
+  const configId=permission?'allow_all':mode?.id
+  const value=permission??desired
+  const response=permission||!useLegacy
+   ?await context.requestAgent('session/set_config_option',{sessionId,configId,value},5000)
    :await context.requestAgent('session/set_mode',{sessionId,modeId:desired},5000)
-  if(response.error)return
+  if(response.error||!matchesSelection(response.result,value,configId,!!permission))return
   const next={...result}
-  if(!copilot&&result.modes)next.modes={...result.modes,currentModeId:desired}
+  if(!copilot&&useLegacy)next.modes={...result.modes,currentModeId:desired}
   if(result.configOptions)next.configOptions=result.configOptions.map((option:AcpMessage)=>{
    if(permission&&option===allowAll)return {...option,currentValue:permission}
-   if(!copilot&&option===mode)return {...option,currentValue:desired}
+   if(!copilot&&option===mode&&choices.includes(desired))return {...option,currentValue:desired}
    return option
   })
   return {...message,result:next}
@@ -96,10 +105,12 @@ export function modePersistenceMiddleware(agent:string,opts:ModeOptions={}):AcpM
    const request=context.request
    if(!request||message.error||request.cancelled)return
    const params=request.message.params
-   if(request.method==='session/set_mode')saveMode(params?.modeId)
-   if(request.method==='session/set_config_option'){
-    if(params?.configId==='mode')saveMode(params.value)
-    if(provider==='copilot'&&params?.configId==='allow_all'){
+   if(request.method==='session/set_mode'&&matchesSelection(message.result,params?.modeId))saveMode(params?.modeId)
+   if(request.method==='session/set_config_option'&&params?.configId){
+    const permission=provider==='copilot'&&params.configId==='allow_all'
+    if(!matchesSelection(message.result,params.value,params.configId,permission))return
+    if(params.configId==='mode'||message.result?.configOptions?.some((option:AcpMessage)=>option.id===params.configId&&option.category==='mode'))saveMode(params.value)
+    if(permission){
      const target=copilotModes.find(item=>item.permission===params.value)
      if(target)saveMode(target.id)
     }

@@ -72,7 +72,10 @@ process.stdin.on('data',d=>{
   else if(m.method==='session/new'){
   const env=m.params?.mcpServers?.[0]?.env
   if(Array.isArray(env))mcpEnv=Object.fromEntries(env.map(({name,value}:{name:string;value:string})=>[name,value]))
-  send({jsonrpc:'2.0',id:m.id,result:{sessionId:session,models:{currentModelId:'mock-model'},configOptions:[{id:'reasoning_effort',value:'high'}],modes:process.env.MOCK_WORKER_RECEIPT?{availableModes:[{id:'plan'}]}:undefined}})
+  const modes=process.env.MOCK_WORKER_ASK_MODE==='1'
+   ?{currentModeId:'plan',availableModes:[{id:'plan',name:'Plan'},{id:'ask',name:'Ask'}]}
+   :process.env.MOCK_WORKER_RECEIPT?{availableModes:[{id:'plan'}]}:undefined
+  send({jsonrpc:'2.0',id:m.id,result:{sessionId:session,models:{currentModelId:'mock-model'},configOptions:[{id:'reasoning_effort',value:'high'}],modes}})
  }
   else if(m.method==='session/prompt')void prompt(m.id,m.params)
   else if(m.id!==undefined)send({jsonrpc:'2.0',id:m.id,result:{}})
