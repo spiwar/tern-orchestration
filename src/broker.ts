@@ -4,7 +4,7 @@ import {createHmac,randomBytes,timingSafeEqual} from 'node:crypto'
 import {isDeepStrictEqual} from 'node:util'
 import {ARTIFACT_CSP,buildCanvasNode,isSafeArtifactId,readHtmlArtifact,saveHtmlArtifact,validateWidgetInput,validateWorkerWidgetInput,widgetBridgeScript,wrapHtmlArtifact} from './artifacts'
 import type {NativeAgent,WidgetRecord} from './types'
-import {questionSuffix,Store,type MonitorMessageProvenance,type WakeLink,type WakeRow} from './db'
+import {questionSuffix,Store,type OverseerMessageProvenance,type WakeLink,type WakeRow} from './db'
 import {acquireBrokerLock,releaseBrokerLock,writeJsonAtomic} from './broker-lock'
 import {compactWake,fallbackWake,workerPreamble} from './preamble'
 import {createWorktree,removeWorktree} from './worktree'
@@ -33,19 +33,19 @@ import {folderBasename,listPeerSessions,sendPeerMessage} from './peer-messaging'
 import {annotationId,sanitizeAnnotations,workerPinId,workerPinTargets,type WorkerPinTarget} from './annotations'
 import {coordinatorMcpEnv,handleMcpHttp,mcpVersionError,toolsFor,type McpEnv} from './mcp-server'
 import {isToolDetailObject,OmpToolDetails,validOmpToolDetailId} from './omp-tool-details'
-import {Monitor} from './monitor'
-import {sanitizeEvidence} from './monitor-evidence'
-import type {Action,Evidence} from './monitor-types'
+import {Overseer} from './overseer'
+import {sanitizeEvidence} from './overseer-evidence'
+import type {Action,Evidence} from './overseer-types'
 import {RemoteController} from './remote-controller'
 import {RemotePolicy} from './remote-policy'
 import {RemoteReceiver} from './remote-receiver'
 import {RemoteWire} from './remote-wire'
 import {RemoteHeadless,type HeadlessEvent} from './remote-headless'
 const ompToolNames=new Set(toolsFor('coordinator').map(t=>t.name))
-const monitorHostActions:Record<Action['action'],boolean>={configure:true,pause:true,resume:true,disable:true,review:true,dismiss:true,send:true,override:true,interrupt:true}
-const monitorCoordinatorActions:Record<Action['action'],boolean>={configure:false,pause:true,resume:true,disable:false,review:true,dismiss:true,send:true,override:true,interrupt:true}
-function isMonitorInstruction(text:string|undefined){
- return !!text&&text.trimStart().startsWith('[Monitor]')
+const overseerHostActions:Record<Action['action'],boolean>={configure:true,pause:true,resume:true,disable:true,review:true,dismiss:true,send:true,override:true,interrupt:true}
+const overseerCoordinatorActions:Record<Action['action'],boolean>={configure:false,pause:true,resume:true,disable:false,review:true,dismiss:true,send:true,override:true,interrupt:true}
+function isOverseerInstruction(text:string|undefined){
+ return !!text&&text.trimStart().startsWith('[Overseer]')
 }
 function followUpTask(tasks:string[]){
  return tasks.length===1?tasks[0]:`Follow-up instructions queued while you were working:\n\n${tasks.map((text,index)=>`${index+1}. ${text}`).join('\n\n')}`
@@ -252,7 +252,7 @@ export class Broker implements RuntimeHooks{
  private shutdown=new AbortController()
  private catalogProbes=new Map<string,Promise<void>>()
  private catalogErrors=new Map<string,string>()
- private monitorHandle?:Monitor
+ private overseerHandle?:Overseer
  private storeHandle?:Store
  private coordinatorHandle?:Coordinators
  private remoteWire?:RemoteWire
@@ -280,7 +280,8 @@ export class Broker implements RuntimeHooks{
   return this.remotePolicyHandle??=new RemotePolicy(this.opts.dataDir,this.store.db)
  }
  get coordinators(){return this.coordinatorHandle??=new Coordinators(this.store)}
- get monitor(){return this.monitorHandle??=new Monitor(this)}
+ get overseer(){return this.overseerHandle??=new Overseer(this)}
+ detachOverseer(id:string){this.overseerHandle?.detach(id)}
  attachCoordinator(input:Parameters<Coordinators['attach']>[0]):CoordinatorBinding{return this.sessions.attach(input)}
  hasRemoteApprovalTray(binding:CoordinatorBinding):boolean{
   if(this.closed)return false
@@ -296,7 +297,7 @@ export class Broker implements RuntimeHooks{
  }
  transferOwnership(sourceId:string,targetId:string,brief:boolean,workerIds?:readonly string[]):string[]{
   const moved=this.sessions.transfer(sourceId,targetId,brief,workerIds)
-  for(const workerId of moved)this.revalidateMonitorDeliveries(workerId)
+  for(const workerId of moved)this.revalidateOverseerDeliveries(workerId)
   return moved
  }
  reconcileTransfer(source:CoordinatorBinding|undefined,target:CoordinatorBinding,workerIds:readonly string[]){
@@ -336,7 +337,7 @@ export class Broker implements RuntimeHooks{
   this.pruneWorkerHistory()
   writeJsonAtomic(join(this.opts.dataDir,'broker.json'),{url,token:this.token,hostToken:this.hostToken,pid:process.pid,epoch:this.epoch,mcpHttp:this.mcpHttp})
   const recovered=this.store.recoverWorkers()
-  this.revalidateMonitorDeliveries()
+  this.revalidateOverseerDeliveries()
   for(const {workerId} of recovered)this.drainQueuedMessages(workerId)
   return this
  }
@@ -364,8 +365,8 @@ export class Broker implements RuntimeHooks{
  stop(){return this.stopping??=this.halt()}
  private async halt(){
   this.closed=true;this.sessions.close();this.shutdown.abort()
-  try{this.monitorHandle?.close()}catch{}
-  this.monitorHandle=undefined
+  try{this.overseerHandle?.close()}catch{}
+  this.overseerHandle=undefined
   try{this.remoteController?.close()}catch{}
   try{this.remoteWire?.close()}catch{}
   try{await this.remoteHeadless?.close()}catch{}
@@ -548,7 +549,27 @@ export class Broker implements RuntimeHooks{
    try{return json(await receiver.receive(await body(req)))}
    catch(error){throw this.remoteError(error)}
   }
-  if(p==='/api/monitor'||p==='/api/monitor/current'||p==='/api/monitor/action'||p==='/api/monitor/event'||p==='/api/monitor/status')return await this.monitorRoute(req,u,caller)
+  if(p==='/api/overseer/chat'){
+   if(caller.role!=='host')throw new RequestError('Overseer chat requires the host token',403)
+   this.requireWindow(req)
+   if(req.method==='GET'){
+    const id=u.searchParams.get('coordinatorId')
+    if(!id?.trim())throw new RequestError('Invalid overseer coordinator',400)
+    const offset=Number(u.searchParams.get('offset')??0)
+    if(u.searchParams.get('sessionOnly')==='1')return json({session:this.overseer.chatSession(id,offset)})
+    const since=u.searchParams.get('since')
+    if(offset===0&&since&&since===this.chatToken(id))return json({unchanged:true})
+    const session=this.overseer.chatSession(id,offset),messages=this.overseer.chat.history(id)
+    return json({session,messages,token:session&&offset===0?this.chatToken(id):undefined})
+   }
+   if(req.method!=='POST')throw new RequestError('Method not allowed',405)
+   const input=await body(req)
+   if(typeof input?.coordinatorId!=='string'||!input.coordinatorId.trim()||!Number.isSafeInteger(input.generation)||input.generation<1||typeof input.text!=='string'||!input.text.trim())throw new RequestError('Invalid overseer chat message',400)
+   server?.timeout(req,0)
+   const messages=await this.overseer.chat.send(input.coordinatorId,input.generation,input.text)
+   return json({messages,session:this.overseer.chatSession(input.coordinatorId)})
+  }
+  if(p==='/api/overseer'||p==='/api/overseer/current'||p==='/api/overseer/action'||p==='/api/overseer/event'||p==='/api/overseer/status')return await this.overseerRoute(req,u,caller)
   if(p==='/api/broker/shutdown'&&req.method==='POST'){
    if(caller.role!=='host')throw new RequestError('broker shutdown requires the host token',403)
    setTimeout(()=>void this.stop().then(this.opts.onShutdown),0)
@@ -794,20 +815,20 @@ export class Broker implements RuntimeHooks{
    }
    return json({ok:true})
   }
-  if(p==='/api/worker/monitor'&&req.method==='POST'){
+  if(p==='/api/worker/overseer'&&req.method==='POST'){
    if(caller.role!=='worker')throw new RequestError('worker capability required',403)
    const {dispatch}=caller
    if(dispatch.tokenRevokedAt!==null||dispatch.status!=='running'||!this.store.worker(dispatch.workerId)||
     this.store.activeDispatchFor(dispatch.workerId)?.id!==dispatch.id)
     throw new RequestError('worker capability does not match the active dispatch',403)
    const b=await body(req)
-   if(!b||typeof b!=='object'||Array.isArray(b))throw new RequestError('Invalid monitor event',400)
+   if(!b||typeof b!=='object'||Array.isArray(b))throw new RequestError('Invalid overseer event',400)
    if(b.worker_id!==undefined&&b.worker_id!==dispatch.workerId||b.dispatch_id!==undefined&&b.dispatch_id!==dispatch.id)
     throw new RequestError('worker capability does not match the active dispatch',403)
-   if(b.kind!=='permission')throw new RequestError('Worker monitor events must be permission evidence',400)
+   if(b.kind!=='permission')throw new RequestError('Worker overseer events must be permission evidence',400)
    const evidence=sanitizeEvidence({...b,kind:'permission',workerId:dispatch.workerId,dispatchId:dispatch.id})
-   if(!evidence)throw new RequestError('Invalid monitor event',400)
-   return json(this.monitorEvent(dispatch.workerId,dispatch.id,evidence))
+   if(!evidence)throw new RequestError('Invalid overseer event',400)
+   return json(this.overseerEvent(dispatch.workerId,dispatch.id,evidence))
   }
   if(p==='/api/worker/annotations'&&req.method==='POST')return json(this.workerAnnotations(req,caller,await body(req)))
   if(p==='/api/worker/report'&&req.method==='POST'){const b=await body(req),{workerId,dispatchId}=this.workerScope(req,caller,b);return json(this.reportDone(workerId,dispatchId,b.report))}
@@ -936,56 +957,56 @@ export class Broker implements RuntimeHooks{
   }
   return json({error:'not found'},{status:404})
  }
- private async monitorRoute(req:Request,u:URL,caller:Caller){
+ private async overseerRoute(req:Request,u:URL,caller:Caller){
   const p=u.pathname
-  if(p==='/api/monitor'){
-   if(caller.role!=='host')throw new RequestError('Monitor sessions require the host token',403)
+  if(p==='/api/overseer'){
+   if(caller.role!=='host')throw new RequestError('Overseer sessions require the host token',403)
    if(req.method==='GET'){
     const offset=Number(u.searchParams.get('offset')??0)
-    if(!Number.isSafeInteger(offset)||offset<0)throw new RequestError('Invalid monitor offset',400)
-    return json({sessions:this.monitor.sessions(offset)})
+    if(!Number.isSafeInteger(offset)||offset<0)throw new RequestError('Invalid overseer offset',400)
+    return json({sessions:this.overseer.sessions(offset)})
    }
    if(req.method!=='POST')throw new RequestError('Method not allowed',405)
    const input=await body(req)
-   if(!input||typeof input!=='object'||Array.isArray(input)||typeof input.action!=='string'||monitorHostActions[input.action as Action['action']]!==true)throw new RequestError('Invalid monitor action',400)
-   return json(await this.monitor.action(input as Action))
+   if(!input||typeof input!=='object'||Array.isArray(input)||typeof input.action!=='string'||overseerHostActions[input.action as Action['action']]!==true)throw new RequestError('Invalid overseer action',400)
+   return json(await this.overseer.action(input as Action))
   }
-  if(caller.role!=='coordinator')throw new RequestError('Monitor requires an attached coordinator session',403)
-  const binding=this.monitorBinding(req,p==='/api/monitor/action'||p==='/api/monitor/event')
-  if(p==='/api/monitor/current'){
+  if(caller.role!=='coordinator')throw new RequestError('Overseer requires an attached coordinator session',403)
+  const binding=this.overseerBinding(req,p==='/api/overseer/action'||p==='/api/overseer/event')
+  if(p==='/api/overseer/current'){
    if(req.method!=='GET')throw new RequestError('Method not allowed',405)
    const offset=Number(u.searchParams.get('offset')??0)
-   if(!Number.isSafeInteger(offset)||offset<0)throw new RequestError('Invalid monitor offset',400)
-   return json(this.monitor.snapshot(binding,offset))
+   if(!Number.isSafeInteger(offset)||offset<0)throw new RequestError('Invalid overseer offset',400)
+   return json(this.overseer.snapshot(binding,offset))
   }
-  if(p==='/api/monitor/status'){
+  if(p==='/api/overseer/status'){
    if(req.method!=='GET')throw new RequestError('Method not allowed',405)
-   return json(this.monitor.status(binding))
+   return json(this.overseer.status(binding))
   }
-  if(p==='/api/monitor/action'){
+  if(p==='/api/overseer/action'){
    if(req.method!=='POST')throw new RequestError('Method not allowed',405)
    const input=await body(req)
-   if(!input||typeof input!=='object'||Array.isArray(input)||typeof input.action!=='string'||monitorCoordinatorActions[input.action as Action['action']]!==true)
-    throw new RequestError('Monitor action is not available to coordinators',403)
-   if(input.coordinatorId!==undefined&&input.coordinatorId!==binding.id)throw new RequestError('monitor action coordinator does not match binding',403)
-   if(input.generation!==undefined&&input.generation!==binding.generation)throw new RequestError('stale monitor generation',409)
+   if(!input||typeof input!=='object'||Array.isArray(input)||typeof input.action!=='string'||overseerCoordinatorActions[input.action as Action['action']]!==true)
+    throw new RequestError('Overseer action is not available to coordinators',403)
+   if(input.coordinatorId!==undefined&&input.coordinatorId!==binding.id)throw new RequestError('overseer action coordinator does not match binding',403)
+   if(input.generation!==undefined&&input.generation!==binding.generation)throw new RequestError('stale overseer generation',409)
    if((input.action==='override'||input.action==='interrupt')&&input.confirmed!==true)
-    throw new RequestError('Monitor override and interrupt require confirmation',400)
+    throw new RequestError('Overseer override and interrupt require confirmation',400)
    this.requireBinding(binding)
-   const result=await this.monitor.action({...input,coordinatorId:binding.id,generation:binding.generation} as Action)
+   const result=await this.overseer.action({...input,coordinatorId:binding.id,generation:binding.generation} as Action)
    this.requireBinding(binding)
-   return json({...this.monitor.snapshot(binding),delivery:result.delivery})
+   return json({...this.overseer.snapshot(binding),delivery:result.delivery})
   }
-  if(p==='/api/monitor/event'){
+  if(p==='/api/overseer/event'){
    if(req.method!=='POST')throw new RequestError('Method not allowed',405)
    const input=await body(req)
-   if(!input||typeof input!=='object'||Array.isArray(input))throw new RequestError('Invalid monitor event',400)
+   if(!input||typeof input!=='object'||Array.isArray(input))throw new RequestError('Invalid overseer event',400)
    const sessionId=input.sessionId
-   if(sessionId!==undefined&&typeof sessionId!=='string')throw new RequestError('Invalid monitor session',400)
-   if(sessionId!==undefined&&sessionId!==binding.sessionId)throw new RequestError('monitor event session does not match binding',403)
-   const evidence=this.monitorEvidence(input,binding)
-   if(!evidence)throw new RequestError('Invalid monitor event',400)
-   return json(this.monitor.event(binding,evidence))
+   if(sessionId!==undefined&&typeof sessionId!=='string')throw new RequestError('Invalid overseer session',400)
+   if(sessionId!==undefined&&sessionId!==binding.sessionId)throw new RequestError('overseer event session does not match binding',403)
+   const evidence=this.overseerEvidence(input,binding)
+   if(!evidence)throw new RequestError('Invalid overseer event',400)
+   return json(this.overseer.event(binding,evidence))
   }
   throw new RequestError('not found',404)
  }
@@ -1037,7 +1058,7 @@ export class Broker implements RuntimeHooks{
    /\b(stale|expired|changed)\b/i.test(message)?409:/read.only|foreign|scope|belong|does not match|forbidden|denied|not allowed|permission/i.test(message)?403:400
   return new RequestError(message,status)
  }
- private monitorBinding(req:Request,write:boolean){
+ private overseerBinding(req:Request,write:boolean){
   const pane=req.headers.get('x-tern-pane'),connection=req.headers.get('x-tern-connection'),generation=req.headers.get('x-tern-generation')
   if(!pane||!connection||!generation)throw new RequestError('coordinator binding headers are required',400)
   if(!/^\d+$/.test(generation))throw new RequestError('invalid coordinator generation',400)
@@ -1046,12 +1067,12 @@ export class Broker implements RuntimeHooks{
   if(binding.generation!==Number(generation))throw new RequestError('stale coordinator attachment',409)
   return binding
  }
- private monitorEvidence(input:any,binding:CoordinatorBinding){
+ private overseerEvidence(input:any,binding:CoordinatorBinding){
   const {sessionId,...raw}=input
-  if(typeof raw.workerId==='string'&&!raw.workerId)throw new RequestError('Invalid monitor worker',400)
-  if(typeof raw.dispatchId==='string'&&!raw.dispatchId)throw new RequestError('Invalid monitor dispatch',400)
-  if(raw.workerId!==undefined&&typeof raw.workerId!=='string')throw new RequestError('Invalid monitor worker',400)
-  if(raw.dispatchId!==undefined&&typeof raw.dispatchId!=='string')throw new RequestError('Invalid monitor dispatch',400)
+  if(typeof raw.workerId==='string'&&!raw.workerId)throw new RequestError('Invalid overseer worker',400)
+  if(typeof raw.dispatchId==='string'&&!raw.dispatchId)throw new RequestError('Invalid overseer dispatch',400)
+  if(raw.workerId!==undefined&&typeof raw.workerId!=='string')throw new RequestError('Invalid overseer worker',400)
+  if(raw.dispatchId!==undefined&&typeof raw.dispatchId!=='string')throw new RequestError('Invalid overseer dispatch',400)
   if(raw.workerId!==undefined){
    this.sessions.guardWorker(binding,raw.workerId)
    if(!this.store.worker(raw.workerId))throw new RequestError('worker does not belong to this coordinator',403)
@@ -1064,25 +1085,25 @@ export class Broker implements RuntimeHooks{
   }
   return sanitizeEvidence(raw)
  }
- private monitorActive(coordinatorId:string){
-  if(this.monitorHandle)return true
-  try{return !!this.storeHandle?.db.query<{one:number},[string]>('SELECT 1 AS one FROM monitor_policies WHERE coordinatorId=?').get(coordinatorId)}catch{return false}
+ private overseerActive(coordinatorId:string){
+  if(this.overseerHandle)return true
+  try{return !!this.storeHandle?.db.query<{one:number},[string]>('SELECT 1 AS one FROM overseer_policies WHERE coordinatorId=?').get(coordinatorId)}catch{return false}
  }
- private monitorPolicyState(coordinatorId:string){
+ private overseerPolicyState(coordinatorId:string){
   try{
    return this.storeHandle?.db.query<{paused:number;epoch:string;generation:number},[string]>(
-    'SELECT paused,epoch,generation FROM monitor_policies WHERE coordinatorId=?'
+    'SELECT paused,epoch,generation FROM overseer_policies WHERE coordinatorId=?'
    ).get(coordinatorId)
   }catch{return undefined}
  }
- private monitorDecisionState(id:string){
+ private overseerDecisionState(id:string){
   try{
    return this.storeHandle?.db.query<{coordinatorId:string;dispatchId:string|null;action:string},[string]>(
-    'SELECT coordinatorId,dispatchId,action FROM monitor_decisions WHERE id=?'
+    'SELECT coordinatorId,dispatchId,action FROM overseer_decisions WHERE id=?'
    ).get(id)
   }catch{return undefined}
  }
- private monitorProvenanceValid(p:MonitorMessageProvenance,workerId:string):boolean{
+ private overseerProvenanceValid(p:OverseerMessageProvenance,workerId:string):boolean{
   if(this.closed||!p||typeof p.decisionId!=='string'||!p.decisionId||typeof p.coordinatorId!=='string'||!p.coordinatorId||
    typeof p.dispatchId!=='string'||!p.dispatchId||typeof p.epoch!=='string'||typeof p.brokerEpoch!=='string')return false
   if(p.brokerEpoch!==this.epoch)return false
@@ -1090,17 +1111,18 @@ export class Broker implements RuntimeHooks{
   if(!worker||worker.dismissed||worker.coordinatorId!==p.coordinatorId)return false
   const binding=this.coordinators.byId(p.coordinatorId)
   if(!binding||!binding.connection||binding.readOnly||binding.generation!==p.generation)return false
-  const policy=this.monitorPolicyState(p.coordinatorId)
+  const policy=this.overseerPolicyState(p.coordinatorId)
   if(!policy||policy.paused||policy.epoch!==p.epoch||policy.generation!==p.generation)return false
-  const decision=this.monitorDecisionState(p.decisionId)
-  if(!decision||decision.coordinatorId!==p.coordinatorId||decision.dispatchId!==p.dispatchId)return false
-  if(!['pending','sending','queued','interrupting'].includes(decision.action))return false
-  if(this.store.latestDispatchFor(workerId)?.id!==p.dispatchId)return false
-  return true
+  if(!p.decisionId.startsWith('chat:')){
+   const decision=this.overseerDecisionState(p.decisionId)
+   if(!decision||decision.coordinatorId!==p.coordinatorId||decision.dispatchId!==p.dispatchId)return false
+   if(!['pending','sending','queued','interrupting'].includes(decision.action))return false
+  }
+  return this.store.latestDispatchFor(workerId)?.id===p.dispatchId
  }
- private cancelQueuedMonitorDelivery(row:{workerId:string;messageId:string}):boolean{
+ private cancelQueuedOverseerDelivery(row:{workerId:string;messageId:string}):boolean{
   const taken=this.store.takeQueuedWorkerMessage(row.workerId,row.messageId)
-  this.store.deleteMonitorDelivery(row.messageId)
+  this.store.deleteOverseerDelivery(row.messageId)
   if(!taken)return false
   const pending=this.pendingSteers.get(row.workerId)
   if(pending?.messages.delete(row.messageId)&&!pending.messages.size)this.clearSteer(row.workerId)
@@ -1108,24 +1130,24 @@ export class Broker implements RuntimeHooks{
   if(worker){this.emitWorkerTray(worker);this.workerDirty(row.workerId)}
   return true
  }
- revalidateMonitorDeliveries(workerId?:string):number{
+ revalidateOverseerDeliveries(workerId?:string):number{
   if(this.closed)return 0
   let cancelled=0
-  for(const row of this.store.monitorDeliveries(workerId)){
-   if(this.monitorProvenanceValid(row,row.workerId))continue
-   if(this.cancelQueuedMonitorDelivery(row))cancelled++
+  for(const row of this.store.overseerDeliveries(workerId)){
+   if(this.overseerProvenanceValid(row,row.workerId))continue
+   if(this.cancelQueuedOverseerDelivery(row))cancelled++
   }
   return cancelled
  }
- cancelMonitorDeliveries(coordinatorId:string,decisionIds?:readonly string[]):number{
+ cancelOverseerDeliveries(coordinatorId:string,decisionIds?:readonly string[]):number{
   if(this.closed||typeof coordinatorId!=='string'||!coordinatorId)return 0
   let cancelled=0
-  for(const row of this.store.monitorDeliveriesForCoordinator(coordinatorId,decisionIds)){
-   if(this.cancelQueuedMonitorDelivery(row))cancelled++
+  for(const row of this.store.overseerDeliveriesForCoordinator(coordinatorId,decisionIds)){
+   if(this.cancelQueuedOverseerDelivery(row))cancelled++
   }
   return cancelled
  }
- monitorEnforcing(workerId:string):boolean{
+ overseerEnforcing(workerId:string):boolean{
   if(this.closed||typeof workerId!=='string'||!workerId)return false
   const store=this.storeHandle
   if(!store)return false
@@ -1134,13 +1156,13 @@ export class Broker implements RuntimeHooks{
   const dispatch=store.activeDispatchFor(workerId)
   if(!dispatch)return false
   const binding=this.coordinators.byId(worker.coordinatorId)
-  if(!binding||!this.monitorActive(binding.id))return false
+  if(!binding||!this.overseerActive(binding.id))return false
   try{
-   const status=this.monitor.status(binding)
+   const status=this.overseer.status(binding)
    return status.enabled===true&&status.mode==='enforce'
   }catch{return false}
  }
- monitorEvent(workerId:string,dispatchId:string,event:Evidence):{block:boolean;reason?:string}{
+ overseerEvent(workerId:string,dispatchId:string,event:Evidence):{block:boolean;reason?:string}{
   if(this.closed||typeof workerId!=='string'||typeof dispatchId!=='string'||!workerId||!dispatchId)return{block:false}
   const store=this.storeHandle
   if(!store)return{block:false}
@@ -1148,16 +1170,16 @@ export class Broker implements RuntimeHooks{
   if(!worker||!dispatch||dispatch.workerId!==workerId)return{block:false}
   if(!worker.coordinatorId)return{block:false}
   const binding=this.coordinators.byId(worker.coordinatorId)
-  if(!binding||!this.monitorActive(binding.id))return{block:false}
+  if(!binding||!this.overseerActive(binding.id))return{block:false}
   const evidence=sanitizeEvidence({...event,workerId,dispatchId})
   if(!evidence)return{block:false}
-  if(evidence.kind!=='permission'&&evidence.kind!=='tool'&&isMonitorInstruction(evidence.text))return{block:false}
+  if(evidence.kind!=='permission'&&evidence.kind!=='tool'&&isOverseerInstruction(evidence.text))return{block:false}
   try{
-   const result=this.monitor.event(binding,evidence)
+   const result=this.overseer.event(binding,evidence)
    return result.block?{block:true,...(result.reason?{reason:result.reason}:{})}:{block:false}
-  }catch(error){console.warn('Monitor event failed',error);return{block:false}}
+  }catch(error){console.warn('Overseer event failed',error);return{block:false}}
  }
- private recordMonitorWorkerEvent(worker:WorkerRecord,dispatchId:string,evidence:Evidence){
+ private recordOverseerWorkerEvent(worker:WorkerRecord,dispatchId:string,evidence:Evidence){
   if(this.closed||!worker.coordinatorId)return
   if(evidence.kind==='assignment'&&!evidence.text)return
   const store=this.storeHandle
@@ -1165,10 +1187,10 @@ export class Broker implements RuntimeHooks{
   const dispatch=store.dispatch(dispatchId)
   if(!dispatch||dispatch.workerId!==worker.id)return
   const binding=this.coordinators.byId(worker.coordinatorId)
-  if(!binding||!this.monitorActive(binding.id))return
+  if(!binding||!this.overseerActive(binding.id))return
   const sanitized=sanitizeEvidence({...evidence,workerId:worker.id,dispatchId})
   if(!sanitized)return
-  try{this.monitor.event(binding,sanitized)}catch(error){console.warn('Monitor event failed',error)}
+  try{this.overseer.event(binding,sanitized)}catch(error){console.warn('Overseer event failed',error)}
  }
  private ompToolDetail(params:URLSearchParams,coordinatorId:string){
   const id=params.get('id'),name=params.get('name')
@@ -1451,6 +1473,10 @@ export class Broker implements RuntimeHooks{
   this.emitWorkerTray(this.store.worker(target.worker.id)!)
   this.workerDirty(target.worker.id)
   return json({ok:true,delivery:'queued'})
+ }
+ private chatToken(id:string){
+  const version=this.store.db.query('SELECT total_changes() AS changes,data_version FROM pragma_data_version').get()
+  return createHmac('sha256',this.hostToken).update(JSON.stringify([id,this.coordinators.byId(id),version])).digest('hex')
  }
  private requireWindow(req:Request){
   if(req.headers.has('x-tern-connection')||new URL(req.url).searchParams.has('connection'))throw new RequestError('window client required',403)
@@ -1773,6 +1799,11 @@ export class Broker implements RuntimeHooks{
    }
   })
  }
+ overseerAlert(id:string,title:string,body:string):void{
+  const owner=this.coordinators.byId(id)
+  if(!owner?.connection||owner.readOnly)return
+  this.emitMap(this.hostWinSubs,owner.windowKey,{type:'overseer_alert',coordinatorId:id,title,body})
+ }
  sendWindowRemote(windowKey:string,event:any){
   const subs=this.hostWinSubs.get(windowKey),send=subs?.size?[...subs].at(-1):undefined
   if(!send)return false
@@ -2013,7 +2044,7 @@ export class Broker implements RuntimeHooks{
   const receipt=this.store.db.transaction(()=>{
    const name=sanitizeWorkerName(input.name)??generateWorkerName(this.workerNames(pane,windowKey,binding))
    const w=this.store.createWorker({id:workerId,name,windowKey,task:input.task,pane,cwd,agent,model,effort:input.effort,mode,status:'queued',worktreePath,worktreeBranch,coordinatorId:binding?.id})
-   const d=this.store.createDispatch({workerId:w.id,task:input.task,clientRequestId:input.client_request_id,token:this.nextDispatchToken(w.id),assignment:isMonitorInstruction(input.task)?'':undefined})
+   const d=this.store.createDispatch({workerId:w.id,task:input.task,clientRequestId:input.client_request_id,token:this.nextDispatchToken(w.id),assignment:isOverseerInstruction(input.task)?'':undefined})
    const receipt={worker_id:w.id,dispatch_id:d.id,status:'running' as const}
    if(key)this.store.putIdempotent(key,receipt)
    return receipt
@@ -2043,8 +2074,8 @@ export class Broker implements RuntimeHooks{
   const w=this.store.worker(workerId)!,d=this.store.dispatch(dispatchId)!
   this.clearRuntimeTimer(workerId)
   const running=this.store.updateWorker(workerId,{status:'running',startedAt:w.startedAt??now()})
-  const assignment=this.store.dispatchAssignment(dispatchId)??(isMonitorInstruction(d.task)?'':d.task)
-  this.recordMonitorWorkerEvent(running,dispatchId,{kind:'assignment',status:'running',text:assignment,at:now()})
+  const assignment=this.store.dispatchAssignment(dispatchId)??(isOverseerInstruction(d.task)?'':d.task)
+  this.recordOverseerWorkerEvent(running,dispatchId,{kind:'assignment',status:'running',text:assignment,at:now()})
   const {promise,resolve}=Promise.withResolvers<void>()
   this.inFlight.set(workerId,promise.finally(()=>{
    this.inFlight.delete(workerId)
@@ -2116,7 +2147,7 @@ export class Broker implements RuntimeHooks{
   }).join('\n')
  }
  finish(workerId:string,dispatchId:string,status:WorkerOutcome,patch:Partial<WorkerRecord>={},wake?:string){
-  this.revalidateMonitorDeliveries(workerId)
+  this.revalidateOverseerDeliveries(workerId)
   if(wake!==undefined){
    const merged=mergeVisualReceipts([...suppressedVisualReceipts(this.store,workerId,dispatchId),visualReceipt(this.store,workerId,dispatchId)])
    if(merged.widgets.length||merged.annotations)wake+=visualReceiptPrefix+visualMetaText(merged)
@@ -2139,7 +2170,7 @@ export class Broker implements RuntimeHooks{
    this.questions.delete(id)
   }
   for(const retracted of settled.retracted)this.retractWake(retracted)
-  this.recordMonitorWorkerEvent(settled.worker,dispatchId,status==='stopped'
+  this.recordOverseerWorkerEvent(settled.worker,dispatchId,status==='stopped'
    ?{kind:'interrupted',status,text:patch.summary??'Worker interrupted',at:now()}
    :{kind:'completion',status,text:patch.summary??patch.error??(status==='failed'?'Worker failed':'Worker completed'),at:now()})
   this.emitWorkerTray(settled.worker)
@@ -2416,20 +2447,20 @@ export class Broker implements RuntimeHooks{
   this.launchFollowUp(id,dispatch)
   return {worker_id:id,dispatch_id:dispatch.id}
  }
- async sendToWorker(workerId:string,task:string,mode:FollowUpMode='queue',binding?:CoordinatorBinding,attachments?:WorkerImage[],monitor?:MonitorMessageProvenance){
+ async sendToWorker(workerId:string,task:string,mode:FollowUpMode='queue',binding?:CoordinatorBinding,attachments?:WorkerImage[],overseer?:OverseerMessageProvenance){
   const worker=this.store.worker(workerId)
   if(!worker)return{error:'unknown worker'}
   if(typeof task!=='string')throw new Error('Invalid worker task')
   const images=attachments===undefined?[]:validateImages(attachments,this.store.queuedWorkerMessages(workerId).flatMap(m=>m.images??[]))
   if(images.length&&worker.supportsImages!==true)throw new Error('Worker does not support image input')
   if(!task.trim()&&!images.length)throw new Error('A task or image is required')
-  if(monitor&&!this.monitorProvenanceValid(monitor,workerId))return{error:'monitor intervention is stale'}
+  if(overseer&&!this.overseerProvenanceValid(overseer,workerId))return{error:'overseer intervention is stale'}
   const rt=this.runtimes.get(workerId)
   const busy=this.workerBusy(workerId)
   let steerFallback=false
   const enqueue=(text:string,img?:WorkerImage[])=>{
    const message=this.store.enqueueWorkerMessage(workerId,text,img)
-   if(monitor)this.store.recordMonitorDelivery(message.id,workerId,monitor)
+   if(overseer)this.store.recordOverseerDelivery(message.id,workerId,overseer)
    return message
   }
   if((mode==='steer'||mode==='steer_after_tool')&&busy){
@@ -2438,6 +2469,10 @@ export class Broker implements RuntimeHooks{
     let result:SteerResult=false
     try{result=await rt.steer(task)}catch{}
     if(this.closed)return{error:'broker stopped'}
+    if(result&&overseer){
+     if(binding)this.requireBinding(binding)
+     if(!this.overseerProvenanceValid(overseer,workerId))return{error:'overseer intervention is stale'}
+    }
     if(result==='startedNewTurn'){
      this.output(workerId,active.id,'system',adapterTurnHeader+task)
      return{worker_id:workerId,delivery:'adapter_started' as const,reused_session:true,next:'The adapter started a separate turn. No broker dispatch or completion wake is available for it.'}
@@ -2448,7 +2483,7 @@ export class Broker implements RuntimeHooks{
     }
     if(this.stoppedTurns.has(turn))return{error:'follow-up cancelled'}
    }
-   if(monitor&&!this.monitorProvenanceValid(monitor,workerId))return{error:'monitor intervention is stale'}
+   if(overseer&&!this.overseerProvenanceValid(overseer,workerId))return{error:'overseer intervention is stale'}
    if(binding){
     this.requireBinding(binding)
     this.sessions.guardWorker(binding,workerId)
@@ -2476,8 +2511,8 @@ export class Broker implements RuntimeHooks{
    }
    return this.queuedReceipt(workerId,message.id,steerFallback)
   }
-  if(images.length||monitor)enqueue(task,images)
-  const dispatch=this.drainQueuedMessages(workerId,images.length||monitor?undefined:task)!
+  if(images.length||overseer)enqueue(task,images)
+  const dispatch=this.drainQueuedMessages(workerId,images.length||overseer?undefined:task)!
   return{worker_id:workerId,dispatch_id:dispatch.id,delivery:'started' as const,reused_session:true,next:workerCompletion}
  }
  private workerBusy(workerId:string){
@@ -2573,14 +2608,14 @@ export class Broker implements RuntimeHooks{
  }
  private claimFollowUp(workerId:string,task?:string,assignmentOverride?:string){
   const queued=this.store.queuedWorkerMessages(workerId,false)
-  const monitorIds=new Set(this.store.monitorDeliveriesForWorker(workerId).map(row=>row.messageId))
+  const overseerIds=new Set(this.store.overseerDeliveriesForWorker(workerId).map(row=>row.messageId))
   const tasks=queued.map(message=>message.task)
   if(task!==undefined)tasks.push(task)
   if(!tasks.length)return
   const instruction=followUpTask(tasks)
-  const assignmentTasks=queued.filter(message=>!monitorIds.has(message.id)&&!isMonitorInstruction(message.task)).map(message=>message.task)
+  const assignmentTasks=queued.filter(message=>!overseerIds.has(message.id)&&!isOverseerInstruction(message.task)).map(message=>message.task)
   if(task!==undefined){
-   const direct=assignmentOverride??(isMonitorInstruction(task)?'':task)
+   const direct=assignmentOverride??(isOverseerInstruction(task)?'':task)
    if(direct)assignmentTasks.push(direct)
   }
   const assignment=assignmentTasks.length?followUpTask(assignmentTasks):''
@@ -2600,7 +2635,7 @@ export class Broker implements RuntimeHooks{
  }
  private drainQueuedMessages(workerId:string,task?:string){
   if(!this.canDrain(workerId,task))return
-  this.revalidateMonitorDeliveries(workerId)
+  this.revalidateOverseerDeliveries(workerId)
   if(!this.canDrain(workerId,task))return
   const dispatch=this.store.db.transaction(()=>this.claimFollowUp(workerId,task)).immediate()
   if(dispatch)this.launchFollowUp(workerId,dispatch)
@@ -2972,7 +3007,7 @@ export class Broker implements RuntimeHooks{
     this.store.updateHandoffState(handoffId,'committed',{targetPane,targetWindowKey,workersTransferred:[],targetCoordinatorId:destination?.id})
     committed=true
    }
-   for(const workerId of workersTransferred)this.revalidateMonitorDeliveries(workerId)
+   for(const workerId of workersTransferred)this.revalidateOverseerDeliveries(workerId)
    const complete={...receipt,launched:true,source_pane:sourcePane||undefined,target_pane:targetPane,workers_transferred:workersTransferred}
    this.store.db.transaction(()=>{
     this.store.updateHandoffState(handoffId,'delivered',{targetPane,targetWindowKey,workersTransferred,targetCoordinatorId:destination?.id,error:null})
@@ -3042,8 +3077,8 @@ export class Broker implements RuntimeHooks{
   for(const pane of this.workerPanes(worker))this.emitPaneUpdate(pane)
   this.notifyStatus()
  }
- private emitPaneUpdate(pane:string,monitor=false){
-  const event=monitor?{type:'update',monitor:true}:{type:'update'}
+ private emitPaneUpdate(pane:string,overseer=false){
+  const event=overseer?{type:'update',overseer:true}:{type:'update'}
   this.emitMap(this.traySubs,pane,event)
   this.emitMap(this.ompSubs,pane,event)
  }

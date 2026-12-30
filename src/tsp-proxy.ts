@@ -5,11 +5,11 @@ import {jobWidgetNode,parseJobProgress} from './job-progress'
 export {tapeNode} from './fleet-chrome'
 import {WorkerReview,type PlanDecision} from './plan-review'
 import {ReviewEditor} from './review-notes'
-import {MONITOR_CARD_ID,MONITOR_EDITOR_ID,isActiveMonitorDecision,monitorCardNode,monitorPaused} from './monitor-card'
+import {OVERSEER_CARD_ID,OVERSEER_EDITOR_ID,isActiveOverseerDecision,overseerCardNode,overseerPaused} from './overseer-card'
 import {remoteApprovalCard} from './remote-approval-card'
 import type {Decision} from './remote-policy'
 import type {RemoteApproval} from './remote-wire'
-import type {Snapshot} from './monitor-types'
+import type {Snapshot} from './overseer-types'
 import {asBlob,thumbnails,WorkerImages} from './worker-images'
 import type {FollowUpMode,HandoffToolSummary,HandoffTurn,NativeAgent,NormalizedPermissionMode,PlanStep,TrayWorkerSnapshot,WorkerImage,WorkerStatus,WorkerView,WorkerThumbnail} from './types'
 import {isDeepStrictEqual} from 'node:util'
@@ -26,7 +26,7 @@ import {handoffMode,providerProfile,providerProfiles} from './provider-profiles'
 import {handoffNextStep,parseHandoffHeader,type ParsedHandoffHeader} from './handoff'
 import {defaultBrokerPath} from './mcp-server'
 import {SessionIdentityTracker} from './session-identity'
-import {TraySession,type MonitorActionResult} from './tray-session'
+import {TraySession,type OverseerActionResult} from './tray-session'
 import {AcpWakes} from './acp-wakes'
 import {workspaceDirectory} from './workspace'
 import {configureVisuals} from './visual-guidance'
@@ -1153,7 +1153,7 @@ export interface TspEvents extends ComposerEvents{
  modeChanged?(mode:NormalizedPermissionMode):void
  modelChanged?(model:string):void
  nativeAgents?(agents:NativeAgent[]):void
- monitorAction?(action:'pause'|'resume'|'review'|'dismiss'|'send',input?:{id?:string;text?:string}):boolean|void|Promise<boolean|void|MonitorActionResult>
+ overseerAction?(action:'pause'|'resume'|'review'|'dismiss'|'send',input?:{id?:string;text?:string}):boolean|void|Promise<boolean|void|OverseerActionResult>
  remoteDecision?(requestId:string,decision:Decision):Promise<boolean>
  resumeOutput?(bytes:Uint8Array):void
  loadReadImage?(path:string):Promise<LoadedReadImage|undefined>
@@ -1176,27 +1176,27 @@ function batchRefs(encoded:unknown){
  }catch{}
 }
 type MountedRow=RowState&{node:ViewNode;parentId:string}
-type MonitorEdit={decisionId:string;editor:ReviewEditor;sending?:boolean;error?:string;token:number}
-type ParsedMonitorAction={ok:true;delivery?:string;snapshot?:Snapshot}|{ok:false;error:string}
-function parseMonitorAction(value:unknown):ParsedMonitorAction{
- if(value===false)return {ok:false,error:'Monitor action rejected'}
+type OverseerEdit={decisionId:string;editor:ReviewEditor;sending?:boolean;error?:string;token:number}
+type ParsedOverseerAction={ok:true;delivery?:string;snapshot?:Snapshot}|{ok:false;error:string}
+function parseOverseerAction(value:unknown):ParsedOverseerAction{
+ if(value===false)return {ok:false,error:'Overseer action rejected'}
  if(value===true||value===undefined||value===null)return {ok:true}
  if(typeof value==='object'){
   const result=value as {ok?:unknown;error?:unknown;delivery?:unknown;snapshot?:Snapshot}
-  if(result.ok===false)return {ok:false,error:typeof result.error==='string'&&result.error.trim()?result.error.trim():'Monitor action rejected'}
+  if(result.ok===false)return {ok:false,error:typeof result.error==='string'&&result.error.trim()?result.error.trim():'Overseer action rejected'}
   if(result.ok===true)return {ok:true,delivery:typeof result.delivery==='string'?result.delivery:undefined,snapshot:result.snapshot}
  }
  return {ok:true}
 }
-function monitorReceipt(snapshot:Snapshot|undefined,id:string){
+function overseerReceipt(snapshot:Snapshot|undefined,id:string){
  if(!snapshot)return
  const direct=snapshot.delivery
  if(direct==='queued'||direct==='injected'||direct==='interrupted'||direct==='unavailable')return direct
  const action=(snapshot.history??[]).find(item=>item?.id===id&&item.coordinatorId===snapshot.coordinatorId&&item.generation===snapshot.generation)?.action
  return action==='queued'||action==='injected'||action==='interrupted'||action==='unavailable'?action:undefined
 }
-function monitorError(error:unknown){
- return error instanceof Error&&error.message?error.message:String(error||'Monitor action failed')
+function overseerError(error:unknown){
+ return error instanceof Error&&error.message?error.message:String(error||'Overseer action failed')
 }
 type DetailRequest={settled:boolean;result?:CoordinatorCall['result'];pending:boolean;value?:Record<string,unknown>}
 function retryDetail(request:DetailRequest,call:CoordinatorCall){
@@ -1919,13 +1919,13 @@ export class TspProxy{
  private suppressedNativePeekId:string|undefined
  private nativeTrayOrderDirty=false
  private lastProviderAt=0
- private monitor?:Snapshot
- private monitorEdit?:MonitorEdit
- private monitorNotice?:{kind:'receipt'|'error';text:string;coordinatorId:string;generation:number}
- private monitorSendToken=0
- private monitorActionToken=0
- private monitorMounted?:ViewNode
- private monitorAnchor:string|null=null
+ private overseer?:Snapshot
+ private overseerEdit?:OverseerEdit
+ private overseerNotice?:{kind:'receipt'|'error';text:string;coordinatorId:string;generation:number}
+ private overseerSendToken=0
+ private overseerActionToken=0
+ private overseerMounted?:ViewNode
+ private overseerAnchor:string|null=null
  private remoteApproval?:RemoteApproval
  private remoteApprovalMounted?:ViewNode
  private remoteApprovalAnchor:string|null=null
@@ -2170,7 +2170,7 @@ export class TspProxy{
   this.flushWorkerChat()
   this.flushWidgets()
   this.flushReadPreviews()
-  this.flushMonitor()
+  this.flushOverseer()
   this.flushRemoteApproval()
   this.flushTray()
  }
@@ -2228,7 +2228,7 @@ export class TspProxy{
      if(surfaceChanged)this.clearWorkerPins()
      if(this.screen){this.screen=undefined;void this.refreshWorkerChat()}
      if(surfaceChanged){
-      this.monitorMounted=undefined;this.monitorAnchor=null
+      this.overseerMounted=undefined;this.overseerAnchor=null
       this.remoteApprovalMounted=undefined;this.remoteApprovalAnchor=null
       this.clearRemoteApproval(false)
       this.cancelSessionInput()
@@ -2266,7 +2266,7 @@ export class TspProxy{
       if(this.mainChildIds.size||this.mountedWidgets.size)this.mainSeen=true
      }
     }else if(verb==='x'&&j.id===this.surfaceId){
-     this.monitorMounted=undefined;this.monitorAnchor=null
+     this.overseerMounted=undefined;this.overseerAnchor=null
      this.remoteApprovalMounted=undefined;this.remoteApprovalAnchor=null
      this.clearRemoteApproval(false)
      const draining=this.rosterDrain?.sequence!==undefined
@@ -3467,7 +3467,7 @@ export class TspProxy{
      this.wakePrompts.clear();changedWakes.clear()
      this.forgetMainTree('main',ops,changedWakes)
      this.mainChildIds.clear();this.hiddenMainIds.clear()
-     this.monitorMounted=undefined;this.monitorAnchor=null
+     this.overseerMounted=undefined;this.overseerAnchor=null
      this.remoteApprovalMounted=undefined;this.remoteApprovalAnchor=null
      this.mainSeen=true
      for(const child of node?.c??[]){add(child.id,child);this.trackMainTree(child,'main',changedWakes,changedReads,ops)}
@@ -3486,7 +3486,7 @@ export class TspProxy{
     if(id==='main'){this.wakePrompts.clear();changedWakes.clear()}
     if(id==='main'||this.nodeParent.has(id))this.forgetMainTree(id,ops,changedWakes)
     this.mainChildIds.delete(id);this.hiddenMainIds.delete(id);hide.delete(id)
-    if(id==='main'){this.mainSeen=false;this.mainChildIds.clear();this.hiddenMainIds.clear();hide.clear();this.monitorMounted=undefined;this.monitorAnchor=null;this.remoteApprovalMounted=undefined;this.remoteApprovalAnchor=null}
+    if(id==='main'){this.mainSeen=false;this.mainChildIds.clear();this.hiddenMainIds.clear();hide.clear();this.overseerMounted=undefined;this.overseerAnchor=null;this.remoteApprovalMounted=undefined;this.remoteApprovalAnchor=null}
     if(id==='dock')this.resetDock()
     else this.forgetDockTree(id)
    }else if(op==='move'){
@@ -3703,7 +3703,7 @@ export class TspProxy{
   for(const id of hide)if(this.viewingWorkerId||this.wakePrompts.get(id)?.receipts.length)ops.push(['set',id,{hidden:true}])
   this.wakeReceiptOps(ops,changedWakes)
   if(changedWakes.size)this.toolDisplayHeads.refreshWorkers(ops)
-  ops.push(...this.inlineAgentOps(),...this.readPreviewOps(),...this.monitorOps(),...this.remoteApprovalOps())
+  ops.push(...this.inlineAgentOps(),...this.readPreviewOps(),...this.overseerOps(),...this.remoteApprovalOps())
   this.syncWorkingLabel(ops)
   if(!this.nativeTrayId)return changedWakes
   const native=this.dockNodes.get(this.nativeTrayId)!
@@ -4557,8 +4557,8 @@ export class TspProxy{
   const queuedPicker=this.pendingInjectedOps.some(group=>group.some(([op,id])=>op==='add'&&id===rosterId))
   this.pendingInjectedOps.length=0
   const ops:any[]=[]
-  if(this.monitorMounted){ops.push(['del',MONITOR_CARD_ID]);this.monitorMounted=undefined;this.monitorAnchor=null}
-  this.monitor=undefined;this.monitorEdit=undefined;this.monitorNotice=undefined;this.monitorSendToken++;this.monitorActionToken++
+  if(this.overseerMounted){ops.push(['del',OVERSEER_CARD_ID]);this.overseerMounted=undefined;this.overseerAnchor=null}
+  this.overseer=undefined;this.overseerEdit=undefined;this.overseerNotice=undefined;this.overseerSendToken++;this.overseerActionToken++
   if(remoteApprovalCardId)ops.push(['del',remoteApprovalCardId])
   this.dismissPreview(ops)
   this.retireRoster(ops,queuedPicker)
@@ -4695,244 +4695,244 @@ export class TspProxy{
    this.flushWorkerChat()
   }else if(this.workerRequest)void this.refreshWorkerChat()
  }
- setMonitor(snapshot?:Snapshot|null){
+ setOverseer(snapshot?:Snapshot|null){
   if(!snapshot||snapshot.state==='off'){
-   this.monitor=undefined;this.monitorEdit=undefined;this.monitorNotice=undefined;this.monitorSendToken++;this.monitorActionToken++
-   this.flushMonitor();return
+   this.overseer=undefined;this.overseerEdit=undefined;this.overseerNotice=undefined;this.overseerSendToken++;this.overseerActionToken++
+   this.flushOverseer();return
   }
-  const previous=this.monitor
+  const previous=this.overseer
   if(previous&&(previous.coordinatorId!==snapshot.coordinatorId||previous.generation!==snapshot.generation)){
-   this.monitorEdit=undefined
-   this.monitorNotice=undefined
-   this.monitorSendToken++
-   this.monitorActionToken++
+   this.overseerEdit=undefined
+   this.overseerNotice=undefined
+   this.overseerSendToken++
+   this.overseerActionToken++
   }
-  this.monitor=snapshot
-  if(this.monitorNotice&&(this.monitorNotice.coordinatorId!==snapshot.coordinatorId||this.monitorNotice.generation!==snapshot.generation))this.monitorNotice=undefined
-  if(this.monitorEdit&&!this.monitorEdit.sending){
-   const decision=this.monitorDecision(this.monitorEdit.decisionId)
-   if((decision&&!isActiveMonitorDecision(decision))||monitorPaused(snapshot)){
-    if(this.monitorEdit.error)this.monitorNotice={kind:'error',text:this.monitorEdit.error,coordinatorId:snapshot.coordinatorId,generation:snapshot.generation}
-    this.monitorEdit=undefined
-    this.monitorSendToken++
+  this.overseer=snapshot
+  if(this.overseerNotice&&(this.overseerNotice.coordinatorId!==snapshot.coordinatorId||this.overseerNotice.generation!==snapshot.generation))this.overseerNotice=undefined
+  if(this.overseerEdit&&!this.overseerEdit.sending){
+   const decision=this.overseerDecision(this.overseerEdit.decisionId)
+   if((decision&&!isActiveOverseerDecision(decision))||overseerPaused(snapshot)){
+    if(this.overseerEdit.error)this.overseerNotice={kind:'error',text:this.overseerEdit.error,coordinatorId:snapshot.coordinatorId,generation:snapshot.generation}
+    this.overseerEdit=undefined
+    this.overseerSendToken++
    }
   }
-  this.flushMonitor()
+  this.flushOverseer()
  }
- private clearMonitorEdit(){
-  this.monitorEdit=undefined
-  this.monitorSendToken++
+ private clearOverseerEdit(){
+  this.overseerEdit=undefined
+  this.overseerSendToken++
  }
- private setMonitorActionError(message:string){
-  const snapshot=this.monitor
-  if(snapshot)this.monitorNotice={kind:'error',text:message,coordinatorId:snapshot.coordinatorId,generation:snapshot.generation}
+ private setOverseerActionError(message:string){
+  const snapshot=this.overseer
+  if(snapshot)this.overseerNotice={kind:'error',text:message,coordinatorId:snapshot.coordinatorId,generation:snapshot.generation}
  }
- private monitorDecision(id:string){
-  const snapshot=this.monitor
+ private overseerDecision(id:string){
+  const snapshot=this.overseer
   if(!snapshot||typeof id!=='string'||!id)return
   return (snapshot.history??[]).find(decision=>decision?.id===id&&decision.coordinatorId===snapshot.coordinatorId&&decision.generation===snapshot.generation)
  }
- private monitorActionDecision(id:string){
-  const snapshot=this.monitor
-  if(!snapshot||this.events.readOnly?.()||monitorPaused(snapshot))return
-  const decision=this.monitorDecision(id)
-  return decision&&isActiveMonitorDecision(decision)?decision:undefined
+ private overseerActionDecision(id:string){
+  const snapshot=this.overseer
+  if(!snapshot||this.events.readOnly?.()||overseerPaused(snapshot))return
+  const decision=this.overseerDecision(id)
+  return decision&&isActiveOverseerDecision(decision)?decision:undefined
  }
- private monitorEditTarget(id:string){
-  const snapshot=this.monitor
-  if(!snapshot||this.events.readOnly?.()||monitorPaused(snapshot)||typeof id!=='string'||!id)return
-  const decision=this.monitorDecision(id)
-  if(decision)return isActiveMonitorDecision(decision)?decision.id:undefined
+ private overseerEditTarget(id:string){
+  const snapshot=this.overseer
+  if(!snapshot||this.events.readOnly?.()||overseerPaused(snapshot)||typeof id!=='string'||!id)return
+  const decision=this.overseerDecision(id)
+  if(decision)return isActiveOverseerDecision(decision)?decision.id:undefined
   return id
  }
- private monitorCard(){
-  if(!this.monitor||this.monitor.state==='off')return
-  const edit=this.monitorEdit,notice=this.monitorNotice
-  return monitorCardNode(this.monitor,{
-   readOnly:!!this.events.readOnly?.(),editing:edit?.decisionId,editingPaged:!!edit&&!this.monitorDecision(edit.decisionId),draft:edit?.editor.text,cursor:edit?.editor.cursor,
+ private overseerCard(){
+  if(!this.overseer||this.overseer.state==='off')return
+  const edit=this.overseerEdit,notice=this.overseerNotice
+  return overseerCardNode(this.overseer,{
+   readOnly:!!this.events.readOnly?.(),editing:edit?.decisionId,editingPaged:!!edit&&!this.overseerDecision(edit.decisionId),draft:edit?.editor.text,cursor:edit?.editor.cursor,
    sending:edit?.sending===true,
    error:edit?.error??(notice?.kind==='error'?notice.text:undefined),
    receipt:notice?.kind==='receipt'?notice.text:undefined,
    hidden:!!this.activeWorkerId||!!this.screen,
   })
  }
- private monitorOps(){
+ private overseerOps(){
   const ops:any[]=[]
   if(!this.mainSeen&&!this.composerSeen)return ops
-  const desired=this.monitorCard()
+  const desired=this.overseerCard()
   if(!desired){
-   if(this.monitorMounted){ops.push(['del',MONITOR_CARD_ID]);this.monitorMounted=undefined;this.monitorAnchor=null}
+   if(this.overseerMounted){ops.push(['del',OVERSEER_CARD_ID]);this.overseerMounted=undefined;this.overseerAnchor=null}
    return ops
   }
-  const mounted=this.monitorMounted
+  const mounted=this.overseerMounted
   if(mounted&&mounted.id===desired.id){
    updateView(ops,mounted,desired)
-   this.monitorMounted=desired
+   this.overseerMounted=desired
    const last=[...this.mainChildIds].at(-1)??null
-   if(this.monitorAnchor!==last){ops.push(['move',MONITOR_CARD_ID,'main',null]);this.monitorAnchor=last}
+   if(this.overseerAnchor!==last){ops.push(['move',OVERSEER_CARD_ID,'main',null]);this.overseerAnchor=last}
   }else{
-   if(mounted)ops.push(['del',MONITOR_CARD_ID])
-   ops.push(['add',MONITOR_CARD_ID,'main',null,desired])
-   this.monitorMounted=desired
-   this.monitorAnchor=[...this.mainChildIds].at(-1)??null
+   if(mounted)ops.push(['del',OVERSEER_CARD_ID])
+   ops.push(['add',OVERSEER_CARD_ID,'main',null,desired])
+   this.overseerMounted=desired
+   this.overseerAnchor=[...this.mainChildIds].at(-1)??null
   }
   return ops
  }
- private flushMonitor(){
+ private flushOverseer(){
   if((!this.mainSeen&&!this.composerSeen)||this.mainFull)return
-  const ops=this.monitorOps()
+  const ops=this.overseerOps()
   if(ops.length)this.injectOps(ops)
  }
- private sendMonitorEdit(){
-  const edit=this.monitorEdit
+ private sendOverseerEdit(){
+  const edit=this.overseerEdit
   if(!edit||edit.sending||this.events.readOnly?.())return
-  const decisionId=this.monitorEditTarget(edit.decisionId)
-  if(!decisionId){this.clearMonitorEdit();this.flushMonitor();return}
+  const decisionId=this.overseerEditTarget(edit.decisionId)
+  if(!decisionId){this.clearOverseerEdit();this.flushOverseer();return}
   const text=edit.editor.text.trim()
-  if(!text){edit.error='Advice text is required';this.flushMonitor();return}
-  const callback=this.events.monitorAction
-  if(!callback){edit.error='Monitor action unavailable';this.flushMonitor();return}
-  const snapshot=this.monitor
+  if(!text){edit.error='Advice text is required';this.flushOverseer();return}
+  const callback=this.events.overseerAction
+  if(!callback){edit.error='Overseer action unavailable';this.flushOverseer();return}
+  const snapshot=this.overseer
   if(!snapshot)return
   const coordinatorId=snapshot.coordinatorId,generation=snapshot.generation
-  const token=++this.monitorSendToken
-  this.monitorActionToken++
+  const token=++this.overseerSendToken
+  this.overseerActionToken++
   edit.token=token
   edit.sending=true
   edit.error=undefined
-  this.monitorNotice=undefined
-  this.flushMonitor()
+  this.overseerNotice=undefined
+  this.flushOverseer()
   let outcome:unknown
   try{outcome=callback('send',{id:decisionId,text})}
-  catch(error){this.finishMonitorSend(edit,token,coordinatorId,generation,{ok:false,error:monitorError(error)});return}
+  catch(error){this.finishOverseerSend(edit,token,coordinatorId,generation,{ok:false,error:overseerError(error)});return}
   if(outcome&&typeof (outcome as PromiseLike<unknown>).then==='function'){
    void Promise.resolve(outcome).then(
-    result=>this.finishMonitorSend(edit,token,coordinatorId,generation,result),
-    error=>this.finishMonitorSend(edit,token,coordinatorId,generation,{ok:false,error:monitorError(error)}),
+    result=>this.finishOverseerSend(edit,token,coordinatorId,generation,result),
+    error=>this.finishOverseerSend(edit,token,coordinatorId,generation,{ok:false,error:overseerError(error)}),
    )
-  }else this.finishMonitorSend(edit,token,coordinatorId,generation,outcome)
+  }else this.finishOverseerSend(edit,token,coordinatorId,generation,outcome)
  }
- private finishMonitorSend(edit:MonitorEdit,token:number,coordinatorId:string,generation:number,value:unknown){
-  if(this.monitorEdit!==edit||edit.token!==token)return
-  const current=this.monitor
+ private finishOverseerSend(edit:OverseerEdit,token:number,coordinatorId:string,generation:number,value:unknown){
+  if(this.overseerEdit!==edit||edit.token!==token)return
+  const current=this.overseer
   if(!current||current.coordinatorId!==coordinatorId||current.generation!==generation)return
-  const result=parseMonitorAction(value)
+  const result=parseOverseerAction(value)
   if(result.ok){
    const snapshot=result.snapshot
-   if(snapshot)this.setMonitor(snapshot)
-   if(this.monitorEdit===edit&&edit.token===token){
-    const receipt=result.delivery??monitorReceipt(snapshot,edit.decisionId)
-    this.monitorEdit=undefined
-    this.monitorSendToken++
-    this.monitorNotice=receipt?{kind:'receipt',text:receipt,coordinatorId,generation}:undefined
+   if(snapshot)this.setOverseer(snapshot)
+   if(this.overseerEdit===edit&&edit.token===token){
+    const receipt=result.delivery??overseerReceipt(snapshot,edit.decisionId)
+    this.overseerEdit=undefined
+    this.overseerSendToken++
+    this.overseerNotice=receipt?{kind:'receipt',text:receipt,coordinatorId,generation}:undefined
    }
-   this.flushMonitor()
+   this.flushOverseer()
    return
   }
   const message=result.error
-  if(this.monitorEditTarget(edit.decisionId)){
+  if(this.overseerEditTarget(edit.decisionId)){
    edit.sending=false
    edit.error=message
   }else{
-   this.monitorEdit=undefined
-   this.monitorSendToken++
-   this.monitorNotice={kind:'error',text:message,coordinatorId,generation}
+   this.overseerEdit=undefined
+   this.overseerSendToken++
+   this.overseerNotice={kind:'error',text:message,coordinatorId,generation}
   }
-  this.flushMonitor()
+  this.flushOverseer()
  }
- private runMonitorAction(action:'pause'|'resume'|'review'|'dismiss',input?:{id?:string}){
-  const snapshot=this.monitor
+ private runOverseerAction(action:'pause'|'resume'|'review'|'dismiss',input?:{id?:string}){
+  const snapshot=this.overseer
   if(!snapshot||this.events.readOnly?.())return
-  if(action==='review'&&monitorPaused(snapshot))return
-  const callback=this.events.monitorAction
+  if(action==='review'&&overseerPaused(snapshot))return
+  const callback=this.events.overseerAction
   const coordinatorId=snapshot.coordinatorId,generation=snapshot.generation
-  const token=++this.monitorActionToken
-  this.monitorNotice=undefined
-  if(!callback){this.setMonitorActionError('Monitor action unavailable');this.flushMonitor();return}
+  const token=++this.overseerActionToken
+  this.overseerNotice=undefined
+  if(!callback){this.setOverseerActionError('Overseer action unavailable');this.flushOverseer();return}
   let outcome:unknown
   try{outcome=callback(action,input)}
-  catch(error){this.finishMonitorAction(action,token,input?.id,coordinatorId,generation,{ok:false,error:monitorError(error)});return}
+  catch(error){this.finishOverseerAction(action,token,input?.id,coordinatorId,generation,{ok:false,error:overseerError(error)});return}
   if(outcome&&typeof (outcome as PromiseLike<unknown>).then==='function'){
    void Promise.resolve(outcome).then(
-    result=>this.finishMonitorAction(action,token,input?.id,coordinatorId,generation,result),
-    error=>this.finishMonitorAction(action,token,input?.id,coordinatorId,generation,{ok:false,error:monitorError(error)}),
+    result=>this.finishOverseerAction(action,token,input?.id,coordinatorId,generation,result),
+    error=>this.finishOverseerAction(action,token,input?.id,coordinatorId,generation,{ok:false,error:overseerError(error)}),
    )
-  }else this.finishMonitorAction(action,token,input?.id,coordinatorId,generation,outcome)
+  }else this.finishOverseerAction(action,token,input?.id,coordinatorId,generation,outcome)
  }
- private finishMonitorAction(action:'pause'|'resume'|'review'|'dismiss',token:number,decisionId:string|undefined,coordinatorId:string,generation:number,value:unknown){
-  if(token!==this.monitorActionToken)return
-  const current=this.monitor
+ private finishOverseerAction(action:'pause'|'resume'|'review'|'dismiss',token:number,decisionId:string|undefined,coordinatorId:string,generation:number,value:unknown){
+  if(token!==this.overseerActionToken)return
+  const current=this.overseer
   if(!current||current.coordinatorId!==coordinatorId||current.generation!==generation)return
-  const result=parseMonitorAction(value)
+  const result=parseOverseerAction(value)
   if(result.ok){
-   if(result.snapshot)this.setMonitor(result.snapshot)
-   if(action==='dismiss'&&decisionId&&this.monitorEdit?.decisionId===decisionId&&!this.monitorEdit.sending)this.clearMonitorEdit()
-   if(action==='pause'&&this.monitorEdit&&!this.monitorEdit.sending)this.clearMonitorEdit()
-   this.monitorNotice=undefined
-   this.flushMonitor()
+   if(result.snapshot)this.setOverseer(result.snapshot)
+   if(action==='dismiss'&&decisionId&&this.overseerEdit?.decisionId===decisionId&&!this.overseerEdit.sending)this.clearOverseerEdit()
+   if(action==='pause'&&this.overseerEdit&&!this.overseerEdit.sending)this.clearOverseerEdit()
+   this.overseerNotice=undefined
+   this.flushOverseer()
    return
   }
   const message=result.error
-  if(decisionId&&this.monitorEdit&&this.monitorEdit.decisionId===decisionId&&!this.monitorEdit.sending)this.monitorEdit.error=message
-  else this.setMonitorActionError(message)
-  this.flushMonitor()
+  if(decisionId&&this.overseerEdit&&this.overseerEdit.decisionId===decisionId&&!this.overseerEdit.sending)this.overseerEdit.error=message
+  else this.setOverseerActionError(message)
+  this.flushOverseer()
  }
- private handleMonitorInput(j:any){
+ private handleOverseerInput(j:any){
   const id=typeof j?.id==='string'?j.id:''
   const act=String(j?.act??j?.action??'')
-  const owned=id===MONITOR_CARD_ID||id.startsWith(MONITOR_CARD_ID+'.')||act.startsWith('monitor.')
+  const owned=id===OVERSEER_CARD_ID||id.startsWith(OVERSEER_CARD_ID+'.')||act.startsWith('overseer.')
   if(!owned)return false
   if(this.screen||this.viewingWorkerId)return true
   if(j.ev==='edit'||j.ev==='change'||j.ev==='undo'||j.ev==='redo'||j.ev==='key'){
-   const edit=this.monitorEdit
+   const edit=this.overseerEdit
    if(!edit||edit.sending||this.events.readOnly?.())return true
    if(j.ev==='edit'||j.ev==='change')edit.editor.edit(j)
    else if(j.ev==='key'&&typeof j.key==='string')edit.editor.key(j.key)
-   this.flushMonitor()
+   this.flushOverseer()
    return true
   }
   if(j.ev==='send'){
-   if(id===MONITOR_EDITOR_ID||id.startsWith(MONITOR_EDITOR_ID+'.'))this.sendMonitorEdit()
+   if(id===OVERSEER_EDITOR_ID||id.startsWith(OVERSEER_EDITOR_ID+'.'))this.sendOverseerEdit()
    return true
   }
   if(j.ev!=='action'&&j.ev!=='act')return true
   const split=act.indexOf('=')
   const name=split<0?act:act.slice(0,split)
   const raw=split<0?(typeof j.value==='string'?j.value:''):act.slice(split+1)
-  if(name==='monitor.edit'){
-   if(this.monitorEdit)return true
+  if(name==='overseer.edit'){
+   if(this.overseerEdit)return true
    let decisionId:string
    try{decisionId=decodeURIComponent(raw)}catch{return true}
-   const decision=this.monitorActionDecision(decisionId)
+   const decision=this.overseerActionDecision(decisionId)
    if(!decision)return true
    const text=decision.message??''
    const editor=new ReviewEditor()
    editor.set(text,text.length)
-   this.monitorNotice=undefined
-   this.monitorEdit={decisionId:decision.id,editor,token:++this.monitorSendToken}
-   this.flushMonitor()
+   this.overseerNotice=undefined
+   this.overseerEdit={decisionId:decision.id,editor,token:++this.overseerSendToken}
+   this.flushOverseer()
    return true
   }
-  if(name==='monitor.dismiss'){
+  if(name==='overseer.dismiss'){
    let decisionId:string
    try{decisionId=decodeURIComponent(raw)}catch{return true}
-   const decision=this.monitorActionDecision(decisionId)
+   const decision=this.overseerActionDecision(decisionId)
    if(!decision)return true
-   if(this.monitorEdit?.sending&&this.monitorEdit.decisionId===decision.id)return true
-   this.runMonitorAction('dismiss',{id:decision.id})
+   if(this.overseerEdit?.sending&&this.overseerEdit.decisionId===decision.id)return true
+   this.runOverseerAction('dismiss',{id:decision.id})
    return true
   }
-  if(name==='monitor.send'){this.sendMonitorEdit();return true}
-  if(name==='monitor.cancel'){
-   if(this.monitorEdit?.sending)return true
-   this.clearMonitorEdit()
-   this.flushMonitor()
+  if(name==='overseer.send'){this.sendOverseerEdit();return true}
+  if(name==='overseer.cancel'){
+   if(this.overseerEdit?.sending)return true
+   this.clearOverseerEdit()
+   this.flushOverseer()
    return true
   }
-  if(name==='monitor.pause'||name==='monitor.resume'||name==='monitor.review'){
-   if(!this.monitor||this.events.readOnly?.())return true
-   if(name==='monitor.review'&&monitorPaused(this.monitor))return true
-   this.runMonitorAction(name==='monitor.pause'?'pause':name==='monitor.resume'?'resume':'review')
+  if(name==='overseer.pause'||name==='overseer.resume'||name==='overseer.review'){
+   if(!this.overseer||this.events.readOnly?.())return true
+   if(name==='overseer.review'&&overseerPaused(this.overseer))return true
+   this.runOverseerAction(name==='overseer.pause'?'pause':name==='overseer.resume'?'resume':'review')
    return true
   }
   return true
@@ -5855,7 +5855,7 @@ export class TspProxy{
   this.removeWorkerComposer(ops)
   for(const id of this.mainChildIds)ops.push(['set',id,{hidden:this.hiddenMainIds.has(id)}])
   for(const [id,hidden] of this.composerControls)ops.push(['set',id,{hidden}])
-  ops.push(...this.receiptVisibilityOps(false),...this.widgetOps(),...this.readPreviewOps(),...this.inlineAgentOps(),...this.monitorOps(),...this.remoteApprovalOps(),...this.trayOps())
+  ops.push(...this.receiptVisibilityOps(false),...this.widgetOps(),...this.readPreviewOps(),...this.inlineAgentOps(),...this.overseerOps(),...this.remoteApprovalOps(),...this.trayOps())
   this.restoreInputFocus(ops)
   return ops
  }
@@ -5895,7 +5895,7 @@ export class TspProxy{
    const line=this.composerLineId
    const anchor=line&&this.dockNodes.get(line)?.parent===this.composerId?line:null
    for(const node of this.composerRoots(composer))ops.push(['add',node.id,this.composerId,anchor,node])
-   ops.push(...this.widgetOps(),...this.readPreviewOps(),...this.inlineAgentOps(),...this.monitorOps(),...this.remoteApprovalOps(),...this.trayOps(),['focus',workerInputId(worker.id)])
+   ops.push(...this.widgetOps(),...this.readPreviewOps(),...this.inlineAgentOps(),...this.overseerOps(),...this.remoteApprovalOps(),...this.trayOps(),['focus',workerInputId(worker.id)])
    this.dirty=false
   }else if(this.workerComposer)updateView(ops,this.workerComposer,composer)
   this.workerComposer=composer
@@ -6503,7 +6503,7 @@ export class TspProxy{
    this.screenToastOps.length=0
    this.screen=undefined
    this.exitWorkerChat()
-   this.injectOps([...this.receiptVisibilityOps(false),...this.inlineAgentOps(),...this.monitorOps(),...this.remoteApprovalOps()])
+   this.injectOps([...this.receiptVisibilityOps(false),...this.inlineAgentOps(),...this.overseerOps(),...this.remoteApprovalOps()])
    this.flushWidgets()
    this.notifyWorkerPinsClosed()
    return true
@@ -6641,7 +6641,7 @@ export class TspProxy{
     return false
    }
    if(this.handleWidgetInput(j,screen))return true
-   if(!screen&&this.handleMonitorInput(j))return true
+   if(!screen&&this.handleOverseerInput(j))return true
    const state=screen?.agents??this.agents
    if(!screen&&this.consumeRosterDraw(j)){
     if(j.id===rosterId&&j.ev==='select'&&!this.discardLocalInput&&typeof j.item==='string')this.rosterAction(state,'navigate',j.item)
@@ -7249,7 +7249,7 @@ export function createTrayBridge(o:{
    attach()
    wakes?.event(m)
    const proxy=o.proxy()
-   if(m.type==='monitor'){proxy.setMonitor(m.monitor??undefined);return}
+   if(m.type==='overseer'){proxy.setOverseer(m.overseer??undefined);return}
    if(m.type==='snapshot'||m.type==='update'&&'remoteApproval' in m)proxy.setRemoteApproval(m.remoteApproval??null)
    if(m.type==='snapshot')snapshot.resolve(true)
    if((m.type==='snapshot'||m.type==='update')&&Array.isArray(m.widgets))proxy.setWidgets(m.widgets)
@@ -7425,7 +7425,7 @@ export async function runTspWrap(argv:string[]){
     if(action==='tray.stop'||action==='tray.kill')void tray.request(base+'/stop',{close:action==='tray.kill'})
     else if(action==='tray.dismiss')void tray.request(base+'/dismiss',{})
    },
-   monitorAction:(action,input)=>tray.monitorAction(action,input),
+   overseerAction:(action,input)=>tray.overseerAction(action,input),
   remoteDecision:(requestId,decision)=>tray.remoteDecision(requestId,decision),
   resize:sendResize,traceAction:(act,id)=>debug({event:'tray-action',act,id}),
   modeChanged:bridge.modeChanged,

@@ -1,8 +1,8 @@
 import {BackgroundJobs,jobPublisher,type BackgroundJob} from './background-jobs'
 import {publishFork,validFork,type ForkEdge} from './session-lineage'
 import {spawn,type ChildProcess} from 'node:child_process'
-import {monitorGatewayConfigured,monitorGatewayMiddleware,monitorGatewayStatus} from './monitor-gateway'
-import {coverage,launchHooks} from './monitor-hooks'
+import {overseerGatewayConfigured,overseerGatewayMiddleware,overseerGatewayStatus} from './overseer-gateway'
+import {coverage,launchHooks} from './overseer-hooks'
 import {randomUUID} from 'node:crypto'
 import type {Readable,Writable} from 'node:stream'
 
@@ -206,6 +206,7 @@ export interface AcpMiddlewareContext{
 export interface AcpMiddleware{
  onInitializeResult?(result:AcpMessage,context:AcpMiddlewareContext):Maybe<AcpMessage|undefined|void>
  onClientRequest?(message:AcpMessage,context:AcpMiddlewareContext):Maybe<AcpHookResult|AcpOptionalTransform>
+ onClientResponse?(message:AcpMessage):void
  onAgentRequest?(message:AcpMessage,context:AcpMiddlewareContext):Maybe<AcpHookResult>
  onAgentResponse?(message:AcpMessage,context:AcpMiddlewareContext):Maybe<AcpHookResult>
  onAgentResponseForwarded?(request:PendingAcpRequest,context:AcpMiddlewareContext):void
@@ -232,7 +233,10 @@ export class AcpGateway{
  private context(extra:Partial<AcpMiddlewareContext>={}):AcpMiddlewareContext{
   return {
    facts:this.facts,
-   sendToAgent:message=>this.out.toAgent(message),
+   sendToAgent:message=>{
+    if(isResponse(message))this.observeClientResponse(message)
+    this.out.toAgent(message)
+   },
    sendToClient:message=>this.out.toClient(message),
    requestAgent:(method,params,timeoutMs)=>this.request('toAgent',method,params,timeoutMs),
    requestClient:(method,params,timeoutMs)=>this.request('toClient',method,params,timeoutMs),
@@ -356,13 +360,19 @@ export class AcpGateway{
   }
   this.finishClientRequest(message,frame,current,optional)
  }
+ private observeClientResponse(message:AcpMessage){
+  for(const middleware of this.middleware)middleware.onClientResponse?.(message)
+ }
  fromClient(frame:AcpFrame):Promise<void>{
   const message=parse(frame)
   if(!message){this.out.toAgent(frame);return Promise.resolve()}
   if(isResponse(message)){
    const entry=this.router.complete('toClient',message.id)
    if(entry?.settle)entry.settle(message)
-   else if(!this.router.isInternal(message.id))this.out.toAgent(frame)
+   else if(!this.router.isInternal(message.id)){
+    if(entry)this.observeClientResponse(message)
+    this.out.toAgent(frame)
+   }
    return Promise.resolve()
   }
   if(isCancel(message))return this.cancel('toAgent',message,frame)
@@ -499,26 +509,26 @@ export async function runAcpGateway(command:string[],opts:AcpGatewayRunOptions={
  const provider=opts.provider?.toLowerCase()
  const baseEnv=opts.env??process.env
  const {TERN_ORCH_JOB_SINK,TERN_ORCH_MCP_URL,TERN_ORCH_MCP_TOKEN,...env}=baseEnv
- const monitorEnabled=monitorGatewayConfigured(baseEnv)
- const initialStatus=monitorEnabled&&provider==='claude'?await monitorGatewayStatus(baseEnv):undefined
+ const overseerEnabled=overseerGatewayConfigured(baseEnv)
+ const initialStatus=overseerEnabled&&provider==='claude'?await overseerGatewayStatus(baseEnv):undefined
  const initialEnforcing=initialStatus?.enabled===true&&initialStatus.mode==='enforce'
  const hook=initialEnforcing&&provider?launchHooks(provider,{kind:'coordinator',env,cliPath:env.TERN_ORCH_CLI,bunExe:env.TERN_ORCH_BUN}):undefined
- if(hook&&!hook.installed&&hook.note)stderr.write(`acp-gateway: monitor hooks: ${hook.note}\n`)
+ if(hook&&!hook.installed&&hook.note)stderr.write(`acp-gateway: overseer hooks: ${hook.note}\n`)
  let degradedReported=false
  const reportDegraded=(reason:string)=>{
   if(degradedReported)return
   degradedReported=true
-  stderr.write(`acp-gateway: monitor coverage degraded: ${coverage(provider??'',{degraded:true})} (${reason})\n`)
+  stderr.write(`acp-gateway: overseer coverage degraded: ${coverage(provider??'',{degraded:true})} (${reason})\n`)
  }
  if(initialEnforcing&&provider==='claude'){
-  if(hook?.installed)stderr.write(`acp-gateway: monitor coverage: ${hook.coverage}\n`)
+  if(hook?.installed)stderr.write(`acp-gateway: overseer coverage: ${hook.coverage}\n`)
   else reportDegraded('pre-tool hook not installed; relaunch required')
  }
  const childEnv:NodeJS.ProcessEnv={...env,...hook?.env}
  if(hook?.installed&&childEnv.TERN_ORCH_GENERATION===undefined&&initialStatus?.binding){
   childEnv.TERN_ORCH_GENERATION=initialStatus.binding.generation
  }
- const monitorEnv=childEnv.TERN_ORCH_GENERATION!==undefined&&baseEnv.TERN_ORCH_GENERATION===undefined
+ const overseerEnv=childEnv.TERN_ORCH_GENERATION!==undefined&&baseEnv.TERN_ORCH_GENERATION===undefined
   ?{...baseEnv,TERN_ORCH_GENERATION:childEnv.TERN_ORCH_GENERATION}
   :baseEnv
  const child=spawn(command[0],command.slice(1),{cwd:opts.cwd,env:childEnv,stdio:'pipe',detached:!windows,windowsHide:true})
@@ -526,10 +536,10 @@ export async function runAcpGateway(command:string[],opts:AcpGatewayRunOptions={
  let finished=false
  let statusCheck:Promise<void>|undefined
  const checkCoverage=()=>{
-  if(!monitorEnabled||provider!=='claude'||hook?.installed)return Promise.resolve()
+  if(!overseerEnabled||provider!=='claude'||hook?.installed)return Promise.resolve()
   if(statusCheck)return statusCheck
   statusCheck=(async()=>{
-   const status=await monitorGatewayStatus(baseEnv)
+   const status=await overseerGatewayStatus(baseEnv)
    if(status?.enabled===true&&status.mode==='enforce'){
     reportDegraded('enforce enabled mid-session; relaunch required for pre-tool hooks')
    }
@@ -538,7 +548,7 @@ export async function runAcpGateway(command:string[],opts:AcpGatewayRunOptions={
  }
  const coverageMiddleware:AcpMiddleware={
   async onClientRequest(message){
-   if(!monitorEnabled||provider!=='claude'||hook?.installed)return
+   if(!overseerEnabled||provider!=='claude'||hook?.installed)return
    if(typeof message.method!=='string'||!/^session\/(new|load|fork|resume|prompt)$/.test(message.method))return
    await checkCoverage()
   },
@@ -551,13 +561,13 @@ export async function runAcpGateway(command:string[],opts:AcpGatewayRunOptions={
    if(params!==message.params)return {...message,params}
   },
  }:undefined
- const monitor=monitorEnabled?monitorGatewayMiddleware(provider??'',monitorEnv,{
-  onError:message=>stderr.write(`acp-gateway: monitor: ${message}\n`),
+ const overseer=overseerEnabled?overseerGatewayMiddleware(provider??'',overseerEnv,{
+  onError:message=>stderr.write(`acp-gateway: overseer: ${message}\n`),
  }):undefined
  const middleware=[
   coverageMiddleware,
   ...(hookMiddleware?[hookMiddleware]:[]),
-  ...(monitor?[monitor]:[]),
+  ...(overseer?[overseer]:[]),
   ...(opts.middleware??[]),
  ]
  const gateway=new AcpGateway({

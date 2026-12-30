@@ -11,8 +11,8 @@ const ternSummaryEscape=(s:string)=>s.replace(/\n/g,'\\n').replace(/\t/g,'\\t')
 export type WakeLink={questionId?:string;dispatchId?:string}
 type AnnotationRow=Required<AnnotationInput>&{coordinatorId:string;pane:string;createdAt:number}
 export type WakeRow=WakeRecord&{questionId?:string|null;dispatchId?:string|null}
-export type MonitorMessageProvenance={decisionId:string;coordinatorId:string;generation:number;epoch:string;dispatchId:string;brokerEpoch:string}
-export type MonitorDeliveryRow=MonitorMessageProvenance&{messageId:string;workerId:string;createdAt:number}
+export type OverseerMessageProvenance={decisionId:string;coordinatorId:string;generation:number;epoch:string;dispatchId:string;brokerEpoch:string}
+export type OverseerDeliveryRow=OverseerMessageProvenance&{messageId:string;workerId:string;createdAt:number}
 export type LiveBinding={coordinatorId:string;pane:string;windowKey:string;connection:string;generation:number;readOnly:0|1|2}
 export type ConnectionRecord={pane:string;connection:string;retired:boolean;seq:number}
 export const questionSuffix=(questionId:string)=>` Use reply_to_worker("${questionId}", answer).`
@@ -141,7 +141,7 @@ CREATE INDEX IF NOT EXISTS fork_parent ON session_forks(provider,parentSessionId
 CREATE TABLE IF NOT EXISTS dispatches(id TEXT PRIMARY KEY,workerId TEXT,task TEXT,status TEXT,createdAt INTEGER,finishedAt INTEGER,followUpOf TEXT,clientRequestId TEXT,reported INTEGER,assignment TEXT,wakeSuppressed INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS dispatches_worker_created ON dispatches(workerId,createdAt);
 CREATE TABLE IF NOT EXISTS worker_messages(id TEXT PRIMARY KEY,workerId TEXT,task TEXT,status TEXT,createdAt INTEGER,deliveredAt INTEGER,dispatchId TEXT);
-CREATE TABLE IF NOT EXISTS monitor_deliveries(messageId TEXT PRIMARY KEY,workerId TEXT NOT NULL,decisionId TEXT NOT NULL,coordinatorId TEXT NOT NULL,generation INTEGER NOT NULL,epoch TEXT NOT NULL,dispatchId TEXT NOT NULL,brokerEpoch TEXT NOT NULL,createdAt INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS overseer_deliveries(messageId TEXT PRIMARY KEY,workerId TEXT NOT NULL,decisionId TEXT NOT NULL,coordinatorId TEXT NOT NULL,generation INTEGER NOT NULL,epoch TEXT NOT NULL,dispatchId TEXT NOT NULL,brokerEpoch TEXT NOT NULL,createdAt INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS worker_drafts(coordinatorId TEXT NOT NULL,sessionKey TEXT NOT NULL,workerId TEXT NOT NULL,text TEXT NOT NULL,updatedAt INTEGER NOT NULL,PRIMARY KEY(coordinatorId,sessionKey,workerId));
 CREATE INDEX IF NOT EXISTS worker_messages_dispatch ON worker_messages(dispatchId);
 CREATE INDEX IF NOT EXISTS worker_messages_pending ON worker_messages(workerId,createdAt) WHERE status='queued';
@@ -210,8 +210,8 @@ CREATE INDEX IF NOT EXISTS questions_worker_pending ON questions(workerId) WHERE
 CREATE INDEX IF NOT EXISTS wakes_question ON wakes(questionId) WHERE questionId IS NOT NULL;
 CREATE INDEX IF NOT EXISTS wakes_dispatch ON wakes(dispatchId) WHERE dispatchId IS NOT NULL;
 CREATE INDEX IF NOT EXISTS dispatches_token ON dispatches(tokenHash) WHERE tokenHash IS NOT NULL;
-CREATE INDEX IF NOT EXISTS monitor_deliveries_coordinator ON monitor_deliveries(coordinatorId,decisionId);
-CREATE INDEX IF NOT EXISTS monitor_deliveries_worker ON monitor_deliveries(workerId);
+CREATE INDEX IF NOT EXISTS overseer_deliveries_coordinator ON overseer_deliveries(coordinatorId,decisionId);
+CREATE INDEX IF NOT EXISTS overseer_deliveries_worker ON overseer_deliveries(workerId);
 CREATE INDEX IF NOT EXISTS widgets_worker ON widgets(workerId,createdAt);
 CREATE INDEX IF NOT EXISTS worker_pins_worker ON worker_pins(workerId,target,createdAt);
 CREATE INDEX IF NOT EXISTS tool_thumbnails_hash ON tool_thumbnails(hash);
@@ -336,6 +336,13 @@ END;`)
  recoverWorkers():{workerId:string}[]{
   const queued=this.db.transaction(()=>{
    const t=now()
+   this.db.run("UPDATE wakes SET status='cancelled',deliveredAt=? WHERE status='pending' AND id GLOB 'monitor:*'",[t])
+   if(this.hasTable('monitor_deliveries')){
+    this.db.run(`UPDATE worker_messages SET status='cancelled' WHERE status='queued' AND EXISTS (
+     SELECT 1 FROM monitor_deliveries d WHERE d.messageId=worker_messages.id AND d.workerId=worker_messages.workerId)`)
+   }
+   const staleWakes=this.db.query<{id:string},[number]>("UPDATE wakes SET status='cancelled',deliveredAt=? WHERE status='pending' AND id GLOB 'overseer:*' RETURNING id").all(t)
+   for(const {id} of staleWakes)this.finalizeOverseerWake(id,'cancelled')
    const actionableQuestion=(alias:string)=>`(${alias}.kind IS 'question' AND COALESCE((
     SELECT d.id=${alias}.dispatchId AND d.status<>'done' AND w.status<>'done'
     FROM dispatches d JOIN workers w ON w.id=d.workerId
@@ -462,8 +469,8 @@ INSERT OR IGNORE INTO coordinators(id,provider)
     "UPDATE worker_messages SET status='cancelled' WHERE workerId=? AND id=? AND status='queued' RETURNING id,workerId,task,status,createdAt"
    ).get(workerId,messageId)
    if(row){
-    this.finalizeMonitorDelivery(messageId,'discarded')
-    this.deleteMonitorDelivery(messageId)
+    this.finalizeOverseerDelivery(messageId,'discarded')
+    this.deleteOverseerDelivery(messageId)
    }
    return row
   }).immediate()
@@ -471,51 +478,53 @@ INSERT OR IGNORE INTO coordinators(id,provider)
  private hasTable(name:string){
   return this.db.query<{name:string},[string]>("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(name)!==null
  }
- finalizeMonitorDecision(decisionId:string,outcome:'injected'|'discarded'):boolean{
-  if(typeof decisionId!=='string'||!decisionId||!this.hasTable('monitor_decisions'))return false
-  return this.db.run("UPDATE monitor_decisions SET action=? WHERE id=? AND action='queued'",[outcome,decisionId]).changes>0
+ finalizeOverseerDecision(decisionId:string,outcome:'injected'|'discarded',dispatchId?:string):boolean{
+  if(typeof decisionId!=='string'||!decisionId||!this.hasTable('overseer_decisions'))return false
+  return this.db.run(`UPDATE overseer_decisions SET action=?1,dispatchId=COALESCE(?3,dispatchId),
+   revision=CASE WHEN ?1='injected' THEN COALESCE((SELECT revision FROM overseer_policies WHERE coordinatorId=overseer_decisions.coordinatorId),revision) ELSE revision END
+   WHERE id=?2 AND action='queued'`,[outcome,decisionId,dispatchId??null]).changes>0
  }
- private finalizeMonitorWake(id:string,status:'delivered'|'cancelled'){
-  if(!id.startsWith('monitor:'))return
-  this.finalizeMonitorDecision(id.slice('monitor:'.length),status==='delivered'?'injected':'discarded')
+ private finalizeOverseerWake(id:string,status:'delivered'|'cancelled'){
+  if(!id.startsWith('overseer:'))return
+  this.finalizeOverseerDecision(id.slice('overseer:'.length),status==='delivered'?'injected':'discarded')
  }
- private finalizeMonitorDelivery(messageId:string,outcome:'injected'|'discarded'){
-  if(!this.hasTable('monitor_deliveries'))return
-  const row=this.db.query<{decisionId:string},[string]>('SELECT decisionId FROM monitor_deliveries WHERE messageId=?').get(messageId)
-  if(row)this.finalizeMonitorDecision(row.decisionId,outcome)
+ private finalizeOverseerDelivery(messageId:string,outcome:'injected'|'discarded'){
+  if(!this.hasTable('overseer_deliveries'))return
+  const row=this.db.query<{decisionId:string},[string]>('SELECT decisionId FROM overseer_deliveries WHERE messageId=?').get(messageId)
+  if(row)this.finalizeOverseerDecision(row.decisionId,outcome)
  }
- private finalizeQueuedMonitorDeliveries(workerId:string,outcome:'injected'|'discarded'){
-  if(!this.hasTable('monitor_deliveries'))return
-  const rows=this.db.query<{decisionId:string},[string]>(`SELECT d.decisionId FROM monitor_deliveries d JOIN worker_messages m ON m.id=d.messageId AND m.workerId=d.workerId
+ private finalizeQueuedOverseerDeliveries(workerId:string,outcome:'injected'|'discarded',dispatchId?:string){
+  if(!this.hasTable('overseer_deliveries'))return
+  const rows=this.db.query<{decisionId:string},[string]>(`SELECT d.decisionId FROM overseer_deliveries d JOIN worker_messages m ON m.id=d.messageId AND m.workerId=d.workerId
    WHERE d.workerId=? AND m.status='queued'`).all(workerId)
-  for(const row of rows)this.finalizeMonitorDecision(row.decisionId,outcome)
+  for(const row of rows)this.finalizeOverseerDecision(row.decisionId,outcome,dispatchId)
  }
- recordMonitorDelivery(messageId:string,workerId:string,p:MonitorMessageProvenance){
-  if(!this.hasTable('monitor_deliveries'))return
-  this.db.run('INSERT OR REPLACE INTO monitor_deliveries(messageId,workerId,decisionId,coordinatorId,generation,epoch,dispatchId,brokerEpoch,createdAt) VALUES (?,?,?,?,?,?,?,?,?)',
+ recordOverseerDelivery(messageId:string,workerId:string,p:OverseerMessageProvenance){
+  if(!this.hasTable('overseer_deliveries'))return
+  this.db.run('INSERT OR REPLACE INTO overseer_deliveries(messageId,workerId,decisionId,coordinatorId,generation,epoch,dispatchId,brokerEpoch,createdAt) VALUES (?,?,?,?,?,?,?,?,?)',
    [messageId,workerId,p.decisionId,p.coordinatorId,p.generation,p.epoch,p.dispatchId,p.brokerEpoch,now()])
  }
- monitorDeliveriesForWorker(workerId:string){
-  if(!this.hasTable('monitor_deliveries'))return []
-  return this.db.query<MonitorDeliveryRow,[string]>(`SELECT d.* FROM monitor_deliveries d JOIN worker_messages m ON m.id=d.messageId AND m.workerId=d.workerId
+ overseerDeliveriesForWorker(workerId:string){
+  if(!this.hasTable('overseer_deliveries'))return []
+  return this.db.query<OverseerDeliveryRow,[string]>(`SELECT d.* FROM overseer_deliveries d JOIN worker_messages m ON m.id=d.messageId AND m.workerId=d.workerId
    WHERE d.workerId=? AND m.status='queued' ORDER BY d.createdAt,d.rowid`).all(workerId)
  }
- monitorDeliveriesForCoordinator(coordinatorId:string,decisionIds?:readonly string[]){
+ overseerDeliveriesForCoordinator(coordinatorId:string,decisionIds?:readonly string[]){
   if(decisionIds&&!decisionIds.length)return []
-  if(!this.hasTable('monitor_deliveries'))return []
+  if(!this.hasTable('overseer_deliveries'))return []
   const filter=decisionIds?` AND d.decisionId IN (${decisionIds.map(()=>'?').join(',')})`:''
-  return this.db.query<MonitorDeliveryRow,any[]>(`SELECT d.* FROM monitor_deliveries d JOIN worker_messages m ON m.id=d.messageId AND m.workerId=d.workerId
+  return this.db.query<OverseerDeliveryRow,any[]>(`SELECT d.* FROM overseer_deliveries d JOIN worker_messages m ON m.id=d.messageId AND m.workerId=d.workerId
    WHERE d.coordinatorId=? AND m.status='queued'${filter} ORDER BY d.createdAt,d.rowid`).all(coordinatorId,...(decisionIds?[...decisionIds]:[]))
  }
- monitorDeliveries(workerId?:string){
-  if(workerId)return this.monitorDeliveriesForWorker(workerId)
-  if(!this.hasTable('monitor_deliveries'))return []
-  return this.db.query<MonitorDeliveryRow,[]>(`SELECT d.* FROM monitor_deliveries d JOIN worker_messages m ON m.id=d.messageId AND m.workerId=d.workerId
+ overseerDeliveries(workerId?:string){
+  if(workerId)return this.overseerDeliveriesForWorker(workerId)
+  if(!this.hasTable('overseer_deliveries'))return []
+  return this.db.query<OverseerDeliveryRow,[]>(`SELECT d.* FROM overseer_deliveries d JOIN worker_messages m ON m.id=d.messageId AND m.workerId=d.workerId
    WHERE m.status='queued' ORDER BY d.createdAt,d.rowid`).all()
  }
- deleteMonitorDelivery(messageId:string){
-  if(!this.hasTable('monitor_deliveries'))return 0
-  return this.db.run('DELETE FROM monitor_deliveries WHERE messageId=?',[messageId]).changes
+ deleteOverseerDelivery(messageId:string){
+  if(!this.hasTable('overseer_deliveries'))return 0
+  return this.db.run('DELETE FROM overseer_deliveries WHERE messageId=?',[messageId]).changes
  }
  queuedWorkerMessages(workerId:string,includeImages=true):QueuedWorkerMessage[]{
   const fields=includeImages?',images':''
@@ -525,18 +534,18 @@ INSERT OR IGNORE INTO coordinators(id,provider)
  claimQueuedWorkerMessages(workerId:string,dispatchId:string,includeImages=true):QueuedWorkerMessage[]{
   return this.db.transaction(()=>{
    const messages=this.queuedWorkerMessages(workerId,includeImages),deliveredAt=now()
-   this.finalizeQueuedMonitorDeliveries(workerId,'injected')
+   this.finalizeQueuedOverseerDeliveries(workerId,'injected',dispatchId)
    this.db.run("UPDATE worker_messages SET status='delivered',deliveredAt=?,dispatchId=? WHERE workerId=? AND status='queued'",[deliveredAt,dispatchId,workerId])
-   for(const message of messages)this.deleteMonitorDelivery(message.id)
+   for(const message of messages)this.deleteOverseerDelivery(message.id)
    return messages.map(message=>({...message,status:'delivered' as const,deliveredAt,dispatchId}))
   }).immediate()
  }
  cancelQueuedWorkerMessages(workerId:string):number{
   return this.db.transaction(()=>{
    const ids=this.db.query<{id:string},[string]>("SELECT id FROM worker_messages WHERE workerId=? AND status='queued'").all(workerId)
-   this.finalizeQueuedMonitorDeliveries(workerId,'discarded')
+   this.finalizeQueuedOverseerDeliveries(workerId,'discarded')
    const changes=this.db.run("UPDATE worker_messages SET status='cancelled' WHERE workerId=? AND status='queued'",[workerId]).changes
-   for(const {id} of ids)this.deleteMonitorDelivery(id)
+   for(const {id} of ids)this.deleteOverseerDelivery(id)
    return changes
   }).immediate()
  }
@@ -752,17 +761,17 @@ INSERT OR IGNORE INTO coordinators(id,provider)
  markWake(id:string,status:'delivered'|'cancelled',pane?:string){
   if(pane===undefined){
    const changes=this.db.run("UPDATE wakes SET status=?,deliveredAt=? WHERE id=? AND status='pending'",[status,now(),id]).changes
-   if(changes)this.finalizeMonitorWake(id,status)
+   if(changes)this.finalizeOverseerWake(id,status)
    return
   }
   const row=this.pendingWake(id)
   if(!row||row.pane!==pane)return
   const changes=this.db.run("UPDATE wakes SET status=?,deliveredAt=? WHERE id=? AND status='pending'",[status,now(),id]).changes
-  if(changes)this.finalizeMonitorWake(id,status)
+  if(changes)this.finalizeOverseerWake(id,status)
  }
  markWakeForCoordinator(coordinatorId:string,id:string,status:'delivered'|'cancelled'){
   const changes=this.db.run("UPDATE wakes SET status=?,deliveredAt=? WHERE coordinatorId=? AND id=? AND status='pending'",[status,now(),coordinatorId,id]).changes
-  if(changes)this.finalizeMonitorWake(id,status)
+  if(changes)this.finalizeOverseerWake(id,status)
   return changes>0
  }
  acknowledgeWake(id:string,status:'delivered'|'cancelled',pane?:string,windowKey?:string,coordinatorId?:string){
@@ -770,12 +779,12 @@ INSERT OR IGNORE INTO coordinators(id,provider)
    const route=this.resolveRoute(coordinatorId,'','')
    if((pane!==undefined&&route.pane!==pane)||(windowKey!==undefined&&route.windowKey!==windowKey))return false
    const changes=this.db.run("UPDATE wakes SET status=?1,deliveredAt=?2 WHERE id=?3 AND status='pending' AND coordinatorId=?4",[status,now(),id,coordinatorId]).changes
-   if(changes)this.finalizeMonitorWake(id,status)
+   if(changes)this.finalizeOverseerWake(id,status)
    return changes>0
   }
   const changes=this.db.run(`UPDATE wakes SET status=?1,deliveredAt=?2 WHERE id=?3 AND status='pending' AND coordinatorId IS NULL
    AND (?4 IS NULL OR pane=?4) AND (?5 IS NULL OR windowKey=?5)`,[status,now(),id,pane??null,windowKey??null]).changes
-  if(changes)this.finalizeMonitorWake(id,status)
+  if(changes)this.finalizeOverseerWake(id,status)
   return changes>0
  }
  activeDispatchFor(workerId:string){return this.db.query(`SELECT ${dispatchFields} FROM dispatches WHERE workerId=? AND status=? ORDER BY rowid DESC LIMIT 1`).get(workerId,'running')as DispatchRecord|undefined}

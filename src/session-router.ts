@@ -2,7 +2,7 @@ import type {Broker} from './broker'
 import type {Coordinators} from './coordinators'
 import {questionMail,questionSuffix,type WakeRow} from './db'
 import {normalizePermissionMode,now,type CoordinatorBinding,type NormalizedPermissionMode,type WakeRecord} from './types'
-import {isMonitorWake} from './monitor-delivery'
+import {isOverseerWake} from './overseer-delivery'
 
 type Attachment=Parameters<Coordinators['attach']>[0]&{mode?:NormalizedPermissionMode;acpWakes?:boolean}
 type Actor={pane:string;connection:string;generation?:number}
@@ -327,16 +327,16 @@ export class SessionRouter{
 
  private cancelPending(previous:CoordinatorBinding){
   for(const wake of this.b.store.pendingWakesForCoordinator(previous.id)){
-   if(isMonitorWake(wake))this.b.store.markWakeForCoordinator(previous.id,wake.id,'cancelled')
+   if(isOverseerWake(wake))this.b.store.markWakeForCoordinator(previous.id,wake.id,'cancelled')
    this.cancel(previous,wake.id)
   }
   this.sent.delete(previous.generation)
  }
 
- cancelMonitorWakes(coordinatorId:string,decisionIds?:readonly string[]):number{
+ cancelOverseerWakes(coordinatorId:string,decisionIds?:readonly string[]):number{
   if(this.closed)return 0
-  const filter=decisionIds?new Set(decisionIds.map(id=>id.startsWith('monitor:')?id:`monitor:${id}`)):undefined
-  const pending=this.b.store.pendingWakesForCoordinator(coordinatorId).filter(wake=>isMonitorWake(wake)&&(!filter||filter.has(wake.id)))
+  const filter=decisionIds?new Set(decisionIds.map(id=>id.startsWith('overseer:')?id:`overseer:${id}`)):undefined
+  const pending=this.b.store.pendingWakesForCoordinator(coordinatorId).filter(wake=>isOverseerWake(wake)&&(!filter||filter.has(wake.id)))
   if(!pending.length)return 0
   const binding=this.b.coordinators.byId(coordinatorId)
   let cancelled=0
@@ -352,7 +352,10 @@ export class SessionRouter{
 
  private changed(previous:CoordinatorBinding|undefined,next:CoordinatorBinding|undefined){
   const pane=(next??previous)!.pane
-  if(previous&&!previous.readOnly)this.cancelPending(previous)
+  if(previous&&!previous.readOnly){
+   this.cancelPending(previous)
+   this.b.detachOverseer(previous.id)
+  }
   if(previous)this.b.cancelRemoteApprovals(previous)
   const stream=this.streams.get(pane)
   clearTimeout(stream?.timer)
@@ -394,7 +397,7 @@ export class SessionRouter{
   })
   let dropped=false
   const pending=(moved?moved.filter(wake=>store.pendingWake(wake.id)):store.pendingWakesForCoordinator(binding.id)).filter(wake=>{
-   if(!isMonitorWake(wake))return true
+   if(!isOverseerWake(wake))return true
    store.markWakeForCoordinator(binding.id,wake.id,'cancelled')
    dropped=true
    return false

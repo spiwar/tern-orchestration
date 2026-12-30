@@ -1,16 +1,16 @@
 import {setTimeout as sleep} from 'node:timers/promises'
 import {normalizePermissionMode,type CoordinatorBinding,type NativeAgent,type NormalizedPermissionMode,type PermissionMode,type TrayWorkerSnapshot} from './types'
-import type {Action,Snapshot} from './monitor-types'
+import type {Action,Snapshot} from './overseer-types'
 import type {Decision} from './remote-policy'
 import type {RemoteApproval} from './remote-wire'
 
 type Route={pane:string;windowKey:string;connection:string;provider?:string}
 type Endpoint={url:string;token:string;hostToken?:string}
 type TrayWake={id?:string;pane?:string;coordinatorId?:string;generation?:number;text?:string}
-type TrayMessage={type:string;workers?:TrayWorkerSnapshot[];binding?:CoordinatorBinding;workerId?:string;requestId?:string;wakes?:TrayWake[];wake?:TrayWake;monitor?:Snapshot|null|boolean;remoteApproval?:RemoteApproval|null}
-export type MonitorActionResult={ok:true;snapshot?:Snapshot;delivery?:string}|{ok:false;error:string;stale?:boolean}
+type TrayMessage={type:string;workers?:TrayWorkerSnapshot[];binding?:CoordinatorBinding;workerId?:string;requestId?:string;wakes?:TrayWake[];wake?:TrayWake;overseer?:Snapshot|null|boolean;remoteApproval?:RemoteApproval|null}
+export type OverseerActionResult={ok:true;snapshot?:Snapshot;delivery?:string}|{ok:false;error:string;stale?:boolean}
 
-function monitorDelivery(snapshot:Snapshot|undefined,id?:string){
+function overseerDelivery(snapshot:Snapshot|undefined,id?:string){
  const direct=typeof snapshot?.delivery==='string'?snapshot.delivery.trim():''
  if(direct==='queued'||direct==='injected'||direct==='interrupted'||direct==='unavailable')return direct
  if(!snapshot||!id)return
@@ -41,15 +41,15 @@ export class TraySession{
  private listening?:Promise<void>
  private closing?:Promise<void>
  private ordered=Promise.resolve<Response|undefined>(undefined)
- private monitor?:Snapshot
- private monitorKey=''
- private monitorBusy=false
- private monitorQueued=false
- private monitorGeneration=0
- private monitorVersion=0
- private monitorActionSeq=0
- private monitorAppliedSeq=0
- private monitorActions=new Map<string,Promise<MonitorActionResult>>()
+ private overseer?:Snapshot
+ private overseerKey=''
+ private overseerBusy=false
+ private overseerQueued=false
+ private overseerGeneration=0
+ private overseerVersion=0
+ private overseerActionSeq=0
+ private overseerAppliedSeq=0
+ private overseerActions=new Map<string,Promise<OverseerActionResult>>()
  private remoteApproval?:RemoteApproval
 
  constructor(private route:Route,private broker:()=>Promise<Endpoint>,private cwd:()=>string,
@@ -125,7 +125,7 @@ export class TraySession{
  private clear(transcript:boolean){
   this.cancelExpiry()
   this.hasTray=false
-  this.clearMonitorState()
+  this.clearOverseerState()
   this.clearRemoteApproval()
   this.abortRequests()
   this.reset(transcript)
@@ -149,7 +149,7 @@ export class TraySession{
   if(old&&(old.id!==binding.id||old.sessionId!==binding.sessionId||old.generation!==binding.generation||old.readOnly!==binding.readOnly)){
    if(old.sessionId&&old.sessionId!==binding.sessionId)this.nativeAgents=undefined
    this.clear(old.sessionId!==binding.sessionId||old.id!==binding.id)
-  }else if(old&&old.connection!==binding.connection)this.clearMonitorState()
+  }else if(old&&old.connection!==binding.connection)this.clearOverseerState()
   if(this.scope.signal.aborted)this.scope=new AbortController()
   if(binding.windowKey!==this.route.windowKey)this.route={...this.route,windowKey:binding.windowKey}
   this.binding=binding
@@ -159,68 +159,68 @@ export class TraySession{
   return !!current&&current.id===binding.id&&current.pane===binding.pane&&current.connection===binding.connection&&
    current.sessionId===binding.sessionId&&current.generation===binding.generation
  }
- private clearMonitorState(emit=true){
-  const had=!!this.monitor||!!this.monitorKey
-  this.monitorGeneration++
-  this.monitorVersion++
-  this.monitor=undefined
-  this.monitorKey=''
-  this.monitorBusy=false
-  this.monitorQueued=false
-  this.monitorActions.clear()
-  if(had&&emit)this.event({type:'monitor',monitor:null})
+ private clearOverseerState(emit=true){
+  const had=!!this.overseer||!!this.overseerKey
+  this.overseerGeneration++
+  this.overseerVersion++
+  this.overseer=undefined
+  this.overseerKey=''
+  this.overseerBusy=false
+  this.overseerQueued=false
+  this.overseerActions.clear()
+  if(had&&emit)this.event({type:'overseer',overseer:null})
  }
- private emitMonitor(snapshot?:Snapshot){
+ private emitOverseer(snapshot?:Snapshot){
   const key=snapshot?JSON.stringify(snapshot):''
-  if(key===this.monitorKey)return
-  this.monitorVersion++
-  this.monitorKey=key
-  this.monitor=snapshot
-  this.event({type:'monitor',monitor:snapshot??null})
+  if(key===this.overseerKey)return
+  this.overseerVersion++
+  this.overseerKey=key
+  this.overseer=snapshot
+  this.event({type:'overseer',overseer:snapshot??null})
  }
- private scheduleMonitorRefresh(endpoint:Endpoint,signal:AbortSignal){
+ private scheduleOverseerRefresh(endpoint:Endpoint,signal:AbortSignal){
   if(!this.managed||!this.binding||this.closing||signal.aborted)return
-  void this.refreshMonitor(endpoint,signal)
+  void this.refreshOverseer(endpoint,signal)
  }
- private async refreshMonitor(endpoint:Endpoint,signal:AbortSignal){
+ private async refreshOverseer(endpoint:Endpoint,signal:AbortSignal){
   const binding=this.binding
   if(!this.managed||!binding||this.closing||signal.aborted)return
-  if(this.monitorBusy){this.monitorQueued=true;return}
-  const generation=this.monitorGeneration
-  const version=this.monitorVersion
-  const fresh=()=>!signal.aborted&&!this.closing&&generation===this.monitorGeneration&&version===this.monitorVersion&&this.bindingCurrent(binding)
-  this.monitorBusy=true
+  if(this.overseerBusy){this.overseerQueued=true;return}
+  const generation=this.overseerGeneration
+  const version=this.overseerVersion
+  const fresh=()=>!signal.aborted&&!this.closing&&generation===this.overseerGeneration&&version===this.overseerVersion&&this.bindingCurrent(binding)
+  this.overseerBusy=true
   try{
    const headers=this.headers(endpoint,binding)
-   const statusResponse=await fetch(endpoint.url+'/api/monitor/status',{headers,signal:AbortSignal.any([signal,AbortSignal.timeout(2000)])}).catch(()=>undefined)
+   const statusResponse=await fetch(endpoint.url+'/api/overseer/status',{headers,signal:AbortSignal.any([signal,AbortSignal.timeout(2000)])}).catch(()=>undefined)
    if(!fresh())return
    if(!statusResponse||!statusResponse.ok){
-    if(statusResponse&&[401,403,409].includes(statusResponse.status))this.clearMonitorState()
+    if(statusResponse&&[401,403,409].includes(statusResponse.status))this.clearOverseerState()
     return
    }
    const status=await statusResponse.json().catch(()=>undefined) as {enabled?:boolean;mode?:string}|undefined
    if(!fresh())return
-   if(status?.enabled!==true&&!status?.mode){this.emitMonitor(undefined);return}
-   const currentResponse=await fetch(endpoint.url+'/api/monitor/current',{headers,signal:AbortSignal.any([signal,AbortSignal.timeout(2000)])}).catch(()=>undefined)
+   if(status?.enabled!==true&&!status?.mode){this.emitOverseer(undefined);return}
+   const currentResponse=await fetch(endpoint.url+'/api/overseer/current',{headers,signal:AbortSignal.any([signal,AbortSignal.timeout(2000)])}).catch(()=>undefined)
    if(!fresh())return
    if(!currentResponse||!currentResponse.ok){
-    if(currentResponse&&[401,403,409].includes(currentResponse.status))this.clearMonitorState()
+    if(currentResponse&&[401,403,409].includes(currentResponse.status))this.clearOverseerState()
     return
    }
    const snapshot=await currentResponse.json().catch(()=>undefined) as Snapshot|undefined
    if(!fresh())return
    if(!snapshot||snapshot.coordinatorId!==binding.id||snapshot.generation!==binding.generation)return
-   this.emitMonitor(snapshot)
+   this.emitOverseer(snapshot)
   }finally{
-   if(generation===this.monitorGeneration)this.monitorBusy=false
-   if(this.monitorQueued&&!signal.aborted&&!this.closing&&generation===this.monitorGeneration){
-    this.monitorQueued=false
-    this.scheduleMonitorRefresh(endpoint,signal)
+   if(generation===this.overseerGeneration)this.overseerBusy=false
+   if(this.overseerQueued&&!signal.aborted&&!this.closing&&generation===this.overseerGeneration){
+    this.overseerQueued=false
+    this.scheduleOverseerRefresh(endpoint,signal)
    }
   }
  }
- monitorAction(action:'pause'|'resume'|'review'|'dismiss'|'send',input?:{id?:string;text?:string}){
-  const endpoint=this.endpoint,binding=this.binding,snapshot=this.monitor
+ overseerAction(action:'pause'|'resume'|'review'|'dismiss'|'send',input?:{id?:string;text?:string}){
+  const endpoint=this.endpoint,binding=this.binding,snapshot=this.overseer
   if(!this.managed||!endpoint||!binding||!snapshot||binding.readOnly||this.closing||this.scope.signal.aborted)return false
   if(snapshot.coordinatorId!==binding.id||snapshot.generation!==binding.generation)return false
   if(!['pause','resume','review','dismiss','send'].includes(action))return false
@@ -241,49 +241,49 @@ export class TraySession{
     }
    }
   const key=[action,binding.id,binding.generation,payload.id??''].join(':')
-  const pending=this.monitorActions.get(key)
+  const pending=this.overseerActions.get(key)
   if(pending)return pending
   const signal=this.scope.signal
-  const seq=++this.monitorActionSeq
-  const operation=this.performMonitorAction(endpoint,binding,payload,signal,seq).finally(()=>{
-   if(this.monitorActions.get(key)===operation)this.monitorActions.delete(key)
+  const seq=++this.overseerActionSeq
+  const operation=this.performOverseerAction(endpoint,binding,payload,signal,seq).finally(()=>{
+   if(this.overseerActions.get(key)===operation)this.overseerActions.delete(key)
   })
-  this.monitorActions.set(key,operation)
+  this.overseerActions.set(key,operation)
   return operation
  }
 
- private async performMonitorAction(endpoint:Endpoint,binding:CoordinatorBinding,payload:Action,signal:AbortSignal,seq:number):Promise<MonitorActionResult>{
+ private async performOverseerAction(endpoint:Endpoint,binding:CoordinatorBinding,payload:Action,signal:AbortSignal,seq:number):Promise<OverseerActionResult>{
   const staleBinding=()=>this.closing||signal.aborted||!this.bindingCurrent(binding)
-  if(staleBinding())return {ok:false,error:'Monitor binding changed',stale:true}
-  const generation=this.monitorGeneration
-  const staleAll=()=>staleBinding()||generation!==this.monitorGeneration
+  if(staleBinding())return {ok:false,error:'Overseer binding changed',stale:true}
+  const generation=this.overseerGeneration
+  const staleAll=()=>staleBinding()||generation!==this.overseerGeneration
   try{
    const headers=this.headers(endpoint,binding)
-   const result=await fetch(endpoint.url+'/api/monitor/action',{
+   const result=await fetch(endpoint.url+'/api/overseer/action',{
     method:'POST',headers:{...headers,'content-type':'application/json'},body:JSON.stringify(payload),
     signal:AbortSignal.any([signal,AbortSignal.timeout(payload.action==='review'?130000:6000)]),
    })
-   if(staleAll())return {ok:false,error:'Monitor binding changed',stale:true}
+   if(staleAll())return {ok:false,error:'Overseer binding changed',stale:true}
    const data=await result.json().catch(()=>undefined) as (Snapshot&{error?:string})|undefined
-   if(staleAll())return {ok:false,error:'Monitor binding changed',stale:true}
+   if(staleAll())return {ok:false,error:'Overseer binding changed',stale:true}
    if(!result.ok){
-    const error=typeof data?.error==='string'&&data.error.trim()?data.error.trim():`Monitor action failed (${result.status})`
+    const error=typeof data?.error==='string'&&data.error.trim()?data.error.trim():`Overseer action failed (${result.status})`
     if(result.status===409)return {ok:false,error,stale:true}
     return {ok:false,error}
    }
    const snapshot=data
    if(!snapshot||snapshot.coordinatorId!==binding.id||snapshot.generation!==binding.generation)
-    return {ok:false,error:'Monitor action returned an invalid snapshot'}
-   if(seq>this.monitorAppliedSeq){
-    this.monitorAppliedSeq=seq
-    this.emitMonitor(snapshot)
-    return {ok:true,snapshot,delivery:monitorDelivery(snapshot,payload.id)}
+    return {ok:false,error:'Overseer action returned an invalid snapshot'}
+   if(seq>this.overseerAppliedSeq){
+    this.overseerAppliedSeq=seq
+    this.emitOverseer(snapshot)
+    return {ok:true,snapshot,delivery:overseerDelivery(snapshot,payload.id)}
    }
-   return {ok:true,delivery:monitorDelivery(snapshot,payload.id)}
+   return {ok:true,delivery:overseerDelivery(snapshot,payload.id)}
   }catch(error){
-   if(staleAll())return {ok:false,error:'Monitor binding changed',stale:true}
+   if(staleAll())return {ok:false,error:'Overseer binding changed',stale:true}
    const message=error instanceof Error&&error.message?error.message:'network error'
-   return {ok:false,error:`Monitor action failed: ${message}`}
+   return {ok:false,error:`Overseer action failed: ${message}`}
   }
  }
 
@@ -474,7 +474,7 @@ export class TraySession{
           if(this.model)void this.syncModel().then(ok=>{if(!ok)stream.abort()})
          }
          if(message.type==='snapshot'||wasReadOnly&&!this.readOnly)void this.publishNativeAgents()
-         if(wasReadOnly&&!this.readOnly&&message.type==='update'&&message.monitor!==true)this.scheduleMonitorRefresh(endpoint,this.scope.signal)
+         if(wasReadOnly&&!this.readOnly&&message.type==='update'&&message.overseer!==true)this.scheduleOverseerRefresh(endpoint,this.scope.signal)
         }else if(message.type==='snapshot'||message.type==='update'){
          if(!this.binding)throw new TrayBindingError('tray binding missing')
         }else if(message.workers)throw new TrayBindingError('tray binding missing')
@@ -502,7 +502,7 @@ export class TraySession{
         delay=250
        }
        this.event(message)
-       if(this.managed&&(message.type==='snapshot'||message.type==='update'&&message.monitor===true))this.scheduleMonitorRefresh(endpoint,this.scope.signal)
+       if(this.managed&&(message.type==='snapshot'||message.type==='update'&&message.overseer===true))this.scheduleOverseerRefresh(endpoint,this.scope.signal)
       }
       }
     }finally{clearTimeout(timeout)}
@@ -532,7 +532,7 @@ export class TraySession{
   if(this.closing)return this.closing
   this.cancelExpiry()
   this.target.controller.abort()
-  this.clearMonitorState(false)
+  this.clearOverseerState(false)
   this.clearRemoteApproval()
   this.abortRequests()
   return this.closing=this.detach(retire)

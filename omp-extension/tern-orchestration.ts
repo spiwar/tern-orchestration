@@ -98,8 +98,8 @@ function preview(text?:string){
  return typeof text==='string'?oneLine(text,80):undefined
 }
 
-type MonitorMode='observe'|'advise'|'steer'|'enforce'
-type MonitorEvidence={
+type OverseerMode='observe'|'advise'|'steer'|'enforce'
+type OverseerEvidence={
  kind:'intent'|'assignment'|'tool'|'completion'|'interrupted'|'compaction'|'permission'|'override'
  text?:string
  tool?:string
@@ -111,37 +111,37 @@ type MonitorEvidence={
  operation?:string
  at?:number
 }
-type MonitorStatus={enabled:boolean;mode?:MonitorMode}
-type MonitorResponse=MonitorStatus&{block?:boolean;reason?:string}
+type OverseerStatus={enabled:boolean;mode?:OverseerMode}
+type OverseerResponse=OverseerStatus&{block?:boolean;reason?:string}
 
-function isMonitorText(value:unknown){
- return typeof value==='string'&&value.trimStart().toLowerCase().startsWith('[monitor]')
+function isOverseerText(value:unknown){
+ return typeof value==='string'&&value.trimStart().toLowerCase().startsWith('[overseer]')
 }
 
-const monitorLine=/^\s*(?:[-*]|\d+\.)?\s*\[monitor\]/i
+const overseerLine=/^\s*(?:[-*]|\d+\.)?\s*\[overseer\]/i
 
 function splitPrompt(text:string){
  const trimmed=text.trim()
- if(!trimmed)return {monitorOnly:false,userText:''}
+ if(!trimmed)return {overseerOnly:false,userText:''}
  const lines=text.split(/\r?\n/)
- if(isMonitorText(trimmed)){
+ if(isOverseerText(trimmed)){
   const blank=lines.findIndex((line,index)=>index>0&&!line.trim())
   if(blank>=0){
    const userText=lines.slice(blank+1).join('\n').trim()
-   if(userText)return {monitorOnly:false,userText}
+   if(userText)return {overseerOnly:false,userText}
   }
-  return {monitorOnly:true,userText:''}
+  return {overseerOnly:true,userText:''}
  }
- if(!lines.some(line=>monitorLine.test(line)))return {monitorOnly:false,userText:text}
- const userText=lines.filter(line=>!monitorLine.test(line)).join('\n').trim()
- return {monitorOnly:!userText,userText}
+ if(!lines.some(line=>overseerLine.test(line)))return {overseerOnly:false,userText:text}
+ const userText=lines.filter(line=>!overseerLine.test(line)&&line.trim()!=='Follow-up instructions queued while you were working:').join('\n').trim()
+ return {overseerOnly:!userText,userText}
 }
 
-function monitorObject(value:unknown){
+function overseerObject(value:unknown){
  return value&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:undefined
 }
 
-function monitorMode(value:unknown):MonitorMode|undefined{
+function overseerMode(value:unknown):OverseerMode|undefined{
  return value==='observe'||value==='advise'||value==='steer'||value==='enforce'?value:undefined
 }
 
@@ -225,7 +225,7 @@ function redactText(text:string){
 
 const maxCompletionRaw=64_000
 
-function cleanMonitorText(text:string,limit:number){
+function cleanOverseerText(text:string,limit:number){
  return oneLine(redactText(text),limit)
 }
 
@@ -260,23 +260,23 @@ function normalizeToolName(name:string){
  return 'other'
 }
 
-function normalizeMonitorPath(value:unknown){
+function normalizeOverseerPath(value:unknown){
  if(typeof value!=='string')return
  const path=oneLine(redactText(value),240).replace(/\\/g,'/').replace(/^\.\//,'')
- return path&&!isMonitorText(path)?path:undefined
+ return path&&!isOverseerText(path)?path:undefined
 }
 
-function monitorPathLike(path:string){
+function overseerPathLike(path:string){
  if(!path||path.startsWith('-')||path.startsWith('>')||path.includes('://')||path.startsWith('=')||path.endsWith('/'))return false
  if(/^[sy](?:[|/#@,])/.test(path))return false
  return /\/[^/]+$/.test(path)||/\.[A-Za-z0-9]{1,8}$/.test(path)
 }
 
-function monitorTestPath(path:string){
+function overseerTestPath(path:string){
  return /(?:^|\/)(?:tests?|__tests__|spec|specs)(?:\/|$)/i.test(path)||/\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(path)
 }
 
-function monitorBenchmarkPath(path:string){
+function overseerBenchmarkPath(path:string){
  return /(?:^|\/)(?:bench|benches|benchmark|benchmarks)(?:\/|$)/i.test(path)||/\.(?:bench|benchmark)\.[cm]?[jt]sx?$/i.test(path)
 }
 
@@ -327,7 +327,7 @@ function shellTokens(segment:string){
  return tokens
 }
 
-function monitorRunner(tokens:string[]){
+function overseerRunner(tokens:string[]){
  const words=tokens.map(token=>token.replace(/\\/g,'/').split('/').pop()!.toLowerCase())
  for(let index=0;index<words.length;index++){
   const word=words[index]
@@ -346,7 +346,7 @@ function monitorRunner(tokens:string[]){
  }
 }
 
-function monitorBenchmark(segment:string,tokens:string[]){
+function overseerBenchmark(segment:string,tokens:string[]){
  const match=segment.match(/(?:^|\s)(?:cargo\s+bench|go\s+test\s+-bench(?:mark)?|hyperfine|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?bench(?:mark)?|vitest\s+bench|pytest\s+--benchmark(?:-only)?|--bench(?:mark)?(?:-only)?)(?:\s+([^\s;&|]+))?/i)
  if(!match&&!tokens.some(token=>/^(?:bench|benchmark|benches|--bench(?:mark)?(?:-only)?)$/i.test(token)))return
  const explicit=segment.match(/(?:--bench(?:mark)?(?:-only)?|-bench(?:mark)?)(?:=|\s+)([A-Za-z0-9_./-]+)/i)
@@ -399,15 +399,15 @@ function shellIntent(command:string,tool:string):{text:string;path:string|undefi
   if(!head)continue
   const verb=head.replace(/\\/g,'/').split('/').pop()!.toLowerCase()
   const rest=tokens.slice(start+1)
-  const candidates=shellPathCandidates(rest,verb).map(normalizeMonitorPath).filter((value):value is string=>!!value&&!isMonitorText(value))
-  const paths=candidates.filter(monitorPathLike)
-  const testPaths=candidates.filter(monitorTestPath)
+  const candidates=shellPathCandidates(rest,verb).map(normalizeOverseerPath).filter((value):value is string=>!!value&&!isOverseerText(value))
+  const paths=candidates.filter(overseerPathLike)
+  const testPaths=candidates.filter(overseerTestPath)
   for(const path of paths)pathsSeen.add(path)
-  for(const path of testPaths)if(monitorPathLike(path))pathsSeen.add(path)
-  const filePaths=paths.filter(path=>!monitorTestPath(path))
-  const redirects=[...segment.matchAll(/>>?\s*([^\s;&|]+)/g)].map(match=>normalizeMonitorPath(match[1])).filter((value):value is string=>!!value)
-  const redirectTests=redirects.filter(monitorTestPath)
-  const redirectFiles=redirects.filter(path=>!monitorTestPath(path))
+  for(const path of testPaths)if(overseerPathLike(path))pathsSeen.add(path)
+  const filePaths=paths.filter(path=>!overseerTestPath(path))
+  const redirects=[...segment.matchAll(/>>?\s*([^\s;&|]+)/g)].map(match=>normalizeOverseerPath(match[1])).filter((value):value is string=>!!value)
+  const redirectTests=redirects.filter(overseerTestPath)
+  const redirectFiles=redirects.filter(path=>!overseerTestPath(path))
   const deleting=['rm','del','erase','remove-item','ri','unlink','rimraf','rmdir'].includes(verb)
    ||verb==='git'&&rest[0]?.toLowerCase()==='rm'||verb==='find'&&rest.includes('-delete')
   if(deleting){
@@ -424,8 +424,8 @@ function shellIntent(command:string,tool:string):{text:string;path:string|undefi
   if(restoring&&filePaths.length){restoreFiles.push(...filePaths);continue}
   if(redirectTests.length){modifyTests.push(...redirectTests);continue}
   if(redirectFiles.length){modifyFiles.push(...redirectFiles);continue}
-  const runner=monitorRunner(tokens)
-  const benchmark=monitorBenchmark(segment,tokens)
+  const runner=overseerRunner(tokens)
+  const benchmark=overseerBenchmark(segment,tokens)
   if(benchmark){benchmarks.push(benchmark);continue}
   if(runner){
    if(/--ignore(?:-pattern)?\b|--exclude\b|(?:^|\s)-k\s+["']?not\b|--filter\s+["']?not\b/i.test(segment))skipTests.push(runner)
@@ -477,18 +477,21 @@ function operationHash(tool:string,input:unknown,path:string|undefined){
  return createHash('sha256').update(payload).digest('hex')
 }
 
-function ompToolEvidence(rawEvent:unknown,kind:'permission'|'tool',status?:string){
- const event=monitorObject(rawEvent)
+function ompToolKey(event:Record<string,unknown>|undefined){
+ return typeof event?.toolCallId==='string'&&event.toolCallId?oneLine(event.toolCallId,200):undefined
+}
+
+function ompToolEvidence(event:Record<string,unknown>|undefined,key:string|undefined){
  const rawName=typeof event?.toolName==='string'?event.toolName:typeof event?.name==='string'?event.name:''
- if(!rawName||isMonitorText(rawName))return
- const input=monitorObject(event?.input)
- if(input&&['command','cmd','script','toolSummary','title'].some(key=>isMonitorText(input[key])))return
+ if(!rawName||isOverseerText(rawName))return
+ const input=overseerObject(event?.input)
+ if(input&&['command','cmd','script','toolSummary','title'].some(key=>isOverseerText(input[key])))return
  const tool=normalizeToolName(rawName)
  if(/^(?:think|thinking|reasoning|thought)$/i.test(rawName.trim()))return
  let rawPathValue=input?[input.path,input.file_path,input.filePath,input.filepath,input.file,input.filename,input.target,input.targetPath,input.target_path,input.newPath,input.new_path,input.destination,input.dest,input.oldPath,input.old_path].find(value=>typeof value==='string'):undefined
  if(typeof rawPathValue!=='string'&&Array.isArray(input?.locations)){
   for(const location of input.locations){
-   const record=monitorObject(location)
+   const record=overseerObject(location)
    if(typeof record?.path==='string'){rawPathValue=record.path;break}
   }
  }
@@ -497,7 +500,7 @@ function ompToolEvidence(rawEvent:unknown,kind:'permission'|'tool',status?:strin
  let text:string
  if(tool==='bash'){
   const command=typeof input?.command==='string'?input.command:typeof input?.cmd==='string'?input.cmd:typeof input?.script==='string'?input.script:undefined
-  if(isMonitorText(command))return
+  if(isOverseerText(command))return
   const intent=command?shellIntent(command,tool):{text:'command: bash',path:undefined}
   text=intent.text
   path=intent.path
@@ -505,42 +508,39 @@ function ompToolEvidence(rawEvent:unknown,kind:'permission'|'tool',status?:strin
   const paths=input?.paths
   const firstPath=Array.isArray(paths)?paths[0]:undefined
   const candidates=[input?.path,input?.file_path,input?.filePath,input?.file,input?.target,input?._path,firstPath]
-  path=candidates.map(normalizeMonitorPath).find(Boolean)
-  if(isMonitorText(path))return
+  path=candidates.map(normalizeOverseerPath).find(Boolean)
+  if(isOverseerText(path))return
   text=path?`${tool}: ${path}`:tool
  }else{
-  path=[input?.path,input?.file_path,input?.filePath].map(normalizeMonitorPath).find(Boolean)
-  if(isMonitorText(path))return
+  path=[input?.path,input?.file_path,input?.filePath].map(normalizeOverseerPath).find(Boolean)
+  if(isOverseerText(path))return
   if(tool==='mcp'){
    const match=/^mcp__([A-Za-z0-9_.-]{1,64})__([A-Za-z0-9_.-]{1,64})$/.exec(rawName)
    text=match?`mcp: ${match[1]}.${match[2]}`:'mcp'
   }else text=tool
  }
- const key=typeof event?.toolCallId==='string'&&event.toolCallId?oneLine(event.toolCallId,200):undefined
- const evidence:MonitorEvidence={kind,tool,status:status??(kind==='permission'?'permission':undefined)}
- if(text)evidence.text=cleanMonitorText(text,300)
- if(path)evidence.path=cleanMonitorText(path,240)
- if(evidence.status===undefined)delete evidence.status
+ const evidence:OverseerEvidence={kind:'permission',tool,status:'preflight',operation:operationHash(tool,event?.input,rawPath)}
+ if(text)evidence.text=cleanOverseerText(text,300)
+ if(path)evidence.path=cleanOverseerText(path,240)
  if(key)evidence.key=key
- if(kind==='permission')evidence.operation=operationHash(tool,event?.input,rawPath)
  return evidence
 }
 
-function monitorAssistantText(message:unknown){
- const content=monitorObject(message)?.content
+function overseerAssistantText(message:unknown){
+ const content=overseerObject(message)?.content
  if(typeof content==='string')return content
  if(!Array.isArray(content))return
- return content.map(monitorObject).filter((block):block is Record<string,unknown>=>!!block&&(block.type==='text'||block.type===undefined)&&typeof block.text==='string')
+ return content.map(overseerObject).filter((block):block is Record<string,unknown>=>!!block&&(block.type==='text'||block.type===undefined)&&typeof block.text==='string')
   .map(block=>typeof block.text==='string'?block.text:'').join('\n')
 }
 
 function ompCompletionEvidence(rawEvent:unknown){
- const event=monitorObject(rawEvent)
+ const event=overseerObject(rawEvent)
  if(!event||event.willContinue===true)return
  const messages=Array.isArray(event.messages)?event.messages:[]
  let last:Record<string,unknown>|undefined
  for(let index=messages.length-1;index>=0;index--){
-  const message=monitorObject(messages[index])
+  const message=overseerObject(messages[index])
   if(message?.role==='assistant'){last=message;break}
  }
  if(!last)return
@@ -548,9 +548,9 @@ function ompCompletionEvidence(rawEvent:unknown){
  const error=typeof last.errorMessage==='string'?last.errorMessage:undefined
  const interrupted=stop==='aborted'||stop==='error'
  const status=interrupted?(stop==='aborted'?'aborted':'error'):(stop||'completed')
- const text=interrupted?error:monitorAssistantText(last)
- if(typeof text==='string'&&isMonitorText(text))return
- const evidence:MonitorEvidence={kind:interrupted?'interrupted':'completion',status}
+ const text=interrupted?error:overseerAssistantText(last)
+ if(typeof text==='string'&&isOverseerText(text))return
+ const evidence:OverseerEvidence={kind:interrupted?'interrupted':'completion',status}
  if(typeof text==='string'&&text.trim()){
   const clean=safeCompletionText(text,interrupted?400:4000)
   if(clean)evidence.text=clean
@@ -559,11 +559,11 @@ function ompCompletionEvidence(rawEvent:unknown){
 }
 
 function ompCompactionEvidence(rawEvent:unknown){
- const event=monitorObject(rawEvent)
- const entry=monitorObject(event?.compactionEntry)
+ const event=overseerObject(rawEvent)
+ const entry=overseerObject(event?.compactionEntry)
  const id=entry?.id
  const key=typeof id==='string'&&id?oneLine(id,200):undefined
- if(isMonitorText(key))return
+ if(isOverseerText(key))return
  return {kind:'compaction' as const,status:'compacted',...(key?{key}:{})}
 }
 
@@ -664,11 +664,11 @@ let active:{
   sessionId?:string
   signal:AbortSignal
   authorize(signal:AbortSignal):Promise<Registration|undefined>
-  monitorIntent(prompt:unknown,hookCtx:Context):Promise<void>
-  monitorToolCall(event:unknown,hookCtx:Context):Promise<{block:true;reason:string}|undefined>
-  monitorToolEnd(event:unknown,hookCtx:Context):void
-  monitorCompletion(event:unknown,hookCtx:Context):void
-  monitorCompaction(event:unknown,hookCtx:Context):void
+  overseerIntent(prompt:unknown,hookCtx:Context):Promise<void>
+  overseerToolCall(event:unknown,hookCtx:Context):Promise<{block:true;reason:string}|undefined>
+  overseerToolEnd(event:unknown,hookCtx:Context):void
+  overseerCompletion(event:unknown,hookCtx:Context):void
+  overseerCompaction(event:unknown,hookCtx:Context):void
   stop():void
  }|undefined
 let beforeAgentStartRegistered=false
@@ -1614,19 +1614,20 @@ let beforeAgentStartRegistered=false
    }
   }
 
-  let monitorTurn=false
+  let overseerTurn=false
 
-  const monitor:{
+  const overseer:{
    key:string
    known:boolean
    enabled:boolean
-   mode?:MonitorMode
+   mode?:OverseerMode
    checkedAt:number
    nextRetryAt:number
    lastError:string
    lastErrorAt:number
    queue:Promise<void>
-   toolCache:Map<string,{tool?:string;path?:string;text?:string;operation?:string}>
+   toolCache:Map<string,OverseerEvidence|null>
+   turnKey?:string
    lastCompletion:string
    lastCompaction:string
   }={
@@ -1634,16 +1635,16 @@ let beforeAgentStartRegistered=false
    queue:Promise.resolve(),toolCache:new Map(),lastCompletion:'',lastCompaction:'',
   }
 
-  function monitorFail(message:string){
+  function overseerFail(message:string){
    const now=Date.now()
-   if(message===monitor.lastError&&now-monitor.lastErrorAt<10_000)return
-   monitor.lastError=message
-   monitor.lastErrorAt=now
+   if(message===overseer.lastError&&now-overseer.lastErrorAt<10_000)return
+   overseer.lastError=message
+   overseer.lastErrorAt=now
    if(!currentSession())return
-   try{ctx.ui.notify('[Monitor] '+oneLine(message,180),'info')}catch{}
+   try{ctx.ui.notify('[Overseer] '+oneLine(message,180),'info')}catch{}
   }
 
-  function monitorHookAccess(hookCtx:Context|undefined){
+  function overseerHookAccess(hookCtx:Context|undefined){
    if(!hookCtx||isSubagentContext(hookCtx)||isSubagentContext(ctx))return
    if(!currentSession())return
    if(ctx.sessionManager&&hookCtx.sessionManager!==ctx.sessionManager)return
@@ -1653,36 +1654,37 @@ let beforeAgentStartRegistered=false
    return source
   }
 
-  function syncMonitor(source:Registration){
+  function syncOverseer(source:Registration){
    const key=[source.broker.url,source.broker.token,source.binding.id,source.binding.generation].join('\u0000')
-   if(monitor.key===key)return
-   monitor.key=key
-   monitor.known=false
-   monitor.enabled=false
-   monitor.mode=undefined
-   monitor.checkedAt=0
-   monitor.nextRetryAt=0
-   monitor.lastError=''
-   monitor.lastErrorAt=0
-   monitor.toolCache.clear()
-   monitor.lastCompletion=''
-   monitor.lastCompaction=''
+   if(overseer.key===key)return
+   overseer.key=key
+   overseer.known=false
+   overseer.enabled=false
+   overseer.mode=undefined
+   overseer.checkedAt=0
+   overseer.nextRetryAt=0
+   overseer.lastError=''
+   overseer.lastErrorAt=0
+   overseer.toolCache.clear()
+   overseer.turnKey=undefined
+   overseer.lastCompletion=''
+   overseer.lastCompaction=''
   }
 
-  function monitorShouldConsider(){
-   if(!monitor.known||monitor.enabled)return true
+  function overseerShouldConsider(){
+   if(!overseer.known||overseer.enabled)return true
    const now=Date.now()
-   if(now<monitor.nextRetryAt)return false
-   return now-monitor.checkedAt>=10_000
+   if(now<overseer.nextRetryAt)return false
+   return now-overseer.checkedAt>=10_000
   }
 
-  function monitorQueue<T>(operation:()=>Promise<T>):Promise<T|undefined>{
-   const next=monitor.queue.then(operation,operation)
-   monitor.queue=next.then(()=>{},()=>{})
+  function overseerQueue<T>(operation:()=>Promise<T>):Promise<T|undefined>{
+   const next=overseer.queue.then(operation,operation)
+   overseer.queue=next.then(()=>{},()=>{})
    return next.catch(()=>undefined)
   }
 
-  async function monitorRequest(source:Registration,path:string,payload:unknown,timeoutMs:number,retry=true){
+  async function overseerRequest(source:Registration,path:string,payload:unknown,timeoutMs:number,retry=true){
    const attempt=(broker:BrokerInfo)=>{
     const deadline=AbortSignal.any([signal,AbortSignal.timeout(timeoutMs)])
     return send(broker,path,payload,deadline,source)
@@ -1696,197 +1698,201 @@ let beforeAgentStartRegistered=false
     }
     return response
    }catch{
-    throw new Error('monitor '+path+' failed')
+    throw new Error('overseer '+path+' failed')
    }
   }
 
-  async function monitorRefresh(source:Registration,force=false){
+  async function overseerRefresh(source:Registration,force=false){
    if(!currentSession())return false
    const now=Date.now()
-   if(now<monitor.nextRetryAt)return false
-   if(!force&&monitor.known){
-    if(monitor.enabled&&now-monitor.checkedAt<2000)return true
-    if(!monitor.enabled&&now-monitor.checkedAt<10_000)return false
+   if(now<overseer.nextRetryAt)return false
+   if(!force&&overseer.known){
+    if(overseer.enabled&&now-overseer.checkedAt<2000)return true
+    if(!overseer.enabled&&now-overseer.checkedAt<10_000)return false
    }
    let response:Response
    try{
-    response=await monitorRequest(source,'/api/monitor/status',undefined,1000)
+    response=await overseerRequest(source,'/api/overseer/status',undefined,1000)
    }catch(error){
-    monitor.known=true
-    monitor.enabled=false
-    monitor.checkedAt=Date.now()
-    monitor.nextRetryAt=monitor.checkedAt+5000
-    monitorFail(error instanceof Error?error.message:'monitor status failed')
+    overseer.known=true
+    overseer.enabled=false
+    overseer.checkedAt=Date.now()
+    overseer.nextRetryAt=overseer.checkedAt+5000
+    overseerFail(error instanceof Error?error.message:'overseer status failed')
     return false
    }
-   monitor.checkedAt=Date.now()
+   overseer.checkedAt=Date.now()
    if(!response.ok){
     await response.body?.cancel().catch(()=>{})
-    monitor.known=true
-    monitor.enabled=false
-    monitor.nextRetryAt=monitor.checkedAt+(response.status===404?10_000:5000)
-    if(response.status!==404)monitorFail('monitor status '+response.status)
+    overseer.known=true
+    overseer.enabled=false
+    overseer.nextRetryAt=overseer.checkedAt+(response.status===404?10_000:5000)
+    if(response.status!==404)overseerFail('overseer status '+response.status)
     return false
    }
    try{
     const data=await response.json() as {enabled?:unknown;mode?:unknown}
-    monitor.enabled=data?.enabled===true
-    monitor.mode=monitorMode(data?.mode)
-    monitor.known=true
-    monitor.nextRetryAt=0
-    return currentSession()&&monitor.enabled
+    overseer.enabled=data?.enabled===true
+    overseer.mode=overseerMode(data?.mode)
+    overseer.known=true
+    overseer.nextRetryAt=0
+    return currentSession()&&overseer.enabled
    }catch{
-    monitor.known=true
-    monitor.enabled=false
-    monitor.nextRetryAt=monitor.checkedAt+5000
-    monitorFail('monitor status invalid')
+    overseer.known=true
+    overseer.enabled=false
+    overseer.nextRetryAt=overseer.checkedAt+5000
+    overseerFail('overseer status invalid')
     return false
    }
   }
 
-  async function monitorDeliver(source:Registration,evidence:MonitorEvidence){
+  async function overseerDeliver(source:Registration,evidence:OverseerEvidence){
    if(!currentSession())return
    let response:Response
    try{
-    response=await monitorRequest(source,'/api/monitor/event',evidence,1500)
+    response=await overseerRequest(source,'/api/overseer/event',evidence,1500)
    }catch(error){
-    monitor.nextRetryAt=Date.now()+5000
-    monitorFail(error instanceof Error?error.message:'monitor event failed')
+    overseer.nextRetryAt=Date.now()+5000
+    overseerFail(error instanceof Error?error.message:'overseer event failed')
     return
    }
    if(!response.ok){
     await response.body?.cancel().catch(()=>{})
-    monitor.nextRetryAt=Date.now()+5000
-    monitorFail('monitor event '+response.status)
+    overseer.nextRetryAt=Date.now()+5000
+    overseerFail('overseer event '+response.status)
     return
    }
-   let data:MonitorResponse
+   let data:OverseerResponse
    try{
-    data=await response.json() as MonitorResponse
+    data=await response.json() as OverseerResponse
    }catch{
-    monitor.nextRetryAt=Date.now()+5000
-    monitorFail('monitor event invalid')
+    overseer.nextRetryAt=Date.now()+5000
+    overseerFail('overseer event invalid')
     return
    }
    if(typeof data?.enabled==='boolean'){
-    monitor.enabled=data.enabled
-    monitor.known=true
-    monitor.checkedAt=Date.now()
+    overseer.enabled=data.enabled
+    overseer.known=true
+    overseer.checkedAt=Date.now()
    }
-   if(typeof data?.mode==='string')monitor.mode=data.mode
+   if(typeof data?.mode==='string')overseer.mode=data.mode
    if(!currentSession())return
    return data
   }
 
-  function monitorCacheTool(evidence:MonitorEvidence){
-   const key=evidence.key
+  function overseerCacheTool(key:string|undefined,evidence:OverseerEvidence|undefined){
    if(!key)return
-   monitor.toolCache.delete(key)
-   monitor.toolCache.set(key,{tool:evidence.tool,path:evidence.path,text:evidence.text,operation:evidence.operation})
-   if(monitor.toolCache.size>256)monitor.toolCache.delete(monitor.toolCache.keys().next().value!)
+   overseer.toolCache.delete(key)
+   overseer.toolCache.set(key,evidence??null)
+   if(overseer.toolCache.size>256)overseer.toolCache.delete(overseer.toolCache.keys().next().value!)
   }
 
-  async function monitorIntent(prompt:unknown,hookCtx:Context){
-   const source=monitorHookAccess(hookCtx)
+  async function overseerIntent(prompt:unknown,hookCtx:Context){
+   const source=overseerHookAccess(hookCtx)
    if(!source)return
-   syncMonitor(source)
-   monitor.lastCompletion=''
+   syncOverseer(source)
+   const key=randomUUID()
+   overseer.turnKey=key
+   overseer.lastCompletion=''
    if(typeof prompt!=='string'||!prompt.trim())return
-   const {monitorOnly,userText}=splitPrompt(prompt)
-   monitorTurn=monitorOnly
-   if(monitorOnly||!userText||isMonitorText(userText))return
-   void monitorQueue(async()=>{
+   const {overseerOnly,userText}=splitPrompt(prompt)
+   overseerTurn=overseerOnly
+   if(overseerOnly||!userText||isOverseerText(userText))return
+   void overseerQueue(async()=>{
     if(!currentSession()||access!==source)return
-    if(!await monitorRefresh(source,true))return
+    if(!await overseerRefresh(source,true))return
     if(!currentSession()||access!==source)return
-    const text=cleanMonitorText(userText,4000)
-    if(!text||isMonitorText(text))return
-    await monitorDeliver(source,{kind:'intent',text})
+    const text=cleanOverseerText(userText,4000)
+    if(!text||isOverseerText(text))return
+    await overseerDeliver(source,{kind:'intent',text,key})
    })
   }
 
-  async function monitorToolCall(event:unknown,hookCtx:Context):Promise<{block:true;reason:string}|undefined>{
-   const source=monitorHookAccess(hookCtx)
+  async function overseerToolCall(event:unknown,hookCtx:Context):Promise<{block:true;reason:string}|undefined>{
+   const source=overseerHookAccess(hookCtx)
    if(!source)return
-   syncMonitor(source)
+   syncOverseer(source)
    if(!currentSession())return
-   return monitorQueue<{block:true;reason:string}|undefined>(async()=>{
+   return overseerQueue<{block:true;reason:string}|undefined>(async()=>{
     if(!currentSession()||access!==source)return
-    if(!await monitorRefresh(source,!monitor.enabled))return
+    if(!await overseerRefresh(source,!overseer.enabled))return
     if(!currentSession()||access!==source)return
-    const evidence=ompToolEvidence(event,'permission','pending')
+    const sourceEvent=overseerObject(event)
+    const key=ompToolKey(sourceEvent)
+    const evidence=ompToolEvidence(sourceEvent,key)
+    overseerCacheTool(key,evidence)
     if(!evidence)return
-    monitorCacheTool(evidence)
-    const result=await monitorDeliver(source,evidence)
+    const result=await overseerDeliver(source,evidence)
     if(!currentSession()||access!==source)return
     if(result?.block===true){
-     const reason=cleanMonitorText(typeof result.reason==='string'&&result.reason?result.reason:'Blocked by monitor',300)||'Blocked by monitor'
+     const reason=cleanOverseerText(typeof result.reason==='string'&&result.reason?result.reason:'Blocked by overseer',300)||'Blocked by overseer'
      const blocked:{block:true;reason:string}={block:true,reason}
      return blocked
     }
    })
   }
 
-  function monitorToolEnd(event:unknown,hookCtx:Context){
-   const source=monitorHookAccess(hookCtx)
+  function overseerToolEnd(event:unknown,hookCtx:Context){
+   const source=overseerHookAccess(hookCtx)
    if(!source)return
-   syncMonitor(source)
-   if(monitorTurn)return
-   if(!monitorShouldConsider())return
-   void monitorQueue(async()=>{
+   syncOverseer(source)
+   if(!overseerShouldConsider())return
+   void overseerQueue(async()=>{
     if(!currentSession()||access!==source)return
-    if(!await monitorRefresh(source,false))return
+    if(!await overseerRefresh(source,false))return
     if(!currentSession()||access!==source)return
-    const sourceEvent=monitorObject(event)
-    const key=typeof sourceEvent?.toolCallId==='string'&&sourceEvent.toolCallId?oneLine(sourceEvent.toolCallId,200):undefined
-    const cached=key?monitor.toolCache.get(key):undefined
+    const sourceEvent=overseerObject(event)
+    const key=ompToolKey(sourceEvent)
+    const cached=key?overseer.toolCache.get(key):undefined
+    if(key)overseer.toolCache.delete(key)
+    if(cached===null)return
     const rawName=typeof sourceEvent?.toolName==='string'?sourceEvent.toolName:''
     const tool=cached?.tool??(rawName?normalizeToolName(rawName):'')
-    if(!tool||isMonitorText(tool))return
-    const evidence:MonitorEvidence={kind:'tool',tool,status:sourceEvent?.isError===true?'failed':'completed'}
+    if(!tool||isOverseerText(tool))return
+    const evidence:OverseerEvidence={kind:'tool',tool,status:sourceEvent?.isError===true?'failed':'completed'}
     if(cached?.text)evidence.text=cached.text
     if(cached?.path)evidence.path=cached.path
     if(cached?.operation)evidence.operation=cached.operation
     if(key)evidence.key=key
-    if(key)monitor.toolCache.delete(key)
-    await monitorDeliver(source,evidence)
+    await overseerDeliver(source,evidence)
    })
   }
 
-  function monitorCompletion(event:unknown,hookCtx:Context){
-   const source=monitorHookAccess(hookCtx)
+  function overseerCompletion(event:unknown,hookCtx:Context){
+   const source=overseerHookAccess(hookCtx)
    if(!source)return
-   syncMonitor(source)
-   if(monitorTurn){monitorTurn=false;return}
-   if(!monitorShouldConsider())return
+   syncOverseer(source)
+   if(overseerObject(event)?.willContinue!==true)overseerTurn=false
+   if(!overseerShouldConsider())return
    const evidence=ompCompletionEvidence(event)
    if(!evidence)return
    const signature=[evidence.kind,evidence.status,evidence.text??''].join('\u0000')
-   if(monitor.lastCompletion===signature)return
-   monitor.lastCompletion=signature
-   void monitorQueue(async()=>{
+   if(overseer.lastCompletion===signature)return
+   overseer.lastCompletion=signature
+   evidence.key=overseer.turnKey??=randomUUID()
+   void overseerQueue(async()=>{
     if(!currentSession()||access!==source)return
-    if(!await monitorRefresh(source,false))return
+    if(!await overseerRefresh(source,false))return
     if(!currentSession()||access!==source)return
-    await monitorDeliver(source,evidence)
+    await overseerDeliver(source,evidence)
    })
   }
 
-  function monitorCompaction(event:unknown,hookCtx:Context){
-   const source=monitorHookAccess(hookCtx)
+  function overseerCompaction(event:unknown,hookCtx:Context){
+   const source=overseerHookAccess(hookCtx)
    if(!source)return
-   syncMonitor(source)
-   if(monitorTurn||!monitorShouldConsider())return
+   syncOverseer(source)
+   if(overseerTurn||!overseerShouldConsider())return
    const evidence=ompCompactionEvidence(event)
    if(!evidence)return
    const signature=[evidence.kind,evidence.status,evidence.key??''].join('\u0000')
-   if(monitor.lastCompaction===signature)return
-   monitor.lastCompaction=signature
-   void monitorQueue(async()=>{
+   if(overseer.lastCompaction===signature)return
+   overseer.lastCompaction=signature
+   void overseerQueue(async()=>{
     if(!currentSession()||access!==source)return
-    if(!await monitorRefresh(source,false))return
+    if(!await overseerRefresh(source,false))return
     if(!currentSession()||access!==source)return
-    await monitorDeliver(source,evidence)
+    await overseerDeliver(source,evidence)
    })
   }
 
@@ -1899,19 +1905,19 @@ let beforeAgentStartRegistered=false
     if(attempt)return untilAborted(attempt,cancellation)
     throw new Error('Tern orchestration session is reconnecting')
    },
-   monitorIntent,
-   monitorToolCall,
-   monitorToolEnd,
-   monitorCompletion,
-   monitorCompaction,
+   overseerIntent,
+   overseerToolCall,
+   overseerToolEnd,
+   overseerCompletion,
+   overseerCompaction,
    stop(){
     controller.abort()
     clearTimeout(flushTimer)
     questionWorkers.clear()
     pending.clear()
     unacknowledged.clear()
-    monitor.toolCache.clear()
-    monitorTurn=false
+    overseer.toolCache.clear()
+    overseerTurn=false
     setWorkers([])
    },
   }
@@ -1925,7 +1931,7 @@ let beforeAgentStartRegistered=false
  function beforeAgentStart(event:{prompt?:string;systemPrompt?:string[]},ctx:Context){
   const result=emojis?{systemPrompt:[...(event?.systemPrompt??[]),emojis]}:undefined
   const session=active
-  if(session)void session.monitorIntent(event?.prompt,ctx)
+  if(session)void session.overseerIntent(event?.prompt,ctx)
   return result
  }
  if(emojis){
@@ -1935,16 +1941,16 @@ let beforeAgentStartRegistered=false
  pi.on('tool_call',async(event:unknown,ctx:Context)=>{
   const session=active
   if(!session)return
-  return session.monitorToolCall(event,ctx)
+  return session.overseerToolCall(event,ctx)
  })
  pi.on('tool_execution_end',(event:unknown,ctx:Context)=>{
-  active?.monitorToolEnd(event,ctx)
+  active?.overseerToolEnd(event,ctx)
  })
  pi.on('agent_end',(event:unknown,ctx:Context)=>{
-  active?.monitorCompletion(event,ctx)
+  active?.overseerCompletion(event,ctx)
  })
  pi.on('session_compact',(event:unknown,ctx:Context)=>{
-  active?.monitorCompaction(event,ctx)
+  active?.overseerCompaction(event,ctx)
  })
  pi.on('session_start',startSession)
  pi.on('session_switch',startSession)

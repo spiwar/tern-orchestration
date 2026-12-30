@@ -8,9 +8,9 @@ import {acpInitialize,configOptions,matchCatalogModel,mergeSessionConfig,modeNam
 import {resolveAgent,type AgentSpec} from './agent-registry'
 import {modeCandidates,providerProfile} from './provider-profiles'
 import {isOrchestrationMcpCall,isRemoteOrchestrationMcpCall,RecentToolCalls,selectLeastPrivilegedAllow} from './orch-mcp-approve'
-import {toolEvidence} from './monitor-evidence'
-import {launchHooks} from './monitor-hooks'
-import type {Evidence} from './monitor-types'
+import {toolEvidence} from './overseer-evidence'
+import {launchHooks} from './overseer-hooks'
+import type {Evidence} from './overseer-types'
 import type {AgentCatalogEntry,Compaction,DispatchRecord,PermissionMode,PlanStep,QuestionRecord,ToolDiff,ToolUpdate,WorkerRecord} from './types'
 import {normalizePermissionMode,now} from './types'
 
@@ -26,8 +26,8 @@ export interface RuntimeHooks{
  promptDone(worker:WorkerRecord,dispatch:DispatchRecord,output:string,stopReason?:string):void
  error(worker:WorkerRecord,dispatch:DispatchRecord,error:string):void
  permission(worker:WorkerRecord,dispatch:DispatchRecord,request:any,signal?:AbortSignal,requester?:string,onAnswer?:()=>void):Promise<any>
- monitorEvent?(workerId:string,dispatchId:string,event:Evidence):{block:boolean;reason?:string}
- monitorEnforcing?(workerId:string):boolean
+ overseerEvent?(workerId:string,dispatchId:string,event:Evidence):{block:boolean;reason?:string}
+ overseerEnforcing?(workerId:string):boolean
 }
 export interface RuntimeStartOptions{brokerJsonPath:string;cliPath:string;bunExe:string;settingsPath?:string;agentOverrides?:AgentSpec[];codexAcpPath?:string;command?:string[];catalog?:AgentCatalogEntry;priorContext?:string;dispatchToken?:string;brokerUrl?:string;mcpHttp?:boolean}
 export function mapMode(mode:PermissionMode='ask',agent='codex'){return modeCandidates(agent,mode)[0]}
@@ -107,7 +107,7 @@ const terminalToolStatuses=new Set(['completed','failed','cancelled','error','do
 function workEnded(state:unknown){
  return typeof state==='string'&&(terminalToolStatuses.has(state)||cancelled(state))
 }
-function monitorStatus(status:unknown,exitCode:number|undefined){
+function overseerStatus(status:unknown,exitCode:number|undefined){
  const value=typeof status==='string'?status.trim().toLowerCase().replace(/[\s-]+/g,'_'):''
  if(cancelled(value)||value==='interrupted'||value==='aborted'||value==='stopped')return 'cancelled'
  if(value==='failed'||value==='failure'||value==='error'||value==='errored'||(exitCode!==undefined&&exitCode!==0))return 'failed'
@@ -116,7 +116,7 @@ function monitorStatus(status:unknown,exitCode:number|undefined){
  if(value==='pending'||value==='queued'||value==='waiting'||value==='requested')return 'pending'
  return value||undefined
 }
-function genericMonitorEvidence(event:Evidence){
+function genericOverseerEvidence(event:Evidence){
  if(event.path||!event.tool)return false
  const text=event.text?.trim().toLowerCase()
  if(!text)return true
@@ -163,7 +163,7 @@ export class AcpWorkerRuntime{
  private launchCleanup?:()=>void
  private launchKey?:string
  private hookState?:'installed'|'unavailable'
- private readonly monitorTools=new Map<string,Evidence>()
+ private readonly overseerTools=new Map<string,Evidence>()
  private readonly children=new Map<string,string|undefined>()
  private readonly activeChildren=new Set<string>()
  private readonly asyncTasks=new Map<string,Set<string>>()
@@ -215,7 +215,7 @@ export class AcpWorkerRuntime{
  private clearTools(){
   this.runningTools.clear()
   this.anonymousTools=[]
-  this.monitorTools.clear()
+  this.overseerTools.clear()
   for(const ended of this.toolWaiters)ended()
  }
  private trackTool(toolCallId:unknown,title:string|undefined,state:ToolUpdate['state'],start:boolean){
@@ -245,10 +245,10 @@ export class AcpWorkerRuntime{
   this.lastToolTitle=''
   this.executing=true;this.cancelled=false;this.output=''
   try{
-   const enforcing=this.hooks.monitorEnforcing?.(this.worker.id)===true
+   const enforcing=this.hooks.overseerEnforcing?.(this.worker.id)===true
    const launchKey=`${this.opts.brokerUrl??''}\n${this.opts.dispatchToken??''}`
    if(this.client&&!this.client.closed&&!this.prompting){
-    const hookReady=enforcing&&this.monitorHookLaunchable()
+    const hookReady=enforcing&&this.overseerHookLaunchable()
     const currentReady=this.hookState==='installed'&&this.launchKey===launchKey
     const attempted=this.hookState==='unavailable'&&this.launchKey===launchKey
     const reconnect=hookReady?!currentReady&&!attempted:this.hookState==='installed'
@@ -342,7 +342,7 @@ export class AcpWorkerRuntime{
    TERN_ORCH_TSP_WRAPPED:'1',
   }
   profile.prepareEnv?.(env,{effort:this.worker.effort,baseEnv:process.env})
-  const enforcing=this.hooks.monitorEnforcing?.(this.worker.id)===true
+  const enforcing=this.hooks.overseerEnforcing?.(this.worker.id)===true
   const launchKey=`${this.opts.brokerUrl??''}\n${this.opts.dispatchToken??''}`
   const hook=enforcing
    ?launchHooks(agent,{kind:'worker',enabled:true,bunExe:this.opts.bunExe,brokerUrl:this.opts.brokerUrl,
@@ -620,30 +620,30 @@ export class AcpWorkerRuntime{
  private agyCaller(id:unknown){
   if(this.profile.backgroundDialect==='agy'&&workId(id))return /^([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}):/i.exec(id)?.[1]
  }
- private monitorHookLaunchable(){
+ private overseerHookLaunchable(){
   if(this.profile.id!=='claude')return false
   const url=typeof this.opts.brokerUrl==='string'?this.opts.brokerUrl.trim():''
   const token=typeof this.opts.dispatchToken==='string'?this.opts.dispatchToken.trim():''
   return /^https?:\/\/[^\s]+$/i.test(url)&&!!token
  }
- private monitorAuthored(call:any){
-  return [call?.title,call?.name,call?.target,call?.toolSummary,call?.rawInput?.toolSummary,call?.rawInput?.command].some(value=>typeof value==='string'&&value.trimStart().startsWith('[Monitor]'))
+ private overseerAuthored(call:any){
+  return [call?.title,call?.name,call?.target,call?.toolSummary,call?.rawInput?.toolSummary,call?.rawInput?.command].some(value=>typeof value==='string'&&value.trimStart().startsWith('[Overseer]'))
  }
- private monitorEvidenceAuthored(event:Evidence){
-  return [event.text,event.path,event.tool].some(value=>typeof value==='string'&&value.trimStart().startsWith('[Monitor]'))
+ private overseerEvidenceAuthored(event:Evidence){
+  return [event.text,event.path,event.tool].some(value=>typeof value==='string'&&value.trimStart().startsWith('[Overseer]'))
  }
- private monitorTool(call:any,session:string|undefined,root:string|undefined,kind:'tool'|'permission'):Evidence|undefined{
-  if(!this.hooks.monitorEvent||this.replaying)return
-  if(this.monitorAuthored(call))return
+ private overseerTool(call:any,session:string|undefined,root:string|undefined,kind:'tool'|'permission'):Evidence|undefined{
+  if(!this.hooks.overseerEvent||this.replaying)return
+  if(this.overseerAuthored(call))return
   const event=toolEvidence(call,kind)
   if(!event)return
-  if(this.monitorEvidenceAuthored(event))return
+  if(this.overseerEvidenceAuthored(event))return
   if(session&&root&&session!==root&&event.key)event.key=`${session}:${event.key}`
   return event
  }
- private mergeMonitorEvidence(base:Evidence|undefined,next:Evidence|undefined):Evidence|undefined{
+ private mergeOverseerEvidence(base:Evidence|undefined,next:Evidence|undefined):Evidence|undefined{
   if(!base)return next?{...next}:undefined
-  if(next&&genericMonitorEvidence(next)&&!genericMonitorEvidence(base)){
+  if(next&&genericOverseerEvidence(next)&&!genericOverseerEvidence(base)){
    const merged:Evidence={...base}
    if(next.kind)merged.kind=next.kind
    if(next.status)merged.status=next.status
@@ -664,27 +664,27 @@ export class AcpWorkerRuntime{
   if(next?.operation)merged.operation=next.operation
   return merged
  }
- private monitorNotification(call:any,session:string|undefined,root:string|undefined){
-  if(!this.hooks.monitorEvent||this.replaying||!this.currentDispatch||this.opening)return
-  if(this.monitorAuthored(call))return
+ private overseerNotification(call:any,session:string|undefined,root:string|undefined){
+  if(!this.hooks.overseerEvent||this.replaying||!this.currentDispatch||this.opening)return
+  if(this.overseerAuthored(call))return
   const typ=call?.sessionUpdate
   const id=workId(call?.toolCallId)?call.toolCallId:undefined
   const cacheKey=id?`${this.currentDispatch}\u0000${session??''}\u0000${id}`:undefined
-  const previous=typ==='tool_call_update'&&cacheKey?this.monitorTools.get(cacheKey):undefined
+  const previous=typ==='tool_call_update'&&cacheKey?this.overseerTools.get(cacheKey):undefined
   const exitCode=toolOutput(call).exitCode
-  const status=monitorStatus(call?.status,exitCode)
-  const fresh=this.monitorTool(status&&status!==call?.status?{...call,status}:call,session,root,'tool')
+  const status=overseerStatus(call?.status,exitCode)
+  const fresh=this.overseerTool(status&&status!==call?.status?{...call,status}:call,session,root,'tool')
   if(!fresh&&!previous)return
-  let merged=this.mergeMonitorEvidence(previous,fresh)
-  if(!fresh&&previous&&typ==='tool_call_update'&&status)merged=this.mergeMonitorEvidence(previous,{kind:'tool',status})
-  if(!merged||this.monitorEvidenceAuthored(merged))return
+  let merged=this.mergeOverseerEvidence(previous,fresh)
+  if(!fresh&&previous&&typ==='tool_call_update'&&status)merged=this.mergeOverseerEvidence(previous,{kind:'tool',status})
+  if(!merged||this.overseerEvidenceAuthored(merged))return
   if(typ==='tool_call_update'&&!fresh&&merged.status===previous?.status)return
   if(cacheKey){
-   this.monitorTools.delete(cacheKey)
-   this.monitorTools.set(cacheKey,{...merged})
-   if(this.monitorTools.size>256)this.monitorTools.delete(this.monitorTools.keys().next().value!)
+   this.overseerTools.delete(cacheKey)
+   this.overseerTools.set(cacheKey,{...merged})
+   if(this.overseerTools.size>256)this.overseerTools.delete(this.overseerTools.keys().next().value!)
   }
-  this.hooks.monitorEvent?.(this.worker.id,this.currentDispatch,merged)
+  this.hooks.overseerEvent?.(this.worker.id,this.currentDispatch,merged)
  }
  private requester(params:any){
   const root=this.replaying?this.worker.acpSessionId:this.sessionId
@@ -737,7 +737,7 @@ export class AcpWorkerRuntime{
    return
   }
   const parent=session===root
-  if(typ==='tool_call'||typ==='tool_call_update')this.monitorNotification({...u,sessionUpdate:typ},session,root)
+  if(typ==='tool_call'||typ==='tool_call_update')this.overseerNotification({...u,sessionUpdate:typ},session,root)
   if(root&&session&&(parent||this.children.has(session)))this.backgroundUpdate(root,session,typ,u)
   const tool=!this.replaying&&(typ==='tool_call'||typ==='tool_call_update')?toolOutput(u):undefined
   if(tool&&workId(u.toolCallId)){
@@ -897,14 +897,14 @@ export class AcpWorkerRuntime{
    const title=correlatedTitle??(requester?undefined:this.lastToolTitle)
    const strict=this.strictOptions
    if(strict&&this.opening){await client.respond(m.id,permissionResult());return}
-   if(this.hooks.monitorEvent){
+   if(this.hooks.overseerEvent){
     const sessionId=typeof session==='string'?session:this.sessionId
     const cacheKey=this.currentDispatch&&workId(toolCallId)?`${this.currentDispatch}\u0000${sessionId??''}\u0000${toolCallId}`:undefined
-    const previous=cacheKey?this.monitorTools.get(cacheKey):undefined
+    const previous=cacheKey?this.overseerTools.get(cacheKey):undefined
     const call={...cached,...toolCall,title:title??toolCall?.title,rawInput:toolCall?.rawInput??cached?.rawInput}
-    const fresh=this.monitorTool(call,sessionId,this.sessionId,'permission')
-    const event=previous?this.mergeMonitorEvidence(previous,fresh??{kind:'permission',status:'permission'}):fresh
-    if(event&&this.hooks.monitorEvent(this.worker.id,this.currentDispatch,event)?.block){await client.respond(m.id,permissionResult());return}
+    const fresh=this.overseerTool(call,sessionId,this.sessionId,'permission')
+    const event=previous?this.mergeOverseerEvidence(previous,fresh??{kind:'permission',status:'permission'}):fresh
+    if(event&&this.hooks.overseerEvent(this.worker.id,this.currentDispatch,event)?.block){await client.respond(m.id,permissionResult());return}
    }
    const input=toolCall?.rawInput
    const localId=this.agyCaller(toolCallId)?toolCallId.slice(toolCallId.indexOf(':')+1):toolCallId
