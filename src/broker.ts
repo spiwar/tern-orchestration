@@ -518,19 +518,27 @@ export class Broker implements RuntimeHooks{
   }
   if(p==='/health'&&req.method==='GET')return json({ok:!this.closed,pid:process.pid,epoch:this.epoch,mcpHttp:this.mcpHttp,...this.store.activity()})
   const remoteTool=p.match(/^\/api\/remote\/(list_hosts|remote_exec|remote_job|remote_transfer)$/)
-  if(remoteTool){
+  if(remoteTool||p==='/api/remote/interrupt'){
    if(req.method!=='POST')throw new RequestError('Method not allowed',405)
    if(caller.role!=='coordinator')throw new RequestError('coordinator required',403)
-   server?.timeout(req,0)
-   const binding=this.remoteBinding(req),controller=this.remoteController
+   if(!remoteTool&&(req.headers.get('authorization')!==`Bearer ${this.token}`||u.searchParams.has('token')))
+    throw new RequestError('coordinator authorization header required',403)
+   if(remoteTool)server?.timeout(req,0)
+   const source=this.remoteBinding(req),controller=this.remoteController
    if(!controller)throw new RequestError('remote unavailable',503)
-   if(req.headers.get('accept')?.toLowerCase()!=='application/x-ndjson'){
-    try{return json(await controller.tool(binding,remoteTool[1],await body(req),req.signal))}
-    catch(error){throw this.remoteError(error)}
-   }
    const args=await body(req)
-   this.requireBinding(binding)
-   return this.remoteStream(controller,binding,remoteTool[1],args,req.signal)
+   const binding=this.requireBinding(source)
+   if(!remoteTool){
+    if(typeof args?.sessionId!=='string'||!args.sessionId||Object.keys(args).length!==1)throw new RequestError('Invalid remote interrupt request',400)
+    if(args.sessionId!==binding.sessionId)throw new RequestError('remote interrupt session does not match binding',403)
+    controller.interrupt(binding)
+    return json({ok:true})
+   }
+   const name=remoteTool[1],auto=name==='remote_exec'&&args?.background===true&&req.headers.get('x-tern-remote-auto')==='1'
+   if(req.headers.get('accept')?.toLowerCase()==='application/x-ndjson')
+    return this.remoteStream(controller,binding,name,args,req.signal,auto)
+   try{return json(await controller.tool(binding,name,args,req.signal,undefined,auto))}
+   catch(error){throw this.remoteError(error)}
   }
   if(p==='/api/remote/settings'){
    if(req.method!=='POST')throw new RequestError('Method not allowed',405)
@@ -1087,7 +1095,7 @@ export class Broker implements RuntimeHooks{
   }
   throw new RequestError('not found',404)
  }
- private remoteStream(controller:RemoteController,binding:CoordinatorBinding,name:string,args:unknown,request:AbortSignal){
+ private remoteStream(controller:RemoteController,binding:CoordinatorBinding,name:string,args:unknown,request:AbortSignal,auto:boolean){
   const abort=new AbortController(),encoder=new TextEncoder()
   let closed=false
   const disconnect=()=>abort.abort()
@@ -1107,7 +1115,7 @@ export class Broker implements RuntimeHooks{
     abort.signal.addEventListener('abort',close,{once:true})
     const run=async()=>{
      try{
-      const result=await controller.tool(binding,name,args,abort.signal,(progress,host)=>send({progress,host}))
+      const result=await controller.tool(binding,name,args,abort.signal,(progress,host)=>send({progress,host}),auto)
       send({result})
      }catch(error){send({error:this.remoteError(error).message})}
      finally{close()}

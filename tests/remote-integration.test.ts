@@ -3,12 +3,14 @@ import {createHash} from 'node:crypto'
 import {existsSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
+import {setImmediate as nextTurn} from 'node:timers/promises'
 import {Broker} from '../src/broker'
 import {adaptivePollDelay} from '../src/remote-controller'
 import {outputPageBytes} from '../src/remote-runner'
 import type {Decision} from '../src/remote-policy'
 import type {CoordinatorBinding} from '../src/types'
 
+const autoHeader={'x-tern-remote-auto':'1'}
 const runtimeFactory=()=>({async start(){},async stop(){}})
 const sleep=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms))
 async function until<T>(read:()=>T|undefined|false){
@@ -102,7 +104,7 @@ async function pair(opts:{enabled?:boolean;hosts?:string[]}={}){
   let result:any=data
   if(response.ok&&onResult&&data&&typeof data.body==='string'){
    const inner=JSON.parse(data.body)
-   result={...data,body:JSON.stringify(onResult(payload,inner)??inner)}
+   result={...data,body:JSON.stringify(await onResult(payload,inner)??inner)}
   }
   if(fail)return reply(event,{error:'remote host disconnected'})
   if(failR)return reply(event,{error:'remote host disconnected',remote:true})
@@ -252,8 +254,9 @@ async function pair(opts:{enabled?:boolean;hosts?:string[]}={}){
   const response=await request(...args)
   return {status:response.status,body:await response.json()}
  }
- const stream=async(name:string,args:unknown,stages:string[])=>{
-  const response=await request(name,args,owner,{accept:'application/x-ndjson'})
+ const autoExec=(code:string,timeout_ms?:number)=>tool('remote_exec',{host:'b',argv:[process.execPath,'-e',code],cwd:roots.b,background:true,timeout_ms},owner,autoHeader)
+ const stream=async(name:string,args:unknown,stages:string[],signal?:AbortSignal,override:Record<string,string>={})=>{
+  const response=await request(name,args,owner,{accept:'application/x-ndjson',...override},a.token,signal)
   expect(response.headers.get('content-type')).toContain('application/x-ndjson')
   const reader=response.body!.getReader(),decoder=new TextDecoder()
   let buffer='',final
@@ -273,7 +276,8 @@ async function pair(opts:{enabled?:boolean;hosts?:string[]}={}){
    }
   }
   expect(buffer.trim()).toBe('')
-  expect(final).toBeDefined()
+  if(signal?.aborted)expect(final).toBeUndefined()
+  else expect(final).toBeDefined()
   return final
  }
  const wakes=(id:string)=>a.store.pendingWakesForCoordinator(owner.id).filter(wake=>wake.text.includes(id))
@@ -296,8 +300,12 @@ async function pair(opts:{enabled?:boolean;hosts?:string[]}={}){
    return decide(entry.binding,entry.requestId,value)
   }
   await openTray(owner)
-  return {a,b,owner,dirA,dirB:receiverDirs[names[0]],rootA,rootB:roots.b,rootC:roots.c,project,receiverId,approvals,details,errors,tool,stream,wakes,payloads,sentFor,dispatched,reconnectWindow,waitJob,revoke,headers,decision,decide,openTray,closeTrays,tray:(binding:CoordinatorBinding)=>primaryTray.get(bindingKey(binding)),setPayloadHook:(fn:(payload:any)=>void|Promise<void>)=>{onPayload=fn},setResultHook:(fn:(payload:any,result:any)=>any)=>{onResult=fn},setOffline:(values:string[])=>{extraHosts=values.map((name,index)=>({id:900+index,name,state:'disconnected',kind:'remote'}))},failExec:(count:number)=>{failExec=count},failExecRemote:(count:number)=>{failRemote=count},holdStatus:(hold:boolean)=>{holdStatus=hold},rejectStatus:(reject:boolean)=>{rejectStatus=reject},deferApproval:(on:boolean)=>{deferApproval=on},pendingApprovals:()=>[...pendingApprovalsMap.values()],resolveApproval}
+  return {a,b,owner,dirA,dirB:receiverDirs[names[0]],rootA,rootB:roots.b,rootC:roots.c,project,receiverId,approvals,details,errors,tool,autoExec,stream,wakes,payloads,sentFor,dispatched,reconnectWindow,waitJob,revoke,headers,decision,decide,openTray,closeTrays,tray:(binding:CoordinatorBinding)=>primaryTray.get(bindingKey(binding)),setPayloadHook:(fn:(payload:any)=>void|Promise<void>)=>{onPayload=fn},setResultHook:(fn:(payload:any,result:any)=>any)=>{onResult=fn},setOffline:(values:string[])=>{extraHosts=values.map((name,index)=>({id:900+index,name,state:'disconnected',kind:'remote'}))},failExec:(count:number)=>{failExec=count},failExecRemote:(count:number)=>{failRemote=count},holdStatus:(hold:boolean)=>{holdStatus=hold},rejectStatus:(reject:boolean)=>{rejectStatus=reject},deferApproval:(on:boolean)=>{deferApproval=on},pendingApprovals:()=>[...pendingApprovalsMap.values()],resolveApproval}
  }
+
+function storedState(p:{a:Broker},jobId:string){
+ return p.a.store.db.query<{state:string},[string]>('SELECT state FROM remote_jobs WHERE job_id=?').get(jobId)?.state
+}
 
 test('discovers disabled then enabled receivers without manual config and resolves the project workspace',async()=>{
  const p=await pair({enabled:false})
@@ -339,16 +347,25 @@ test('approved foreground and background execution completes once with v2 payloa
  const waitForGo="const fs=require('node:fs');while(!fs.existsSync('go.txt'))Bun.sleepSync(10);"
  const bg=[process.execPath,'-e',waitForGo+"console.log('remote-bg')"]
  const p=await pair()
+ let skew=-86_400_000
+ p.setResultHook((payload,result)=>{
+  if(result.state!=='done')return result
+  const startedAt=Date.now()+skew
+  return {...result,startedAt,endedAt:startedAt+375}
+ })
  expect(p.owner.windowKey).toBe('')
  const hosts=await p.tool('list_hosts',{})
  expect(hosts.status).toBe(200)
  expect(hosts.body.hosts).toEqual([expect.objectContaining({name:'b',state:'connected',kind:'remote',compatible:true,enabled:true,workspace:p.rootB,receiver_id:p.receiverId})])
- p.approvals.push('once','once')
+ p.approvals.push('once')
  const foreground=await p.tool('remote_exec',{host:'b',argv:fg,cwd:p.rootB})
  expect(foreground.status).toBe(200)
  expect(foreground.body).toMatchObject({host:'b',state:'done',exitCode:0})
  expect(foreground.body.job_id).toMatch(/^rj_[0-9a-f]{32}$/)
  expect(foreground.body.stdout).toContain('remote-fg')
+ expect(foreground.body.endedAt-foreground.body.startedAt).toBe(375)
+ expect(p.wakes(foreground.body.job_id)).toHaveLength(0)
+ skew=86_400_000
  expect(p.details[0]).toMatchObject({host:'b',projectRoot:p.rootA,provider:'codex',onceOnly:false})
  expect(p.details[0].detail).toContain('remote-fg')
  const hello=p.payloads('hello')[0]
@@ -359,10 +376,28 @@ test('approved foreground and background execution completes once with v2 payloa
  expect(execPayload).toMatchObject({owner:p.owner.id,op:'exec',project:p.project.id,receiver_id:p.receiverId})
  expect(execPayload).not.toHaveProperty('approved')
  expect(p.sentFor('exec')[0].envelope).toMatchObject({v:2,host:'b'})
+ const dispatch=Promise.withResolvers<void>()
+ p.deferApproval(true)
+ p.setPayloadHook(payload=>{if(payload.op==='exec')return dispatch.promise})
  const background=await p.tool('remote_exec',{host:'b',argv:bg,cwd:p.rootB,background:true})
- expect(background.status).toBe(200)
- expect(background.body).toMatchObject({host:'b',state:'running'})
  const jobId=background.body.job_id
+ let dispatchedAt:number
+ try{
+  expect(background.status).toBe(200)
+  expect(background.body).toMatchObject({host:'b',state:'connecting'})
+  await until(()=>p.pendingApprovals().length===1&&Date.now()>background.body.startedAt)
+  const approvedAt=Date.now()
+  expect((await p.resolveApproval('once')).status).toBe(200)
+  await until(()=>p.dispatched('exec')===2)
+  expect(p.payloads('exec').at(-1).args.job_id).toBe(jobId)
+  const dispatching=await p.tool('remote_job',{action:'status',job_id:jobId})
+  expect(dispatching.body.state).toBe('dispatching')
+  dispatchedAt=dispatching.body.startedAt
+  expect(dispatchedAt).toBeGreaterThanOrEqual(approvedAt)
+ }finally{dispatch.resolve()}
+ await until(()=>storedState(p,jobId)==='running')
+ const cancelling=p.tool('remote_job',{action:'cancel',job_id:jobId})
+ await until(()=>p.pendingApprovals().length===1)
  writeFileSync(join(p.rootB,'go.txt'),'go')
  const wake=await until(()=>p.wakes(jobId)[0])
  expect(p.wakes(jobId)).toHaveLength(1)
@@ -370,8 +405,269 @@ test('approved foreground and background execution completes once with v2 payloa
  const status=await p.tool('remote_job',{action:'status',job_id:jobId})
  expect(status.body).toMatchObject({job_id:jobId,state:'done',exitCode:0})
  expect(status.body.stdout).toContain('remote-bg')
+ expect(status.body.startedAt).toBe(dispatchedAt)
+ expect(status.body.endedAt).toBe(dispatchedAt+375)
  expect(p.wakes(jobId)).toHaveLength(0)
+ await p.resolveApproval('once')
+ expect((await cancelling).body).toEqual(status.body)
+ expect(p.dispatched('cancel')).toBe(0)
+ expect((await p.tool('remote_job',{action:'wait',job_id:jobId})).body).toEqual(status.body)
+ expect(p.wakes(jobId)).toHaveLength(0)
+ expect(p.details).toHaveLength(3)
+ expect(p.errors).toEqual([])
+})
+
+test('auto releases for approval, runs once per decision and returns subsequent granted commands inline',async()=>{
+ const p=await pair()
+ p.deferApproval(true)
+ for(const choice of ['once','session'] as const){
+  const before=p.dispatched('exec')
+  const pending=await p.autoExec("process.stdout.write('approved')")
+  expect(pending.status).toBe(200)
+  expect(pending.body).toMatchObject({host:'b',state:'awaiting_approval'})
+  const {job_id}=pending.body
+  expect(job_id).toMatch(/^rj_[0-9a-f]{32}$/)
+  await until(()=>p.pendingApprovals().length===1)
+  expect(p.dispatched('exec')).toBe(before)
+  expect(p.wakes(job_id)).toHaveLength(0)
+  expect((await p.resolveApproval(choice)).status).toBe(200)
+  await until(()=>p.wakes(job_id)[0])
+  expect(p.wakes(job_id)).toHaveLength(1)
+  expect(p.dispatched('exec')).toBe(before+1)
+  expect(p.payloads('exec').at(-1).args.job_id).toBe(job_id)
+  expect((await p.tool('remote_job',{action:'wait',job_id})).body).toMatchObject({job_id,state:'done',exitCode:0,stdout:'approved'})
+ }
+ const quick=await p.autoExec("process.stdout.write('ok')")
+ expect(quick.body).toMatchObject({state:'done',exitCode:0,stdout:'ok'})
+ const argv=[process.execPath,'-e',"process.stdout.write('out');process.stderr.write('err');process.exitCode=7"]
+ const args={host:'b',argv,cwd:p.rootB,background:true,client_request_id:'quick'}
+ const stages:string[]=[]
+ const {result}=await p.stream('remote_exec',args,stages,undefined,autoHeader)
+ expect(stages).toEqual(['connecting'])
+ expect(result).toMatchObject({host:'b',state:'failed',exitCode:7,stdout:'out',stderr:'err'})
+ expect((await p.tool('remote_exec',args,p.owner,autoHeader)).body).toEqual(result)
+ expect(p.dispatched('exec')).toBe(4)
  expect(p.details).toHaveLength(2)
+ const wakes=p.a.store.db.query<{text:string},[string]>('SELECT text FROM wakes WHERE coordinatorId=?').all(p.owner.id)
+ for(const id of [quick.body.job_id,result.job_id]){
+  expect(id).toMatch(/^rj_[0-9a-f]{32}$/)
+  expect(wakes.some(wake=>wake.text.includes(id))).toBe(false)
+ }
+ expect(p.errors).toEqual([])
+})
+
+test('auto releases a running command one second before its timeout and wakes once for that job',async()=>{
+ const p=await pair()
+ p.a.remotePolicy.grant(p.owner,p.project.root,'b',p.receiverId,'session')
+ const code="while(!require('node:fs').existsSync('go.txt'))Bun.sleepSync(10);process.stdout.write('finished')"
+ const start=performance.now()
+ const receipt=await p.autoExec(code,1500)
+ const elapsed=performance.now()-start
+ const {job_id}=receipt.body
+ try{
+  expect(receipt.body).toMatchObject({state:'running',timeout_ms:1500})
+  expect(elapsed).toBeGreaterThanOrEqual(450)
+  expect(elapsed).toBeLessThan(1500)
+  expect(p.wakes(job_id)).toHaveLength(0)
+ }finally{writeFileSync(join(p.rootB,'go.txt'),'go')}
+ const wake=await until(()=>p.wakes(job_id)[0])
+ expect(wake.text).toContain(`[Remote job ${job_id} done on b]`)
+ expect(p.wakes(job_id)).toEqual([wake])
+ expect((await p.tool('remote_job',{action:'wait',job_id})).body).toMatchObject({job_id,state:'done',exitCode:0,stdout:'finished'})
+ expect(p.wakes(job_id)).toHaveLength(0)
+ expect(p.payloads('exec').map(payload=>payload.args.job_id)).toEqual([job_id])
+ expect(p.errors).toEqual([])
+})
+
+test('auto expiry recovers a completed job before its running acknowledgement arrives',async()=>{
+ const p=await pair()
+ p.a.remotePolicy.grant(p.owner,p.project.root,'b',p.receiverId,'session')
+ const accepted=Promise.withResolvers<string>(),ack=Promise.withResolvers<void>()
+ p.setResultHook(async(payload,result)=>{
+  if(payload.op==='exec'){
+   accepted.resolve(result.state)
+   await ack.promise
+  }
+ })
+ const request=p.autoExec("process.stdout.write('recovered')",1500)
+ try{
+  expect(await accepted.promise).toBe('running')
+  const {body:{job_id,state}}=await request
+  expect(state).toBe('dispatching')
+  const wake=await until(()=>p.wakes(job_id)[0])
+  expect(wake.text).toContain(`[Remote job ${job_id} done on b]`)
+  expect(p.wakes(job_id)).toEqual([wake])
+  const status=await p.tool('remote_job',{action:'status',job_id})
+  expect(status.body).toMatchObject({job_id,state:'done',exitCode:0,stdout:'recovered'})
+  expect((await p.tool('remote_job',{action:'wait',job_id})).body).toEqual(status.body)
+  ack.resolve()
+  await nextTurn()
+  expect(storedState(p,job_id)).toBe('done')
+  expect(p.wakes(job_id)).toHaveLength(0)
+  expect(p.payloads('exec').map(payload=>payload.args.job_id)).toEqual([job_id])
+  expect(p.errors).toEqual([])
+ }finally{ack.resolve()}
+})
+
+test('interrupted auto dispatch survives early unknown job probes until definitive rejection',async()=>{
+ const p=await pair()
+ p.a.remotePolicy.grant(p.owner,p.project.root,'b',p.receiverId,'session')
+ const dispatch=Promise.withResolvers<void>()
+ p.setPayloadHook(payload=>{if(payload.op==='exec')return dispatch.promise})
+ const request=p.autoExec('console.log(1)')
+ try{
+  await until(()=>p.dispatched('exec')===1)
+  expect((await p.tool('interrupt',{sessionId:p.owner.sessionId})).body).toEqual({ok:true})
+  const {body:{job_id,state}}=await request
+  expect(state).toBe('dispatching')
+  const before=p.dispatched('status')
+  expect((await p.tool('remote_job',{action:'status',job_id})).body).toMatchObject({job_id,state})
+  expect(p.dispatched('status')).toBeGreaterThan(before)
+  const stages:string[]=[],probes=p.dispatched('status')
+  const wait=p.stream('remote_job',{action:'wait',job_id},stages)
+  await until(()=>stages.includes('waiting')&&p.dispatched('status')>probes)
+  await p.tool('interrupt',{sessionId:p.owner.sessionId})
+  expect((await wait).result).toMatchObject({job_id,wait_interrupted:true})
+  expect(p.wakes(job_id)).toHaveLength(0)
+  p.b.remotePolicy.enable(false)
+  dispatch.resolve()
+  await until(()=>p.wakes(job_id)[0])
+  expect(p.wakes(job_id)).toHaveLength(1)
+  expect((await p.tool('remote_job',{action:'wait',job_id})).body).toMatchObject({job_id,state:'failed',error:'remote execution rejected'})
+  expect(p.dispatched('exec')).toBe(1)
+  expect(p.errors).toEqual([])
+ }finally{dispatch.resolve()}
+})
+
+test('auto approval denial and expiry wake with the reason without executing',async()=>{
+ const p=await pair()
+ p.deferApproval(true)
+ const previous=process.env.TERN_ORCH_REMOTE_TIMEOUT_MS
+ try{
+  for(const reason of ['remote execution approval denied','remote approval timed out']){
+   if(reason==='remote approval timed out')process.env.TERN_ORCH_REMOTE_TIMEOUT_MS='400'
+   const {body:{job_id,state}}=await p.autoExec('console.log(1)')
+   expect(state).toBe('awaiting_approval')
+   await until(()=>p.pendingApprovals().length===1)
+   if(reason==='remote execution approval denied')expect((await p.resolveApproval('deny')).status).toBe(200)
+   const wake=await until(()=>p.wakes(job_id)[0])
+   expect(wake.text).toContain(reason)
+   expect(p.wakes(job_id)).toEqual([wake])
+   expect((await p.tool('remote_job',{action:'status',job_id})).body).toMatchObject({job_id,state:'failed',error:reason})
+  }
+ }finally{
+  if(previous===undefined)delete process.env.TERN_ORCH_REMOTE_TIMEOUT_MS
+  else process.env.TERN_ORCH_REMOTE_TIMEOUT_MS=previous
+ }
+ expect(p.dispatched('exec')).toBe(0)
+ expect(p.errors).toEqual([])
+})
+
+test('background receipt precedes hello and cancelling the approval prevents dispatch',async()=>{
+ const p=await pair()
+ p.deferApproval(true)
+ const hello=Promise.withResolvers<void>()
+ p.setPayloadHook(payload=>{if(payload.op==='hello')return hello.promise})
+ const request=new AbortController()
+ const {body:{job_id}}=await p.tool('remote_exec',{host:'b',argv:[process.execPath,'-e','console.log(1)'],cwd:p.rootB,background:true},p.owner,{},p.a.token,request.signal)
+ try{
+  expect(job_id).toMatch(/^rj_[0-9a-f]{32}$/)
+  request.abort()
+  await until(()=>p.dispatched('hello')===1)
+  expect(storedState(p,job_id)).toBe('connecting')
+  expect((await p.tool('remote_job',{action:'list'})).body.jobs).toEqual([expect.objectContaining({job_id,state:'connecting'})])
+  expect(p.details).toHaveLength(0)
+ }finally{hello.resolve()}
+ const entry=await until(()=>p.pendingApprovals()[0])
+ const pending=await p.tool('remote_job',{action:'status',job_id})
+ expect(pending.body).toMatchObject({job_id,state:'awaiting_approval'})
+ const tray=p.tray(p.owner)!
+ await tray.waitFor(messages=>messages.some(message=>message.remoteJobs?.some((job:any)=>job.id===job_id&&job.remoteStage==='awaiting_approval'&&job.status==='paused'&&job.cancellable)))
+ const output=await p.tool('remote_job',{action:'output',job_id})
+ expect(output.body).toMatchObject({job_id,text:'',has_more:false})
+ expect(p.dispatched('output')).toBe(0)
+ expect(p.dispatched('status')).toBe(0)
+ const cancelled=await p.tool('remote_job',{action:'cancel',job_id})
+ expect(cancelled.body).toMatchObject({job_id,state:'cancelled'})
+ await until(()=>p.pendingApprovals().length===0)
+ expect([400,403,404,409]).toContain((await p.decide(p.owner,entry.requestId,'once')).status)
+ expect((await p.tool('remote_job',{action:'wait',job_id})).body).toEqual(cancelled.body)
+ expect(p.dispatched('exec')).toBe(0)
+ expect(p.dispatched('cancel')).toBe(0)
+ expect(p.wakes(job_id)).toHaveLength(0)
+ expect(p.errors).toEqual([])
+})
+
+test('aborting a pending wait leaves approval intact and denial wakes exactly once',async()=>{
+ const p=await pair()
+ p.deferApproval(true)
+ const {body:{job_id}}=await p.tool('remote_exec',{host:'b',argv:[process.execPath,'-e','console.log(1)'],cwd:p.rootB,background:true})
+ const entry=await until(()=>p.pendingApprovals()[0])
+ const abort=new AbortController(),stages:string[]=[]
+ const waiting=p.stream('remote_job',{action:'wait',job_id},stages,abort.signal)
+ await until(()=>stages.includes('waiting'))
+ abort.abort()
+ await waiting
+ expect(storedState(p,job_id)).toBe('awaiting_approval')
+ expect(p.pendingApprovals()).toEqual([entry])
+ expect((await p.resolveApproval('deny')).status).toBe(200)
+ const wake=await until(()=>p.wakes(job_id)[0])
+ expect(wake.text).toContain(`[Remote job ${job_id} failed on b]`)
+ const listed=await p.tool('remote_job',{action:'list'})
+ expect(listed.body.jobs).toEqual([expect.objectContaining({job_id,state:'failed',error:'remote execution approval denied'})])
+ expect(p.wakes(job_id)).toEqual([wake])
+ expect((await p.tool('remote_job',{action:'wait',job_id})).body).toEqual(listed.body.jobs[0])
+ expect(p.wakes(job_id)).toHaveLength(0)
+ expect(p.dispatched('exec')).toBe(0)
+ expect(p.dispatched('cancel')).toBe(0)
+ expect(p.errors).toEqual([])
+})
+
+test('cancelling during post-approval hello prevents dispatch and a session grant',async()=>{
+ const p=await pair()
+ const recheck=Promise.withResolvers<void>()
+ let hellos=0,replies=0
+ p.setPayloadHook(payload=>{if(payload.op==='hello'&&++hellos===2)return recheck.promise})
+ p.setResultHook(payload=>{if(payload.op==='hello')replies++})
+ p.approvals.push('session')
+ const {body:{job_id}}=await p.tool('remote_exec',{host:'b',argv:[process.execPath,'-e','console.log(1)'],cwd:p.rootB,background:true})
+ try{
+  await until(()=>hellos===2)
+  expect(p.details).toHaveLength(1)
+  const cancelled=await p.tool('remote_job',{action:'cancel',job_id})
+  expect(cancelled.body).toMatchObject({job_id,state:'cancelled'})
+ }finally{recheck.resolve()}
+ await until(()=>replies===2)
+ expect((await p.tool('remote_job',{action:'status',job_id})).body.state).toBe('cancelled')
+ expect(p.a.remotePolicy.granted(p.owner,p.project.root,'b',p.receiverId)).toBe(false)
+ expect(p.dispatched('exec')).toBe(0)
+ expect(p.dispatched('cancel')).toBe(0)
+ expect(p.wakes(job_id)).toHaveLength(0)
+ expect(p.errors).toEqual([])
+})
+
+test('unknown job on cancel does not mask a delayed execution rejection or duplicate the failure wake',async()=>{
+ const p=await pair()
+ const dispatch=Promise.withResolvers<void>()
+ p.setPayloadHook(payload=>{if(payload.op==='exec')return dispatch.promise})
+ p.approvals.push('once','once')
+ const {body:{job_id}}=await p.tool('remote_exec',{host:'b',argv:[process.execPath,'-e','console.log(1)'],cwd:p.rootB,background:true})
+ try{
+  await until(()=>p.dispatched('exec')===1)
+  const cancelled=await p.tool('remote_job',{action:'cancel',job_id})
+  expect(cancelled.body).toMatchObject({job_id,state:'unknown'})
+  expect(p.payloads('cancel')[0].args.job_id).toBe(job_id)
+  expect(p.wakes(job_id)).toHaveLength(0)
+  p.b.remotePolicy.enable(false)
+ }finally{dispatch.resolve()}
+ const wake=await until(()=>p.wakes(job_id)[0])
+ expect(wake.text).toContain(`[Remote job ${job_id} failed on b]`)
+ expect(p.wakes(job_id)).toEqual([wake])
+ const failed=await p.tool('remote_job',{action:'wait',job_id})
+ expect(failed.body).toMatchObject({job_id,state:'failed',error:'remote execution rejected'})
+ expect((await p.tool('remote_job',{action:'status',job_id})).body).toEqual(failed.body)
+ expect(p.wakes(job_id)).toHaveLength(0)
+ expect(p.dispatched('exec')).toBe(1)
  expect(p.errors).toEqual([])
 })
 
@@ -380,8 +676,9 @@ test('aborting a wait leaves the job running and another wait returns terminal s
  p.approvals.push('once')
  const script="while(!require('node:fs').existsSync('go.txt'))Bun.sleepSync(10);process.stdout.write('completed')"
  const started=await p.tool('remote_exec',{host:'b',argv:[process.execPath,'-e',script],cwd:p.rootB,background:true})
- expect(started.body.state).toBe('running')
+ expect(started.body.state).toBe('connecting')
  const job_id=started.body.job_id
+ await until(()=>storedState(p,job_id)==='running')
  const args={action:'wait',job_id}
  const abort=new AbortController()
  const before=p.dispatched('status')
@@ -582,9 +879,10 @@ test('keeps old jobs pinned to their receiver after target rotation',async()=>{
  p.approvals.push('once')
  const dropped=await p.tool('remote_exec',{host:'b',argv,cwd:p.rootB,background:true,client_request_id:'stale-target'})
  expect(dropped.status).toBe(200)
- expect(dropped.body).toMatchObject({host:'b',state:'unknown'})
+ expect(dropped.body).toMatchObject({host:'b',state:'connecting'})
  const jobId=dropped.body.job_id
  expect(jobId).toMatch(/^rj_[0-9a-f]{32}$/)
+ await until(()=>storedState(p,jobId)==='unknown')
  const oldReceiver=p.receiverId
  p.b.remotePolicy.enable(false)
  p.b.remotePolicy.enable(true)
@@ -608,6 +906,7 @@ test('keeps old jobs pinned to their receiver after target rotation',async()=>{
  const fresh=await p.tool('remote_exec',{host:'b',argv,cwd:p.rootB,background:true})
  expect(fresh.status).toBe(200)
  expect(fresh.body.job_id).not.toBe(jobId)
+ await until(()=>storedState(p,fresh.body.job_id)==='running')
  expect(p.payloads('exec').at(-1)).toMatchObject({receiver_id:newReceiver,project:p.project.id})
  expect(p.payloads('exec').at(-1)).not.toHaveProperty('approved')
  writeFileSync(join(p.rootB,'go.txt'),'go')
@@ -703,9 +1002,10 @@ test('dedups client requests and reconciles interrupted background jobs across r
  p.approvals.push('once')
  const dropped=await p.tool('remote_exec',{host:'b',argv:bg,cwd:p.rootB,background:true,client_request_id:'reconnect'})
  expect(dropped.status).toBe(200)
- expect(dropped.body).toMatchObject({host:'b',state:'unknown'})
+ expect(dropped.body).toMatchObject({host:'b',state:'connecting'})
  const jobId=dropped.body.job_id
  expect(jobId).toMatch(/^rj_[0-9a-f]{32}$/)
+ await until(()=>storedState(p,jobId)==='unknown')
  const retry=await p.tool('remote_exec',{host:'b',argv:bg,cwd:p.rootB,background:true,client_request_id:'reconnect'})
  expect(retry.status).toBe(200)
  expect(retry.body).toMatchObject({job_id:jobId,state:'unknown'})
@@ -1128,6 +1428,7 @@ test('revocation rejects pending session and project approvals without restoring
  p.approvals.push('once')
  const background=await p.tool('remote_exec',{host:'b',argv:[process.execPath,'-e',waitForGo],cwd:p.rootB,background:true})
  expect(background.status).toBe(200)
+ await until(()=>storedState(p,background.body.job_id)==='running')
  p.deferApproval(true)
  const cancelPending=p.tool('remote_job',{action:'cancel',job_id:background.body.job_id})
  await until(()=>p.pendingApprovals().length===1)
@@ -1305,25 +1606,42 @@ test('reuses stream byte metadata and omits unchanged tails across polls and sta
 test('recovers background polling after status failures and reconnect',async()=>{
  const waitForGo="const fs=require('node:fs');while(!fs.existsSync('go.txt'))Bun.sleepSync(10);process.stdout.write('recovered');fs.writeFileSync('finished.txt','done');"
  const p=await pair()
+ let dispatchedAt:number|undefined
+ p.setPayloadHook(payload=>{
+  if(payload.op==='exec')dispatchedAt=p.a.store.db.query<{started_at:number},[string]>("SELECT started_at FROM remote_jobs WHERE job_id=? AND state='dispatching'").get(payload.args.job_id)?.started_at
+ })
  p.holdStatus(true)
  p.approvals.push('once')
  const started=await p.tool('remote_exec',{host:'b',argv:[process.execPath,'-e',waitForGo],cwd:p.rootB,background:true})
  expect(started.status).toBe(200)
  const jobId=started.body.job_id
- const state=()=>p.a.store.db.query<{state:string},[string]>('SELECT state FROM remote_jobs WHERE job_id=?').get(jobId)?.state
+ const state=()=>storedState(p,jobId)
  await until(()=>state()==='unknown')
  const disconnected=await p.tool('remote_job',{action:'wait',job_id:jobId})
  expect(disconnected.status).toBe(200)
- expect(disconnected.body).toMatchObject({job_id:jobId,host:'b',state:'unknown'})
+ expect(dispatchedAt).toEqual(expect.any(Number))
+ expect(disconnected.body).toMatchObject({job_id:jobId,host:'b',state:'unknown',startedAt:dispatchedAt})
+ await p.reconnectWindow()
+ let uncertain=true
+ p.setResultHook((payload,result)=>uncertain&&payload.op==='status'?{...result,state:'unknown',endedAt:Date.now(),error:'unverifiable'}:result)
+ p.holdStatus(false)
+ const unknown=await p.tool('remote_job',{action:'status',job_id:jobId})
+ expect(unknown.body).toMatchObject({state:'unknown',error:'unverifiable',startedAt:dispatchedAt})
+ expect(unknown.body).not.toHaveProperty('endedAt')
+ expect(p.wakes(jobId)).toHaveLength(0)
+ uncertain=false
+ await until(()=>state()==='running')
+ const running=await p.tool('remote_job',{action:'status',job_id:jobId})
+ expect(running.body).toMatchObject({state:'running',startedAt:dispatchedAt})
+ expect(running.body).not.toHaveProperty('endedAt')
+ expect(running.body).not.toHaveProperty('error')
  writeFileSync(join(p.rootB,'go.txt'),'go')
  await until(()=>existsSync(join(p.rootB,'finished.txt')))
- await p.reconnectWindow()
- p.holdStatus(false)
  await until(()=>state()==='done')
  await until(()=>p.wakes(jobId).length===1)
  const status=await p.tool('remote_job',{action:'status',job_id:jobId})
  expect(status.status).toBe(200)
- expect(status.body).toMatchObject({job_id:jobId,state:'done',exitCode:0})
+ expect(status.body).toMatchObject({job_id:jobId,state:'done',exitCode:0,startedAt:dispatchedAt})
  expect(status.body.stdout).toContain('recovered')
  expect(p.wakes(jobId)).toHaveLength(0)
  expect(p.errors).toEqual([])

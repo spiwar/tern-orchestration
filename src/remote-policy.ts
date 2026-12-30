@@ -5,7 +5,7 @@ import {lstatSync,mkdirSync,readFileSync,realpathSync,statSync} from 'node:fs'
 import {basename,dirname,isAbsolute,join,parse,relative,resolve,sep} from 'node:path'
 import type {CoordinatorBinding} from './types'
 
-export type Job={job_id:string,host:string,argv:string[],cwd:string,state:'running'|'done'|'failed'|'cancelled'|'timed_out'|'unknown',startedAt:number,endedAt?:number,exitCode?:number,stdout?:string,stderr?:string,error?:string,timeout_ms?:number}
+export type Job={job_id:string,host:string,argv:string[],cwd:string,state:'connecting'|'awaiting_approval'|'dispatching'|'running'|'done'|'failed'|'cancelled'|'timed_out'|'unknown',startedAt:number,endedAt?:number,exitCode?:number,stdout?:string,stderr?:string,error?:string,timeout_ms?:number}
 export type Host={id:number,name:string,state:string,kind:string,rtt_ms?:number,compatible?:boolean,error?:string,info?:any,enabled?:boolean,workspace?:string,receiver_id?:string}
 export type Peer={name:string,roots:string[]}
 export type Payload={owner:string,op:string,args:any,project:string,receiver_id?:string}

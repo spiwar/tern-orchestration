@@ -625,6 +625,57 @@ test('falls back to the headless bridge only when no desktop window stream is co
  expect(result).toEqual({job_id:'rj_x',state:'running'})
 })
 
+test('aborting a window hello rejects late replies without dispatching a fallback',async()=>{
+ const {b,binding}=await setup()
+ const win=await hostWindow(b,binding.windowKey)
+ const calls=injectHeadless(b,()=>Promise.resolve({}))
+ const payload:Payload={owner:binding.id,op:'hello',args:{},project}
+ const abort=new AbortController()
+ const pending=wire!.call(binding,'host-a',payload,abort.signal)
+ const event=await win.next()
+ abort.abort()
+ const result=response(event.envelope!,{version:2,receiver_id:receiverId,enabled:false})
+ expect(()=>wire!.reply({requestId:event.requestId,windowKey:binding.windowKey,result})).toThrow('unknown remote request')
+ await expect(pending).rejects.toThrow('remote request aborted')
+ await expect(wire!.call(binding,'host-a',payload,abort.signal)).rejects.toThrow('remote request aborted')
+ expect(win.events).toHaveLength(1)
+ expect(calls).toEqual([])
+})
+
+test('aborting during window selection prevents headless dispatch',async()=>{
+ const {b,binding}=await setup()
+ const calls=injectHeadless(b,()=>Promise.resolve({}))
+ const abort=new AbortController()
+ b.sendWindowRemote=()=>{abort.abort();return false}
+ await expect(wire!.call(binding,'host-a',{owner:binding.id,op:'hello',args:{},project},abort.signal)).rejects.toThrow('remote request aborted')
+ expect(calls).toEqual([])
+})
+
+test('aborting a headless hello stops only its helper and ignores its late reply',async()=>{
+ const {b,binding}=await setup()
+ const first=Promise.withResolvers<unknown>(),second=Promise.withResolvers<unknown>()
+ const calls=injectHeadless(b,call=>call.event.host==='host-a'?first.promise:second.promise)
+ const payload:Payload={owner:binding.id,op:'hello',args:{},project}
+ const abort=new AbortController(),other=new AbortController()
+ const pending=wire!.call(binding,'host-a',payload,abort.signal)
+ const sibling=wire!.call(binding,'host-b',payload,other.signal)
+ const hello={version:2,receiver_id:receiverId,enabled:false}
+ abort.abort()
+ expect(calls[0]!.signal.aborted).toBe(true)
+ expect(calls[0]!.valid()).toBe(false)
+ expect(calls[1]!.signal.aborted).toBe(false)
+ expect(calls[1]!.valid()).toBe(true)
+ for(const [index,deferred] of [first,second].entries()){
+  const {event}=calls[index]!
+  deferred.resolve({requestId:event.requestId,windowKey:binding.windowKey,result:response(event.envelope!,hello)})
+ }
+ await expect(pending).rejects.toThrow('remote request aborted')
+ expect(await sibling).toEqual(hello)
+ other.abort()
+ expect(calls[1]!.signal.aborted).toBe(false)
+ expect(calls).toHaveLength(2)
+})
+
 test('prefers the desktop window stream and never falls back on timeout or send failure',async()=>{
  const {b,binding}=await setup('40')
  const win=await hostWindow(b,binding.windowKey)

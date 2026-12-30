@@ -29,6 +29,8 @@ type Pending={
  resolve:(value:unknown)=>void
  reject:(error:Error)=>void
  timer?:NodeJS.Timeout
+ cleanupAbort?:()=>void
+ headlessAbort?:AbortController
  dispatched:boolean
 }
 type Approval={
@@ -285,14 +287,14 @@ export class RemoteWire{
   if(!this.closed)for(const pane of panes)this.b.emitTray(pane)
  }
 
- async call(binding:CoordinatorBinding,host:string,payload:Payload):Promise<any>{
+ async call(binding:CoordinatorBinding,host:string,payload:Payload,signal?:AbortSignal):Promise<any>{
   const target=targetHost(host)
   const canonical=checkPayload(payload,binding)
   this.assertOwner(binding)
   let body:string
   try{body=JSON.stringify(canonical)}catch{throw new Error('invalid remote payload')}
   if(typeof body!=='string')throw new Error('invalid remote payload')
-  return this.owned(binding,()=>this.request(binding,'send',{host:target,body,payload:canonical}),value=>value)
+  return this.owned(binding,()=>this.request(binding,'send',{host:target,body,payload:canonical},signal),value=>value)
  }
 
  reply(input:unknown):void{
@@ -344,12 +346,7 @@ export class RemoteWire{
   if(this.closed)return
   this.closed=true
   this.abort.abort()
-  const entries=[...this.pending.values()]
-  this.pending.clear()
-  for(const pending of entries){
-   clearTimeout(pending.timer)
-   pending.reject(new Error('remote wire closed'))
-  }
+  for(const pending of this.pending.values())this.finish(pending,false,new Error('remote wire closed'))
   const approvals=[...this.approvals.values()]
   this.approvals.clear()
   this.approvalQueues.clear()
@@ -381,9 +378,10 @@ export class RemoteWire{
   return map(value)
  }
 
- private request(binding:CoordinatorBinding,action:Action,fields:RequestFields={}):Promise<unknown>{
+ private request(binding:CoordinatorBinding,action:Action,fields:RequestFields={},signal?:AbortSignal):Promise<unknown>{
   this.assertOwner(binding)
   if(this.closed)throw new Error('remote wire closed')
+  if(signal?.aborted)throw new Error('remote request aborted')
   const requestId=crypto.randomUUID()
   const event:WindowEvent={type:'remote_request',requestId,windowKey:binding.windowKey,pane:binding.pane,generation:binding.generation,coordinatorId:binding.id,action}
   let envelope:Envelope|undefined
@@ -396,31 +394,25 @@ export class RemoteWire{
   const {promise,resolve,reject}=Promise.withResolvers<unknown>()
   const pending:Pending={requestId,binding:{...binding},windowKey:binding.windowKey,action,envelope,payload:fields.payload,event,resolve,reject,dispatched:false}
   this.pending.set(requestId,pending)
-  try{this.dispatch(pending)}
-  catch(error){
-   if(this.pending.get(requestId)===pending)this.pending.delete(requestId)
-   throw error instanceof Error?error:new Error(String(error))
-  }
+  try{
+   if(signal){
+    const onAbort=()=>this.finish(pending,false,new Error('remote request aborted'))
+    signal.addEventListener('abort',onAbort,{once:true})
+    pending.cleanupAbort=()=>signal.removeEventListener('abort',onAbort)
+   }
+   this.dispatch(pending,signal)
+  }catch(error){this.finish(pending,false,error)}
   return promise
  }
 
- private dispatch(pending:Pending){
+ private dispatch(pending:Pending,signal?:AbortSignal){
   if(this.pending.get(pending.requestId)!==pending)return
   pending.dispatched=true
   pending.timer=setTimeout(()=>{
    if(this.pending.get(pending.requestId)!==pending)return
    this.finish(pending,false,new Error('remote request timed out'))
   },requestTimeoutMs())
-  let sent:boolean
-  try{
-   sent=this.b.sendWindowRemote(pending.windowKey,pending.event)
-  }catch(error){
-   pending.dispatched=false
-   clearTimeout(pending.timer)
-   pending.timer=undefined
-   throw error instanceof Error?error:new Error(String(error))
-  }
-  if(sent)return
+  if(this.b.sendWindowRemote(pending.windowKey,pending.event)||!pending.dispatched)return
   const event:HeadlessEvent={requestId:pending.requestId,windowKey:pending.windowKey,action:pending.action}
   if(pending.action==='send'){
    event.host=pending.event.host
@@ -430,20 +422,9 @@ export class RemoteWire{
    if(this.closed||this.pending.get(pending.requestId)!==pending)return false
    try{this.assertOwner(pending.binding);return true}catch{return false}
   }
-  let request:Promise<unknown>|undefined
-  try{request=this.b.headlessRemote(event,valid,this.abort.signal)}
-  catch(error){
-   pending.dispatched=false
-   clearTimeout(pending.timer)
-   pending.timer=undefined
-   throw error instanceof Error?error:new Error(String(error))
-  }
-  if(!request){
-   pending.dispatched=false
-   clearTimeout(pending.timer)
-   pending.timer=undefined
-   throw new Error('coordinator window is not connected')
-  }
+  if(signal)pending.headlessAbort=new AbortController()
+  const request=this.b.headlessRemote(event,valid,pending.headlessAbort?.signal??this.abort.signal)
+  if(!request)throw new Error('coordinator window is not connected')
   request.then(reply=>{
    if(this.pending.get(pending.requestId)!==pending)return
    if(!isObject(reply)||reply.requestId!==pending.requestId){
@@ -472,6 +453,9 @@ export class RemoteWire{
   pending.timer=undefined
   this.pending.delete(pending.requestId)
   pending.dispatched=false
+  pending.cleanupAbort?.()
+  pending.cleanupAbort=undefined
+  if(!ok)pending.headlessAbort?.abort()
   if(ok)pending.resolve(value)
   else pending.reject(value instanceof Error?value:new Error(String(value)))
  }

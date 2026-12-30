@@ -1,8 +1,11 @@
-import {afterEach,expect,test} from 'bun:test'
+import {afterEach,expect,test,vi} from 'bun:test'
+import {Database} from 'bun:sqlite'
 import {mkdirSync,mkdtempSync,realpathSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
+import {setImmediate as nextTurn} from 'node:timers/promises'
 import {Broker} from '../src/broker'
+import {envDigest} from '../src/remote-policy'
 import {RemoteWire} from '../src/remote-wire'
 import type {CoordinatorBinding} from '../src/types'
 
@@ -66,7 +69,7 @@ test('remote tool routes reject non-coordinator callers and require a current wr
  const worker=b.store.createWorker({task:'Task',coordinatorId:owner.id,pane:owner.pane,cwd:process.cwd()})
  const workerToken=crypto.randomUUID()
  b.store.createDispatch({workerId:worker.id,task:worker.task,token:workerToken})
- for(const route of ['list_hosts','remote_exec','remote_job','remote_transfer']){
+ for(const route of ['list_hosts','remote_exec','remote_job','remote_transfer','interrupt']){
   const path='/api/remote/'+route
   expect((await post(b,path,{},b.hostToken,bindingHeaders(owner))).status).toBe(403)
   expect((await post(b,path,{},b.token)).status).toBe(400)
@@ -79,6 +82,195 @@ test('remote tool routes reject non-coordinator callers and require a current wr
   expect((await post(b,path,{},workerToken,bindingHeaders(owner))).status).toBe(403)
   expect((await b.fetch(new Request(b.url+path,{headers:{authorization:'Bearer '+b.token,...bindingHeaders(owner)}}))).status).toBe(405)
  }
+})
+
+function pendingOwner(b:Broker,sessionId='owner'){
+ return b.attachCoordinator({pane:sessionId,sessionId,windowKey:'win',connection:crypto.randomUUID(),provider:'codex',cwd:b.opts.dataDir})
+}
+const launch={host:'peer',argv:['run'],cwd:'/work',background:true,client_request_id:'launch'}
+function holdHello(b:Broker,owner:CoordinatorBinding,execError?:Error){
+ const receiver_id='a'.repeat(32),calls:string[]=[]
+ const entered=Promise.withResolvers<void>(),gate=Promise.withResolvers<void>()
+ b.remotePolicy.grant(owner,b.remotePolicy.project(owner).root,launch.host,receiver_id,'session')
+ remoteWireFor(b).call=async(_binding,_host,payload)=>{
+  calls.push(payload.op==='exec'?`exec:${payload.args.job_id}`:payload.op)
+  if(payload.op==='hello'){
+   entered.resolve()
+   await gate.promise
+   return {version:2,enabled:true,receiver_id,workspace:launch.cwd}
+  }
+  if(payload.op==='exec'&&execError)throw execError
+  return {job_id:payload.args.job_id,state:'done',exitCode:0}
+ }
+ return {calls,entered:entered.promise,release:gate.resolve}
+}
+
+test('remote interrupt rejects mismatched sessions and stale attachments during body parsing',async()=>{
+ const b=await setup(),owner=pendingOwner(b),foreign=pendingOwner(b,'foreign')
+ const path='/api/remote/interrupt',headers=bindingHeaders(owner),input={sessionId:owner.sessionId}
+ const interrupted:CoordinatorBinding[]=[]
+ Reflect.set(Reflect.get(b,'remoteController'),'interrupt',(binding:CoordinatorBinding)=>interrupted.push(binding))
+ for(const payload of [{},{sessionId:1},{...input,job_id:'j'}])
+  expect((await post(b,path,payload,b.token,headers)).status).toBe(400)
+ expect((await post(b,path+'?token='+b.token,input,undefined,headers)).status).toBe(403)
+ expect((await post(b,path,input,b.token,bindingHeaders(foreign))).status).toBe(403)
+ expect((await post(b,path,input,b.token,{...headers,'x-tern-pane':foreign.pane})).status).toBe(409)
+ const viewer={pane:'viewer',sessionId:owner.sessionId,windowKey:'win',connection:crypto.randomUUID(),provider:'codex'}
+ expect(b.attachCoordinator(viewer).readOnly).toBe(true)
+ const pending=post(b,path,input,b.token,headers)
+ b.attachCoordinator({...viewer,takeover:true})
+ expect((await pending).status).toBe(409)
+ expect(interrupted).toEqual([])
+})
+
+test('remote interrupt releases only the calling session’s observation and leaves the launch running',async()=>{
+ const b=await setup(),owner=pendingOwner(b),foreign=pendingOwner(b,'foreign'),held=holdHello(b,owner)
+ const interrupt=(binding:CoordinatorBinding)=>post(b,'/api/remote/interrupt',{sessionId:binding.sessionId},b.token,bindingHeaders(binding))
+ try{
+  let replied=false
+  const request=post(b,'/api/remote/remote_exec',launch,b.token,{...bindingHeaders(owner),'x-tern-remote-auto':'1'}).then(r=>{replied=true;return r.json()})
+  await held.entered
+  expect(await (await interrupt(foreign)).json()).toEqual({ok:true})
+  await nextTurn()
+  expect(replied).toBe(false)
+  expect(await (await interrupt(owner)).json()).toEqual({ok:true})
+  const {job_id,state}=await request
+  expect(state).toBe('connecting')
+  held.release()
+  await nextTurn()
+  expect(held.calls).toEqual(['hello',`exec:${job_id}`])
+  expect(b.store.pendingWakesForCoordinator(owner.id)).toHaveLength(1)
+ }finally{held.release()}
+})
+
+test('only marked background launches opt into automatic observation for JSON and NDJSON',async()=>{
+ const b=await setup(),owner=pendingOwner(b),headers=bindingHeaders(owner)
+ Reflect.set(Reflect.get(b,'remoteController'),'tool',async(_binding:CoordinatorBinding,_name:string,args:unknown,_signal:AbortSignal,_progress:unknown,auto:boolean)=>({args,auto}))
+ for(const accept of ['application/json','application/x-ndjson']){
+  const exec=async(args:object,marker?:string)=>{
+   const response=await post(b,'/api/remote/remote_exec',args,b.token,{...headers,accept,...(marker?{'x-tern-remote-auto':marker}:{})})
+   const data=await response.json()
+   return accept==='application/json'?data:data.result
+  }
+  expect(await exec(launch,'1')).toEqual({args:launch,auto:true})
+  expect(await exec(launch)).toEqual({args:launch,auto:false})
+  expect(await exec(launch,'0')).toEqual({args:launch,auto:false})
+  const raw={host:launch.host,argv:launch.argv,cwd:launch.cwd}
+  expect(await exec(raw)).toEqual({args:raw,auto:false})
+  expect(await exec({...raw,background:false},'1')).toEqual({args:{...raw,background:false},auto:false})
+ }
+})
+
+test('a cold execution hello can outlast the host discovery timeout',async()=>{
+ const b=await setup(),owner=pendingOwner(b),held=holdHello(b,owner)
+ vi.useFakeTimers()
+ try{
+  const request=post(b,'/api/remote/remote_exec',{...launch,background:false},b.token,bindingHeaders(owner))
+  await held.entered
+  vi.advanceTimersByTime(10_001)
+  held.release()
+  const result=await (await request).json()
+  expect(result).toMatchObject({state:'done',exitCode:0})
+  expect(held.calls).toEqual(['hello',`exec:${result.job_id}`])
+ }finally{held.release();vi.useRealTimers()}
+})
+
+test('concurrent background retries reserve one job and compare the environment without storing it',async()=>{
+ const b=await setup(),owner=pendingOwner(b),held=holdHello(b,owner)
+ const env={RUN_KEY:'private-run-value',MODE:'check'}
+ const exec=(args:object)=>post(b,'/api/remote/remote_exec',{...launch,env,...args},b.token,bindingHeaders(owner)).then(r=>r.json())
+ try{
+  const [first,second]=await Promise.all([exec({}),exec({env:{MODE:env.MODE,RUN_KEY:env.RUN_KEY}})])
+  const {job_id}=first
+  expect(job_id).toMatch(/^rj_[0-9a-f]{32}$/)
+  expect(first.state).toBe('connecting')
+  expect(second).toMatchObject({job_id,state:'connecting'})
+  expect(await exec({argv:['other']})).toEqual({error:'client_request_id conflict'})
+  expect(await exec({env:{...env,RUN_KEY:'changed'}})).toEqual({error:'client_request_id conflict'})
+  const rows=()=>b.store.db.query('SELECT * FROM remote_jobs').all()
+  const pending=rows()
+  expect(pending).toEqual([expect.objectContaining({job_id,state:'connecting',env_digest:envDigest(env)})])
+  expect(JSON.stringify(pending)).not.toContain(env.RUN_KEY)
+  await held.entered
+  expect(held.calls).toEqual(['hello'])
+  held.release()
+  const result=await post(b,'/api/remote/remote_job',{action:'wait',job_id},b.token,bindingHeaders(owner))
+  expect(await result.json()).toMatchObject({job_id,state:'done'})
+  expect(held.calls).toEqual(['hello',`exec:${job_id}`])
+  expect(JSON.stringify(rows())).not.toContain(env.RUN_KEY)
+ }finally{held.release()}
+})
+
+test('an unsent background exec fails and wakes once when the helper cannot start after hello',async()=>{
+ const b=await setup(),owner=pendingOwner(b),headers=bindingHeaders(owner)
+ const held=holdHello(b,owner,new Error('remote bridge not connected: helper startup timed out'))
+ try{
+  const {job_id,state}=await (await post(b,'/api/remote/remote_exec',launch,b.token,headers)).json()
+  expect(state).toBe('connecting')
+  await held.entered
+  held.release()
+  await nextTurn()
+  const wakes=b.store.pendingWakesForCoordinator(owner.id)
+  expect(wakes).toHaveLength(1)
+  expect(wakes[0].text).toContain(`[Remote job ${job_id} failed on peer]`)
+  const status=await post(b,'/api/remote/remote_job',{action:'status',job_id},b.token,headers)
+  expect(await status.json()).toMatchObject({job_id,state:'failed',endedAt:expect.any(Number)})
+  expect(b.store.pendingWakesForCoordinator(owner.id)).toHaveLength(0)
+  expect(held.calls).toEqual(['hello',`exec:${job_id}`])
+ }finally{held.release()}
+})
+
+test('only the owner can inspect or cancel a connecting job',async()=>{
+ const b=await setup(),owner=pendingOwner(b),foreign=pendingOwner(b,'foreign'),held=holdHello(b,owner)
+ try{
+  const {job_id}=await (await post(b,'/api/remote/remote_exec',launch,b.token,bindingHeaders(owner))).json()
+  await held.entered
+  const job=(binding:CoordinatorBinding,action:string)=>post(b,'/api/remote/remote_job',{action,job_id},b.token,bindingHeaders(binding)).then(r=>r.json())
+  for(const action of ['status','cancel'])expect(await job(foreign,action)).toEqual({error:'remote job not found or foreign'})
+  expect(await job(owner,'status')).toMatchObject({job_id,state:'connecting'})
+  expect(await job(owner,'cancel')).toMatchObject({job_id,state:'cancelled'})
+  held.release()
+  expect(await job(owner,'status')).toMatchObject({job_id,state:'cancelled'})
+  expect(held.calls).toEqual(['hello'])
+ }finally{held.release()}
+})
+
+test('shutdown and restart settle unlaunched jobs but preserve uncertain dispatches without resubmitting',async()=>{
+ const b=await setup(),owner=pendingOwner(b),held=holdHello(b,owner)
+ const filename=b.store.db.filename,project=b.remotePolicy.project(owner).id
+ try{
+  const {job_id}=await (await post(b,'/api/remote/remote_exec',launch,b.token,bindingHeaders(owner))).json()
+  await held.entered
+  await b.stop()
+  held.release()
+  const db=new Database(filename)
+  const jobs=new Map([['launch',job_id]])
+  try{
+   expect(db.query('SELECT state,ended_at FROM remote_jobs WHERE job_id=?').get(job_id)).toMatchObject({state:'failed',ended_at:expect.any(Number)})
+   for(const state of ['connecting','awaiting_approval','dispatching']){
+    const id='rj_'+crypto.randomUUID().replaceAll('-','')
+    jobs.set(state,id)
+    db.run(`INSERT INTO remote_jobs(job_id,owner,host,argv,cwd,background,state,started_at,client_request_id,pane,window_key,project,receiver_id,updated_at)
+     VALUES (?,?,?,?,?,1,?,?,?,?,?,?,?,?)`,[id,owner.id,launch.host,JSON.stringify(launch.argv),launch.cwd,state,Date.now(),state,owner.pane,owner.windowKey,project,state==='dispatching'?'a'.repeat(32):null,Date.now()])
+   }
+  }finally{db.close()}
+  broker=new Broker(b.opts)
+  const restarted=await broker.start(),current=pendingOwner(restarted)
+  remoteWireFor(restarted).call=async(_binding,_host,payload)=>{
+   held.calls.push(payload.op)
+   return {state:'unknown'}
+  }
+  for(const [client_request_id,id] of jobs){
+   const response=await post(restarted,'/api/remote/remote_exec',{...launch,client_request_id},restarted.token,bindingHeaders(current))
+   const result=await response.json()
+   if(client_request_id==='dispatching'){
+    expect(result).toMatchObject({job_id:id,state:'unknown'})
+    expect(result.endedAt).toBeUndefined()
+    expect(restarted.store.db.query('SELECT receiver_id FROM remote_jobs WHERE job_id=?').get(id)).toEqual({receiver_id:'a'.repeat(32)})
+   }else expect(result).toMatchObject({job_id:id,state:'failed',endedAt:expect.any(Number),error:expect.any(String)})
+  }
+  expect(held.calls.filter(op=>op!=='status')).toEqual(['hello'])
+ }finally{held.release()}
 })
 
 test('remote progress is opt-in and keeps authorization failures outside the stream',async()=>{
