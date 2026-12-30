@@ -59,7 +59,7 @@ Generic titled blocks use `:::name Title` … `:::` on their own lines and accep
 
 ### Worker and job mentions
 
-In ACP prose, reference known workers and jobs with explicit `agent://<workerId>` or `proc://<uniqueJobId>` URIs (the unique worker or job ID, not a bare name or display label). The host converts them into native marks.
+In ACP prose, reference known workers and jobs with `agent://<workerId>` or `proc://<uniqueJobId>` using the actual ID. The chip shows the worker name or job label. Follow it with the task or result, not another copy of the name.
 
 ## Images and iframe previews
 

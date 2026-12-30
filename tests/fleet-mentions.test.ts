@@ -49,34 +49,63 @@ test('leaves ambiguous names and duplicate ids unresolved',()=>{
   marks:[{t:'Build',href:'agent://w_1',status:'running'}],
  })
  expect(fleetMentions('Build and agent://w_1',workers,[])).toEqual({
-  text:'Build and agent://w_1',
-  marks:[{t:'agent://w_1',href:'agent://w_1',status:'running'}],
+  text:'Build and @Build',
+  marks:[{t:'@Build',href:'agent://w_1',status:'running'}],
  })
  expect(fleetMentions('agent://w_1',[worker('w_1','Build'),worker('w_1','Other')],[])).toBeUndefined()
 })
 
-test('falls back to unique URIs for same-named workers and labels with substring collisions',()=>{
+test('keeps literal inline names separate from list and table chips',()=>{
+ const workers=[worker('w_1','Build'),worker('w_2','Review',{status:'done'})]
+ expect(fleetMentions('- agent://w_1 (`Build`, `high`, scan)\n\n| `agent://w_2` (`Review`) |',workers,[])).toEqual({
+  text:'- @Build (`Build`, `high`, scan)\n\n| @Review (`Review`) |',
+  marks:[
+   {t:'@Build',href:'agent://w_1',status:'running'},
+   {t:'@Review',href:'agent://w_2',status:'done'},
+  ],
+ })
+})
+
+test('distinguishes shared short ids and avoids literal tagged names',()=>{
+ const workers=[worker('w_1234aaaa','Build'),worker('w_5678aaaa','Build',{status:'done'})]
+ expect(fleetMentions('agent://w_1234aaaa and agent://w_5678aaaa',workers,[])).toEqual({
+  text:'@Build (4aaaa) and @Build (8aaaa)',
+  marks:[
+   {t:'@Build (4aaaa)',href:'agent://w_1234aaaa',status:'running'},
+   {t:'@Build (8aaaa)',href:'agent://w_5678aaaa',status:'done'},
+  ],
+ })
+ expect(fleetMentions('`@Build` and agent://w_1234aaaa',workers,[])).toEqual({
+  text:'`@Build` and @Build (aaaa)',
+  marks:[{t:'@Build (aaaa)',href:'agent://w_1234aaaa',status:'running'}],
+ })
+})
+
+test('distinguishes same-named workers and labels with substring collisions',()=>{
  const sameName=[worker('w_1','Build',{status:'running'}),worker('w_2','Build',{status:'done'})]
  expect(fleetMentions('agent://w_1 and agent://w_2',sameName,[])).toEqual({
-  text:'agent://w_1 and agent://w_2',
+  text:'@Build (1) and @Build (2)',
   marks:[
-   {t:'agent://w_1',href:'agent://w_1',status:'running'},
-   {t:'agent://w_2',href:'agent://w_2',status:'done'},
+   {t:'@Build (1)',href:'agent://w_1',status:'running'},
+   {t:'@Build (2)',href:'agent://w_2',status:'done'},
   ],
  })
  const substring=[worker('w_1','Build'),worker('w_2','PreBuild')]
  expect(fleetMentions('agent://w_1 and agent://w_2',substring,[])).toEqual({
-  text:'agent://w_1 and PreBuild',
+  text:'@Build and PreBuild',
   marks:[
-   {t:'agent://w_1',href:'agent://w_1',status:'running'},
+   {t:'@Build',href:'agent://w_1',status:'running'},
    {t:'PreBuild',href:'agent://w_2',status:'running'},
   ],
  })
  expect(fleetMentions('Buildable and agent://w_1.',[worker('w_1','Build')],[])).toEqual({
-  text:'Buildable and agent://w_1.',
-  marks:[{t:'agent://w_1',href:'agent://w_1',status:'running'}],
+  text:'Buildable and @Build.',
+  marks:[{t:'@Build',href:'agent://w_1',status:'running'}],
  })
- expect(fleetMentions('Buildable and [x](agent://w_1) and agent://w_1',[worker('w_1','Build')],[])).toBeUndefined()
+ expect(fleetMentions('Buildable and [x](agent://w_1) and agent://w_1',[worker('w_1','Build')],[])).toEqual({
+  text:'Buildable and [x](agent://w_1) and @Build',
+  marks:[{t:'@Build',href:'agent://w_1',status:'running'}],
+ })
 })
 
 test('keeps snake_case labels and rejects underscore emphasis',()=>{
@@ -86,8 +115,8 @@ test('keeps snake_case labels and rejects underscore emphasis',()=>{
   marks:[{t:'code_review',href:'agent://w_1',status:'running'}],
  })
  expect(fleetMentions('code_review passed and agent://w_1',workers,[])).toEqual({
-  text:'code_review passed and agent://w_1',
-  marks:[{t:'agent://w_1',href:'agent://w_1',status:'running'}],
+  text:'code_review passed and @code_review',
+  marks:[{t:'@code_review',href:'agent://w_1',status:'running'}],
  })
  const workerWithJob=worker('w_2','Build',{jobs:[job({id:'bg_1',label:'run_tests_1',status:'done'})]})
  const fleet=fleetJobs([workerWithJob],[])
@@ -115,8 +144,8 @@ test('ignores fenced code when checking label collisions',()=>{
   marks:[{t:'Build',href:'agent://w_1',status:'running'}],
  })
  expect(fleetMentions('`Build` and agent://w_1',workers,[])).toEqual({
-  text:'`Build` and agent://w_1',
-  marks:[{t:'agent://w_1',href:'agent://w_1',status:'running'}],
+  text:'`Build` and @Build',
+  marks:[{t:'@Build',href:'agent://w_1',status:'running'}],
  })
 })
 
@@ -152,8 +181,8 @@ test('skips mentions inside Markdown links, images, inline HTML and comments',()
  expect(fleetMentions(text,workers,[])).toBeUndefined()
  expect(fleetMentions('[Build](https://example.com) and Build.',workers,[])).toBeUndefined()
  expect(fleetMentions('[Build](https://example.com) and agent://w_1.',workers,[])).toEqual({
-  text:'[Build](https://example.com) and agent://w_1.',
-  marks:[{t:'agent://w_1',href:'agent://w_1',status:'running'}],
+  text:'[Build](https://example.com) and @Build.',
+  marks:[{t:'@Build',href:'agent://w_1',status:'running'}],
  })
 })
 

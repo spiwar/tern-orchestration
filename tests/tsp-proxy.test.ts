@@ -3723,9 +3723,15 @@ test('fleet.thread clicks open local workers and jobs, block stale cross-targets
  const frames:string[]=[]
  const p=new TspProxy({workers:()=>workers,jobs:()=>jobs,action(){}},s=>{if(s.startsWith('\x1b_tsp;f;'))frames.push(s)})
  const ref=fleetJobs(workers,jobs)[0].ref
- const raw=`agent://w_click and proc://${ref}`
+ const raw=`- agent://w_click (\`Builder\`) and proc://${ref}`
  const reply={id:'reply',k:'col',p:{role:'omp.assistant'},c:[resultNode('body',raw)]}
- acpOps(p,1,[['add','reply','main',null,reply]])
+ const ui=wireTree()
+ ui.apply(acpOps(p,1,[['add','reply','main',null,reply]]))
+ expect(ui.props('body')?.text).toBe('- @Builder (`Builder`) and Tests')
+ expect(ui.props('body')?.marks).toEqual([
+  {t:'@Builder',href:'agent://w_click',status:'running'},
+  {t:'Tests',href:`job://${ref}`,status:'running'},
+ ])
  const open=spyOn(p,'openWorkerChat').mockImplementation(()=>undefined)
  expect(p.input(oscEvent({ev:'action',id:'body',act:'fleet.thread',value:'w_click'})).length).toBe(0)
  expect(open).toHaveBeenCalledWith('w_click')

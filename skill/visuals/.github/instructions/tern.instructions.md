@@ -37,6 +37,6 @@ Inline and fences:
 
 Tern and ACP extras:
 - Use Markdown/SVG/TikZ/standalone iframes for static visuals. When render_widget is available, use it for native charts (kind=chart for trends, distributions, scatter/Pareto, heatmap, spark), interactive or sortable tables, stats, carousel, commentable docs, media (link syncs pan/zoom), native view trees, side panels, and self-contained interactive HTML (kind=html; CSP blocks external URLs; window.ternWidget.send for feedback). Prefer a direct inline iframe for an existing local file or trusted HTTP(S) page when no widget feedback or sandboxing is needed. See the tern-visuals skill (skill://tern-visuals) for schemas, 3D, limits, and advanced examples.
-- In ACP prose, reference known workers and jobs as agent://<workerId> and proc://<uniqueJobId> (unique ID, not display name or label); the host converts them into native marks.
+- In ACP prose, use agent://<workerId> and proc://<uniqueJobId> with the actual ID. The chip shows the worker name or job label, so don’t repeat it beside the reference.
 - Unicode and custom emoji are ok in prose; the host emoji plugin owns custom emoji packs and guidance, not this prompt.
 - Opt-outs: TERN_ORCH_VISUALS=0 disables this guidance; TERN_ORCH_AUTOGRAPH=0 disables automatic table charts; TERN_ORCH_EMBEDS=0 renders embeds as links.

@@ -168,6 +168,21 @@ function countAll(text:string,needle:string,blocked:Uint8Array){
  }
 }
 
+function workerLabel(entry:Entry,group:Entry[],out:string){
+ const name='@'+entry.preferred
+ const peers=group.filter(other=>other!==entry&&other.kind==='agent')
+ if(!peers.length&&entry.display===entry.preferred)return name
+ const id=URI_TOKEN_RE.exec(entry.href)?.[2]
+ if(!id)return
+ for(let size=Math.min(4,id.replace(/^w_/,'').length);size<=id.length;size++){
+  const suffix=id.slice(-size)
+  if(!/^[\p{L}\p{N}]/u.test(suffix)||!safeUnderscores(suffix))continue
+  if(size<id.length&&peers.some(other=>other.href.endsWith(suffix)))continue
+  const label=`${name} (${suffix})`
+  if(!out.includes(label))return label
+ }
+}
+
 function render(text:string,found:Found[]):Rendered{
  const ordered=[...found].sort((a,b)=>a.occ.from-b.occ.from||b.occ.to-a.occ.to)
  let out='',cursor=0
@@ -308,14 +323,11 @@ export function fleetMentions(text:string,workers:readonly TrayWorkerSnapshot[],
  }
  for(const group of byPreferred.values()){
   if(group.length<2)continue
-  const agents=group.filter(entry=>entry.kind==='agent')
-  const jobs=group.filter(entry=>entry.kind==='job')
-  const downgrade=agents.length&&jobs.length?jobs:group
-  for(const entry of downgrade)entry.display=safeUri(entry.fallback)?entry.fallback:undefined
+  for(const entry of group)if(entry.kind==='job')entry.display=safeUri(entry.fallback)?entry.fallback:undefined
  }
 
  const found:Found[]=active.flatMap(entry=>entry.occurrences.map(occ=>({entry,occ})))
- let guard=active.length*2+4
+ let guard=active.length*3+4
  while(guard-->0){
   const {text:out,spans}=render(text,found)
   const blockedOut=fencedBlocked(out)
@@ -325,7 +337,9 @@ export function fleetMentions(text:string,workers:readonly TrayWorkerSnapshot[],
    const intended=spans.filter(span=>span.entry===entry).length
    if(!intended)continue
    if(countAll(out,entry.display,blockedOut)===intended)continue
-   const next=entry.display!==entry.fallback&&safeUri(entry.fallback)?entry.fallback:undefined
+   const next=entry.kind==='agent'&&entry.display!==entry.fallback
+    ?workerLabel(entry,byPreferred.get(entry.preferred)!,out)
+    :entry.display!==entry.fallback&&safeUri(entry.fallback)?entry.fallback:undefined
    if(next!==entry.display){
     entry.display=next
     changed=true

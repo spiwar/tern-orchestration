@@ -118,13 +118,14 @@ for(const screen of [false,true])test(`worker ${screen?'screen':'inline'} chat r
  let workers=[own,other]
  const ownRef=fleetJobs([own],[])[0].ref
  const otherRef=fleetJobs([other],[])[0].ref
- const raw=`agent://w_own agent://w_other proc://${ownRef} proc://${otherRef} agent://ghost`
+ const raw=`- agent://w_own agent://w_other (\`Reviewer\`) proc://${ownRef} proc://${otherRef} agent://ghost`
  const {p,frames,ops,sf}=await openMarkChat(screen,raw,()=>workers)
  const md=addedNodes(ops()).find(node=>node.k==='md'&&String(node.p?.text??'').includes('Builder'))!
- expect(md.p?.text).toBe(`Builder Reviewer Tests proc://${otherRef} agent://ghost`)
+ expect(md.p?.text).toBe(`- Builder @Reviewer (\`Reviewer\`) Tests proc://${otherRef} agent://ghost`)
+ const reviewerMark={t:'@Reviewer',href:'agent://w_other',status:'done'}
  expect(md.p?.marks).toEqual([
   {t:'Builder',href:'agent://w_own',status:'running'},
-  {t:'Reviewer',href:'agent://w_other',status:'done'},
+  reviewerMark,
   {t:'Tests',href:`job://${ownRef}`,status:'running'},
  ])
  const open=spyOn(p,'openWorkerChat').mockImplementation(()=>undefined)
@@ -150,7 +151,7 @@ for(const screen of [false,true])test(`worker ${screen?'screen':'inline'} chat r
  p.workersUpdated()
  expect(ops()).toContainEqual(['set',md.id,{marks:[
   {t:'Builder',href:'agent://w_own',status:'done'},
-  {t:'Reviewer',href:'agent://w_other',status:'done'},
+  reviewerMark,
   {t:'Tests',href:`job://${ownRef}`,status:'failed'},
  ]}])
  if(screen)return
@@ -160,7 +161,7 @@ for(const screen of [false,true])test(`worker ${screen?'screen':'inline'} chat r
  const removed=ops()
  expect(removed).toContainEqual(['set',md.id,{marks:[
   {t:'Builder',href:'agent://w_own',status:'done'},
-  {t:'Reviewer',href:'agent://w_other',status:'done'},
+  reviewerMark,
  ]}])
- expect(removed).toContainEqual(['text',md.id,'replace',`Builder Reviewer proc://${ownRef} proc://${otherRef} agent://ghost`])
+ expect(removed).toContainEqual(['text',md.id,'replace',`- Builder @Reviewer (\`Reviewer\`) proc://${ownRef} proc://${otherRef} agent://ghost`])
 })
