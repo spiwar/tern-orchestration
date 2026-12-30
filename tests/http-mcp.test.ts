@@ -223,12 +223,15 @@ test('worker and coordinator MCP tools are scoped to the authenticated role and 
  const tokens=new Map<string,string>()
  const b=await start((w,_,opts)=>{
   tokens.set(w.id,opts.dispatchToken!)
-  return {async start(){},async stop(){}}
+  const runtime={async start(){},async stop(){}}
+  return w.name==='Second'?{...runtime,async peerTurn(){return 'Check source.ts'}}:runtime
  })
- const first=await b.delegate({task:'First'}),second=await b.delegate({task:'Second'})
+ const binding=b.attachCoordinator({pane:'p',windowKey:'win',connection:'conn',provider:'codex',sessionId:'s'})
+ const first=await b.delegate({task:'First'},binding),second=await b.delegate({task:'Second',name:'Second'},binding)
+ const foreign=await b.delegate({task:'Foreign'},b.attachCoordinator({pane:'other',windowKey:'win',connection:'other',provider:'codex',sessionId:'other'}))
  const url=b.url+'/mcp',token=tokens.get(first.worker_id)!
  const worker={...bearer(token),'x-tern-worker-id':first.worker_id}
- const coord=bearer(b.token)
+ const coord={...bearer(b.token),'x-tern-pane':binding.pane,'x-tern-connection':binding.connection,'x-tern-generation':String(binding.generation)}
  for(const headers of [coord,worker]){
   const send=client(url,headers)
   const result=await send(rpc('initialize',{protocolVersion:'2025-03-26'}))
@@ -246,9 +249,18 @@ test('worker and coordinator MCP tools are scoped to the authenticated role and 
    expect((await send(call('report_done'))).isError).toBe(true)
    expect(data(await send(call('render_widget',{kind:'doc',title:'Shared',spec:{text:'Hello'}})))).toMatchObject({ok:true,kind:'doc',title:'Shared'})
   }else{
-   expect(tools).toEqual(['report_done','ask_coordinator','report_progress','render_widget','annotate_chat'])
+   expect(tools).toEqual(['report_done','ask_coordinator','report_progress','render_widget','annotate_chat','list_agents','read_worker','message_worker'])
    expect((await send(call('delegate_task',{task:'Forbidden'}))).isError).toBe(true)
-   expect((await send(call('list_agents'))).isError).toBe(true)
+   expect(data(await send(call('list_agents')))).toEqual({workers:[{id:second.worker_id,name:'Second',agent:b.store.worker(second.worker_id)!.agent,status:'running'}]})
+   expect(data(await send(call('read_worker',{worker_id:second.worker_id})))).toMatchObject({worker_id:second.worker_id,name:'Second'})
+   for(const id of [first.worker_id,foreign.worker_id,'missing']){
+    expect((await send(call('read_worker',{worker_id:id}))).isError).toBe(true)
+    expect((await send(call('message_worker',{to:id,message:'Forbidden'}))).isError).toBe(true)
+   }
+   expect(data(await send(call('message_worker',{to:'Second',message:'Which files?'})))).toMatchObject({worker_id:second.worker_id,delivery:'queued'})
+   const fromSecond=client(url,{...bearer(tokens.get(second.worker_id)!),'x-tern-worker-id':second.worker_id})
+   const unsupported=data(await fromSecond(call('message_worker',{to:first.worker_id,message:'Can you review?'})))
+   expect(unsupported).toMatchObject({worker_id:first.worker_id,delivery:'unavailable',reason:'Worker does not support side turns'})
    expect((await send(call('remote_exec',{host:'win',argv:['x'],cwd:'/tmp'}))).isError).toBe(true)
   }
  }
@@ -258,6 +270,7 @@ test('worker and coordinator MCP tools are scoped to the authenticated role and 
  }
  for(const spoof of [{worker_id:second.worker_id},{dispatch_id:second.dispatch_id}]){
   expect((await send(call('report_progress',{...spoof,text:'Wrong worker'}))).isError).toBe(true)
+  expect((await send(call('message_worker',{...spoof,to:'Second',message:'Wrong worker'}))).isError).toBe(true)
   expect((await send(call('render_widget',{...spoof,kind:'doc',title:'Wrong',spec:{text:'x'}}))).isError).toBe(true)
   expect((await send(call('annotate_chat',{...spoof,quote:'Q',badge:'B',note:'N'}))).isError).toBe(true)
  }
@@ -272,6 +285,7 @@ test('worker and coordinator MCP tools are scoped to the authenticated role and 
  expect(data(await ask)).toEqual({answer:'yes'})
  expect(data(await send(call('report_done',{outcome:'done',subject:'Complete',summary:'Finished'})))).toEqual({ok:true,dispatch_id:first.dispatch_id})
  expect((await post(url,worker,rpc('tools/list'))).status).toBe(401)
+ expect((await post(url,worker,call('message_worker',{to:'Second',message:'Late'}))).status).toBe(401)
  expect((await post(url,worker,call('render_widget',{kind:'doc',title:'Late',spec:{text:'x'}}))).status).toBe(401)
  expect((await post(url,worker,call('annotate_chat',{quote:'Q',badge:'B',note:'N'}))).status).toBe(401)
  expect(b.store.worker(second.worker_id)?.status).toBe('running')

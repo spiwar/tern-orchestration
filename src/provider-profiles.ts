@@ -71,7 +71,7 @@ export const providerProfiles:readonly ProviderProfile[]=[
  define({id:'devin',name:'Devin',aliases:['devin-acp'],icon:'provider:devin',
   modeCandidates:modes(['bypass'],['smart'],['ask'],['plan'],['accept-edits']),
   strictOptions:true,textOnlyModes:['ask','read-only'],
-  orchestrationToolMatcher:/^Calling (?:report_done|report_progress|ask_coordinator) from tern-orchestration$/i,
+  orchestrationToolMatcher:/^Calling (?:report_done|report_progress|ask_coordinator|list_agents|read_worker|message_worker) from tern-orchestration$/i,
   handoffModes:{bypasspermissions:'full-access',bypass:'full-access',smart:'auto',smartapproval:'auto',code:'accept-edits',acceptedits:'accept-edits',plan:'read-only'},
  }),
  define({id:'zcode',name:'ZCode',aliases:['zcode-acp'],icon:'provider:zai',

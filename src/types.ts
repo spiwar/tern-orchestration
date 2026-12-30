@@ -79,7 +79,8 @@ export type QuestionField={
 }
 export interface QuestionRecord{id:string;workerId:string;dispatchId:string;question:string;kind?:'permission'|'question';options?:string[];fields?:QuestionField[];status:'pending'|'answered'|'cancelled';answer?:string;createdAt:number;answeredAt?:number}
 export type Compaction={id?:string;chunk:boolean;status?:string}
-export interface TranscriptEntry{id?:number;afterToolId?:number;workerId:string;dispatchId:string;kind:'message'|'thought'|'tool'|'report'|'system';text:string;createdAt:number;report?:Pick<ReportDoneInput,'files_modified'|'report_path'>;compaction?:Compaction}
+export type WorkerPeerMessage={id:string;from:string;fromName:string;to:string;toName:string;body:string;at:number;replyTo?:string;automatic?:boolean}
+export interface TranscriptEntry{id?:number;afterToolId?:number;workerId:string;dispatchId:string;kind:'message'|'thought'|'tool'|'report'|'system'|'peer';text:string;createdAt:number;report?:Pick<ReportDoneInput,'files_modified'|'report_path'>;compaction?:Compaction}
 export type QueuedWorkerMessage={images?:WorkerImage[];id:string;workerId:string;task:string;status:'queued'|'delivered'|'cancelled';createdAt:number;deliveredAt?:number;dispatchId?:string}
 export type FollowUpMode='queue'|'steer'|'steer_after_tool'|'interrupt'
 export type PendingSteer={state:'waiting_for_tool'|'interrupting';tool?:string}

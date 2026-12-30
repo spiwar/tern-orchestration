@@ -830,6 +830,8 @@ let beforeAgentStartRegistered=false
      result:{...detailPick(result,['worker_id','dispatch_id']),...(worker?{worker:detailPick(worker,['name','agent','model','effort','status','elapsedMs','toolCount','summary','error'])}:{})}}
    }
    case 'send_to_worker':
+    if(Array.isArray(result.results))return {args:detailPick(args,['worker_ids','task','mode']),
+     result:{results:catalogRows(result.results).map(row=>detailPick(row,['worker_id','delivery','message_id','dispatch_id','steer_fallback','error']))}}
     return {args:detailPick(args,['worker_id','task','mode']),result:detailPick(result,['worker_id','dispatch_id','message_id','delivery','status','steer_fallback','queued_count','waiting_tool'])}
    case 'reply_to_worker':
     return {args:detailPick(args,['worker_id','question_id','answer']),result:detailPick(result,['ok','worker_id','question_id','status','answer'])}
@@ -1013,11 +1015,26 @@ let beforeAgentStartRegistered=false
   },
  })
 
- register('send_to_worker','Send to worker','Continue or iterate on an existing worker in any state (running, done, or closed), reusing its session and context instead of spawning a new worker. Prefer this for follow-ups, review fixes, or debug iterations on the same files or topic.',object({
-  worker_id:workerId,task,mode:optional(choice(['queue','steer','steer_after_tool','interrupt'],'Queue a follow-up, steer mid-turn, steer after running tools finish, or interrupt immediately.')),
- }), (args,_ctx,request,signal)=>request(target(args,'followup'),args,signal),workerRenderers(
-  (name,args)=>toolLine('Send to '+name,args.mode,preview(args.task)),
-  (name,d)=>toolLine(name,d.delivery??d.status,d.steer_fallback?'steer fallback':undefined),
+ register('send_to_worker','Send to worker','Continue existing workers in any state (running, done, or closed), reusing their sessions and context. Prefer this for follow-ups, review fixes, or debug iterations. Provide exactly one of worker_id or worker_ids to send the same task to multiple workers.',object({
+  worker_id:optional(workerId),worker_ids:optional(Type.Array(workerId,{description:'Worker IDs for a shared follow-up. Repeated IDs receive the task once.',minItems:1})),
+  task,mode:optional(choice(['queue','steer','steer_after_tool','interrupt'],'Queue a follow-up, steer mid-turn, steer after running tools finish, or interrupt immediately.')),
+ }), (args,_ctx,request,signal)=>{
+  const {worker_id,worker_ids,task,mode}=args
+  if((worker_id===undefined)===(worker_ids===undefined))throw new Error('Provide exactly one of worker_id or worker_ids')
+  if(worker_ids===undefined){
+   if(typeof worker_id!=='string'||!worker_id.trim())throw new Error('worker_id must be a nonempty string')
+   return request(target(args,'followup'),args,signal)
+  }
+  if(!Array.isArray(worker_ids)||!worker_ids.length||worker_ids.some(id=>typeof id!=='string'||!id.trim()))
+   throw new Error('worker_ids must be a nonempty array of nonempty worker IDs')
+  return request('/api/workers/followup',{worker_ids,task,mode},signal)
+ },workerRenderers(
+  (name,args)=>toolLine('Send to '+(Array.isArray(args.worker_ids)?quantity(new Set(args.worker_ids).size,'worker'):name),args.mode,preview(args.task)),
+  (name,d)=>{
+   if(!Array.isArray(d.results))return toolLine(name,d.delivery??d.status,d.steer_fallback?'steer fallback':undefined)
+   const lines=catalogRows(d.results).map(row=>`${workerName(row)} · ${row.error?'error: '+row.error:row.delivery}${row.steer_fallback?' · steer fallback':''}`)
+   return block(lines,true,lines.length)
+  },
  ))
 
  const reply:Execute=(args,_ctx,request,signal)=>request(target(args,'reply'),args,signal)

@@ -3,7 +3,7 @@ import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {fileURLToPath} from 'node:url'
-import {roleFor,toolsFor,callTool,type McpEnv} from '../src/mcp-server'
+import {roleFor,toolsFor,callTool,handleMcpMessage,type McpEnv} from '../src/mcp-server'
 import {cleanEnv} from './helpers/clean-env'
 
 type BrokerRequest={path:string;method:string;headers:Headers;body:any;signal:AbortSignal}
@@ -84,10 +84,13 @@ test('coordinator exposes exactly the coordinator tools with strict remote schem
  expect(transfer.properties.destination.properties.folder).toMatchObject({type:'string',enum:['downloads','desktop','documents','']})
  expect(transfer.properties).toMatchObject({strategy:{type:'string',enum:['file','existing','revision','snapshot']},revision:{type:'string'},untracked:{type:'array',items:{type:'string'}},overwrite:{type:'boolean'}})
 })
-test('worker exposes exactly five worker tools with worker-specific visuals and annotation target',()=>{
+test('worker exposes scoped sibling tools, worker-specific visuals and annotation target',()=>{
  expect(roleFor({TERN_ORCH_WORKER_ID:'w'})).toBe('worker')
  const tools=toolsFor('worker'),coordinator=toolsFor('coordinator')
- expect(tools.map(x=>x.name).sort()).toEqual(['annotate_chat','ask_coordinator','render_widget','report_done','report_progress'])
+ expect(tools.map(x=>x.name).sort()).toEqual(['annotate_chat','ask_coordinator','list_agents','message_worker','read_worker','render_widget','report_done','report_progress'])
+ expect(tools.find(tool=>tool.name==='list_agents')!.inputSchema.properties).toEqual({})
+ expect(tools.find(tool=>tool.name==='read_worker')!.inputSchema.required).toEqual(['worker_id'])
+ expect(Object.keys(tools.find(tool=>tool.name==='message_worker')!.inputSchema.properties).sort()).toEqual(['message','reply_to','to'])
  const report=tools.find(tool=>tool.name==='report_done')!
  expect(report.inputSchema.required).toEqual(['outcome','subject','summary'])
  expect(report.inputSchema.properties.dispatch_id.type).toBe('string')
@@ -105,18 +108,74 @@ test('worker exposes exactly five worker tools with worker-specific visuals and 
 test('coordinator tool schemas leave ACP permissions to the pane',()=>{
  const tools=toolsFor('coordinator')
  for(const name of ['delegate_task','handoff_session'])for(const field of ['wait','timeout_ms','mode'])expect(tools.find(tool=>tool.name===name)?.inputSchema.properties).not.toHaveProperty(field)
- expect(tools.find(tool=>tool.name==='send_to_worker')?.inputSchema.properties).toHaveProperty('mode')
+ const send=tools.find(tool=>tool.name==='send_to_worker')!.inputSchema
+ expect(send.required).toEqual(['task'])
+ expect(send.properties).toMatchObject({mode:{type:'string'},worker_id:{type:'string'},worker_ids:{type:'array',minItems:1,items:{type:'string',minLength:1}}})
+ expect(send.properties.worker_ids).not.toHaveProperty('uniqueItems',true)
+ expect(send).not.toHaveProperty('anyOf')
 })
 test('role scoping rejects cross-role tools before any broker call',async()=>{
  await expect(callTool('message_session',{message:'hi'}, {TERN_ORCH_WORKER_ID:'w'})).rejects.toThrow('not available')
  await expect(callTool('delegate_task',{}, {TERN_ORCH_WORKER_ID:'w'} as any)).rejects.toThrow('not available')
- await expect(callTool('list_agents',{}, {TERN_ORCH_WORKER_ID:'w'})).rejects.toThrow(/not available/i)
+ await expect(callTool('send_to_worker',{}, {TERN_ORCH_WORKER_ID:'w'})).rejects.toThrow(/not available/i)
+ await expect(callTool('message_worker',{to:'w',message:'hi'}, {})).rejects.toThrow(/not available/i)
  await expect(callTool('report_done',{}, {} as any)).rejects.toThrow('not available')
  await expect(callTool('report_progress',{text:'x'}, {})).rejects.toThrow(/not available/i)
  await expect(callTool('ask_coordinator',{question:'q'}, {})).rejects.toThrow(/not available/i)
  await expect(callTool('answer_worker',{question_id:'q',answer:'yes'}, {})).rejects.toThrow('not available')
  await expect(callTool('wait_for_workers',{}, {})).rejects.toThrow('not available')
  for(const name of ['list_hosts','remote_exec','remote_job','remote_transfer'])await expect(callTool(name,{}, {TERN_ORCH_WORKER_ID:'w'})).rejects.toThrow('not available')
+})
+test('worker stdio capability separates sender and target without pinning the launch dispatch',async()=>{
+ await withBroker(async(env,requests)=>{
+  const {url}=JSON.parse(readFileSync(env.TERN_ORCH_BROKER!,'utf8'))
+  const worker={...env,TERN_ORCH_WORKER_ID:'sender',TERN_ORCH_DISPATCH_ID:'initial',TERN_ORCH_URL:url,TERN_ORCH_DISPATCH_TOKEN:'scoped'}
+  await expect(callTool('list_agents',{}, {...env,TERN_ORCH_WORKER_ID:'sender'})).rejects.toThrow('capability')
+  await expect(callTool('list_agents',{refresh:true},worker)).rejects.toThrow('refresh')
+  await expect(callTool('read_worker',{worker_id:'sender'},worker)).rejects.toThrow('sibling')
+  await expect(callTool('read_worker',{worker_id:'other',offset:-1},worker)).rejects.toThrow('offset')
+  for(const fields of [{},{to:['other']},{to:'other',worker_id:'spoof'},{reply_to:'q',dispatch_id:'initial'}]){
+   await expect(callTool('message_worker',{...fields,message:'hello'},worker)).rejects.toThrow()
+  }
+  await callTool('list_agents',{},worker)
+  await callTool('read_worker',{worker_id:'other',view:'tools',offset:12},worker)
+  await callTool('message_worker',{to:'Other',message:'ready?'},worker)
+  await callTool('message_worker',{reply_to:'q',message:'yes'},worker)
+  expect(requests.map(r=>[r.path,r.body])).toEqual([
+   ['/api/worker/siblings',{worker_id:'sender'}],
+   ['/api/worker/read',{worker_id:'sender',target_id:'other',view:'tools',offset:12}],
+   ['/api/worker/message',{worker_id:'sender',to:'Other',message:'ready?'}],
+   ['/api/worker/message',{worker_id:'sender',reply_to:'q',message:'yes'}],
+  ])
+  for(const r of requests)expect(r.headers.get('authorization')).toBe('Bearer scoped')
+ })
+})
+test('side turn lists and accepts only a reply to its bound question',async()=>{
+ await withBroker(async(env,requests)=>{
+  const {url}=JSON.parse(readFileSync(env.TERN_ORCH_BROKER!,'utf8'))
+  const worker={TERN_ORCH_WORKER_ID:'sender',mcpBroker:{url,token:'scoped',activeDispatchId:'latest',peerReplyTo:'q',signal:new AbortController().signal}}
+  const rpc=(method:string,params={})=>handleMcpMessage({id:1,method,params},worker)
+  expect(await rpc('tools/list')).toMatchObject({result:{tools:[{name:'message_worker',inputSchema:{required:['message','reply_to']}}]}})
+  for(const name of ['report_done','report_progress','list_agents','read_worker','ask_coordinator','annotate_chat','render_widget']){
+   expect(await rpc('tools/call',{name,arguments:{}})).toMatchObject({result:{isError:true}})
+  }
+  for(const fields of [{to:'other'},{reply_to:'old'},{to:'other',reply_to:'q'}]){
+   expect(await rpc('tools/call',{name:'message_worker',arguments:{...fields,message:'yes'}})).toMatchObject({result:{isError:true}})
+  }
+  await callTool('message_worker',{reply_to:'q',message:'yes'},worker)
+  expect(requests.map(r=>r.body)).toEqual([{worker_id:'sender',dispatch_id:'latest',reply_to:'q',message:'yes'}])
+ })
+})
+test('send_to_worker rejects invalid selectors and forwards duplicate IDs in one broker request',async()=>{
+ const result={results:[{worker_id:'b',delivery:'queued'},{worker_id:'a',error:'closed'}]}
+ await withBroker(async(env,requests)=>{
+  for(const fields of [{},{worker_id:'a',worker_ids:['b']},{worker_ids:[]},{worker_ids:['a','']},{worker_ids:['a',null]},{worker_ids:'a'}]){
+   await expect(callTool('send_to_worker',{...fields,task:'review'},env)).rejects.toThrow('worker_ids')
+  }
+  const args={worker_ids:['b','a','b'],task:'review',mode:'steer'}
+  expect(await callTool('send_to_worker',args,env)).toEqual(result)
+  expect(requests.map(r=>[r.method,r.path,r.body])).toEqual([['POST','/api/workers/followup',args]])
+ },result)
 })
 test('managed coordinator sends its launch authority on every broker call without pinning a generation',async()=>{
  await withBroker(async(env,requests)=>{

@@ -1,0 +1,161 @@
+import {expect,test} from 'bun:test'
+import type {WorkerPeerMessage} from '../src/types'
+import {siblingFixture,until,type SiblingFixture,type SiblingWorker} from './helpers/sibling-fixture'
+
+function scenario(name:string,run:(fixture:SiblingFixture)=>Promise<void>){
+ test(name,async()=>{
+  const fixture=await siblingFixture()
+  try{await run(fixture)}finally{await fixture.close()}
+ })
+}
+
+function mail(b:SiblingFixture['b'],worker:SiblingWorker):WorkerPeerMessage[]{
+ return b.store.transcriptFor(worker.id).filter(row=>row.kind==='peer').map(row=>{
+  expect(row.dispatchId).toBe(worker.dispatchId)
+  return JSON.parse(row.text)
+ })
+}
+
+scenario('sibling reads see completed work without acknowledging its completion for Main',async({b,spawn,post,finish})=>{
+ const sender=await spawn('Editor'),target=await spawn('Reviewer')
+ await finish(target)
+ const wakes=b.store.pendingWakesForWorker(target.id)
+ expect(wakes).toHaveLength(1)
+ expect(await (await post(sender,'siblings')).json()).toEqual({workers:[{id:target.id,name:'Reviewer',agent:'codex',status:'done'}]})
+ const summary=await post(sender,'read',{target_id:target.id})
+ expect(await summary.json()).toMatchObject({worker_id:target.id,summary:'Original summary',output_excerpt:'Original output',report_path:'result.txt'})
+ const page=await post(sender,'read',{target_id:target.id,view:'transcript',offset:2})
+ expect(await page.json()).toMatchObject({offset:2,text:expect.stringContaining('Original output')})
+ expect(b.store.pendingWakesForWorker(target.id)).toEqual(wakes)
+})
+
+scenario('only an exact unique name or ID selects a worker; active replies return to the sender',async({b,owner,spawn,post})=>{
+ const sender=await spawn('Editor'),target=await spawn('Reviewer'),other=await spawn('Reviewer')
+ for(const to of ['Review','Reviewer'])expect((await post(sender,'message',{to,message:'Ambiguous'})).ok).toBe(false)
+ const question=await (await post(sender,'message',{to:target.id,message:'Which branch?'})).json()
+ expect(question).toMatchObject({delivery:'steered',worker_id:target.id})
+ expect(question.message_id).toBeString()
+ expect(question.message_id).toMatch(/^msg_.+/)
+ expect(target.rt.steers).toHaveLength(1)
+ expect(target.rt.steers[0]).toContain('Which branch?')
+ expect(target.rt.steers[0]).toContain(question.message_id)
+ expect(other.rt.steers).toEqual([])
+ const reply=await (await post(target,'message',{reply_to:question.message_id,message:'Use trunk'})).json()
+ expect(reply).toMatchObject({delivery:'steered',worker_id:sender.id})
+ expect(reply.message_id).toBeString()
+ expect(reply.message_id).toMatch(/^msg_.+/)
+ expect(reply.message_id).not.toBe(question.message_id)
+ expect(sender.rt.steers).toHaveLength(1)
+ expect(sender.rt.steers[0]).toContain('Use trunk')
+ expect(sender.rt.steers[0]).toContain(question.message_id)
+ expect(sender.rt.steers[0]).toContain(reply.message_id)
+ expect(mail(b,sender)).toMatchObject([{id:question.message_id,from:sender.id,to:target.id,body:'Which branch?'},{id:reply.message_id,from:target.id,to:sender.id,replyTo:question.message_id,body:'Use trunk'}])
+ expect(mail(b,target)).toEqual(mail(b,sender))
+ expect(b.store.pendingWakesForCoordinator(owner.id)).toEqual([])
+})
+
+scenario('the bound tray sees a relay but the coordinator model stream does not',async({b,owner,spawn,post})=>{
+ const sender=await spawn('Editor'),target=await spawn('Reviewer')
+ async function open(kind:string){
+  const response=await b.fetch(new Request(`${b.url}/${kind}/stream`,{headers:{authorization:`Bearer ${b.token}`,'x-tern-pane':owner.pane,'x-tern-connection':owner.connection,'x-tern-generation':String(owner.generation)}}))
+  expect(response.status).toBe(200)
+  const reader=response.body!.getReader(),decoder=new TextDecoder()
+  const next=async()=>JSON.parse(decoder.decode((await reader.read()).value))
+  expect((await next()).type).toBe('snapshot')
+  return async()=>{
+   const events=[]
+   try{
+    for(;;){
+     const event=await next()
+     if(event.type==='update'&&event.overseer)return events
+     if(event.type==='peer_relay'||event.wake)events.push(event)
+    }
+   }finally{await reader.cancel()}
+  }
+ }
+ const tray=await open('tray'),model=await open('omp')
+ const receipt=await (await post(sender,'message',{to:'Reviewer',message:'Check ownership'})).json()
+ b.emitTray(owner.pane)
+ expect(await tray()).toMatchObject([{type:'peer_relay',coordinatorId:owner.id,message:{id:receipt.message_id,fromName:'Editor',toName:'Reviewer',body:'Check ownership'}}])
+ expect(await model()).toEqual([])
+})
+
+scenario('failed live steering defers separate questions until the task unwinds and serializes side turns',async({b,spawn,post,finish})=>{
+ const sender=await spawn('Editor'),target=await spawn('Reviewer')
+ const first=Promise.withResolvers<string>()
+ target.rt.onSteer=async()=>false
+ target.rt.onPeer=async text=>text.includes('First question')?first.promise:'Second answer'
+ const ask=async(message:string)=>(await post(sender,'message',{to:target.id,message})).json()
+ const one=await ask('First question'),two=await ask('Second question')
+ expect([one.delivery,two.delivery]).toEqual(['queued','queued'])
+ expect(target.rt.steers[0]).toContain('First question')
+ expect(target.rt.peers).toEqual([])
+ expect(b.store.queuedWorkerMessages(target.id)).toEqual([])
+ await finish(target)
+ await until(()=>target.rt.peers.length>0)
+ expect(target.rt.peers).toHaveLength(1)
+ expect(target.rt.peers[0]).toContain('First question')
+ expect(target.rt.peers[0]).not.toContain('Second question')
+ first.resolve('First answer')
+ await until(()=>sender.rt.steers.length===2&&!b.siblings.busy(target.id))
+ expect(target.rt.peers[1]).toContain('Second question')
+ expect(mail(b,sender).filter(m=>m.replyTo)).toMatchObject([{replyTo:one.message_id,body:'First answer',automatic:true},{replyTo:two.message_id,body:'Second answer',automatic:true}])
+ expect(target.rt.starts).toEqual([target.dispatchId])
+ expect(b.store.dispatchesFor(target.id)).toMatchObject([{id:target.dispatchId,status:'done'}])
+})
+
+scenario('an explicit warm reply suppresses the final text and leaves the task result and Main wake untouched',async({b,owner,spawn,post,finish})=>{
+ const sender=await spawn('Editor'),target=await spawn('Reviewer')
+ await finish(target)
+ const before=b.readWorker(target.id,0,'summary',false),dispatches=b.store.dispatchesFor(target.id)
+ const transcript=b.store.transcriptFor(target.id),wakes=b.store.pendingWakesForCoordinator(owner.id)
+ const turn=Promise.withResolvers<string>()
+ target.rt.onPeer=()=>turn.promise
+ const question=await (await post(sender,'message',{to:'Reviewer',message:'Any blockers?'})).json()
+ expect(question).toMatchObject({delivery:'woken',worker_id:target.id})
+ await until(()=>target.rt.peers.length>0)
+ expect(target.rt.peers[0]).toContain(question.message_id)
+ expect(b.store.activeDispatchFor(target.id)).toBeNull()
+ const reply=await post(target,'message',{reply_to:question.message_id,message:'None'})
+ expect(await reply.json()).toMatchObject({worker_id:sender.id,delivery:'steered'})
+ expect((await post(target,'message',{reply_to:question.message_id,message:'Duplicate explicit answer'})).ok).toBe(false)
+ turn.resolve('Duplicate final segment')
+ await until(()=>!b.siblings.busy(target.id))
+ expect(sender.rt.steers).toEqual([expect.stringContaining('None')])
+ expect(mail(b,target)).toMatchObject([{id:question.message_id},{replyTo:question.message_id,body:'None'}])
+ expect(b.store.transcriptFor(target.id).filter(row=>row.kind!=='peer')).toEqual(transcript)
+ expect(b.store.dispatchesFor(target.id)).toEqual(dispatches)
+ expect(b.readWorker(target.id,0,'summary',false)).toEqual(before)
+ expect(b.store.pendingWakesForCoordinator(owner.id)).toEqual(wakes)
+})
+
+for(const failure of ['empty','error'])scenario(`a warm ${failure} response signals the requester once, not Main`,async({b,owner,spawn,post,finish})=>{
+ const sender=await spawn('Editor'),target=await spawn('Reviewer')
+ await finish(target)
+ const wakes=b.store.pendingWakesForCoordinator(owner.id)
+ target.rt.onPeer=async()=>{if(failure==='error')throw new Error('Turn failed');return '  '}
+ const question=await (await post(sender,'message',{to:target.id,message:'Status?'})).json()
+ await until(()=>sender.rt.steers.length>0&&!b.siblings.busy(target.id))
+ expect(sender.rt.steers).toHaveLength(1)
+ expect(mail(b,sender)).toMatchObject([{id:question.message_id},{replyTo:question.message_id,body:expect.stringMatching(/unavailable|fail|empty|no (reply|answer|response)/i)}])
+ expect(b.store.pendingWakesForCoordinator(owner.id)).toEqual(wakes)
+ expect(b.store.worker(target.id)?.status).toBe('done')
+})
+
+scenario('a late implicit answer wakes the completed asker once without an automatic reply loop',async({b,owner,spawn,post,finish})=>{
+ const sender=await spawn('Editor'),target=await spawn('Reviewer')
+ await finish(target)
+ const answer=Promise.withResolvers<string>()
+ target.rt.onPeer=()=>answer.promise
+ const question=await (await post(sender,'message',{to:target.id,message:'Which file?'})).json()
+ await until(()=>target.rt.peers.length===1)
+ await finish(sender)
+ const wakes=b.store.pendingWakesForCoordinator(owner.id)
+ answer.resolve('Use source.ts')
+ await until(()=>sender.rt.peers.length>0&&!b.siblings.busy(sender.id)&&!b.siblings.busy(target.id))
+ expect(sender.rt.peers).toEqual([expect.stringContaining('Use source.ts')])
+ expect(target.rt.peers).toHaveLength(1)
+ expect(mail(b,sender)).toMatchObject([{id:question.message_id},{replyTo:question.message_id,body:'Use source.ts',automatic:true}])
+ expect(sender.rt.starts).toEqual([sender.dispatchId])
+ expect(b.store.pendingWakesForCoordinator(owner.id)).toEqual(wakes)
+})

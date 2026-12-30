@@ -34,17 +34,19 @@ test('worker dispatches include shared visual guidance plus operational widget a
   process.env.TERN_ORCH_VISUALS='1'
   delete process.env.TERN_EMOJI_GUIDANCE
   for(const textOnly of [false,true]){
-   const task={workerId:'w_test',dispatchId:'d_test',task:'Compare both screenshots.',textOnly}
+   const task={workerId:'w_test',dispatchId:'d_test',task:'Compare both screenshots.',textOnly,
+    siblings:[{id:'w_review',name:'ReviewScreens',agent:'codex',status:'running'},{id:'w_audit',name:'AuditScreens',agent:'claude',status:'done'}]}
    const prompt=workerPreamble(task)
    const workerGuidance=visualGuidance(process.env,{worker:true})
    expect(workerGuidance).toContain('::::tabs')
    expect(workerGuidance).toContain('<iframe')
    expect(prompt).toContain(workerGuidance)
    const instructions=prompt.replace(workerGuidance,'')
-   for(const term of ['delegate_task','list_agents','send_to_worker','read_worker','stop_worker','handoff_session','message_session','fleet'])expect(prompt).not.toContain(term)
+   for(const term of ['delegate_task','send_to_worker','stop_worker','handoff_session','message_session','fleet'])expect(prompt).not.toContain(term)
    expect(prompt).toEndWith('Task:\n'+task.task)
    if(textOnly){
     expect(prompt).toContain('text-only')
+    expect(prompt).not.toMatch(/list_agents|read_worker|message_worker|w_review|w_audit|ReviewScreens|AuditScreens/)
     expect(instructions).toMatch(/(?:without|do not|never).*modif\w* files.*spawn\w* agents/i)
     expect(instructions).toMatch(/report.*final answer/i)
     expect(prompt).not.toContain('read-only')
@@ -52,6 +54,9 @@ test('worker dispatches include shared visual guidance plus operational widget a
     expect(instructions).not.toMatch(/render_widget|annotate_chat|target\s+["']?coordinator/i)
    }else{
     expect(instructions).toMatch(/(?:do not|never) spawn subagents/i)
+    expect(instructions).toMatch(/w_review.*ReviewScreens.*codex.*running/)
+    expect(instructions).toMatch(/w_audit.*AuditScreens.*claude.*done/)
+    expect(instructions).toMatch(/list_agents[\s\S]*read_worker[\s\S]*message_worker.*reply_to/)
     expect(instructions).toMatch(/optional.*report_done.*annotations.*quote.*coordinator.*exact/i)
     expect(instructions).toContain('render_widget')
     expect(instructions).toContain('annotate_chat')
@@ -66,6 +71,8 @@ test('worker dispatches include shared visual guidance plus operational widget a
   process.env.TERN_ORCH_VISUALS='0'
   const muted=workerPreamble({workerId:'w_test',dispatchId:'d_test',task:'Compare both screenshots.'})
   expect(muted).not.toContain('::::tabs')
+  expect(muted).toContain('list_agents')
+  expect(muted).not.toContain('Siblings:')
   expect(muted).toContain(':win:')
  }finally{
   if(previousHint===undefined)delete process.env.TERN_EMOJI_GUIDANCE

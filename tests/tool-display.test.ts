@@ -311,6 +311,31 @@ test('ACP worker controls present the same name, preview and MCP metadata across
  }
 })
 
+test('batch follow-ups preserve all recipients without a single delivery or detail lookup',()=>{
+ const title='tern-orchestration/send_to_worker'
+ const target='worker_ids=["w_1","w_2"], task="Review again", mode="steer"'
+ const source={title,target}
+ const call=acpToolIdentity(source).coordinator!
+ expect(call.args.worker_ids).toEqual(['w_1','w_2'])
+ const result={results:[{worker_id:'w_1',delivery:'steered'},{worker_id:'w_2',error:'Unavailable'}]}
+ for(const props of [source,{title,rawInput:call.args}]){
+  expect(normalizeToolProps(props,undefined,'acp',resolveWorker,result)).toMatchObject({
+   title:'Steer workers',target:'2 recipients · Review again',meta:['tern-orchestration'],
+  })
+ }
+ expect(normalizeToolProps({title},undefined,'acp',resolveWorker,result)).toMatchObject({title:'Send to workers',target:'2 recipients'})
+ expect(toolDetailQuery({...call,args:{worker_ids:call.args.worker_ids},result:{worker_id:'w_1',dispatch_id:'d_1'}})).toBeUndefined()
+})
+
+test('sibling sends use IRC headings without becoming coordinator controls',()=>{
+ const event:ToolEvent={workerId:'w_1',dispatchId:'d',label:'message_worker',target:'Scout',t0:1,state:'run'}
+ expect(workerToolProps(event)).toMatchObject({name:'mcp',role:'omp.tool.irc',title:'Message worker',target:'Scout'})
+ expect(acpToolIdentity({title:event.label}).coordinator).toBeUndefined()
+ const reply={...event,label:'mcp__tern-orchestration__message_worker',target:'reply_to="m_2", message="Ready, now"'}
+ expect(formatWorkerToolRow(reply).activity).toBe('Reply to worker m_2 · Ready, now')
+ expect(workerToolProps({...event,label:'other-server/message_worker'}).role).toBeUndefined()
+})
+
 test('worker headings retain unknown IDs, bound previews and distinguish requested modes',()=>{
  const head=(tool:string,target:string)=>normalizeToolProps({title:'tern-orchestration/'+tool,target},undefined,'acp',resolveWorker)
  expect(head('read_worker','worker_id=w_missing')).toMatchObject({target:'w_missing · summary'})

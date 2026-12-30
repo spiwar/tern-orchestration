@@ -106,7 +106,7 @@ const toolTitles:Record<string,string>={
  read_worker:'Read worker',list_agents:'List agents',delegate_task:'Delegate task',send_to_worker:'Send to worker',
  stop_worker:'Stop worker',render_widget:'Render widget',report_done:'Report done',ask_coordinator:'Ask coordinator',
  handoff_session:'Hand off session',read_handoff:'Read handoff',reply_to_worker:'Reply to worker',
- message_session:'Message session',annotate_chat:'Annotate chat',
+ message_session:'Message session',message_worker:'Message worker',annotate_chat:'Annotate chat',
  list_hosts:'List hosts',remote_exec:'Run remote',remote_job:'Remote job',remote_transfer:'Transfer files',
 }
 const remoteTools:Record<string,true>={list_hosts:true,remote_exec:true,remote_job:true,remote_transfer:true}
@@ -126,7 +126,7 @@ export function mcpCall(title:string,props:Props={}){
  if(props.name!=='mcp'&&!/[-_]/.test(slash[1]))return
  const target=typeof props.target==='string'?props.target.trim():''
  const args=/^(?:[\w.-]+\s*=|\{)/.test(target)
- if(props.targetKind==='command'&&!(args&&isTernServer(slash[1])&&coordinatorTools.has(slash[2])))return
+ if(props.targetKind==='command'&&!(args&&isTernServer(slash[1])&&ternTools.has(slash[2])))return
  if(target&&!args&&(target===title||target.startsWith(title+' ')||accessFor(icon(props.name))==='execute'||shellWrapper(target)||shellIntent(target)))return
  return {server:canonicalServer(slash[1]),tool:slash[2]}
 }
@@ -167,6 +167,7 @@ function mcpTarget(target:string){
 type WorkerResolver=(id:string)=>string|undefined
 const workerTools=new Set(['send_to_worker','reply_to_worker','read_worker','stop_worker'])
 const coordinatorTools=new Set([...workerTools,'delegate_task','message_session','handoff_session','list_agents','read_handoff','render_widget','annotate_chat','list_hosts','remote_exec','remote_job','remote_transfer'])
+const ternTools=new Set([...coordinatorTools,'message_worker'])
 function jsonObject(value:unknown):Props|undefined{
  if(typeof value==='string'&&value.trimStart().startsWith('{')){
   try{value=JSON.parse(value)}catch{return}
@@ -180,8 +181,8 @@ function workerArgs(target:unknown){
  const fields=mcpFields(target.replace(/,\s*(?:…|\.\.\.)\s*$/,''),true)
  if(!fields)return
  const args=Object.fromEntries(fields)
- if(args.pins?.startsWith('[')){
-  try{args.pins=JSON.parse(args.pins)}catch{}
+ for(const key of ['pins','worker_ids'])if(args[key]?.startsWith('[')){
+  try{args[key]=JSON.parse(args[key])}catch{}
  }
  return args
 }
@@ -193,7 +194,7 @@ function toolCall(props:Props):McpCall|undefined{
  const call=mcpCall(title,props)??mcpCall(name,props)??(role.startsWith('mcp__')?mcpCall(role,props):undefined)
  if(call)return call
  if(![name,title,role].includes('call_mcp_tool')){
-  const tool=[name,role,title].find(key=>coordinatorTools.has(key))
+  const tool=[name,role,title].find(key=>ternTools.has(key))
   if(tool&&!props.command&&props.targetKind!=='path'&&!(props.targetKind==='command'&&accessFor(icon(name))==='execute'))return {server:'tern-orchestration',tool}
   return
  }
@@ -238,6 +239,7 @@ export function toolDetailQuery({tool,args,result,settled,failed,nativeKey}:Coor
    break
   }
   case 'send_to_worker':{
+   if(args.worker_ids!=null||Array.isArray(result?.results))return
    const worker_id=field('worker_id'),dispatch_id=field('dispatch_id'),message_id=field('message_id'),delivery=field('delivery')
    if(!worker_id||!incompleteArgument(args.task))return
    const queued=delivery==='queued'||delivery==='waiting_for_tool'||!delivery&&!!message_id
@@ -344,10 +346,15 @@ function workerHeading(tool:string,args:Props,resolve?:WorkerResolver,result?:Pr
  const worker=typeof id==='string'?resolve?.(id)??id:undefined
  let title=toolTitles[tool],detail:string|undefined
  if(tool==='send_to_worker'){
-  if(args.mode==='steer')title='Steer worker'
-  if(args.mode==='steer_after_tool')title='Steer worker after tool'
-  if(args.mode==='interrupt')title='Interrupt worker'
+  const batch=args.worker_ids!=null||Array.isArray(result?.results)
+  const noun=batch?'workers':'worker'
+  title=args.mode==='steer'?'Steer '+noun:args.mode==='steer_after_tool'?'Steer '+noun+' after tool'
+   :args.mode==='interrupt'?'Interrupt '+noun:'Send to '+noun
   detail=preview(args.task)
+  if(batch){
+   const count=Array.isArray(args.worker_ids)?args.worker_ids.length:result?.results?.length
+   return {title,target:[count&&count+' recipient'+(count===1?'':'s'),detail].filter(Boolean).join(' · ')}
+  }
  }else if(tool==='read_worker'){
   const view=args.view??result?.view??(worker?'summary':undefined)
   const raw=args.offset??result?.offset
@@ -437,17 +444,24 @@ export function normalizeToolProps(source:Props,counts:Counts={added:0,removed:0
  if(typeof props.toolSummary==='string'&&props.toolSummary.trim())props.intent??=props.toolSummary.trim()
  let meta=Array.isArray(props.meta)?props.meta:undefined
  const coordinator=call&&isTernServer(call.server)&&coordinatorTools.has(call.tool)
- if(call&&(!call.wrapper||coordinator)){
+ const peer=call&&isTernServer(call.server)&&call.tool==='message_worker'
+ if(call&&(!call.wrapper||coordinator||peer)){
   props.title=Object.hasOwn(toolTitles,call.tool)?toolTitles[call.tool]:call.tool
   props.name='mcp'
   if(!meta?.includes(call.server)&&call.server!==call.tool)meta=[...(meta??[]),call.server]
-  if(coordinator){
+  if(peer){
+   const args=coordinatorArgs(call,source)
+   if(origin==='worker')props.role='omp.tool.irc'
+   props.targetKind='text'
+   if(args.reply_to)props.title='Reply to worker'
+   props.target=[args.to??args.reply_to??(Object.keys(args).length?undefined:target),preview(args.message)].filter(Boolean).join(' · ')
+  }else if(coordinator){
    const args=coordinatorArgs(call,source)
    if(props.targetKind==='command')props.targetKind='text'
    if(isWorkerCall(call)){
     const result=workerResult(receipt,args.worker_id)
     if(target||result||source.rawInput)Object.assign(props,workerHeading(call.tool,args,resolve,result))
-    const delivery=call.tool==='send_to_worker'&&deliveryLabel(result)
+    const delivery=call.tool==='send_to_worker'&&args.worker_ids==null&&deliveryLabel(result)
     if(delivery&&!meta?.includes(delivery))meta=[...(meta??[]),delivery]
    }else if(target||receipt||source.rawInput)Object.assign(props,coordinatorHeading(call.tool,args,Array.isArray(receipt)?receipt[0]:receipt))
   }else if(target&&(!props.targetKind||props.targetKind==='text'))props.target=mcpTarget(target)
@@ -591,6 +605,7 @@ function workerResult(value:unknown,workerId?:string):Props|undefined{
  }
  const result=jsonObject(value)
  if(!result||result.ok===false||result.error)return
+ if(!workerId&&Array.isArray(result.results))return {results:result.results}
  const {worker_id,view,offset,delivery,steer_fallback}=result
  if(typeof worker_id!=='string'||!/^w_[\w-]+$/.test(worker_id)||workerId&&worker_id!==workerId)return
  return {worker_id,view,offset,delivery,steer_fallback}

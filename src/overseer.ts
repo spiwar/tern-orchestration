@@ -28,6 +28,7 @@ function supported(config:Config){
  catch{return false}
 }
 function isRule(value:unknown):value is Rule{return typeof value==='string'&&(RULES as readonly string[]).includes(value)}
+function siblingRelay(event:Evidence){return event.kind==='tool'&&event.tool==='sibling_message'}
 function evidenceOperation(event:Evidence):string{
  return typeof event.operation==='string'&&/^[a-f0-9]{64}$/.test(event.operation)
   ?event.operation
@@ -264,6 +265,7 @@ export class Overseer{
    if(!current)return {block:false,enabled:false}
    const event=sanitizeEvidence(raw)
    if(!event)return {block:false,enabled:false}
+   if((event.kind==='tool'||event.kind==='permission')&&event.tool==='message_worker')return {block:false,enabled:false}
    if((event.kind==='assignment'||event.kind==='intent')&&typeof event.text==='string'&&event.text.trimStart().startsWith('[Overseer]'))return {block:false,enabled:false}
    const initial=this.store.get(current.id)
    if(!initial||!supported(initial.config))return {block:false,enabled:false}
@@ -348,7 +350,7 @@ export class Overseer{
     }
     if(!duplicate)this.track(active,event)
    }
-   if(duplicate)return {block:false,enabled:true,mode}
+   if(duplicate||siblingRelay(event))return {block:false,enabled:true,mode}
    this.afterEvent(current,active,event)
    return {block:false,enabled:true,mode}
   }catch(error){
@@ -559,7 +561,8 @@ export class Overseer{
    clearTimeout(this.timers.get(id))
    this.timers.delete(id)
   }
-  const inContext=this.contextFilter(id,config)
+  const scoped=this.contextFilter(id,config)
+  const inContext=(event:Evidence)=>!siblingRelay(event)&&scoped(event)
   const changed=this.store.eventsAfter(id,cursor).filter(entry=>entry.revision<=revision&&inContext(entry.event))
   const candidates=this.localFindings(id,config,cursor,changed,inContext)
   const budget=this.budgetReason(policy)
@@ -613,7 +616,7 @@ export class Overseer{
    this.resetSession(id)
    return
   }
-  const later=latest.revision>revision?this.store.eventsAfter(id,revision).filter(entry=>this.inScope(config,entry.event)):[]
+  const later=latest.revision>revision?this.store.eventsAfter(id,revision).filter(({event})=>!siblingRelay(event)&&this.inScope(config,event)):[]
   if((config.cadence==='continuous'||config.cadence==='checkpoints')&&later.some(({event})=>
    event.kind!=='permission'&&event.kind!=='override'&&(event.kind!=='tool'||!preTool(event.status))
   ))this.rerun.add(id)

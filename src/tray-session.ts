@@ -1,5 +1,5 @@
 import {setTimeout as sleep} from 'node:timers/promises'
-import {normalizePermissionMode,type CoordinatorBinding,type NativeAgent,type NormalizedPermissionMode,type PermissionMode,type TrayWorkerSnapshot} from './types'
+import {normalizePermissionMode,type CoordinatorBinding,type NativeAgent,type NormalizedPermissionMode,type PermissionMode,type TrayWorkerSnapshot,type WorkerPeerMessage} from './types'
 import type {Action,Snapshot} from './overseer-types'
 import type {Decision} from './remote-policy'
 import type {RemoteApproval} from './remote-wire'
@@ -7,7 +7,7 @@ import type {RemoteApproval} from './remote-wire'
 type Route={pane:string;windowKey:string;connection:string;provider?:string}
 type Endpoint={url:string;token:string;hostToken?:string}
 type TrayWake={id?:string;pane?:string;coordinatorId?:string;generation?:number;text?:string}
-type TrayMessage={type:string;workers?:TrayWorkerSnapshot[];binding?:CoordinatorBinding;workerId?:string;requestId?:string;wakes?:TrayWake[];wake?:TrayWake;overseer?:Snapshot|null|boolean;remoteApproval?:RemoteApproval|null}
+type TrayMessage={type:string;workers?:TrayWorkerSnapshot[];binding?:CoordinatorBinding;workerId?:string;requestId?:string;wakes?:TrayWake[];wake?:TrayWake;overseer?:Snapshot|null|boolean;remoteApproval?:RemoteApproval|null;coordinatorId?:string;message?:WorkerPeerMessage}
 export type OverseerActionResult={ok:true;snapshot?:Snapshot;delivery?:string}|{ok:false;error:string;stale?:boolean}
 
 function overseerDelivery(snapshot:Snapshot|undefined,id?:string){
@@ -463,6 +463,10 @@ export class TraySession{
        const line=buf.slice(0,i);buf=buf.slice(i+1)
        if(!line.trim())continue
        const message=JSON.parse(line) as TrayMessage
+       if(message.type==='peer_relay'){
+        if(this.managed&&this.binding?.id&&message.coordinatorId===this.binding.id&&message.message)this.event(message)
+        continue
+       }
        if(this.managed){
         if(message.binding){
          if(this.binding&&message.binding.generation<this.binding.generation)continue

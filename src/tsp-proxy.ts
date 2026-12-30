@@ -11,7 +11,7 @@ import type {Decision} from './remote-policy'
 import type {RemoteApproval} from './remote-wire'
 import type {Snapshot} from './overseer-types'
 import {asBlob,thumbnails,WorkerImages} from './worker-images'
-import type {FollowUpMode,HandoffToolSummary,HandoffTurn,NativeAgent,NormalizedPermissionMode,PlanStep,TrayWorkerSnapshot,WorkerImage,WorkerStatus,WorkerView,WorkerThumbnail} from './types'
+import type {FollowUpMode,HandoffToolSummary,HandoffTurn,NativeAgent,NormalizedPermissionMode,PlanStep,TrayWorkerSnapshot,WorkerImage,WorkerPeerMessage,WorkerStatus,WorkerView,WorkerThumbnail} from './types'
 import {isDeepStrictEqual} from 'node:util'
 import {usageFooter,workerTimeline} from './worker-transcript'
 import {createSocket} from 'node:dgram'
@@ -52,6 +52,7 @@ import {startFastWinStdin} from './win-stdin'
 import {acpToolIdentity,deliveryLabel,incompleteArgument,isRemoteTool,ToolDisplay,toolDetailQuery,type CoordinatorCall,type ToolDetailQuery} from './tool-display'
 export type {ToolDetailQuery} from './tool-display'
 import {parsePeerMessageWake,type ParsedPeerMessage} from './peer-messaging'
+import {peerCard as siblingCard} from './sibling-card'
 import {createModelDecorationState,decorateModelPickerOps,formatModelLabel,modelProviderIcon,resetModelDecorationState} from './model-icons'
 import {decorateWelcomeLockups} from './welcome-logo'
 import {composerKeywords} from './composer-keywords'
@@ -378,9 +379,12 @@ function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded,nat
  }
  switch(tool){
   case 'send_to_worker':case 'reply_to_worker':case 'read_worker':case 'stop_worker':{
-   target=worker?.name||stringField(r.name)||stringField(args.worker_id)||stringField(r.worker_id)||stringField(args.question_id)
+   const results:Props[]|undefined=tool==='send_to_worker'&&Array.isArray(r.results)?r.results:undefined
+   const targets=tool==='send_to_worker'&&Array.isArray(args.worker_ids)?args.worker_ids:undefined
+   const count=results?.length??targets?.length
+   target=count?countLabel(count,'worker'):worker?.name||stringField(r.name)||stringField(args.worker_id)||stringField(r.worker_id)||stringField(args.question_id)
    if(!target)return
-   avatar(worker?.agent||stringField(r.agent),target)
+   if(!count)avatar(worker?.agent||stringField(r.agent),target)
    if(tool==='read_worker'){
     icon('file')
     const view=stringField(args.view)||stringField(r.view)||'summary'
@@ -405,8 +409,21 @@ function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded,nat
     if(tool==='send_to_worker'){
      icon(args.mode==='steer'||args.mode==='steer_after_tool'?'forward':args.mode==='interrupt'?'pause':'send')
      verb=args.mode==='steer'?'Steer':args.mode==='steer_after_tool'?'Steer after tool':args.mode==='interrupt'?'Interrupt':'Send'
-     const delivery=/^w_[\w-]+$/.test(stringField(r.worker_id))?deliveryLabel(r):undefined
-     if(delivery)label(delivery.startsWith('Queued')?'Queued':delivery,delivery==='Steered'?'success':delivery==='Interrupted'?'warning':undefined)
+     if(count){
+      let failed=0
+      for(let i=0;i<count;i++){
+       const result=results?.[i],error=stringField(result?.error)
+       if(error)failed++
+       if(!expanded&&details.length)continue
+       const ref=stringField(result?.worker_id??targets?.[i])
+       const outcome=error||deliveryLabel(result)||stringField(result?.delivery)
+       details.push(txt(id+'.worker.'+i,'orch.body',outcome?ref+' · '+outcome:ref,error?{tone:'error'}:{}))
+      }
+      if(failed)label(failed+' failed','error')
+     }else{
+      const delivery=/^w_[\w-]+$/.test(stringField(r.worker_id))?deliveryLabel(r):undefined
+      if(delivery)label(delivery.startsWith('Queued')?'Queued':delivery,delivery==='Steered'?'success':delivery==='Interrupted'?'warning':undefined)
+     }
     }else{
      icon('message')
      verb='Reply'
@@ -1296,6 +1313,7 @@ type WorkerScreen={
  fleet:FleetChrome;agents:AgentSheet
 }
 const workerScreenPrefix='orch.worker.screen.'
+const relayPrefix='orch.irc.relay.'
 const donePagePrefix='orch.done.screen.'
 type DoneEntry={ref:string;label:string;detail?:string;source?:DockNode;item?:string;createdAt?:number}
 type DonePage={id:string;entries:DoneEntry[];index:number;drawn:number;sequence:number;acked:number}
@@ -1778,6 +1796,8 @@ export class TspProxy{
  private pendingInjectedOps:any[][]=[]
  private rawOutput?:Buffer[]
  private mainSeen?:boolean
+ private mountedIrc=new Set<string>()
+ private liveIrc=new Map<string,{message:WorkerPeerMessage;timer:NodeJS.Timeout}>()
  private startedAt=Date.now()
  private fallbackWorkers=new Set<string>()
  private rewoundWorkers=new Set<string>()
@@ -2172,6 +2192,7 @@ export class TspProxy{
   this.flushReadPreviews()
   this.flushOverseer()
   this.flushRemoteApproval()
+  this.flushRelays()
   this.flushTray()
  }
  private nextOutS(childS?:number){
@@ -2214,7 +2235,7 @@ export class TspProxy{
  }
  private forwardChildFrame(verb:string,j:any,frames:Buffer[],sessionEnded:boolean,out:Buffer[]){
   try{
-   const restores=verb==='x'&&j.id===this.surfaceId&&j.keep!==false&&(!!this.viewingWorkerId||!!this.agents.picker||!!this.agents.shortcuts?.length||this.pendingTeardownOps.length>0)
+   const restores=verb==='x'&&j.id===this.surfaceId&&j.keep!==false&&(!!this.viewingWorkerId||!!this.agents.picker||!!this.agents.shortcuts?.length||this.pendingTeardownOps.length>0||this.mountedIrc.size>0)
    const mainFrame=verb==='f'&&j.sf===this.surfaceId&&Number.isSafeInteger(j.s)&&Array.isArray(j.ops)
    if(this.mainFull&&(mainFrame||restores)){
     this.blockedChild={verb,message:j,frames,sessionEnded}
@@ -2228,6 +2249,7 @@ export class TspProxy{
      if(surfaceChanged)this.clearWorkerPins()
      if(this.screen){this.screen=undefined;void this.refreshWorkerChat()}
      if(surfaceChanged){
+      if(this.mainSeen!==undefined)this.clearIrc()
       this.overseerMounted=undefined;this.overseerAnchor=null
       this.remoteApprovalMounted=undefined;this.remoteApprovalAnchor=null
       this.clearRemoteApproval(false)
@@ -2263,9 +2285,10 @@ export class TspProxy{
       this.outToChildS.clear();this.outstandingMain.clear()
       this.remoteApprovalMounted=undefined;this.remoteApprovalAnchor=null
       this.clearRemoteApproval(false)
-      if(this.mainChildIds.size||this.mountedWidgets.size)this.mainSeen=true
+      if(this.mainChildIds.size||this.mountedWidgets.size||this.mountedIrc.size)this.mainSeen=true
      }
     }else if(verb==='x'&&j.id===this.surfaceId){
+     if(!restores)this.clearIrc()
      this.overseerMounted=undefined;this.overseerAnchor=null
      this.remoteApprovalMounted=undefined;this.remoteApprovalAnchor=null
      this.clearRemoteApproval(false)
@@ -2290,6 +2313,7 @@ export class TspProxy{
      const hadWorkerPins=this.workerPinsOpen
      if(restores){
       const ops=this.pendingTeardownOps.splice(0).flat()
+      this.clearIrc(ops)
       if(this.agents.picker&&!draining)ops.push(['del',rosterId])
       this.agents={shortcuts:this.agents.shortcuts}
       if(this.viewingWorkerId)ops.push(...this.restoreCoordinator())
@@ -3464,6 +3488,7 @@ export class TspProxy{
    ops.push(operation)
    if(op==='add'){
     if(id==='main'){
+     if(this.mainSeen)this.clearIrc()
      this.wakePrompts.clear();changedWakes.clear()
      this.forgetMainTree('main',ops,changedWakes)
      this.mainChildIds.clear();this.hiddenMainIds.clear()
@@ -3483,7 +3508,7 @@ export class TspProxy{
     if(node)this.trackDockTree(node,parent,replay,value)
    }else if(op==='del'){
     markRead(previousParent)
-    if(id==='main'){this.wakePrompts.clear();changedWakes.clear()}
+    if(id==='main'){this.clearIrc();this.wakePrompts.clear();changedWakes.clear()}
     if(id==='main'||this.nodeParent.has(id))this.forgetMainTree(id,ops,changedWakes)
     this.mainChildIds.delete(id);this.hiddenMainIds.delete(id);hide.delete(id)
     if(id==='main'){this.mainSeen=false;this.mainChildIds.clear();this.hiddenMainIds.clear();hide.clear();this.overseerMounted=undefined;this.overseerAnchor=null;this.remoteApprovalMounted=undefined;this.remoteApprovalAnchor=null}
@@ -3883,8 +3908,52 @@ export class TspProxy{
   }
   this.syncWorkingProgress(ops,visible)
  }
+ relaySibling(message:WorkerPeerMessage){
+  const id=relayPrefix+safeKey(message.id)
+  if(this.liveIrc.has(id)||this.mountedIrc.has(id))return
+  const delay=10_000-Math.max(0,Date.now()-message.at)
+  if(delay<=0)return
+  if(this.liveIrc.size===4)this.forgetIrc(this.liveIrc.keys().next().value!)
+  const timer=setTimeout(()=>{
+   this.liveIrc.delete(id)
+   this.flushRelays()
+  },delay)
+  timer.unref?.()
+  this.liveIrc.set(id,{message,timer})
+  this.flushRelays()
+ }
+ private forgetIrc(id:string){
+  const entry=this.liveIrc.get(id)
+  if(!entry)return
+  clearTimeout(entry.timer)
+  this.liveIrc.delete(id)
+ }
+ private clearIrc(ops?:any[]){
+  if(ops)for(const id of this.mountedIrc)ops.push(['del',id])
+  this.mountedIrc.clear()
+  for(const {timer} of this.liveIrc.values())clearTimeout(timer)
+  this.liveIrc.clear()
+ }
+ private flushRelays(){
+  if((!this.liveIrc.size&&!this.mountedIrc.size)||!this.mainSeen||this.inApc||this.mainFull)return
+  const now=Date.now(),ops:any[]=[]
+  for(const [id,{message}] of this.liveIrc)if(now-message.at>=10_000)this.forgetIrc(id)
+  for(const id of this.mountedIrc)if(!this.liveIrc.has(id)){
+   ops.push(['del',id])
+   this.mountedIrc.delete(id)
+  }
+  for(const [id,{message}] of this.liveIrc){
+   if(this.mountedIrc.has(id))continue
+   const card=siblingCard(id,message,'relay')
+   if(this.activeWorkerId)card.p!.hidden=true
+   ops.push(['add',id,'main',null,card])
+   this.mountedIrc.add(id)
+  }
+  if(ops.length)this.injectOps(ops)
+ }
  private receiptVisibilityOps(hidden:boolean){
   const ops:any[]=[]
+  for(const id of this.mountedIrc)ops.push(['set',id,{hidden}])
   for(const {receipts} of this.wakePrompts.values())for(const receipt of receipts){
    receipt.p!.hidden=hidden
    ops.push(['set',receipt.id,{hidden}])
@@ -4519,7 +4588,7 @@ export class TspProxy{
    this.nodeParent.delete(id);this.mainNodes.delete(id);this.toolDisplayHeads.delete(id)
   }
  }
- close(){this.clearWorkerPins();this.clearRemoteApprovalTimer();this.remoteApprovalPending=undefined;this.composerImages.close()}
+ close(){this.clearIrc();this.clearWorkerPins();this.clearRemoteApprovalTimer();this.remoteApprovalPending=undefined;this.composerImages.close()}
  resetSession(transcript=true){
   this.cancelSessionInput()
   const remoteApprovalCardId=this.remoteApprovalMounted?.id
@@ -4560,6 +4629,7 @@ export class TspProxy{
   if(this.overseerMounted){ops.push(['del',OVERSEER_CARD_ID]);this.overseerMounted=undefined;this.overseerAnchor=null}
   this.overseer=undefined;this.overseerEdit=undefined;this.overseerNotice=undefined;this.overseerSendToken++;this.overseerActionToken++
   if(remoteApprovalCardId)ops.push(['del',remoteApprovalCardId])
+  this.clearIrc(ops)
   this.dismissPreview(ops)
   this.retireRoster(ops,queuedPicker)
   for(const node of this.agents.shortcuts??[])ops.push(['del',node.id])
@@ -6536,7 +6606,11 @@ export class TspProxy{
    this.agents.selected=undefined
    this.agents.picker=undefined
   }
-  if(ids.has('main')||ids.has(this.surfaceId))this.agents.shortcuts=undefined
+  if(ids.has('main')||ids.has(this.surfaceId)){
+   this.agents.shortcuts=undefined
+   this.clearIrc()
+   this.mainSeen=false
+  }
   const ops:any[]=[],changedWakes=new Set<string>()
   if(!ids.has('main'))for(const [root,prompt] of this.wakePrompts){
    if(ids.has(root)||!prompt.receipts.some(node=>ids.has(node.id)))continue
@@ -6622,7 +6696,28 @@ export class TspProxy{
     }
     return true
    }
-   if(j.ev==='gone')return this.handleGone(j)
+   if(typeof j.id==='string'&&j.id.startsWith(relayPrefix)){
+    if(j.ev==='gone'&&(j.sf===undefined||j.sf===this.surfaceId)){
+     this.mountedIrc.delete(j.id)
+     this.forgetIrc(j.id)
+    }
+    return true
+   }
+   if(j.ev==='gone'){
+    if(Array.isArray(j.ids)&&j.ids.some((id:unknown)=>typeof id==='string'&&id.startsWith(relayPrefix))){
+     j.ids=j.ids.filter((id:unknown)=>{
+      if(typeof id!=='string'||!id.startsWith(relayPrefix))return true
+      if(j.sf===undefined||j.sf===this.surfaceId){
+       this.mountedIrc.delete(id)
+       this.forgetIrc(id)
+      }
+      return false
+     })
+     if(!j.ids.length)return true
+     return this.handleGone(j)||prefix+JSON.stringify(j)+suffix
+    }
+    return this.handleGone(j)
+   }
    if(j.ev==='resize'){
     const cols=Number.isSafeInteger(j.cols)&&j.cols>0,rows=Number.isSafeInteger(j.rows)&&j.rows>0
     if(cols)this.cols=j.cols
@@ -7246,6 +7341,10 @@ export function createTrayBridge(o:{
    o.proxy().resetSession(resetTranscript)
   },
   event(m:any){
+   if(m.type==='peer_relay'){
+    if(!switching&&m.message)o.proxy().relaySibling(m.message)
+    return
+   }
    attach()
    wakes?.event(m)
    const proxy=o.proxy()

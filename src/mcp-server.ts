@@ -7,11 +7,12 @@ import {pinIdPattern,pinLooks,pinTones} from './annotations'
 export interface McpEnv{
  TERN_ORCH_BROKER?:string;TERN_ORCH_URL?:string;TERN_ORCH_DISPATCH_TOKEN?:string;TERN_ORCH_WORKER_ID?:string;TERN_ORCH_DISPATCH_ID?:string
  TERN_ORCH_CONNECTION?:string;TERN_ORCH_GENERATION?:string;TERN_PANE?:string;TERN_WINDOW_PANE?:string;TERN_WINDOW_KEY?:string
- mcpBroker?:{url:string;token:string;signal:AbortSignal;cwd?:string;activeDispatchId?:string}
+ mcpBroker?:{url:string;token:string;signal:AbortSignal;cwd?:string;activeDispatchId?:string;peerReplyTo?:string}
  [k:string]:any
 }
 export const mcpProtocolVersions:readonly string[]=['2025-11-25','2025-06-18','2025-03-26','2024-11-05']
-const workerTools=['report_done','ask_coordinator','report_progress','render_widget','annotate_chat']
+const siblingTools=['list_agents','read_worker','message_worker']
+const workerTools=['report_done','ask_coordinator','report_progress','render_widget','annotate_chat',...siblingTools]
 const remoteTools=['list_hosts','remote_exec','remote_job','remote_transfer']
 const coordTools=['list_agents','delegate_task','send_to_worker','reply_to_worker','read_worker','stop_worker','handoff_session','read_handoff','render_widget','message_session','annotate_chat',...remoteTools]
 export function roleFor(env:McpEnv=process.env){return env.TERN_ORCH_WORKER_ID?'worker':'coordinator'}
@@ -74,7 +75,12 @@ export const schemas:Record<string,any>={
  report_progress:obj({text:str('Brief progress update'),dispatch_id:str('Optional dispatch id')},['text']),
  list_agents:obj({refresh:bool('Probe ready ACP agents for their current models and efforts'),agent:str('Optional ACP agent ID to list or probe, including model variants'),offset:{type:'integer',minimum:0,description:'Continue with next_offset using the same agent filter.'}}),
  delegate_task:obj({task:str('Task to delegate to a live worker agent'),name:str('Short CamelCase worker name (<=32 characters). Auto-generated if omitted.'),agent:str('Tern ACP agent ID. If omitted, use the unique ready agent matching the model, or default to codex.'),model:str('Model ID or name advertised by list_agents'),effort:str('Reasoning effort advertised by list_agents'),cwd:str('Working directory; defaults to the coordinator cwd'),isolation:{type:'string',enum:['current','worktree'],description:'Run in current directory or isolated git worktree'},pane:str('Tern pane'),client_request_id:str('Idempotency key for safe retries')},['task']),
- send_to_worker:obj({worker_id:str('Worker id'),task:str('Follow-up task'),mode:{type:'string',enum:['queue','steer','steer_after_tool','interrupt'],default:'queue',description:'Queue coalesces follow-ups into the next turn. Steer delivers mid-turn when supported and queues otherwise. Steer_after_tool tries native steering, otherwise interrupts once current tools finish. Interrupt cancels the current turn immediately.'}},['worker_id','task']),
+ send_to_worker:obj({
+  worker_id:str('One worker ID. Omit when using worker_ids.',{minLength:1}),
+  worker_ids:{type:'array',items:{type:'string',minLength:1},minItems:1,description:'Worker IDs for the same follow-up. Omit when using worker_id.'},
+  task:str('Follow-up task'),
+  mode:{type:'string',enum:['queue','steer','steer_after_tool','interrupt'],default:'queue',description:'Queue coalesces follow-ups into the next turn. Steer delivers mid-turn when supported and queues otherwise. Steer_after_tool tries native steering, otherwise interrupts once current tools finish. Interrupt cancels the current turn immediately.'},
+ },['task']),
  reply_to_worker:obj({worker_id:str('Worker id'),question_id:str('Question id from the worker'),answer:str('Answer to deliver')},['question_id','answer']),
  read_worker:obj({worker_id:str('Worker id'),view:{type:'string',enum:['summary','transcript','tools'],default:'summary',description:'Worker summary with paged widget references, plain-text transcript, or tool history'},offset:{type:'integer',minimum:0,default:0,description:'Use next_offset for the next page. Counts widget references in summary view, UTF-16 code units in transcript view, and rows in tools view.'}},['worker_id']),
  stop_worker:obj({worker_id:str('Worker id'),close:bool('Close the worker process entirely rather than only cancelling the active turn')},['worker_id']),
@@ -92,16 +98,28 @@ export const schemas:Record<string,any>={
  remote_transfer:obj({source:transferSource,destination:transferDestination,strategy:{type:'string',enum:['file','existing','revision','snapshot'],default:'file',description:'Transfer strategy'},revision:str('Commit or revision for existing and revision strategies'),untracked:{type:'array',items:{type:'string'},description:'Selected untracked files to include in a snapshot'},overwrite:{type:'boolean',default:false,description:'Explicitly allow replacing an existing destination file. Remote upload overwrites are covered by scoped permission; download overwrites are always separately confirmed.'}},['source','destination']),
 }
 const workerDescriptions:Record<string,string>={
+ list_agents:'List sibling workers under your coordinator, with their IDs, names, agents and statuses.',
+ read_worker:'Read a sibling worker’s summary, transcript or tool history by exact worker ID. Use next_offset for the next page.',
+ message_worker:'Send an asynchronous question or reply to one sibling worker. Provide to, reply_to, or both for the same recipient. Delivery does not wait for an answer.',
  render_widget:'Render a native Tern widget inline in your worker card for the coordinator and user to inspect. Same eight kinds (chart, table, stats, doc, media, carousel, view) or self-contained HTML. Worker widgets always render inline in your worker view regardless of requested placement. Prefer standalone iframe lines for existing pages, Markdown images or fenced SVG for static visuals.',
  annotate_chat:'Add review pins to your worker card (target "self", default) or the coordinator chat (target "coordinator") using quote, badge and note or a pins array. Use action clear with an id to remove one pin or omit id to clear all.',
 }
-const workerSchemas:Record<string,any>={...schemas,render_widget:workerRenderWidget,annotate_chat:workerAnnotateChat}
+const siblingMessage=str('Concise question, answer or context for the sibling worker',{minLength:1})
+const workerSchemas:typeof schemas={
+ ...schemas,render_widget:workerRenderWidget,annotate_chat:workerAnnotateChat,
+ list_agents:obj(),
+ message_worker:obj({
+  to:str('Exact sibling worker ID or unique exact worker name',{minLength:1}),
+  message:siblingMessage,
+  reply_to:str('ID of the received message to answer',{minLength:1}),
+ },['message']),
+}
 const descriptions:Record<string,string>={
  annotate_chat:'Add review pins to this chat using quote, badge and note or a pins array. Use action clear with an id to remove one pin or omit id to clear all.',
  render_widget:'Render a native Tern widget (chart, table, stats, doc, media, carousel, view) or self-contained HTML for agent feedback, file-free interaction or a side panel. To reuse an existing widget without duplicating it, pass kind "reference" and its widget_id (title not required). Prefer standalone iframe lines for existing pages, Markdown images or fenced SVG for static visuals.',
  list_agents:'List external Tern ACP agents, their models and efforts, this conversation’s workers, and other live peer sessions. Filter by agent for its full catalog. Continue with next_offset. If catalog_status is refreshing, read again without refresh.',
  delegate_task:'Delegate asynchronously to an external Tern ACP agent and return immediately so the user can keep chatting. Completions wake this chat automatically. Prefer native subagents when available, unless the user asks for a specific external agent or provider, a model not offered natively, or Tern orchestration.',
- send_to_worker:'Continue or iterate on an existing worker in any state (running, done, or closed), reusing its session and context instead of spawning a new worker. Prefer this for follow-ups, review fixes, or debug iterations on the same files or topic.',
+ send_to_worker:'Continue existing workers in any state (running, done, or closed), reusing their sessions and context. Specify exactly one of worker_id or worker_ids. A batch sends the same task once per worker and returns results in first-seen order.',
  read_worker:'Read a compact worker summary with paged widget references, a page of plain-text transcript, or a page of tool history.',
  handoff_session:'Hand off this session to another Tern agent/model in a new tab (or split) with a budgeted transcript, full saved transcript file, live git state, and optional transfer of active workers.',
  read_handoff:'Read pages of a saved full handoff transcript by handoff_id.',
@@ -164,9 +182,29 @@ async function api(env:McpEnv,path:string,body:any={},method='POST',signal?:Abor
  if(progress&&r.body&&r.headers.get('content-type')?.toLowerCase().startsWith('application/x-ndjson'))return remoteResult(r.body,progress)
  return r.json()
 }
+function nonempty(value:unknown):value is string{return typeof value==='string'&&value.trim().length>0}
 export async function callTool(name:string,args:any,env:McpEnv=process.env,signal?:AbortSignal,progress?:Progress){
  const role=roleFor(env),allowed=role==='worker'?workerTools:coordTools;if(!allowed.includes(name))throw new Error(`tool ${name} is not available in ${role} role`)
  if(role==='worker'){
+  const replyTo=env.mcpBroker?.peerReplyTo
+  if(replyTo!==undefined&&(name!=='message_worker'||args.reply_to!==replyTo||args.to!==undefined))throw new Error('only a reply to the current peer message is available')
+  if(siblingTools.includes(name)){
+   if(!env.mcpBroker&&!(env.TERN_ORCH_URL&&env.TERN_ORCH_DISPATCH_TOKEN))throw new Error('worker capability required')
+   const fields=workerSchemas[name].properties
+   for(const key of Object.keys(args))if(!Object.hasOwn(fields,key))throw new Error(`unexpected ${name} argument: ${key}`)
+   const sender={worker_id:env.TERN_ORCH_WORKER_ID,dispatch_id:env.mcpBroker?.activeDispatchId}
+   if(name==='list_agents')return api(env,'/api/worker/siblings',sender)
+   if(name==='read_worker'){
+    const {worker_id:target_id,view='summary',offset=0}=args
+    if(!nonempty(target_id)||target_id===sender.worker_id)throw new Error('a sibling worker_id is required')
+    if(!fields.view.enum.includes(view)||!Number.isSafeInteger(offset)||offset<0)throw new Error('invalid read_worker view or offset')
+    return api(env,'/api/worker/read',{...sender,target_id,view,offset})
+   }
+   const {to,message,reply_to}=args
+   if(!nonempty(message))throw new Error('message is required')
+   if((to===undefined&&reply_to===undefined)||(to!==undefined&&!nonempty(to))||(reply_to!==undefined&&!nonempty(reply_to))||to===sender.worker_id)throw new Error('provide a sibling to or reply_to')
+   return api(env,'/api/worker/message',{...sender,to,message,reply_to})
+  }
   const worker_id=env.TERN_ORCH_WORKER_ID,dispatch_id=args.dispatch_id??env.mcpBroker?.activeDispatchId
   if(args.worker_id!==undefined&&args.worker_id!==worker_id)throw new Error('worker_id does not match the worker capability')
   if(name==='report_done')return api(env,'/api/worker/report',{worker_id,dispatch_id,report:args})
@@ -202,7 +240,16 @@ export async function callTool(name:string,args:any,env:McpEnv=process.env,signa
   const r=await api(env,'/api/delegate',{...args,mode:undefined,wait:undefined,timeout_ms:undefined,pane:args.pane??pane,window_key:env.TERN_WINDOW_KEY??'',cwd:args.cwd??env.mcpBroker?.cwd??process.cwd()})
   return {...r,next:'Worker spawned as a live agent card in your Tern tray. End your turn so the user can keep chatting. Completion will wake this chat automatically.'}
  }
- if(name==='send_to_worker')return api(env,`/api/workers/${args.worker_id}/followup`,args)
+ if(name==='send_to_worker'){
+  const {worker_id,worker_ids,task,mode}=args
+  if((worker_id===undefined)===(worker_ids===undefined))throw new Error('provide exactly one of worker_id or worker_ids')
+  if(worker_ids!==undefined){
+   if(!Array.isArray(worker_ids)||!worker_ids.length||!worker_ids.every(nonempty))throw new Error('worker_ids must be a nonempty array of nonempty strings')
+   return api(env,'/api/workers/followup',{worker_ids,task,mode})
+  }
+  if(!nonempty(worker_id))throw new Error('worker_id is required')
+  return api(env,`/api/workers/${encodeURIComponent(worker_id)}/followup`,args)
+ }
  if(name==='reply_to_worker')return api(env,`/api/workers/${args.worker_id??'x'}/reply`,args)
  if(name==='read_worker'){
   const query=new URLSearchParams({view:args.view??'summary',offset:String(args.offset??0)})
@@ -304,7 +351,13 @@ export async function handleMcpMessage(m:any,env:McpEnv=process.env,signal?:Abor
    const protocolVersion=mcpProtocolVersions.includes(requested)?requested:mcpProtocolVersions[0]
    res={protocolVersion,capabilities:{tools:{}},serverInfo:{name:'tern-orchestration',version:'0.1.0'},...(instructions?{instructions}:{})}
   }
-  else if(m.method==='tools/list')res={tools:toolsFor(roleFor(env))}
+  else if(m.method==='tools/list'){
+   const replyTo=env.mcpBroker?.peerReplyTo
+   res={tools:replyTo===undefined?toolsFor(roleFor(env)):[{
+    name:'message_worker',description:'Reply to the current sibling question.',
+    inputSchema:obj({message:siblingMessage,reply_to:str('Current message ID',{enum:[replyTo]})},['message','reply_to']),
+   }]}
+  }
   else if(m.method==='tools/call'){
    const {name,arguments:args}=m.params??{}
    try{

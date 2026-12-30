@@ -444,10 +444,10 @@ test('native remote wait accepts JSON fallback, surfaces stream errors and abort
  expect(requests).toEqual([args,args,args])
 })
 
-async function workerTools(){
+async function workerTools(sessionId?:string){
  const {broker,dir}=await setup()
  env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'native-pane',TERN_WINDOW_KEY:'native-window'})
- const mock=mockPi(dir)
+ const mock=mockPi(dir,sessionId?{getSessionFile:()=>undefined,getSessionId:()=>sessionId}:undefined)
  mock.start()
  await eventually(()=>mock.widgets.length>0)
  const {worker_id,dispatch_id}=(await mock.call('delegate_task',{task:'Review changes',name:'Review'})).details
@@ -480,6 +480,30 @@ test('send_to_worker distinguishes the requested mode from the actual delivery',
  expect(compactLine(send.renderCall())).toBe('Send to Worker')
  expect(compactLine(send.renderResult({details:{worker:{name:'Tests'},delivery:'started'}}))).toBe('Tests · started')
  expect(compactLine(send.renderResult({details:{error:'follow-up cancelled'}}))).toBe('Worker · follow-up cancelled')
+})
+
+test('send_to_worker rejects ambiguous or invalid recipients and renders one batch with individual outcomes',async()=>{
+ const {broker,mock,worker_id}=await workerTools('native-batch')
+ const owner=broker.coordinators.current('native-pane')!
+ expect(owner).toMatchObject({sessionId:'native-batch',readOnly:false})
+ expect(broker.store.worker(worker_id)?.coordinatorId).toBe(owner.id)
+ const send=mock.tools.get('send_to_worker'),task='Check the diff'
+ expect(send.parameters.properties.worker_ids.minItems).toBe(1)
+ expect(send.parameters.properties.worker_ids).not.toHaveProperty('uniqueItems')
+ for(const selectors of [{},{worker_id,worker_ids:[worker_id]},{worker_ids:[]},{worker_ids:[worker_id,' ']},{worker_ids:worker_id}]){
+  await expect(mock.call('send_to_worker',{...selectors,task})).rejects.toThrow(/worker_id/)
+ }
+ const repeated={worker_ids:[worker_id,worker_id],task,mode:'queue'}
+ expect(compactLine(send.renderCall(repeated))).toBe('Send to 1 worker · queue · Check the diff')
+ const batch=await mock.call('send_to_worker',repeated)
+ expect(batch.details.results).toMatchObject([{worker_id,delivery:'queued'}])
+ expect(broker.store.queuedWorkerMessages(worker_id).map(message=>message.task)).toEqual([task])
+ const worker_ids=[worker_id,'w_other',worker_id]
+ expect(compactLine(send.renderCall({worker_ids,task,mode:'steer'}))).toBe('Send to 2 workers · steer · Check the diff')
+ const details={results:[{worker_id,delivery:'queued',steer_fallback:true},{worker_id:'w_other',error:'Session closed'}]}
+ for(const result of [{details},{content:[{text:JSON.stringify(details)}]}]){
+  expect(send.renderResult(result).render(100)).toEqual(['Review · queued · steer fallback','w_other · error: Session closed'])
+ }
 })
 
 for(const [tool,call,result] of [
@@ -1173,6 +1197,12 @@ test('wrapped omp publishes filtered details for live registrations and survives
  expect(await detail('call-reply','reply_to_worker')).toEqual({args:{worker_id,question_id:question.id,answer:'Use A'},result:{ok:true}})
  const queued=await run('send_to_worker','call-send',{worker_id,task:'Follow up',mode:'queue'})
  expect(await detail('call-send','send_to_worker')).toMatchObject({args:{worker_id,task:'Follow up',mode:'queue'},result:{worker_id,message_id:queued.details.message_id,delivery:'queued'}})
+ const second=await run('delegate_task','call-second',{name:'Checks',task:'Check changes'})
+ const worker_ids=[second.details.worker_id,worker_id],args={worker_ids,task:'Check both',mode:'queue'}
+ const batch=await run('send_to_worker','call-batch',args)
+ expect(batch.details.results).toMatchObject(worker_ids.map(worker_id=>({worker_id,delivery:'queued'})))
+ expect(JSON.parse(batch.content[0].text)).toEqual(batch.details)
+ expect(await detail('call-batch','send_to_worker')).toMatchObject({args,result:{results:worker_ids.map(worker_id=>({worker_id,delivery:'queued'}))}})
  await run('read_worker','call-read',{worker_id,view:'summary'})
  const read=await detail('call-read','read_worker')
  expect(read.args).toEqual({worker_id,view:'summary'})
@@ -1212,6 +1242,7 @@ test('wrapped omp filters every coordinator detail shape without leaking secrets
   ['list_agents',{agent:'codex'},{available_agents:[{id:'codex',name:'Codex',ready:true,models:[{id:'m'}]},{id:'off',ready:false}],sessions:[{id:'c',name:'Project',provider:'codex',cwd:'C:/secret'}],workers:[{id:'w',name:'W',status:'done',secret:'leak'}],secret:'leak'}],
   ['delegate_task',{task:'Review',client_request_id:'key'},{worker_id:'w',dispatch_id:'d',worker:{name:'W',status:'done',secret:'leak'},next:'x',secret:'leak'}],
   ['send_to_worker',{worker_id:'w',task:'Follow up',mode:'queue'},{worker_id:'w',message_id:'m',delivery:'queued',reused_session:true,next:'x',secret:'leak'}],
+  ['send_to_worker',{worker_ids:['w','x'],task:'Follow up'},{results:[{worker_id:'w',delivery:'queued',secret:'leak'},{worker_id:'x',error:'Session closed',secret:'leak'}]}],
   ['reply_to_worker',{worker_id:'w',question_id:'q',answer:'A'},{ok:true,answer:'A',secret:'leak'}],
   ['read_worker',{worker_id:'w',view:'summary'},{worker_id:'w',view:'summary',status:'done',summary:'ok',widgets:[{id:'a_123456789abcdef0',title:'Notes',summary:'Key points',spec:{secret:'leak'}},null,'invalid'],annotations:2,widgets_total:5,next_offset:1,total_chars:40,has_more:true,text:'raw',tools:[{}],output_excerpt:'raw',report_path:'C:/secret',secret:'leak'}],
   ['stop_worker',{worker_id:'w'},{ok:true,status:'stopped',message:'Stopped',secret:'leak'}],
@@ -1237,6 +1268,7 @@ test('wrapped omp filters every coordinator detail shape without leaking secrets
  const byName=Object.fromEntries(posts.map(post=>[post.name,post]))
  expect(byName.list_agents.result).toEqual({available_agents:[{id:'codex',name:'Codex',ready:true}],sessions:[{id:'c',name:'Project',provider:'codex'}],workers:[{id:'w',name:'W',status:'done'}]})
  expect(byName.delegate_task.result).toEqual({worker_id:'w',dispatch_id:'d',worker:{name:'W',status:'done'}})
+ expect(byName.send_to_worker.result).toEqual({results:[{worker_id:'w',delivery:'queued'},{worker_id:'x',error:'Session closed'}]})
  expect(byName.message_session).toMatchObject({args:{message:'Need details'},result:{to:{name:'Project',provider:'codex'}}})
  expect(byName.render_widget.args).toEqual({kind:'html',title:'T'})
  expect(byName.render_widget.result).toEqual({ok:true,widget_id:'a_1',kind:'html',title:'T'})

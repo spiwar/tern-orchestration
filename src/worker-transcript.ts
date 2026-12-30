@@ -1,4 +1,5 @@
-import type {DispatchRecord,ToolDetails,ToolEvent,TranscriptEntry} from './types'
+import type {DispatchRecord,ToolDetails,ToolEvent,TranscriptEntry,WorkerPeerMessage} from './types'
+import {peerCard} from './sibling-card'
 import {workerToolProps} from './tool-display'
 import {shellIntent} from './shell-intent'
 import {workerDiff} from './worker-diff'
@@ -7,7 +8,7 @@ import type {WorkerReadPreviews} from './worker-read-previews'
 import {workerReview} from './worker-review'
 
 type Node={id:string;k:string;p?:Record<string,any>;c?:Node[]}
-type Item={time:number;key:string;tool?:ToolEvent;entry?:TranscriptEntry}
+type Item={time:number;key:string;tool?:ToolEvent;entry?:TranscriptEntry;peer?:WorkerPeerMessage}
 const fold={collapsible:true,collapsed:true}
 function permissionSystemEntry(value:string){
  const newline=value.indexOf('\n')
@@ -372,15 +373,27 @@ export function orderedEvents(tools:ToolEvent[],entries:TranscriptEntry[]){
 }
 
 export function workerTimeline(root:string,d:DispatchRecord,tools:ToolEvent[],entries:TranscriptEntry[],surface:'acp'|'omp'='acp',json=true,cwd?:string,previews?:WorkerReadPreviews):Node[]{
- const items:Item[]=orderedEvents(tools,entries).map((e,i)=>'t0'in e
-  ?{time:e.t0,tool:e,key:root+'.tool.'+(e.id??i)}
-  :{time:e.createdAt,entry:e,key:root+'.entry.'+(e.id??i)})
+ let sent:Set<string>|undefined
+ const items:Item[]=orderedEvents(tools,entries).map((e,i)=>{
+  if('t0'in e)return {time:e.t0,tool:e,key:root+'.tool.'+(e.id??i)}
+  const item:Item={time:e.createdAt,entry:e,key:root+'.entry.'+(e.id??i)}
+  if(e.kind==='peer'){
+   const m=parsed(e.text)
+   if(m&&typeof m.id==='string'&&typeof m.body==='string'&&Number.isFinite(m.at)
+    &&typeof m.from==='string'&&typeof m.to==='string'&&typeof m.fromName==='string'&&typeof m.toName==='string'
+    &&(m.from===d.workerId||m.to===d.workerId)){
+    item.peer=m
+    if(m.from===d.workerId)(sent??=new Set()).add(m.id)
+   }
+  }
+  return item
+ })
  const nodes:Node[]=[]
  const compactions=new Map<string,Node>()
  const successfulRead=(t?:ToolEvent)=>t?.state==='ok'&&read(t)
  let adjacent:Node|undefined
  for(let i=0;i<items.length;i++){
-  const {key,entry,tool}=items[i]
+  const {key,entry,tool,peer}=items[i]
   if(entry?.kind==='system'&&(entry.compaction||/^Context compaction[:.]/.test(entry.text))){
    const {id,chunk,status}=entry.compaction??{}
    let node=id?compactions.get(id):adjacent
@@ -400,12 +413,25 @@ export function workerTimeline(root:string,d:DispatchRecord,tools:ToolEvent[],en
    continue
   }
   adjacent=undefined
-  if(tool){
+  if(entry?.kind==='peer'){
+   if(peer)nodes.push(peerCard(key,peer,peer.from===d.workerId?'outgoing':'incoming'))
+  }else if(tool){
+   let event=tool
+   if(sent&&tool.state==='ok'&&/message_worker|call_mcp_tool/.test(tool.label)){
+    const data=payload(tool)
+    const raw:any=tool.rawOutput
+    const candidate=data?.message_id?data:parsed(data?.text??raw?.content?.[0]?.text)
+    const receipt=candidate?.message_id?candidate:parsed(tool.output)
+    if(sent.has(receipt?.message_id)&&workerToolProps(tool).role==='omp.tool.irc'){
+     if(receipt.delivery==='queued'||receipt.delivery==='steered'||receipt.delivery==='woken')continue
+     if(receipt.delivery==='unavailable'&&!tool.output&&typeof receipt.reason==='string')event={...tool,output:receipt.reason}
+    }
+   }
    if(successfulRead(tool)&&successfulRead(items[i+1]?.tool)){
     const start=i
     while(successfulRead(items[i+1]?.tool))i++
     nodes.push(readGroup(items.slice(start,i+1),json,previews,cwd))
-   }else nodes.push(toolNode(key,tool,surface,json,previews,cwd))
+   }else nodes.push(toolNode(key,event,surface,json,previews,cwd))
   }else if(entry?.kind==='message'||entry?.kind==='thought'){
    const end=items[i+1]?.time??d.finishedAt
    nodes.push(assistant(key,entry,end,d.status==='running'&&!d.reported&&end==null,cwd))

@@ -124,6 +124,12 @@ function genericOverseerEvidence(event:Evidence){
  if(text===tool)return true
  return text===(toolEvidence({title:event.tool},'permission')?.tool??tool).trim().toLowerCase()
 }
+const peerTool=/^(?:(?:mcp__tern[-_]orchestration__|tern-orchestration[:/]+\s*|MCP Tool )?message_worker|Calling message_worker from tern-orchestration)$/i
+function peerToolInput(u:any,title:string|undefined){
+ const input=u.rawInput
+ const name=u._meta?.mcp?.name??u._meta?.mcp?.toolName??u.toolName??input?.ToolName??input?.toolName??input?.tool_name??input?.tool??u.tool??u.name
+ if(title&&peerTool.test(title)||typeof name==='string'&&peerTool.test(name))return input?.arguments??input?.Arguments??input?.args??input??{}
+}
 function toolOutput(u:any){
  const chunk=u._meta?.terminal_output?.data??u._meta?.terminal_output_delta?.data
  const delta=u.outputDelta??u.output_delta??u.rawOutput?.delta??u.contentDelta??u.delta??(typeof chunk==='string'?chunk:undefined)
@@ -153,6 +159,8 @@ export class AcpWorkerRuntime{
  private promptResult?:{stopReason?:string;usage?:unknown}
  private cancelled=false
  private steers=new Set<Promise<SteerResult>>()
+ private peer?:{output:string;messageId?:string;cancel:()=>void}
+ private peerOnly=false
  private replaying=false
  private resumed=false
  private modelApplied=false
@@ -187,13 +195,17 @@ export class AcpWorkerRuntime{
  private get strictOptions(){return this.profile.strictOptions}
  private get prompting(){return this.promptsInFlight>0}
  get promptEnded(){return !this.prompting&&!this.opening}
+ get peerDisconnected(){return this.client?.closed===true}
+ get supportsPeerRestore(){return this.init?.agentCapabilities?.loadSession===true}
  get supportsSteer(){
   const {steering}=this.profile
   return steering==='session-prompt'||steering==='acp-steering'&&this.init?._meta?.steering?.supported===true
  }
+ private get backgroundSources(){
+  return this.activeChildren.size+this.asyncTasks.size+this.backgroundInventory.size+this.codexChildren.size+this.agyBackground.size
+ }
  get hasBackgroundWork(){
-  return !!this.client&&!this.client.closed&&(this.activeChildren.size>0||this.asyncTasks.size>0||this.backgroundInventory.size>0
-   ||this.codexChildren.size>0||this.agyBackground.size>0||this.jobTracker.hasDetached)
+  return !!this.client&&!this.client.closed&&(this.backgroundSources>0||this.jobTracker.hasDetached)
  }
  activeTools(){return Array.from(this.runningTools,([id,label])=>({id,label}))}
  waitForToolBoundary(toolIds:Iterable<string>,signal?:AbortSignal):Promise<'settled'|'aborted'>{
@@ -239,6 +251,7 @@ export class AcpWorkerRuntime{
   }
  }
  async start(dispatch:DispatchRecord,prompt:string){
+  if(this.peer||this.peerOnly)throw new Error('Worker is answering a sibling')
   this.clearTools()
   this.currentDispatch=dispatch.id
   this.recentTools.clear()
@@ -301,6 +314,46 @@ export class AcpWorkerRuntime{
    if(--this.promptsInFlight===0)this.planApproval?.abort()
   }
  }
+ async peerSteer(text:string):Promise<boolean>{
+  return this.profile.steering==='acp-steering'&&await this.steer(text)!==false
+ }
+ async restorePeerTurn(text:string,signal:AbortSignal):Promise<string>{
+  signal.throwIfAborted()
+  if(this.client||this.executing||this.peerOnly||!nonBlank(this.worker.acpSessionId))throw new Error('Sibling needs an isolated runtime and a saved session')
+  this.peerOnly=true
+  let stopping:Promise<unknown>|undefined
+  const abort=()=>{stopping=this.client?.stop()}
+  signal.addEventListener('abort',abort,{once:true})
+  try{await this.open()}finally{
+   signal.removeEventListener('abort',abort)
+   if(stopping)await stopping
+   signal.throwIfAborted()
+  }
+  return this.peerTurn(text,signal)
+ }
+ async peerTurn(text:string,signal:AbortSignal):Promise<string>{
+  signal.throwIfAborted()
+  const {client,sessionId}=this
+  if(!client||client.closed||!sessionId||this.opening||this.peer||this.executing||this.cancelled||this.hasBackgroundWork||this.pendingRequests.size)
+   throw new Error('Sibling needs a warm idle session')
+  let timer:NodeJS.Timeout|undefined
+  const cancel=()=>{
+   if(timer!==undefined)return
+   client.send({jsonrpc:'2.0',method:'session/cancel',params:{sessionId}})
+   timer=setTimeout(()=>void client.stop(),1000)
+  }
+  const peer=this.peer={output:'',cancel}
+  signal.addEventListener('abort',cancel,{once:true})
+  try{
+   const result=await client.request('session/prompt',{sessionId,prompt:[{type:'text',text}]})
+   return timer===undefined&&result?.stopReason==='end_turn'?peer.output.trim():''
+  }finally{
+   clearTimeout(timer)
+   signal.removeEventListener('abort',cancel)
+   this.peer=undefined
+   signal.throwIfAborted()
+  }
+ }
  async steer(text:string):Promise<SteerResult>{
   if(!this.supportsSteer||!this.prompting||this.cancelled)return false
   const pending=this.profile.steering==='session-prompt'?this.prompt(text).then(()=>true,()=>false)
@@ -319,11 +372,11 @@ export class AcpWorkerRuntime{
   this.planApproval=undefined
   this.init=undefined
   this.sessionId=undefined
+  const hadJobs=!this.peerOnly&&(this.backgroundSources>0||this.jobs.length>0)
   this.children.clear();this.activeChildren.clear();this.asyncTasks.clear();this.backgroundInventory.clear()
-  const hadJobs=this.jobs.length>0
   this.jobTracker.clear()
-  if(hadJobs)this.hooks.jobsChanged?.(this.worker.id)
   this.codexChildren.clear();this.agyCommands.clear();this.agyBackground.clear()
+  if(hadJobs)this.hooks.jobsChanged?.(this.worker.id)
  }
  private async open(){
   this.opening=true
@@ -344,7 +397,7 @@ export class AcpWorkerRuntime{
    TERN_ORCH_TSP_WRAPPED:'1',
   }
   profile.prepareEnv?.(env,{effort:this.worker.effort,baseEnv:process.env})
-  const enforcing=this.hooks.overseerEnforcing?.(this.worker.id)===true
+  const enforcing=!this.peerOnly&&this.hooks.overseerEnforcing?.(this.worker.id)===true
   const launchKey=`${this.opts.brokerUrl??''}\n${this.opts.dispatchToken??''}`
   const hook=enforcing
    ?launchHooks(agent,{kind:'worker',enabled:true,bunExe:this.opts.bunExe,brokerUrl:this.opts.brokerUrl,
@@ -362,6 +415,8 @@ export class AcpWorkerRuntime{
   const client=this.client=new AcpClient(cmd,this.worker.cwd,{
    ...env,
    TERN_ORCH_BROKER:undefined,
+   TERN_ORCH_URL:undefined,
+   TERN_ORCH_DISPATCH_TOKEN:undefined,
    TERN_ORCH_MCP_URL:undefined,
    TERN_ORCH_MCP_TOKEN:undefined,
    TERN_ORCH_CONNECTION:undefined,
@@ -375,17 +430,9 @@ export class AcpWorkerRuntime{
    ...acpInitialize.clientCapabilities,_meta:{terminal_output:true,jetbrains:{air:{version:1,capabilities:['asyncTasks']}}},
   }}:acpInitialize
   this.init=await client.request('initialize',initialize)
-  this.hooks.sessionReady?.(this.worker.id,{supportsImages:this.init?.agentCapabilities?.promptCapabilities?.image===true})
-  const {dispatchToken,brokerUrl,mcpHttp}=this.opts
-  const brokerEnv=dispatchToken?[{name:'TERN_ORCH_URL',value:brokerUrl??''},{name:'TERN_ORCH_DISPATCH_TOKEN',value:dispatchToken}]:[{name:'TERN_ORCH_BROKER',value:this.opts.brokerJsonPath}]
-  const mcp=mcpHttp===true&&profile.id!=='devin'&&this.init?.agentCapabilities?.mcpCapabilities?.http===true&&dispatchToken&&brokerUrl
-   ?{type:'http',name:'tern-orchestration',url:brokerUrl+'/mcp',headers:[
-    {name:'Authorization',value:'Bearer '+dispatchToken},
-    {name:'x-tern-worker-id',value:this.worker.id},
-    ...(this.currentDispatch?[{name:'x-tern-dispatch-id',value:this.currentDispatch}]:[]),
-   ]}
-   :{name:'tern-orchestration',command:this.opts.bunExe,args:['run',this.opts.cliPath,'mcp'],env:[...brokerEnv,{name:'TERN_ORCH_WORKER_ID',value:this.worker.id},{name:'TERN_ORCH_DISPATCH_ID',value:this.currentDispatch||''}]}
-  const params={cwd:this.worker.cwd,mcpServers:[mcp]}
+  if(this.peerOnly&&!this.supportsPeerRestore)throw new Error(`ACP agent ${agent} does not support session/load`)
+  if(!this.peerOnly)this.hooks.sessionReady?.(this.worker.id,{supportsImages:this.init?.agentCapabilities?.promptCapabilities?.image===true})
+  const params={cwd:this.worker.cwd,mcpServers:this.peerOnly?[]:[this.mcpServer()]}
   let res:any
   const canLoad=this.init?.agentCapabilities?.loadSession??this.opts.catalog?.capabilities.loadSession
   if(this.worker.acpSessionId&&canLoad){
@@ -393,14 +440,17 @@ export class AcpWorkerRuntime{
    try{
     const loadParams={...params,sessionId:this.worker.acpSessionId}
     res=await client.request('session/load',hook?.applySessionParams?.('session/load',loadParams)??loadParams)
-    this.sessionId=this.worker.acpSessionId
+    const restored=res?.sessionId!==undefined?res.sessionId:res?.id
+    if(this.peerOnly&&restored!==undefined&&restored!==loadParams.sessionId)throw new Error('ACP restored a different sibling session')
+    this.sessionId=loadParams.sessionId
     this.resumed=true
    }catch(e){
-    if(this.isAuthFailure(e))throw e
+    if(this.peerOnly||this.isAuthFailure(e))throw e
     this.config={};this.children.clear()
    }finally{this.replaying=false}
   }
   if(!this.resumed){
+   if(this.peerOnly)throw new Error('Sibling session was not restored')
    const updates=this.newSessionUpdates=[]
    try{
     res=await client.request('session/new',hook?.applySessionParams?.('session/new',params)??params)
@@ -413,12 +463,24 @@ export class AcpWorkerRuntime{
   this.config=mergeSessionConfig(mergeSessionConfig(strict?{}:this.init??{},res),this.config)
   this.publishConfig()
   if(!strict)await this.applyRequestedOptions(true)
-  if(strict||!this.resumed)await this.applyMode(agent)
+  if(strict||!this.resumed||this.peerOnly)await this.applyMode(agent)
   await this.applyRequestedOptions(strict)
-  this.hooks.sessionReady?.(this.worker.id,{acpSessionId:this.sessionId})
+  if(!this.peerOnly)this.hooks.sessionReady?.(this.worker.id,{acpSessionId:this.sessionId})
   this.opening=false
  }
+ private mcpServer(){
+  const {dispatchToken,brokerUrl,mcpHttp}=this.opts
+  const brokerEnv=dispatchToken?[{name:'TERN_ORCH_URL',value:brokerUrl??''},{name:'TERN_ORCH_DISPATCH_TOKEN',value:dispatchToken}]:[{name:'TERN_ORCH_BROKER',value:this.opts.brokerJsonPath}]
+  return mcpHttp===true&&this.profile.id!=='devin'&&this.init?.agentCapabilities?.mcpCapabilities?.http===true&&dispatchToken&&brokerUrl
+   ?{type:'http',name:'tern-orchestration',url:brokerUrl+'/mcp',headers:[
+    {name:'Authorization',value:'Bearer '+dispatchToken},
+    {name:'x-tern-worker-id',value:this.worker.id},
+    ...(this.currentDispatch?[{name:'x-tern-dispatch-id',value:this.currentDispatch}]:[]),
+   ]}
+   :{name:'tern-orchestration',command:this.opts.bunExe,args:['run',this.opts.cliPath,'mcp'],env:[...brokerEnv,{name:'TERN_ORCH_WORKER_ID',value:this.worker.id},{name:'TERN_ORCH_DISPATCH_ID',value:this.currentDispatch||''}]}
+ }
  private publishConfig(){
+  if(this.peerOnly)return
   const catalog=parseAgentCatalog(this.worker.agent,this.init,this.config)
   const cached=this.resumed?this.opts.catalog:undefined
   this.hooks.catalog?.({
@@ -440,7 +502,7 @@ export class AcpWorkerRuntime{
   if(requested&&!this.modelApplied){
    const {models}=parseAgentCatalog(this.worker.agent,this.init,this.config)
    const match=matchCatalogModel(requested,models)
-   if(models.length&&!match)throw new Error(unavailableModel(requested,this.worker.agent,models,this.hooks.findModelSuggestion?.(requested,this.worker.agent)))
+   if(models.length&&!match)throw new Error(unavailableModel(requested,this.worker.agent,models,this.peerOnly?undefined:this.hooks.findModelSuggestion?.(requested,this.worker.agent)))
    const modelId=match?.id??requested
    const current=currentModel(this.config)??(!strict&&this.resumed?this.worker.executedModel:undefined)
    const alreadySelected=current?.toLowerCase()===modelId.toLowerCase()
@@ -474,7 +536,7 @@ export class AcpWorkerRuntime{
      this.effortApplied=undefined
      this.modelApplied=strict||!!match
      this.publishConfig()
-     if(selected||match)this.hooks.sessionReady?.(this.worker.id,{executedModel:selected??modelId})
+     if(!this.peerOnly&&(selected||match))this.hooks.sessionReady?.(this.worker.id,{executedModel:selected??modelId})
     }else if(alreadySelected)this.modelApplied=!!match
    }
   }
@@ -494,7 +556,7 @@ export class AcpWorkerRuntime{
      const actual=configValue(configOptions(strict?this.config:response??{},'effort').find(item=>item.id===option.id))
      if(strict&&actual!==selected)throw new Error(`Agent reported "${actual??'unknown'}".`)
      this.publishConfig()
-     if(actual||choices.length)this.hooks.sessionReady?.(this.worker.id,{executedEffort:actual??selected})
+     if(!this.peerOnly&&(actual||choices.length))this.hooks.sessionReady?.(this.worker.id,{executedEffort:actual??selected})
     }catch(e){
      this.effortApplied=undefined
      if(this.isAuthFailure(e))throw e
@@ -534,7 +596,7 @@ export class AcpWorkerRuntime{
      return
     }
     const reported=reportedMode(response)
-    this.hooks.sessionReady?.(this.worker.id,{currentMode:reported??candidate})
+    if(!this.peerOnly)this.hooks.sessionReady?.(this.worker.id,{currentMode:reported??candidate})
     if(reported&&reported!==candidate&&failClosed){
      failure=new Error(`Agent "${agent}" reported "${reported}" instead of permission mode "${candidate}".`)
      continue
@@ -584,7 +646,7 @@ export class AcpWorkerRuntime{
    return
   }
   if(this.replaying)return
-  if(this.jobTracker.observe(session,u,typ))this.hooks.jobsChanged?.(this.worker.id)
+  const changed=this.jobTracker.observe(session,u,typ)
   if(typ==='state_update'){
    if(this.children.has(session))this.childState(session,u.state)
    if(Array.isArray(u.background)&&u.background.length){
@@ -618,6 +680,7 @@ export class AcpWorkerRuntime{
     else if(status==='interrupted'||status==='errored'||status==='shutdown'||status==='notFound'||workEnded(status))this.codexChildren.delete(id)
    }
   }
+  return changed
  }
  private agyCaller(id:unknown){
   if(this.profile.backgroundDialect==='agy'&&workId(id))return /^([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}):/i.exec(id)?.[1]
@@ -734,14 +797,19 @@ export class AcpWorkerRuntime{
   const typ=u.sessionUpdate??u.type??u.update??u.kind
   const root=this.replaying?this.worker.acpSessionId:this.sessionId
   const session=workId(m.params?.sessionId)?m.params.sessionId:root
+  const peer=this.peer
   if(session&&!root){
    this.newSessionUpdates?.push(m)
    return
   }
   const parent=session===root
-  if(typ==='tool_call'||typ==='tool_call_update')this.overseerNotification({...u,sessionUpdate:typ},session,root)
-  if(root&&session&&(parent||this.children.has(session)))this.backgroundUpdate(root,session,typ,u)
-  const tool=!this.replaying&&(typ==='tool_call'||typ==='tool_call_update')?toolOutput(u):undefined
+  const sources=this.backgroundSources
+  const changed=!(peer&&this.peerOnly)&&root&&session&&(parent||this.children.has(session))&&this.backgroundUpdate(root,session,typ,u)
+  const configUpdate=typ==='config_option_update'||typ==='current_mode_update'
+  if(!peer&&this.peerOnly&&(!this.opening||!configUpdate))return
+  const assignmentTool=!peer&&(typ==='tool_call'||typ==='tool_call_update')
+  if(assignmentTool)this.overseerNotification({...u,sessionUpdate:typ},session,root)
+  const tool=!this.replaying&&assignmentTool?toolOutput(u):undefined
   if(tool&&workId(u.toolCallId)){
    if(workEnded(u.status))for(const pending of [...this.pendingRequests.values()]){
     if(pending.sessionId===session&&pending.toolCallId===u.toolCallId)pending.controller.abort()
@@ -756,8 +824,22 @@ export class AcpWorkerRuntime{
    }
    const status=cancelled(u.status)?'cancelled':u.status==='done'?'completed':u.status
    this.recentTools.observe(session??'',{...u,sessionUpdate:typ,title:tool.title,status})
-   if(this.agyCaller(u.toolCallId))return
   }
+  if(!this.peerOnly&&(changed||sources!==this.backgroundSources))this.hooks.jobsChanged?.(this.worker.id)
+  if(peer){
+   if(!parent||u._meta?.claudeCode?.parentToolUseId||u._meta?.parentToolCallId||this.agyCaller(u.toolCallId))return
+   if(typ==='tool_call'||typ==='tool_call_update'||typ==='agent_thought_chunk')peer.output=''
+   if(typ==='agent_message_chunk'){
+    const text=typeof u.content==='string'?u.content:u.content?.text??u.text
+    if(workId(u.messageId)&&u.messageId!==peer.messageId){
+     peer.messageId=u.messageId
+     peer.output=''
+    }
+    if(typeof text==='string'&&u.phase!=='commentary'&&u._meta?.codex?.phase!=='commentary')peer.output+=text
+   }
+   if(this.peerOnly||!configUpdate)return
+  }
+  if(tool&&workId(u.toolCallId)&&this.agyCaller(u.toolCallId))return
   if(!parent||(this.profile.backgroundDialect==='claude'&&u._meta?.claudeCode?.parentToolUseId))return
   if(typ==='config_option_update'){
    this.config=mergeSessionConfig(this.config,u)
@@ -774,7 +856,7 @@ export class AcpWorkerRuntime{
    }
    return
   }
-  const sessionPatch=this.hooks.sessionReady?.bind(this.hooks,this.worker.id)
+  const sessionPatch=this.peerOnly?undefined:this.hooks.sessionReady?.bind(this.hooks,this.worker.id)
   if(typ==='current_mode_update'){
    const modeId=u.currentModeId??u.modeId
    if(typeof modeId==='string'){
@@ -800,7 +882,8 @@ export class AcpWorkerRuntime{
   }else if(tool){
    const {title,incremental,exitOnly,exitCode}=tool
    if(title)this.lastToolTitle=title
-   const label=[u.rawInput?.toolSummary,u.toolSummary].find(nonBlank)?.trim()??title
+   const peerInput=peerToolInput(u,title)
+   const label=peerInput?'message_worker':[u.rawInput?.toolSummary,u.toolSummary].find(nonBlank)?.trim()??title
    const path=u.rawInput?.file_path??u.rawInput?.path??u.path
    const cwd=u.rawInput?.cwd??u.rawInput?.Cwd??u.rawInput?.WorkingDirectory??u.rawInput?.working_dir??u._meta?.terminal_info?.cwd
    const diffs=toolDiffs(u.content)
@@ -813,7 +896,7 @@ export class AcpWorkerRuntime{
     else if(!genericKind||typ==='tool_call')this.executeTools.delete(u.toolCallId)
    }
    const execute=rawKind==='execute'||genericKind&&this.executeTools.has(u.toolCallId)
-   const source=command??(execute?u.target:path??u.target??u.locations?.[0]?.path??diffs[0]?.path)
+   const source=command??(execute?u.target:path??u.target??u.locations?.[0]?.path??diffs[0]?.path)??peerInput?.to??peerInput?.reply_to
    const text=(Array.isArray(source)?source.join(' '):typeof source==='string'?source:'').trim()
    const commandMode=execute||command!=null
    const target=commandMode?text.slice(0,16_384):text.replace(/\s+/g,' ').slice(0,4096)
@@ -885,6 +968,11 @@ export class AcpWorkerRuntime{
   return permissionResult()
  }
  private async request(client:AcpClient,m:any){
+  if(this.peer||this.peerOnly){
+   if(m.method==='session/request_permission')return client.respond(m.id,permissionResult())
+   if(m.method==='elicitation/create')return client.respond(m.id,{action:'cancel'})
+   return client.respondError(m.id,-32601,'Method not available during a sibling reply')
+  }
   if(m.method==='elicitation/create'){
    if(m.params?.mode&&m.params.mode!=='form')client.respondError(m.id,-32602,'Only form elicitation is supported')
    else await client.respond(m.id,await this.trackRequest(m,(signal,onAnswer)=>this.elicit(m.params??{},signal,onAnswer),{action:'cancel'}))
@@ -937,6 +1025,7 @@ export class AcpWorkerRuntime{
   }else client.respondError(m.id,-32601,'Method not found')
  }
  async cancel(){
+  if(this.peer)return this.peer.cancel()
   this.cancelled=true
   this.clearTools()
   this.abortRequests()

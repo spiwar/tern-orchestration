@@ -801,6 +801,8 @@ function nestedRecord(call: Record<string, unknown>): {root: Record<string, unkn
  return {root: call, params, tool}
 }
 
+const SIBLING_TOOL = /^(?:(?:mcp__tern[-_]orchestration(?:_[a-f0-9]{8})?__|tern-orchestration[:/]+\s*|MCP Tool )?message_worker|Call(?:ing|ed) message_worker from tern-orchestration)$/i
+
 export function toolEvidence(call: unknown, kind: 'permission' | 'tool' = 'tool'): Evidence | undefined {
  if (!call || typeof call !== 'object' || Array.isArray(call)) return undefined
  const {root, params, tool} = nestedRecord(call as Record<string, unknown>)
@@ -837,6 +839,14 @@ export function toolEvidence(call: unknown, kind: 'permission' | 'tool' = 'tool'
  let normalized = normalizeToolName(typeof rawTool === 'string' ? rawTool : undefined)
  if (!normalized || normalized === 'other') normalized = toolFromTitle(typeof rawTitle === 'string' ? rawTitle : undefined) ?? normalized ?? 'other'
  const commandRaw = inputRec ? inputRec.command ?? inputRec.cmd ?? inputRec.CommandLine ?? inputRec.command_line ?? inputRec.commandLine ?? inputRec.script : inputString
+ if (normalized === 'mcp' || (normalized === 'other' && !commandRaw)) {
+  const meta = get('_meta')
+  const mcp = isRecord(meta) && isRecord(meta.mcp) ? meta.mcp : undefined
+  const name = mcp?.name ?? mcp?.toolName ?? inputRec?.ToolName ?? inputRec?.toolName ?? inputRec?.tool_name ?? inputRec?.tool
+  if ([rawName, rawTitle, name].some(value => typeof value === 'string' && SIBLING_TOOL.test(value))) {
+   return {kind, tool: 'message_worker', text: 'Sibling coordination'}
+  }
+ }
  let command: string | undefined
  if (typeof commandRaw === 'string') command = commandRaw
  else if (Array.isArray(commandRaw)) command = commandRaw.filter((v): v is string => typeof v === 'string').join(' ')
