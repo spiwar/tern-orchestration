@@ -15,6 +15,7 @@ const tern=realpathSync(windows?resolve(executable).replace(/\.exe$/i,'.com'):ex
 if(windows&&!tern.toLowerCase().endsWith('.com'))throw new Error('Expected the native tern.com CLI')
 
 const cwd=process.cwd()
+const shots=process.env.TERN_SMOKE_SHOTS?resolve(process.env.TERN_SMOKE_SHOTS):undefined
 const root=mkdtempSync(join(resolve(tmpdir()),'tern-smoke-'))
 try{
  const id=basename(root)
@@ -25,7 +26,7 @@ try{
   TMPDIR:temp,TMP:temp,TEMP:temp,ZDOTDIR:home,
   XDG_RUNTIME_DIR:run,XDG_CONFIG_HOME:join(home,'.config'),XDG_DATA_HOME:join(home,'.local','share'),
   XDG_STATE_HOME:join(home,'.local','state'),XDG_CACHE_HOME:join(home,'.cache'),
-  TERN_CONFIG_DIR:config,TERN_ORCH_DATA:join(root,'orch'),TERN_BLOB_DIR:join(root,'blobs'),
+  TERN_CONFIG_DIR:config,TERN_ORCH_DATA:join(config,'plugin-data','tern-orchestration'),TERN_BLOB_DIR:join(root,'blobs'),
   OMP_HOME:join(home,'.omp'),PI_CODING_AGENT_DIR:agent,OMP_AGENT_DIR:agent,
   AGENTS_HOME:join(home,'.agents'),SKILLS_DIR:join(home,'.agents','skills'),
   CODEX_HOME:join(home,'.codex'),CLAUDE_CONFIG_DIR:join(home,'.claude')
@@ -52,7 +53,7 @@ try{
  process.chdir(root)
  if(target!=='bridge'){
   console.log('Tern smoke: starting isolated panel test')
-  await smokePanel(root,tern)
+  await smokePanel(root,tern,paths.TERN_ORCH_DATA,shots)
   console.log('Tern smoke: panel passed')
  }
  if(target!=='panel'){
