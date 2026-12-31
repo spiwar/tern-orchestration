@@ -1,7 +1,6 @@
 import {existsSync,readFileSync,statSync} from 'node:fs'
 import {delimiter,join,resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
-import {providerProfile} from './provider-profiles'
 
 const root=fileURLToPath(new URL('../',import.meta.url))
 const copilotRoot=join(root,'skill','visuals')
@@ -41,7 +40,7 @@ export function visualGuidance(env:NodeJS.ProcessEnv=process.env,opts?:{worker?:
 }
 
 export function gatewayEnabled(env:NodeJS.ProcessEnv,agent?:string){
- const steering=(!agent||providerProfile(agent).steering==='none')&&env.TERN_ORCH_STEERING_BRIDGE!=='0'
+ const steering=agent?.trim().toLowerCase()!=='omp'&&env.TERN_ORCH_STEERING_BRIDGE!=='0'
  return env.TERN_ORCH_VISUALS!=='0'||steering
   ||env.TERN_ORCH_AUTO_APPROVE_MCP!=='0'||env.TERN_ORCH_REMEMBER_MODE!=='0'
   ||!!env.TERN_EMOJI_GUIDANCE

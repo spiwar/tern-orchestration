@@ -19,6 +19,15 @@ export function isOverseerWake(wake:{id?:string}):boolean{
  return typeof wake?.id==='string'&&wake.id.startsWith('overseer:')
 }
 
+export function isAutomaticOverseerWake(b:Broker,binding:CoordinatorBinding,wake:{id:string}):boolean{
+ if(!isOverseerWake(wake)||wake.id.startsWith('overseer:chat:'))return false
+ const status=b.overseer.status(binding)
+ if(!status.enabled||status.mode!=='steer')return false
+ return !!b.store.db.query<{id:string},[string,string,number]>(`SELECT id FROM overseer_decisions
+  WHERE id=? AND coordinatorId=? AND generation=? AND workerId IS NULL AND archived=0 AND action IN ('sending','queued')`)
+  .get(wake.id.slice('overseer:'.length),binding.id,binding.generation)
+}
+
 export function cancelOverseerWakes(b:Broker,coordinatorId:string,decisionIds?:readonly string[]):number{
  return b.sessions.cancelOverseerWakes(coordinatorId,decisionIds)
 }

@@ -1,4 +1,4 @@
-import {afterEach,expect,test,vi} from 'bun:test'
+import {afterEach,beforeEach,expect,test,vi} from 'bun:test'
 import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
@@ -7,7 +7,11 @@ import {configureCustomSteeringBridge,restoreTernConfigDir,steeringBridgeMiddlew
 
 const gateways:AcpGateway[]=[]
 const tempDirs:string[]=[]
+const priorBridge=process.env.TERN_ORCH_STEERING_BRIDGE
+beforeEach(()=>{delete process.env.TERN_ORCH_STEERING_BRIDGE})
 afterEach(()=>{
+ if(priorBridge===undefined)delete process.env.TERN_ORCH_STEERING_BRIDGE
+ else process.env.TERN_ORCH_STEERING_BRIDGE=priorBridge
  for(const gateway of gateways.splice(0))gateway.close()
  vi.useRealTimers()
  for(const dir of tempDirs.splice(0))rmSync(dir,{recursive:true,force:true})
@@ -45,15 +49,9 @@ async function setup(agent='devin',initialize:AcpMessage={},options:SteeringBrid
  return {gateway,toAgent,toClient,init,initialized,prompt,tool,interrupts}
 }
 
-test('native providers, aliases and advertised capabilities pass through byte-for-byte',async()=>{
- const cases:[string,AcpMessage][]=[
-  ...['codex','claude','agy','zcode','antigravity'].map((id):[string,AcpMessage]=>[id,{}]),
-  ['custom',{_meta:{steering:{supported:true}}}],
-  ['devin',{agentCapabilities:{_meta:{steering:{supported:true}}}}],
-  ['copilot',{agentCapabilities:{steering:true}}],
- ]
- for(const [agent,init] of cases){
-  const h=await setup(agent,init)
+test('negotiated steering passes through byte-for-byte and omp never receives a fallback',async()=>{
+ for(const agent of ['codex','claude','zcode','custom','omp']){
+  const h=await setup(agent,agent==='omp'?{}:{_meta:{steering:{supported:true}}})
   expect(h.initialized).toBe(h.init)
   await h.prompt()
   await h.gateway.fromClient(steer(2))
@@ -62,8 +60,46 @@ test('native providers, aliases and advertised capabilities pass through byte-fo
  }
 })
 
-test('non-native agents advertise top-level steering and let idle Tern submit the prompt',async()=>{
- for(const agent of ['devin','copilot','custom']){
+test('Antigravity identification preserves overlapping prompts even under a custom id',async()=>{
+ for(const agent of ['agy','antigravity','custom']){
+  const h=await setup(agent,{agentInfo:{name:'Antigravity ACP Server'}})
+  expect(h.initialized).toBe(h.init)
+  await h.prompt()
+  const overlap=wire({id:2,method:'session/prompt',params:{sessionId:'s',prompt:[{type:'text',text:'change course'}]}})
+  await h.gateway.fromClient(overlap)
+  expect(h.toAgent.slice(1)).toEqual([overlap])
+  expect(h.toClient).toEqual([])
+ }
+})
+
+test('nested steering support is promoted for Tern without intercepting native requests',async()=>{
+ for(const toggle of ['0','1']){
+  process.env.TERN_ORCH_STEERING_BRIDGE=toggle
+  for(const agentCapabilities of [{_meta:{steering:{supported:true}}},{steering:true},{steering:{supported:true}}]){
+   const h=await setup('custom',{agentCapabilities,_meta:{keep:1}})
+   expect(h.initialized).toEqual({jsonrpc:'2.0',id:0,result:{protocolVersion:1,agentCapabilities,_meta:{keep:1,steering:{supported:true}}}})
+   await h.prompt()
+   await h.gateway.fromClient(steer(2))
+   expect(h.toAgent.slice(1)).toEqual([steer(2)])
+   expect(h.toClient).toEqual([])
+  }
+ }
+})
+
+test('disabled fallback leaves unsupported adapters untouched',async()=>{
+ process.env.TERN_ORCH_STEERING_BRIDGE='0'
+ for(const agent of ['codex','custom']){
+  const h=await setup(agent,{_meta:{steering:{supported:false}}})
+  expect(h.initialized).toBe(h.init)
+  await h.prompt()
+  await h.gateway.fromClient(steer(2))
+  expect(h.toAgent.slice(1)).toEqual([steer(2)])
+  expect(h.toClient).toEqual([])
+ }
+})
+
+test('unnegotiated adapters advertise top-level steering and let idle Tern submit the prompt',async()=>{
+ for(const agent of ['devin','copilot','custom','codex','claude','zcode','agy']){
   const h=await setup(agent,{_meta:{keep:1,steering:{supported:false,keep:2}},agentCapabilities:{loadSession:true}})
   expect(h.initialized).toEqual({jsonrpc:'2.0',id:0,result:{
    protocolVersion:1,_meta:{keep:1,steering:{supported:true,keep:2}},agentCapabilities:{loadSession:true},
@@ -131,8 +167,9 @@ test('terminal status or integer exit code releases exactly at the tool boundary
  }
 })
 
-test('steers wait for every parallel tool and resolve in order after a rewritten cancellation error',async()=>{
- const h=await setup('devin',{},{batchSettleMs:0})
+test('unnegotiated Codex steers wait for every parallel tool and resolve in order after a rewritten cancellation error',async()=>{
+ process.env.TERN_ORCH_STEERING_BRIDGE='1'
+ const h=await setup('codex',{},{batchSettleMs:0})
  await h.prompt()
  h.tool('old','pending')
  h.tool('old','completed')
@@ -334,7 +371,7 @@ test('configureCustomSteeringBridge wraps custom agents while any gateway featur
  const env:NodeJS.ProcessEnv={TERN_CONFIG_DIR:base}
  const disabled={...env,TERN_ORCH_VISUALS:'0',TERN_ORCH_STEERING_BRIDGE:'0',TERN_ORCH_AUTO_APPROVE_MCP:'0',TERN_ORCH_REMEMBER_MODE:'0'}
  for(const agent of ['zcode','devin'])expect(configureCustomSteeringBridge(disabled,agent,{settingsPath})).toBeUndefined()
- const configs:NodeJS.ProcessEnv[]=[{...env},{...disabled,TERN_ORCH_AUTO_APPROVE_MCP:'1'},{...disabled,TERN_ORCH_REMEMBER_MODE:'1'}]
+ const configs:NodeJS.ProcessEnv[]=[{...env},{...disabled,TERN_ORCH_STEERING_BRIDGE:'1'},{...disabled,TERN_ORCH_AUTO_APPROVE_MCP:'1'},{...disabled,TERN_ORCH_REMEMBER_MODE:'1'}]
  for(const config of configs){
   const cleanup=configureCustomSteeringBridge(config,'zcode',{settingsPath})
   try{

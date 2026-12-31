@@ -684,12 +684,12 @@ test('opted ACP wakes route through tray snapshots, checks and acknowledgements 
  try{
   const snapshot=await stream.next()
   expect(snapshot).toMatchObject({type:'snapshot',binding:{id:owner.id,generation:owner.generation}})
-  expect(snapshot.wakes).toMatchObject([{id:first.id,pane:owner.pane,coordinatorId:owner.id,generation:owner.generation,text:'snapshot mail'}])
+  expect(snapshot.wakes).toMatchObject([{id:first.id,workerId:worker.id,pane:owner.pane,coordinatorId:owner.id,generation:owner.generation,text:'snapshot mail'}])
   expect(windowEvents.filter(e=>e.wake)).toEqual([])
   const live=b.queueWake(owner.pane,'wake_coordinator','live mail',worker.id)
   expect(await stream.next()).toMatchObject({
    type:'wake_coordinator',
-   wake:{id:live.id,pane:owner.pane,coordinatorId:owner.id,generation:owner.generation,text:'live mail'},
+   wake:{id:live.id,workerId:worker.id,pane:owner.pane,coordinatorId:owner.id,generation:owner.generation,text:'live mail'},
   })
   const check=async(ids:string[])=>{
    const result=await b.fetch(request('/api/coordinators/wake-check',{wake_ids:ids},{...headers,'content-type':'application/json'}))
@@ -832,7 +832,9 @@ test('opted ACP cancellations stay on tray across questions, transfers and disco
  const dispatch=b.store.createDispatch({workerId:worker.id,task:worker.task})
  const question=b.store.question({workerId:worker.id,dispatchId:dispatch.id,kind:'question',question:'Which branch?'})
  const qwake=b.queueWake(source.pane,'wake_coordinator','Worker asks',worker.id,{questionId:question.id,dispatchId:dispatch.id})
- expect(trayA.filter(e=>e.type==='wake_coordinator')).toMatchObject([{wake:{id:qwake.id,generation:source.generation}}])
+ const questionMail={id:qwake.id,generation:source.generation,workerId:worker.id,questionId:question.id}
+ expect(trayA.filter(e=>e.type==='wake_coordinator')).toMatchObject([{wake:questionMail}])
+ expect(s.stamped(b.store.pendingWake(qwake.id)!)).toMatchObject(questionMail)
  const reply=await b.fetch(request(`/api/workers/${worker.id}/reply`,{question_id:question.id,answer:'main'},sourceHeaders))
  expect(await reply.json()).toEqual({ok:true})
  expect(trayA.filter(e=>e.type==='cancel_wake')).toMatchObject([{

@@ -2479,6 +2479,27 @@ test('Markdown rules inside ACP peer messages and worker reports preserve both w
  expect(p.captureTranscript()[0].text).toBe(wake)
 })
 
+for(const first of [true,false])test(`mixed ACP wakes keep Overseer ${first?'first':'between workers'} visible outside worker receipts`,()=>{
+ const {ui,mount,toggle,text,p}=orchestrationView()
+ const question=`Worker ${workerId} asks: Which path? Options: Left, Right. Use reply_to_worker("q_1", answer).`
+ const notice='[Overseer] Check the result.\n\n---\n\nKeep the evidence.'
+ const report='Worker w_cafe done: Checks passed.'
+ const wake=[...(first?[notice,question]:[question,notice]),report].join('\n\n---\n\n')
+ mount(userPrompt('mixed',wake)[4])
+ const asked='orch.receipt.mixed.'+(first?1:0),done='orch.receipt.mixed.2'
+ const advice='orch.receipt.mixed.overseer.'+(first?0:1)
+ expect(ui.props(asked)).toMatchObject({status:'asked',ref:workerId,hidden:false})
+ expect(ui.props(advice)).toMatchObject({role:'omp.user',hidden:false})
+ expect(text(advice+'.body')).toBe(notice)
+ expect(ui.props(done)).toMatchObject({status:'done',ref:'w_cafe',hidden:false})
+ expect(text(done+'.body')).toBe('Checks passed.')
+ toggle(asked)
+ expect(text(asked+'.body')).toBe('Which path?')
+ expect(ui.children(asked+'.options')?.map(text)).toEqual(['Left','Right'])
+ expect(ui.props(done+'.detail')?.role).toBe('orch.receipt.detail')
+ expect(p.captureTranscript().map(({role,text})=>({role,text}))).toEqual([{role:'user',text:wake}])
+})
+
 test('utility rows suppress redundant status, zero offsets and open previews while disclosing meaningful detail',()=>{
  const {mount,ui,text,toggle}=orchestrationView()
  const summary='Chart summary\nYearly totals'
@@ -10399,6 +10420,91 @@ test('ACP wake readiness follows the real composer and idle state without window
  expect(p.acpWakeReady()).toBe(false)
  readOnly=false
  expect(p.acpWakeReady()).toBe(true)
+})
+
+for(const marker of ['omp.working','omp.composer.stop','dock.composer','dock.composer.editor',wakeComposerEditor]){
+ test(`busy ACP ${marker} requires negotiated steering and an urgent wake`,()=>{
+  const writes:string[]=[]
+  const p=new TspProxy({workers:()=>[],action(){},writeChild:data=>writes.push(data)},()=>{})
+  const busy=marker.startsWith('omp.')?['add','busy','dock',null,{id:'busy',k:'row',p:{role:marker}}]:['set',marker,{busy:true}]
+  acpOps(p,1,[wakeComposerMount,busy])
+  expect(p.acpWakeReady(true)).toBe(false)
+  expect(()=>p.sendAcpWake('Unsupported',true)).toThrow('not ready')
+  p.setAcpSteering(true)
+  expect(p.acpWakeReady()).toBe(false)
+  expect(()=>p.sendAcpWake('Not urgent')).toThrow('not ready')
+  expect(p.acpWakeReady(true)).toBe(true)
+  p.sendAcpWake('Question',true)
+  p.setAcpSteering(false)
+  expect(()=>p.sendAcpWake('Revoked',true)).toThrow('not ready')
+  expect(writes).toEqual([oscEvent({ev:'send',sf:'acp',id:wakeComposerEditor,text:'Question'}).toString('latin1')])
+ })
+}
+
+test('steering cannot bypass ACP drafts, attachments, overlays, queues, manual sends or viewer state',()=>{
+ let readOnly=false
+ const writes:string[]=[]
+ const p=new TspProxy({workers:()=>[],action(){},readOnly:()=>readOnly,writeChild:data=>writes.push(data)},()=>{})
+ let s=0
+ const send=(...ops:any[])=>acpOps(p,++s,ops)
+ send(wakeComposerMount,workingRow)
+ p.setAcpSteering(true)
+ const blocked=()=>{
+  expect(p.acpWakeReady(true)).toBe(false)
+  expect(()=>p.sendAcpWake('Question',true)).toThrow('not ready')
+ }
+ for(const patch of [{text:'draft'},{readonly:true},{disabled:true},{sendable:false},{hidden:true}]){
+  send(['set',wakeComposerEditor,patch])
+  blocked()
+  send(['set',wakeComposerEditor,{text:'',readonly:false,disabled:false,sendable:true,hidden:false}])
+  expect(p.acpWakeReady(true)).toBe(true)
+ }
+ send(['set','dock.composer.editor.line',{hidden:true}])
+ blocked()
+ send(['set','dock.composer.editor.line',{hidden:false}])
+ for(const [parent,role] of [['dock.composer.editor.chips','omp.composer.chip'],['dock','omp.queue'],['dock.composer','omp.dock.dialog'],['layer','omp.permission']]){
+  send(['add','guard',parent,null,{id:'guard',k:'card',p:{role}}])
+  blocked()
+  send(['del','guard'])
+  expect(p.acpWakeReady(true)).toBe(true)
+ }
+ readOnly=true
+ blocked()
+ readOnly=false
+ p.input(oscEvent({ev:'send',sf:'acp',id:wakeComposerEditor,text:'Manual'}))
+ blocked()
+ send(userPrompt('manual','Manual'))
+ expect(p.acpWakeReady(true)).toBe(true)
+ p.resetSession()
+ blocked()
+ expect(writes).toEqual([])
+})
+
+test('managed ACP submits urgent batches through Tern only after steering is negotiated',async()=>{
+ const sent=Promise.withResolvers<string>()
+ const p=new TspProxy({workers:()=>[],action(){},writeChild:data=>sent.resolve(data)},()=>{})
+ acpOps(p,1,[wakeComposerMount,workingRow])
+ const binding:CoordinatorBinding={id:'c1',provider:'codex',sessionId:'s1',pane:'pane',windowKey:'win',connection:'conn',generation:1,readOnly:false}
+ const base={pane:'pane',coordinatorId:'c1',generation:1,workerId}
+ const question={...base,id:'ask',questionId:'q_1',text:`Worker ${workerId} asks: Ready?`}
+ const receipt={...base,id:'done',text:`Worker ${workerId} done: Checked.`}
+ const calls:{path:string;body:any}[]=[]
+ const bridge=createTrayBridge({
+  pane:'pane',sourceAgent:'codex',proxy:()=>p,onWorkers(){},isReadOnly:()=>false,
+  request:(path,body)=>{
+   calls.push({path,body})
+   return Promise.resolve(Response.json(path==='/api/coordinators/wake-check'?{pending:['ask','done']}:{ok:true}))
+  },
+ })
+ bridge.event({type:'snapshot',binding,workers:[],wakes:[receipt,question]})
+ expect(calls).toEqual([])
+ p.setAcpSteering(true)
+ const text=question.text+'\n\n---\n\n'+receipt.text
+ expect(await sent.promise).toBe(oscEvent({ev:'send',sf:'acp',id:wakeComposerEditor,text}).toString('latin1'))
+ acpOps(p,2,[userPrompt('part',question.text)])
+ expect(calls.some(c=>c.path==='/window/event')).toBe(false)
+ acpOps(p,3,[userPrompt('batch',text)])
+ expect(calls.at(-1)).toMatchObject({path:'/window/event',body:{ev:{wake_ids:['ask','done']}}})
 })
 
 test('ACP wakes stay ready while inspecting plugin workers and close cleanly with the surface',async()=>{

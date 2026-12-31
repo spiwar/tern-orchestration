@@ -2,9 +2,8 @@ import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {fileURLToPath} from 'node:url'
-import type {AcpId,AcpMiddleware,AcpMiddlewareContext} from './acp-gateway'
+import {supportsTernSteering,type AcpId,type AcpMiddleware,type AcpMiddlewareContext} from './acp-gateway'
 import {ternSettingsPath} from './agent-registry'
-import {providerProfile} from './provider-profiles'
 import {gatewayEnabled} from './visual-guidance'
 
 const defaultCliPath=fileURLToPath(new URL('./cli.ts',import.meta.url))
@@ -102,7 +101,8 @@ function settle(context:AcpMiddlewareContext,turn:Turn,outcome:Outcome){
 }
 
 export function steeringBridgeMiddleware(agent:string,{cancelGraceMs=5000,batchSettleMs=75}:SteeringBridgeOptions={}):AcpMiddleware{
- if(process.env.TERN_ORCH_STEERING_BRIDGE==='0'||providerProfile(agent).steering!=='none')return {}
+ if(agent.trim().toLowerCase()==='omp')return {}
+ const fallback=process.env.TERN_ORCH_STEERING_BRIDGE!=='0'
  const turns=new Map<string,Turn>()
  let enabled=false
 
@@ -121,9 +121,12 @@ export function steeringBridgeMiddleware(agent:string,{cancelGraceMs=5000,batchS
 
  return {
   onInitializeResult(result){
+   enabled=false
+   if(supportsTernSteering(result))return
    const caps=result.agentCapabilities
-   enabled=result._meta?.steering?.supported!==true&&caps?._meta?.steering?.supported!==true&&caps?.steering!==true
-   if(enabled)return {...result,_meta:{...result._meta,steering:{...result._meta?.steering,supported:true}}}
+   const native=caps?._meta?.steering?.supported===true||caps?.steering===true||caps?.steering?.supported===true
+   enabled=fallback&&!native
+   if(native||enabled)return {...result,_meta:{...result._meta,steering:{...result._meta?.steering,supported:true}}}
   },
   onClientRequest({id,method,params},context){
    const sessionId=params?.sessionId

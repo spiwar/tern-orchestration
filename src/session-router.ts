@@ -2,7 +2,7 @@ import type {Broker} from './broker'
 import type {Coordinators} from './coordinators'
 import {questionMail,questionSuffix,type WakeRow} from './db'
 import {normalizePermissionMode,now,type CoordinatorBinding,type NormalizedPermissionMode,type WakeRecord} from './types'
-import {isOverseerWake} from './overseer-delivery'
+import {isAutomaticOverseerWake,isOverseerWake} from './overseer-delivery'
 
 type Attachment=Parameters<Coordinators['attach']>[0]&{mode?:NormalizedPermissionMode;acpWakes?:boolean}
 type Actor={pane:string;connection:string;generation?:number}
@@ -278,12 +278,11 @@ export class SessionRouter{
   if(active?.connection)this.deliver(active,pending)
  }
 
- stamped(wake:WakeRecord):WakeRecord & {generation?:number}{
+ stamped(wake:WakeRow):WakeRow & {generation?:number;steer?:boolean}{
   if(!wake.coordinatorId||wake.status!=='pending')return wake
   const active=this.b.coordinators.byId(wake.coordinatorId)
   if(!active?.connection||active.pane!==wake.pane||active.windowKey!==wake.windowKey)return wake
-  this.note(active,wake.id)
-  return {...wake,generation:active.generation}
+  return this.stamp(active,wake,this.acpWakes(active))
  }
 
  async waitForTarget(pane:string,provider:string):Promise<CoordinatorBinding>{
@@ -423,7 +422,13 @@ export class SessionRouter{
   }
  }
 
- private deliver(binding:CoordinatorBinding,wake:WakeRecord){
+ private stamp(binding:CoordinatorBinding,wake:WakeRow,tray:boolean){
+  this.note(binding,wake.id)
+  return {...wake,pane:binding.pane,windowKey:binding.windowKey,generation:binding.generation,
+   ...tray&&isAutomaticOverseerWake(this.b,binding,wake)&&{steer:true}}
+ }
+
+ private deliver(binding:CoordinatorBinding,wake:WakeRow){
   if(this.sent.get(binding.generation)?.ids.has(wake.id))return
   const direct=binding.provider==='omp',tray=!direct&&this.acpWakes(binding)
   if(direct){
@@ -431,8 +436,7 @@ export class SessionRouter{
   }else if(tray){
    if(!this.b.traySubs.get(binding.pane)?.size)return
   }else if(!this.b.winSubs.get(binding.windowKey)?.size)return
-  this.note(binding,wake.id)
-  const stamped={...wake,pane:binding.pane,windowKey:binding.windowKey,generation:binding.generation}
+  const stamped=this.stamp(binding,wake,tray)
   if(direct){
    const worker=wake.workerId?this.b.store.worker(wake.workerId):undefined
    this.b.emitMap(this.b.ompSubs,binding.pane,{type:'wake_coordinator',wake:stamped,worker:worker&&{

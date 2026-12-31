@@ -4,6 +4,9 @@ type AcpWake={
  coordinatorId:string
  generation:number
  text:string
+ workerId?:string
+ questionId?:string
+ steer?:boolean
 }
 
 type AcpBinding={
@@ -19,8 +22,8 @@ type AcpBinding={
 
 type AcpWakesOptions={
  request:(path:string,body:object)=>Promise<Response|undefined>|undefined
- ready:()=>boolean
- send:(text:string)=>void
+ ready:(urgent:boolean)=>boolean
+ send:(text:string,urgent:boolean)=>void
 }
 
 type SentBatch={match:string;wakes:Map<string,AcpWake>;sentAt:number}
@@ -28,6 +31,17 @@ type SentBatch={match:string;wakes:Map<string,AcpWake>;sentAt:number}
 const batchSeparator='\n\n---\n\n'
 const settledLimit=512
 const retryCeiling=5000
+const workerCompletionText=/^Worker w_[\w-]+ (?:(?:done|failed|stopped)(?=[:.](?:\s|$))|finished(?= dispatch d_[\w-]+ without report_done\.(?:\s|$)))/
+
+function urgentBatch(wakes:AcpWake[]){
+ const questions:AcpWake[]=[],corrections:AcpWake[]=[],results:AcpWake[]=[]
+ for(const wake of wakes){
+  if(wake.questionId)questions.push(wake)
+  else if(wake.steer)corrections.push(wake)
+  else if(wake.workerId&&workerCompletionText.test(wake.text))results.push(wake)
+ }
+ return questions.length||corrections.length?questions.concat(corrections,results):[]
+}
 
 function sameBinding(left:AcpBinding,right:AcpBinding|undefined){
  return !!right&&left.id===right.id&&left.pane===right.pane&&(left.connection??'')===(right.connection??'')&&
@@ -99,12 +113,13 @@ export class AcpWakes{
   this.driveAck()
   const binding=this.binding
   if(!binding||!this.synced||binding.readOnly||this.checking||!this.pending.length)return
-  const ready=!!this.options.ready()
+  const urgent=!this.options.ready(false)
+  const ready=!urgent||(this.pending.some(wake=>wake.questionId||wake.steer)&&this.options.ready(true))
   if(ready&&!this.lastReady)this.checkRetryAt=0
   this.lastReady=ready
   if(!ready)return
   if(this.batches.length&&Date.now()-this.batches[this.batches.length-1].sentAt<retryCeiling)return
-  this.driveSend()
+  this.driveSend(urgent)
  }
 
  observed(text:string,sessionId?:string){
@@ -187,7 +202,12 @@ export class AcpWakes{
   if(!raw||typeof raw!=='object'||typeof raw.id!=='string'||!raw.id||typeof raw.text!=='string')return
   if(raw.coordinatorId!==binding.id||raw.generation!==binding.generation)return
   if(raw.pane!==undefined&&raw.pane!==binding.pane)return
-  return {id:raw.id,pane:binding.pane,coordinatorId:binding.id,generation:binding.generation,text:raw.text}
+  return {
+   id:raw.id,pane:binding.pane,coordinatorId:binding.id,generation:binding.generation,text:raw.text,
+   workerId:typeof raw.workerId==='string'?raw.workerId:undefined,
+   questionId:typeof raw.questionId==='string'?raw.questionId:undefined,
+   steer:raw.steer===true,
+  }
  }
 
  private replaceWakes(wakes:any[]){
@@ -321,7 +341,7 @@ export class AcpWakes{
   this.ackRetryAt=Date.now()+this.ackBackoff
  }
 
- private driveSend(){
+ private driveSend(urgent:boolean){
   const binding=this.binding
   if(!binding||!this.synced||binding.readOnly||this.checking||!this.pending.length)return
   if(Date.now()<this.checkRetryAt)return
@@ -329,12 +349,13 @@ export class AcpWakes{
   if(this.batches.length){
    const taken=new Set(this.batches.map(batch=>batch.match))
    unsent=unsent.filter(wake=>!taken.has(wake.text.replace(/\r\n/g,'\n').trim()))
-   if(unsent.length){
-    const candidate=unsent.map(wake=>wake.text).join(batchSeparator).replace(/\r\n/g,'\n').trim()
-    if(taken.has(candidate))unsent=unsent.slice(0,1)
-   }
   }
+  if(urgent)unsent=urgentBatch(unsent)
   if(!unsent.length)return
+  if(this.batches.length&&unsent.length>1){
+   const candidate=unsent.map(wake=>wake.text).join(batchSeparator).replace(/\r\n/g,'\n').trim()
+   if(this.batches.some(batch=>batch.match===candidate))unsent=unsent.slice(0,1)
+  }
   const ids=unsent.map(wake=>wake.id)
   const epoch=this.epoch
   const seq=++this.checkSeq
@@ -355,22 +376,23 @@ export class AcpWakes{
    const pendingIds=new Set<string>(data.pending.filter((id:unknown):id is string=>typeof id==='string'))
    const requested=new Set(ids)
    this.pending=this.pending.filter(wake=>!requested.has(wake.id)||pendingIds.has(wake.id))
-   const selected=this.pending.filter(wake=>requested.has(wake.id)&&pendingIds.has(wake.id))
+   const checked=this.pending.filter(wake=>requested.has(wake.id))
+   const selected=urgent?urgentBatch(checked):checked
    this.checkBackoff=0
    this.checkRetryAt=0
-   if(!selected.length||!this.options.ready())return
+   if(!selected.length||!this.options.ready(urgent))return
    const text=selected.map(wake=>wake.text).join(batchSeparator)
    const match=text.replace(/\r\n/g,'\n').trim()
    if(this.batches.some(batch=>batch.match===match))return
-   const selectedIds=new Set(selected.map(wake=>wake.id))
-   this.pending=this.pending.filter(wake=>!selectedIds.has(wake.id))
+   const pending=this.pending
    const batch:SentBatch={match,wakes:new Map(selected.map(wake=>[wake.id,wake])),sentAt:Date.now()}
+   this.pending=pending.filter(wake=>!batch.wakes.has(wake.id))
    this.batches.push(batch)
-   try{this.options.send(text)}catch{
+   try{this.options.send(text,urgent)}catch{
     const index=this.batches.indexOf(batch)
     if(index>=0)this.batches.splice(index,1)
     if(epoch===this.epoch){
-     this.pending=[...selected,...this.pending]
+     this.pending=pending
      this.scheduleCheckRetry()
     }
    }

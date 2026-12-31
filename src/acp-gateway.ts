@@ -1,4 +1,4 @@
-import {BackgroundJobs,jobPublisher,promptPublisher,type BackgroundJob} from './background-jobs'
+import {BackgroundJobs,foregroundPublisher,jobPublisher,type BackgroundJob} from './background-jobs'
 import {publishFork,validFork,type ForkEdge} from './session-lineage'
 import {spawn,type ChildProcess} from 'node:child_process'
 import {overseerGatewayConfigured,overseerGatewayMiddleware} from './overseer-gateway'
@@ -38,6 +38,11 @@ const parse=(frame:AcpFrame)=>{
  }catch{}
 }
 const turnMethods=new Set(['session/prompt','_session/steering'])
+const sessionOpen=/^session\/(new|load|resume|fork)$/
+
+export function supportsTernSteering(result:AcpMessage):boolean{
+ return result._meta?.steering?.supported===true||result.agentInfo?.name==='Antigravity ACP Server'
+}
 
 export interface PendingAcpRequest{
  id:AcpId
@@ -45,6 +50,7 @@ export interface PendingAcpRequest{
  message:AcpMessage
  sessionId?:string
  cancelled?:boolean
+ wakeText?:string
  settle?:(response:AcpMessage)=>void
  optional?:{original:AcpMessage;originalFrame?:AcpFrame;retryWhen:(error:any)=>boolean;retryMessage?:(error:any,original:AcpMessage,originalFrame?:AcpFrame)=>AcpMessage|AcpFrame|undefined;retried?:boolean}
 }
@@ -140,7 +146,7 @@ export class AcpStateFacts{
    if(result)this.observeInitialize(result)
    return
   }
-  const opening=/^session\/(new|load|resume|fork)$/.exec(request.method)?.[1]
+  const opening=sessionOpen.exec(request.method)?.[1]
   const resumed=opening==='load'||opening==='resume'
   const replayed=resumed&&request.sessionId?this.replay.get(request.sessionId):undefined
   if(replayed)this.replay.delete(request.sessionId!)
@@ -237,8 +243,11 @@ export class AcpGateway{
  private closedReason?:string
  private readonly onInterrupt?:(sessionId:string)=>void
  private readonly onPrompt?:(text:string,sessionId:string)=>void
- constructor(opts:{sendToAgent:Send;sendToClient:Send;middleware?:AcpMiddleware[];facts?:AcpStateFacts;onInterrupt?:(sessionId:string)=>void;onPrompt?:(text:string,sessionId:string)=>void}){
+ private readonly onSteering?:(sessionId:string,supported:boolean)=>void
+ private steeringSupported=false
+ constructor(opts:{sendToAgent:Send;sendToClient:Send;middleware?:AcpMiddleware[];facts?:AcpStateFacts;onInterrupt?:(sessionId:string)=>void;onPrompt?:(text:string,sessionId:string)=>void;onSteering?:(sessionId:string,supported:boolean)=>void}){
   this.onInterrupt=opts.onInterrupt
+  this.onSteering=opts.onSteering
   this.onPrompt=opts.onPrompt
   this.out={toAgent:opts.sendToAgent,toClient:opts.sendToClient}
   this.middleware=opts.middleware??[]
@@ -291,7 +300,19 @@ export class AcpGateway{
    this.router.track('toClient',out)
   }
   this.out[direction](out===message?frame:out)
-  if(context.request)for(const middleware of this.middleware)middleware.onAgentResponseForwarded?.(context.request,context)
+  const request=context.request
+  if(!request)return
+  const result=!request.cancelled&&out.id===request.id&&out.error===undefined&&isObject(out.result)?out.result:undefined
+  if(request.method==='initialize'){
+   this.steeringSupported=!!result&&supportsTernSteering(result)
+  }else if(request.method==='_session/steering'){
+   if(request.wakeText&&request.sessionId&&(result?.outcome==='injected'||result?.outcome==='startedNewTurn'))this.onPrompt?.(request.wakeText,request.sessionId)
+  }else if(result&&this.onSteering&&sessionOpen.test(request.method)){
+   const resumed=request.method==='session/load'||request.method==='session/resume'
+   const sessionId=sessionOf(result)??(resumed?request.sessionId:undefined)
+   if(sessionId)this.onSteering(sessionId,this.steeringSupported)
+  }
+  for(const middleware of this.middleware)middleware.onAgentResponseForwarded?.(request,context)
  }
  private async forwardAsync(direction:AcpDirection,hook:MessageHook,message:AcpMessage,frame:AcpFrame,context:AcpMiddlewareContext,startIndex:number,current:AcpMessage,pending:PromiseLike<any>,preparing=false){
   let out=current
@@ -353,20 +374,22 @@ export class AcpGateway{
   return {drop:false as const,current,optional}
  }
  private finishClientRequest(message:AcpMessage,frame:AcpFrame,current:AcpMessage,optional:PendingAcpRequest['optional']){
-  this.router.track('toAgent',current).optional=optional
+  const request=this.router.track('toAgent',current)
+  request.optional=optional
   this.facts.observeRequest(current)
   this.out.toAgent(current===message?frame:current)
-  this.observePrompt(message)
+  this.observePrompt(message,request)
  }
- private observePrompt(message:AcpMessage){
-  if(!this.onPrompt||message.method!=='session/prompt')return
+ private observePrompt(message:AcpMessage,request:PendingAcpRequest){
+  if(!this.onPrompt||!turnMethods.has(message.method)||message.method!==request.method)return
   const params=message.params
   if(message.replay===true||params?.replay===true||params?._meta?.replay===true)return
   const sessionId=sessionOf(params)
-  if(!sessionId||isUserPrompt(params?.prompt))return
+  if(!sessionId||sessionId!==request.sessionId||isUserPrompt(params?.prompt))return
   const text=promptText(params?.prompt)
   if(!text?.trim())return
-  this.onPrompt(text,sessionId)
+  if(message.method==='_session/steering')request.wakeText=text
+  else this.onPrompt(text,sessionId)
  }
  private async finishClientAsync(message:AcpMessage,frame:AcpFrame,startIndex:number,current:AcpMessage,optional:PendingAcpRequest['optional'],pending:PromiseLike<AcpHookResult|AcpOptionalTransform>){
   try{
@@ -559,10 +582,11 @@ export async function runAcpGateway(command:string[],opts:AcpGatewayRunOptions={
   ...(overseer?[overseer]:[]),
   ...(opts.middleware??[]),
  ]
- const publishPrompt=promptPublisher(TERN_ORCH_JOB_SINK)
+ const publish=foregroundPublisher(TERN_ORCH_JOB_SINK)
  const gateway=new AcpGateway({
   middleware,facts:opts.facts,
-  onPrompt:publishPrompt?(text,sessionId)=>{if(!finished&&!agentIn.destroyed&&!agentIn.writableEnded)publishPrompt(text,sessionId)}:undefined,
+  onSteering:publish?.steering,
+  onPrompt:publish?(text,sessionId)=>{if(!finished&&!agentIn.destroyed&&!agentIn.writableEnded)publish.prompt(text,sessionId)}:undefined,
   onInterrupt:managed&&provider&&provider!=='omp'
    ?sessionId=>{void interruptRemote(provider,baseEnv,sessionId)}
    :undefined,

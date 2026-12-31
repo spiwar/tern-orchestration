@@ -20,6 +20,8 @@ function manualClock(){
 
 function harness(){
  let ready=true
+ let busy=false
+ const urgentSends:boolean[]=[]
  let sendError:unknown
  const calls:Call[]=[]
  const sent:string[]=[]
@@ -29,14 +31,16 @@ function harness(){
    calls.push({path,body,resolve,reject})
    return promise
   },
-  ready:()=>ready,
-  send:text=>{
+  ready:urgent=>ready&&(!busy||urgent),
+  send:(text,urgent)=>{
    if(sendError!==undefined)throw sendError
    sent.push(text)
+   urgentSends.push(urgent)
   },
  })
  return {
-  wakes,calls,sent,
+  wakes,calls,sent,urgentSends,
+  setBusy(value:boolean){busy=value},
   setReady(value:boolean){ready=value},
   setSendError(error:unknown){sendError=error},
   async flush(){for(let i=0;i<12;i++)await Promise.resolve()},
@@ -78,6 +82,166 @@ test('queues until ready, verifies pending wakes, batches with the separator, an
  h.wakes.tick()
  expect(h.calls).toHaveLength(2)
  expect(h.sent).toHaveLength(1)
+})
+
+test('busy steering groups questions, automatic corrections and terminal results, leaving unrelated notices for idle',async()=>{
+ const h=harness()
+ h.setBusy(true)
+ const pending=[
+  wake('done','Worker w_1 done: Output.',{workerId:'w_1'}),
+  wake('peer','Worker w_2 done.'),
+  wake('failed','Worker w_3 failed.',{workerId:'w_3'}),
+  wake('remote','Remote job finished'),
+  wake('attach','Attached 1 worker:',{workerId:'w_4'}),
+  wake('stopped','Worker w_5 stopped.',{workerId:'w_5'}),
+  wake('manual','Overseer correction',{steer:'true'}),
+  wake('fallback','Worker w_6 finished dispatch d_6 without report_done. Details',{workerId:'w_6'}),
+ ]
+ h.wakes.event({type:'snapshot',binding:binding(),wakes:pending})
+ h.wakes.tick()
+ expect(h.calls).toHaveLength(0)
+ for(const item of [
+  wake('c1','Correction 1',{steer:true}),
+  wake('q1','Permission?',{questionId:'permission',workerId:'w_7'}),
+  wake('c2','Correction 2',{steer:true}),
+  wake('q2','Question?',{questionId:'question'}),
+ ])h.wakes.event({type:'wake_coordinator',wake:item})
+ h.wakes.tick()
+ const ids=['q1','q2','c1','c2','done','failed','stopped','fallback']
+ expect(h.calls[0].body).toEqual({wake_ids:ids})
+ h.resolve(0,{pending:[...ids,'peer','remote']})
+ await h.flush()
+ const prompt=['Permission?','Question?','Correction 1','Correction 2',pending[0].text,pending[2].text,pending[5].text,pending[7].text].join('\n\n---\n\n')
+ expect(h.sent).toEqual([prompt])
+ expect(h.urgentSends).toEqual([true])
+ h.wakes.observed('Permission?','session-1')
+ h.wakes.observed(prompt,'session-2')
+ h.wakes.tick()
+ expect(h.calls).toHaveLength(1)
+ h.wakes.observed(prompt,'session-1')
+ h.wakes.observed(prompt)
+ h.wakes.tick()
+ expect(h.calls[1].body.ev.wake_ids).toEqual(ids)
+ h.resolve(1,{ok:true})
+ await h.flush()
+ h.wakes.tick()
+ expect(h.calls).toHaveLength(2)
+ h.setBusy(false)
+ h.wakes.tick()
+ const idle=['peer','remote','attach','manual']
+ expect(h.calls[2].body).toEqual({wake_ids:idle})
+ h.resolve(2,{pending:idle})
+ await h.flush()
+ expect(h.sent[1]).toBe('Worker w_2 done.\n\n---\n\nRemote job finished\n\n---\n\nAttached 1 worker:\n\n---\n\nOverseer correction')
+ expect(h.urgentSends).toEqual([true,false])
+})
+
+test('idle batches retain arrival order even with a question and automatic correction',async()=>{
+ const h=harness()
+ h.wakes.event({type:'snapshot',binding:binding(),wakes:[
+  wake('p','Peer'),wake('c','Correction',{steer:true}),wake('q','Question',{questionId:'question'}),
+ ]})
+ h.wakes.tick()
+ h.resolve(0,{pending:['q','c','p']})
+ await h.flush()
+ expect(h.sent).toEqual(['Peer\n\n---\n\nCorrection\n\n---\n\nQuestion'])
+ expect(h.urgentSends).toEqual([false])
+})
+
+test('losing the last urgent wake during validation leaves checked results queued and later arrivals unchecked',async()=>{
+ const h=harness()
+ h.setBusy(true)
+ h.wakes.event({type:'snapshot',binding:binding(),wakes:[
+  wake('r','Worker w_1 done.',{workerId:'w_1'}),
+  wake('q','Question',{questionId:'q'}),
+  wake('c','Correction',{steer:true}),
+ ]})
+ h.wakes.tick()
+ expect(h.calls[0].body).toEqual({wake_ids:['q','c','r']})
+ h.wakes.event({type:'cancel_wake',wake:{id:'q'}})
+ h.wakes.event({type:'wake_coordinator',wake:wake('next','New correction',{steer:true})})
+ h.resolve(0,{pending:['q','r','next']})
+ await h.flush()
+ expect(h.sent).toEqual([])
+ h.wakes.tick()
+ expect(h.calls[1].body).toEqual({wake_ids:['next','r']})
+ h.resolve(1,{pending:['r','next']})
+ await h.flush()
+ expect(h.sent).toEqual(['New correction\n\n---\n\nWorker w_1 done.'])
+ h.wakes.observed(h.sent[0])
+ h.wakes.tick()
+ expect(h.calls[2].body.ev.wake_ids).toEqual(['next','r'])
+})
+
+test('urgent checks cannot overtake user input or steer a result after a question is withdrawn',async()=>{
+ const h=harness()
+ h.setBusy(true)
+ h.wakes.event({type:'snapshot',binding:binding(),wakes:[
+  wake('r','Worker w_1 done.',{workerId:'w_1'}),wake('q','Question',{questionId:'q'}),
+ ]})
+ h.wakes.tick()
+ h.setReady(false)
+ h.resolve(0,{pending:['q','r']})
+ await h.flush()
+ h.wakes.tick()
+ expect(h.calls).toHaveLength(1)
+ expect(h.sent).toEqual([])
+ h.setReady(true)
+ h.wakes.tick()
+ h.wakes.event({type:'cancel_wake',wake:{id:'q'}})
+ h.resolve(1,{pending:['q','r']})
+ await h.flush()
+ h.wakes.tick()
+ expect(h.sent).toEqual([])
+ expect(h.calls).toHaveLength(2)
+ h.setBusy(false)
+ h.wakes.tick()
+ expect(h.calls[2].body).toEqual({wake_ids:['r']})
+ h.resolve(2,{pending:['r']})
+ await h.flush()
+ expect(h.sent).toEqual(['Worker w_1 done.'])
+ expect(h.urgentSends).toEqual([false])
+})
+
+test('a delayed steer blocks repeated text but not a distinct urgent batch after grace',async()=>{
+ const time=manualClock()
+ try{
+  const h=harness()
+  h.setBusy(true)
+  h.wakes.event({type:'snapshot',binding:binding(),wakes:[wake('q','Question?',{questionId:'q'})]})
+  h.wakes.tick()
+  h.resolve(0,{pending:['q']})
+  await h.flush()
+  h.wakes.event({type:'wake_coordinator',wake:wake('q2','Question?',{questionId:'q2'})})
+  h.wakes.event({type:'wake_coordinator',wake:wake('r','Worker w_1 done.',{workerId:'w_1'})})
+  time.advance(5000)
+  h.wakes.tick()
+  expect(h.calls).toHaveLength(1)
+  h.wakes.event({type:'wake_coordinator',wake:wake('c','Correction',{steer:true})})
+  h.wakes.tick()
+  expect(h.calls[1].body).toEqual({wake_ids:['c','r']})
+  h.resolve(1,{pending:['q2','c','r']})
+  await h.flush()
+  expect(h.sent).toEqual(['Question?','Correction\n\n---\n\nWorker w_1 done.'])
+  h.wakes.observed('Question?','session-1')
+  h.wakes.tick()
+  expect(h.calls[2].body.ev.wake_ids).toEqual(['q'])
+  h.resolve(2,{ok:true})
+  await h.flush()
+  time.advance(4999)
+  h.wakes.tick()
+  expect(h.calls).toHaveLength(3)
+  time.advance(1)
+  h.wakes.tick()
+  expect(h.calls[3].body).toEqual({wake_ids:['q2']})
+  h.resolve(3,{pending:['q2']})
+  await h.flush()
+  expect(h.sent[2]).toBe('Question?')
+  h.wakes.observed(h.sent[1])
+  h.wakes.observed(h.sent[1],'session-1')
+  h.wakes.tick()
+  expect(h.calls[4].body.ev.wake_ids).toEqual(['c','r'])
+ }finally{time.restore()}
 })
 
 test('revalidates queued wakes, readiness, and binding after the pending check resolves',async()=>{

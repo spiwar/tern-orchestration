@@ -1361,14 +1361,14 @@ function peerFooterStart(block:string){
  const footer=/\r?\n\r?\n(?:Reply with message_session\(\{[^\r\n]*?\breply_to:\s*"(msg_[a-f0-9]+)"[^\r\n]*\}\) only if a substantive answer is needed — do not send courtesy acknowledgments\.|Final message in this thread \(exchange limit reached\); do not reply\.)$/.exec(block)
  if(footer&&(!footer[1]||block.startsWith('Peer message '+footer[1]+' ')))return footer.index
 }
-function wakeBlocks(text:string){
+function wakeBlocks(text:string,acp:boolean){
  const blocks:string[]=[]
  let start=0
  for(const match of text.matchAll(/\r?\n\r?\n---\r?\n\r?\n/g)){
   const end=match.index!,next=end+match[0].length
   const peer=text.startsWith('Peer message msg_',start)
   if(peer&&peerFooterStart(text.slice(start,end))===undefined)continue
-  if(!receiptPattern.test(text.slice(next))&&!remoteReceiptPattern.test(text.slice(next))&&!/^Peer message msg_[a-f0-9]+ /.test(text.slice(next))){
+  if(!(acp&&text.startsWith('[Overseer]',next))&&!receiptPattern.test(text.slice(next))&&!remoteReceiptPattern.test(text.slice(next))&&!/^Peer message msg_[a-f0-9]+ /.test(text.slice(next))){
    if(peer)return []
    continue
   }
@@ -1926,6 +1926,7 @@ export class TspProxy{
  private dockChildOrder:string[]=[]
  private composerChipOrder:string[]=[]
  private acpWakes?:AcpWakes
+ private acpSteering=false
  private acpUserSendPending=false
  private acpDocumentPending=false
  private acpDocumentAwaitingBind=false
@@ -2040,27 +2041,33 @@ export class TspProxy{
   if(this.screen?.fleet.tapeOpen){this.screen.dirty=true;this.flushWorkerChat()}
  }
  setAcpWakes(wakes:AcpWakes|undefined){this.acpWakes=wakes}
- acpWakeReady(){
+ setAcpSteering(supported:boolean){
+  this.acpSteering=supported
+  if(supported)this.acpWakes?.tick()
+ }
+ acpWakeReady(urgent=false){
   if(this.surfaceKind!=='acp'||this.events.readOnly?.()||!this.events.writeChild)return false
   if(this.acpUserSendPending)return false
   if(this.topLayer||this.nativeDialog||this.nativeScreens.size)return false
-  if(!this.composerSeen||!this.composerId||!this.composerInputId||!this.dockVisible(this.composerId))return false
+  if(!this.composerSeen||!this.composerId||!this.composerInputId||!this.dockVisible(this.composerInputId))return false
   const editor=this.dockNodes.get(this.composerInputId)
-  if(!editor||editor.k!=='editor'||editor.props.sendable!==true||editor.props.readonly===true||editor.props.disabled===true||editor.props.hidden===true)return false
+  if(!editor||editor.k!=='editor'||editor.props.sendable!==true||editor.props.readonly===true||editor.props.disabled===true)return false
   if(typeof editor.props.text==='string'&&editor.props.text.length)return false
   if(this.mediaDrop.pending||this.composerChipOrder.length||this.composerImages.previewOpen||this.composerImages.busy)return false
-  if(this.nativeWorkingId)return false
+  const steer=urgent&&this.acpSteering&&!this.remoteApproval
+  if(!steer&&this.nativeWorkingId)return false
   for(const [id,node] of this.dockNodes){
    const role=node.props.role
    if(role==='omp.composer.chips'&&this.dockVisible(id)&&node.children.length)return false
-   if(role==='omp.working'||role==='omp.queue'||role==='omp.composer.stop')return false
-   if(role==='omp.dock.dialog'&&this.dockVisible(id))return false
+   if(role==='omp.queue'||role==='omp.dock.dialog'&&this.dockVisible(id))return false
+   if(steer)continue
+   if(role==='omp.working'||role==='omp.composer.stop')return false
    if(node.props.busy===true&&(id===this.composerId||id===this.composerInputId||node.props.composerPart==='composer'||role==='omp.editor'||role==='omp.composer'))return false
   }
   return true
  }
- sendAcpWake(text:string){
-  if(!this.acpWakeReady())throw new Error('ACP wake composer is not ready')
+ sendAcpWake(text:string,urgent=false){
+  if(!this.acpWakeReady(urgent))throw new Error('ACP wake composer is not ready')
   const frame='\x1b]877;tsp;e;'+JSON.stringify({ev:'send',sf:this.surfaceId,id:this.composerInputId,text})+ST
   this.events.writeChild!(Buffer.from(frame,'utf8').toString('latin1'))
  }
@@ -2547,8 +2554,14 @@ export class TspProxy{
    const hidden=!!this.activeWorkerId
    if(handoff){const id='orch.handoff.'+root;receipts.push(handoffCardNode(id,handoff,fullText,hidden,!!prompt.expanded?.has(id)))}
    else if(this.surfaceKind!=='omp'||receipt){
-    const blocks=receipt?.encoded?receipt.texts:wakeBlocks(fullText)
+    const acp=this.surfaceKind==='acp'
+    const blocks=receipt?.encoded?receipt.texts:wakeBlocks(fullText,acp)
     for(const [i,block] of blocks.entries()){
+     if(acp&&blocks.length>1&&block.startsWith('[Overseer]')){
+      const id='orch.receipt.'+safeKey(root)+'.overseer.'+i
+      receipts.push({id,k:'card',p:{role:'omp.user',tone:'user',hidden},c:[md(id+'.body',block)]})
+      continue
+     }
      const wake=block.match(receiptPattern)
      if(wake){
       if(/\r?\n\r?\n---\r?\n\r?\nAttached \d+ workers?:/.test(block)){receipts.length=0;break}
@@ -4644,6 +4657,7 @@ export class TspProxy{
   const replayToolIds=new Set(replayTools.map(tool=>tool.id))
   const replayAgents=new Map(replayAdoption?[...this.inlineAgents].filter(([,agent])=>!!agent.toolNodeId&&replayToolIds.has(agent.toolNodeId)):[])
   if(this.surfaceKind==='acp'&&transcript){
+   this.acpSteering=false
    this.acpDocumentAwaitingBind=!this.acpDocumentPending
    this.acpDocumentPending=false
    this.acpDocumentFreshMain=false
@@ -7327,8 +7341,8 @@ export function createTrayBridge(o:{
  let attached:TspProxy|undefined
  const wakes=managedAcp?new AcpWakes({
   request:(path,body)=>o.request(path,body),
-  ready:()=>attached?.acpWakeReady()??false,
-  send:text=>attached?.sendAcpWake(text),
+  ready:urgent=>!switching&&!o.isReadOnly()&&!!attached?.acpWakeReady(urgent),
+  send:(text,urgent)=>attached?.sendAcpWake(text,urgent),
  }):undefined
  const attach=()=>{
   if(!wakes)return
@@ -7485,6 +7499,7 @@ export async function runTspWrap(argv:string[]){
  const foreground=sourceAgent&&!isOmp?foregroundJobs(childEnv,()=>proxy.refreshTray(),{
   mcpRelay,cwd:()=>proxy.currentCwd,
   onMode:mode=>proxy.setLiveMode(mode),
+  onSteering:supported=>proxy.setAcpSteering(supported),
   onPrompt:(text,sessionId)=>bridge.observed(text,sessionId),
  }):undefined
  if(isOmp&&!/[/\\]/.test(argv[0])){

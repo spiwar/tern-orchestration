@@ -104,6 +104,35 @@ test('chat relay cannot follow a worker outside policy or across a pending steer
  expect(b.store.queuedWorkerMessages(worker_id)).toEqual([])
 })
 
+test.each(['steer','advise'] as const)('managed ACP stamps only automatic coordinator interventions in %s mode',async mode=>{
+ const {b,binding}=await setup()
+ b.sessions.enableAcpWakes(binding)
+ const events:any[]=[]
+ b.traySubs.set(binding.pane,new Set([event=>events.push(event)]))
+ const d=decision(binding,{action:mode==='steer'?'sending':'pending'})
+ const store=register(b,binding,d,{config:acpConfig({mode})})
+ if(mode==='steer'){
+  expect(await deliver(b,binding,d,'Check',false)).toBe('queued')
+  store.mark(d.id,'sending','queued')
+ }else{
+  await b.overseer.action({action:'send',coordinatorId:binding.id,generation:binding.generation,id:d.id,text:'Check'})
+ }
+ expect(await relay(b,binding,'Check')).toBe('queued')
+ const live=events.filter(event=>event.type==='wake_coordinator').map(event=>event.wake)
+ const snapshot=b.store.pendingWakesForCoordinator(binding.id).map(wake=>b.sessions.stamped(wake))
+ for(const wakes of [live,snapshot]){
+  expect(wakes).toHaveLength(2)
+  expect(wakes[0]).toMatchObject({id:`overseer:${d.id}`,text:'[Overseer] Check'})
+  expect(wakes[0].steer).toBe(mode==='steer'?true:undefined)
+  expect(wakes[1].id).toStartWith('overseer:chat:')
+  expect(wakes[1].steer).toBeUndefined()
+ }
+ expect(b.windowEvent({kind:'wake_delivered',windowKey:binding.windowKey,ev:{wake_ids:[live[0].id],pane:binding.pane,coordinatorId:binding.id,generation:binding.generation}},binding)).toBe(true)
+ expect(store.decision(d.id)?.action).toBe('injected')
+ expect(cancelOverseerWakes(b,binding.id)).toBe(1)
+ expect(events.filter(event=>event.type==='cancel_wake').map(event=>event.wake.id)).toEqual([live[1].id])
+})
+
 test('delivers a scoped prefixed coordinator wake once',async()=>{
  const {b,binding}=await setup()
  const d=decision(binding,{id:'decision-wake'})

@@ -14,10 +14,10 @@ import {interruptRemote} from '../src/remote-input'
 const decode=(value:AcpMessage|AcpFrame)=>{
  try{return typeof value==='string'||Buffer.isBuffer(value)?JSON.parse(String(value)):value}catch{return {raw:String(value)}}
 }
-function harness(middleware:AcpMiddleware[]=[],onInterrupt?:(sessionId:string)=>void,onPrompt?:(text:string,sessionId:string)=>void){
+function harness(middleware:AcpMiddleware[]=[],onInterrupt?:(sessionId:string)=>void,onPrompt?:(text:string,sessionId:string)=>void,onSteering?:(sessionId:string,supported:boolean)=>void){
  const agent:AcpMessage[]=[],client:AcpMessage[]=[],raw:{agent:(AcpMessage|AcpFrame)[];client:(AcpMessage|AcpFrame)[]}={agent:[],client:[]}
  const gateway=new AcpGateway({
-  middleware,onInterrupt,onPrompt,
+  middleware,onInterrupt,onPrompt,onSteering,
   sendToAgent:value=>{raw.agent.push(value);agent.push(decode(value))},
   sendToClient:value=>{raw.client.push(value);client.push(decode(value))},
  })
@@ -622,6 +622,97 @@ test('non-relay prompts stay synchronous and untouched frames pass through',()=>
  expect(middleware.onClientRequest?.(message,{} as unknown as AcpMiddlewareContext)).toBeUndefined()
 })
 
+test('steering support follows only the initialize result forwarded to Tern',async()=>{
+ const supported={_meta:{steering:{supported:true}}}
+ const seen:[string,boolean][]=[]
+ const h=harness([{
+  onInitializeResult:async result=>result.bridge?supported:undefined,
+  onAgentResponse:async message=>message.id===3?{...message,result:{}}:undefined,
+ }],undefined,undefined,(id,value)=>seen.push([id,value]))
+ const initialize=async(id:number,result:object)=>{
+  await h.fromClient({id,method:'initialize'})
+  await h.fromAgent({id,result})
+  await h.fromClient({id:'new',method:'session/new'})
+  await h.fromAgent({id:'new',result:{sessionId:String(id)}})
+ }
+ await initialize(1,{agentCapabilities:{...supported,steering:true,midTurnPrompts:true}})
+ expect(h.facts.capabilities.steering).toBe(true)
+ await initialize(2,{bridge:true})
+ expect(h.facts.capabilities.steering).toBeUndefined()
+ await initialize(3,supported)
+ await initialize(4,{agentInfo:{name:'Antigravity ACP Server'}})
+ await initialize(5,{agentInfo:{name:'agy'},_meta:{steering:{supported:'true'}}})
+ await initialize(6,supported)
+ expect(seen).toEqual([['1',false],['2',true],['3',false],['4',true],['5',false],['6',true]])
+})
+
+test('only successful forwarded opens publish steering for the opened session',async()=>{
+ const seen:[string,boolean][]=[]
+ const h=harness([{onAgentResponse:message=>message.id===7?null:undefined}],undefined,undefined,(id,value)=>seen.push([id,value]))
+ await h.fromClient({id:0,method:'initialize'})
+ await h.fromAgent({id:0,result:{_meta:{steering:{supported:true}}}})
+ for(const [id,method] of ['new','load','resume','fork','load','new','resume','load','fork'].entries()){
+  await h.fromClient({id,method:'session/'+method,params:{sessionId:'requested'+id}})
+ }
+ await h.fromAgent({id:'0',result:{sessionId:'wrong'}})
+ await h.fromAgent({id:3,result:{sessionId:'child'}})
+ await h.fromAgent({id:0,result:{sessionId:'created'}})
+ await h.fromAgent({id:1,result:{}})
+ await h.fromAgent({id:2,result:{sessionId:'resumed'}})
+ await h.fromAgent({id:4,error:{code:-32603,message:'failed'}})
+ await h.fromAgent({id:5,result:{}})
+ await h.fromClient({method:'$/cancel_request',params:{requestId:6}})
+ await h.fromAgent({id:6,result:{}})
+ await h.fromAgent({id:7,result:{}})
+ await h.fromAgent({id:8,result:{}})
+ expect(seen).toEqual([['child',true],['created',true],['requested1',true],['resumed',true]])
+})
+
+test('native steering confirms the original wake only after the matching accepted response reaches Tern',async()=>{
+ const seen:[string,string,unknown][]=[]
+ const h=harness([{
+  onClientRequest:message=>({...message,params:{...message.params,prompt:'rewritten'}}),
+  onAgentResponse:message=>message.id===9?null:undefined,
+ }],undefined,(text,sessionId)=>seen.push([text,sessionId,h.client.at(-1)?.id]))
+ const steer=(id:number|string,prompt:string,sessionId='s',replay=false)=>h.fromClient({id,method:'_session/steering',params:{sessionId,prompt:[{type:'text',text:prompt}],replay}})
+ const question='Worker w_ab12 asks: Continue?',review='[Overseer] adjust'
+ await steer(1,question)
+ await steer('1',review,'other')
+ expect(seen).toEqual([])
+ await h.fromAgent({id:'1',result:{outcome:'startedNewTurn'}})
+ await h.fromAgent({id:1,result:{outcome:'injected'}})
+ await h.fromAgent({id:1,result:{outcome:'injected'}})
+ expect(seen).toEqual([[review,'other','1'],[question,'s',1]])
+ for(const outcome of ['queued','failed','rejected','promptRequired','cancelled',undefined]){
+  await steer(2,question)
+  await h.fromAgent({id:2,result:{outcome}})
+ }
+ await steer(3,question)
+ await h.fromAgent({id:3,error:{code:-32603,message:'failed'}})
+ await steer(4,question)
+ await h.fromClient({method:'session/cancel',params:{sessionId:'s'}})
+ await h.fromAgent({id:4,result:{outcome:'injected'}})
+ await steer(5,'user follow-up')
+ await steer(6,question,'s',true)
+ await steer(9,question)
+ for(const id of [5,6,9])await h.fromAgent({id,result:{outcome:'injected'}})
+ expect(seen).toHaveLength(2)
+ await h.fromClient({id:10,method:'session/prompt',params:{sessionId:'s',prompt:question}})
+ expect(seen.at(-1)?.slice(0,2)).toEqual([question,'s'])
+ expect(seen).toHaveLength(3)
+})
+
+test('ZCode queued steering is confirmed when the shield forwards injected',async()=>{
+ const seen:string[]=[]
+ const h=harness([zcodeSteeringShield()],undefined,text=>seen.push(text))
+ const prompt='Worker w_ab12 asks: Continue?'
+ await h.fromClient({id:1,method:'_session/steering',params:{sessionId:'s',prompt}})
+ expect(seen).toEqual([])
+ await h.fromAgent({id:1,result:{outcome:'queued'}})
+ expect(h.client.at(-1)?.result.outcome).toBe('injected')
+ expect(seen).toEqual([prompt])
+})
+
 test('gateway confirms only original wake prompt text through onPrompt after routing to the agent',async()=>{
  const seen:[string,string][]=[],routedAt:number[]=[]
  const h=harness([],undefined,(text,sessionId)=>{seen.push([text,sessionId]);routedAt.push(h.agent.length)})
@@ -653,6 +744,31 @@ test('gateway confirms only original wake prompt text through onPrompt after rou
  expect(dropped.agent).toHaveLength(0)
 })
 
+test('foreground steering handles either selection order and resets on unmatched switches',async()=>{
+ const env:NodeJS.ProcessEnv={},seen:boolean[]=[]
+ const fg=foregroundJobs(env,()=>{},{mcpRelay:false,onSteering:value=>seen.push(value)})
+ const post=(sessionId:string,supported:unknown)=>fetch(env.TERN_ORCH_JOB_SINK+'/steering',{method:'POST',body:JSON.stringify({sessionId,supported})})
+ try{
+  expect((await post('first',true)).status).toBe(204)
+  expect(seen).toEqual([])
+  fg.select('first')
+  fg.select('first')
+  expect(seen).toEqual([true])
+  await post('second',true)
+  await post('first',false)
+  expect(seen).toEqual([true,false])
+  fg.select()
+  fg.select('second')
+  fg.select('third')
+  expect(seen).toEqual([true,false,false,true,false])
+  expect((await post('third','true')).status).toBe(400)
+  expect((await post('',true)).status).toBe(400)
+  await post('third',true)
+  fg.select('second')
+  expect(seen).toEqual([true,false,false,true,false,true,false])
+ }finally{await fg.close()}
+})
+
 test('foregroundJobs /prompt confirms nonempty text only for the selected session without cross-session caching',async()=>{
  const env:NodeJS.ProcessEnv={}
  const seen:[string,string][]=[]
@@ -681,8 +797,8 @@ test('foregroundJobs /prompt confirms nonempty text only for the selected sessio
 test('runAcpGateway confirms real wake prompts through the foregroundJobs loopback',async()=>{
  const env:NodeJS.ProcessEnv={}
  const seen:[string,string][]=[]
- const first=Promise.withResolvers<void>(),second=Promise.withResolvers<void>()
- const fg=foregroundJobs(env,()=>{},{mcpRelay:false,onPrompt:(text,sessionId)=>{seen.push([text,sessionId]);if(seen.length===1)first.resolve();else if(seen.length===2)second.resolve()}})
+ const first=Promise.withResolvers<void>(),second=Promise.withResolvers<void>(),steering=Promise.withResolvers<void>()
+ const fg=foregroundJobs(env,()=>{},{mcpRelay:false,onSteering:supported=>{if(supported)steering.resolve()},onPrompt:(text,sessionId)=>{seen.push([text,sessionId]);if(seen.length===1)first.resolve();else if(seen.length===2)second.resolve()}})
  const input=new PassThrough(),output=collect(),stderr=collect()
  let run:Promise<number>|undefined,ended=false
  const endInput=()=>{if(!ended){ended=true;input.end()}}
@@ -692,11 +808,12 @@ test('runAcpGateway confirms real wake prompts through the foregroundJobs loopba
   const script="const rl=require('node:readline').createInterface({input:process.stdin});const send=m=>process.stdout.write(JSON.stringify(m)+'\\n');rl.on('line',line=>{const m=JSON.parse(line);if(m.method==='session/new')send({jsonrpc:'2.0',id:m.id,result:{sessionId:'s'}});else send({jsonrpc:'2.0',id:m.id,result:{stopReason:'end_turn'}})})"
   const childEnv:NodeJS.ProcessEnv={...process.env,TERN_ORCH_JOB_SINK:env.TERN_ORCH_JOB_SINK}
   for(const key of ['TERN_ORCH_BROKER','TERN_ORCH_CONNECTION','TERN_PANE','TERN_WINDOW_PANE','TERN_ORCH_WORKER_ID'])delete childEnv[key]
-  run=runAcpGateway(agentScript(script),{input,output:output.stream,stderr:stderr.stream,env:childEnv})
+  run=runAcpGateway(agentScript(script),{input,output:output.stream,stderr:stderr.stream,env:childEnv,middleware:[{onInitializeResult:()=>({_meta:{steering:{supported:true}}})}]})
   const batch='Worker w_ab12 done: built.\n\n---\n\nWorker w_ab12 asks: Continue?'
   const write=(message:AcpMessage)=>input.write(JSON.stringify({jsonrpc:'2.0',...message})+'\n')
   write({id:0,method:'initialize',params:{}})
   write({id:1,method:'session/new',params:{}})
+  await bound(steering.promise,5000,'steering publication timed out')
   write({id:2,method:'session/prompt',params:{sessionId:'s',prompt:[{type:'text',text:batch}]}})
   await bound(first.promise,5000,'prompt confirmation timed out')
   expect(seen).toEqual([[batch,'s']])

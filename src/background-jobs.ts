@@ -42,11 +42,14 @@ export function jobPublisher(endpoint?:string){
  }
 }
 
-export function promptPublisher(endpoint?:string){
+export function foregroundPublisher(endpoint?:string){
  if(!endpoint||!/^http:\/\/127\.0\.0\.1:\d+\/[a-f0-9-]+$/.test(endpoint))return
- const url=endpoint+'/prompt'
- return (text:string,sessionId:string)=>{
-  void fetch(url,{method:'POST',redirect:'error',body:JSON.stringify({sessionId,text}),signal:AbortSignal.timeout(2000)}).catch(()=>{})
+ const post=(path:string,body:object)=>{
+  void fetch(endpoint+path,{method:'POST',redirect:'error',body:JSON.stringify(body),signal:AbortSignal.timeout(2000)}).catch(()=>{})
+ }
+ return {
+  prompt:(text:string,sessionId:string)=>post('/prompt',{sessionId,text}),
+  steering:(sessionId:string,supported:boolean)=>post('/steering',{sessionId,supported}),
  }
 }
 
@@ -92,9 +95,10 @@ function createMcpRelay(port:number){
  return {path:'/mcp/'+crypto.randomUUID(),token:crypto.randomUUID(),hosts,origins}
 }
 
-export function foregroundJobs(env:NodeJS.ProcessEnv,refresh:()=>void,options?:{mcpRelay?:boolean;cwd?:()=>string|undefined;onMode?:(mode:string|undefined)=>void;onPrompt?:(text:string,sessionId:string)=>void}){
+export function foregroundJobs(env:NodeJS.ProcessEnv,refresh:()=>void,options?:{mcpRelay?:boolean;cwd?:()=>string|undefined;onMode?:(mode:string|undefined)=>void;onSteering?:(supported:boolean)=>void;onPrompt?:(text:string,sessionId:string)=>void}){
  let session:string|undefined
  let opening:{sessionId:string;mode?:string}|undefined
+ let openingSteering:{sessionId:string;supported:boolean}|undefined
  const snapshots=new Map<string,BackgroundJob[]>()
  const path='/'+crypto.randomUUID()
  const images=new ImageRelay({enabled:false})
@@ -106,6 +110,13 @@ export function foregroundJobs(env:NodeJS.ProcessEnv,refresh:()=>void,options?:{
    if(!str(data?.sessionId)||(!str(data.mode)&&data.opening!==true))return new Response(null,{status:400})
    if(data.sessionId===session)options.onMode(str(data.mode))
    else if(data.opening===true||opening?.sessionId===data.sessionId)opening={sessionId:data.sessionId,mode:str(data.mode)}
+   return new Response(null,{status:204})
+  }
+  if(options?.onSteering&&request.method==='POST'&&url.pathname===path+'/steering'){
+   const data=await request.json() as {sessionId:string;supported:boolean}
+   if(!str(data?.sessionId)||typeof data.supported!=='boolean')return new Response(null,{status:400})
+   if(data.sessionId===session)options.onSteering(data.supported)
+   else openingSteering={sessionId:data.sessionId,supported:data.supported}
    return new Response(null,{status:204})
   }
   if(request.method==='POST'&&url.pathname===path+'/prompt'){
@@ -145,7 +156,11 @@ export function foregroundJobs(env:NodeJS.ProcessEnv,refresh:()=>void,options?:{
   if(id!==session){
    session=id
    options?.onMode?.(opening?.sessionId===id?opening?.mode:undefined)
-   if(id)opening=undefined
+   options?.onSteering?.(openingSteering?.sessionId===id&&openingSteering?.supported===true)
+   if(id){
+    opening=undefined
+    openingSteering=undefined
+   }
   }
   images.select(id)
  },jobs:()=>session?snapshots.get(session)??[]:[],images,close:()=>{images.close();server.stop(true)}}

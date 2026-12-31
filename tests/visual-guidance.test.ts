@@ -167,16 +167,16 @@ test('opt-out does not intercept provider executables, and native omp stays unto
  expect(native).toEqual({...original,TERN_ORCH_VISUALS:'1'})
 })
 
-test('native adapters still route through the gateway with visuals and steering disabled',()=>{
- for(const feature of ['TERN_ORCH_AUTO_APPROVE_MCP','TERN_ORCH_REMEMBER_MODE']){
+test('steering or another gateway feature routes adapters even with visuals disabled',()=>{
+ for(const feature of ['TERN_ORCH_STEERING_BRIDGE','TERN_ORCH_AUTO_APPROVE_MCP','TERN_ORCH_REMEMBER_MODE']){
   const env:NodeJS.ProcessEnv={PATH:process.env.PATH,TERN_ORCH_VISUALS:'0',TERN_ORCH_STEERING_BRIDGE:'0',TERN_ORCH_AUTO_APPROVE_MCP:'0',TERN_ORCH_REMEMBER_MODE:'0',[feature]:'1'}
   configureVisuals(env,'codex',shims)
   expect(env.TERN_ORCH_VISUAL_AGENT).toBe('codex')
   expect(env.TERN_ORCH_VISUAL_HINT).toBe('0')
  }
- const nativeDisabled:NodeJS.ProcessEnv={PATH:process.env.PATH,TERN_ORCH_VISUALS:'0',TERN_ORCH_AUTO_APPROVE_MCP:'0',TERN_ORCH_REMEMBER_MODE:'0'}
- configureVisuals(nativeDisabled,'codex',shims)
- expect(nativeDisabled.TERN_ORCH_VISUAL_AGENT).toBeUndefined()
+ const steeringOnly={TERN_ORCH_VISUALS:'0',TERN_ORCH_AUTO_APPROVE_MCP:'0',TERN_ORCH_REMEMBER_MODE:'0'}
+ for(const agent of ['codex','claude','agy','zcode','custom'])expect(gatewayEnabled(steeringOnly,agent)).toBe(true)
+ expect(gatewayEnabled(steeringOnly,'omp')).toBe(false)
 })
 
 const promptFixture=`require('node:readline').createInterface({input:process.stdin}).on('line',l=>{
