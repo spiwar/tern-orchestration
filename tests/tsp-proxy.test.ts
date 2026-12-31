@@ -1,5 +1,5 @@
 import {test,expect,vi,spyOn} from 'bun:test'
-import {wrappedReceipt} from '../omp-extension/tern-orchestration'
+import {wrappedReceipt,wrappedReceiptBatch} from '../omp-extension/tern-orchestration'
 import {markdownEmoji,withTemplate} from './helpers/emoji-template'
 import {TspProxy,type TspEvents,acpArgvAgent,acpChildEnv,apc,createInjectionWriter,createTrayBridge,inlineAgentNode,nativeCommandModeLabel,parseOsc7Path,stripShimsFromPath,tapeNode,trayFrame,trayNode,workerChatBlocks} from '../src/tsp-proxy'
 import {providerProfile} from '../src/provider-profiles'
@@ -3301,6 +3301,151 @@ test('wrapped omp upgrades only marked legacy peer rows and strips the marker fr
  expect(card.c[1].p.text).toBe('First line\n\nSecond line')
  expect(p.captureTranscript().at(-1)).toMatchObject({role:'assistant',text})
  expect(p['ompTurnBoundary']('custom')).toBe(true)
+})
+
+const b64ReceiptLines=(payload:string,width=46)=>{
+ const encoded=Buffer.from(payload,'utf8').toString('base64url')
+ const lines=['[tern-orch-b64]']
+ for(let i=0;i<encoded.length;i+=width)lines.push(encoded.slice(i,i+width))
+ lines.push('[/tern-orch-b64]')
+ return lines
+}
+
+test('encoded omp receipt batches mount one independently expandable card per worker receipt',()=>{
+ const other='w_fedcba9876543210'
+ const {p,injected}=setup([w(workerId,'done'),w(other,'failed')])
+ ompOpen(p)
+ const texts=[`Worker ${workerId} done: Alpha receipt.`,`Worker ${other} failed: Beta receipt.`]
+ const lines=wrappedReceiptBatch(texts).render(46)
+ expect(lines[0]).toBe('[tern-orch-b64]')
+ expect(lines.at(-1)).toBe('[/tern-orch-b64]')
+ expect(Buffer.from(lines.slice(1,-1).join(''),'base64url').toString('utf8')).toBe(JSON.stringify(texts))
+ const ops=ompOps(p,1,[...ompMount,customReceipt(lines)])
+ expect(ops).toContainEqual(['set','custom',{hidden:true}])
+ const first=ops.find(op=>op[0]==='add'&&op[1]==='orch.receipt.custom.0')![4]
+ const second=ops.find(op=>op[0]==='add'&&op[1]==='orch.receipt.custom.1')![4]
+ expect(first.p).toMatchObject({role:'omp.fleet.receipt',ref:workerId,status:'done'})
+ expect(second.p).toMatchObject({role:'omp.fleet.receipt',ref:other,status:'failed'})
+ expect(first.c[1].c[0].p.text).toBe('Alpha receipt.')
+ expect(second.c[1].c[0].p.text).toBe('Beta receipt.')
+ const opened=toggleRow(p,injected,'orch.receipt.custom.0',ompSurface)
+ expect(opened).toContainEqual(['set','orch.receipt.custom.0.detail',{role:'orch.receipt.detail.open'}])
+ expect(opened.some(op=>String(op[1]).startsWith('orch.receipt.custom.1'))).toBe(false)
+ expect(p.captureTranscript()).toMatchObject([{role:'assistant',text:texts.join('\n\n---\n\n')}])
+ expect(p['ompTurnBoundary']('custom')).toBe(true)
+})
+
+test('single-item encoded omp receipt batches decode like legacy encoded singles',()=>{
+ const {p}=setup([w(workerId,'done')])
+ ompOpen(p)
+ const text=`Worker ${workerId} done: Solo receipt.`
+ const ops=ompOps(p,1,[...ompMount,customReceipt(wrappedReceiptBatch([text]).render(46))])
+ expect(ops).toContainEqual(['set','custom',{hidden:true}])
+ const card=ops.find(op=>op[0]==='add'&&op[1]==='orch.receipt.custom.0')![4]
+ expect(card.p).toMatchObject({ref:workerId,status:'done'})
+ expect(card.c[1].c[0].p.text).toBe('Solo receipt.')
+ expect(ops.some(op=>op[0]==='add'&&op[1]==='orch.receipt.custom.1')).toBe(false)
+ expect(p.captureTranscript()[0].text).toBe(text)
+})
+
+test('encoded omp receipt batches never split separator text inside a receipt',()=>{
+ const other='w_fedcba9876543210'
+ const {p}=setup([w(workerId,'done'),w(other,'done')])
+ ompOpen(p)
+ const texts=[
+  `Worker ${workerId} done: Part one\n\n---\n\nPart two stays inside.`,
+  `Worker ${other} done: Sibling receipt.`,
+ ]
+ const ops=ompOps(p,1,[...ompMount,customReceipt(wrappedReceiptBatch(texts).render(46))])
+ const first=ops.find(op=>op[0]==='add'&&op[1]==='orch.receipt.custom.0')![4]
+ expect(first.c[1].c[0].p.text).toBe('Part one\n\n---\n\nPart two stays inside.')
+ expect(ops.some(op=>op[0]==='add'&&op[1]==='orch.receipt.custom.1')).toBe(true)
+ expect(ops.some(op=>op[0]==='add'&&op[1]==='orch.receipt.custom.2')).toBe(false)
+ expect(p.captureTranscript()[0].text).toBe(texts.join('\n\n---\n\n'))
+})
+
+test('encoded omp receipt batches keep Unicode and fake embedded markers inside single cards',()=>{
+ const other='w_fedcba9876543210'
+ const {p}=setup([w(workerId,'done'),w(other,'done')])
+ ompOpen(p)
+ const texts=[
+  `Worker ${workerId} done: 検証 🧪 complete.`,
+  `Worker ${other} done: Fake [tern-orch-b64] header [/tern-orch-b64] and [tern-orch-receipt] marker inside.`,
+ ]
+ const ops=ompOps(p,1,[...ompMount,customReceipt(wrappedReceiptBatch(texts).render(32))])
+ const first=ops.find(op=>op[0]==='add'&&op[1]==='orch.receipt.custom.0')![4]
+ const second=ops.find(op=>op[0]==='add'&&op[1]==='orch.receipt.custom.1')![4]
+ expect(first.c[1].c[0].p.text).toBe('検証 🧪 complete.')
+ expect(second.c[1].c[0].p.text).toBe('Fake [tern-orch-b64] header [/tern-orch-b64] and [tern-orch-receipt] marker inside.')
+ expect(ops.some(op=>op[0]==='add'&&op[1]==='orch.receipt.custom.2')).toBe(false)
+ expect(p.captureTranscript()[0].text).toBe(texts.join('\n\n---\n\n'))
+})
+
+test('encoded omp receipt batches keep widget references on individual cards',()=>{
+ const {p}=setup([w(workerId,'done')])
+ ompOpen(p)
+ const visual=JSON.stringify({widgets:[{id:'wg_1',title:'Review chart'}],annotations:2})
+ const texts=[`Worker ${workerId} done: Reviewed.\n[tern-orch-visual] ${visual}`]
+ const ops=ompOps(p,1,[...ompMount,customReceipt(wrappedReceiptBatch(texts).render(46))])
+ const card=ops.find(op=>op[0]==='add'&&op[1]==='orch.receipt.custom.0')![4]
+ expect(card.c[1].c[0].p.text).toBe('Reviewed.')
+ const visuals=card.c[1].c.find((node:any)=>node.id==='orch.receipt.custom.0.visuals')
+ expect(visuals.p.text).toContain('Review chart')
+ expect(visuals.p.text).toContain('2 parent annotations')
+})
+
+test('encoded omp receipt batches register worker questions with their question ids',()=>{
+ const other='w_fedcba9876543210'
+ const {p}=setup([{...w(workerId,'running'),waiting:true},w(other,'done')])
+ ompOpen(p)
+ const ask=`Worker ${workerId} asks: Deploy now? Options: yes, no. Use reply_to_worker("q_7", answer).`
+ const done=`Worker ${other} done: Sibling done.`
+ const ops=ompOps(p,1,[...ompMount,customReceipt(wrappedReceiptBatch([ask,done]).render(46))])
+ const card=ops.find(op=>op[0]==='add'&&op[1]==='orch.receipt.custom.0')![4]
+ expect(card.p).toMatchObject({ref:workerId,status:'asked'})
+ expect(card.c[1].c[0].p.text).toBe('Deploy now?')
+ expect(card.c[1].c.some((node:any)=>node.id==='orch.receipt.custom.0.options')).toBe(true)
+ expect(p['questionWorkers'].get('q_7')).toBe(workerId)
+ expect(ops.some(op=>op[0]==='add'&&op[1]==='orch.receipt.custom.1')).toBe(true)
+})
+
+test('narrow padded omp receipt batch rows resize without losing cards or transcript text',()=>{
+ const other='w_fedcba9876543210'
+ const {p}=setup([w(workerId,'done'),w(other,'done')])
+ ompOpen(p)
+ const texts=[`Worker ${workerId} done: Alpha receipt.`,`Worker ${other} done: Beta receipt.`]
+ ompOps(p,1,[...ompMount,customReceipt(wrappedReceiptBatch(texts).render(46))])
+ const padded=wrappedReceiptBatch(texts).render(20).map(line=>'  '+line+' \t')
+ const resized=ompOps(p,2,[['set','custom.rows',{lines:padded}]])
+ expect(resized).not.toContainEqual(['set','custom',{hidden:false}])
+ expect(resized.some(op=>op[0]==='add'&&String(op[1]).startsWith('orch.receipt.'))).toBe(false)
+ expect(p.captureTranscript()[0].text).toBe(texts.join('\n\n---\n\n'))
+ expect(p['ompTurnBoundary']('custom')).toBe(true)
+})
+
+test('mixed, empty, and malformed encoded omp receipt batches leave custom rows untouched',()=>{
+ const valid=`Worker ${workerId} done: Ok.`
+ const cases=[
+  JSON.stringify([valid,'not a receipt']),
+  JSON.stringify([valid,'[Remote job rj_abc done on host]']),
+  JSON.stringify([peerWake('Check this')]),
+  JSON.stringify([]),
+  JSON.stringify([42]),
+  JSON.stringify([[valid]]),
+  JSON.stringify(valid),
+  '["Worker '+workerId+' done: Ok."',
+  'hello',
+ ]
+ for(const payload of cases){
+  const {p}=setup([w(workerId,'done')])
+  ompOpen(p)
+  const lines=b64ReceiptLines(payload)
+  const ops=ompOps(p,1,[...ompMount,customReceipt(lines)])
+  expect(ops.some(op=>op[0]==='add'&&String(op[1]).startsWith('orch.receipt.'))).toBe(false)
+  expect(ops).not.toContainEqual(['set','custom',{hidden:true}])
+  expect(p['ompTurnBoundary']('custom')).toBe(false)
+  expect(p.captureTranscript()[0].text).toBe(lines.join('\n').trim())
+ }
 })
 
 for(const body of ['a'.repeat(421),Array(9).fill('line').join('\n'),'## **Long** `orch.peer` [notes](src/index.ts)\n'+'\n'.repeat(8)+'Body']){

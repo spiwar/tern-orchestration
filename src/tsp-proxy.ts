@@ -1381,16 +1381,31 @@ function wakeBlocks(text:string){
 const ompReceiptMarker='[tern-orch-receipt] '
 const ompEncodedMarker='[tern-orch-b64]'
 const ompEncodedEnd='[/tern-orch-b64]'
+const ompReceiptDelimiter='\n\n---\n\n'
+function decodeReceiptBatch(text:string){
+ if(!text.startsWith('['))return
+ let parsed:unknown
+ try{parsed=JSON.parse(text)}catch{return}
+ if(!Array.isArray(parsed)||!parsed.length)return
+ const texts:string[]=[]
+ for(const item of parsed){
+  if(typeof item!=='string'||!receiptPattern.test(item))return
+  texts.push(item)
+ }
+ return texts
+}
 function decodeOmpReceipt(raw:string){
- if(raw.startsWith(ompReceiptMarker))return {text:raw.slice(ompReceiptMarker.length),encoded:false}
- if(remoteReceiptPattern.test(raw))return {text:raw,encoded:false}
+ if(raw.startsWith(ompReceiptMarker))return {texts:[raw.slice(ompReceiptMarker.length)],encoded:false}
+ if(remoteReceiptPattern.test(raw))return {texts:[raw],encoded:false}
  if(!raw.startsWith(ompEncodedMarker)||!raw.endsWith(ompEncodedEnd))return
  const payload=raw.slice(ompEncodedMarker.length,-ompEncodedEnd.length).replace(/\s+/g,'')
  if(!payload||!/^[A-Za-z0-9_-]+$/.test(payload))return
  const text=Buffer.from(payload,'base64url').toString('utf8')
  if(Buffer.from(text,'utf8').toString('base64url')!==payload)return
+ const batch=decodeReceiptBatch(text)
+ if(batch)return {texts:batch,encoded:true}
  if(!receiptPattern.test(text)&&!remoteReceiptPattern.test(text)&&!parsePeerMessageWake(text))return
- return {text,encoded:true}
+ return {texts:[text],encoded:true}
 }
 function nodeContent(props:Record<string,unknown>){
  if(typeof props.text==='string')return props.text
@@ -2527,12 +2542,12 @@ export class TspProxy{
    const handoff=parseHandoffHeader(raw)
    const receipt=source?.role==='omp.custom'?decodeOmpReceipt(raw):undefined
    prompt.ompReceipt=!!receipt
-   const fullText=receipt?.text??raw
+   const fullText=receipt?receipt.texts.join(ompReceiptDelimiter):raw
    const receipts:ViewNode[]=[]
    const hidden=!!this.activeWorkerId
    if(handoff){const id='orch.handoff.'+root;receipts.push(handoffCardNode(id,handoff,fullText,hidden,!!prompt.expanded?.has(id)))}
    else if(this.surfaceKind!=='omp'||receipt){
-    const blocks=receipt?.encoded?[fullText]:wakeBlocks(fullText)
+    const blocks=receipt?.encoded?receipt.texts:wakeBlocks(fullText)
     for(const [i,block] of blocks.entries()){
      const wake=block.match(receiptPattern)
      if(wake){
@@ -2624,7 +2639,8 @@ export class TspProxy{
    if(!root||root.role==='omp.changelog'||root.role==='omp.thinking'||root.role==='omp.welcome.block'||root.role==='omp.status-block'||(root.chatPart&&!['prompt','reply'].includes(root.chatPart)))continue
    const isUser=root.role==='omp.user'||root.chatPart==='prompt'||(this.surfaceKind==='acp'&&this.wakePrompts.has(rootId)&&root.role!=='omp.assistant'&&root.k!=='tool')
    const raw=this.nodeText(rootId,true).trim()
-   const text=root.role==='omp.custom'?decodeOmpReceipt(raw)?.text??raw:raw
+   const decoded=root.role==='omp.custom'?decodeOmpReceipt(raw):undefined
+   const text=decoded?decoded.texts.join(ompReceiptDelimiter):raw
    const tools:HandoffToolSummary[]=[]
    if(!isUser)this.collectTools(rootId,tools)
    if(!text&&!tools.length)continue

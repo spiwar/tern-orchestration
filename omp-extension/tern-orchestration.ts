@@ -48,6 +48,8 @@ interface Context {
 
 const extensionId='tern-orchestration'
 const receiptType='tern-orch-receipt'
+const receiptSeparator='\n\n---\n\n'
+const workerCompletionText=/^Worker w_[\w-]+ (?:(?:done|failed|stopped)(?=[:.](?:\s|$))|finished(?= dispatch d_[\w-]+ without report_done\.(?:\s|$)))/
 const defaultBrokerPath=()=>process.platform==='win32'
  ?join(process.env.LOCALAPPDATA??join(homedir(),'AppData','Local'),'Tern','plugin-data',extensionId,'broker.json')
  :join(homedir(),'.local','share','tern','plugin-data',extensionId,'broker.json')
@@ -70,8 +72,7 @@ function component(text:string,limit=140){
  return {render:()=>lines,invalidate(){},isTranscriptBlockCompact:()=>true}
 }
 
-export function wrappedReceipt(content:string){
- const payload=Buffer.from(content,'utf8').toString('base64url')
+function wrappedPayload(payload:string){
  return {
   render(width:number){
    const size=Math.max(16,Math.floor(Number.isFinite(width)&&width>0?width:80))
@@ -83,6 +84,14 @@ export function wrappedReceipt(content:string){
   invalidate(){},
   isTranscriptBlockCompact:()=>true,
  }
+}
+
+export function wrappedReceipt(content:string){
+ return wrappedPayload(Buffer.from(content,'utf8').toString('base64url'))
+}
+
+export function wrappedReceiptBatch(texts:string[]){
+ return wrappedPayload(Buffer.from(JSON.stringify(texts),'utf8').toString('base64url'))
 }
 
 function workerLabel(worker:Pick<Worker,'name'|'agent'|'model'|'status'>){
@@ -1447,8 +1456,18 @@ let beforeAgentStartRegistered=false
   return component([icon+' Remote job '+job_id,state,host].join(' · ')+(summary?' — '+summary:''),1200)
  }
 
- pi.registerMessageRenderer(receiptType,(message:{content:string;details?:Receipt})=>{
+ pi.registerMessageRenderer(receiptType,(message:{content:string;details?:Receipt|{receipts:Receipt[]}})=>{
   const {content}=message
+  const details=message.details
+  if(details&&'receipts'in details){
+   const receipts=Array.isArray(details.receipts)?details.receipts.filter((receipt):receipt is Receipt=>!!receipt&&typeof receipt==='object'&&typeof receipt.wake?.text==='string'):[]
+   if(receipts.length){
+    if(wrapped)return wrappedReceiptBatch(receipts.map(receipt=>receipt.wake.text))
+    const lines=receipts.flatMap(receipt=>workerReceipt(receipt.wake.text,receipt.worker).render())
+    return {render:()=>lines,invalidate(){},isTranscriptBlockCompact:()=>true}
+   }
+  }
+  const worker=details&&!('receipts'in details)?details.worker:undefined
   if(wrapped&&/^(?:Worker w_[a-f0-9]+ |Peer message msg_[a-f0-9]+ |\[Remote job )/.test(content)){
    return wrappedReceipt(content)
   }
@@ -1457,7 +1476,7 @@ let beforeAgentStartRegistered=false
   }
   if(!wrapped&&content.startsWith('[Remote job '))return remoteReceipt(content)
   if(!content.startsWith('Worker w_'))return component(content,1200)
-  return workerReceipt(content,message.details?.worker)
+  return workerReceipt(content,worker)
  })
  pi.registerCommand('workers',{
   description:'Show current Tern workers',
@@ -1495,10 +1514,15 @@ let beforeAgentStartRegistered=false
   const controller=new AbortController()
   const {signal}=controller
   const pending=new Map<string,Receipt>()
+  const completions=new Map<string,Receipt>()
+  const asking=new Map<string,Receipt>()
   const unacknowledged=new Map<string,Wake>()
   let access:Registration|undefined
   let attempt:Promise<Registration>|undefined
   let flushTimer:ReturnType<typeof setTimeout>|undefined
+  let completionTimer:ReturnType<typeof setTimeout>|undefined
+  let questionTimer:ReturnType<typeof setTimeout>|undefined
+  let submission=Promise.resolve()
 
   function currentSession(){
    return !signal.aborted&&(!managed||sessionIdentity(ctx)===sessionId)
@@ -1544,36 +1568,88 @@ let beforeAgentStartRegistered=false
     wake.coordinatorId===undefined&&wake.generation===undefined
   }
 
-  function acknowledge(wake:Wake){
-   if(!canReceive(wake))return
-   const {id,coordinatorId,generation}=wake
-   unacknowledged.set(id,wake)
+  function queued(receipt:Receipt){
+   const {id}=receipt.wake
+   return pending.get(id)===receipt||completions.get(id)===receipt||asking.get(id)===receipt
+  }
+
+  function drop(receipt:Receipt){
+   const {id}=receipt.wake
+   if(pending.get(id)===receipt)pending.delete(id)
+   if(completions.get(id)===receipt)completions.delete(id)
+   if(asking.get(id)===receipt)asking.delete(id)
+  }
+
+  function acknowledge(wakes:Wake[]){
+   const receivable=wakes.filter(wake=>canReceive(wake))
+   if(!receivable.length)return
+   for(const wake of receivable)unacknowledged.set(wake.id,wake)
+   const {coordinatorId,generation}=receivable[0]
+   const ids=receivable.map(wake=>wake.id)
    const deadline=AbortSignal.any([signal,AbortSignal.timeout(1500)])
-   void api('/window/event',{kind:'wake_delivered',ev:{wake_ids:[id],pane,coordinatorId,generation}},deadline,access)
-    .then(result=>{if(result.ok&&unacknowledged.get(id)===wake)unacknowledged.delete(id)}).catch(()=>{})
+   void api('/window/event',{kind:'wake_delivered',ev:{wake_ids:ids,pane,coordinatorId,generation}},deadline,access)
+    .then(result=>{
+     const acknowledged=result.ok?new Set(ids):new Set<string>(Array.isArray(result.acknowledged)?result.acknowledged.filter((id:unknown):id is string=>typeof id==='string'):[])
+     for(const wake of receivable)if(acknowledged.has(wake.id)&&unacknowledged.get(wake.id)===wake)unacknowledged.delete(wake.id)
+    }).catch(()=>{})
+  }
+
+  function serializeSubmission<T>(operation:()=>Promise<T>){
+   const next=submission.then(operation,operation)
+   submission=next.then(()=>{},()=>{})
+   return next
+  }
+
+  async function submit(receipts:Receipt[],aside:boolean){
+   await serializeSubmission(async()=>{
+    if(!currentSession())return
+    const source=access
+    const confirmed=receipts.filter(receipt=>queued(receipt))
+    if(!confirmed.length)return
+    const first=confirmed[0].wake
+    if(!canReceive(first)){
+     for(const receipt of confirmed)drop(receipt)
+     return
+    }
+    if(source){
+     const deadline=AbortSignal.any([signal,AbortSignal.timeout(1500)])
+     if(aside){
+      const checked=await api('/api/coordinators/wake-check',{wake_ids:confirmed.map(receipt=>receipt.wake.id)},deadline,source)
+      if(access!==source||!currentSession())return
+      const outstanding=new Set<string>(Array.isArray(checked.pending)?checked.pending.filter((id:unknown):id is string=>typeof id==='string'):[])
+      for(const receipt of confirmed)if(!outstanding.has(receipt.wake.id))drop(receipt)
+     }else{
+      const valid=await api('/api/coordinators/validate',{pane,coordinatorId:first.coordinatorId,generation:first.generation},deadline,source)
+      if(access!==source||!currentSession())return
+      if(!valid.ok){
+       for(const receipt of confirmed)drop(receipt)
+       return
+      }
+     }
+    }
+    const ready=confirmed.filter(receipt=>queued(receipt)&&canReceive(receipt.wake))
+    if(!ready.length)return
+    if(!aside&&!ctx.isIdle())return
+    const wakes=ready.map(receipt=>receipt.wake)
+    pi.sendMessage({
+     customType:receiptType,
+     content:wakes.length===1?wakes[0].text:wakes.map(wake=>wake.text).join(receiptSeparator),
+     display:true,
+     details:wakes.length===1?ready[0]:{receipts:ready},
+    },aside?{deliverAs:'aside'}:{triggerTurn:true,deliverAs:'followUp'})
+    for(const receipt of ready){
+     drop(receipt)
+     delivered.add((receipt.wake.coordinatorId??'')+':'+receipt.wake.id)
+    }
+    acknowledge(wakes)
+   })
   }
 
   async function flush(){
    if(!currentSession()||!ctx.isIdle())return
    const receipt=pending.values().next().value
    if(!receipt)return
-   const {wake}=receipt
-   const {id,coordinatorId,generation}=wake
-   if(!canReceive(wake)){pending.delete(id);return}
-   const source=access
-   if(source){
-    const deadline=AbortSignal.any([signal,AbortSignal.timeout(1500)])
-    const valid=await api('/api/coordinators/validate',{pane,coordinatorId,generation},deadline,source)
-    if(pending.get(id)!==receipt||access!==source||!currentSession())return
-    if(!valid.ok){pending.delete(id);return}
-    if(!ctx.isIdle())return
-   }
-   pi.sendMessage({customType:receiptType,content:wake.text,display:true,details:receipt},{
-    triggerTurn:true,deliverAs:'followUp',
-   })
-   pending.delete(id)
-   delivered.add((coordinatorId??'')+':'+id)
-   acknowledge(wake)
+   await submit([receipt],false)
   }
 
   function scheduleFlush(){
@@ -1586,11 +1662,39 @@ let beforeAgentStartRegistered=false
    },100)
   }
 
+  function scheduleCompletion(){
+   if(!currentSession()||completionTimer||!completions.size)return
+   completionTimer=setTimeout(()=>{
+    completionTimer=undefined
+    void submit([...completions.values()],true).catch(()=>{}).finally(()=>scheduleCompletion())
+   },ctx.isIdle()?1000:100)
+  }
+
+  function scheduleQuestion(){
+   if(!currentSession()||questionTimer||!asking.size)return
+   questionTimer=setTimeout(()=>{
+    questionTimer=undefined
+    void Promise.all([...asking.values()].map(receipt=>submit([receipt],true).catch(()=>{}))).finally(()=>scheduleQuestion())
+   },100)
+  }
+
   function queue(receipt:Receipt){
    const {id,coordinatorId,questionId,workerId}=receipt.wake
    if(!canReceive(receipt.wake))return
    if(questionId&&workerId)questionWorkers.set(questionId,{id:workerId,name:receipt.worker?.name})
-   if(delivered.has((coordinatorId??'')+':'+id)){acknowledge(receipt.wake);return}
+   if(delivered.has((coordinatorId??'')+':'+id)){acknowledge([receipt.wake]);return}
+   if(questionId){
+    if(!asking.has(id)){
+     asking.set(id,receipt)
+     void submit([receipt],true).catch(()=>{}).finally(()=>scheduleQuestion())
+    }
+    return
+   }
+   if(workerId&&workerCompletionText.test(receipt.wake.text)){
+    if(!completions.has(id))completions.set(id,receipt)
+    scheduleCompletion()
+    return
+   }
    if(!pending.has(id))pending.set(id,receipt)
    scheduleFlush()
   }
@@ -1604,6 +1708,8 @@ let beforeAgentStartRegistered=false
      const changed=!previous||binding.generation!==previous.generation||binding.id!==previous.id||binding.readOnly!==previous.readOnly
      if(changed){
       pending.clear()
+      completions.clear()
+      asking.clear()
       unacknowledged.clear()
      }
      if(changed||binding.windowKey!==previous.windowKey){
@@ -1623,9 +1729,11 @@ let beforeAgentStartRegistered=false
     const {id,coordinatorId,generation}=event.wake
     if((coordinatorId!==undefined||generation!==undefined)&&!canReceive(event.wake))return
     pending.delete(id)
+    completions.delete(id)
+    asking.delete(id)
     unacknowledged.delete(id)
    }else if(event.type==='ping'){
-    for(const wake of unacknowledged.values())acknowledge(wake)
+    acknowledge([...unacknowledged.values()])
    }
   }
 
@@ -1676,6 +1784,8 @@ let beforeAgentStartRegistered=false
      attempt=undefined
      access=undefined
      pending.clear()
+     completions.clear()
+     asking.clear()
      unacknowledged.clear()
     }
     if(!currentSession())return
@@ -1984,8 +2094,12 @@ let beforeAgentStartRegistered=false
    stop(){
     controller.abort()
     clearTimeout(flushTimer)
+    clearTimeout(completionTimer)
+    clearTimeout(questionTimer)
     questionWorkers.clear()
     pending.clear()
+    completions.clear()
+    asking.clear()
     unacknowledged.clear()
     overseer.toolCache.clear()
     overseerTurn=false

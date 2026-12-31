@@ -3,10 +3,11 @@ import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {setTimeout as delay} from 'node:timers/promises'
-import extension from '../omp-extension/tern-orchestration'
+import extension,{wrappedReceiptBatch} from '../omp-extension/tern-orchestration'
 import {Broker} from '../src/broker'
 import {install,uninstall} from '../src/cli'
 import {toolsFor} from '../src/mcp-server'
+import {compactWake} from '../src/preamble'
 import {TraySession} from '../src/tray-session'
 import {apc,TspProxy} from '../src/tsp-proxy'
 
@@ -259,7 +260,7 @@ test('native tools, receipts, wake acknowledgement, and widget work with a live 
   customType:'tern-orch-receipt',display:true,
   details:{worker:{name:'Review',status:'done',model:'test-model',toolCount:0}},
  })
- expect(options).toEqual({triggerTurn:true,deliverAs:'followUp'})
+ expect(options).toEqual({deliverAs:'aside'})
  const {id}=message.details.wake
  await eventually(()=>broker.store.db.query('SELECT status FROM wakes WHERE id=?').get(id)&&
   (broker.store.db.query('SELECT status FROM wakes WHERE id=?').get(id) as {status:string}).status==='delivered')
@@ -817,6 +818,7 @@ for(const [tool,call,result] of [
  expect(compactLine(reply.renderCall({worker_id:'w_unknown',question_id:'q_unknown'}))).toBe(call+' w_unknown')
  const pending=broker.askCoordinator(worker_id,dispatch_id,'Which option?',undefined,'question')
  const question_id=await eventually(()=>mock.messages[0]?.message.details.wake.questionId)
+ expect(mock.messages[0].options).toEqual({deliverAs:'aside'})
  expect(compactLine(mock.renderers.get('tern-orch-receipt')!(mock.messages[0].message))).toMatch(/^\? Review asked · codex · \ds · 0 tools — Which option\?$/)
  expect(compactLine(reply.renderCall({question_id,answer}))).toBe(call+' Review · Use the default')
  const confirmation=await mock.call(tool,{question_id,answer})
@@ -1064,6 +1066,13 @@ function expectWrappedReceipt(lines:string[],content:string,width:number){
  expect(lines.slice(1,-1).join('')).toBe(Buffer.from(content,'utf8').toString('base64url'))
 }
 
+function expectWrappedBatch(lines:string[],texts:string[],width:number){
+ expect(lines[0]).toBe('[tern-orch-b64]')
+ expect(lines.at(-1)).toBe('[/tern-orch-b64]')
+ expect(lines.every(line=>line.length<=width)).toBe(true)
+ expect(lines.slice(1,-1).join('')).toBe(Buffer.from(JSON.stringify(texts),'utf8').toString('base64url'))
+}
+
 test('wrapped omp sends direct wakes and exposes worker controls without a widget',async()=>{
  const {broker,dir}=await setup()
  env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'pane',TERN_WINDOW_KEY:'window',TERN_ORCH_TSP_WRAPPED:'1'})
@@ -1083,7 +1092,7 @@ test('wrapped omp sends direct wakes and exposes worker controls without a widge
  expect(message.content).toContain('Review complete')
  expect(message.content).toContain('\n[tern-orch-visual] ')
  expect(message.content).toContain(widgetId)
- expect(options).toEqual({triggerTurn:true,deliverAs:'followUp'})
+ expect(options).toEqual({deliverAs:'aside'})
  expectWrappedReceipt(mock.renderers.get('tern-orch-receipt')!(message).render(100),message.content,100)
  mock.commands.get('workers')?.('',mock.context)
  expect(mock.notices[0]).toContain('Review complete')
@@ -1222,7 +1231,7 @@ test('native session switches isolate tools and queued receipts',async()=>{
  let validating=false
  broker.sessions.handle=async(req,path)=>{
   const response=await handle(req,path)
-  if(!validating&&path==='/api/coordinators/validate'){
+  if(!validating&&(path==='/api/coordinators/validate'||path==='/api/coordinators/wake-check')){
    validating=true
    await release.promise
   }
@@ -1260,7 +1269,6 @@ test('moving an omp pane keeps its pending receipt and uses the destination on r
  env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:pane,TERN_WINDOW_KEY:'first',TERN_ORCH_TSP_WRAPPED:'1',TERN_ORCH_CONNECTION:connection})
  let file=join(dir,'original.jsonl')
  const mock=mockPi(dir,{getSessionFile:()=>file,getSessionId:()=>'unused'})
- mock.context.isIdle=()=>false
  mock.start()
  await eventually(()=>broker.ompSubs.get(pane)?.size)
  const original=broker.coordinators.current(pane)!
@@ -1279,7 +1287,6 @@ test('moving an omp pane keeps its pending receipt and uses the destination on r
  cleanups.push(()=>tray.close(false))
  tray.start()
  await connected.promise
- mock.context.isIdle=()=>true
  const receipt=await eventually(()=>mock.messages[0])
  expect(receipt.message.details.wake.coordinatorId).toBe(original.id)
  await eventually(()=>broker.store.pendingWakesForCoordinator(original.id).length===0)
@@ -1324,7 +1331,7 @@ test('managed wrapped receipts remain compact and acknowledge replay without ano
  broker.reportDone(worker_id,dispatch_id,{outcome:'done',subject:'Reviewed',summary:'Review complete'})
  const {message,options}=await eventually(()=>mock.messages[0])
  expect(message.details.wake).toMatchObject({coordinatorId:binding.id,generation:binding.generation})
- expect(options).toEqual({triggerTurn:true,deliverAs:'followUp'})
+ expect(options).toEqual({deliverAs:'aside'})
  const rendered=mock.renderers.get('tern-orch-receipt')!(message)
  expect(rendered.isTranscriptBlockCompact()).toBe(true)
  expectWrappedReceipt(rendered.render(100),message.content,100)
@@ -1611,4 +1618,313 @@ test('wrapped omp does not publish without live registration or when unwrapped',
   headers:{authorization:'Bearer '+broker.token,'x-tern-pane':binding.pane,'x-tern-connection':binding.connection,'x-tern-generation':String(binding.generation)},
  }))
  expect(response.status).toBe(404)
+})
+
+test('worker completion bursts coalesce into one idle aside batch across seventeen workers',async()=>{
+ const {broker,dir}=await setup()
+ const pane='burst-pane',file=join(dir,'burst.jsonl')
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:pane,TERN_WINDOW_KEY:'window',TERN_ORCH_TSP_WRAPPED:undefined})
+ const mock=mockPi(dir,{getSessionFile:()=>file,getSessionId:()=>'burst'})
+ mock.start()
+ await eventually(()=>broker.ompSubs.get(pane)?.size||undefined)
+ const binding=broker.coordinators.current(pane)!
+ const pairs:[string,string][]=[]
+ for(let index=0;index<17;index++){
+  const {worker_id,dispatch_id}=(await mock.call('delegate_task',{task:'Task '+index,name:'Worker '+index})).details
+  pairs.push([worker_id,dispatch_id])
+ }
+ const expected:string[]=[]
+ const complete=(worker_id:string,dispatch_id:string,subject:string)=>{
+  expect(broker.reportDone(worker_id,dispatch_id,{outcome:'done',subject,summary:'Summary '+subject}).ok).toBe(true)
+  expected.push(compactWake({workerId:worker_id,outcome:'done',subject,summary:'Summary '+subject,dispatchId:dispatch_id}))
+ }
+ for(let index=0;index<17;index++)complete(pairs[index][0],pairs[index][1],'First '+index)
+ for(let index=0;index<17;index++){
+  const dispatch=broker.store.createDispatch({workerId:pairs[index][0],task:'Follow up '+index})
+  complete(pairs[index][0],dispatch.id,'Second '+index)
+ }
+ const third=broker.store.createDispatch({workerId:pairs[0][0],task:'Third pass'})
+ complete(pairs[0][0],third.id,'Third 0')
+ expect(expected).toHaveLength(35)
+ const {message,options}=await eventually(()=>mock.messages[0])
+ expect(options).toEqual({deliverAs:'aside'})
+ expect(message.customType).toBe('tern-orch-receipt')
+ expect(message.content).toBe(expected.join('\n\n---\n\n'))
+ expect(message.details.receipts.map((receipt:{wake:{text:string}})=>receipt.wake.text)).toEqual(expected)
+ expect(new Set(message.details.receipts.map((receipt:{wake:{workerId?:string}})=>receipt.wake.workerId)).size).toBe(17)
+ expect(mock.messages).toHaveLength(1)
+ await eventually(()=>broker.store.pendingWakesForCoordinator(binding.id).length===0)
+ const delivered=broker.store.db.query("SELECT count(*) AS n FROM wakes WHERE coordinatorId=? AND status='delivered'").get(binding.id) as {n:number}
+ expect(delivered.n).toBe(35)
+})
+
+test('busy coordinators receive worker completion asides promptly without waiting for idle',async()=>{
+ const {broker,dir}=await setup()
+ const pane='busy-pane',file=join(dir,'busy.jsonl')
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:pane,TERN_WINDOW_KEY:'window',TERN_ORCH_TSP_WRAPPED:undefined})
+ const mock=mockPi(dir,{getSessionFile:()=>file,getSessionId:()=>'busy'})
+ mock.start()
+ await eventually(()=>broker.ompSubs.get(pane)?.size||undefined)
+ const binding=broker.coordinators.current(pane)!
+ const pairs:[string,string][]=[]
+ for(let index=0;index<4;index++){
+  const {worker_id,dispatch_id}=(await mock.call('delegate_task',{task:'Task '+index,name:'Busy '+index})).details
+  pairs.push([worker_id,dispatch_id])
+ }
+ const expected:string[]=[]
+ const complete=(worker_id:string,dispatch_id:string,subject:string)=>{
+  expect(broker.reportDone(worker_id,dispatch_id,{outcome:'done',subject,summary:'Summary '+subject}).ok).toBe(true)
+  expected.push(compactWake({workerId:worker_id,outcome:'done',subject,summary:'Summary '+subject,dispatchId:dispatch_id}))
+ }
+ const flattened=()=>mock.messages.flatMap(({message})=>{
+  const details=message.details
+  return details&&Array.isArray(details.receipts)?details.receipts.map((receipt:{wake:{text:string}})=>receipt.wake.text):[details.wake.text]
+ })
+ mock.context.isIdle=()=>false
+ for(let index=0;index<4;index++)complete(pairs[index][0],pairs[index][1],'Busy '+index)
+ const deadline=Date.now()+900
+ while(flattened().length<4&&Date.now()<deadline)await delay(10)
+ expect(flattened()).toEqual(expected)
+ for(const {options} of mock.messages)expect(options).toEqual({deliverAs:'aside'})
+ const follow=await mock.call('send_to_worker',{worker_id:pairs[0][0],task:'Follow up',mode:'queue'})
+ expect(follow.details.delivery).toBe('started')
+ complete(pairs[0][0],follow.details.dispatch_id,'Follow')
+ await eventually(()=>flattened().length===5||undefined)
+ expect(flattened()).toEqual(expected)
+ for(const {options} of mock.messages)expect(options).toEqual({deliverAs:'aside'})
+ await eventually(()=>broker.store.pendingWakesForCoordinator(binding.id).length===0)
+})
+
+test('worker questions bypass the idle completion window with priority and answer inline',async()=>{
+ const {broker,dir}=await setup()
+ const pane='priority-pane',file=join(dir,'priority.jsonl')
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:pane,TERN_WINDOW_KEY:'window',TERN_ORCH_TSP_WRAPPED:undefined})
+ const mock=mockPi(dir,{getSessionFile:()=>file,getSessionId:()=>'priority'})
+ mock.start()
+ await eventually(()=>broker.ompSubs.get(pane)?.size||undefined)
+ const binding=broker.coordinators.current(pane)!
+ const ask=(await mock.call('delegate_task',{task:'Review',name:'Review'})).details
+ const first=(await mock.call('delegate_task',{task:'First',name:'First'})).details
+ const second=(await mock.call('delegate_task',{task:'Second',name:'Second'})).details
+ const expected:string[]=[]
+ const complete=(details:{worker_id:string;dispatch_id:string},subject:string)=>{
+  expect(broker.reportDone(details.worker_id,details.dispatch_id,{outcome:'done',subject,summary:'Summary '+subject}).ok).toBe(true)
+  expected.push(compactWake({workerId:details.worker_id,outcome:'done',subject,summary:'Summary '+subject,dispatchId:details.dispatch_id}))
+ }
+ const started=Date.now()
+ complete(first,'First')
+ complete(second,'Second')
+ const pending=broker.askCoordinator(ask.worker_id,ask.dispatch_id,'Which option?',undefined,'question')
+ const questionId=await eventually(()=>mock.messages[0]?.message.details?.wake?.questionId)
+ expect(Date.now()-started).toBeLessThan(900)
+ expect(mock.messages[0].options).toEqual({deliverAs:'aside'})
+ expect(mock.messages[0].message.content).toStartWith(`Worker ${ask.worker_id} asks: Which option?`)
+ expect(mock.messages[0].message.details.wake.workerId).toBe(ask.worker_id)
+ const confirmation=await mock.call('reply_to_worker',{question_id:questionId,answer:'Use A'})
+ expect(confirmation.details).toMatchObject({ok:true})
+ expect(await pending).toBe('Use A')
+ const rest=await eventually(()=>mock.messages.length>1?mock.messages.slice(1):undefined)
+ const flattened=rest.flatMap(({message,options})=>{
+  expect(options).toEqual({deliverAs:'aside'})
+  const details=message.details
+  return details&&Array.isArray(details.receipts)?details.receipts.map((receipt:{wake:{text:string}})=>receipt.wake.text):[details.wake.text]
+ })
+ expect(flattened).toEqual(expected)
+ await eventually(()=>broker.store.pendingWakesForCoordinator(binding.id).length===0)
+ mock.context.isIdle=()=>false
+ const busy=(await mock.call('delegate_task',{task:'Busy',name:'Busy'})).details
+ broker.askCoordinator(busy.worker_id,busy.dispatch_id,'Busy question?',undefined,'question')
+ const busyMessage=await eventually(()=>mock.messages.find(({message})=>message.content.includes('Busy question?')))
+ expect(busyMessage.options).toEqual({deliverAs:'aside'})
+ expect(busyMessage.message.details.wake.questionId).toBeString()
+})
+
+test('read_worker cancels a completion still inside the idle batch window',async()=>{
+ const {broker,dir}=await setup()
+ const pane='cancel-pane',file=join(dir,'cancel.jsonl')
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:pane,TERN_WINDOW_KEY:'window',TERN_ORCH_TSP_WRAPPED:undefined})
+ const mock=mockPi(dir,{getSessionFile:()=>file,getSessionId:()=>'cancel'})
+ mock.start()
+ await eventually(()=>broker.ompSubs.get(pane)?.size||undefined)
+ const binding=broker.coordinators.current(pane)!
+ const held=(await mock.call('delegate_task',{task:'Held',name:'Held'})).details
+ const kept=(await mock.call('delegate_task',{task:'Kept',name:'Kept'})).details
+ const expected:string[]=[]
+ const complete=(details:{worker_id:string;dispatch_id:string},subject:string)=>{
+  expect(broker.reportDone(details.worker_id,details.dispatch_id,{outcome:'done',subject,summary:'Summary '+subject}).ok).toBe(true)
+  expected.push(compactWake({workerId:details.worker_id,outcome:'done',subject,summary:'Summary '+subject,dispatchId:details.dispatch_id}))
+ }
+ complete(held,'Held')
+ complete(kept,'Kept')
+ await mock.call('read_worker',{worker_id:held.worker_id})
+ const {message,options}=await eventually(()=>mock.messages[0])
+ expect(options).toEqual({deliverAs:'aside'})
+ expect(message.content).toBe(expected[1])
+ expect(message.details.wake.workerId).toBe(kept.worker_id)
+ expect(mock.messages).toHaveLength(1)
+ const statusOf=(workerId:string)=>(broker.store.db.query('SELECT status FROM wakes WHERE workerId=?').get(workerId) as {status:string}).status
+ expect(statusOf(held.worker_id)).toBe('delivered')
+ expect(statusOf(kept.worker_id)).toBe('delivered')
+ await eventually(()=>broker.store.pendingWakesForCoordinator(binding.id).length===0)
+})
+
+test('worker wakes submit only broker-consented pending ids through wake-check',async()=>{
+ const {broker,dir}=await setup()
+ const pane='consent-pane',file=join(dir,'consent.jsonl')
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:pane,TERN_WINDOW_KEY:'window',TERN_ORCH_TSP_WRAPPED:undefined})
+ const route=broker.fetch.bind(broker)
+ let wakeChecks=0
+ broker.fetch=async(req,server)=>{
+  if(new URL(req.url).pathname==='/api/coordinators/wake-check')wakeChecks++
+  return route(req,server)
+ }
+ const mock=mockPi(dir,{getSessionFile:()=>file,getSessionId:()=>'consent'})
+ mock.start()
+ await eventually(()=>broker.ompSubs.get(pane)?.size||undefined)
+ const binding=broker.coordinators.current(pane)!
+ const dropped=(await mock.call('delegate_task',{task:'Dropped',name:'Dropped'})).details
+ const kept=(await mock.call('delegate_task',{task:'Kept',name:'Kept'})).details
+ const expected:string[]=[]
+ const complete=(details:{worker_id:string;dispatch_id:string},subject:string)=>{
+  expect(broker.reportDone(details.worker_id,details.dispatch_id,{outcome:'done',subject,summary:'Summary '+subject}).ok).toBe(true)
+  expected.push(compactWake({workerId:details.worker_id,outcome:'done',subject,summary:'Summary '+subject,dispatchId:details.dispatch_id}))
+ }
+ complete(dropped,'Dropped')
+ const droppedWake=(broker.store.db.query('SELECT id FROM wakes WHERE workerId=?').get(dropped.worker_id) as {id:string}).id
+ broker.store.db.run("UPDATE wakes SET status='delivered' WHERE id=?",[droppedWake])
+ complete(kept,'Kept')
+ const {message,options}=await eventually(()=>mock.messages[0])
+ expect(options).toEqual({deliverAs:'aside'})
+ expect(message.content).toBe(expected[1])
+ expect(message.details.wake.workerId).toBe(kept.worker_id)
+ expect(mock.messages).toHaveLength(1)
+ expect(wakeChecks).toBeGreaterThan(0)
+ await eventually(()=>broker.store.pendingWakesForCoordinator(binding.id).length===0)
+})
+
+test('replayed batch completions acknowledge without duplicate submissions',async()=>{
+ const {broker,dir}=await setup()
+ const pane='replay-pane',file=join(dir,'replay.jsonl')
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:pane,TERN_WINDOW_KEY:'window',TERN_ORCH_TSP_WRAPPED:undefined})
+ const mock=mockPi(dir,{getSessionFile:()=>file,getSessionId:()=>'replay'})
+ mock.start()
+ await eventually(()=>broker.ompSubs.get(pane)?.size||undefined)
+ const binding=broker.coordinators.current(pane)!
+ const first=(await mock.call('delegate_task',{task:'First',name:'First'})).details
+ const second=(await mock.call('delegate_task',{task:'Second',name:'Second'})).details
+ for(const details of [first,second])expect(broker.reportDone(details.worker_id,details.dispatch_id,{outcome:'done',subject:'Done',summary:'Summary'}).ok).toBe(true)
+ const {message,options}=await eventually(()=>mock.messages[0])
+ expect(options).toEqual({deliverAs:'aside'})
+ const receipts=message.details.receipts as {wake:{id:string};worker:unknown}[]
+ expect(receipts).toHaveLength(2)
+ await eventually(()=>broker.store.pendingWakesForCoordinator(binding.id).length===0)
+ for(const receipt of receipts){
+  broker.store.db.run("UPDATE wakes SET status='pending' WHERE id=?",[receipt.wake.id])
+  broker.emitMap(broker.ompSubs,pane,{type:'wake_coordinator',wake:receipt.wake,worker:receipt.worker})
+ }
+ await eventually(()=>broker.store.pendingWakesForCoordinator(binding.id).length===0)
+ expect(mock.messages).toHaveLength(1)
+})
+
+test('a session switch during the batch window leaves completions pending for the old coordinator',async()=>{
+ const {broker,dir}=await setup()
+ const pane='switch-window-pane',firstFile=join(dir,'first.jsonl'),secondFile=join(dir,'second.jsonl')
+ let file=firstFile
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:pane,TERN_WINDOW_KEY:'window',TERN_ORCH_TSP_WRAPPED:undefined})
+ const mock=mockPi(dir,{getSessionFile:()=>file,getSessionId:()=>'switch'})
+ mock.start()
+ await eventually(()=>broker.ompSubs.get(pane)?.size||undefined)
+ const original=broker.coordinators.current(pane)!
+ const delegated=(await mock.call('delegate_task',{task:'Review',name:'Review'})).details
+ expect(broker.reportDone(delegated.worker_id,delegated.dispatch_id,{outcome:'done',subject:'Held',summary:'Summary held'}).ok).toBe(true)
+ const expected=compactWake({workerId:delegated.worker_id,outcome:'done',subject:'Held',summary:'Summary held',dispatchId:delegated.dispatch_id})
+ file=secondFile
+ mock.handlers.get('session_switch')?.({reason:'new'},mock.context)
+ const current=await eventually(()=>{
+  const binding=broker.coordinators.current(pane)
+  return binding&&binding.id!==original.id?binding:undefined
+ })
+ await delay(1200)
+ expect(mock.messages).toHaveLength(0)
+ expect(broker.store.pendingWakesForCoordinator(original.id).map(wake=>wake.text)).toEqual([expected])
+ await eventually(()=>broker.ompSubs.get(pane)?.size||undefined)
+ const fresh=(await mock.call('delegate_task',{task:'Fresh',name:'Fresh'})).details
+ expect(broker.reportDone(fresh.worker_id,fresh.dispatch_id,{outcome:'done',subject:'Fresh',summary:'Summary fresh'}).ok).toBe(true)
+ const {message,options}=await eventually(()=>mock.messages[0])
+ expect(options).toEqual({deliverAs:'aside'})
+ expect(message.content).toBe(compactWake({workerId:fresh.worker_id,outcome:'done',subject:'Fresh',summary:'Summary fresh',dispatchId:fresh.dispatch_id}))
+ expect(message.details.wake.coordinatorId).toBe(current.id)
+ await eventually(()=>broker.store.pendingWakesForCoordinator(current.id).length===0)
+})
+
+test('failed delivery acknowledgements retry only unacknowledged wake ids on ping',async()=>{
+ const {broker,dir}=await setup()
+ const pane='ack-pane',file=join(dir,'ack.jsonl')
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:pane,TERN_WINDOW_KEY:'window',TERN_ORCH_TSP_WRAPPED:undefined})
+ const route=broker.fetch.bind(broker)
+ let failAcks=true,ackPosts=0
+ broker.fetch=async(req,server)=>{
+  const url=new URL(req.url)
+  if(url.pathname==='/window/event'&&req.method==='POST'){
+   ackPosts++
+   if(failAcks)return Response.json({ok:false})
+  }
+  return route(req,server)
+ }
+ const mock=mockPi(dir,{getSessionFile:()=>file,getSessionId:()=>'ack'})
+ mock.start()
+ await eventually(()=>broker.ompSubs.get(pane)?.size||undefined)
+ const binding=broker.coordinators.current(pane)!
+ const first=(await mock.call('delegate_task',{task:'First',name:'First'})).details
+ const second=(await mock.call('delegate_task',{task:'Second',name:'Second'})).details
+ for(const details of [first,second])expect(broker.reportDone(details.worker_id,details.dispatch_id,{outcome:'done',subject:'Done',summary:'Summary'}).ok).toBe(true)
+ const {message}=await eventually(()=>mock.messages[0])
+ expect(message.details.receipts).toHaveLength(2)
+ await delay(300)
+ expect(broker.store.pendingWakesForCoordinator(binding.id)).toHaveLength(2)
+ expect(mock.messages).toHaveLength(1)
+ failAcks=false
+ const before=ackPosts
+ broker.emitMap(broker.ompSubs,pane,{type:'ping'})
+ await eventually(()=>broker.store.pendingWakesForCoordinator(binding.id).length===0)
+ expect(ackPosts).toBeGreaterThan(before)
+ expect(mock.messages).toHaveLength(1)
+ const fresh=(await mock.call('delegate_task',{task:'Fresh',name:'Fresh'})).details
+ expect(broker.reportDone(fresh.worker_id,fresh.dispatch_id,{outcome:'done',subject:'Fresh',summary:'Summary fresh'}).ok).toBe(true)
+ await eventually(()=>mock.messages.length===2||undefined)
+ await eventually(()=>broker.store.pendingWakesForCoordinator(binding.id).length===0)
+ const settled=ackPosts
+ broker.emitMap(broker.ompSubs,pane,{type:'ping'})
+ await delay(300)
+ expect(ackPosts).toBe(settled)
+})
+
+test('batch receipts render one compact line per receipt standalone and wrapped base64url framing',async()=>{
+ const {dir}=await setup()
+ const workerId=(char:string)=>'w_'+char.repeat(16)
+ const texts=[
+  compactWake({workerId:workerId('a'),outcome:'done',subject:'First',summary:'Summary one',dispatchId:'d_'+'1'.repeat(16)}),
+  compactWake({workerId:workerId('b'),outcome:'failed',subject:'Second',summary:'Summary two',dispatchId:'d_'+'2'.repeat(16)}),
+ ]
+ const receipts=texts.map((text,index)=>({
+  wake:{id:'wake_'+index,kind:'wake_coordinator',text,workerId:workerId(index===0?'a':'b'),dispatchId:'d_'+String(index+1).repeat(16),coordinatorId:'c_1',generation:1},
+  worker:{name:'Worker '+index,agent:'codex',model:'test-model',status:index===0?'done':'failed',toolCount:index,elapsedMs:1000*(index+1),summary:index===0?'Summary one':'Summary two'},
+ }))
+ const message={content:texts.join('\n\n---\n\n'),details:{receipts}}
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'pane',TERN_ORCH_TSP_WRAPPED:undefined})
+ const standalone=mockPi(dir).renderers.get('tern-orch-receipt')!
+ expect(standalone(message).render(140)).toEqual([
+  '✓ Worker 0 finished · test-model · 1s · 0 tools — Summary one',
+  '▲ Worker 1 failed · test-model · 2s · 1 tool — Summary two',
+ ])
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'pane',TERN_ORCH_TSP_WRAPPED:'1'})
+ const wrapped=mockPi(dir).renderers.get('tern-orch-receipt')!
+ for(const width of [140,46,24])expectWrappedBatch(wrapped(message).render(width),texts,width)
+ expectWrappedBatch(wrappedReceiptBatch(texts).render(46),texts,46)
+ const embedded=texts.join('\n\n---\n\n')
+ const single={content:embedded,details:{wake:{id:'wake_x',kind:'wake_coordinator',text:embedded,workerId:workerId('a')},worker:receipts[0].worker}}
+ for(const width of [140,46])expectWrappedReceipt(wrapped(single).render(width),embedded,width)
+ env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'pane',TERN_ORCH_TSP_WRAPPED:undefined})
+ const native=mockPi(dir).renderers.get('tern-orch-receipt')!
+ expect(native(single).render(140)).toHaveLength(1)
 })
