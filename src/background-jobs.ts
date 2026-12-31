@@ -42,6 +42,14 @@ export function jobPublisher(endpoint?:string){
  }
 }
 
+export function promptPublisher(endpoint?:string){
+ if(!endpoint||!/^http:\/\/127\.0\.0\.1:\d+\/[a-f0-9-]+$/.test(endpoint))return
+ const url=endpoint+'/prompt'
+ return (text:string,sessionId:string)=>{
+  void fetch(url,{method:'POST',redirect:'error',body:JSON.stringify({sessionId,text}),signal:AbortSignal.timeout(2000)}).catch(()=>{})
+ }
+}
+
 async function relayMcp(request:Request,env:NodeJS.ProcessEnv,cwd?:()=>string|undefined){
  const {brokerInfo,coordinatorMcpEnv,handleMcpHttp,mcpError,mcpVersionError}=await import('./mcp-server')
  const version=request.headers.get('mcp-protocol-version')
@@ -84,7 +92,7 @@ function createMcpRelay(port:number){
  return {path:'/mcp/'+crypto.randomUUID(),token:crypto.randomUUID(),hosts,origins}
 }
 
-export function foregroundJobs(env:NodeJS.ProcessEnv,refresh:()=>void,options?:{mcpRelay?:boolean;cwd?:()=>string|undefined;onMode?:(mode:string|undefined)=>void}){
+export function foregroundJobs(env:NodeJS.ProcessEnv,refresh:()=>void,options?:{mcpRelay?:boolean;cwd?:()=>string|undefined;onMode?:(mode:string|undefined)=>void;onPrompt?:(text:string,sessionId:string)=>void}){
  let session:string|undefined
  let opening:{sessionId:string;mode?:string}|undefined
  const snapshots=new Map<string,BackgroundJob[]>()
@@ -98,6 +106,13 @@ export function foregroundJobs(env:NodeJS.ProcessEnv,refresh:()=>void,options?:{
    if(!str(data?.sessionId)||(!str(data.mode)&&data.opening!==true))return new Response(null,{status:400})
    if(data.sessionId===session)options.onMode(str(data.mode))
    else if(data.opening===true||opening?.sessionId===data.sessionId)opening={sessionId:data.sessionId,mode:str(data.mode)}
+   return new Response(null,{status:204})
+  }
+  if(request.method==='POST'&&url.pathname===path+'/prompt'){
+   const data=await request.json() as {sessionId:string;text?:string}
+   const text=str(data?.text)
+   if(!str(data?.sessionId)||!text)return new Response(null,{status:400})
+   if(data.sessionId===session)options?.onPrompt?.(text,data.sessionId)
    return new Response(null,{status:204})
   }
   if(relay&&url.pathname===relay.path){

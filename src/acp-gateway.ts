@@ -1,4 +1,4 @@
-import {BackgroundJobs,jobPublisher,type BackgroundJob} from './background-jobs'
+import {BackgroundJobs,jobPublisher,promptPublisher,type BackgroundJob} from './background-jobs'
 import {publishFork,validFork,type ForkEdge} from './session-lineage'
 import {spawn,type ChildProcess} from 'node:child_process'
 import {overseerGatewayConfigured,overseerGatewayMiddleware} from './overseer-gateway'
@@ -21,6 +21,16 @@ const isRequest=(message:AcpMessage)=>hasId(message)&&typeof message.method==='s
 const isResponse=(message:AcpMessage)=>hasId(message)&&message.method===undefined&&('result' in message||'error' in message)
 const isCancel=(message:AcpMessage)=>message.method==='$/cancel_request'||message.method==='$/cancelRequest'||message.method==='session/cancel'
 const sessionOf=(value:unknown):string|undefined=>isObject(value)&&typeof value.sessionId==='string'&&value.sessionId||undefined
+const promptText=(prompt:unknown):string|undefined=>{
+ if(typeof prompt==='string')return prompt
+ if(!Array.isArray(prompt))return
+ const parts:string[]=[]
+ for(const block of prompt){
+  const text=typeof block==='string'?block:isObject(block)&&block.type==='text'&&typeof block.text==='string'?block.text:undefined
+  if(text!==undefined)parts.push(text)
+ }
+ return parts.length?parts.join('\n'):undefined
+}
 const parse=(frame:AcpFrame)=>{
  try{
   const value=JSON.parse(String(frame))
@@ -226,8 +236,10 @@ export class AcpGateway{
  private readonly out:Record<AcpDirection,Send>
  private closedReason?:string
  private readonly onInterrupt?:(sessionId:string)=>void
- constructor(opts:{sendToAgent:Send;sendToClient:Send;middleware?:AcpMiddleware[];facts?:AcpStateFacts;onInterrupt?:(sessionId:string)=>void}){
+ private readonly onPrompt?:(text:string,sessionId:string)=>void
+ constructor(opts:{sendToAgent:Send;sendToClient:Send;middleware?:AcpMiddleware[];facts?:AcpStateFacts;onInterrupt?:(sessionId:string)=>void;onPrompt?:(text:string,sessionId:string)=>void}){
   this.onInterrupt=opts.onInterrupt
+  this.onPrompt=opts.onPrompt
   this.out={toAgent:opts.sendToAgent,toClient:opts.sendToClient}
   this.middleware=opts.middleware??[]
   this.facts=opts.facts??new AcpStateFacts()
@@ -344,6 +356,17 @@ export class AcpGateway{
   this.router.track('toAgent',current).optional=optional
   this.facts.observeRequest(current)
   this.out.toAgent(current===message?frame:current)
+  this.observePrompt(message)
+ }
+ private observePrompt(message:AcpMessage){
+  if(!this.onPrompt||message.method!=='session/prompt')return
+  const params=message.params
+  if(message.replay===true||params?.replay===true||params?._meta?.replay===true)return
+  const sessionId=sessionOf(params)
+  if(!sessionId||isUserPrompt(params?.prompt))return
+  const text=promptText(params?.prompt)
+  if(!text?.trim())return
+  this.onPrompt(text,sessionId)
  }
  private async finishClientAsync(message:AcpMessage,frame:AcpFrame,startIndex:number,current:AcpMessage,optional:PendingAcpRequest['optional'],pending:PromiseLike<AcpHookResult|AcpOptionalTransform>){
   try{
@@ -536,8 +559,10 @@ export async function runAcpGateway(command:string[],opts:AcpGatewayRunOptions={
   ...(overseer?[overseer]:[]),
   ...(opts.middleware??[]),
  ]
+ const publishPrompt=promptPublisher(TERN_ORCH_JOB_SINK)
  const gateway=new AcpGateway({
   middleware,facts:opts.facts,
+  onPrompt:publishPrompt?(text,sessionId)=>{if(!finished&&!agentIn.destroyed&&!agentIn.writableEnded)publishPrompt(text,sessionId)}:undefined,
   onInterrupt:managed&&provider&&provider!=='omp'
    ?sessionId=>{void interruptRemote(provider,baseEnv,sessionId)}
    :undefined,

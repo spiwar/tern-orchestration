@@ -7351,7 +7351,7 @@ export function createTrayBridge(o:{
  }
  return {
   tick(){attach();wakes?.tick()},
-  observed(text:string){attach();wakes?.observed(text);wakes?.tick()},
+  observed(text:string,sessionId?:string){attach();wakes?.observed(text,sessionId);wakes?.tick()},
   async toolDetail(query:ToolDetailQuery){
    const ready=snapshot
    if(!await ready.promise||ready!==snapshot)return
@@ -7485,6 +7485,7 @@ export async function runTspWrap(argv:string[]){
  const foreground=sourceAgent&&!isOmp?foregroundJobs(childEnv,()=>proxy.refreshTray(),{
   mcpRelay,cwd:()=>proxy.currentCwd,
   onMode:mode=>proxy.setLiveMode(mode),
+  onPrompt:(text,sessionId)=>bridge.observed(text,sessionId),
  }):undefined
  if(isOmp&&!/[/\\]/.test(argv[0])){
   const exe=process.platform==='win32'?'omp.exe':'omp'

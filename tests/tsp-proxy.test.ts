@@ -17,6 +17,7 @@ import type {CoordinatorBinding,NativeAgent,ToolEvent,TrayWorkerSnapshot,WorkerV
 import {widgetNode,type WidgetSpec} from '../src/widget-nodes'
 import {fleetJobs} from '../src/fleet-chrome'
 import type {BackgroundJob} from '../src/background-jobs'
+import type {AcpWakes} from '../src/acp-wakes'
 
 test('stripShimsFromPath removes Windows shim entries while preserving the remaining PATH',()=>{
  const before='C:\\Program Files (x86)\\Agent Tools\\bin'
@@ -2903,6 +2904,29 @@ test('a handoff prompt quoting a transferred delegate mounts only the handoff ca
  expect(head.c[7].c.map((n:any)=>n.id)).toEqual([id+'.meta',id+'.chev'])
  expect(head.c[7].c[0].p).toEqual({text:'1/1 turns · 1 worker'})
  expect(head.c[7].c[1].p).toMatchObject({role:'orch.chev',text:'▸'})
+})
+
+test('ACP wake observation keeps the strict omp.user/prompt criterion and unrelated rows never clear a pending send',()=>{
+ const observed:string[]=[]
+ const {p}=setup([])
+ p.setAcpWakes({observed:(text:string)=>{observed.push(text)},tick(){}} as unknown as AcpWakes)
+ const wake='Review the parser changes'
+ p['acpUserSendPending']=true
+ acpOps(p,1,[['add','plain','main',null,{id:'plain',k:'col',c:[{id:'plain.md',k:'md',p:{text:wake}}]}]])
+ expect(observed).toEqual([])
+ expect(p['acpUserSendPending']).toBe(true)
+ acpOps(p,2,[['add','wrapped','main',null,{id:'wrapped',k:'col',c:[{id:'wrapped.bubble',k:'col',p:{role:'omp.user'},c:[{id:'wrapped.md',k:'md',p:{text:wake}}]}]}]])
+ expect(observed).toEqual([])
+ expect(p['acpUserSendPending']).toBe(true)
+ acpOps(p,3,[userPrompt('classic',wake)])
+ expect(observed).toEqual([wake])
+ expect(p['acpUserSendPending']).toBe(false)
+ p['acpUserSendPending']=true
+ acpOps(p,4,[userPrompt('marked',wake,{chatPart:'prompt'})])
+ expect(observed).toEqual([wake,wake])
+ expect(p['acpUserSendPending']).toBe(false)
+ acpOps(p,5,[['add','assistant','main',null,{id:'assistant',k:'col',p:{role:'omp.assistant'},c:[{id:'assistant.md',k:'md',p:{text:wake}}]}]])
+ expect(observed).toEqual([wake,wake])
 })
 
 test('native omp handoff survives late tray binding, toggles open and follows its prompt through replacement, removal and replay',()=>{

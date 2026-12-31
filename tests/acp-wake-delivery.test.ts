@@ -4,6 +4,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {Broker} from '../src/broker'
 import {TraySession} from '../src/tray-session'
+import {foregroundJobs} from '../src/background-jobs'
 import {TspProxy,apc,createTrayBridge} from '../src/tsp-proxy'
 import type {CoordinatorBinding,TrayWorkerSnapshot} from '../src/types'
 
@@ -19,7 +20,7 @@ interface BrokerEnv{
  close:()=>Promise<void>
 }
 
-interface ClientOptions{pane:string;windowKey?:string;provider?:string;sessionId?:string}
+interface ClientOptions{pane:string;windowKey?:string;provider?:string;sessionId?:string;promptSink?:boolean}
 
 interface Client{
  route:{pane:string;windowKey:string;connection:string;provider:string}
@@ -40,6 +41,8 @@ interface Client{
  waitSend:(count:number)=>Promise<void>
  waitResponse:(path:string,predicate?:(request:RecordedRequest)=>boolean)=>Promise<RecordedRequest>
  sends:()=>{ev:string;sf:string;id:string;text:string}[]
+ foreground:ReturnType<typeof foregroundJobs>|undefined
+ postPrompt:(sessionId:string,text:string)=>Promise<Response>
 }
 
 function acpSends(writes:string[]){
@@ -140,6 +143,11 @@ function client(env:BrokerEnv,options:ClientOptions):Client{
   setModel:model=>tray.setModel(model),
   isReadOnly:()=>tray.readOnly,
  })
+ const jobEnv:NodeJS.ProcessEnv={}
+ const foreground=options.promptSink?foregroundJobs(jobEnv,()=>{},{mcpRelay:false,onPrompt:(text,sessionId)=>bridge.observed(text,sessionId)}):undefined
+ const postPrompt=(sessionId:string,text:string)=>fetch(jobEnv.TERN_ORCH_JOB_SINK!+'/prompt',{
+  method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({sessionId,text}),
+ })
  proxy=new TspProxy({
   workers:()=>workers,readOnly:()=>tray.readOnly,action(){},
   modeChanged:bridge.modeChanged,modelChanged:bridge.modelChanged,
@@ -224,9 +232,9 @@ function client(env:BrokerEnv,options:ClientOptions):Client{
   tray.start()
   await snapshot
  }
- const close=async()=>{await tray.close(true)}
+ const close=async()=>{foreground?.close();await tray.close(true)}
  env.clients.push({close})
- return{route,writes,messages,requests,tray,start,close,mount,setReady,echo,binding,headers,complete,waitMessage,waitNextMessage,waitSend,waitResponse,sends}
+ return{route,writes,messages,requests,tray,start,close,mount,setReady,echo,binding,headers,complete,waitMessage,waitNextMessage,waitSend,waitResponse,sends,foreground,postPrompt}
 }
 
 test('ACP completion stays pending over the tray until its matching prompt is observed and acknowledged once',async()=>{
@@ -507,5 +515,69 @@ test('unflagged ACP coordinators keep legacy window wake delivery and wake-free 
   expect(env.broker.store.pendingWake(wake.id)).toBeUndefined()
   const reconnected=await openStream(env,windowPath,windowHeaders)
   expect((await reconnected.wait(event=>event.type==='snapshot')).wakes).toEqual([])
+ }finally{await env.close()}
+})
+
+test('gateway POST /prompt confirms the surviving wake of an answered batch without echo, replay, user or session bleed',async()=>{
+ const env=await brokerEnv()
+ try{
+  const owner=client(env,{pane:'acp-prompt',sessionId:'session-1',promptSink:true})
+  await owner.start()
+  owner.mount()
+  owner.foreground!.select('session-1')
+  owner.setReady(false)
+  const first=await owner.complete('Batched completion wake')
+  await owner.waitMessage(message=>message.type==='wake_coordinator'&&message.wake.id===first.wake.id)
+  const {worker_id,dispatch_id}=await env.broker.delegate({task:'Review parser'},owner.binding())
+  const asked=env.broker.askCoordinator(worker_id,dispatch_id,'Allow the review?',['yes','no'],'permission')
+  const question=env.broker.store.pendingQuestionsForWorker(worker_id)[0]!
+  const questionWake=env.broker.store.pendingWakesForCoordinator(owner.binding().id).find(item=>item.workerId===worker_id)!
+  await owner.waitMessage(message=>message.type==='wake_coordinator'&&message.wake.id===questionWake.id)
+  owner.setReady(true)
+  await owner.waitSend(1)
+  const [send]=owner.sends()
+  expect(send.text.split('\n\n---\n\n').sort()).toEqual([first.wake.text,questionWake.text].sort())
+  const batchText=send.text
+  const ackCount=()=>owner.requests.filter(request=>request.path==='/window/event').length
+
+  const cancelled=owner.waitMessage(message=>message.type==='cancel_wake'&&message.wake.id===questionWake.id)
+  const reply=await env.broker.fetch(new Request(env.broker.url+'/api/workers/'+worker_id+'/reply',{
+   method:'POST',headers:{...owner.headers(),'content-type':'application/json'},
+   body:JSON.stringify({question_id:question.id,answer:'yes'}),
+  }))
+  expect(reply.status).toBe(200)
+  await cancelled
+  expect(await asked).toBe('yes')
+  expect(ackCount()).toBe(0)
+
+  const ack=owner.waitResponse('/window/event',request=>request.body?.ev?.wake_ids?.includes(first.wake.id))
+  expect((await owner.postPrompt('session-1',batchText)).ok).toBe(true)
+  await ack
+  expect(ackCount()).toBe(1)
+  expect(owner.requests.filter(request=>request.path==='/window/event')[0]!.body.ev.wake_ids).toEqual([first.wake.id])
+  expect(env.broker.store.pendingWake(first.wake.id)).toBeUndefined()
+  expect(owner.sends()).toHaveLength(1)
+
+  await owner.postPrompt('session-1','Manual prompt unrelated to any wake')
+  await new Promise(resolve=>setTimeout(resolve,100))
+  expect(ackCount()).toBe(1)
+
+  const third=await owner.complete('Next completion after gateway confirmation')
+  await owner.waitSend(2)
+  expect(owner.sends()[1]!.text).toBe(third.wake.text)
+  await owner.postPrompt('session-2',third.wake.text)
+  await new Promise(resolve=>setTimeout(resolve,100))
+  expect(ackCount()).toBe(1)
+  const nextAck=owner.waitResponse('/window/event',request=>request.body?.ev?.wake_ids?.includes(third.wake.id))
+  expect((await owner.postPrompt('session-1',third.wake.text)).ok).toBe(true)
+  await nextAck
+  expect(ackCount()).toBe(2)
+  expect(owner.requests.filter(request=>request.path==='/window/event')[1]!.body.ev.wake_ids).toEqual([third.wake.id])
+  expect(env.broker.store.pendingWake(third.wake.id)).toBeUndefined()
+
+  const afterAck=owner.waitNextMessage(message=>message.type==='snapshot')
+  owner.tray['stream']?.abort()
+  expect((await afterAck).wakes).toEqual([])
+  expect(owner.sends()).toHaveLength(2)
  }finally{await env.close()}
 })

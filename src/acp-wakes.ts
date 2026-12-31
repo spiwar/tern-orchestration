@@ -23,7 +23,7 @@ type AcpWakesOptions={
  send:(text:string)=>void
 }
 
-type SentBatch={match:string;wakes:Map<string,AcpWake>}
+type SentBatch={match:string;wakes:Map<string,AcpWake>;sentAt:number}
 
 const batchSeparator='\n\n---\n\n'
 const settledLimit=512
@@ -98,15 +98,21 @@ export class AcpWakes{
  tick(){
   this.driveAck()
   const binding=this.binding
-  if(!binding||!this.synced||binding.readOnly||this.checking||this.batches.length||!this.pending.length)return
+  if(!binding||!this.synced||binding.readOnly||this.checking||!this.pending.length)return
   const ready=!!this.options.ready()
   if(ready&&!this.lastReady)this.checkRetryAt=0
   this.lastReady=ready
-  if(ready)this.driveSend()
+  if(!ready)return
+  if(this.batches.length&&Date.now()-this.batches[this.batches.length-1].sentAt<retryCeiling)return
+  this.driveSend()
  }
 
- observed(text:string){
+ observed(text:string,sessionId?:string){
   if(typeof text!=='string')return
+  if(sessionId!==undefined){
+   const binding=this.binding
+   if(!binding||binding.readOnly||!binding.sessionId||binding.sessionId!==sessionId)return
+  }
   const prompt=text.replace(/\r\n/g,'\n').trim()
   const index=this.batches.findIndex(batch=>batch.match===prompt)
   if(index<0)return
@@ -317,9 +323,18 @@ export class AcpWakes{
 
  private driveSend(){
   const binding=this.binding
-  if(!binding||!this.synced||binding.readOnly||this.checking||this.batches.length||!this.pending.length)return
+  if(!binding||!this.synced||binding.readOnly||this.checking||!this.pending.length)return
   if(Date.now()<this.checkRetryAt)return
-  const unsent=this.pending
+  let unsent=this.pending
+  if(this.batches.length){
+   const taken=new Set(this.batches.map(batch=>batch.match))
+   unsent=unsent.filter(wake=>!taken.has(wake.text.replace(/\r\n/g,'\n').trim()))
+   if(unsent.length){
+    const candidate=unsent.map(wake=>wake.text).join(batchSeparator).replace(/\r\n/g,'\n').trim()
+    if(taken.has(candidate))unsent=unsent.slice(0,1)
+   }
+  }
+  if(!unsent.length)return
   const ids=unsent.map(wake=>wake.id)
   const epoch=this.epoch
   const seq=++this.checkSeq
@@ -344,10 +359,12 @@ export class AcpWakes{
    this.checkBackoff=0
    this.checkRetryAt=0
    if(!selected.length||!this.options.ready())return
+   const text=selected.map(wake=>wake.text).join(batchSeparator)
+   const match=text.replace(/\r\n/g,'\n').trim()
+   if(this.batches.some(batch=>batch.match===match))return
    const selectedIds=new Set(selected.map(wake=>wake.id))
    this.pending=this.pending.filter(wake=>!selectedIds.has(wake.id))
-   const text=selected.map(wake=>wake.text).join(batchSeparator)
-   const batch:SentBatch={match:text.replace(/\r\n/g,'\n').trim(),wakes:new Map(selected.map(wake=>[wake.id,wake]))}
+   const batch:SentBatch={match,wakes:new Map(selected.map(wake=>[wake.id,wake])),sentAt:Date.now()}
    this.batches.push(batch)
    try{this.options.send(text)}catch{
     const index=this.batches.indexOf(batch)

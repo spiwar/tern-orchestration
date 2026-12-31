@@ -14,10 +14,10 @@ import {interruptRemote} from '../src/remote-input'
 const decode=(value:AcpMessage|AcpFrame)=>{
  try{return typeof value==='string'||Buffer.isBuffer(value)?JSON.parse(String(value)):value}catch{return {raw:String(value)}}
 }
-function harness(middleware:AcpMiddleware[]=[],onInterrupt?:(sessionId:string)=>void){
+function harness(middleware:AcpMiddleware[]=[],onInterrupt?:(sessionId:string)=>void,onPrompt?:(text:string,sessionId:string)=>void){
  const agent:AcpMessage[]=[],client:AcpMessage[]=[],raw:{agent:(AcpMessage|AcpFrame)[];client:(AcpMessage|AcpFrame)[]}={agent:[],client:[]}
  const gateway=new AcpGateway({
-  middleware,onInterrupt,
+  middleware,onInterrupt,onPrompt,
   sendToAgent:value=>{raw.agent.push(value);agent.push(decode(value))},
   sendToClient:value=>{raw.client.push(value);client.push(decode(value))},
  })
@@ -621,3 +621,99 @@ test('non-relay prompts stay synchronous and untouched frames pass through',()=>
  const message={jsonrpc:'2.0',id:1,method:'session/prompt',params:{sessionId:'s',prompt:[{type:'image',mimeType:'image/png',data:'AAAA'}]}}
  expect(middleware.onClientRequest?.(message,{} as unknown as AcpMiddlewareContext)).toBeUndefined()
 })
+
+test('gateway confirms only original wake prompt text through onPrompt after routing to the agent',async()=>{
+ const seen:[string,string][]=[],routedAt:number[]=[]
+ const h=harness([],undefined,(text,sessionId)=>{seen.push([text,sessionId]);routedAt.push(h.agent.length)})
+ const batch='Worker w_ab12 done: built.\n\n---\n\n[Overseer] adjust'
+ await h.fromClient({id:1,method:'session/prompt',params:{sessionId:'s',prompt:[{type:'text',text:batch}]}})
+ await h.fromClient({id:2,method:'session/prompt',params:{sessionId:'s',prompt:'Peer message msg_abc from peer'}})
+ await h.fromClient({id:3,method:'session/prompt',params:{sessionId:'s',prompt:[{type:'text',text:'Worker w_ab12 done: built.'},{type:'text',text:'[Overseer] adjust'}]}})
+ expect(seen).toEqual([[batch,'s'],['Peer message msg_abc from peer','s'],['Worker w_ab12 done: built.\n[Overseer] adjust','s']])
+ expect(routedAt).toEqual([1,2,3])
+ await h.fromClient({id:4,method:'session/prompt',params:{sessionId:'s',prompt:[{type:'text',text:'hello world'}]}})
+ await h.fromClient({id:5,method:'session/prompt',params:{sessionId:'s',prompt:[{type:'text',text:'Worker w_ab12 done: built.'},{type:'text',text:'user follow-up'}]}})
+ await h.fromClient({id:6,method:'session/prompt',params:{sessionId:'s',prompt:[{type:'text',text:'  '}]}})
+ await h.fromClient({id:7,method:'session/prompt',params:{prompt:[{type:'text',text:batch}]}})
+ await h.fromClient({id:8,method:'_session/steering',params:{sessionId:'s',prompt:[{type:'text',text:batch}]}})
+ await h.fromClient({id:9,method:'session/prompt',params:{sessionId:'s',prompt:[{type:'text',text:batch}],_meta:{replay:true}}})
+ await h.fromClient({id:10,method:'session/prompt',replay:true,params:{sessionId:'s',prompt:[{type:'text',text:batch}]}})
+ await h.fromClient({id:11,method:'session/load',params:{sessionId:'s'}})
+ expect(seen).toHaveLength(3)
+ const rewritten=harness([{onClientRequest:message=>message.method==='session/prompt'?{...message,params:{...message.params,prompt:[{type:'text',text:'rewritten user text'}]}}:undefined}],undefined,(text,sessionId)=>seen.push([text,sessionId]))
+ await rewritten.fromClient({id:1,method:'session/prompt',params:{sessionId:'s',prompt:[{type:'text',text:batch}]}})
+ expect(seen.at(-1)).toEqual([batch,'s'])
+ expect(rewritten.agent.at(-1)!.params.prompt).toEqual([{type:'text',text:'rewritten user text'}])
+ const disguised=harness([{onClientRequest:message=>message.method==='session/prompt'?{...message,params:{...message.params,prompt:[{type:'text',text:batch}]}}:undefined}],undefined,(text,sessionId)=>seen.push([text,sessionId]))
+ await disguised.fromClient({id:1,method:'session/prompt',params:{sessionId:'s',prompt:[{type:'text',text:'hello world'}]}})
+ expect(seen).toHaveLength(4)
+ const dropped=harness([{onClientRequest:()=>null}],undefined,(text,sessionId)=>seen.push([text,sessionId]))
+ await dropped.fromClient({id:1,method:'session/prompt',params:{sessionId:'s',prompt:[{type:'text',text:batch}]}})
+ expect(seen).toHaveLength(4)
+ expect(dropped.agent).toHaveLength(0)
+})
+
+test('foregroundJobs /prompt confirms nonempty text only for the selected session without cross-session caching',async()=>{
+ const env:NodeJS.ProcessEnv={}
+ const seen:[string,string][]=[]
+ const fg=foregroundJobs(env,()=>{},{mcpRelay:false,onPrompt:(text,sessionId)=>seen.push([text,sessionId])})
+ try{
+  const sink=env.TERN_ORCH_JOB_SINK!
+  const post=(body:unknown,path='')=>fetch(sink+path,{method:'POST',body:JSON.stringify(body)})
+  fg.select('s')
+  expect((await post({sessionId:'s',text:'Worker w_ab12 done: built.'},'/prompt')).status).toBe(204)
+  expect(seen).toEqual([['Worker w_ab12 done: built.','s']])
+  expect((await post({sessionId:'other',text:'[Overseer] adjust'},'/prompt')).status).toBe(204)
+  expect(seen).toHaveLength(1)
+  fg.select('other')
+  await post({sessionId:'s',text:'[Overseer] adjust'},'/prompt')
+  expect(seen).toHaveLength(1)
+  await post({sessionId:'other',text:'[Overseer] adjust'},'/prompt')
+  expect(seen).toEqual([['Worker w_ab12 done: built.','s'],['[Overseer] adjust','other']])
+  for(const body of [{sessionId:'other',text:''},{sessionId:'other',text:'  '},{sessionId:'other'},{text:'x'},{sessionId:'',text:'x'}])
+   expect((await post(body,'/prompt')).status).toBe(400)
+  expect(seen).toHaveLength(2)
+  expect((await fetch(sink+'/prompt')).status).toBe(404)
+  expect((await post({sessionId:'other',text:'x'})).status).toBe(400)
+ }finally{await fg.close()}
+})
+
+test('runAcpGateway confirms real wake prompts through the foregroundJobs loopback',async()=>{
+ const env:NodeJS.ProcessEnv={}
+ const seen:[string,string][]=[]
+ const first=Promise.withResolvers<void>(),second=Promise.withResolvers<void>()
+ const fg=foregroundJobs(env,()=>{},{mcpRelay:false,onPrompt:(text,sessionId)=>{seen.push([text,sessionId]);if(seen.length===1)first.resolve();else if(seen.length===2)second.resolve()}})
+ const input=new PassThrough(),output=collect(),stderr=collect()
+ let run:Promise<number>|undefined,ended=false
+ const endInput=()=>{if(!ended){ended=true;input.end()}}
+ const bound=<T>(promise:Promise<T>,ms:number,label:string)=>Promise.race([promise,new Promise<T>((_,reject)=>{const timer=setTimeout(()=>reject(new Error(label)),ms);timer.unref?.()})])
+ try{
+  fg.select('s')
+  const script="const rl=require('node:readline').createInterface({input:process.stdin});const send=m=>process.stdout.write(JSON.stringify(m)+'\\n');rl.on('line',line=>{const m=JSON.parse(line);if(m.method==='session/new')send({jsonrpc:'2.0',id:m.id,result:{sessionId:'s'}});else send({jsonrpc:'2.0',id:m.id,result:{stopReason:'end_turn'}})})"
+  const childEnv:NodeJS.ProcessEnv={...process.env,TERN_ORCH_JOB_SINK:env.TERN_ORCH_JOB_SINK}
+  for(const key of ['TERN_ORCH_BROKER','TERN_ORCH_CONNECTION','TERN_PANE','TERN_WINDOW_PANE','TERN_ORCH_WORKER_ID'])delete childEnv[key]
+  run=runAcpGateway(agentScript(script),{input,output:output.stream,stderr:stderr.stream,env:childEnv})
+  const batch='Worker w_ab12 done: built.\n\n---\n\nWorker w_ab12 asks: Continue?'
+  const write=(message:AcpMessage)=>input.write(JSON.stringify({jsonrpc:'2.0',...message})+'\n')
+  write({id:0,method:'initialize',params:{}})
+  write({id:1,method:'session/new',params:{}})
+  write({id:2,method:'session/prompt',params:{sessionId:'s',prompt:[{type:'text',text:batch}]}})
+  await bound(first.promise,5000,'prompt confirmation timed out')
+  expect(seen).toEqual([[batch,'s']])
+  write({id:3,method:'session/prompt',params:{sessionId:'s',prompt:[{type:'text',text:'hello world'}]}})
+  write({id:4,method:'session/prompt',params:{sessionId:'other',prompt:[{type:'text',text:batch}]}})
+  write({id:5,method:'session/prompt',params:{sessionId:'s',prompt:[{type:'text',text:'[Overseer] adjust'}]}})
+  await bound(second.promise,5000,'prompt confirmation timed out')
+  expect(seen).toEqual([[batch,'s'],['[Overseer] adjust','s']])
+  endInput()
+  expect(await bound(run!,10000,'gateway run timed out')).toBe(0)
+  const lines=output.lines()
+  for(const id of [2,3,4,5])expect(lines.some(message=>message.id===id)).toBe(true)
+  expect(lines.find(message=>message.id===2)?.result).toEqual({stopReason:'end_turn'})
+  expect(seen).toEqual([[batch,'s'],['[Overseer] adjust','s']])
+ }finally{
+  endInput()
+  if(run)await Promise.race([run.catch(()=>{}),new Promise(resolve=>{const timer=setTimeout(resolve,8000);timer.unref?.()})])
+  await fg.close()
+ }
+},30000)
