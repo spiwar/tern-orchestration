@@ -1,4 +1,4 @@
-import {afterEach,test,expect,spyOn} from 'bun:test'
+import {afterEach,beforeEach,test,expect,spyOn} from 'bun:test'
 import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os';import {join} from 'node:path'
 import {Broker} from '../src/broker'
@@ -17,6 +17,8 @@ function factory(){return (w:any,h:any,o:any)=>new AcpWorkerRuntime(w,h,{...o,co
 let dir:string|undefined,broker:Broker|undefined
 let releaseStdioHolder:(()=>void)|undefined
 const priorBehavior=process.env.MOCK_WORKER_BEHAVIOR
+const priorSteeringBridge=process.env.TERN_ORCH_STEERING_BRIDGE
+beforeEach(()=>{delete process.env.TERN_ORCH_STEERING_BRIDGE})
 afterEach(async()=>{
  try{
   releaseStdioHolder?.();releaseStdioHolder=undefined
@@ -26,6 +28,8 @@ afterEach(async()=>{
   broker=undefined;dir=undefined
   if(priorBehavior===undefined)delete process.env.MOCK_WORKER_BEHAVIOR
   else process.env.MOCK_WORKER_BEHAVIOR=priorBehavior
+  if(priorSteeringBridge===undefined)delete process.env.TERN_ORCH_STEERING_BRIDGE
+  else process.env.TERN_ORCH_STEERING_BRIDGE=priorSteeringBridge
  }
 })
 async function setup(behavior='report'){
@@ -73,6 +77,7 @@ test.each([
 ])('%s steering: %s delivers exactly once',async(agent,outcome)=>{
  const strict=agent==='zcode'
  dir=mkdtempSync(join(tmpdir(),'orch-rt-'))
+ writeFileSync(join(dir,'kv.json'),JSON.stringify({preferences:{TERN_ORCH_STEERING_BRIDGE:'0'}}))
  const receipt=join(dir,'steering.jsonl'),previous=process.env.MOCK_WORKER_RECEIPT
  const script=strict?strictSteerScript(dir,receipt,outcome):mock
  try{
@@ -119,6 +124,7 @@ test.each([
 
 test.each(['accept','reject'] as const)('agy session-prompt steering (%s) uses overlapping session/prompt and falls back to queue on rejection',async mode=>{
  dir=mkdtempSync(join(tmpdir(),'orch-agy-steer-'))
+ writeFileSync(join(dir,'kv.json'),JSON.stringify({preferences:{TERN_ORCH_STEERING_BRIDGE:'0'}}))
  const receipt=join(dir,'agy.jsonl'),script=join(dir,'agy-mock.ts')
  writeFileSync(script,[
   "import {appendFileSync} from 'node:fs'",
@@ -157,6 +163,7 @@ test.each(['accept','reject'] as const)('agy session-prompt steering (%s) uses o
 
 test.each(['copilot','devin','custom-acp'])('%s with steering none queues instead of sending live steer requests',async agent=>{
  dir=mkdtempSync(join(tmpdir(),'orch-no-steer-'))
+ writeFileSync(join(dir,'kv.json'),JSON.stringify({preferences:{TERN_ORCH_STEERING_BRIDGE:'0'}}))
  const receipt=join(dir,'no-steer.jsonl')
  const script=strictSteerScript(dir,receipt,'injected')
  broker=new Broker({dataDir:dir,quietGraceMs:20,runtimeFactory:(w:any,h:any,o:any)=>new AcpWorkerRuntime(w,h,{...o,command:[process.execPath,script]}) as any})

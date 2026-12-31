@@ -101,9 +101,12 @@ for(const sf of ['acp','omp.session']){
   proxy.close()
  })
 
- test(sf+' batch follow-up shows one task and ordered delivery, fallback and failure outcomes',async()=>{
-  const args={worker_ids:['w_a','w_b','w_c'],task:'Check the header',mode:'steer'}
-  const result={results:[{worker_id:'w_a',delivery:'steered'},{worker_id:'w_b',delivery:'queued',steer_fallback:true},{worker_id:'w_c',error:'Worker closed'}]}
+ test(sf+' batch follow-up shows one task and ordered delivery, fallback, boundary and failure outcomes',async()=>{
+  const args={worker_ids:['w_a','w_b','w_c','w_d','w_e'],task:'Check the header',mode:'steer'}
+  const result={results:[
+   {worker_id:'w_a',delivery:'steered'},{worker_id:'w_b',delivery:'queued',steer_fallback:true},
+   {worker_id:'w_c',error:'Worker closed'},{worker_id:'w_d',delivery:'waiting_for_tool'},{worker_id:'w_e',delivery:'interrupted'}
+  ]}
   const {proxy,mount,frames}=setup(sf,async()=>({args,result}))
   const name='send_to_worker'
   const tool=sf==='acp'?{id:'batch',k:'tool',p:{title:'mcp__tern-orchestration__'+name,target:JSON.stringify(args)},c:[{id:'receipt',k:'json',p:{value:result}}]}
@@ -112,13 +115,13 @@ for(const sf of ['acp','omp.session']){
   await Promise.resolve()
   const row=[initial,...frames].flatMap(f=>f.ops).find(op=>op[0]==='add'&&op[1]==='orch.row.batch')[4]
   const head=JSON.stringify(row)
-  expect(head).toContain('3 workers')
+  expect(head).toContain('5 workers')
   expect(head).toContain('1 failed')
   expect(head).toContain(args.task)
   frames.length=0
   proxy.input(event({ev:'action',sf,id:row.id+'.head',act:'orch.row.toggle',value:'batch'}))
   const details=frames.flatMap(f=>f.ops).filter(op=>op[0]==='add'&&op[1].startsWith(row.id+'.worker.')).reverse()
-  expect(details.map(op=>op[4].p.text)).toEqual(['w_a · Steered','w_b · Queued after steer fallback','w_c · Worker closed'])
+  expect(details.map(op=>op[4].p.text)).toEqual(['w_a · Steered','w_b · Queued after steer fallback','w_c · Worker closed','w_d · Waiting for tool','w_e · Interrupted'])
   proxy.close()
  })
 }

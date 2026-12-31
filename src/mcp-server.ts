@@ -79,7 +79,7 @@ export const schemas:Record<string,any>={
   worker_id:str('One worker ID. Omit when using worker_ids.',{minLength:1}),
   worker_ids:{type:'array',items:{type:'string',minLength:1},minItems:1,description:'Worker IDs for the same follow-up. Omit when using worker_id.'},
   task:str('Follow-up task'),
-  mode:{type:'string',enum:['queue','steer','steer_after_tool','interrupt'],default:'queue',description:'Queue coalesces follow-ups into the next turn. Steer delivers mid-turn when supported and queues otherwise. Steer_after_tool tries native steering, otherwise interrupts once current tools finish. Interrupt cancels the current turn immediately.'},
+  mode:{type:'string',enum:['queue','steer','interrupt'],default:'queue',description:'Queue coalesces follow-ups into the next turn. Steer tries native live steering first; when unavailable or declined, the fallback depends on the existing steering bridge setting: enabled waits for running tools to finish before steering an active prompt, disabled queues with steer_fallback. Interrupt cancels the current turn immediately.'},
  },['task']),
  reply_to_worker:obj({worker_id:str('Worker id'),question_id:str('Question id from the worker'),answer:str('Answer to deliver')},['question_id','answer']),
  read_worker:obj({worker_id:str('Worker id'),view:{type:'string',enum:['summary','transcript','tools'],default:'summary',description:'Worker summary with paged widget references, plain-text transcript, or tool history'},offset:{type:'integer',minimum:0,default:0,description:'Use next_offset for the next page. Counts widget references in summary view, UTF-16 code units in transcript view, and rows in tools view.'}},['worker_id']),
@@ -247,6 +247,7 @@ export async function callTool(name:string,args:any,env:McpEnv=process.env,signa
  if(name==='send_to_worker'){
   const {worker_id,worker_ids,task,mode}=args
   if((worker_id===undefined)===(worker_ids===undefined))throw new Error('provide exactly one of worker_id or worker_ids')
+  if(mode!==undefined&&mode!=='queue'&&mode!=='steer'&&mode!=='interrupt')throw new Error('invalid follow-up mode')
   if(worker_ids!==undefined){
    if(!Array.isArray(worker_ids)||!worker_ids.length||!worker_ids.every(nonempty))throw new Error('worker_ids must be a nonempty array of nonempty strings')
    return api(env,'/api/workers/followup',{worker_ids,task,mode})

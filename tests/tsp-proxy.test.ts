@@ -2577,16 +2577,16 @@ test('peers without models omit the right side and keep the original wake',()=>{
 test('worker messages use live avatars, keep full text when toggled and patch streaming delivery',()=>{
  const {p,workers,ui,mount,send,toggle,text,drain}=orchestrationView()
  const task='Check this line.\n'+'Full message. '.repeat(20)+'End.'
- const modes=['steer','steer_after_tool','interrupt','queue']
- mount(...modes.map((mode,i)=>orchestrationTool('m'+i,'send_to_worker',{mode,worker_id:workerId,task},i?{worker_id:workerId,delivery:i===2?'interrupted':'queued'}:undefined,i===1)),
+ const modes=['steer','interrupt','queue']
+ mount(...modes.map((mode,i)=>orchestrationTool('m'+i,'send_to_worker',{mode,worker_id:workerId,task},i?{worker_id:workerId,delivery:i===1?'interrupted':'queued'}:undefined,i===1)),
   orchestrationTool('reply','reply_to_worker',{worker_id:workerId,answer:task},{ok:true}))
- const ids=['m0','m1','m2','m3','reply'].map(key=>'orch.row.'+key)
- expect(ids.map(id=>text(id+'.verb'))).toEqual(['Steer','Steer after tool','Interrupt','Send','Reply'])
- expect(ids.map(id=>ui.props(id+'.icon')?.name)).toEqual(['forward','forward','pause','send','message'])
+ const ids=['m0','m1','m2','reply'].map(key=>'orch.row.'+key)
+ expect(ids.map(id=>text(id+'.verb'))).toEqual(['Steer','Interrupt','Send','Reply'])
+ expect(ids.map(id=>ui.props(id+'.icon')?.name)).toEqual(['forward','pause','send','message'])
  expect(ui.children(ids[0]+'.head')?.slice(0,4)).toEqual([ids[0]+'.icon',ids[0]+'.verb',ids[0]+'.av',ids[0]+'.target'])
- expect(ui.props(ids[2]+'.verb')?.role).toBe('orch.verb.interrupt')
- expect(ids.map(id=>text(id+'.badge'))).toEqual([undefined,'Queued','Interrupted','Queued','Replied'])
- expect(ui.props(ids[2]+'.badge')?.tone).toBe('warning')
+ expect(ui.props(ids[1]+'.verb')?.role).toBe('orch.verb.interrupt')
+ expect(ids.map(id=>text(id+'.badge'))).toEqual([undefined,'Interrupted','Queued','Replied'])
+ expect(ui.props(ids[1]+'.badge')?.tone).toBe('warning')
  send(['add','out','m0',null,resultNode('out','{"worker_id":"'+workerId+'","delivery":"steer')])
  expect(ui.props(ids[0]+'.badge')).toBeUndefined()
  send(['text','out','append','ed"}'])
@@ -2608,7 +2608,7 @@ test('worker messages use live avatars, keep full text when toggled and patch st
   expect(ui.props(id)?.role).toBe('orch.row')
   expect(ui.props(id+'.body')).toBeUndefined()
  }
- expect(p.captureTranscript()[0].tools).toHaveLength(5)
+ expect(p.captureTranscript()[0].tools).toHaveLength(4)
 })
 
 test('all worker wakes disclose the complete report or amber question and option badges',()=>{
@@ -4687,7 +4687,7 @@ test('read-only viewers can inspect workers but cannot steer, stop, dismiss or s
  const bar=opened.find(([op,id])=>op==='add'&&id==='orch.worker.bar')![4]
  expect(JSON.stringify(bar)).not.toMatch(/orch\.worker\.(send|stop)/)
  expect(opened.find(([op,id])=>op==='add'&&id==='orch.composer.focus')![4].c.at(-1).p.composerPart).toBe('exit')
- for(const act of [`tray.stop=${workerId}`,`tray.kill=${workerId}`,`tray.dismiss=${workerId}`,`orch.worker_send=${workerId}`,`orch.worker_interrupt=${workerId}`])
+ for(const act of [`tray.stop=${workerId}`,`tray.kill=${workerId}`,`tray.dismiss=${workerId}`,`orch.worker_send=${workerId}`,`orch.worker_interrupt=${workerId}`,`orch.worker_queue=${workerId}`,`orch.worker_steer=${workerId}`])
   expect(proxy.input(oscEvent({ev:'act',id:'orch.tray',act}))).toHaveLength(0)
  expect(proxy.input(oscEvent({ev:'send',id:`orch.worker.input.${workerId}`,text:'explicit follow-up'}))).toHaveLength(0)
  expect(proxy.input(Buffer.from('typed follow-up\r'))).toHaveLength(0)
@@ -5955,7 +5955,7 @@ test('worker switches isolate delayed sends, menu actions and split paste; inter
  expect(p.input(oscEvent({ev:'send',id:'orch.worker.input.a',text:'stale'}))).toHaveLength(0)
  expect(p.input(oscEvent({ev:'edit',id:'orch.worker.input.a',from:0,to:0,text:'late',cursor:4}))).toHaveLength(0)
  expect(p.input(Buffer.from('\rurgent'))).toHaveLength(0)
- expect(p.input(oscEvent({ev:'action',id:'orch.worker.send',act:b.menu[0].id}))).toHaveLength(0)
+ expect(p.input(oscEvent({ev:'action',id:'orch.worker.send',act:b.menu[1].id}))).toHaveLength(0)
  open('c')
  expect(p.input(Buffer.from('third\r'))).toHaveLength(0)
  expect(sent).toEqual([['a','first','steer'],['b','second','steer'],['b','urgent','interrupt'],['c','third','queue']])
@@ -7198,10 +7198,11 @@ test('deleting the source checklist or emptying every phase removes the main tod
  }
 })
 
-test('worker chat Steer UI visibility and submit mode derive solely from providerProfile steering',async()=>{
+test('worker chat steers on Enter for every provider and exposes queue as the explicit alternative',async()=>{
  const agents=['codex','openai','claude','anthropic','agy','antigravity','zcode','zcode-acp','copilot','github-copilot','devin','devin-acp','omp','custom-acp']
+ const steering=new Set<string>()
  for(const agent of agents){
-  const canSteer=providerProfile(agent).steering!=='none'
+  steering.add(providerProfile(agent).steering)
   const worker:TrayWorkerSnapshot={...w(`w_${agent}`,'running'),agent,name:`${agent} worker`}
   const sent:Array<{id:string;task:string;mode:string}>=[]
   const injected:string[]=[]
@@ -7224,12 +7225,18 @@ test('worker chat Steer UI visibility and submit mode derive solely from provide
   }
   const sendButton=walk(bar,'orch.worker.send')
   const input=walk(line,`orch.worker.input.${worker.id}`)
-  expect(sendButton?.p.aria).toBe(canSteer?'Steer (queue if unavailable)':'Queue follow-up')
-  expect(sendButton?.p.title).toBe(canSteer?'Steer (queue if unavailable) (Enter)':'Queue follow-up (Enter)')
-  expect(input?.p.placeholder).toBe(canSteer?`Message ${worker.name}`:`Queue a message for ${worker.name}`)
+  expect(sendButton?.p.aria).toBe('Steer')
+  expect(sendButton?.p.title).toBe('Steer (Enter)')
+  expect(input?.p.placeholder).toBe(`Message ${worker.name}`)
+  expect(sendButton?.p.actions.menu?.map((item:any)=>item.id)).toEqual([`orch.worker_queue=${worker.id}`,`orch.worker_interrupt=${worker.id}`])
   p.input(Buffer.from('check edge case\r'))
-  expect(sent).toEqual([{id:worker.id,task:'check edge case',mode:canSteer?'steer':'queue'}])
+  expect(sent).toEqual([{id:worker.id,task:'check edge case',mode:'steer'}])
+  p.input(Buffer.from('queued follow-up'))
+  p.dispatch(`orch.worker_queue=${worker.id}`,{})
+  await Promise.resolve()
+  expect(sent).toEqual([{id:worker.id,task:'check edge case',mode:'steer'},{id:worker.id,task:'queued follow-up',mode:'queue'}])
  }
+ expect(steering.size).toBeGreaterThan(1)
 })
 
 test('TspProxy tracks currentMode and re-posts /api/panes/:pane/mode across broker restart and read-only takeover',async()=>{

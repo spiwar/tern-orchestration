@@ -35,7 +35,7 @@ test('invalid or unauthorized batches never dispatch even the valid first target
   expect((await post({...valid,worker_ids:[first.id,target]})).status).toBe(404)
  }
  for(const invalid of [{worker_id:first.id},{worker_ids:[]},{worker_ids:first.id},{worker_ids:[first.id,'']},
-  {worker_ids:[first.id,1]},{task:' '},{task:7},{mode:null},{mode:'broadcast'}]){
+  {worker_ids:[first.id,1]},{task:' '},{task:7},{mode:null},{mode:'broadcast'},{mode:'steer_after_tool'}]){
   expect((await post({...valid,...invalid})).status).toBe(400)
  }
  expect((await post(valid,attach('viewer','owner'))).status).toBe(403)

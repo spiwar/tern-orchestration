@@ -768,9 +768,10 @@ test('send_to_worker distinguishes the requested mode from the actual delivery',
  const {mock,worker_id}=await workerTools()
  const send=mock.tools.get('send_to_worker')
  const task='Check\n  the diff'
- for(const mode of ['queue','steer','steer_after_tool','interrupt']){
+ for(const mode of ['queue','steer','interrupt']){
   expect(compactLine(send.renderCall({worker_id,mode,task}))).toBe(`Send to Review · ${mode} · Check the diff`)
  }
+ await expect(mock.call('send_to_worker',{worker_id,mode:'steer_after_tool',task})).rejects.toThrow('invalid follow-up mode')
  const queued=await mock.call('send_to_worker',{worker_id,mode:'steer',task})
  expect(compactLine(send.renderResult(queued))).toBe('Review · queued · steer fallback')
  expect(compactLine(send.renderResult({content:queued.content}))).toBe('Review · queued · steer fallback')
@@ -794,6 +795,7 @@ test('send_to_worker rejects ambiguous or invalid recipients and renders one bat
  for(const selectors of [{},{worker_id,worker_ids:[worker_id]},{worker_ids:[]},{worker_ids:[worker_id,' ']},{worker_ids:worker_id}]){
   await expect(mock.call('send_to_worker',{...selectors,task})).rejects.toThrow(/worker_id/)
  }
+ await expect(mock.call('send_to_worker',{worker_ids:[worker_id],task,mode:'steer_after_tool'})).rejects.toThrow('invalid follow-up mode')
  const repeated={worker_ids:[worker_id,worker_id],task,mode:'queue'}
  expect(compactLine(send.renderCall(repeated))).toBe('Send to 1 worker · queue · Check the diff')
  const batch=await mock.call('send_to_worker',repeated)

@@ -34,3 +34,8 @@ export function workerPreferences(dataDir:string):WorkerPreferences{
   visuals:(process.env.TERN_ORCH_VISUALS??saved?.TERN_ORCH_VISUALS)!=='0',
  }
 }
+
+export function steeringBridgeEnabled(dataDir:string):boolean{
+ const saved=savedPreferences(dataDir)
+ return (process.env.TERN_ORCH_STEERING_BRIDGE??saved?.TERN_ORCH_STEERING_BRIDGE)!=='0'
+}

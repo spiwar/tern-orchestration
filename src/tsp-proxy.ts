@@ -409,8 +409,8 @@ function coordinatorNode(key:string,{call,worker,widget,hidden,open:expanded,nat
     preview=stringField(tool==='send_to_worker'?args.task:args.answer)
     if(!incompleteArgument(preview)||/[\r\n]/.test(preview))body(preview)
     if(tool==='send_to_worker'){
-     icon(args.mode==='steer'||args.mode==='steer_after_tool'?'forward':args.mode==='interrupt'?'pause':'send')
-     verb=args.mode==='steer'?'Steer':args.mode==='steer_after_tool'?'Steer after tool':args.mode==='interrupt'?'Interrupt':'Send'
+     icon(args.mode==='steer'?'forward':args.mode==='interrupt'?'pause':'send')
+     verb=args.mode==='steer'?'Steer':args.mode==='interrupt'?'Interrupt':'Send'
      if(count){
       let failed=0
       for(let i=0;i<count;i++){
@@ -996,7 +996,7 @@ export function inlineAgentNode(w:TrayWorkerSnapshot,previous:number|ViewNode|un
 }
 const workerInputId=(id:string)=>`orch.worker.input.${id}`
 function followupMode(w:TrayWorkerSnapshot){
- return w.status==='running'&&providerProfile(w.agent).steering!=='none'?'steer':'queue'
+ return w.status==='running'?'steer':'queue'
 }
 const opaqueWorkerName=/^w_[a-f0-9]{8,}$/i
 function displayWorker(w:TrayWorkerSnapshot){
@@ -1010,9 +1010,9 @@ function workerComposer(w:TrayWorkerSnapshot,ref:string,state:WorkerComposer,rea
  const images=media.drafts.get(w.id)
  const live=isLive(w.status),steer=!images?.length&&followupMode(w)==='steer'
  const hint=readOnly?'':w.supportsImages===true?media.notice||'Paste image':w.supportsImages===false?'Images unsupported':''
- const send=steer?'Steer (queue if unavailable)':live?'Queue follow-up':'Send'
+ const send=steer?'Steer':live?'Queue follow-up':'Send'
  const menu=live?[
-  ...(providerProfile(w.agent).steering==='none'?[{id:`orch.worker_steer_tool=${w.id}`,label:'Steer after tool'}]:[]),
+  {id:`orch.worker_${steer?'queue':'steer'}=${w.id}`,label:steer?'Queue follow-up':'Steer'},
   {id:`orch.worker_interrupt=${w.id}`,label:'Interrupt and send',icon:'stop',danger:true}
  ]:undefined
  const status=live&&w.pendingSteer?.state==='waiting_for_tool'?`Waiting for ${w.pendingSteer.tool||'tool'}…`:w.status
@@ -6069,7 +6069,7 @@ export class TspProxy{
   this.injectOps(ops)
   if(this.pendingView)this.flushWorkerChat()
  }
- private submitWorkerMessage(message:string,requested?:'interrupt'|'steer_after_tool'){
+ private submitWorkerMessage(message:string,requested?:'interrupt'|'queue'|'steer'){
   const id=this.activeWorkerId
   const images=id&&this.workerImages.drafts.get(id)||undefined
   if(this.review.open||!id||id!==this.workerRequest?.id||this.events.readOnly?.()||!this.events.sendWorker)return
@@ -7136,7 +7136,7 @@ export class TspProxy{
     if(!local&&this.identity.native(ref)||!this.events.workers().some(w=>w.id===ref))return
    }
   }
-  if(this.events.readOnly?.()&&/^orch\.worker_(send|interrupt|steer_tool)$/.test(name))return
+  if(this.events.readOnly?.()&&/^orch\.worker_(send|interrupt|queue|steer)$/.test(name))return
   if(name==='tray.dismiss_all'){this.dismissAllSettled(this.screen);return}
   if(name==='orch.attach_image'){
    const request=this.workerRequest
@@ -7159,7 +7159,7 @@ export class TspProxy{
    }
    return
   }
-  const sendMode=name==='orch.worker_interrupt'?'interrupt':name==='orch.worker_steer_tool'?'steer_after_tool':undefined
+  const sendMode=name==='orch.worker_interrupt'?'interrupt':name==='orch.worker_queue'?'queue':name==='orch.worker_steer'?'steer':undefined
   if(name.startsWith('orch.worker_')&&name!=='orch.worker_send'&&!sendMode){
    const active=this.activeWorkerId
    if(active&&active===this.workerRequest?.id&&val&&!this.events.readOnly?.())this.state(active).action(name,val)

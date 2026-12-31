@@ -795,10 +795,11 @@ let beforeAgentStartRegistered=false
 
  register('send_to_worker','Send to worker','Continue existing workers in any state (running, done, or closed), reusing their sessions and context. Prefer this for follow-ups, review fixes, or debug iterations. Provide exactly one of worker_id or worker_ids to send the same task to multiple workers.',object({
   worker_id:optional(workerId),worker_ids:optional(Type.Array(workerId,{description:'Worker IDs for a shared follow-up. Repeated IDs receive the task once.',minItems:1})),
-  task,mode:optional(choice(['queue','steer','steer_after_tool','interrupt'],'Queue a follow-up, steer mid-turn, steer after running tools finish, or interrupt immediately.')),
+  task,mode:optional(choice(['queue','steer','interrupt'],'Queue a follow-up, steer mid-turn (fallback depends on the existing steering bridge setting), or interrupt immediately.')),
  }), (args,_ctx,request,signal)=>{
   const {worker_id,worker_ids,task,mode}=args
   if((worker_id===undefined)===(worker_ids===undefined))throw new Error('Provide exactly one of worker_id or worker_ids')
+  if(mode!==undefined&&mode!=='queue'&&mode!=='steer'&&mode!=='interrupt')throw new Error('invalid follow-up mode')
   if(worker_ids===undefined){
    if(typeof worker_id!=='string'||!worker_id.trim())throw new Error('worker_id must be a nonempty string')
    return request(target(args,'followup'),args,signal)

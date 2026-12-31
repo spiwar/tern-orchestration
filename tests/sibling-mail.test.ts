@@ -1,6 +1,15 @@
-import {expect,test} from 'bun:test'
+import {afterEach,beforeEach,expect,test} from 'bun:test'
+import {writeFileSync} from 'node:fs'
+import {join} from 'node:path'
 import type {WorkerPeerMessage} from '../src/types'
 import {siblingFixture,until,type SiblingFixture,type SiblingWorker} from './helpers/sibling-fixture'
+
+const priorSteeringBridge=process.env.TERN_ORCH_STEERING_BRIDGE
+beforeEach(()=>{delete process.env.TERN_ORCH_STEERING_BRIDGE})
+afterEach(()=>{
+ if(priorSteeringBridge===undefined)delete process.env.TERN_ORCH_STEERING_BRIDGE
+ else process.env.TERN_ORCH_STEERING_BRIDGE=priorSteeringBridge
+})
 
 function scenario(name:string,run:(fixture:SiblingFixture)=>Promise<void>){
  test(name,async()=>{
@@ -87,6 +96,7 @@ scenario('report_progress completion preserves the reported sibling activity',as
 })
 
 scenario('coordinator steering clears only the activity it superseded',async({b,spawn,post})=>{
+ writeFileSync(join(b.opts.dataDir,'kv.json'),JSON.stringify({preferences:{TERN_ORCH_STEERING_BRIDGE:'0'}}))
  const sender=await spawn('Editor'),peer=await spawn('Reviewer')
  const activity=async()=>(await (await post(sender,'siblings')).json()).workers[0].activity
  await post(peer,'progress',{text:'Checking routes'})

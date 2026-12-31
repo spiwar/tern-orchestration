@@ -82,7 +82,7 @@ export type Compaction={id?:string;chunk:boolean;status?:string}
 export type WorkerPeerMessage={id:string;from:string;fromName:string;to:string;toName:string;body:string;at:number;replyTo?:string;automatic?:boolean}
 export interface TranscriptEntry{id?:number;afterToolId?:number;workerId:string;dispatchId:string;kind:'message'|'thought'|'tool'|'report'|'system'|'peer';text:string;createdAt:number;report?:Pick<ReportDoneInput,'files_modified'|'report_path'>;compaction?:Compaction}
 export type QueuedWorkerMessage={images?:WorkerImage[];id:string;workerId:string;task:string;status:'queued'|'delivered'|'cancelled';createdAt:number;deliveredAt?:number;dispatchId?:string}
-export type FollowUpMode='queue'|'steer'|'steer_after_tool'|'interrupt'
+export type FollowUpMode='queue'|'steer'|'interrupt'
 export type PendingSteer={state:'waiting_for_tool'|'interrupting';tool?:string}
 export interface WorkerView{planRequest?:PlanRequest;worker:WorkerRecord&{pendingSteer?:PendingSteer};dispatches:DispatchRecord[];tools:ToolEvent[];transcript:TranscriptEntry[];plan?:PlanStep[];queuedMessages?:QueuedWorkerMessage[];questions?:QuestionRecord[];widgets?:WidgetSpec[];annotations?:WorkerPin[]}
 export interface WakeRecord{id:string;windowKey:string;pane:string;workerId?:string;coordinatorId?:string;kind:string;text:string;status:'pending'|'delivered'|'cancelled';createdAt:number;deliveredAt?:number}

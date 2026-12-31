@@ -12,7 +12,7 @@ local modes = {
 }
 local switches = {
 	remember = {key = "TERN_ORCH_REMEMBER_MODE", label = "Remember permission mode", hint = "Use the last non-plan mode for each agent."},
-	steering = {key = "TERN_ORCH_STEERING_BRIDGE", label = "Steer agents without native steering"},
+	steering = {key = "TERN_ORCH_STEERING_BRIDGE", label = "Steering fallback", hint = "When native steering is unavailable, worker steers wait for running tools first. Applies at the next steer and to new interactive ACP chats."},
 	visuals = {key = "TERN_ORCH_VISUALS", label = "Visual guidance", hint = "Also applies to new workers."},
 	charts = {key = "TERN_ORCH_AUTOGRAPH", label = "Automatic charts"},
 	embeds = {key = "TERN_ORCH_EMBEDS", label = "Inline web previews"},

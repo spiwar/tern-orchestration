@@ -1,7 +1,6 @@
 import type {TrayWorkerSnapshot,WorkerStatus} from './types'
 import {isActiveJob,jobDisplayStatus,type BackgroundJob} from './background-jobs'
 import {jobHovercardNode,jobWidgetNode,parseJobProgress} from './job-progress'
-import {providerProfile} from './provider-profiles'
 import {formatModelLabel} from './model-icons'
 import {formatWorkerToolRow,summarizeShellCommand,unwrapShellCommand} from './tool-display'
 
@@ -483,9 +482,9 @@ export class FleetChrome{
   a.pending=true
   this.refresh()
   let result:any
-  try{result=await this.events.sendWorker(w.id,text,w.status==='running'&&providerProfile(w.agent).steering!=='none'?'steer':'queue')}catch{}
+  try{result=await this.events.sendWorker(w.id,text,w.status==='running'?'steer':'queue')}catch{}
   if(this.address!==a||!this.recipient)return
-  if(result?.error||!['queued','steered','started','adapter_started'].includes(result?.delivery)||result.worker_id!==w.id){
+  if(result?.error||!['queued','steered','started','adapter_started','waiting_for_tool','interrupted'].includes(result?.delivery)||result.worker_id!==w.id){
    a.pending=false
    a.error='Delivery unconfirmed'
   }else{

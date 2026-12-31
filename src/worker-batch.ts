@@ -10,7 +10,7 @@ export async function sendWorkerBatch(b:Broker,binding:CoordinatorBinding,input:
  const {worker_ids,task,mode='queue'}=input as Record<string,unknown>
  if(!Array.isArray(worker_ids)||!worker_ids.length)throw new Error('worker_ids must be a nonempty array')
  if(typeof task!=='string'||!task.trim())throw new Error('a nonempty task is required')
- if(mode!=='queue'&&mode!=='steer'&&mode!=='steer_after_tool'&&mode!=='interrupt')throw new Error('invalid follow-up mode')
+ if(mode!=='queue'&&mode!=='steer'&&mode!=='interrupt')throw new Error('invalid follow-up mode')
  const targets=new Set<string>()
  for(const id of worker_ids){
   if(typeof id!=='string'||!id.trim())throw new Error('expected a worker ID')

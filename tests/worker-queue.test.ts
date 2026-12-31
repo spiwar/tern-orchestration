@@ -1,5 +1,5 @@
-import {afterEach,expect,test} from 'bun:test'
-import {mkdtempSync,rmSync} from 'node:fs'
+import {afterEach,beforeEach,expect,test} from 'bun:test'
+import {mkdtempSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import type {AcpClient} from '../src/acp-client'
@@ -43,10 +43,14 @@ class ControlledRuntime extends AcpWorkerRuntime{
 }
 
 let dir:string|undefined,broker:Broker|undefined
+const priorSteeringBridge=process.env.TERN_ORCH_STEERING_BRIDGE
+beforeEach(()=>{delete process.env.TERN_ORCH_STEERING_BRIDGE})
 afterEach(async()=>{
  try{await broker?.stop()}finally{
   if(dir)rmSync(dir,{recursive:true,force:true})
   broker=undefined;dir=undefined
+  if(priorSteeringBridge===undefined)delete process.env.TERN_ORCH_STEERING_BRIDGE
+  else process.env.TERN_ORCH_STEERING_BRIDGE=priorSteeringBridge
  }
 })
 
@@ -54,8 +58,9 @@ async function start(dataDir:string){
  broker=new Broker({dataDir,quietGraceMs:5,runtimeFactory:(w,h,o)=>new ControlledRuntime(w,h,o)})
  return broker.start()
 }
-async function setup(agent='codex'){
+async function setup(agent='codex',preferences?:Record<string,string>){
  const dataDir=dir=mkdtempSync(join(tmpdir(),'orch-queue-'))
+ if(preferences)writeFileSync(join(dataDir,'kv.json'),JSON.stringify({preferences}))
  const b=await start(dataDir)
  const {worker_id,dispatch_id}=await b.delegate({task:'Initial task',agent,pane:'p',window_key:'win'})
  const rt=b.runtimes.get(worker_id) as ControlledRuntime
@@ -71,11 +76,13 @@ async function until<T>(read:()=>T|undefined){
  throw new Error('Timed out waiting for worker turn')
 }
 const report={outcome:'done',subject:'Complete',summary:'Saved result'} as const
+const bridgeOff={TERN_ORCH_STEERING_BRIDGE:'0'}
 
 test('queued messages persist and coalesce after the reporting ACP prompt unwinds',async()=>{
  const {b,dataDir,worker_id,dispatch_id,rt}=await setup()
  const env={TERN_ORCH_BROKER:join(dataDir,'broker.json')}
- expect(schemas.send_to_worker.properties.mode).toMatchObject({enum:['queue','steer','steer_after_tool','interrupt'],default:'queue'})
+ expect(schemas.send_to_worker.properties.mode).toMatchObject({enum:['queue','steer','interrupt'],default:'queue'})
+ await expect(callTool('send_to_worker',{worker_id,task:'Removed mode',mode:'steer_after_tool'},env)).rejects.toThrow('invalid follow-up mode')
  const first=await callTool('send_to_worker',{worker_id,task:'**First** note'},env)
  expect(first).toMatchObject({delivery:'queued',queued_count:1,reused_session:true})
  expect(first.next).toContain('do not poll')
@@ -157,7 +164,7 @@ test('interrupt leaves the durable message queued if cancellation does not settl
 },6000)
 
 test('Antigravity steers the live session and queues a rejected steer',async()=>{
- const {b,worker_id,dispatch_id,rt}=await setup('agy')
+ const {b,worker_id,dispatch_id,rt}=await setup('agy',bridgeOff)
  const steering=b.sendToWorker(worker_id,'Stay focused','steer')
  expect(rt.prompts[1]).toMatchObject({text:'Stay focused',sessionId:rt.sessionId})
  rt.prompts[1].resolve()
@@ -199,7 +206,7 @@ test('a late steer rejection cannot join the replacement interrupt',async()=>{
 })
 
 test('a failing prompt waits for its steer before draining the next dispatch',async()=>{
- const {b,worker_id,dispatch_id,rt}=await setup('agy')
+ const {b,worker_id,dispatch_id,rt}=await setup('agy',bridgeOff)
  const steering=b.sendToWorker(worker_id,'Recheck inputs','steer')
  await b.sendToWorker(worker_id,'Check outputs')
  rt.prompts[0].reject()
@@ -214,7 +221,7 @@ test('a failing prompt waits for its steer before draining the next dispatch',as
 })
 
 test('a reported turn still unwinding receives no more live steers',async()=>{
- const {b,worker_id,dispatch_id,rt}=await setup('agy')
+ const {b,worker_id,dispatch_id,rt}=await setup('agy',bridgeOff)
  b.reportDone(worker_id,dispatch_id,report)
  expect(await b.sendToWorker(worker_id,'Next task','steer')).toMatchObject({delivery:'queued',steer_fallback:true})
  expect(rt.prompts).toHaveLength(1)
@@ -223,7 +230,7 @@ test('a reported turn still unwinding receives no more live steers',async()=>{
 })
 
 test.each(['codex','claude','copilot','custom-acp'])('%s without advertised steering queues instead of sending a competing ACP prompt',async agent=>{
- const {b,worker_id,rt}=await setup(agent)
+ const {b,worker_id,rt}=await setup(agent,bridgeOff)
  b.opts.idleRuntimeMs=0
  expect(rt.supportsSteer).toBe(false)
  expect(await b.sendToWorker(worker_id,'Follow-up','steer')).toMatchObject({delivery:'queued',steer_fallback:true})

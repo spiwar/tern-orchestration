@@ -286,6 +286,26 @@ test('Addressed drafts stay on Main until accepted and receipts distinguish queu
  }
 })
 
+test('Running fleet text steers regardless of provider and clears on boundary or interrupt outcomes',async()=>{
+ for(const [agent,status,delivery,mode] of [
+  ['copilot','running','waiting_for_tool','steer'],
+  ['devin','running','interrupted','steer'],
+  ['codex','done','queued','queue'],
+ ] as const){
+  const sent:unknown[][]=[]
+  const {p,act,ops}=setup([{...worker('w_123',status),agent}],{sendWorker:(...args)=>{sent.push(args);return Promise.resolve({worker_id:'w_123',delivery})}})
+  act('agent.steer=w_123')
+  p.input(event({ev:'edit',id:'orch.to.input.w_123',from:0,to:0,cursor:5,text:'focus'}))
+  act('orch.to.send=w_123')
+  await Bun.sleep(0)
+  expect(sent).toEqual([['w_123','focus',mode]])
+  const result=ops()
+  expect(result).toContainEqual(['del','orch.to'])
+  expect(JSON.stringify(result)).toContain('omp.fleet.sent')
+  expect(JSON.stringify(result)).toContain(delivery)
+ }
+})
+
 test('Addressing clears on session reset, removal, read-only transition and manual Clear, ignoring late acceptance',async()=>{
  for(const reason of ['session','worker','readOnly','clear','ownership']){
   let readOnly=false

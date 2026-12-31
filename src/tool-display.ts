@@ -348,8 +348,7 @@ function workerHeading(tool:string,args:Props,resolve?:WorkerResolver,result?:Pr
  if(tool==='send_to_worker'){
   const batch=args.worker_ids!=null||Array.isArray(result?.results)
   const noun=batch?'workers':'worker'
-  title=args.mode==='steer'?'Steer '+noun:args.mode==='steer_after_tool'?'Steer '+noun+' after tool'
-   :args.mode==='interrupt'?'Interrupt '+noun:'Send to '+noun
+  title=args.mode==='steer'?'Steer '+noun:args.mode==='interrupt'?'Interrupt '+noun:'Send to '+noun
   detail=preview(args.task)
   if(batch){
    const count=Array.isArray(args.worker_ids)?args.worker_ids.length:result?.results?.length

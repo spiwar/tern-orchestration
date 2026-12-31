@@ -1,14 +1,15 @@
 import {afterEach,expect,test} from 'bun:test'
-import {mkdtempSync,rmSync} from 'node:fs'
+import {mkdtempSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {AcpWorkerRuntime} from '../src/acp-runtime'
-import {Broker} from '../src/broker'
+import {Broker,type RuntimeLike} from '../src/broker'
 import {Store} from '../src/db'
 
 let broker:Broker|undefined,dir:string|undefined
 afterEach(async()=>{
  try{await broker?.stop()}finally{
+  delete process.env.TERN_ORCH_STEERING_BRIDGE
   if(dir)rmSync(dir,{recursive:true,force:true})
   broker=undefined;dir=undefined
  }
@@ -20,6 +21,10 @@ async function until(check:()=>boolean){
   if(Date.now()>deadline)throw Error('Timed out waiting for mock ACP turn')
   await Bun.sleep(5)
  }
+}
+
+function saveSteeringBridge(value:string){
+ writeFileSync(join(dir!,'kv.json'),JSON.stringify({preferences:{TERN_ORCH_STEERING_BRIDGE:value}}))
 }
 
 async function setup(agent='copilot'){
@@ -35,7 +40,7 @@ async function setup(agent='copilot'){
  const log=():Promise<{prompts:string[];cancels:number;steers:number}>=>request('test/log')
  const tool=(toolCallId='build',title='Build')=>request('test/update',{sessionUpdate:'tool_call',toolCallId,title,status:'in_progress'})
  const end=(status='completed',toolCallId='build')=>request('test/update',{sessionUpdate:'tool_call_update',toolCallId,status})
- const steer=(task='Follow up')=>b.sendToWorker(id,task,'steer_after_tool')
+ const steer=(task='Follow up')=>b.sendToWorker(id,task,'steer')
  const tray=()=>b.traySnapshot(owner.pane,owner.id)[0]
  const follow=async()=>{
   await until(()=>b.store.dispatchesFor(id).length===2&&rt.output==='Thinking')
@@ -50,7 +55,16 @@ async function setup(agent='copilot'){
   method:'POST',headers:{authorization:'Bearer '+b.token,'x-tern-pane':owner.pane,
    'x-tern-connection':owner.connection,'x-tern-generation':String(owner.generation)}
  }))
- return {b,id,first,rt,tool,end,log,steer,tray,follow,take,finish:()=>request('test/finish')}
+ return {b,id,first,rt,owner,tool,end,log,steer,tray,follow,take,finish:()=>request('test/finish')}
+}
+
+async function setupFake(runtime:RuntimeLike){
+ dir=mkdtempSync(join(tmpdir(),'orch-boundary-'))
+ const b=broker=new Broker({dataDir:dir,quietGraceMs:5,runtimeFactory:()=>runtime})
+ await b.start()
+ const owner=b.attachCoordinator({pane:'p',windowKey:'w',provider:'codex',sessionId:'main',connection:crypto.randomUUID()})
+ const {worker_id:id,dispatch_id:first}=await b.delegate({task:'Initial',mode:'read-only',agent:'copilot'},owner)
+ return {b,id,first,owner}
 }
 
 test.each(['completed','failed','cancelled'])('steers when a running ACP tool becomes %s',async status=>{
@@ -157,7 +171,7 @@ test('image follow-ups bypass native text steering and keep the image on the nex
  const image={id:'pixel',name:'pixel.png',width:1,height:1,mime:'image/png',
   data:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='}
  await tool()
- expect(await b.sendToWorker(id,'Inspect','steer_after_tool',undefined,[image])).toMatchObject({delivery:'waiting_for_tool'})
+ expect(await b.sendToWorker(id,'Inspect','steer',undefined,[image])).toMatchObject({delivery:'waiting_for_tool'})
  expect(await log()).toMatchObject({steers:0,cancels:0})
  await end()
  expect((await follow()).cancels).toBe(1)
@@ -207,4 +221,185 @@ test('anonymous tools have independent boundaries and waiters can be aborted',as
  expect((await log()).cancels).toBe(0)
  await end('cancelled','')
  expect((await follow()).cancels).toBe(1)
+})
+
+test('saved steering bridge toggle is read at fallback during an active worker with concurrent tools',async()=>{
+ const {tool,end,steer,tray,log,follow}=await setup()
+ await tool()
+ await tool('test','Test')
+ saveSteeringBridge('0')
+ expect(await steer('Queued')).toMatchObject({delivery:'queued',steer_fallback:true})
+ expect(tray().pendingSteer).toBeUndefined()
+ saveSteeringBridge('1')
+ expect(await steer('Boundary')).toMatchObject({delivery:'waiting_for_tool',queued_count:2,waiting_tool:'Build'})
+ expect(tray().pendingSteer).toEqual({state:'waiting_for_tool',tool:'Build'})
+ await end()
+ expect((await log()).cancels).toBe(0)
+ await end('completed','test')
+ const result=await follow()
+ expect(result.cancels).toBe(1)
+ expect(result.prompts[1]).toEndWith('1. Queued\n\n2. Boundary')
+})
+
+test('bridge toggle decides between immediate interrupt and queue when no tools are active',async()=>{
+ const {steer,log,follow}=await setup()
+ saveSteeringBridge('0')
+ expect(await steer('Queued')).toMatchObject({delivery:'queued',steer_fallback:true})
+ expect((await log()).cancels).toBe(0)
+ saveSteeringBridge('1')
+ expect(await steer('Now')).toMatchObject({delivery:'interrupted'})
+ const result=await follow()
+ expect(result.cancels).toBe(1)
+ expect(result.prompts[1]).toEndWith('1. Queued\n\n2. Now')
+})
+
+test('environment steering bridge disable overrides the saved enable',async()=>{
+ const {tool,end,steer,follow}=await setup()
+ await tool()
+ saveSteeringBridge('1')
+ process.env.TERN_ORCH_STEERING_BRIDGE='0'
+ try{
+  expect(await steer()).toMatchObject({delivery:'queued',steer_fallback:true})
+ }finally{delete process.env.TERN_ORCH_STEERING_BRIDGE}
+ expect(await steer('Again')).toMatchObject({delivery:'waiting_for_tool',queued_count:2})
+ await end()
+ expect((await follow()).prompts[1]).toEndWith('1. Follow up\n\n2. Again')
+})
+
+test('environment steering bridge enable overrides the saved disable',async()=>{
+ const {tool,end,steer,follow}=await setup()
+ await tool()
+ saveSteeringBridge('0')
+ process.env.TERN_ORCH_STEERING_BRIDGE='1'
+ try{
+  expect(await steer()).toMatchObject({delivery:'waiting_for_tool'})
+ }finally{delete process.env.TERN_ORCH_STEERING_BRIDGE}
+ await end()
+ await follow()
+})
+
+test('native steering is tried first even when the steering bridge is off',async()=>{
+ const {rt,tool,steer,log}=await setup('codex')
+ await tool()
+ process.env.TERN_ORCH_STEERING_BRIDGE='0'
+ try{
+  expect(rt.supportsSteer).toBe(true)
+  expect(await steer()).toMatchObject({delivery:'steered'})
+  expect(await log()).toMatchObject({steers:1,cancels:0})
+  expect(await steer('decline')).toMatchObject({delivery:'queued',steer_fallback:true})
+  expect(await log()).toMatchObject({steers:2,cancels:0})
+ }finally{delete process.env.TERN_ORCH_STEERING_BRIDGE}
+})
+
+test('invalid follow-up modes are rejected for a single worker',async()=>{
+ const {b,id,owner}=await setup()
+ await expect(b.sendToWorker(id,'Nope','steer_after_tool' as any)).rejects.toThrow('invalid follow-up mode')
+ await expect(b.sendToWorker(id,'Nope','bogus' as any)).rejects.toThrow('invalid follow-up mode')
+ const response=await b.fetch(new Request(b.url+'/api/workers/'+id+'/followup',{
+  method:'POST',headers:{authorization:'Bearer '+b.token,'x-tern-pane':owner.pane,
+   'x-tern-connection':owner.connection,'x-tern-generation':String(owner.generation),'content-type':'application/json'},
+  body:JSON.stringify({task:'Nope',mode:'steer_after_tool'})}))
+ expect(response.status).toBe(400)
+ expect(await response.json()).toEqual({error:'invalid follow-up mode'})
+})
+
+test('taking a steered message disarms the boundary even when other messages stay queued',async()=>{
+ const {b,id,first,tool,end,steer,take,tray,log,finish}=await setup()
+ await tool()
+ await steer()
+ await b.sendToWorker(id,'Durable')
+ const [steered]=b.store.queuedWorkerMessages(id)
+ expect((await take(steered.id)).ok).toBe(true)
+ expect(tray().pendingSteer).toBeUndefined()
+ expect(b.store.queuedWorkerMessages(id).map(m=>m.task)).toEqual(['Durable'])
+ await end()
+ expect((await log()).cancels).toBe(0)
+ expect(b.store.activeDispatchFor(id)?.id).toBe(first)
+ await finish()
+ await until(()=>b.store.dispatchesFor(id).length===2)
+ expect((await log()).cancels).toBe(0)
+ expect(b.store.dispatchesFor(id)[1].task).toBe('Durable')
+})
+
+test('a pending question queues the steer instead of interrupting a tool-free turn',async()=>{
+ const {b,id,first,steer,tray,log}=await setup()
+ b.store.question({workerId:id,dispatchId:first,question:'Continue?'})
+ expect(await steer()).toMatchObject({delivery:'queued',queued_count:1,steer_fallback:true})
+ expect(tray().pendingSteer).toBeUndefined()
+ expect((await log()).cancels).toBe(0)
+ expect(b.store.dispatch(first)?.status).toBe('running')
+ expect(b.store.hasPendingQuestion(id)).toBe(true)
+})
+
+test('a pending question queues the steer instead of arming a tool boundary',async()=>{
+ const {b,id,first,tool,end,steer,tray,log}=await setup()
+ await tool()
+ b.store.question({workerId:id,dispatchId:first,question:'Continue?'})
+ expect(await steer()).toMatchObject({delivery:'queued',queued_count:1,steer_fallback:true})
+ expect(tray().pendingSteer).toBeUndefined()
+ await end()
+ expect((await log()).cancels).toBe(0)
+ expect(b.store.dispatch(first)?.status).toBe('running')
+ expect(b.store.hasPendingQuestion(id)).toBe(true)
+})
+
+test('a question raised while waiting for the tool boundary disarms the steer without cancelling',async()=>{
+ const {b,id,first,tool,end,steer,tray,log}=await setup()
+ await tool()
+ await steer()
+ expect(tray().pendingSteer).toEqual({state:'waiting_for_tool',tool:'Build'})
+ b.store.question({workerId:id,dispatchId:first,question:'Continue?'})
+ await end()
+ await until(()=>tray().pendingSteer===undefined)
+ expect((await log()).cancels).toBe(0)
+ expect(b.store.dispatch(first)?.status).toBe('running')
+ expect(b.store.hasPendingQuestion(id)).toBe(true)
+ expect(b.store.queuedWorkerMessages(id).map(m=>m.task)).toEqual(['Follow up'])
+})
+
+test('a runtime that cannot report active tools queues the steer without cancelling',async()=>{
+ let started=false,release:(()=>void)|undefined,cancels=0
+ const runtime:RuntimeLike={
+  promptEnded:false,
+  async start(){started=true;await new Promise<void>(resolve=>{release=resolve})},
+  async stop(){release?.()},
+  async cancel(){cancels++},
+  waitForToolBoundary:async()=>'settled',
+ }
+ const {b,id,first}=await setupFake(runtime)
+ await until(()=>started)
+ const receipt=await b.sendToWorker(id,'Follow up','steer')
+ expect(receipt).toMatchObject({delivery:'queued',queued_count:1,steer_fallback:true})
+ expect(cancels).toBe(0)
+ expect(b.store.dispatch(first)?.status).toBe('running')
+ expect(b.store.queuedWorkerMessages(id).map(m=>m.task)).toEqual(['Follow up'])
+})
+
+test('a runtime that cannot cancel queues the steer even when no tools are active',async()=>{
+ let started=false,release:(()=>void)|undefined
+ const runtime:RuntimeLike={
+  promptEnded:false,
+  activeTools:()=>[],
+  async start(){started=true;await new Promise<void>(resolve=>{release=resolve})},
+  async stop(){release?.()},
+ }
+ const {b,id,first}=await setupFake(runtime)
+ await until(()=>started)
+ const receipt=await b.sendToWorker(id,'Follow up','steer')
+ expect(receipt).toMatchObject({delivery:'queued',queued_count:1,steer_fallback:true})
+ expect(b.store.dispatch(first)?.status).toBe('running')
+ expect(b.store.worker(id)?.status).toBe('running')
+ expect(b.store.queuedWorkerMessages(id).map(m=>m.task)).toEqual(['Follow up'])
+})
+
+test('a steer on an unwound turn queues with steer fallback',async()=>{
+ let started=false
+ const runtime:RuntimeLike={async start(){started=true},async stop(){}}
+ const {b,id,first}=await setupFake(runtime)
+ await until(()=>started)
+ await Bun.sleep(20)
+ const receipt=await b.sendToWorker(id,'Follow up','steer')
+ expect(receipt).toMatchObject({delivery:'queued',queued_count:1,steer_fallback:true})
+ expect(b.store.dispatch(first)?.status).toBe('running')
+ expect(b.store.queuedWorkerMessages(id).map(m=>m.task)).toEqual(['Follow up'])
 })

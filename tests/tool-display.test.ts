@@ -345,7 +345,7 @@ test('worker headings retain unknown IDs, bound previews and distinguish request
  expect(head('send_to_worker','worker_id=w_1, mode=queue')).toMatchObject({title:'Send to worker',target:'InspectorNaming'})
  expect(head('send_to_worker','task="Verify "run" output", worker_id=w_1').target).toBe('InspectorNaming · Verify "run" output')
  expect(head('send_to_worker','worker_id=w_1, task=Check the queue').target).toBe('InspectorNaming · Check the queue')
- expect(head('send_to_worker','worker_id=w_1, mode=steer_after_tool, …')).toMatchObject({title:'Steer worker after tool',target:'InspectorNaming'})
+ expect(head('send_to_worker','worker_id=w_1, mode=steer_after_tool, …')).toMatchObject({title:'Send to worker',target:'InspectorNaming'})
  const task='Check\n  '+'🧪'.repeat(90)
  expect(head('send_to_worker',JSON.stringify({worker_id:'w_1',task,mode:'interrupt'})))
   .toMatchObject({title:'Interrupt worker',target:'InspectorNaming · Check '+'🧪'.repeat(73)+'…'})
