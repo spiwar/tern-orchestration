@@ -83,6 +83,20 @@ test('reports ACP mode changes from dock props, spans and descendant text',()=>{
  expect(p.coordinatorMode).toBe('ask')
 })
 
+test('AGY mode changes reach the broker even when the configuration gear was mounted first',()=>{
+ const modes:string[]=[]
+ const p=new TspProxy({workers:()=>[],action(){},modeChanged:mode=>modes.push(mode)},()=>{},undefined,'agy')
+ acpOps(p,1,[composerMount,
+  ['add','config','dock.composer.bar',null,{id:'config',k:'row',p:{role:'omp.composer.mode'},c:[{id:'gear',k:'icon',p:{name:'gear'}}]}],
+  ['add','mode','dock.composer.bar','config',{id:'mode',k:'row',p:{role:'omp.composer.mode'},c:[{id:'mode.name',k:'text',p:{text:'Default'}}]}],
+ ])
+ acpOps(p,2,[['set','mode.name',{text:'Auto'}]])
+ expect(p.coordinatorModeLabel).toBe('Auto')
+ expect(modes).toEqual(['ask','auto'])
+ acpOps(p,3,[['del','mode']])
+ expect(p.coordinatorMode).toBe('ask')
+})
+
 test('hidden and detached dock subtrees cannot supply permission labels',()=>{
  const p=new TspProxy({workers:()=>[],action(){}},()=>{},undefined,'codex')
  const role='omp.composer.mode'

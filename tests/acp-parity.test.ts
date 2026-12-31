@@ -8,7 +8,11 @@ import {Broker} from '../src/broker'
 import {Store} from '../src/db'
 import {callTool} from '../src/mcp-server'
 import {defaultProfile,handoffLaunchMode,handoffMode,isTextOnlyMode,providerProfile,providerProfiles} from '../src/provider-profiles'
-import {inlineAgentNode,workerChatBlocks} from '../src/tsp-proxy'
+import {apc,inlineAgentNode,TspProxy,workerChatBlocks} from '../src/tsp-proxy'
+import {AcpGateway} from '../src/acp-gateway'
+import {foregroundJobs} from '../src/background-jobs'
+import {liveModeMiddleware} from '../src/mode-persistence'
+import {TraySession} from '../src/tray-session'
 import {visualGuidance} from '../src/visual-guidance'
 import {settledWorker} from './helpers/settled-worker'
 
@@ -248,18 +252,38 @@ test.each([
 
 test('AGY Auto selects Vibe smart-approve before prompting on new and loaded sessions despite stale mode updates',async()=>{
  const {b,env,calls}=await setup({vibe:{PARITY_LOAD:'load'}})
- const source=b.attachCoordinator({provider:'agy',pane:'source',windowKey:'win',connection:'from',sessionId:'agy-session',cwd:dir})
- b.paneModes.set(source.pane,'auto')
- b.coordinators.setMode(source.id,'auto')
- const first=await callTool('delegate_task',{agent:'vibe',task:'Use inherited permissions',cwd:dir},{
-  ...env,TERN_PANE:source.pane,TERN_WINDOW_KEY:source.windowKey,TERN_ORCH_CONNECTION:source.connection,
- })
- const applied={status:'done',mode:'auto',currentMode:'smart-approve'}
- expect(await settledWorker(b,first.dispatch_id)).toMatchObject(applied)
- await b.stopWorker(first.worker_id,{close:true})
- const follow=await b.sendToWorker(first.worker_id,'Resume with inherited permissions')
- if(follow.delivery!=='started')throw new Error(JSON.stringify(follow))
- expect(await settledWorker(b,follow.dispatch_id)).toMatchObject(applied)
+ const source={provider:'agy',pane:'source',windowKey:'win',connection:'from',sessionId:'agy-session'}
+ const tray=new TraySession(source,async()=>({url:b.url,token:b.token}),()=>dir!,()=>{},()=>{},()=>{})
+ const proxy=new TspProxy({workers:()=>[],action(){},modeChanged:mode=>tray.setMode(mode)},()=>{},undefined,'agy')
+ const child:NodeJS.ProcessEnv={}
+ const sink=foregroundJobs(child,()=>{},{mcpRelay:false,onMode:mode=>proxy.setLiveMode(mode)})
+ const gateway=new AcpGateway({middleware:[liveModeMiddleware(child.TERN_ORCH_JOB_SINK!)],sendToAgent(){},sendToClient(){}})
+ const exchange=async(method:string,params:object,result:object)=>{
+  await gateway.fromClient(JSON.stringify({id:1,method,params:{sessionId:source.sessionId,...params}}))
+  await gateway.fromAgent(JSON.stringify({id:1,result}))
+ }
+ try{
+  await exchange('session/load',{},{modes:{currentModeId:'default'}})
+  tray.switchTo(source.sessionId)
+  sink.select(source.sessionId)
+  tray.start()
+  await until(()=>b.paneModes.get(source.pane)==='ask'?true:undefined)
+  await exchange('session/set_config_option',{configId:'mode',value:'auto'},{})
+  proxy.output(Buffer.from(apc('f',{sf:'acp',s:1,ops:[['add','dock','acp',null,{id:'dock',k:'col',c:[
+   {id:'mode',k:'text',p:{role:'omp.composer.mode',text:'Default'}},
+  ]}]]})))
+  await until(()=>b.paneModes.get(source.pane)==='auto'?true:undefined)
+  expect(proxy.coordinatorModeLabel).toBe('auto')
+  const first=await callTool('delegate_task',{agent:'vibe',task:'Use inherited permissions',cwd:dir},{
+   ...env,TERN_PANE:source.pane,TERN_WINDOW_KEY:source.windowKey,TERN_ORCH_CONNECTION:source.connection,
+  })
+  const applied={status:'done',mode:'auto',currentMode:'smart-approve'}
+  expect(await settledWorker(b,first.dispatch_id)).toMatchObject(applied)
+  await b.stopWorker(first.worker_id,{close:true})
+  const follow=await b.sendToWorker(first.worker_id,'Resume with inherited permissions')
+  if(follow.delivery!=='started')throw new Error(JSON.stringify(follow))
+  expect(await settledWorker(b,follow.dispatch_id)).toMatchObject(applied)
+ }finally{sink.close();await tray.close(false)}
  const receipt=calls('vibe').filter(call=>['session/new','session/load','session/set_config_option','session/set_mode','session/prompt'].includes(call.method))
  expect(receipt.map(call=>[call.method,call.params.configId,call.params.value])).toEqual([
   ['session/new',undefined,undefined],

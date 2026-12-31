@@ -84,14 +84,22 @@ function createMcpRelay(port:number){
  return {path:'/mcp/'+crypto.randomUUID(),token:crypto.randomUUID(),hosts,origins}
 }
 
-export function foregroundJobs(env:NodeJS.ProcessEnv,refresh:()=>void,options?:{mcpRelay?:boolean;cwd?:()=>string|undefined}){
+export function foregroundJobs(env:NodeJS.ProcessEnv,refresh:()=>void,options?:{mcpRelay?:boolean;cwd?:()=>string|undefined;onMode?:(mode:string|undefined)=>void}){
  let session:string|undefined
+ let opening:{sessionId:string;mode?:string}|undefined
  const snapshots=new Map<string,BackgroundJob[]>()
  const path='/'+crypto.randomUUID()
  const images=new ImageRelay({enabled:false})
  const server=Bun.serve({hostname:'127.0.0.1',port:0,maxRequestBodySize:4*1024*1024,async fetch(request,server){
   const url=new URL(request.url)
   if(url.pathname===path+'/image')return images.handle(request)
+  if(options?.onMode&&request.method==='POST'&&url.pathname===path+'/mode'){
+   const data=await request.json() as {sessionId:string;mode?:string;opening?:boolean}
+   if(!str(data?.sessionId)||(!str(data.mode)&&data.opening!==true))return new Response(null,{status:400})
+   if(data.sessionId===session)options.onMode(str(data.mode))
+   else if(data.opening===true||opening?.sessionId===data.sessionId)opening={sessionId:data.sessionId,mode:str(data.mode)}
+   return new Response(null,{status:204})
+  }
   if(relay&&url.pathname===relay.path){
    const host=request.headers.get('host')?.toLowerCase(),origin=request.headers.get('origin')?.toLowerCase()
    if(!host||!relay.hosts.has(host)||origin!==undefined&&!relay.origins.has(origin))return new Response(null,{status:403})
@@ -118,7 +126,14 @@ export function foregroundJobs(env:NodeJS.ProcessEnv,refresh:()=>void,options?:{
   delete env.TERN_ORCH_MCP_URL
   delete env.TERN_ORCH_MCP_TOKEN
  }
- return {select(id?:string){session=id;images.select(id)},jobs:()=>session?snapshots.get(session)??[]:[],images,close:()=>{images.close();server.stop(true)}}
+ return {select(id?:string){
+  if(id!==session){
+   session=id
+   options?.onMode?.(opening?.sessionId===id?opening?.mode:undefined)
+   if(id)opening=undefined
+  }
+  images.select(id)
+ },jobs:()=>session?snapshots.get(session)??[]:[],images,close:()=>{images.close();server.stop(true)}}
 }
 
 export const outputLimit=8192

@@ -3,7 +3,7 @@ import {fileURLToPath} from 'node:url'
 import {AcpGateway,optionalTransform,runAcpGateway,type AcpFrame,type AcpGatewayRunOptions,type AcpMessage,type AcpMiddleware} from './acp-gateway'
 import {visualGuidance} from './visual-guidance'
 import {steeringBridgeMiddleware} from './steering-bridge'
-import {modePersistenceMiddleware} from './mode-persistence'
+import {liveModeMiddleware,modePersistenceMiddleware} from './mode-persistence'
 import {orchMcpAutoApproveMiddleware} from './orch-mcp-approve'
 import {mediaAttachmentMiddleware} from './media-attachments'
 import {providerProfile} from './provider-profiles'
@@ -481,6 +481,7 @@ export async function runVisualBridge(agent:string,command:string[],opts:AcpGate
   mediaAttachmentMiddleware(env.TERN_ORCH_JOB_SINK),
   orchMcpAutoApproveMiddleware(agent,{enabled:env.TERN_ORCH_AUTO_APPROVE_MCP!=='0'}),
   modePersistenceMiddleware(agent,{env}),
+  liveModeMiddleware(env.TERN_ORCH_JOB_SINK),
   steeringBridgeMiddleware(agent),
   ...(opts.middleware??[]),
  ]})

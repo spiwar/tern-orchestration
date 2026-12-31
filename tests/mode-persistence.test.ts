@@ -4,7 +4,9 @@ import {tmpdir} from 'node:os'
 import {dirname,join,resolve} from 'node:path'
 import {AcpClient} from '../src/acp-client'
 import {AcpGateway,type AcpMessage} from '../src/acp-gateway'
-import {isTransientMode,modePersistenceMiddleware,resolveDesiredMode} from '../src/mode-persistence'
+import {isTransientMode,liveModeMiddleware,modePersistenceMiddleware,resolveDesiredMode} from '../src/mode-persistence'
+import {foregroundJobs} from '../src/background-jobs'
+import {apc,TspProxy} from '../src/tsp-proxy'
 
 let dir:string,storePath:string
 const envKeys=['TERN_ORCH_DEFAULT_MODE','TERN_ORCH_EXPLICIT_MODE','TERN_ORCH_REMEMBER_MODE']
@@ -51,6 +53,61 @@ function harness(agent:string,opts:Parameters<typeof modePersistenceMiddleware>[
  }
  return {client,internal,exchange}
 }
+
+test('live modes follow the selected ACP session independently of saved defaults',async()=>{
+ const env:NodeJS.ProcessEnv={}
+ const received:(string|undefined)[]=[]
+ const relay=foregroundJobs(env,()=>{},{mcpRelay:false,onMode:mode=>received.push(mode)})
+ const gateway=new AcpGateway({middleware:[modePersistenceMiddleware('agy',{enabled:false}),liveModeMiddleware(env.TERN_ORCH_JOB_SINK!)],sendToAgent(){},sendToClient(){}})
+ const update=(sessionId:string,update:object)=>gateway.fromAgent(JSON.stringify({method:'session/update',params:{sessionId,update}}))
+ try{
+  await gateway.fromClient(JSON.stringify({id:1,method:'session/new',params:{}}))
+  await gateway.fromAgent(JSON.stringify({id:1,result:config('auto','default')}))
+  expect(received).toEqual([])
+  relay.select('s')
+  await gateway.fromClient(JSON.stringify({id:2,method:'session/set_mode',params:{sessionId:'s',modeId:'default'}}))
+  await gateway.fromAgent(JSON.stringify({id:2,error:{code:-32602,message:'rejected'}}))
+  expect(received).toEqual(['auto'])
+  await update('s',{sessionUpdate:'current_mode_update',currentModeId:'plan'})
+  await update('s',{sessionUpdate:'config_option_update',configOptions:[{id:'mode',currentValue:'default'}]})
+  relay.select('other')
+  await update('s',{sessionUpdate:'current_mode_update',currentModeId:'auto'})
+  expect(received).toEqual(['auto','plan','default',undefined])
+  await gateway.fromClient(JSON.stringify({id:3,method:'session/set_mode',params:{sessionId:'other',modeId:'auto'}}))
+  await gateway.fromAgent(JSON.stringify({id:3,result:{}}))
+  expect(received.at(-1)).toBe('auto')
+ }finally{relay.close()}
+})
+
+test.each([
+ ['codex',uri+'agent','auto'],['claude','acceptEdits','accept-edits'],['devin','smart','auto'],
+ ['zcode','guarded','auto'],['vibe','smart-approve','auto'],['vibe','auto-approve','full-access'],
+ ['custom',uri+'Smart_Approve','auto'],['custom','mystery','ask'],
+] as const)('%s coordinator uses live %s over stale dock text and falls back without a reported mode',async(agent,id,expected)=>{
+ const proxy=new TspProxy({workers:()=>[],action(){}},()=>{},undefined,agent)
+ const child:NodeJS.ProcessEnv={}
+ const relay=foregroundJobs(child,()=>{},{mcpRelay:false,onMode:mode=>proxy.setLiveMode(mode)})
+ const gateway=new AcpGateway({middleware:[liveModeMiddleware(child.TERN_ORCH_JOB_SINK)],sendToAgent(){},sendToClient(){}})
+ try{
+  const sessionId='s'
+  await gateway.fromClient(JSON.stringify({id:1,method:'session/resume',params:{sessionId}}))
+  await gateway.fromAgent(JSON.stringify({id:1,result:{configOptions:[{category:'mode',id:'approvalPolicy',currentValue:id}]}}))
+  relay.select(sessionId)
+  proxy.output(Buffer.from(apc('f',{sf:'acp',s:1,ops:[['add','dock','acp',null,{id:'dock',k:'col',c:[
+   {id:'pill',k:'text',p:{role:'omp.composer.mode',text:'Full access'}},
+  ]}]]})))
+  expect(proxy.coordinatorMode).toBe(expected)
+  await gateway.fromClient(JSON.stringify({id:2,method:'session/set_config_option',params:{sessionId,configId:'approvalPolicy',value:'ask'}}))
+  await gateway.fromAgent(JSON.stringify({id:2,result:{}}))
+  expect(proxy.coordinatorMode).toBe('ask')
+  await gateway.fromAgent(JSON.stringify({method:'session/update',params:{sessionId,update:{sessionUpdate:'config_option_update',configOptions:[{id:'approvalPolicy',currentValue:id}]}}}))
+  expect(proxy.coordinatorMode).toBe(expected)
+  relay.select('other')
+  expect(proxy.coordinatorMode).toBe('ask')
+  proxy.output(Buffer.from(apc('f',{sf:'acp',s:2,ops:[['set','pill',{text:agent==='vibe'?'Read-only':'Plan'}]]})))
+  expect(proxy.coordinatorMode).toBe('read-only')
+ }finally{relay.close()}
+})
 
 test('only successful client mode selections persist by canonical provider and Plan is transient',async()=>{
  writeFileSync(storePath,'broken')

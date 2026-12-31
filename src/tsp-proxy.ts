@@ -22,7 +22,8 @@ import {basename,dirname,join,posix,resolve,win32} from 'node:path'
 import {homedir} from 'node:os'
 import {fileURLToPath} from 'node:url'
 import {resolveAgent} from './agent-registry'
-import {handoffMode,providerProfile,providerProfiles} from './provider-profiles'
+import {handoffMode,isGenericProvider,matchingModeIds,modeIdKey,providerProfile,providerProfiles} from './provider-profiles'
+import {modes as copilotModes} from './copilot-modes'
 import {handoffNextStep,parseHandoffHeader,type ParsedHandoffHeader} from './handoff'
 import {defaultBrokerPath} from './mcp-server'
 import {SessionIdentityTracker} from './session-identity'
@@ -1791,12 +1792,13 @@ export class TspProxy{
  surfaceId='acp'
  surfaceKind:'acp'|'omp'='acp'
  currentMode?:NormalizedPermissionMode
+ private liveMode?:string
  currentModel?:string
  get coordinatorMode(){return this.currentMode}
  get coordinatorModel(){return this.currentModel}
  get coordinatorModeLabel():string|undefined{
   if(this.surfaceKind==='acp'){
-   const acp=this.dockModeLabel(true)
+   const acp=this.liveMode??this.dockModeLabel(true)
    if(acp)return acp
   }
   if(providerProfile(this.sourceAgent).id==='omp')return this.nativeModeLabel?.trim()||undefined
@@ -3022,8 +3024,16 @@ export class TspProxy{
  syncModel(){
   if(this.currentModel)this.events.modelChanged?.(this.currentModel)
  }
+ setLiveMode(mode:string|undefined){
+  const provider=providerProfile(this.sourceAgent).id
+  if(provider==='copilot')mode=copilotModes.find(item=>item.id===mode)?.name??mode
+  if(mode&&isGenericProvider(provider)&&matchingModeIds(provider,'auto',[mode]).length)mode='auto'
+  this.liveMode=mode
+  this.setCoordinatorMode()
+ }
  private setCoordinatorMode(mode:NormalizedPermissionMode='ask'){
   if(this.surfaceKind!=='acp'||providerProfile(this.sourceAgent).id==='omp'){this.currentMode=undefined;return}
+  if(this.liveMode)mode=modeIdKey(this.liveMode)==='acceptedits'?'accept-edits':handoffMode(this.sourceAgent,this.liveMode)
   if(mode===this.currentMode)return
   this.currentMode=mode
   this.events.modeChanged?.(mode)
@@ -3054,6 +3064,7 @@ export class TspProxy{
   const nodes=[...this.dockNodes]
   for(const [pill,node] of nodes){
    if(node.props.role!=='omp.composer.mode'||!this.dockInside(pill,'dock',true))continue
+   if(node.children.length===1&&this.dockNodes.get(node.children[0])?.k==='icon')continue
    const label=this.dockPillLabel(pill,nodes)
    if(label||!requireText)return label
   }
@@ -3192,7 +3203,7 @@ export class TspProxy{
     this.setWorkingBase(workingLabel?this.dockNodes.get(workingLabel)?.props:undefined)
    }
    this.composerImages.sync(nodes,ops)
-   this.setCoordinatorMode(handoffMode(this.sourceAgent,this.dockModeLabel()??''))
+   if(!this.liveMode)this.setCoordinatorMode(handoffMode(this.sourceAgent,this.dockModeLabel()??''))
   }
   const modelPill=nodes.find(([id,node])=>id!=='orch.worker.model'&&node.props.role==='omp.composer.model'&&inside(id,'dock',true))?.[0]
   if(modelPill){
@@ -7455,7 +7466,10 @@ export async function runTspWrap(argv:string[]){
  if(cleanupCustomBridge)process.once('exit',cleanupCustomBridge)
  childEnv.TERN_ORCH_CONNECTION=connection
  const mcpRelay=!!(childEnv.TERN_ORCH_VISUAL_AGENT||childEnv.TERN_ORCH_REAL_COPILOT||cleanupCustomBridge)&&providerProfile(sourceAgent??'').id!=='devin'
- const foreground=sourceAgent&&!isOmp?foregroundJobs(childEnv,()=>proxy.refreshTray(),{mcpRelay,cwd:()=>proxy.currentCwd}):undefined
+ const foreground=sourceAgent&&!isOmp?foregroundJobs(childEnv,()=>proxy.refreshTray(),{
+  mcpRelay,cwd:()=>proxy.currentCwd,
+  onMode:mode=>proxy.setLiveMode(mode),
+ }):undefined
  if(isOmp&&!/[/\\]/.test(argv[0])){
   const exe=process.platform==='win32'?'omp.exe':'omp'
   const bundled=process.platform==='win32'&&childEnv.LOCALAPPDATA&&join(childEnv.LOCALAPPDATA,'Tern','omp','bin',exe)
@@ -7548,7 +7562,7 @@ export async function runTspWrap(argv:string[]){
   nativeAgents:agents=>tray.setNativeAgents(agents),
   writeChild:data=>{p.stdin.write(Buffer.from(data,'latin1'))},
  }
- const identity=sourceAgent&&!isOmp?new SessionIdentityTracker(sourceAgent,id=>{foreground?.select(id);bridge.switchSession();tray.switchTo(id)}):undefined
+ const identity=sourceAgent&&!isOmp?new SessionIdentityTracker(sourceAgent,id=>{bridge.switchSession();tray.switchTo(id);foreground?.select(id)}):undefined
  const proxy=new TspProxy(events,s=>writer.writeInjected(s),identity,sourceAgent?.toLowerCase(),undefined,nativeModeLabel)
  proxy.mediaGateway=!!sourceAgent&&!isOmp&&(providerProfile(sourceAgent).id==='copilot'||!!childEnv.TERN_ORCH_VISUAL_AGENT||!!cleanupCustomBridge)
  if(proxy.mediaGateway)proxy.imageRelay=foreground?.images

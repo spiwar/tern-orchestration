@@ -63,13 +63,13 @@ export function configureVisuals(env:NodeJS.ProcessEnv,source:string|undefined,s
    env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS=previous?`${previous},${copilotRoot}`:copilotRoot
   return
  }
- if(agent!=='codex'&&agent!=='claude'&&agent!=='agy'){
+ if(agent!=='codex'&&agent!=='claude'&&agent!=='agy'&&agent!=='vibe'){
   if(visualGuidance(env))env.TERN_ORCH_VISUAL_HINT='1'
   return
  }
  const pathKey=process.platform==='win32'?'Path':'PATH'
  const path=env[pathKey]??env.PATH??''
- const bin=agent==='agy'?'agy':'node'
+ const bin=agent==='agy'?'agy':agent==='vibe'?'vibe-acp':'node'
  const dir=join(shimsDir,'visual-'+bin)
  const real=Bun.which(process.platform==='win32'?bin+'.exe':bin,{PATH:path})
  if(!real||!existsSync(join(dir,process.platform==='win32'?bin+'.cmd':bin))){
@@ -89,6 +89,7 @@ const nonAdapterFlags:Record<string,true>={'--login':true,'--version':true,'-v':
 const nonAdapterCommands:Record<string,true>={login:true,logout:true,auth:true,cli:true,version:true,help:true,mcp:true,config:true,doctor:true,status:true,update:true,install:true,uninstall:true,'setup-token':true,exec:true,e:true,'app-server':true,apply:true,review:true,cloud:true,sandbox:true,debug:true,features:true,init:true,completion:true,completions:true}
 
 export function isVisualAdapter(agent:string,args:readonly string[]){
+ if(agent==='vibe')return args.length===0
  const extra=args.slice(1)
  if(extra.some((arg,index)=>Object.hasOwn(nonAdapterFlags,arg.toLowerCase())||index===0&&Object.hasOwn(nonAdapterCommands,arg.toLowerCase())))return false
  if(agent==='agy')return args[0]==='acp'

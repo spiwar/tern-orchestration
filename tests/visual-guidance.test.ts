@@ -151,11 +151,13 @@ test('adapter shims bypass unrelated commands and provider login/version invocat
  expect(isVisualAdapter('agy',['acp','--sandbox'])).toBe(true)
  expect(isVisualAdapter('agy',['acp','--login'])).toBe(false)
  expect(isVisualAdapter('agy',['--help'])).toBe(false)
+ expect(isVisualAdapter('vibe',[])).toBe(true)
+ for(const arg of ['--setup','--version','--help'])expect(isVisualAdapter('vibe',[arg])).toBe(false)
 })
 
 test('opt-out does not intercept provider executables, and native omp stays untouched',()=>{
  const original={PATH:process.env.PATH,COPILOT_CUSTOM_INSTRUCTIONS_DIRS:'existing',TERN_ORCH_VISUALS:'0',TERN_ORCH_STEERING_BRIDGE:'0',TERN_ORCH_AUTO_APPROVE_MCP:'0',TERN_ORCH_REMEMBER_MODE:'0'}
- for(const provider of ['codex','claude','agy','copilot','devin','zcode','custom']){
+ for(const provider of ['codex','claude','agy','copilot','devin','zcode','vibe','custom']){
   const env:NodeJS.ProcessEnv={...original}
   configureVisuals(env,provider,shims)
   expect(env).toEqual({...original,TERN_ORCH_VISUAL_HINT:'0'})

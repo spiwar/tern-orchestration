@@ -252,6 +252,19 @@ test('managed ACP attaches with acpWakes and streams on the tray with acpWakes=1
  }finally{await f.stop()}
 })
 
+test('AGY reattaches with its last live mode after a broker disconnect',async()=>{
+ const f=transportFixture('agy')
+ try{
+  f.tray.switchTo('first')
+  f.tray.setMode('auto')
+  f.tray.start()
+  await until(()=>f.messages.some(m=>m.type==='snapshot'))
+  f.drop()
+  await until(()=>f.attachBodies.length===2)
+  expect(f.attachBodies[1]).toMatchObject({sessionId:'first',mode:'auto'})
+ }finally{await f.stop()}
+})
+
 test('managed omp and unmanaged trays never opt into acpWakes',async()=>{
  for(const provider of ['omp',undefined] as const){
   const f=transportFixture(provider)

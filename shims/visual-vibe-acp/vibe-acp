@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+export PATH="$TERN_ORCH_VISUAL_PATH"
+exec "$TERN_ORCH_BUN" run "$TERN_ORCH_CLI" visual-launch -- "$TERN_ORCH_VISUAL_EXE" "$@"

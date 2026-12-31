@@ -2,7 +2,7 @@ import {runAcpGateway,type AcpGatewayRunOptions,type AcpMiddleware,type AcpMiddl
 import {configOptions,type AcpSessionConfig} from './agent-catalog'
 import {modes,sessionModes} from './copilot-modes'
 import {mediaAttachmentMiddleware} from './media-attachments'
-import {modePersistenceMiddleware} from './mode-persistence'
+import {liveModeMiddleware,modePersistenceMiddleware} from './mode-persistence'
 import {orchMcpAutoApproveMiddleware} from './orch-mcp-approve'
 import {mcpMiddleware,visualMiddleware} from './visual-bridge'
 import {steeringBridgeMiddleware} from './steering-bridge'
@@ -70,7 +70,7 @@ export function translateCopilotModeRequest(message:Json,state:CopilotModeState=
 const sessionIdOf=(message:Json)=>typeof message.params?.sessionId==='string'?message.params.sessionId:undefined
 const sessionOpenMethods=new Set(['session/new','session/load','session/resume','session/fork'])
 
-export function copilotModeMiddleware(onModeSaved?:(modeId:string)=>void):AcpMiddleware{
+export function copilotModeMiddleware(onModeSaved?:(modeId:string,sessionId:string)=>void|Promise<void>):AcpMiddleware{
  const sessions=new Map<string,CopilotModeState>()
  const changing=new Map<string,Promise<void>>()
  const updateMode=async(message:Json,sessionId:string,context:AcpMiddlewareContext)=>{
@@ -101,7 +101,7 @@ export function copilotModeMiddleware(onModeSaved?:(modeId:string)=>void):AcpMid
   const active=sessionModes(state)
   const result=active?transformCopilotResponse({...final.result,configOptions:state.configOptions},state).result:final.result
   if(active){
-   onModeSaved?.(active.current)
+   await onModeSaved?.(active.current,sessionId)
    context.sendToClient({jsonrpc:'2.0',method:'session/update',params:{sessionId,update:{sessionUpdate:'config_option_update',configOptions:result.configOptions}}})
    context.sendToClient({jsonrpc:'2.0',method:'session/update',params:{sessionId,update:{sessionUpdate:'current_mode_update',currentModeId:active.current}}})
   }
@@ -155,13 +155,18 @@ export async function runCopilotAcpBridge(command:string[],opts:CopilotBridgeOpt
   return ''
  }
  const persistence=modePersistenceMiddleware('copilot',{env})
+ const live=liveModeMiddleware(env.TERN_ORCH_JOB_SINK)
  const middleware:AcpMiddleware[]=[
   mcpMiddleware('copilot',env),
   visualMiddleware('copilot',guidance,{env}),
   mediaAttachmentMiddleware(env.TERN_ORCH_JOB_SINK),
   orchMcpAutoApproveMiddleware('copilot',{enabled:env.TERN_ORCH_AUTO_APPROVE_MCP!=='0'}),
   persistence,
-  copilotModeMiddleware(persistence.saveMode),
+  copilotModeMiddleware((mode,id)=>{
+   persistence.saveMode?.(mode)
+   return live.publish?.(id,mode)
+  }),
+  live,
   steeringBridgeMiddleware('copilot'),
   ...(opts.middleware??[]),
  ]

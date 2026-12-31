@@ -5,6 +5,8 @@ import {join} from 'node:path'
 import {PassThrough} from 'node:stream'
 import {fileURLToPath} from 'node:url'
 import {AcpClient} from '../src/acp-client'
+import {foregroundJobs} from '../src/background-jobs'
+import {TspProxy} from '../src/tsp-proxy'
 import {AcpGateway,type AcpFrame,type AcpMessage,type AcpMiddleware} from '../src/acp-gateway'
 import {copilotModeMiddleware,runCopilotAcpBridge,transformCopilotNotification,transformCopilotResponse,translateCopilotModeRequest} from '../src/copilot-acp-bridge'
 import {mcpMiddleware,visualMiddleware} from '../src/visual-bridge'
@@ -76,13 +78,18 @@ test.each([['copilot:ask','off'],['copilot:auto','auto'],['copilot:full-access',
 
 test('stdio bridge preserves request IDs and serializes ACP mode selections',async()=>{
  const fixture=fileURLToPath(new URL('./helpers/copilot-bridge-acp.ts',import.meta.url))
- const client=new AcpClient([process.execPath,'run','src/cli.ts','copilot-acp-bridge','--',process.execPath,fixture],process.cwd(),{TERN_ORCH_BROKER:join(makeTempDir(),'broker.json'),TERN_ORCH_DEFAULT_MODE:undefined})
+ const env:NodeJS.ProcessEnv={TERN_ORCH_BROKER:join(makeTempDir(),'broker.json'),TERN_ORCH_DEFAULT_MODE:undefined,TERN_ORCH_REMEMBER_MODE:'0'}
+ const seen:string[]=[]
+ const proxy=new TspProxy({workers:()=>[],action(){},modeChanged:mode=>seen.push(mode)},()=>{},undefined,'copilot')
+ const relay=foregroundJobs(env,()=>{},{mcpRelay:false,onMode:mode=>proxy.setLiveMode(mode)})
+ const client=new AcpClient([process.execPath,'run','src/cli.ts','copilot-acp-bridge','--',process.execPath,fixture],process.cwd(),env)
  const updates:any[]=[]
  client.on('notification',message=>updates.push(message.params.update))
  try{
   const sessionId='test-session'
   const opened=await client.request('session/new')
   expect(opened.modes.currentModeId).toBe('copilot:ask')
+  relay.select(opened.sessionId)
   const auto=client.request('session/set_config_option',{sessionId,configId:'mode',value:'copilot:auto'})
   const full=client.request('session/set_mode',{sessionId,modeId:'copilot:full-access'})
   expect((await auto).configOptions[0].currentValue).toBe('copilot:auto')
@@ -91,8 +98,12 @@ test('stdio bridge preserves request IDs and serializes ACP mode selections',asy
   expect(updates.filter(update=>update.sessionUpdate==='config_option_update').map(update=>update.configOptions[0].currentValue)).toEqual(['copilot:auto','copilot:full-access'])
   const loaded=await client.request('session/load',{sessionId})
   expect(loaded.modes.currentModeId).toBe('copilot:full-access')
+  expect(seen).toEqual(['ask','auto','full-access'])
   expect((await client.request('test/calls')).values).toEqual([agent,'auto',agent,'on'])
+  await client.request('session/set_config_option',{sessionId,configId:'allow_all',value:'off'})
+  expect(proxy.coordinatorMode).toBe('ask')
  }finally{
+  relay.close()
   const sink=client.proc.stdin
   if(sink&&typeof sink!=='number')await sink.end()
   await client.proc.exited

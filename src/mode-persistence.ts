@@ -52,6 +52,49 @@ function matchesSelection(result:AcpMessage|undefined,expected:string,configId='
  return value===undefined||value===expected
 }
 
+export function liveModeMiddleware(endpoint?:string):AcpMiddleware&{publish?:(sessionId:string,mode:string)=>Promise<void>}{
+ if(!endpoint||!/^http:\/\/127\.0\.0\.1:\d+\/[a-f0-9-]+$/.test(endpoint))return {}
+ const modeKeys=new Map<string,string>()
+ const publish=async(sessionId:unknown,mode:unknown,opening=false)=>{
+  if(typeof sessionId!=='string'||!sessionId||(!opening&&typeof mode!=='string'))return
+  await fetch(endpoint+'/mode',{method:'POST',body:JSON.stringify({sessionId,mode,opening}),signal:AbortSignal.timeout(2000)}).catch(()=>{})
+ }
+ const current=(id:string,data:AcpMessage)=>{
+  const key=modeKeys.get(id)
+  const option=configOptions(data,'mode')[0]??(key?data.configOptions?.find((item:{id:string})=>item.id===key):undefined)
+  if(option?.id)modeKeys.set(id,option.id)
+  return option?.currentValue??option?.value??data.modes?.currentModeId??data.currentModeId
+ }
+ return {
+  publish,
+  onAgentResponse(message,{request}){
+   if(!request||request.cancelled||message.error)return
+   const {method,sessionId,message:{params}}=request
+   const result=message.result??{}
+   if(/^session\/(new|load|resume|fork)$/.test(method)){
+    const id=result.sessionId??(method==='session/load'||method==='session/resume'?sessionId:undefined)
+    if(typeof id!=='string')return
+    modeKeys.delete(id)
+    return publish(id,current(id,result),true)
+   }
+   if(!sessionId)return
+   if(method==='session/close'||method==='session/delete'){modeKeys.delete(sessionId);return}
+   if(method==='session/set_mode')return publish(sessionId,current(sessionId,result)??params?.modeId)
+   if(method==='session/set_config_option'){
+    const reported=current(sessionId,result)
+    if(reported||params?.configId===(modeKeys.get(sessionId)??'mode'))return publish(sessionId,reported??params?.value)
+   }
+  },
+  onAgentNotification(message){
+   const {sessionId}=message.params??{}
+   const update=message.params?.update??message.params
+   if(message.method!=='session/update'||!sessionId||!update)return
+   if(update.sessionUpdate==='current_mode_update')return publish(sessionId,update.currentModeId??update.modeId)
+   if(update.sessionUpdate==='config_option_update')return publish(sessionId,current(sessionId,update))
+  },
+ }
+}
+
 interface ModeOptions{
  storePath?:string
  enabled?:boolean
