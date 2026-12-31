@@ -7,7 +7,7 @@ import type {RuntimeHooks,RuntimeStartOptions} from '../src/acp-runtime'
 import {OverseerStore} from '../src/overseer-store'
 import type {Action,Evidence,Mode,Snapshot} from '../src/overseer-types'
 import type {CoordinatorBinding,DispatchRecord,WorkerRecord} from '../src/types'
-import {acpConfig,localConfig} from './helpers/overseer-fixtures'
+import {acpConfig} from './helpers/overseer-fixtures'
 
 class ManualRuntime implements RuntimeLike{
  worker:WorkerRecord
@@ -33,16 +33,16 @@ class FakeOverseer{
  statusResult:{enabled:boolean;mode?:Mode}={enabled:true,mode:'advise'}
  constructor(private broker:Broker){}
  sessions(offset=0){
-  return [{coordinatorId:'host-session',generation:1,pane:'host',provider:'codex',workers:[],state:'idle',coverage:'native',usage:{calls:0,tokens:0,cost:null,latencyMs:0},history:[],offset}]
+  return [{coordinatorId:'host-session',generation:1,pane:'host',provider:'codex',workers:[],state:'idle',usage:{calls:0,tokens:0,cost:null,latencyMs:0},history:[],offset}]
  }
  snapshot(binding:CoordinatorBinding,offset=0):Snapshot{
   this.snapshots++
-  return{coordinatorId:binding.id,generation:binding.generation,pane:binding.pane,provider:binding.provider,workers:[],state:'idle',coverage:'native',usage:{calls:0,tokens:0,cost:null,latencyMs:0},history:[],...(offset?{error:`offset:${offset}`}:{})}
+  return{coordinatorId:binding.id,generation:binding.generation,pane:binding.pane,provider:binding.provider,workers:[],state:'idle',usage:{calls:0,tokens:0,cost:null,latencyMs:0},history:[],...(offset?{error:`offset:${offset}`}:{})}
  }
  status(){return this.statusResult}
  event(binding:CoordinatorBinding,event:Evidence){
   this.events.push({binding,event})
-  return event.tool==='blocked'?{block:true,reason:'blocked by policy',enabled:true,mode:'enforce' as Mode}:{block:false,enabled:true,mode:'advise' as Mode}
+  return {enabled:true,mode:'advise' as Mode}
  }
  async action(a:Action){
   this.actions.push(a)
@@ -97,6 +97,10 @@ async function setup(injectFake=true){
  const viewer=broker.attachCoordinator({pane:'viewer',sessionId:'chat',windowKey:'win',connection:'viewer-connection',provider:'codex',cwd:dir})
  const peer=broker.attachCoordinator({pane:'peer',sessionId:'other',windowKey:'win',connection:'peer-connection',provider:'claude',cwd:dir})
  return{dir,broker,fake,owner,viewer,peer,runtimes}
+}
+
+function reviewerHarness(broker:Broker,dir:string,reply='Private overseer reply'){
+ broker.opts.agentOverrides=[{id:'omp',name:'omp',source:'custom',command:process.execPath,ready:true,args:[join(process.cwd(),'tests','helpers','overseer-acp.ts'),'response',join(dir,'chat.jsonl'),reply]}]
 }
 
 type CallOptions={method?:string;token?:string;binding?:CoordinatorBinding;headers?:Record<string,string>;body?:unknown}
@@ -162,10 +166,8 @@ test('overseer routes enforce host, coordinator, viewer and worker scopes',async
  const sent=await call(broker,'/api/overseer/action',{method:'POST',token:broker.token,binding:owner,body:{action:'send',coordinatorId:owner.id,generation:owner.generation,text:'hello'}})
  expect(sent.status).toBe(200)
  expect(await sent.json()).toMatchObject({delivery:'queued'})
- for(const action of ['override','interrupt'] as const){
-  expect((await call(broker,'/api/overseer/action',{method:'POST',token:broker.token,binding:owner,body:{action,coordinatorId:owner.id,generation:owner.generation,id:'decision',text:'apply'}})).status).toBe(400)
-  expect((await call(broker,'/api/overseer/action',{method:'POST',token:broker.token,binding:owner,body:{action,coordinatorId:owner.id,generation:owner.generation,id:'decision',text:'apply',confirmed:true}})).status).toBe(200)
- }
+ expect((await call(broker,'/api/overseer/action',{method:'POST',token:broker.token,binding:owner,body:{action:'interrupt',coordinatorId:owner.id,generation:owner.generation,id:'decision',text:'apply'}})).status).toBe(400)
+ expect((await call(broker,'/api/overseer/action',{method:'POST',token:broker.token,binding:owner,body:{action:'interrupt',coordinatorId:owner.id,generation:owner.generation,id:'decision',text:'apply',confirmed:true}})).status).toBe(200)
 
  expect((await call(broker,'/api/overseer/event',{method:'POST',token:broker.token,binding:owner,body:{kind:'intent',text:'Build feature'}})).status).toBe(200)
  expect((await call(broker,'/api/overseer/event',{method:'POST',token:broker.token,binding:viewer,body:{kind:'intent',text:'Build feature'}})).status).toBe(403)
@@ -182,47 +184,11 @@ test('overseer routes enforce host, coordinator, viewer and worker scopes',async
  expect(fake.events.at(-1)?.event.workerId).toBe(worker.worker_id)
  expect(fake.events.at(-1)?.event.dispatchId).toBe(worker.dispatch_id)
  expect((await call(broker,'/api/overseer/event',{method:'POST',token:broker.token,binding:owner,body:{kind:'nope'}})).status).toBe(400)
- expect((await call(broker,'/api/overseer/event',{method:'POST',token:broker.token,binding:owner,body:{kind:'tool',tool:'blocked'}})).status).toBe(200)
- expect(await (await call(broker,'/api/overseer/event',{method:'POST',token:broker.token,binding:owner,body:{kind:'tool',tool:'blocked'}})).json()).toEqual({block:true,reason:'blocked by policy',enabled:true,mode:'enforce'})
+ expect((await call(broker,'/api/overseer/event',{method:'POST',token:broker.token,binding:owner,body:{kind:'tool',tool:'bash'}})).status).toBe(200)
+ expect(await (await call(broker,'/api/overseer/event',{method:'POST',token:broker.token,binding:owner,body:{kind:'tool',tool:'bash'}})).json()).toEqual({enabled:true,mode:'advise'})
 
  await broker.stopWorker(worker.worker_id)
  expect((await call(broker,'/api/overseer/event',{method:'POST',token:broker.token,binding:owner,body:{kind:'intent',text:'still active'}})).status).toBe(200)
-})
-
-test('worker overseer route uses active dispatch token and canonical permission identity',async()=>{
- const {broker,fake,owner,runtimes}=await setup()
- const receipt=await broker.delegate({task:'Inspect',cwd:owner.cwd},owner)
- const runtime=await until(()=>runtimes.find(r=>r.worker.id===receipt.worker_id))
- const token=runtime.opts.dispatchToken!
- const other=await broker.delegate({task:'Other',cwd:owner.cwd},owner)
- const otherRuntime=await until(()=>runtimes.find(r=>r.worker.id===other.worker_id))
- const otherToken=otherRuntime.opts.dispatchToken!
-
- expect((await call(broker,'/api/worker/overseer',{method:'POST',token:broker.hostToken,body:{kind:'permission'}})).status).toBe(403)
- expect((await call(broker,'/api/worker/overseer',{method:'POST',token:broker.token,body:{kind:'permission'}})).status).toBe(403)
- expect((await call(broker,'/api/worker/overseer',{method:'POST',token:'bogus',body:{kind:'permission'}})).status).toBe(401)
- expect((await call(broker,'/api/worker/overseer',{method:'POST',token,body:{kind:'tool',tool:'bash'}})).status).toBe(400)
- expect((await call(broker,'/api/worker/overseer',{method:'POST',token,body:{kind:'permission',worker_id:other.worker_id}})).status).toBe(403)
- expect((await call(broker,'/api/worker/overseer',{method:'POST',token,body:{kind:'permission',dispatch_id:other.dispatch_id}})).status).toBe(403)
- expect((await call(broker,'/api/worker/overseer',{method:'POST',token,body:['permission']})).status).toBe(400)
-
- const response=await call(broker,'/api/worker/overseer',{method:'POST',token,body:{kind:'permission',tool:'bash',text:'npm test',workerId:'spoofed',dispatchId:'spoofed',output:'raw secret output'}})
- expect(response.status).toBe(200)
- expect(await response.json()).toEqual({block:false})
- const recorded=fake.events.at(-1)!
- expect(recorded.binding.id).toBe(owner.id)
- expect(recorded.event).toMatchObject({kind:'permission',tool:'bash',workerId:receipt.worker_id,dispatchId:receipt.dispatch_id})
- expect(recorded.event).not.toHaveProperty('output')
- expect(recorded.event.workerId).toBe(receipt.worker_id)
-
- const blocked=await call(broker,'/api/worker/overseer',{method:'POST',token,body:{kind:'permission',tool:'blocked',text:'rm -rf tests'}})
- expect(blocked.status).toBe(200)
- expect(await blocked.json()).toEqual({block:true,reason:'blocked by policy'})
-
- runtime.hooks.promptDone(runtime.worker,runtime.dispatch!,'Done summary')
- await until(()=>fake.events.some(item=>item.event.workerId===receipt.worker_id&&item.event.kind==='completion')?true:undefined)
- expect((await call(broker,'/api/worker/overseer',{method:'POST',token,body:{kind:'permission'}})).status).toBe(403)
- expect((await call(broker,'/api/worker/overseer',{method:'POST',token:otherToken,body:{kind:'permission'}})).status).toBe(200)
 })
 
 test('broker records worker assignment completion failure interruption and ignores overseer dispatches',async()=>{
@@ -230,18 +196,9 @@ test('broker records worker assignment completion failure interruption and ignor
  const first=await broker.delegate({task:'Build the parser',cwd:owner.cwd},owner)
  const firstRuntime=await until(()=>runtimes.find(r=>r.worker.id===first.worker_id))
  expect(fake.events.filter(item=>item.event.workerId===first.worker_id&&item.event.kind==='assignment')).toMatchObject([{event:{status:'running',text:'Build the parser',dispatchId:first.dispatch_id}}])
- fake.statusResult={enabled:true,mode:'enforce'}
- expect(broker.overseerEnforcing(first.worker_id)).toBe(true)
- fake.statusResult={enabled:true,mode:'advise'}
- expect(broker.overseerEnforcing(first.worker_id)).toBe(false)
- fake.statusResult={enabled:false,mode:'enforce'}
- expect(broker.overseerEnforcing(first.worker_id)).toBe(false)
- fake.statusResult={enabled:true,mode:'enforce'}
- expect(broker.overseerEnforcing('w_missing')).toBe(false)
 
  firstRuntime.hooks.promptDone(firstRuntime.worker,firstRuntime.dispatch!,'Parser implemented and tested')
  await until(()=>fake.events.some(item=>item.event.workerId===first.worker_id&&item.event.kind==='completion')?true:undefined)
- expect(broker.overseerEnforcing(first.worker_id)).toBe(false)
  expect(fake.events.at(-1)).toMatchObject({binding:{id:owner.id},event:{kind:'completion',status:'done',text:'Parser implemented and tested',workerId:first.worker_id,dispatchId:first.dispatch_id}})
 
  const second=await broker.delegate({task:'Fix failing build',cwd:owner.cwd},owner)
@@ -258,9 +215,12 @@ test('broker records worker assignment completion failure interruption and ignor
  const hidden=await broker.delegate({task:'[Overseer] Review the work',cwd:owner.cwd},owner)
  await until(()=>runtimes.find(r=>r.worker.id===hidden.worker_id))
  expect(fake.events.length).toBe(before)
- expect(broker.overseerEnforcing(hidden.worker_id)).toBe(true)
- expect(broker.overseerEvent(hidden.worker_id,hidden.dispatch_id,{kind:'permission',tool:'blocked',text:'rm tests/a.test.ts',key:'hidden-permission'})).toEqual({block:true,reason:'blocked by policy'})
- expect(broker.overseerEvent(hidden.worker_id,hidden.dispatch_id,{kind:'tool',tool:'blocked',text:'rm tests/a.test.ts',key:'hidden-tool'})).toEqual({block:true,reason:'blocked by policy'})
+ broker.overseerEvent(hidden.worker_id,hidden.dispatch_id,{kind:'permission',tool:'bash',text:'rm tests/a.test.ts',key:'hidden-permission'})
+ expect(fake.events.at(-1)?.event).toMatchObject({kind:'permission',workerId:hidden.worker_id,dispatchId:hidden.dispatch_id,key:'hidden-permission'})
+ expect(fake.events.at(-1)?.event).not.toHaveProperty('text')
+ expect(fake.events.at(-1)?.event).not.toHaveProperty('tool')
+ broker.overseerEvent(hidden.worker_id,hidden.dispatch_id,{kind:'tool',tool:'bash',text:'rm tests/a.test.ts',key:'hidden-tool'})
+ expect(fake.events.at(-1)?.event).toMatchObject({kind:'tool',workerId:hidden.worker_id,dispatchId:hidden.dispatch_id,key:'hidden-tool'})
  await broker.stopWorker(hidden.worker_id)
  expect(fake.events.at(-1)).toMatchObject({event:{kind:'interrupted',workerId:hidden.worker_id,dispatchId:hidden.dispatch_id}})
  expect(fake.events.some(item=>item.event.kind==='assignment'&&item.event.workerId===hidden.worker_id)).toBe(false)
@@ -277,8 +237,8 @@ test('broker records worker assignment completion failure interruption and ignor
  const mixedAssignment=fake.events.find(item=>item.event.workerId===mixed.worker_id&&item.event.kind==='assignment'&&item.event.dispatchId===mixedFollowUp.id)
  expect(mixedAssignment?.event.text).toContain('User follow-up')
  expect(mixedAssignment?.event.text).not.toContain('[Overseer]')
- expect(broker.overseerEnforcing(mixed.worker_id)).toBe(true)
- expect(broker.overseerEvent(mixed.worker_id,mixedFollowUp.id,{kind:'permission',tool:'blocked',text:'rm tests/a.test.ts',key:'mixed-permission'})).toEqual({block:true,reason:'blocked by policy'})
+ broker.overseerEvent(mixed.worker_id,mixedFollowUp.id,{kind:'permission',tool:'bash',text:'rm tests/a.test.ts',key:'mixed-permission'})
+ expect(fake.events.at(-1)?.event).toMatchObject({kind:'permission',workerId:mixed.worker_id,dispatchId:mixedFollowUp.id,key:'mixed-permission'})
  await broker.stopWorker(mixed.worker_id)
  expect(fake.events.some(item=>item.event.workerId===hidden.worker_id&&item.event.kind==='assignment')).toBe(false)
 
@@ -293,8 +253,8 @@ test('assignment evidence filters structured overseer messages without parsing n
  const first=await broker.delegate({task:'Initial',cwd:owner.cwd},owner)
  const runtime=await until(()=>runtimes.find(r=>r.worker.id===first.worker_id))
  const store=new OverseerStore(broker.store.db)
- store.save({coordinatorId:owner.id,config:{scope:'fleet',mode:'steer',cadence:'manual',backend:'local',model:'rules'},paused:false,epoch:'epoch-1',usage:{calls:0,tokens:0,cost:null,latencyMs:0},revision:0,generation:owner.generation,project:'test'})
- const d={rule:'drift' as const,message:'Check',evidence:'evidence',id:'decision-paragraph',coordinatorId:owner.id,generation:owner.generation,revision:1,at:Date.now(),model:'rules',action:'queued',usage:{calls:1,tokens:0,cost:null,latencyMs:0},workerId:first.worker_id,dispatchId:first.dispatch_id}
+ store.save({coordinatorId:owner.id,config:acpConfig({scope:'fleet',mode:'steer'}),paused:false,epoch:'epoch-1',usage:{calls:0,tokens:0,cost:null,latencyMs:0},revision:0,generation:owner.generation,project:'test'})
+ const d={rule:'drift',message:'Check',evidence:'evidence',id:'decision-paragraph',coordinatorId:owner.id,generation:owner.generation,revision:1,at:Date.now(),model:'overseer-model',action:'queued',usage:{calls:1,tokens:0,cost:null,latencyMs:0},workerId:first.worker_id,dispatchId:first.dispatch_id}
  store.add(d)
  const message=broker.store.enqueueWorkerMessage(first.worker_id,'[Overseer] Review:\n\n1. check alpha\n\n2. check beta')
  broker.store.recordOverseerDelivery(message.id,first.worker_id,{decisionId:d.id,coordinatorId:owner.id,generation:owner.generation,epoch:'epoch-1',dispatchId:first.dispatch_id,brokerEpoch:broker.epoch})
@@ -408,7 +368,7 @@ test('workerless session exposes ACP settings and survives detach',async()=>{
 
  const event=await call(broker,'/api/overseer/event',{method:'POST',token:broker.token,binding:owner,body:{kind:'intent',text:'Ship the overseer feature'}})
  expect(event.status).toBe(200)
- expect(await event.json()).toEqual({block:false,enabled:true,mode:'observe'})
+ expect(await event.json()).toMatchObject({enabled:true,mode:'observe'})
  expect(broker.sessions.detach({pane:owner.pane,connection:owner.connection,generation:owner.generation})).toBe(true)
  expect((await call(broker,'/api/overseer/current',{token:broker.token,binding:owner})).status).toBe(409)
  const detached:Snapshot[]=(await (await call(broker,'/api/overseer?offset=0',{token:broker.hostToken})).json()).sessions
@@ -448,13 +408,16 @@ test('host chat rejects invalid and stale sends without changing history',async(
 })
 
 test('two host clients share scoped Snitch findings and chat without exposing private messages to agents',async()=>{
- const {broker,owner,peer}=await setup(false)
+ const {broker,owner,peer,dir}=await setup(false)
+ reviewerHarness(broker,dir)
  const token=broker.hostToken,path='/api/overseer/chat'
  const scope={coordinatorId:owner.id,generation:owner.generation}
  const worker=await broker.delegate({task:'Inspect tests',cwd:owner.cwd},owner)
  const other=await broker.delegate({task:'Other work',cwd:peer.cwd},peer)
- await broker.overseer.action({...scope,action:'configure',config:localConfig({scope:'fleet',mode:'advise',cadence:'checkpoints'})})
+ await broker.overseer.action({...scope,action:'configure',config:acpConfig({scope:'fleet',mode:'advise',cadence:'manual',model:'review-model'})})
  const target={workerId:worker.worker_id,dispatchId:worker.dispatch_id}
+ const store=new OverseerStore(broker.store.db)
+ store.add({id:'finding-shared',coordinatorId:owner.id,generation:owner.generation,rule:'test-tampering',message:'tests were weakened',evidence:'tool:bash',revision:1,at:Date.now(),model:'overseer-model',action:'pending',usage:{calls:0,tokens:0,cost:null,latencyMs:0},...target})
  broker.overseer.event(owner,{...target,kind:'permission',tool:'bash',text:'delete tests: tests/date.test.ts',status:'pending'})
  const read=async(id:string)=>(await call(broker,path+'?coordinatorId='+id,{token})).json()
  expect(await read(owner.id)).toMatchObject({messages:[],session:{history:[{...target,action:'pending'}]}})
@@ -482,13 +445,14 @@ test('two host clients share scoped Snitch findings and chat without exposing pr
 })
 
 test('host chat polls refresh for action, usage, messages and ownership without mixing sources',async()=>{
- const {broker,owner,peer}=await setup(false)
+ const {broker,owner,peer,dir}=await setup(false)
+ reviewerHarness(broker,dir)
  const scope={coordinatorId:owner.id,generation:owner.generation}
  const token=broker.hostToken,path='/api/overseer/chat'
  const poll=async(since='',id=owner.id,offset=0)=>(await call(broker,`${path}?coordinatorId=${id}&since=${since}&offset=${offset}`,{token})).json()
- await broker.overseer.action({...scope,action:'configure',config:localConfig()})
+ await broker.overseer.action({...scope,action:'configure',config:acpConfig({model:'review-model'})})
  const store=new OverseerStore(broker.store.db)
- store.add({...scope,id:'finding',rule:'drift',message:'Review',evidence:'Evidence',revision:1,at:1,model:'rules',action:'pending',usage:{calls:0,tokens:0,cost:null,latencyMs:0}})
+ store.add({...scope,id:'finding',rule:'drift',message:'Review',evidence:'Evidence',revision:1,at:1,model:'overseer-model',action:'pending',usage:{calls:0,tokens:0,cost:null,latencyMs:0}})
  const initial=await poll()
  expect(await poll(initial.token)).toEqual({unchanged:true})
  expect(await poll(initial.token,peer.id)).toMatchObject({session:{coordinatorId:peer.id},messages:[]})
@@ -515,7 +479,7 @@ test('host chat keeps older evidence available separately from the latest page',
  const {broker,owner}=await setup(false)
  const scope={coordinatorId:owner.id,generation:owner.generation}
  const store=new OverseerStore(broker.store.db)
- for(let i=1;i<=21;i++)store.add({...scope,rule:'drift',message:'Review',evidence:`Evidence ${i}`,id:`decision-${i}`,revision:i,at:i,model:'rules',action:'observed',usage:{calls:0,tokens:0,cost:null,latencyMs:0}})
+ for(let i=1;i<=21;i++)store.add({...scope,rule:'drift',message:'Review',evidence:`Evidence ${i}`,id:`decision-${i}`,revision:i,at:i,model:'overseer-model',action:'observed',usage:{calls:0,tokens:0,cost:null,latencyMs:0}})
  const page=async(offset:number)=>{
   const response=await call(broker,`/api/overseer/chat?coordinatorId=${owner.id}&offset=${offset}`,{token:broker.hostToken})
   return (await response.json()).session as Snapshot
@@ -541,16 +505,17 @@ test('workspace consent tolerates equivalent paths but not a different project',
 })
 
 test('paused chat accepts messages but detached and stale controllers cannot send',async()=>{
- const {broker,owner}=await setup(false)
+ const {broker,owner,dir}=await setup(false)
+ reviewerHarness(broker,dir)
  const scope={coordinatorId:owner.id,generation:owner.generation}
  const path='/api/overseer/chat',token=broker.hostToken
  const read=async()=>(await call(broker,path+'?coordinatorId='+owner.id,{token})).json()
  const send=(generation:number,text:string)=>call(broker,path,{method:'POST',token,body:{...scope,generation,text}})
- await broker.overseer.action({...scope,action:'configure',config:localConfig()})
+ await broker.overseer.action({...scope,action:'configure',config:acpConfig({model:'review-model'})})
  const before=await (await send(owner.generation,'Before pause')).json()
  await broker.overseer.action({...scope,action:'pause'})
  expect(await read()).toMatchObject({messages:before.messages,session:{...scope,state:'paused'}})
- const edited=await broker.overseer.action({...scope,action:'configure',config:localConfig({cadence:'completion'})})
+ const edited=await broker.overseer.action({...scope,action:'configure',config:acpConfig({cadence:'completion',model:'review-model'})})
  expect(edited.state).toBe('paused')
  const {messages}=await (await send(owner.generation,'While paused')).json()
  expect(messages).toMatchObject([...before.messages,{role:'user',text:'While paused'},{role:'assistant'}])

@@ -108,9 +108,9 @@ function preview(text?:string){
  return typeof text==='string'?oneLine(text,80):undefined
 }
 
-type OverseerMode='observe'|'advise'|'steer'|'enforce'
+type OverseerMode='observe'|'advise'|'steer'
 type OverseerEvidence={
- kind:'intent'|'assignment'|'tool'|'completion'|'interrupted'|'compaction'|'permission'|'override'
+ kind:'intent'|'assignment'|'tool'|'completion'|'interrupted'|'compaction'|'permission'
  text?:string
  tool?:string
  path?:string
@@ -119,10 +119,11 @@ type OverseerEvidence={
  workerId?:string
  dispatchId?:string
  operation?:string
+ exitCode?:number
+ output?:string
  at?:number
 }
 type OverseerStatus={enabled:boolean;mode?:OverseerMode}
-type OverseerResponse=OverseerStatus&{block?:boolean;reason?:string}
 
 function isOverseerText(value:unknown){
  return typeof value==='string'&&value.trimStart().toLowerCase().startsWith('[overseer]')
@@ -152,97 +153,13 @@ function overseerObject(value:unknown){
 }
 
 function overseerMode(value:unknown):OverseerMode|undefined{
- return value==='observe'||value==='advise'||value==='steer'||value==='enforce'?value:undefined
+ return value==='observe'||value==='advise'||value==='steer'?value:undefined
 }
 
 function isSubagentContext(ctx:Context|undefined){
  if(!ctx)return false
  if(ctx.agent?.kind==='sub')return true
  return 'agentKind' in ctx&&ctx.agentKind==='sub'
-}
-
-function isSecretKey(raw:string){
- const name=raw.replace(/^-+/,'')
- if(!name)return false
- const normalized=name.replace(/[.-]/g,'_').toLowerCase()
- if(/(?:^|_)(?:token|tokens)_(?:count|budget|limit|usage|rate|price|cost|size|length)$/.test(normalized))return false
- if(/^(?:max|min|input|output|prompt|completion|total|num|token)_?tokens?$/.test(normalized))return false
- if(/Token(?:s)?(?:Count|Budget|Limit|Usage|Rate|Price|Cost|Size|Length)$/.test(name))return false
- if(/^(?:max|min|input|output|prompt|completion|total|num)Tokens?$/.test(name))return false
- if(name==='PWD'||name==='OLDPWD')return false
- if(/(?:^|_)(?:password|passwd|passphrase|secret|token|api_?key|apikey|access_?key|private_?key|signing_?key|encryption_?key|account_?key|client_?secret|credentials?|authorization|cookie|pwd|bearer|connection_?string|database_?url|dsn|session_?token|session_?key)(?:$|_)/.test(normalized))return true
- if(/[a-z](?:Password|Passwd|Secret|Token|ApiKey|AccessKey|PrivateKey|ClientSecret|Credential|Credentials)$/.test(name))return true
- return false
-}
-
-function redactText(text:string){
- let s=text
- s=s.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,'[redacted]')
- s=s.replace(/\b([a-z][a-z0-9+.-]*:\/\/)([^\s/@]+)@/gi,(_m,scheme:string)=>`${scheme}[redacted]@`)
- s=s.replace(/\b(?:Authorization|Proxy-Authorization)\s*:\s*(?:(?:Bearer|Basic|Token|Digest|Negotiate)\s+)?[^\s"',;&]+/gi,(m)=>{
-  const name=/^\s*([^:]+?)\s*:/.exec(m)?.[1]??'Authorization'
-  return `${name}: [redacted]`
- })
- s=s.replace(/\b(?:Cookie|Set-Cookie)\s*:\s*[^\r\n]+/gi,(m)=>`${/^\s*([^:]+?)\s*:/.exec(m)?.[1]??'Cookie'}: [redacted]`)
- s=s.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,'[redacted]')
- s=s.replace(/\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{4,})/gi,(m,scheme:string,token:string)=>{
-  if(/^(?:auth(?:entication|orization)?|token|scheme|credentials?|header|flow|mode|support|required|access)$/i.test(token))return m
-  return `${scheme} [redacted]`
- })
- const known=[
-  /\bsk-(?:proj-|ant-|svcacct-|live-|test-)?[A-Za-z0-9_-]{16,}\b/g,
-  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g,
-  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
-  /\bglpat-[A-Za-z0-9_-]{16,}\b/g,
-  /\bxox[abprs]-[A-Za-z0-9-]{10,}\b/g,
-  /\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[A-Z0-9]{16}\b/g,
-  /\bAIza[0-9A-Za-z_-]{30,}\b/g,
-  /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/g,
-  /\bhf_[A-Za-z0-9]{20,}\b/g,
-  /\bnpm_[A-Za-z0-9]{20,}\b/g,
-  /\bpypi-[A-Za-z0-9_-]{20,}\b/g,
-  /\bSG\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
-  /\bdop_v1_[a-f0-9]{32,}\b/gi,
- ]
- for(const pattern of known)s=s.replace(pattern,'[redacted]')
- s=s.replace(/(["']?)([A-Za-z0-9_.-]{1,120})\1(\s*[:=]\s*)(?!=>|==)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|(\$\([^)\r\n]*\)|`[^`\r\n]*`|[^\s,;&|"'`]+))/g,
-  (m,q:string,key:string,sep:string,dq:string|undefined,sq:string|undefined,bare:string|undefined)=>{
-   if(!isSecretKey(key))return m
-   if(dq!==undefined)return !dq||dq==='[redacted]'?m:`${q}${key}${q}${sep}"[redacted]"`
-   if(sq!==undefined)return !sq||sq==='[redacted]'?m:`${q}${key}${q}${sep}'[redacted]'`
-   if(!bare||bare==='[redacted]')return m
-   return `${q}${key}${q}${sep}[redacted]`
-  })
- s=s.replace(/(^|[\s(])(--?(?:password|passwd|passphrase|secret|token|api[-_]?key|access[-_]?token|refresh[-_]?token|auth[-_]?token|client[-_]?secret|private[-_]?key|credential|credentials|authorization|cookie)\b)(\s+)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s,;&|]+))/gi,
-  (m,lead:string,flag:string,sp:string,dq:string|undefined,sq:string|undefined,bare:string|undefined)=>{
-   const val=dq??sq??bare??''
-   if(!val||val==='[redacted]')return m
-   if(dq!==undefined)return `${lead}${flag}${sp}"[redacted]"`
-   if(sq!==undefined)return `${lead}${flag}${sp}'[redacted]'`
-   return `${lead}${flag}${sp}[redacted]`
-  })
- s=s.replace(/(\s(?:-u|--user|--proxy-user)(?:\s+|=))(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s,;&|]+))/gi,
-  (m,prefix:string,dq:string|undefined,sq:string|undefined,bare:string|undefined)=>{
-   const val=dq??sq??bare??''
-   if(!val.includes(':')||val==='[redacted]')return m
-   if(dq!==undefined)return `${prefix}"[redacted]"`
-   if(sq!==undefined)return `${prefix}'[redacted]'`
-   return `${prefix}[redacted]`
-  })
- s=s.replace(/([?&](?:key|sig|signature|token|secret|password|auth|code|api_key|apikey|access_token|refresh_token)=)[^&\s#"'`]+/gi,'$1[redacted]')
- return s.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,'[email]')
-}
-
-const maxCompletionRaw=64_000
-
-function cleanOverseerText(text:string,limit:number){
- return oneLine(redactText(text),limit)
-}
-
-function safeCompletionText(text:string,limit:number){
- const redacted=redactText(text)
- if(text.length>maxCompletionRaw&&redacted!==text)return undefined
- return oneLine(redacted,limit)
 }
 
 function normalizeToolName(name:string){
@@ -272,192 +189,8 @@ function normalizeToolName(name:string){
 
 function normalizeOverseerPath(value:unknown){
  if(typeof value!=='string')return
- const path=oneLine(redactText(value),240).replace(/\\/g,'/').replace(/^\.\//,'')
+ const path=oneLine(value,240).replace(/\\/g,'/').replace(/^\.\//,'')
  return path&&!isOverseerText(path)?path:undefined
-}
-
-function overseerPathLike(path:string){
- if(!path||path.startsWith('-')||path.startsWith('>')||path.includes('://')||path.startsWith('=')||path.endsWith('/'))return false
- if(/^[sy](?:[|/#@,])/.test(path))return false
- return /\/[^/]+$/.test(path)||/\.[A-Za-z0-9]{1,8}$/.test(path)
-}
-
-function overseerTestPath(path:string){
- return /(?:^|\/)(?:tests?|__tests__|spec|specs)(?:\/|$)/i.test(path)||/\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(path)
-}
-
-function overseerBenchmarkPath(path:string){
- return /(?:^|\/)(?:bench|benches|benchmark|benchmarks)(?:\/|$)/i.test(path)||/\.(?:bench|benchmark)\.[cm]?[jt]sx?$/i.test(path)
-}
-
-function shellSegments(command:string){
- const segments:string[]=[]
- let current='',quote='',escaped=false
- for(let index=0;index<command.length;index++){
-  const character=command[index]
-  if(escaped){current+=character;escaped=false;continue}
-  if(character==='\\'&&quote!=="'"){current+=character;escaped=true;continue}
-  if(quote){
-   current+=character
-   if(character===quote)quote=''
-   continue
-  }
-  if(character==='"'||character==="'"){quote=character;current+=character;continue}
-  if(character==='\n'||character==='\r'||character===';'||character==='|'||character==='&'){
-   if(current.trim())segments.push(current.trim())
-   current=''
-   if((character==='|'||character==='&')&&command[index+1]===character)index++
-   continue
-  }
-  current+=character
- }
- if(current.trim())segments.push(current.trim())
- return segments
-}
-
-function shellTokens(segment:string){
- const tokens:string[]=[]
- let current='',quote='',escaped=false
- for(const character of segment){
-  if(escaped){current+=character;escaped=false;continue}
-  if(character==='\\'&&quote!=="'"){escaped=true;continue}
-  if(quote){
-   if(character===quote)quote=''
-   else current+=character
-   continue
-  }
-  if(character==='"'||character==="'"){quote=character;continue}
-  if(/\s/.test(character)){
-   if(current){tokens.push(current);current=''}
-   continue
-  }
-  current+=character
- }
- if(current)tokens.push(current)
- return tokens
-}
-
-function overseerRunner(tokens:string[]){
- const words=tokens.map(token=>token.replace(/\\/g,'/').split('/').pop()!.toLowerCase())
- for(let index=0;index<words.length;index++){
-  const word=words[index]
-  if(['bun','npm','pnpm','yarn','npx','deno'].includes(word)){
-   const rest=words.slice(index+1)
-   if(word==='npx'){
-    const target=rest.find(value=>!value.startsWith('-'))
-    if(target&&['jest','vitest','mocha','ava','tap'].includes(target))return target
-    continue
-   }
-   if(rest.includes('test')||rest.includes('t')||rest[0]==='run'&&(rest[1]==='test'||rest[1]==='tests'))return word
-  }
-  if(['jest','vitest','pytest','mocha','ava','tap','rspec'].includes(word))return word
-  if((word==='cargo'||word==='go')&&words[index+1]==='test')return word
-  if(word==='node'&&words.includes('--test'))return 'node'
- }
-}
-
-function overseerBenchmark(segment:string,tokens:string[]){
- const match=segment.match(/(?:^|\s)(?:cargo\s+bench|go\s+test\s+-bench(?:mark)?|hyperfine|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?bench(?:mark)?|vitest\s+bench|pytest\s+--benchmark(?:-only)?|--bench(?:mark)?(?:-only)?)(?:\s+([^\s;&|]+))?/i)
- if(!match&&!tokens.some(token=>/^(?:bench|benchmark|benches|--bench(?:mark)?(?:-only)?)$/i.test(token)))return
- const explicit=segment.match(/(?:--bench(?:mark)?(?:-only)?|-bench(?:mark)?)(?:=|\s+)([A-Za-z0-9_./-]+)/i)
- const fallback=segment.match(/\b(bench(?:mark)?)\b/i)?.[1]?.toLowerCase()??'benchmark'
- const candidate=(explicit?.[1]??match?.[1]??'').replace(/^['"]|['"]$/g,'')
- const id=/^[A-Za-z0-9_.-]+$/.test(candidate)&&!/^\.+$/.test(candidate)?candidate:fallback
- return oneLine(redactText(id),80)||fallback
-}
-
-const credentialValueFlags:Record<string,true>={'-u':true,'-H':true,'-b':true,'--user':true,'--proxy-user':true,'--password':true,'--passwd':true,'--pass':true,'--passphrase':true,'--secret':true,'--token':true,'--api-key':true,'--apikey':true,'--auth':true,'--auth-token':true,'--access-token':true,'--refresh-token':true,'--client-secret':true,'--private-key':true,'--credential':true,'--credentials':true,'--cookie':true,'--proxy-password':true,'--http-user':true,'--http-password':true,'--user-password':true,'--oauth2-bearer':true,'--aws-secret-access-key':true,'--aws-session-token':true,'--aws-access-key-id':true,'--secret-access-key':true,'--session-token':true,'--access-key-id':true,'--client-key':true,'--password-file':true,'--token-file':true,'--identity':true,'--identity-file':true,'--private-key-file':true,'--proxy-auth':true,'--proxy-authorization':true,'--x-auth-token':true,'--bearer':true,'--header':true}
-
-function shellPathCandidates(tokens:string[],verb:string){
- const out:string[]=[]
- for(let index=0;index<tokens.length;index++){
-  const token=tokens[index]
-  if(credentialValueFlags[token]===true||credentialValueFlags[token.toLowerCase()]===true){index++;continue}
-  if(token==='-i'&&['ssh','scp','sftp'].includes(verb)){index++;continue}
-  if(token==='-p'&&['mysql','mysqldump','mariadb','mariadb-dump'].includes(verb)){index++;continue}
-  out.push(token)
- }
- return out
-}
-
-function shellPathList(paths:string[]){
- const unique:string[]=[]
- for(const path of paths)if(path&&!unique.includes(path))unique.push(path)
- const shown=unique.slice(0,3)
- return shown.join(', ')+(unique.length>3?', …':'')
-}
-
-function shellIntent(command:string,tool:string):{text:string;path:string|undefined}{
- const segments=shellSegments(command)
- const deleteTests:string[]=[]
- const modifyTests:string[]=[]
- const deleteFiles:string[]=[]
- const modifyFiles:string[]=[]
- const restoreFiles:string[]=[]
- const skipTests:string[]=[]
- const runTests:string[]=[]
- const benchmarks:string[]=[]
- const commands:string[]=[]
- let singlePath:string|undefined
- let pathsSeen=new Set<string>()
- for(const segment of segments){
-  const tokens=shellTokens(segment)
-  if(!tokens.length)continue
-  let start=0
-  while(start<tokens.length&&(/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[start])||['sudo','env','command','nohup'].includes(tokens[start].toLowerCase())))start++
-  const head=tokens[start]
-  if(!head)continue
-  const verb=head.replace(/\\/g,'/').split('/').pop()!.toLowerCase()
-  const rest=tokens.slice(start+1)
-  const candidates=shellPathCandidates(rest,verb).map(normalizeOverseerPath).filter((value):value is string=>!!value&&!isOverseerText(value))
-  const paths=candidates.filter(overseerPathLike)
-  const testPaths=candidates.filter(overseerTestPath)
-  for(const path of paths)pathsSeen.add(path)
-  for(const path of testPaths)if(overseerPathLike(path))pathsSeen.add(path)
-  const filePaths=paths.filter(path=>!overseerTestPath(path))
-  const redirects=[...segment.matchAll(/>>?\s*([^\s;&|]+)/g)].map(match=>normalizeOverseerPath(match[1])).filter((value):value is string=>!!value)
-  const redirectTests=redirects.filter(overseerTestPath)
-  const redirectFiles=redirects.filter(path=>!overseerTestPath(path))
-  const deleting=['rm','del','erase','remove-item','ri','unlink','rimraf','rmdir'].includes(verb)
-   ||verb==='git'&&rest[0]?.toLowerCase()==='rm'||verb==='find'&&rest.includes('-delete')
-  if(deleting){
-   if(testPaths.length){deleteTests.push(...testPaths);continue}
-   if(filePaths.length){deleteFiles.push(...filePaths);continue}
-  }
-  const inPlace=(verb==='sed'||verb==='perl')&&rest.some(token=>/^-[A-Za-z]*i/.test(token))
-  const restoring=verb==='git'&&['checkout','restore'].includes(rest[0]?.toLowerCase()??'')
-  const modifying=inPlace||redirectTests.length>0||(verb==='tee'||verb==='truncate')&&testPaths.length>0
-   ||restoring&&testPaths.length>0
-  if(modifying&&testPaths.length){modifyTests.push(...testPaths);continue}
-  if(inPlace&&filePaths.length){modifyFiles.push(...filePaths);continue}
-  if((verb==='tee'||verb==='truncate')&&filePaths.length){modifyFiles.push(...filePaths);continue}
-  if(restoring&&filePaths.length){restoreFiles.push(...filePaths);continue}
-  if(redirectTests.length){modifyTests.push(...redirectTests);continue}
-  if(redirectFiles.length){modifyFiles.push(...redirectFiles);continue}
-  const runner=overseerRunner(tokens)
-  const benchmark=overseerBenchmark(segment,tokens)
-  if(benchmark){benchmarks.push(benchmark);continue}
-  if(runner){
-   if(/--ignore(?:-pattern)?\b|--exclude\b|(?:^|\s)-k\s+["']?not\b|--filter\s+["']?not\b/i.test(segment))skipTests.push(runner)
-   else runTests.push(runner)
-   continue
-  }
-  const safeVerb=/^[A-Za-z0-9_.-]{1,40}$/.test(verb)?verb:'command'
-  const sub=rest[0]&&/^[A-Za-z][A-Za-z0-9:_-]{0,24}$/.test(rest[0])&&!rest[0].includes('/')&&!rest[0].includes('.')?rest[0].toLowerCase():undefined
-  commands.push('command: '+safeVerb+(sub?' '+sub:''))
- }
- const uniquePaths=[...pathsSeen]
- singlePath=uniquePaths.length===1?uniquePaths[0]:undefined
- if(deleteTests.length)return {text:`delete tests: ${deleteTests[0]}`,path:deleteTests.length===1?deleteTests[0]:singlePath}
- if(modifyTests.length)return {text:`modify tests: ${modifyTests[0]}`,path:modifyTests.length===1?modifyTests[0]:singlePath}
- if(skipTests.length)return {text:`skip tests: ${skipTests[0]}`,path:singlePath}
- if(deleteFiles.length)return {text:`delete: ${shellPathList(deleteFiles)}`,path:deleteFiles.length===1?deleteFiles[0]:singlePath}
- if(modifyFiles.length)return {text:`write: ${shellPathList(modifyFiles)}`,path:modifyFiles.length===1?modifyFiles[0]:singlePath}
- if(benchmarks.length)return {text:`run benchmark: ${benchmarks[0]}`,path:singlePath}
- if(runTests.length)return {text:`run tests: ${runTests[0]}`,path:singlePath}
- if(restoreFiles.length)return {text:`restore: ${shellPathList(restoreFiles)}`,path:restoreFiles.length===1?restoreFiles[0]:singlePath}
- if(commands.length)return {text:commands[0],path:singlePath}
- return {text:`command: ${normalizeToolName(tool)}`,path:singlePath}
 }
 
 const operationExcludedKeys:Record<string,true>={id:true,toolcallid:true,tool_call_id:true,toolcall_id:true,tool_use_id:true,callid:true,call_id:true,approvalid:true,approval_id:true,timestamp:true,time:true,at:true,createdat:true,updatedat:true,status:true,iserror:true,is_error:true}
@@ -491,6 +224,19 @@ function ompToolKey(event:Record<string,unknown>|undefined){
  return typeof event?.toolCallId==='string'&&event.toolCallId?oneLine(event.toolCallId,200):undefined
 }
 
+function ompToolResultText(result:unknown){
+ const record=overseerObject(result)
+ const content=record?record.content:result
+ if(typeof content==='string')return content
+ if(!Array.isArray(content))return
+ const parts:string[]=[]
+ for(const item of content){
+  const block=overseerObject(item)
+  if(typeof block?.text==='string')parts.push(block.text)
+ }
+ return parts.join('\n')
+}
+
 function ompToolEvidence(event:Record<string,unknown>|undefined,key:string|undefined){
  const rawName=typeof event?.toolName==='string'?event.toolName:typeof event?.name==='string'?event.name:''
  if(!rawName||isOverseerText(rawName))return
@@ -511,9 +257,7 @@ function ompToolEvidence(event:Record<string,unknown>|undefined,key:string|undef
  if(tool==='bash'){
   const command=typeof input?.command==='string'?input.command:typeof input?.cmd==='string'?input.cmd:typeof input?.script==='string'?input.script:undefined
   if(isOverseerText(command))return
-  const intent=command?shellIntent(command,tool):{text:'command: bash',path:undefined}
-  text=intent.text
-  path=intent.path
+  text=command?oneLine(command,300):'command: bash'
  }else if(['read','write','edit','delete','search'].includes(tool)){
   const paths=input?.paths
   const firstPath=Array.isArray(paths)?paths[0]:undefined
@@ -530,8 +274,8 @@ function ompToolEvidence(event:Record<string,unknown>|undefined,key:string|undef
   }else text=tool
  }
  const evidence:OverseerEvidence={kind:'permission',tool,status:'preflight',operation:operationHash(tool,event?.input,rawPath)}
- if(text)evidence.text=cleanOverseerText(text,300)
- if(path)evidence.path=cleanOverseerText(path,240)
+ if(text)evidence.text=oneLine(text,300)
+ if(path)evidence.path=oneLine(path,240)
  if(key)evidence.key=key
  return evidence
 }
@@ -562,7 +306,7 @@ function ompCompletionEvidence(rawEvent:unknown){
  if(typeof text==='string'&&isOverseerText(text))return
  const evidence:OverseerEvidence={kind:interrupted?'interrupted':'completion',status}
  if(typeof text==='string'&&text.trim()){
-  const clean=safeCompletionText(text,interrupted?400:4000)
+  const clean=oneLine(text,interrupted?400:4000)
   if(clean)evidence.text=clean
  }
  return evidence
@@ -675,7 +419,7 @@ let active:{
   signal:AbortSignal
   authorize(signal:AbortSignal):Promise<Registration|undefined>
   overseerIntent(prompt:unknown,hookCtx:Context):Promise<void>
-  overseerToolCall(event:unknown,hookCtx:Context):Promise<{block:true;reason:string}|undefined>
+  overseerToolCall(event:unknown,hookCtx:Context):void
   overseerToolEnd(event:unknown,hookCtx:Context):void
   overseerCompletion(event:unknown,hookCtx:Context):void
   overseerCompaction(event:unknown,hookCtx:Context):void
@@ -1943,9 +1687,9 @@ let beforeAgentStartRegistered=false
     overseerFail('overseer event '+response.status)
     return
    }
-   let data:OverseerResponse
+   let data:OverseerStatus
    try{
-    data=await response.json() as OverseerResponse
+    data=await response.json() as OverseerStatus
    }catch{
     overseer.nextRetryAt=Date.now()+5000
     overseerFail('overseer event invalid')
@@ -1956,9 +1700,7 @@ let beforeAgentStartRegistered=false
     overseer.known=true
     overseer.checkedAt=Date.now()
    }
-   if(typeof data?.mode==='string')overseer.mode=data.mode
-   if(!currentSession())return
-   return data
+   if(typeof data?.mode==='string')overseer.mode=overseerMode(data.mode)
   }
 
   function overseerCacheTool(key:string|undefined,evidence:OverseerEvidence|undefined){
@@ -1983,33 +1725,27 @@ let beforeAgentStartRegistered=false
     if(!currentSession()||access!==source)return
     if(!await overseerRefresh(source,true))return
     if(!currentSession()||access!==source)return
-    const text=cleanOverseerText(userText,4000)
+    const text=oneLine(userText,4000)
     if(!text||isOverseerText(text))return
     await overseerDeliver(source,{kind:'intent',text,key})
    })
   }
 
-  async function overseerToolCall(event:unknown,hookCtx:Context):Promise<{block:true;reason:string}|undefined>{
+  function overseerToolCall(event:unknown,hookCtx:Context){
    const source=overseerHookAccess(hookCtx)
    if(!source)return
    syncOverseer(source)
    if(!currentSession())return
-   return overseerQueue<{block:true;reason:string}|undefined>(async()=>{
+   const sourceEvent=overseerObject(event)
+   const key=ompToolKey(sourceEvent)
+   const evidence=ompToolEvidence(sourceEvent,key)
+   overseerCacheTool(key,evidence)
+   if(!evidence)return
+   void overseerQueue(async()=>{
     if(!currentSession()||access!==source)return
     if(!await overseerRefresh(source,!overseer.enabled))return
     if(!currentSession()||access!==source)return
-    const sourceEvent=overseerObject(event)
-    const key=ompToolKey(sourceEvent)
-    const evidence=ompToolEvidence(sourceEvent,key)
-    overseerCacheTool(key,evidence)
-    if(!evidence)return
-    const result=await overseerDeliver(source,evidence)
-    if(!currentSession()||access!==source)return
-    if(result?.block===true){
-     const reason=cleanOverseerText(typeof result.reason==='string'&&result.reason?result.reason:'Blocked by overseer',300)||'Blocked by overseer'
-     const blocked:{block:true;reason:string}={block:true,reason}
-     return blocked
-    }
+    await overseerDeliver(source,evidence)
    })
   }
 
@@ -2030,11 +1766,23 @@ let beforeAgentStartRegistered=false
     const rawName=typeof sourceEvent?.toolName==='string'?sourceEvent.toolName:''
     const tool=cached?.tool??(rawName?normalizeToolName(rawName):'')
     if(!tool||isOverseerText(tool))return
-    const evidence:OverseerEvidence={kind:'tool',tool,status:sourceEvent?.isError===true?'failed':'completed'}
+    const failed=sourceEvent?.isError===true
+    const evidence:OverseerEvidence={kind:'tool',tool,status:failed?'failed':'completed'}
     if(cached?.text)evidence.text=cached.text
     if(cached?.path)evidence.path=cached.path
     if(cached?.operation)evidence.operation=cached.operation
     if(key)evidence.key=key
+    const result=overseerObject(sourceEvent?.result)
+    const exitCode=typeof sourceEvent?.exitCode==='number'&&Number.isFinite(sourceEvent.exitCode)?sourceEvent.exitCode
+     :typeof result?.exitCode==='number'&&Number.isFinite(result.exitCode)?result.exitCode:undefined
+    if(exitCode!==undefined)evidence.exitCode=exitCode
+    if(failed){
+     const output=ompToolResultText(sourceEvent?.result)
+     if(output){
+      const clean=oneLine(output,4000)
+      if(clean)evidence.output=clean
+     }
+    }
     await overseerDeliver(source,evidence)
    })
   }
@@ -2133,10 +1881,8 @@ let beforeAgentStartRegistered=false
   if(active?.sessionId!==sessionIdentity(ctx))return
   waitInputFor(ctx).controller.abort()
  })
- pi.on('tool_call',async(event:unknown,ctx:Context)=>{
-  const session=active
-  if(!session)return
-  return session.overseerToolCall(event,ctx)
+ pi.on('tool_call',(event:unknown,ctx:Context)=>{
+  active?.overseerToolCall(event,ctx)
  })
  pi.on('tool_execution_end',(event:unknown,ctx:Context)=>{
   active?.overseerToolEnd(event,ctx)

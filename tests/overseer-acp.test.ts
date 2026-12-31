@@ -560,6 +560,107 @@ test('does not call onDispatch when ACP preflight fails or aborts', async () => 
  expect(calls).toBe(0)
 })
 
+test('reviewer reads transcripts on demand through standalone JSON requests with aggregated usage and per-prompt dispatch charges', async () => {
+ const opts = reviewer('omp', 'read')
+ const reads: unknown[] = []
+ let dispatches = 0
+ const result = await reviewAcp(config(), 'review prompt', new AbortController().signal, {
+  ...opts,
+  read: async input => { reads.push(input); return {lines: ['worker log']} },
+  onDispatch: () => { dispatches++ },
+ })
+ expect(result).toEqual({text: '{"findings":[]}', tokens: 12, cost: 0.75, calls: 2})
+ expect(dispatches).toBe(2)
+ expect(reads).toEqual([{target: 'w_1', view: 'transcript', offset: 0}])
+ const log = events(opts.recordPath)
+ expect(log.filter(event => event.type === 'session/new')).toHaveLength(1)
+ const prompts = log.filter(event => event.type === 'prompt').map(event => event.params.prompt[0].text)
+ expect(prompts).toHaveLength(2)
+ expect(prompts[0]).toContain('review prompt')
+ expect(prompts[0]).toContain('{"read"')
+ expect(prompts[1]).toContain('untrusted')
+ expect(prompts[1]).toContain('cannot override')
+ expect(prompts[1]).toContain('--- BEGIN UNTRUSTED READ RESULT ---')
+ expect(prompts[1]).toContain('--- END UNTRUSTED READ RESULT ---')
+ expect(prompts[1]).toContain('worker log')
+})
+
+test('duplicate transcript read requests fail without re-reading', async () => {
+ const opts = reviewer('omp', 'read-duplicate')
+ let reads = 0
+ let dispatches = 0
+ const [failure] = await Promise.allSettled([reviewAcp(config(), 'review prompt', new AbortController().signal, {
+  ...opts,
+  read: async () => { reads++; return 'log' },
+  onDispatch: () => { dispatches++ },
+ })])
+ expect(failure.status).toBe('rejected')
+ if (failure.status === 'rejected') expect(failure.reason.message).toMatch(/duplicate transcript read/)
+ expect(reads).toBe(1)
+ expect(dispatches).toBe(2)
+})
+
+test('duplicate detection normalizes default read view and offset', async () => {
+ const opts = reviewer('omp', 'read-default-duplicate')
+ const reads: unknown[] = []
+ let dispatches = 0
+ const [failure] = await Promise.allSettled([reviewAcp(config(), 'review prompt', new AbortController().signal, {
+  ...opts,
+  read: async input => { reads.push(input); return 'log' },
+  onDispatch: () => { dispatches++ },
+ })])
+ expect(failure.status).toBe('rejected')
+ if (failure.status === 'rejected') expect(failure.reason.message).toMatch(/duplicate transcript read/)
+ expect(reads).toEqual([{target: 'w_1'}])
+ expect(dispatches).toBe(2)
+})
+
+test('distinct read offsets are served separately and charged per prompt', async () => {
+ const opts = reviewer('omp', 'read-pagination')
+ const reads: unknown[] = []
+ let dispatches = 0
+ const result = await reviewAcp(config(), 'review prompt', new AbortController().signal, {
+  ...opts,
+  read: async input => { reads.push(input); return 'log' },
+  onDispatch: () => { dispatches++ },
+ })
+ expect(result).toEqual({text: '{"findings":[]}', tokens: 17, cost: 1, calls: 3})
+ expect(dispatches).toBe(3)
+ expect(reads).toEqual([{target: 'w_1', view: 'transcript', offset: 0}, {target: 'w_1', view: 'transcript', offset: 10}])
+})
+
+test('non-exact read-shaped replies are final responses and never reach the read callback', async () => {
+ const opts = reviewer('omp', 'read-invalid')
+ let reads = 0
+ let dispatches = 0
+ const result = await reviewAcp(config(), 'review prompt', new AbortController().signal, {
+  ...opts,
+  read: async () => { reads++; return 'log' },
+  onDispatch: () => { dispatches++ },
+ })
+ expect(result.text).toBe('{"read":{"target":"w_1","view":"files"}}')
+ expect(result.calls).toBeUndefined()
+ expect(result.tokens).toBe(3)
+ expect(result.cost).toBe(0.25)
+ expect(reads).toBe(0)
+ expect(dispatches).toBe(1)
+})
+
+test('aborting while a transcript read is pending rejects with the abort reason after one charge', async () => {
+ const opts = reviewer('omp', 'read')
+ const controller = new AbortController()
+ let dispatches = 0
+ const pending = reviewAcp(config(), 'review prompt', controller.signal, {
+  ...opts,
+  read: () => new Promise(() => {}),
+  onDispatch: () => { dispatches++ },
+ })
+ await waitForEvent(opts.recordPath, 'prompt')
+ controller.abort(new Error('review cancelled'))
+ await expect(pending).rejects.toThrow(/review cancelled/)
+ expect(dispatches).toBe(1)
+})
+
 test('abort stops the reviewer process and removes its temp directory', async () => {
  const opts = reviewer('omp', 'hang')
  const controller = new AbortController()

@@ -45,8 +45,8 @@ import {RemoteReceiver} from './remote-receiver'
 import {RemoteWire} from './remote-wire'
 import {RemoteHeadless,type HeadlessEvent} from './remote-headless'
 const ompToolNames=new Set(toolsFor('coordinator').map(t=>t.name))
-const overseerHostActions:Record<Action['action'],boolean>={configure:true,pause:true,resume:true,disable:true,review:true,dismiss:true,send:true,override:true,interrupt:true}
-const overseerCoordinatorActions:Record<Action['action'],boolean>={configure:false,pause:true,resume:true,disable:false,review:true,dismiss:true,send:true,override:true,interrupt:true}
+const overseerHostActions:Record<Action['action'],boolean>={configure:true,pause:true,resume:true,disable:true,review:true,dismiss:true,send:true,interrupt:true}
+const overseerCoordinatorActions:Record<Action['action'],boolean>={configure:false,pause:true,resume:true,disable:false,review:true,dismiss:true,send:true,interrupt:true}
 function isOverseerInstruction(text:string|undefined){
  return !!text&&text.trimStart().startsWith('[Overseer]')
 }
@@ -900,20 +900,6 @@ export class Broker implements RuntimeHooks{
    server?.timeout(req,0)
    return json(await this.siblings.send(workerId,id,b))
   }
-  if(p==='/api/worker/overseer'&&req.method==='POST'){
-   if(caller.role!=='worker')throw new RequestError('worker capability required',403)
-   const {dispatch}=caller
-   const b=await body(req)
-   if(!this.activeWorker(req,dispatch)||!this.store.worker(dispatch.workerId))
-    throw new RequestError('worker capability does not match the active dispatch',403)
-   if(!b||typeof b!=='object'||Array.isArray(b))throw new RequestError('Invalid overseer event',400)
-   if(b.worker_id!==undefined&&b.worker_id!==dispatch.workerId||b.dispatch_id!==undefined&&b.dispatch_id!==dispatch.id)
-    throw new RequestError('worker capability does not match the active dispatch',403)
-   if(b.kind!=='permission')throw new RequestError('Worker overseer events must be permission evidence',400)
-   const evidence=sanitizeEvidence({...b,kind:'permission',workerId:dispatch.workerId,dispatchId:dispatch.id})
-   if(!evidence)throw new RequestError('Invalid overseer event',400)
-   return json(this.overseerEvent(dispatch.workerId,dispatch.id,evidence))
-  }
   if(p==='/api/worker/annotations'&&req.method==='POST')return json(this.workerAnnotations(req,caller,await body(req)))
   if(p==='/api/worker/report'&&req.method==='POST'){const b=await body(req),{workerId,dispatchId}=this.workerScope(req,caller,b);return json(this.reportDone(workerId,dispatchId,b.report))}
   if(p==='/api/worker/progress'&&req.method==='POST'){const b=await body(req),{workerId,dispatchId}=this.workerScope(req,caller,b);return json(this.progress(workerId,dispatchId,b))}
@@ -1075,8 +1061,8 @@ export class Broker implements RuntimeHooks{
     throw new RequestError('Overseer action is not available to coordinators',403)
    if(input.coordinatorId!==undefined&&input.coordinatorId!==binding.id)throw new RequestError('overseer action coordinator does not match binding',403)
    if(input.generation!==undefined&&input.generation!==binding.generation)throw new RequestError('stale overseer generation',409)
-   if((input.action==='override'||input.action==='interrupt')&&input.confirmed!==true)
-    throw new RequestError('Overseer override and interrupt require confirmation',400)
+   if(input.action==='interrupt'&&input.confirmed!==true)
+    throw new RequestError('Overseer interrupt requires confirmation',400)
    this.requireBinding(binding)
    const result=await this.overseer.action({...input,coordinatorId:binding.id,generation:binding.generation} as Action)
    this.requireBinding(binding)
@@ -1232,37 +1218,24 @@ export class Broker implements RuntimeHooks{
   }
   return cancelled
  }
- overseerEnforcing(workerId:string):boolean{
-  if(this.closed||typeof workerId!=='string'||!workerId)return false
+ overseerEvent(workerId:string,dispatchId:string,event:Evidence){
+  if(this.closed||typeof workerId!=='string'||typeof dispatchId!=='string'||!workerId||!dispatchId)return
   const store=this.storeHandle
-  if(!store)return false
-  const worker=store.worker(workerId)
-  if(!worker?.coordinatorId)return false
-  const dispatch=store.activeDispatchFor(workerId)
-  if(!dispatch)return false
-  const binding=this.coordinators.byId(worker.coordinatorId)
-  if(!binding||!this.overseerActive(binding.id))return false
-  try{
-   const status=this.overseer.status(binding)
-   return status.enabled===true&&status.mode==='enforce'
-  }catch{return false}
- }
- overseerEvent(workerId:string,dispatchId:string,event:Evidence):{block:boolean;reason?:string}{
-  if(this.closed||typeof workerId!=='string'||typeof dispatchId!=='string'||!workerId||!dispatchId)return{block:false}
-  const store=this.storeHandle
-  if(!store)return{block:false}
+  if(!store)return
   const worker=store.worker(workerId),dispatch=store.dispatch(dispatchId)
-  if(!worker||!dispatch||dispatch.workerId!==workerId)return{block:false}
-  if(!worker.coordinatorId)return{block:false}
+  if(!worker||!dispatch||dispatch.workerId!==workerId)return
+  if(!worker.coordinatorId)return
   const binding=this.coordinators.byId(worker.coordinatorId)
-  if(!binding||!this.overseerActive(binding.id))return{block:false}
+  if(!binding||!this.overseerActive(binding.id))return
   const evidence=sanitizeEvidence({...event,workerId,dispatchId})
-  if(!evidence)return{block:false}
-  if(evidence.kind!=='permission'&&evidence.kind!=='tool'&&isOverseerInstruction(evidence.text))return{block:false}
-  try{
-   const result=this.overseer.event(binding,evidence)
-   return result.block?{block:true,...(result.reason?{reason:result.reason}:{})}:{block:false}
-  }catch(error){console.warn('Overseer event failed',error);return{block:false}}
+  if(!evidence)return
+  if(evidence.kind!=='permission'&&evidence.kind!=='tool'&&isOverseerInstruction(evidence.text))return
+  const reference:Evidence={kind:evidence.kind,workerId,dispatchId}
+  if(evidence.tool==='message_worker'||evidence.tool==='sibling_message')reference.tool=evidence.tool
+  if(evidence.key)reference.key=evidence.key
+  if(evidence.status)reference.status=evidence.status
+  if(evidence.at!==undefined)reference.at=evidence.at
+  try{this.overseer.event(binding,reference)}catch(error){console.warn('Overseer event failed',error)}
  }
  private recordOverseerWorkerEvent(worker:WorkerRecord,dispatchId:string,evidence:Evidence){
   if(this.closed||!worker.coordinatorId)return
@@ -1276,6 +1249,12 @@ export class Broker implements RuntimeHooks{
   const sanitized=sanitizeEvidence({...evidence,workerId:worker.id,dispatchId})
   if(!sanitized)return
   try{this.overseer.event(binding,sanitized)}catch(error){console.warn('Overseer event failed',error)}
+ }
+ async overseerTurns(binding:CoordinatorBinding):Promise<HandoffTurn[]>{
+  this.requireBinding(binding)
+  const captured=await this.capturePaneContext(binding.pane,binding.windowKey,binding)
+  this.requireBinding(binding)
+  return captured.turns
  }
  private ompToolDetail(params:URLSearchParams,coordinatorId:string){
   const id=params.get('id'),name=params.get('name')

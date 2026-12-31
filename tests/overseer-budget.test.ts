@@ -14,6 +14,25 @@ function policyUsage(broker:Broker,coordinatorId:string){
  return row?JSON.parse(row.usage) as {calls:number;tokens:number;cost:number|null;latencyMs:number;tokensUnknown?:boolean;costUnknown?:boolean}:undefined
 }
 
+function multiPrompt(broker:Broker,calls:number){
+ const overseer=broker.overseer
+ const sessionFor=overseer['reviewSession'].bind(overseer)
+ let dispatches=0
+ overseer['reviewSession']=id=>{
+  const session=sessionFor(id)
+  session.prompt=async(_config,_prompt,signal,opts)=>{
+   signal.throwIfAborted()
+   for(let index=0;index<calls;index++){
+    opts?.onDispatch?.()
+    dispatches++
+   }
+   return {text:JSON.stringify({findings:[]}),tokens:120,cost:0.25,calls}
+  }
+  return session
+ }
+ return {dispatches:()=>dispatches}
+}
+
 test('serializes concurrent manual reviews and rechecks call budget after acquiring',async()=>{
  const {broker,binding,fake}=await setupBudget()
  fake.hold(true)
@@ -90,4 +109,45 @@ test('pause cancels a dispatched review without refunding its call on resume',as
  await expect(broker.overseer.action({action:'review',coordinatorId:binding.id,generation:binding.generation})).rejects.toThrow(/budget/)
  expect(fake.calls()).toBe(1)
  expect(policyUsage(broker,binding.id)).toMatchObject({calls:1,tokensUnknown:true,costUnknown:true})
+})
+
+test('aggregates every prompt of a multi-dispatch review across its reservations',async()=>{
+ const {broker,binding}=await setupBudget()
+ await configure(broker,binding,acpConfig({mode:'observe',maxCalls:3}))
+ const multi=multiPrompt(broker,2)
+ const result=await broker.overseer.action({action:'review',coordinatorId:binding.id,generation:binding.generation})
+ expect(result.state).toBe('active')
+ expect(multi.dispatches()).toBe(2)
+ expect(policyUsage(broker,binding.id)).toMatchObject({calls:2,tokens:120,cost:0.25})
+})
+
+test('a multi-dispatch review that exhausts the budget mid-flight keeps prior reservations charged',async()=>{
+ const {broker,binding}=await setupBudget()
+ await configure(broker,binding,acpConfig({mode:'observe',maxCalls:1}))
+ const multi=multiPrompt(broker,2)
+ const result=await broker.overseer.action({action:'review',coordinatorId:binding.id,generation:binding.generation})
+ expect(result.state).toBe('error')
+ expect(result.error).toContain('budget')
+ expect(multi.dispatches()).toBe(1)
+ expect(policyUsage(broker,binding.id)).toMatchObject({calls:1,tokensUnknown:true,costUnknown:true})
+})
+
+test('a multi-dispatch review with unknown cost keeps the aggregate cost unknown',async()=>{
+ const {broker,binding}=await setupBudget()
+ await configure(broker,binding,acpConfig({mode:'observe',maxCalls:3}))
+ const overseer=broker.overseer
+ const sessionFor=overseer['reviewSession'].bind(overseer)
+ overseer['reviewSession']=id=>{
+  const session=sessionFor(id)
+  session.prompt=async(_config,_prompt,signal,opts)=>{
+   signal.throwIfAborted()
+   opts?.onDispatch?.()
+   opts?.onDispatch?.()
+   return {text:JSON.stringify({findings:[]}),tokens:0,cost:null,calls:2}
+  }
+  return session
+ }
+ const result=await broker.overseer.action({action:'review',coordinatorId:binding.id,generation:binding.generation})
+ expect(result.state).toBe('active')
+ expect(policyUsage(broker,binding.id)).toMatchObject({calls:2,tokens:0,cost:null,costUnknown:true})
 })

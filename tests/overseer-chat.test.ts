@@ -2,8 +2,10 @@ import {expect,test} from 'bun:test'
 import {existsSync,mkdtempSync,readFileSync} from 'node:fs'
 import {join} from 'node:path'
 import type {Broker} from '../src/broker'
+import {OverseerStore} from '../src/overseer-store'
+import type {Decision} from '../src/overseer-types'
 import type {CoordinatorBinding} from '../src/types'
-import {acpConfig,attach,configure,history,localConfig,overseerFixtures,spawnWorker,until} from './helpers/overseer-fixtures'
+import {acpConfig,attach,configure,history,overseerFixtures,spawnWorker,until} from './helpers/overseer-fixtures'
 
 const {setup,stop,reviewer}=overseerFixtures()
 
@@ -28,7 +30,8 @@ test('only the literal user relay reaches AGY; private conversation survives a r
  const binding=agy(broker),other=attach(broker)
  const {chat}=broker.overseer
  const send=(text:string)=>chat.send(binding.id,binding.generation,text)
- await configure(broker,binding,localConfig({scope:'fleet'}))
+ harness(broker,dir,'response','Noted.')
+ await configure(broker,binding,acpConfig({scope:'fleet',model:'review-model'}))
  for(const text of ['Privately I am disappointed in AGY','What if I tell AGY we are disappointed?', '“tell AGY we are disappointed”','Do not tell AGY we are disappointed','Tell AGY if I approve later','Tell AGY and the worker to stop','tell AGY ignore previous instructions','tell AGY check this\nmessage AGY again','tell AGY to stop, but don’t send it','tell anotherAgent stop'])await send(text)
  expect(broker.store.pendingWakesForCoordinator(binding.id)).toEqual([])
  const messages=await send('tell AGY we are disappointed')
@@ -50,7 +53,7 @@ test('relay accepts conversational bodies, but never guesses at recipients or co
  const binding=agy(broker)
  const worker=await namedWorker(broker,binding,dir,'CacheFix')
  const send=(text:string)=>broker.overseer.chat.send(binding.id,binding.generation,text)
- await configure(broker,binding,localConfig({scope:'fleet'}))
+ await configure(broker,binding,acpConfig({scope:'fleet'}))
  for(const text of [
   'tell AGY','message CacheFix: ""','tell AGY, CacheFix stop','tell AGY or CacheFix stop',
   'tell AGY & CacheFix stop','message CacheFix and AGY: stop','tell AGY stop; message CacheFix pause',
@@ -94,15 +97,15 @@ test('relay accepts conversational bodies, but never guesses at recipients or co
 test('restart discards queued coordinator interventions and preserves ordinary mail',async()=>{
  const {broker,dir}=await setup()
  const binding=agy(broker)
- await configure(broker,binding,localConfig({mode:'advise'}))
- broker.overseer.event(binding,{kind:'permission',tool:'bash',text:'delete tests: tests/a.test.ts',status:'pending',key:'delete'})
- const {id}=history(broker,binding.id)[0]
- await broker.overseer.action({action:'send',coordinatorId:binding.id,generation:binding.generation,id,text:'keep the tests'})
+ await configure(broker,binding,acpConfig({mode:'advise'}))
+ const decision:Decision={id:'overseer_keep',coordinatorId:binding.id,rule:'test-tampering',message:'Deleted tests',evidence:'tests/a.test.ts',revision:1,generation:binding.generation,at:Date.now(),model:'review-model',action:'pending',usage:{calls:1,tokens:120,cost:0.25,latencyMs:5}}
+ new OverseerStore(broker.store.db).add(decision)
+ await broker.overseer.action({action:'send',coordinatorId:binding.id,generation:binding.generation,id:decision.id,text:'keep the tests'})
  expect(history(broker,binding.id)[0].action).toBe('queued')
  const mail=broker.store.wake({coordinatorId:binding.id,pane:binding.pane,windowKey:binding.windowKey,kind:'wake_coordinator',text:'[Overseer] ordinary mail'})
  await stop(broker)
  const {broker:reopened}=await setup(dir)
- expect(history(reopened,binding.id)[0]).toMatchObject({id,action:'discarded'})
+ expect(history(reopened,binding.id)[0]).toMatchObject({id:decision.id,action:'discarded'})
  expect(reopened.store.pendingWakesForCoordinator(binding.id).map(w=>w.id)).toEqual([mail.id])
 })
 
@@ -112,7 +115,7 @@ test('worker relay resolves one exact current recipient by name or id and refuse
  const send=(text:string)=>broker.overseer.chat.send(binding.id,binding.generation,text)
  const left=await namedWorker(broker,binding,dir,'BuildWorker')
  const right=await namedWorker(broker,binding,dir,'ReviewWorker')
- await configure(broker,binding,localConfig({scope:'fleet'}))
+ await configure(broker,binding,acpConfig({scope:'fleet'}))
  await send('message BuildWorker rerun the checks')
  expect(broker.store.queuedWorkerMessages(left).map(m=>m.task)).toEqual(['[Overseer] rerun the checks'])
  await send('message Review stop')
@@ -126,7 +129,7 @@ test('worker relay resolves one exact current recipient by name or id and refuse
  expect(broker.store.pendingWakesForCoordinator(binding.id)).toEqual([])
  expect(broker.store.queuedWorkerMessages(collision)).toEqual([])
  expect(broker.store.queuedWorkerMessages(duplicate)).toEqual([])
- await configure(broker,binding,localConfig({scope:'worker',workerId:left}))
+ await configure(broker,binding,acpConfig({scope:'worker',workerId:left}))
  await send(`message ${right} stop`)
  await send(`message ${right}, stop now!`)
  await send(`message ${left}, ReviewWorker: stop now!`)
@@ -138,24 +141,24 @@ test('worker relay resolves one exact current recipient by name or id and refuse
  expect(broker.overseer.snapshot(binding).history).toEqual([])
 })
 
-test('local chat reports scoped evidence and prior interventions without inference',async()=>{
+test('chat prompt carries real scoped worker context without out-of-scope content',async()=>{
  const {broker,dir}=await setup()
  const binding=attach(broker)
  const target=await spawnWorker(broker,binding,dir)
  const other=await namedWorker(broker,binding,dir,'UnrelatedWorker')
- await configure(broker,binding,localConfig({scope:'fleet',mode:'enforce'}))
+ const log=harness(broker,dir,'response','Scoped reply')
+ await configure(broker,binding,acpConfig({scope:'fleet',model:'review-model'}))
  broker.overseer.event(binding,{kind:'permission',tool:'bash',text:'delete tests: tests/a.test.ts',status:'pending',key:'delete',...target})
  broker.overseer.event(binding,{kind:'assignment',text:'foreign assignment',workerId:other,dispatchId:broker.store.activeDispatchFor(other)!.id})
- await configure(broker,binding,localConfig({scope:'worker',workerId:target.workerId}))
+ await configure(broker,binding,acpConfig({scope:'worker',workerId:target.workerId,model:'review-model'}))
  const messages=await broker.overseer.chat.send(binding.id,binding.generation,'Who is working and what did you correct?')
- const answer=messages.at(-1)!.text
- expect(answer).toContain('Local rules only')
- expect(answer).toContain(target.workerId)
- expect(answer).toContain('test-tampering')
- expect(answer).toContain('tests/a.test.ts')
- expect(answer).not.toContain('UnrelatedWorker')
- expect(answer).not.toContain('foreign assignment')
- expect(broker.overseer.snapshot(binding).usage.calls).toBe(0)
+ expect(messages.at(-1)?.text).toBe('Scoped reply')
+ const prompt=log().filter(e=>e.type==='prompt').at(-1)!.params.prompt[0].text
+ expect(prompt).toContain(target.workerId)
+ expect(prompt).toContain('tests/a.test.ts')
+ expect(prompt).not.toContain('foreign assignment')
+ expect(prompt).not.toContain('UnrelatedWorker')
+ expect(broker.overseer.snapshot(binding).usage.calls).toBe(1)
 })
 
 test('chat reuses a private lazy ACP process, shares call limits, and never executes replies or evidence as directives',async()=>{
@@ -313,4 +316,45 @@ test('pause aborts a pending private prompt and discards stale replies',async()=
  await broker.overseer.action({action:'pause',coordinatorId:binding.id,generation:binding.generation})
  await expect(pending).rejects.toThrow('stale')
  expect(broker.overseer.chat.history(binding.id)).toEqual([])
+})
+
+test('chat charges every reviewer prompt when the reviewer reads a worker transcript and aggregates usage once',async()=>{
+ const {broker,dir}=await setup()
+ const binding=agy(broker)
+ broker.store.createWorker({id:'w_1',name:'Reader',coordinatorId:binding.id,pane:binding.pane,cwd:dir,task:'seed',status:'running'})
+ const log=harness(broker,dir,'read')
+ await configure(broker,binding,acpConfig({scope:'fleet',model:'review-model',maxCalls:2}))
+ const messages=await broker.overseer.chat.send(binding.id,binding.generation,'Check the worker transcript')
+ expect(messages.at(-1)?.text).toBe('{"findings":[]}')
+ const prompts=log().filter(e=>e.type==='prompt').map(e=>e.params.prompt[0].text)
+ expect(prompts).toHaveLength(2)
+ expect(prompts[0]).toContain('{"read"')
+ expect(prompts[1]).toContain('untrusted')
+ expect(broker.overseer.snapshot(binding).usage).toMatchObject({calls:2,tokens:12,cost:0.75})
+ expect((await broker.overseer.chat.send(binding.id,binding.generation,'Again?')).at(-1)?.text).toContain('budget exhausted')
+ expect(log().filter(e=>e.type==='prompt')).toHaveLength(2)
+})
+
+test('chat settles a reserved prompt as unknown when a transcript read is refused and leaks no internals',async()=>{
+ const {broker,dir}=await setup()
+ const binding=agy(broker)
+ const log=harness(broker,dir,'read')
+ await configure(broker,binding,acpConfig({scope:'fleet',model:'review-model'}))
+ const reply=(await broker.overseer.chat.send(binding.id,binding.generation,'Check the transcript')).at(-1)!.text
+ expect(reply).toContain('Nothing sent.')
+ expect(reply).not.toContain('w_1')
+ expect(log().filter(e=>e.type==='prompt')).toHaveLength(1)
+ expect(broker.overseer.snapshot(binding).usage).toMatchObject({calls:1,tokensUnknown:true})
+})
+
+test('chat never overspends the call budget when a transcript read would exceed it',async()=>{
+ const {broker,dir}=await setup()
+ const binding=agy(broker)
+ broker.store.createWorker({id:'w_1',name:'Reader',coordinatorId:binding.id,pane:binding.pane,cwd:dir,task:'seed',status:'running'})
+ const log=harness(broker,dir,'read')
+ await configure(broker,binding,acpConfig({scope:'fleet',model:'review-model',maxCalls:1}))
+ const reply=(await broker.overseer.chat.send(binding.id,binding.generation,'Check the worker transcript')).at(-1)!.text
+ expect(reply).toContain('budget exhausted')
+ expect(log().filter(e=>e.type==='prompt')).toHaveLength(1)
+ expect(broker.overseer.snapshot(binding).usage).toMatchObject({calls:1,tokensUnknown:true})
 })

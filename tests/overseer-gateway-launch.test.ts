@@ -5,6 +5,14 @@ import {overseerBrokerFixture} from './helpers/overseer-gateway-fixture'
 
 const startBroker=overseerBrokerFixture('claude')
 
+async function until(check:()=>boolean,timeoutMs=4000){
+ const started=Date.now()
+ while(!check()){
+  if(Date.now()-started>timeoutMs)throw new Error('timed out waiting for overseer event')
+  await Bun.sleep(5)
+ }
+}
+
 const script=[
  "const rl=require('node:readline').createInterface({input:process.stdin});",
  "const send=(m,done)=>{const text=JSON.stringify(m)+'\\n';if(done)process.stdout.write(text,done);else process.stdout.write(text);};",
@@ -75,20 +83,15 @@ async function launch(provider:string,env:NodeJS.ProcessEnv){
  }
 }
 
-test('startup enforce injects hooks only for Claude and reports unverified coverage',async()=>{
- const {env}=startBroker({mode:'enforce'})
- const claude=await launch('claude',env)
- expect(claude.generation).toBe('7')
- const hooks=claude.params._meta.claudeCode.options.settings.hooks.PreToolUse
- expect(Array.isArray(hooks)).toBe(true)
- expect(hooks[0].hooks[0].args.some((arg:string)=>arg.endsWith('overseer-hook-client.ts'))).toBe(true)
- expect(claude.stderr).toContain('overseer coverage:')
- expect(claude.stderr).toContain('permission-only guaranteed')
- expect(claude.stderr).toContain('unverified')
- expect(claude.stderr).not.toContain('verified active')
- const codex=await launch('codex',env)
- expect(codex.params).toEqual({cwd:'.'})
- expect(codex.generation).toBeUndefined()
+test('overseer-enabled startup leaves session params and child environment untouched for Claude and Codex',async()=>{
+ const {env}=startBroker()
+ for(const provider of ['claude','codex']){
+  const launched=await launch(provider,env)
+  expect(launched.params).toEqual({cwd:'.'})
+  expect(launched.generation).toBeUndefined()
+  expect(launched.stderr).not.toContain('overseer hooks')
+  expect(launched.stderr).not.toContain('overseer coverage')
+ }
 },15000)
 
 test('disabled overseer leaves Claude params unchanged and sets no generation or hook warning',async()=>{
@@ -101,33 +104,64 @@ test('disabled overseer leaves Claude params unchanged and sets no generation or
 
 test('a launched gateway observes a correction after enablement without a new user intent',async()=>{
  const {env,state}=startBroker({enabled:false})
- const h=harness('codex',env)
+ const script=[
+  "const rl=require('node:readline').createInterface({input:process.stdin});",
+  "const send=m=>process.stdout.write(JSON.stringify(m)+'\\n');",
+  "rl.on('line',line=>{const m=JSON.parse(line);",
+  "if(m.method==='initialize')send({jsonrpc:'2.0',id:m.id,result:{agentCapabilities:{}}});",
+  "else if(m.method==='session/new')send({jsonrpc:'2.0',id:m.id,result:{sessionId:'s1'}});",
+  "else if(m.method==='session/prompt'){",
+  "send({jsonrpc:'2.0',method:'session/update',params:{sessionId:'s1',update:{sessionUpdate:'tool_call',toolCallId:'t1',title:'edit',rawInput:{path:'tests/parser.test.ts'},status:'in_progress'}}});",
+  "send({jsonrpc:'2.0',method:'session/update',params:{sessionId:'s1',update:{sessionUpdate:'tool_call_update',toolCallId:'t1',status:'completed'}}});",
+  "send({jsonrpc:'2.0',id:m.id,result:{stopReason:'end_turn'}});}});",
+  "rl.on('close',()=>process.exit(0));",
+ ].join('')
+ const output=new PassThrough()
+ const lines:any[]=[]
+ let pending=''
+ output.on('data',chunk=>{
+  pending+=String(chunk)
+  for(let index=pending.indexOf('\n');index>=0;index=pending.indexOf('\n')){
+   const line=pending.slice(0,index)
+   pending=pending.slice(index+1)
+   if(line)lines.push(JSON.parse(line))
+  }
+ })
+ const stderr=new PassThrough()
+ stderr.on('data',()=>{})
+ const input=new PassThrough()
+ const testEnv:NodeJS.ProcessEnv={...process.env,...env}
+ delete testEnv.TERN_ORCH_GENERATION
+ delete testEnv.TERN_ORCH_WORKER_ID
+ const run=runAcpGateway([process.execPath,'-e',script],{input,output,stderr,provider:'codex',env:testEnv})
+ const prompt=(id:number,text:string)=>input.write(JSON.stringify({jsonrpc:'2.0',id,method:'session/prompt',params:{sessionId:'s1',prompt:[{type:'text',text}]}})+'\n')
  try{
-  const prompt=(id:number,text:string)=>h.input.write(JSON.stringify({jsonrpc:'2.0',id,method:'session/prompt',params:{sessionId:'s1',prompt:[{type:'text',text}]}})+'\n')
-  prompt(1,'[Overseer] inspect')
-  await h.waitFor(()=>h.lines().some(line=>line.id==='check-1'))
+  input.write(JSON.stringify({jsonrpc:'2.0',id:0,method:'initialize',params:{}})+'\n')
+  input.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'session/new',params:{cwd:'.'}})+'\n')
+  prompt(2,'[Overseer] inspect')
+  await until(()=>state.statusCalls.length>=1&&lines.some(line=>line.id===2&&line.result!==undefined))
   expect(state.events).toEqual([])
-  h.input.write(JSON.stringify({jsonrpc:'2.0',id:'check-1',result:{outcome:{outcome:'cancelled'}}})+'\n')
   state.enabled=true
-  prompt(2,'[Overseer] restore the tests')
-  await h.waitFor(()=>h.lines().some(line=>line.id==='check-2'))
+  prompt(3,'[Overseer] restore the tests')
+  await until(()=>state.events.length>=3)
   expect(state.events.map(({body})=>[body.kind,body.status])).toEqual([
-   ['tool','in_progress'],['tool','completed'],['completion','end_turn'],['permission','pending'],
+   ['tool','in_progress'],['tool','completed'],['completion','end_turn'],
   ])
-  expect(state.events[1].body).toMatchObject({key:'restore',path:'tests/parser.test.ts'})
  }finally{
-  h.close()
-  await h.done
+  input.end()
+  output.destroy()
+  stderr.destroy()
  }
+ expect(await run).toBe(0)
 },15000)
 
-test('mid-session enforce reports degraded coverage until relaunch without restarting the session',async()=>{
- const {env,state}=startBroker({enabled:true,mode:'observe'})
+test('overseer state changes mid-session leave startup untouched without restart or hook injection',async()=>{
+ const {env,state}=startBroker()
  const h=harness('claude',env,2)
  h.input.write(JSON.stringify({jsonrpc:'2.0',id:0,method:'initialize',params:{}})+'\n')
  h.input.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'session/new',params:{cwd:'.'}})+'\n')
  await h.waitFor(()=>h.lines().some(line=>line.method==='test/params'))
- state.mode='enforce'
+ state.enabled=false
  h.input.write(JSON.stringify({jsonrpc:'2.0',id:2,method:'session/new',params:{cwd:'.'}})+'\n')
  expect(await h.done).toBe(0)
  h.close()
@@ -139,8 +173,6 @@ test('mid-session enforce reports degraded coverage until relaunch without resta
  }
  expect(echoes[1].params.pid).toBe(echoes[0].params.pid)
  const stderr=h.stderr()
- expect(stderr).toContain('overseer coverage degraded:')
- expect(stderr).toContain('permission-only guaranteed')
- expect(stderr).toContain('until relaunch')
- expect(stderr).not.toContain('verified active')
+ expect(stderr).not.toContain('overseer hooks')
+ expect(stderr).not.toContain('overseer coverage')
 },15000)

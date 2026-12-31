@@ -1,6 +1,6 @@
 import {win32} from 'node:path'
 import type {Broker,RuntimeLike} from './broker'
-import {redact} from './overseer-evidence'
+import {redact} from './sibling-redaction'
 import {shellIntent,unwrapShellCommand} from './shell-intent'
 import {allowsSiblingDelivery,liveSibling,siblingScope} from './sibling-scope'
 import {now,rid,type ToolEvent,type WorkerPeerMessage,type WorkerRecord} from './types'

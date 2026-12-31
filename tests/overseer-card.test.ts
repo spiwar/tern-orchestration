@@ -2,14 +2,18 @@ import {expect,spyOn,test} from 'bun:test'
 import {OVERSEER_CARD_ID,OVERSEER_EDITOR_ID,isActiveOverseerDecision,latestOverseerDecision,overseerCardNode,pendingOverseerDecision,type OverseerCardNode} from '../src/overseer-card'
 import {TraySession,type OverseerActionResult} from '../src/tray-session'
 import {TspProxy,apc} from '../src/tsp-proxy'
-import type {Decision,Snapshot} from '../src/overseer-types'
+import type {Config,Decision,Snapshot} from '../src/overseer-types'
 import type {CoordinatorBinding} from '../src/types'
+import {acpConfig} from './helpers/overseer-fixtures'
 
 function decision(overrides:Partial<Decision>={}):Decision{
- return {id:'d1',coordinatorId:'one',rule:'drift',message:'Latest advice',evidence:'tool Read src/app.ts',revision:1,generation:1,at:100,model:'rules',action:'pending',usage:{calls:1,tokens:200,cost:0.01,latencyMs:120},...overrides}
+ return {id:'d1',coordinatorId:'one',rule:'drift',message:'Latest advice',evidence:'tool Read src/app.ts',revision:1,generation:1,at:100,model:'overseer-model',action:'pending',usage:{calls:1,tokens:200,cost:0.01,latencyMs:120},...overrides}
+}
+function config(over:Record<string,unknown>={}):Config{
+ return Object.assign(acpConfig({scope:'session',mode:'advise',cadence:'manual',agent:'omp'}),over)
 }
 function snapshot(overrides:Partial<Snapshot>&{pendingCount?:number}={}):Snapshot{
- return {coordinatorId:'one',generation:1,pane:'1',provider:'omp',workers:[],state:'active',coverage:'native omp tool_call + ACP permission-only',config:{scope:'session',mode:'advise',cadence:'checkpoints',backend:'local',model:'rules'},usage:{calls:2,tokens:1240,cost:0.02,latencyMs:420},history:[decision()],...overrides}
+ return {coordinatorId:'one',generation:1,pane:'1',provider:'omp',workers:[],state:'active',config:config({cadence:'checkpoints',model:'overseer-model'}),usage:{calls:2,tokens:1240,cost:0.02,latencyMs:420},history:[decision()],...overrides}
 }
 function child(card:OverseerCardNode,role:string){
  return card.c?.find(node=>node.p?.role===role)
@@ -26,15 +30,15 @@ test('overseer card expands the pending finding as plain text with compact summa
  expect(card.k).toBe('card')
  expect(card.p?.role).toBe('orch.overseer.card')
  expect(card.p?.head).toBe('Overseer · Snitch · Active · 2 pending')
- expect(card.p?.meta).toBe('Local rules · 2 calls · $0.02')
+ expect(card.p?.meta).toBe('omp / overseer-model · 2 calls · $0.02')
  expect(card.p?.collapsible).toBe(true)
  expect(card.p?.collapsed).toBe(false)
  expect(card.p?.hidden).toBe(false)
  expect(card.c?.[0]?.p?.role).toBe('orch.overseer.message')
  expect(child(card,'orch.overseer.message')?.k).toBe('text')
  expect(child(card,'orch.overseer.message')?.p?.text).toBe('Latest <iframe src="x"> advice')
- expect(child(card,'orch.overseer.coverage')?.p?.text).toBe('Coverage: native omp tool_call + ACP permission-only')
- expect(child(card,'orch.overseer.model')?.p?.text).toBe('Model: Local rules · checkpoints · session')
+ expect(child(card,'orch.overseer.coverage')).toBeUndefined()
+ expect(child(card,'orch.overseer.model')?.p?.text).toBe('Model: omp / overseer-model · checkpoints · session')
  expect(child(card,'orch.overseer.usage')?.p?.text).toBe('Usage: 2 calls · 1,240 tokens · $0.02 · 420ms')
  expect(child(card,'orch.overseer.rule')?.p?.text).toContain('test tampering')
  expect(child(card,'orch.overseer.rule')?.p?.text).toContain('w_1 · d_1')
@@ -78,7 +82,7 @@ test('overseer card edits in place without sending until the user submits',()=>{
 test('overseer card shows partial usage and real delivery receipts',()=>{
  const partial=overseerCardNode(snapshot({usage:{calls:2,tokens:1240,cost:0.02,latencyMs:420,costUnknown:true,tokensUnknown:true}}))
  expect(child(partial,'orch.overseer.usage')?.p?.text).toBe('Usage: 2 calls · 1,240 tokens (partial) · $0.02 (partial) · 420ms')
- expect(partial.p?.meta).toBe('Local rules · 2 calls · $0.02 (partial)')
+ expect(partial.p?.meta).toBe('omp / overseer-model · 2 calls · $0.02 (partial)')
  const unknown=overseerCardNode(snapshot({usage:{calls:1,tokens:0,cost:null,latencyMs:10,costUnknown:true}}))
  expect(child(unknown,'orch.overseer.usage')?.p?.text).toBe('Usage: 1 call · 0 tokens · cost unknown · 10ms')
  const delivered=overseerCardNode(snapshot({history:[decision({action:'queued'})],delivery:'queued'}))
@@ -92,19 +96,19 @@ test('overseer card shows partial usage and real delivery receipts',()=>{
 })
 
 test('Autopilot distinguishes correction delivery from verified recovery and escalation',()=>{
- const config={...snapshot().config!,mode:'steer',backend:'acp',agent:'omp',model:'reviewer',effort:'high'} as const
- const cardFor=(action:string)=>overseerCardNode(snapshot({config,history:[decision({action})]}))
+ const steerConfig=config({mode:'steer',cadence:'checkpoints',model:'reviewer',effort:'high'})
+ const cardFor=(action:string)=>overseerCardNode(snapshot({config:steerConfig,history:[decision({action})]}))
  const queued=cardFor('queued')
  expect(queued.p?.head).toBe('Overseer · Autopilot · Active · Correction queued')
  expect(queued.p?.tone).toBe('info')
  expect(child(queued,'orch.overseer.model')?.p?.text).toBe('Model: omp / reviewer · high · checkpoints · session')
- const delivered=overseerCardNode(snapshot({config,history:[decision({action:'injected'})],delivery:'injected'}))
+ const delivered=overseerCardNode(snapshot({config:steerConfig,history:[decision({action:'injected'})],delivery:'injected'}))
  expect(delivered.p?.head).toBe('Overseer · Autopilot · Active · Correction delivered')
  expect(child(delivered,'orch.overseer.receipt')?.p).toMatchObject({text:'Delivery: delivered',tone:'info'})
  const recovered=cardFor('recovered')
  expect(recovered.p).toMatchObject({head:'Overseer · Autopilot · Active · Recovery verified',tone:'success'})
- const escalated=overseerCardNode(snapshot({config:{...config,mode:'enforce'},history:[decision({action:'escalated'})]}))
- expect(escalated.p).toMatchObject({head:'Overseer · Autopilot + guards · Active · Escalated',tone:'warning',collapsed:false})
+ const escalated=overseerCardNode(snapshot({config:steerConfig,history:[decision({action:'escalated'})]}))
+ expect(escalated.p).toMatchObject({head:'Overseer · Autopilot · Active · Escalated',tone:'warning',collapsed:false})
  expect(child(escalated,'orch.overseer.actions')).toBeUndefined()
 })
 

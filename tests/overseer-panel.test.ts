@@ -305,7 +305,7 @@ local function decision(id, rule, message, evidence, action, extra)
 	local out = {
 		id = id, rule = rule, message = message, evidence = evidence,
 		coordinatorId = 'coord', revision = 1, generation = 1, at = 1700000000000,
-		model = 'rules', action = action or 'queued',
+		model = 'review-model', action = action or 'queued',
 		usage = {calls = 1, tokens = 100, latencyMs = 50},
 	}
 	if extra then for k, v in pairs(extra) do out[k] = v end end
@@ -314,7 +314,7 @@ end
 local function session(coord, extra)
 	local out = {
 		coordinatorId = coord, generation = 1, pane = '1', provider = 'claude', workers = {},
-		state = 'off', coverage = 'ACP permission-only',
+		state = 'off',
 		usage = {calls = 0, tokens = 0, latencyMs = 0}, history = {},
 	}
 	if extra then for k, v in pairs(extra) do out[k] = v end end
@@ -373,7 +373,7 @@ assert(not by_key(view, 'usage'))
 test('Open chat routes only a current configured session and rejects stale clicks', () => run(`
 local cx = new_cx()
 local state = blocks.workers.init(cx)
-local configured = session('coord-a', {generation = 4, state = 'active', config = {backend = 'local'}})
+local configured = session('coord-a', {generation = 4, state = 'active', config = {backend = 'acp', agent = 'omp', model = 'review-model'}})
 respond = function()
 	return reply(200, {sessions = {configured, session('coord-b')}})
 end
@@ -422,7 +422,7 @@ end
 
 test('private chat keeps Unicode edits and failed drafts local, then shares accepted replies on restore', () => run(String.raw`
 local chat, cx = blocks.overseer, new_cx()
-local current = session('coord-a', {generation = 4, state = 'active', config = {backend = 'local'}})
+local current = session('coord-a', {generation = 4, state = 'active', config = {backend = 'acp', agent = 'omp', model = 'review-model'}})
 local messages, pending = {}, nil
 respond = function(method, path, body)
 	if method == 'GET' then
@@ -542,7 +542,7 @@ assert(#cx.opened == 1)
 test('chat refreshes older approvals once per change and ignores superseded page replies', () => run(`
 local chat, cx = blocks.overseer, new_cx()
 local token, action, delay, late = 'aa', 'pending', false, nil
-local current = session('coord', {state = 'active', config = {backend = 'local'}})
+local current = session('coord', {state = 'active', config = {backend = 'acp', agent = 'omp', model = 'review-model'}})
 respond = function(method, path)
 	if string.match(path, '&since=(%x+)$') == token then return reply(200, {unchanged = true}) end
 	local offset = tonumber(string.match(path, '&offset=(%d+)')) or 0
@@ -600,7 +600,7 @@ local state = chat.init(cx, {}, {coordinatorId = 'coord-a', generation = 4})
 local view = chat.view(state, cx)
 assert(string.find(view_text(view), 'Saved answer', 1, true) and not find_button(view, 'Send'))
 assert(not chat.key(state, {name = 'paste', text = 'detached'}, cx))
-current = session('coord-a', {generation = 4, state = 'paused', error = 'Last review failed', config = {backend = 'local'}})
+current = session('coord-a', {generation = 4, state = 'paused', error = 'Last review failed', config = {backend = 'acp', agent = 'omp', model = 'review-model'}})
 timers[#timers].fn()
 view = chat.view(state, cx)
 assert(string.find(view_text(view), 'Paused', 1, true) and find_button(view, 'Send'))
@@ -615,7 +615,7 @@ assert(string.find(view_text(chat.view(state, cx)), 'Active', 1, true))
 
 test('chat reconnects without discarding the draft and ignores late responses after unmount', () => run(`
 local chat, cx = blocks.overseer, new_cx()
-local current = session('coord-a', {generation = 4, state = 'active', config = {backend = 'local'}})
+local current = session('coord-a', {generation = 4, state = 'active', config = {backend = 'acp', agent = 'omp', model = 'review-model'}})
 local function connected() return reply(200, {session = current, messages = {}}) end
 respond = connected
 local state = chat.init(cx, {'coord-a', '4'})
@@ -645,16 +645,16 @@ local state = blocks.workers.init(cx)
 assert(state.tab == 1 and state.overseer and not state.overseer.loaded)
 local sessions = {
 	session('coord-workerless', {
-		generation = 3, pane = '12', provider = 'claude', state = 'off', coverage = 'ACP permission-only',
+		generation = 3, pane = '12', provider = 'claude', state = 'off',
 		usage = {calls = 2, tokens = 1200, latencyMs = 420},
 	}),
 	session('coord-detached', {
-		generation = 7, pane = '9', provider = 'codex', state = 'paused', coverage = 'native omp tool_call',
-		config = {scope = 'session', mode = 'advise', cadence = 'checkpoints', backend = 'local', model = 'rules'},
+		generation = 7, pane = '9', provider = 'codex', state = 'paused',
+		config = {scope = 'session', mode = 'advise', cadence = 'checkpoints', backend = 'acp', agent = 'omp', model = 'review-model'},
 		workers = {{id = 'w1', name = 'Alice'}},
 		usage = {calls = 5, tokens = 3200, latencyMs = 1500},
 		history = {
-			decision('d1', 'test-tampering', 'Tests were edited instead of fixed', 'pytest -k', 'pending', {coordinatorId = 'coord-detached', workerId = 'w1', model = 'rules', generation = 7}),
+			decision('d1', 'test-tampering', 'Tests were edited instead of fixed', 'pytest -k', 'pending', {coordinatorId = 'coord-detached', workerId = 'w1', generation = 7}),
 			decision('d2', 'drift', 'Unrelated refactor', 'src/a.ts', 'dismissed', {coordinatorId = 'coord-detached', model = 'gpt-5', generation = 7}),
 		},
 	}),
@@ -671,8 +671,6 @@ local view = blocks.workers.view(state, cx)
 local text = view_text(view)
 assert(string.find(text, 'Claude · pane 12', 1, true) and not string.find(text, 'coord%-workerless'), text)
 assert(string.find(text, 'Codex · pane 9', 1, true) and not string.find(text, 'coord%-detached'), text)
-assert(string.find(text, 'ACP permission%-only'))
-assert(string.find(text, 'native omp tool_call'))
 assert(not by_key({main = by_key(view, 'overseer-session-coord-workerless')}, 'workers'))
 local roster = by_key(view, 'workers')
 assert(roster.k == 'section' and roster.p.head == '1 worker' and roster.p.collapsed and roster.p.collapsible)
@@ -685,7 +683,7 @@ assert(string.find(text, '3%.2k tokens'))
 assert(string.find(text, '1%.5s'))
 assert(string.find(text, 'Off'))
 assert(string.find(text, 'Paused'))
-assert(string.find(text, 'Config Snitch · Coordinator · At checkpoints') and string.find(text, 'Local rules'))
+assert(string.find(text, 'Config Snitch · Coordinator · At checkpoints') and string.find(text, 'review%-model via omp'))
 assert(string.find(text, 'Tests were edited instead of fixed'))
 assert(string.find(text, 'pytest %-k'))
 assert(string.find(text, 'gpt%-5'))
@@ -734,8 +732,8 @@ local cx = new_cx()
 local state = blocks.workers.init(cx)
 local posts = {}
 local base = session('coord-a', {
-	generation = 4, pane = '3', provider = 'codex', state = 'active', coverage = 'native omp tool_call',
-	config = {scope = 'session', mode = 'advise', cadence = 'checkpoints', backend = 'local', model = 'rules'},
+	generation = 4, pane = '3', provider = 'codex', state = 'active',
+	config = {scope = 'session', mode = 'advise', cadence = 'checkpoints', backend = 'acp', agent = 'omp', model = 'review-model'},
 })
 local current = base
 respond = function(method, path, body)
@@ -773,7 +771,7 @@ view = blocks.workers.view(state, cx)
 assert(string.find(view_text(view), 'Off') and find_button(view, 'Enable Overseer', 'coord-a'))
 `))
 
-test('pending edit & send, stale revalidation, final actions and blocked override', () => run(String.raw`
+test('pending edit & send, stale revalidation and final actions', () => run(String.raw`
 local cx = new_cx()
 local state = blocks.workers.init(cx)
 local posts = {}
@@ -781,7 +779,7 @@ local function snap(d1, d2, gen)
 	local g = gen or 9
 	return session('coord-a', {
 		generation = g, pane = '4', provider = 'claude', state = 'active',
-		config = {scope = 'session', mode = 'advise', cadence = 'checkpoints', backend = 'local', model = 'rules'},
+		config = {scope = 'session', mode = 'advise', cadence = 'checkpoints', backend = 'acp', agent = 'omp', model = 'review-model'},
 		workers = {{id = 'w1', name = 'Alice'}},
 		history = {
 			decision('d1', 'test-tampering', 'Do not edit tests', 'pytest', d1 or 'pending', {coordinatorId = 'coord-a', workerId = 'w1', generation = g}),
@@ -796,14 +794,6 @@ respond = function(method, path, body)
 		table.insert(posts, body)
 		if body.action == 'dismiss' then current = snap('dismissed', nil) end
 		if body.action == 'send' then current = snap('dismissed', 'sent') end
-		if body.action == 'override' then
-			current = session('coord-a', {
-				generation = 10, pane = '4', provider = 'claude', state = 'active',
-				config = {scope = 'session', mode = 'enforce', cadence = 'checkpoints', backend = 'local', model = 'rules'},
-				workers = {{id = 'w1', name = 'Alice'}},
-				history = {decision('d3', 'conflicting-edits', 'Worker edited a shared file', 'src/shared.ts', 'overridden', {coordinatorId = 'coord-a', workerId = 'w1', generation = 10})},
-			})
-		end
 		return reply(200, current)
 	end
 	return reply(404, {error = 'unexpected'})
@@ -859,35 +849,24 @@ view = blocks.workers.view(state, cx)
 assert(by_key(view, 'overseer-send-text') == nil)
 current = session('coord-a', {
 	generation = 10, pane = '4', provider = 'claude', state = 'active',
-	config = {scope = 'session', mode = 'enforce', cadence = 'checkpoints', backend = 'local', model = 'rules'},
+	config = {scope = 'session', mode = 'steer', cadence = 'checkpoints', backend = 'acp', agent = 'omp', model = 'review-model'},
 	workers = {{id = 'w1', name = 'Alice'}},
 	history = {
 		decision('d3', 'conflicting-edits', 'Worker edited a shared file', 'src/shared.ts', 'blocked', {coordinatorId = 'coord-a', workerId = 'w1', generation = 10}),
 		decision('d4', 'drift', 'Discarded advice', 'ev', 'discarded', {coordinatorId = 'coord-a', generation = 10}),
 		decision('d5', 'drift', 'Observed only', 'ev', 'observed', {coordinatorId = 'coord-a', generation = 10}),
 		decision('d6', 'drift', 'Older pending', 'ev', 'pending', {coordinatorId = 'coord-a', generation = 9}),
+		decision('d7', 'drift', 'Overridden finding', 'ev', 'overridden', {coordinatorId = 'coord-a', generation = 10}),
 	},
 })
 press(state, cx, blocks.workers.view(state, cx), 'Refresh', nil)
 view = blocks.workers.view(state, cx)
-assert(find_button(view, 'Override', pair('coord-a', 'd3')))
-assert(not find_button(view, 'Dismiss', pair('coord-a', 'd3')))
-assert(not find_button(view, 'Edit & send', pair('coord-a', 'd3')))
-for _, id in ipairs({'d4', 'd5', 'd6'}) do
+assert(string.find(view_text(view), 'Blocked') and string.find(view_text(view), 'Overridden'))
+assert(not find_button(view, 'Override'))
+for _, id in ipairs({'d3', 'd4', 'd5', 'd6', 'd7'}) do
 	assert(not find_button(view, 'Dismiss', pair('coord-a', id)))
 	assert(not find_button(view, 'Edit & send', pair('coord-a', id)))
-	assert(not find_button(view, 'Override', pair('coord-a', id)))
 end
-press(state, cx, view, 'Override', pair('coord-a', 'd3'))
-assert(#posts == 2)
-view = blocks.workers.view(state, cx)
-assert(string.find(view_text(view), 'Override block for worker w1%?'))
-press(state, cx, view, 'Confirm override', nil)
-assert(#posts == 3 and posts[3].action == 'override' and posts[3].coordinatorId == 'coord-a' and posts[3].generation == 10 and posts[3].id == 'd3')
-assert(posts[3].text == 'Worker edited a shared file' and posts[3].confirmed == true)
-view = blocks.workers.view(state, cx)
-assert(not find_button(view, 'Override', pair('coord-a', 'd3')))
-assert(not find_button(view, 'Dismiss', pair('coord-a', 'd3')))
 `))
 
 test('fleet Autopilot shares evidence on informed enable and saves later policy edits directly', () => run(`
@@ -921,8 +900,8 @@ assert(#posts == 0)
 view = blocks.workers.view(state, cx)
 assert(not string.find(view_text(view), 'Enable Overseer') and not find_button(view, 'Configure'))
 assert(by_key(view, 'overseer-cfg-mode').p.value == 'Autopilot')
-assert(by_key(view, 'overseer-cfg-scope') == nil)
-assert(string.find(by_key(view, 'overseer-cfg-advanced').p.label, 'Fleet · At checkpoints'))
+assert(by_key(view, 'overseer-cfg-scope').p.value == 'fleet')
+assert(string.find(by_key(view, 'overseer-cfg-advanced').p.label, 'At checkpoints'))
 assert(key(state, cx, 'tab', nil) == true and state.tab == 3)
 assert(key(state, cx, 'escape', nil) == true)
 view = blocks.workers.view(state, cx)
@@ -938,8 +917,8 @@ type_text(state, cx, 'sonnet')
 focus(state, cx, 'main.overseer.0.overseer-field-effort')
 type_text(state, cx, 'high')
 view = blocks.workers.view(state, cx)
-assert(not by_key(view, 'overseer-cfg-disclose') and not by_key(view, 'overseer-cfg-workspace').p.on)
-assert(string.find(view_text(view), 'Claude (sonnet)', 1, true) and string.find(view_text(view), 'redacted session evidence'))
+assert(not by_key(view, 'overseer-cfg-workspace'))
+assert(string.find(view_text(view), 'Claude (sonnet)', 1, true) and string.find(view_text(view), 'unmasked session evidence'))
 assert(key(state, cx, 'enter', nil) and #posts == 0)
 press(state, cx, view, 'Enable & share')
 assert(#posts == 1)
@@ -953,10 +932,10 @@ assert(string.find(view_text(view), 'Config Autopilot · Fleet · At checkpoints
 assert(find_button(view, 'Pause', 'coord-cfg'))
 press(state, cx, view, 'Configure', 'coord-cfg')
 view = blocks.workers.view(state, cx)
-assert(not by_key(view, 'overseer-cfg-workspace').p.on and not find_button(view, 'Configure') and not find_button(view, 'Review'))
+assert(not by_key(view, 'overseer-cfg-workspace') and not find_button(view, 'Configure') and not find_button(view, 'Review'))
 change(state, cx, 'main.overseer.0.overseer-cfg-advanced', true)
-change(state, cx, 'main.overseer.0.overseer-cfg-guards', true)
-change(state, cx, 'main.overseer.0.overseer-rule-retries', false)
+view = blocks.workers.view(state, cx)
+assert(by_key(view, 'overseer-cfg-workspace') and not by_key(view, 'overseer-cfg-workspace').p.on)
 focus(state, cx, 'main.overseer.0.overseer-field-maxCalls')
 type_text(state, cx, '1.5')
 press(state, cx, blocks.workers.view(state, cx), 'Save', nil)
@@ -967,15 +946,12 @@ type_text(state, cx, '0')
 press(state, cx, blocks.workers.view(state, cx), 'Save', nil)
 assert(#posts == 2)
 local second = posts[2].config
-assert(second.mode == 'enforce' and second.maxCalls == 10)
-assert(second.rules and #second.rules == 5 and not table.find(second.rules, 'retries'))
+assert(second.mode == 'steer' and second.maxCalls == 10 and second.rules == nil)
 view = blocks.workers.view(state, cx)
-assert(string.find(view_text(view), 'Autopilot %+ guards'))
+assert(string.find(view_text(view), 'max 10 calls'))
 press(state, cx, view, 'Configure', 'coord-cfg')
 change(state, cx, 'main.overseer.0.overseer-cfg-advanced', true)
-assert(by_key(blocks.workers.view(state, cx), 'overseer-cfg-guards').p.on)
 change(state, cx, 'main.overseer.0.overseer-cfg-mode', 'Snitch')
-assert(not by_key(blocks.workers.view(state, cx), 'overseer-cfg-guards'))
 reject = 'Harness unavailable'
 press(state, cx, blocks.workers.view(state, cx), 'Save', nil)
 assert(#posts == 3 and posts[3].config.mode == 'advise')
@@ -1009,7 +985,8 @@ local choices = by_key(view(), 'overseer-cfg-agent').p.options
 assert(#choices == 2 and choices[1].value == 'extra' and choices[2].value == 'OMP' and choices[2].label == 'omp')
 choose('agent', 'extra')
 choose('agent', 'OMP')
-assert(not string.find(by_key(view(), 'overseer-cfg-workspace').p.label, 'required'))
+choose('advanced', true)
+assert(by_key(view(), 'overseer-cfg-workspace').p.label == 'Workspace Auto')
 choose('workspace', true)
 choose('model', 'omp-only')
 assert(string.find(view_text(view()), 'omp Auto approves all tool calls', 1, true))
@@ -1022,7 +999,7 @@ delayed[2](reply(200, {
 delayed[1](reply(200, {models = {{id = 'stale'}}}))
 local models = by_key(view(), 'overseer-cfg-model').p.options
 assert(models[1].value == 'a' and models[2].value == 'b' and models[3].value == 'recent')
-assert(not by_key(view(), 'overseer-cfg-workspace') and not by_key(view(), 'overseer-cfg-disclose'))
+assert(not by_key(view(), 'overseer-cfg-workspace'))
 choose('model', 'a')
 choose('effort', 'high')
 assert(by_key(view(), 'overseer-cfg-effort').p.value == 'high')
@@ -1031,7 +1008,7 @@ local effort = by_key(view(), 'overseer-cfg-effort').p
 assert(effort.value == effort.options[1].value and #effort.options == 2 and effort.options[2].value == 'medium')
 choose('effort', 'medium')
 local warning = view_text(view())
-assert(string.find(warning, 'Extra (b)', 1, true) and string.find(warning, 'without redaction'))
+assert(string.find(warning, 'Extra (b)', 1, true) and string.find(warning, 'unmasked'))
 assert(string.find(warning, 'run commands and edit files'))
 press(state, cx, view(), 'Enable & share')
 assert(#posts == 1 and posts[1].workspace == true and posts[1].agent == 'extra' and posts[1].model == 'b' and posts[1].effort == 'medium')
@@ -1047,6 +1024,7 @@ assert(posts[2].workspace == true and posts[2].model == 'new')
 press(state, cx, view(), 'Configure')
 delayed[4](reply(200, {agents = agents}))
 choose('agent', 'OMP')
+choose('advanced', true)
 assert(not by_key(view(), 'overseer-cfg-workspace').p.on)
 choose('model', 'Custom model ID…')
 type_text(state, cx, 'provider/model')
@@ -1075,10 +1053,6 @@ assert(find_button(view(), 'Save'))
 choose('workspace', true)
 press(state, cx, view(), 'Save & share')
 assert(posts[5].workspace == true and posts[5].agent == 'OMP')
-press(state, cx, view(), 'Configure')
-choose('local', true)
-press(state, cx, view(), 'Save')
-assert(posts[6].backend == 'local' and posts[6].workspace == nil and posts[6].agent == nil)
 `))
 
 test('delivery outcomes and partial usage flags are shown explicitly', () => run(String.raw`
@@ -1088,7 +1062,7 @@ local posts = {}
 local function make(action, delivery)
 	local s = session('coord-o', {
 		generation = 2, pane = '5', provider = 'omp', state = 'active',
-		config = {scope = 'session', mode = 'steer', cadence = 'checkpoints', backend = 'local', model = 'rules'},
+		config = {scope = 'session', mode = 'steer', cadence = 'checkpoints', backend = 'acp', agent = 'omp', model = 'review-model'},
 		usage = {calls = 2, tokens = 1200, tokensUnknown = true, latencyMs = 420},
 		history = {
 			decision('q1', 'drift', 'Queued advice', 'ev', 'queued', {coordinatorId = 'coord-o', generation = 2}),
@@ -1176,10 +1150,11 @@ test('configuration drafts reject stale generations and preserve passive policie
 local cx = new_cx()
 local state = blocks.workers.init(cx)
 local posts = {}
-local config = {scope = 'session', mode = 'observe', cadence = 'checkpoints', backend = 'local', model = 'rules', maxCalls = 10}
+local config = {scope = 'session', mode = 'observe', cadence = 'checkpoints', backend = 'acp', agent = 'omp', model = 'review-model', maxCalls = 10}
 local sess_s = session('coord-s', {generation = 3, pane = '6', provider = 'omp', state = 'active', config = config})
 local sess_n = session('coord-n', {generation = 5, pane = '7', provider = 'omp', state = 'off'})
 respond = function(method, path, body)
+	if string.find(path, '/api/handoff/options', 1, true) == 1 then return reply(200, {agents = {{id = 'omp', ready = true}}, models = {{id = 'review-model'}}, efforts = {}}) end
 	if method == 'GET' and string.find(path, '/api/overseer?', 1, true) == 1 then return reply(200, {sessions = {sess_s, sess_n}}) end
 	if method == 'POST' and path == '/api/overseer' then
 		table.insert(posts, body)
@@ -1227,10 +1202,8 @@ assert(string.find(view_text(view), 'stale'), view_text(view))
 press(state, cx, view, 'Cancel', nil)
 view = blocks.workers.view(state, cx)
 press(state, cx, view, 'Enable Overseer', 'coord-n')
-change(state, cx, 'main.overseer.0.overseer-cfg-local', true)
 press(state, cx, blocks.workers.view(state, cx), 'Save', nil)
-assert(#posts == 2 and posts[2].action == 'configure' and posts[2].coordinatorId == 'coord-n' and posts[2].generation == 6)
-assert(posts[2].config.backend == 'local' and posts[2].config.model == 'rules')
+assert(#posts == 1 and string.find(view_text(blocks.workers.view(state, cx)), 'Choose a reviewer'))
 `))
 
 test('history stops when a full page repeats only known decisions', () => run(String.raw`
@@ -1243,7 +1216,7 @@ for i = 20, 1, -1 do
 end
 local current = session('coord-h', {
 	generation = 5, pane = '2', provider = 'omp', state = 'active',
-	config = {scope = 'session', mode = 'observe', cadence = 'manual', backend = 'local', model = 'rules'},
+	config = {scope = 'session', mode = 'observe', cadence = 'manual', backend = 'acp', agent = 'omp', model = 'review-model'},
 	history = page,
 })
 respond = function(method)
@@ -1256,7 +1229,7 @@ assert(state.overseer.sessions[1].hasMore == false)
 assert(not find_button(blocks.workers.view(state, cx), 'Load older decisions', nil))
 `))
 
-test('local rules omit harness settings and retain advanced worker configuration', () => run(String.raw`
+test('AI reviewer retains advanced worker configuration', () => run(String.raw`
 local cx = new_cx()
 local state = blocks.workers.init(cx)
 local posts = {}
@@ -1266,12 +1239,11 @@ local current = session('coord-r', {
 	config = {
 		scope = 'session', mode = 'advise', cadence = 'checkpoints', backend = 'acp', model = 'sonnet',
 		agent = 'claude', effort = 'high', maxCalls = 7,
-		rules = {'drift', 'retries'},
 	},
 })
 respond = function(method, path, body)
-	if path == '/api/handoff/options' or path == '/api/handoff/options?agent=omp' then
-		return reply(200, {agents = {{id = 'omp', ready = true}}, models = {}})
+	if string.find(path, '/api/handoff/options', 1, true) == 1 then
+		return reply(200, {agents = {{id = 'claude', ready = true}, {id = 'omp', ready = true}}, models = {}})
 	end
 	if method == 'GET' and string.find(path, '/api/overseer?', 1, true) == 1 then return reply(200, {sessions = {current}}) end
 	if method == 'POST' and path == '/api/overseer' then
@@ -1285,31 +1257,20 @@ select_tab(state, cx, 'overseer')
 local view = blocks.workers.view(state, cx)
 press(state, cx, view, 'Configure', 'coord-r')
 change(state, cx, 'main.overseer.0.overseer-cfg-advanced', true)
-view = blocks.workers.view(state, cx)
-assert(by_key(view, 'overseer-rule-drift').p.on == true)
-assert(by_key(view, 'overseer-rule-retries').p.on == true)
-assert(by_key(view, 'overseer-rule-test-tampering').p.on == false)
-change(state, cx, 'main.overseer.0.overseer-rule-test-tampering', true)
-change(state, cx, 'main.overseer.0.overseer-rule-retries', false)
-change(state, cx, 'main.overseer.0.overseer-cfg-local', true)
 change(state, cx, 'main.overseer.0.overseer-cfg-scope', 'worker')
 change(state, cx, 'main.overseer.0.overseer-cfg-cadence', 'completion')
 view = blocks.workers.view(state, cx)
-assert(not by_key(view, 'overseer-field-model') and not by_key(view, 'overseer-cfg-disclose'))
-press(state, cx, view, 'Save', nil)
+press(state, cx, view, 'Save & share', nil)
 assert(#posts == 0 and string.find(view_text(blocks.workers.view(state, cx)), 'Choose an attached worker'))
 assert(by_key(view, 'overseer-cfg-worker').p.options[1].label == 'Review')
 change(state, cx, 'main.overseer.0.overseer-cfg-worker', 'w1')
-press(state, cx, blocks.workers.view(state, cx), 'Save', nil)
+press(state, cx, blocks.workers.view(state, cx), 'Save & share', nil)
 assert(#posts == 1 and posts[1].action == 'configure')
 local config = posts[1].config
-assert(config.backend == 'local' and config.model == 'rules' and config.agent == nil and config.effort == nil)
+assert(config.backend == 'acp' and config.model == 'sonnet' and config.agent == 'claude' and config.effort == 'high')
 assert(config.scope == 'worker' and config.workerId == 'w1' and config.cadence == 'completion' and config.maxCalls == 7)
-assert(config.rules and #config.rules == 2 and table.find(config.rules, 'test-tampering') and table.find(config.rules, 'drift'))
+assert(config.rules == nil and config.workspace == nil)
 press(state, cx, blocks.workers.view(state, cx), 'Configure', 'coord-r')
-change(state, cx, 'main.overseer.0.overseer-cfg-local', false)
-view = blocks.workers.view(state, cx)
-assert(not by_key(view, 'overseer-cfg-disclose'))
 change(state, cx, 'main.overseer.0.overseer-cfg-agent', 'omp')
 assert(by_key(blocks.workers.view(state, cx), 'overseer-field-model').p.text == '')
 focus(state, cx, 'main.overseer.0.overseer-field-model')
@@ -1330,7 +1291,7 @@ for i = 20, 1, -1 do table.insert(head, item(i)) end
 local function snapshot(history)
 	return session('coord-h', {
 		generation = 5, pane = '2', provider = 'omp', state = 'active',
-		config = {scope = 'session', mode = 'advise', cadence = 'manual', backend = 'local', model = 'rules'},
+		config = {scope = 'session', mode = 'advise', cadence = 'manual', backend = 'acp', agent = 'omp', model = 'review-model'},
 		history = history,
 	})
 end
@@ -1373,7 +1334,7 @@ local generation = 5
 local function hist_session(list)
 	return session('coord-h', {
 		generation = generation, pane = '2', provider = 'omp', state = 'active',
-		config = {scope = 'session', mode = 'observe', cadence = 'manual', backend = 'local', model = 'rules'},
+		config = {scope = 'session', mode = 'observe', cadence = 'manual', backend = 'acp', agent = 'omp', model = 'review-model'},
 		history = list,
 	})
 end
@@ -1453,7 +1414,7 @@ assert(state.overseer.loading == false)
 broker_json = saved
 local current = session('coord-r', {
 	generation = 1, pane = '9', provider = 'omp', state = 'active',
-	config = {scope = 'session', mode = 'advise', cadence = 'manual', backend = 'local', model = 'rules'},
+	config = {scope = 'session', mode = 'advise', cadence = 'manual', backend = 'acp', agent = 'omp', model = 'review-model'},
 })
 local fail = true
 respond = function(method, path)

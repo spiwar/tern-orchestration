@@ -4,7 +4,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 
 type Recorded={path:string;headers:Record<string,string>;body:any}
-type BrokerState={enabled:boolean;mode:string;block:(event:any)=>boolean;status:number;events:Recorded[];statusCalls:Recorded[]}
+type BrokerState={enabled:boolean;mode:string;status:number;events:Recorded[];statusCalls:Recorded[]}
 
 export function overseerBrokerFixture(provider:'codex'|'claude'){
  const cleanups:Array<()=>void>=[]
@@ -15,7 +15,6 @@ export function overseerBrokerFixture(provider:'codex'|'claude'){
   const state:BrokerState={
    enabled:true,
    mode:'observe',
-   block:()=>false,
    status:200,
    events:[],
    statusCalls:[],
@@ -44,8 +43,7 @@ export function overseerBrokerFixture(provider:'codex'|'claude'){
     if(url.pathname==='/api/overseer/event'&&req.method==='POST'){
      const body=await req.json()
      state.events.push({path:url.pathname,headers,body})
-     const blocked=body?.kind==='permission'&&state.block(body)
-     return Response.json({block:blocked,...(blocked?{reason:'blocked by test'}:{}),enabled:state.enabled,mode:state.mode})
+     return Response.json({enabled:state.enabled,mode:state.mode})
     }
     return Response.json({error:'not found'},{status:404})
    },

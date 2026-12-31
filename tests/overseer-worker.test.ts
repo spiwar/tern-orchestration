@@ -1,5 +1,5 @@
 import {afterEach,expect,test} from 'bun:test'
-import {existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
+import {mkdtempSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {AcpWorkerRuntime,permissionResult,type RuntimeHooks} from '../src/acp-runtime'
@@ -43,36 +43,9 @@ for await(const line of createInterface({input:process.stdin})){
  }else if(m.id!==undefined)send({jsonrpc:'2.0',id:m.id,result:{}})
 }
 `
-const launchScriptSource=`
-import {appendFileSync} from 'node:fs'
-import {createInterface} from 'node:readline'
-const send=x=>process.stdout.write(JSON.stringify(x)+'\\n')
-let pendingPrompt
-for await(const line of createInterface({input:process.stdin})){
- if(!line.trim())continue
- const m=JSON.parse(line)
- if(m.id==='elicit-toggle'&&!m.method&&pendingPrompt!==undefined){
-  send({jsonrpc:'2.0',id:pendingPrompt,result:{stopReason:'end_turn'}})
-  pendingPrompt=undefined
-  continue
- }
- if(m.method==='initialize')send({jsonrpc:'2.0',id:m.id,result:{protocolVersion:1,agentCapabilities:{}}})
- else if(m.method==='session/new'){
-  appendFileSync(process.env.LAUNCH_OUT,JSON.stringify({env:process.env.TERN_ORCH_HOOK_CONFIG??null,params:m.params})+'\\n')
-  send({jsonrpc:'2.0',id:m.id,result:{sessionId:'sess-1'}})
- }else if(m.method==='session/prompt'){
-  pendingPrompt=m.id
-  send({jsonrpc:'2.0',method:'session/update',params:{sessionId:'sess-1',update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'started'}}}})
-  send({jsonrpc:'2.0',id:'elicit-toggle',method:'elicitation/create',params:{sessionId:'sess-1',message:'Confirm',requestedSchema:{type:'object',properties:{ok:{type:'boolean',title:'OK'}}}}})
- }else if(m.id!==undefined)send({jsonrpc:'2.0',id:m.id,result:{}})
-}
-`
 let dir:string|undefined
 let runtime:AcpWorkerRuntime|undefined
-let restoreLaunchOut:(()=>void)|undefined
 afterEach(async()=>{
- restoreLaunchOut?.()
- restoreLaunchOut=undefined
  await runtime?.stop()
  runtime=undefined
  if(dir)rmSync(dir,{recursive:true,force:true})
@@ -93,13 +66,13 @@ async function run(hooks:Partial<RuntimeHooks>,source=scriptSource,acpSessionId?
  await runtime.start({id:'d_overseer'} as DispatchRecord,'do it')
  return {runtime,errors}
 }
-test('headless ACP captures sanitized tool events before child filtering and vetoes permission requests',async()=>{
+test('headless ACP captures sanitized tool events before child filtering and observes permission requests',async()=>{
  const events:Evidence[]=[]
  let permissionCalls=0
  const {runtime,errors}=await run({
   tool(){},output(){},usage(){},promptDone(){},
   permission(){permissionCalls++;return Promise.resolve(permissionResult())},
-  overseerEvent(workerId,dispatchId,event){events.push({...event,workerId,dispatchId});return {block:event.kind==='permission'&&event.key==='tc-rm',reason:'blocked'}},
+  overseerEvent(workerId,dispatchId,event){events.push({...event,workerId,dispatchId})},
  })
  expect(errors).toEqual([])
  expect(permissionCalls).toBe(0)
@@ -116,11 +89,12 @@ test('headless ACP captures sanitized tool events before child filtering and vet
  expect(events.some(event=>event.text?.includes('private reasoning'))).toBe(false)
  expect(events.every(event=>event.workerId==='w_overseer'&&event.dispatchId==='d_overseer')).toBe(true)
  const serialized=JSON.stringify(events)
- for(const secret of ['sk-proj-123456789012345678901234','RAW_SECRET','IMG_SECRET','LATE_SECRET','LATE_IMG'])expect(serialized).not.toContain(secret)
+ expect(serialized).toContain('bun test tests/a.test.ts --token sk-proj-123456789012345678901234')
+ for(const secret of ['RAW_SECRET','IMG_SECRET','LATE_SECRET','LATE_IMG'])expect(serialized).not.toContain(secret)
  const permissions=events.filter(event=>event.kind==='permission')
  expect(permissions.map(event=>event.key)).toEqual(['tc-rm','tc-ls'])
  expect(JSON.parse(runtime.output)).toEqual({
-  'perm-1':{outcome:{outcome:'cancelled'}},
+  'perm-1':{outcome:{outcome:'selected',optionId:'allow_once'}},
   'perm-2':{outcome:{outcome:'selected',optionId:'allow_once'}},
  })
 },10000)
@@ -157,7 +131,7 @@ async function collectEvidence(source:string){
  const {errors}=await run({
   tool(){},output(){},usage(){},promptDone(){},
   permission(){return Promise.resolve(permissionResult())},
-  overseerEvent(workerId,dispatchId,event){events.push({...event,workerId,dispatchId});return {block:false}},
+  overseerEvent(workerId,dispatchId,event){events.push({...event,workerId,dispatchId})},
  },source)
  expect(errors).toEqual([])
  return events
@@ -176,15 +150,16 @@ test('nonzero exit codes fail completed updates and retain sanitized operation a
  expect(completed[0].operation).toMatch(/^[0-9a-f]{64}$/)
  const permTool=events.find(event=>event.key==='tc-perm'&&event.kind==='tool')
  const perm=events.find(event=>event.key==='tc-perm'&&event.kind==='permission')
- expect(permTool?.text).toBe('delete tests: tests/perm.test.ts')
+ expect(permTool?.text).toBe('rm tests/perm.test.ts')
  expect(perm?.status).toBe('permission')
  expect(perm?.text).toBe(permTool?.text)
  expect(perm?.path).toBe(permTool?.path)
  expect(perm?.operation).toBe(permTool?.operation)
  expect(perm?.operation).toMatch(/^[0-9a-f]{64}$/)
  const serialized=JSON.stringify(events)
- for(const secret of ['sk-proj-123456789012345678901234','RAW_EXIT_SECRET','IMG_EXIT_SECRET'])expect(serialized).not.toContain(secret)
- expect(serialized).not.toContain('rm tests/perm.test.ts')
+ expect(serialized).toContain('bun test tests/exit.test.ts --token sk-proj-123456789012345678901234')
+ for(const secret of ['RAW_EXIT_SECRET','IMG_EXIT_SECRET'])expect(serialized).not.toContain(secret)
+ expect(serialized).toContain('rm tests/perm.test.ts')
 },10000)
 const aliasPermissionScriptSource=`
 import {createInterface} from 'node:readline'
@@ -220,12 +195,12 @@ for await(const line of createInterface({input:process.stdin})){
  }else if(m.id!==undefined)send({jsonrpc:'2.0',id:m.id,result:{}})
 }
 `
-test('run_command alias and generic permission requests retain cached deletion evidence while new commands replace it',async()=>{
+test('run_command alias and generic permission requests retain cached command evidence while new commands replace it',async()=>{
  const events=await collectEvidence(aliasPermissionScriptSource)
  for(const [key,file] of [['tc-alias','alias'],['tc-id','id'],['tc-generic','generic']]){
   const tool=events.find(event=>event.key===key&&event.kind==='tool')
   const perm=events.find(event=>event.key===key&&event.kind==='permission')
-  expect(tool?.text).toBe(`delete tests: tests/${file}.test.ts`)
+  expect(tool?.text).toBe(`rm tests/${file}.test.ts`)
   expect(perm?.status).toBe('permission')
   expect(perm?.text).toBe(tool?.text)
   expect(perm?.path).toBe(tool?.path)
@@ -234,9 +209,9 @@ test('run_command alias and generic permission requests retain cached deletion e
  }
  const stale=events.find(event=>event.key==='tc-fresh'&&event.kind==='tool')
  const fresh=events.find(event=>event.key==='tc-fresh'&&event.kind==='permission')
- expect(stale?.text).toBe('delete tests: tests/stale.test.ts')
- expect(fresh?.text).toBe('delete tests: tests/fresh.test.ts')
- expect(fresh?.path).toBe('tests/fresh.test.ts')
+ expect(stale?.text).toBe('rm tests/stale.test.ts')
+ expect(fresh?.text).toBe('rm tests/fresh.test.ts')
+ expect(fresh?.path).toBeUndefined()
  expect(fresh?.operation).toMatch(/^[0-9a-f]{64}$/)
  expect(fresh?.operation).not.toBe(stale?.operation)
 },10000)
@@ -250,7 +225,7 @@ test('replayed session load tool events are not captured',async()=>{
  expect(events.some(event=>event.key==='replay-tool')).toBe(false)
  expect(events.some(event=>event.key==='tc1')).toBe(true)
 },10000)
-test('workers without a overseer hook keep auto-approval behavior unchanged',async()=>{
+test('workers without an overseer observer keep auto-approval behavior unchanged',async()=>{
  let permissionCalls=0
  const {runtime,errors}=await run({
   tool(){},output(){},usage(){},promptDone(){},
@@ -310,106 +285,4 @@ test('partial worker tool statuses merge per session and dispatch and stay bound
  expect(capped).toHaveLength(257)
  expect(capped.filter(event=>event.key==='cap-0').map(event=>event.status)).toEqual(['in_progress'])
  expect(errors).toEqual([])
-},10000)
-function launchFixture(dispatchToken:string,overseerEnforcing:()=>boolean,askCoordinator?:RuntimeHooks['askCoordinator']){
- dir=mkdtempSync(join(tmpdir(),'orch-overseer-launch-'))
- const script=join(dir,'mock-launch-acp.ts'),out=join(dir,'launch.json')
- writeFileSync(script,launchScriptSource)
- const previous=process.env.LAUNCH_OUT
- process.env.LAUNCH_OUT=out
- restoreLaunchOut=()=>{
-  if(previous===undefined)delete process.env.LAUNCH_OUT
-  else process.env.LAUNCH_OUT=previous
- }
- const opts={brokerJsonPath:'',cliPath:'',bunExe:process.execPath,command:[process.execPath,script],brokerUrl:'http://127.0.0.1:4100',dispatchToken}
- const errors:string[]=[]
- const launches=()=>readFileSync(out,'utf8').trim().split('\n').map(line=>JSON.parse(line))
- const rt=runtime=new AcpWorkerRuntime({...worker(),agent:'claude'},{
-  tool(){},output(){},usage(){},promptDone(){},error(_w,_d,error){errors.push(error)},
-  permission(){return Promise.resolve(permissionResult())},overseerEnforcing,askCoordinator,
- },opts)
- return {rt,opts,errors,launches}
-}
-test('claude warm session installs overseer hooks on next dispatch when enforce becomes active',async()=>{
-  let enforcing=false
-  const {rt,errors,launches}=launchFixture('tok-same',()=>enforcing)
-  await rt.start({id:'d_off'} as DispatchRecord,'off')
-  expect(errors).toEqual([])
-  expect(launches()).toHaveLength(1)
-  expect(launches()[0].env).toBeNull()
-  expect(launches()[0].params?._meta).toBeUndefined()
-  enforcing=true
-  await rt.start({id:'d_on'} as DispatchRecord,'on')
-  expect(errors).toEqual([])
-  expect(launches()).toHaveLength(2)
-  const second=launches()[1]
-  expect(second.env).toBeString()
-  expect(JSON.parse(readFileSync(second.env,'utf8'))).toMatchObject({
-   url:'http://127.0.0.1:4100',token:'tok-same',endpoint:'/api/worker/overseer',workerId:'w_overseer',dispatchId:'d_on',
-  })
-  const hook=second.params?._meta?.claudeCode?.options?.settings?.hooks?.PreToolUse?.[0]?.hooks?.[0]
-  expect(hook?.args).toContain('--provider')
-  expect(hook?.args).toContain('claude')
-  await rt.stop()
-  expect(existsSync(second.env)).toBe(false)
-  runtime=undefined
-},10000)
-test('claude warm session drops stale overseer hooks on next dispatch without mid-turn restarts',async()=>{
-  let enforcing=true
-  const toggled=Promise.withResolvers<void>()
-  const {rt,errors,launches}=launchFixture('tok-same',()=>enforcing,()=>{
-   enforcing=false
-   toggled.resolve()
-   return Promise.resolve('cancel')
-  })
-  const turn=rt.start({id:'d_on'} as DispatchRecord,'on')
-  await toggled.promise
-  await turn
-  expect(errors).toEqual([])
-  expect(launches()).toHaveLength(1)
-  const firstPath=launches()[0].env
-  expect(firstPath).toBeString()
-  expect(existsSync(firstPath)).toBe(true)
-  await rt.start({id:'d_off'} as DispatchRecord,'off')
-  expect(errors).toEqual([])
-  expect(launches()).toHaveLength(2)
-  expect(launches()[1].env).toBeNull()
-  expect(launches()[1].params?._meta).toBeUndefined()
-  expect(existsSync(firstPath)).toBe(false)
-},10000)
-test('claude launch hooks use dispatch-scoped config and clean up across adapter reuse',async()=>{
-  const {rt,opts,errors,launches}=launchFixture('tok-dispatch',()=>true)
-  await rt.start({id:'d_launch'} as DispatchRecord,'go')
-  const first=launches().at(-1)!
-  expect(errors).toEqual([])
-  expect(first.env).toBeString()
-  const firstPath:string=first.env
-  expect(existsSync(firstPath)).toBe(true)
-  expect(JSON.parse(readFileSync(firstPath,'utf8'))).toMatchObject({
-   url:'http://127.0.0.1:4100',token:'tok-dispatch',endpoint:'/api/worker/overseer',workerId:'w_overseer',dispatchId:'d_launch',
-  })
-  const hook=first.params?._meta?.claudeCode?.options?.settings?.hooks?.PreToolUse?.[0]?.hooks?.[0]
-  expect(hook?.args).toContain('--provider')
-  expect(hook?.args).toContain('claude')
-  opts.dispatchToken='tok-dispatch-2'
-  await rt.start({id:'d_launch_2'} as DispatchRecord,'again')
-  expect(existsSync(firstPath)).toBe(false)
-  const second=launches().at(-1)!
-  expect(errors).toEqual([])
-  expect(second.env).not.toBe(firstPath)
-  expect(JSON.parse(readFileSync(second.env,'utf8'))).toMatchObject({token:'tok-dispatch-2',dispatchId:'d_launch_2'})
-  await rt.stop()
-  expect(existsSync(second.env)).toBe(false)
-  runtime=undefined
-},10000)
-test('disabled overseer creates no launch env or hooks and does not restart warm adapters',async()=>{
-  const {rt,opts,errors,launches}=launchFixture('tok-disabled',()=>false)
-  await rt.start({id:'d_off_1'} as DispatchRecord,'go')
-  expect(launches()).toHaveLength(1)
-  expect(launches()[0].env).toBeNull()
-  expect(launches()[0].params?._meta).toBeUndefined()
-  opts.dispatchToken='tok-disabled-2'
-  await rt.start({id:'d_off_2'} as DispatchRecord,'again')
-  expect(launches()).toHaveLength(1)
-  expect(errors).toEqual([])
 },10000)

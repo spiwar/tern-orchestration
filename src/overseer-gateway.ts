@@ -1,6 +1,6 @@
 import {readFileSync} from 'node:fs'
 import type {AcpMessage,AcpMiddleware} from './acp-gateway'
-import {redact,sanitizeEvidence,toolEvidence} from './overseer-evidence'
+import {sanitizeEvidence,toolEvidence} from './overseer-evidence'
 import type {Evidence,Mode} from './overseer-types'
 
 export interface OverseerGatewayOptions{
@@ -9,22 +9,18 @@ export interface OverseerGatewayOptions{
 }
 
 type Broker={url:string;token:string}
-type OverseerResponse={block?:boolean;reason?:string;enabled?:boolean}
+type OverseerResponse={enabled?:boolean}
 type CachedTool={evidence:Evidence;status?:string}
 
-const modes=new Set<Mode>(['observe','advise','steer','enforce'])
+const modes=new Set<Mode>(['observe','advise','steer'])
 const statusTimeoutMs=500
 const eventTimeoutMs=1500
 const statusTtlMs=2000
 const disabledStatusTtlMs=10_000
 const failureBackoffMs=5000
 const maxCompletionChars=8000
-const maxPendingCompletion=64_000
 const maxToolCalls=256
 const maxCompactionKeys=256
-const mask='[redacted]'
-const pemBegin=/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/
-const pemEnd=/-----END [A-Z0-9 ]*PRIVATE KEY-----/
 const overseerLine=/^\s*(?:[-*]|\d+\.)?\s*\[overseer\]/i
 
 const isObject=(value:unknown):value is AcpMessage=>typeof value==='object'&&value!==null&&!Array.isArray(value)
@@ -47,59 +43,11 @@ function splitPrompt(text:string){
  return {overseerOnly:!userText,userText}
 }
 
-type CompletionState={pending:string;inPem:boolean;output:string;dropped:boolean}
+type CompletionState={output:string}
+type Turn={id:unknown;settled:boolean;allowed:boolean}
 function appendCompletion(state:CompletionState,text:string){
  if(!text)return
  state.output=(state.output+text).slice(-maxCompletionChars)
-}
-function redactCompletionLine(state:CompletionState,line:string){
- let rest=line
- while(rest){
-  if(state.inPem){
-   const end=pemEnd.exec(rest)
-   if(!end)return
-   state.inPem=false
-   rest=rest.slice(end.index+end[0].length)
-   continue
-  }
-  const begin=pemBegin.exec(rest)
-  if(!begin){
-   appendCompletion(state,redact(rest))
-   return
-  }
-  appendCompletion(state,redact(rest.slice(0,begin.index)))
-  appendCompletion(state,mask)
-  state.inPem=true
-  rest=rest.slice(begin.index+begin[0].length)
- }
-}
-function processCompletionLines(state:CompletionState){
- if(state.dropped)return
- let index:number
- while((index=state.pending.indexOf('\n'))>=0){
-  const line=state.pending.slice(0,index+1)
-  state.pending=state.pending.slice(index+1)
-  redactCompletionLine(state,line)
- }
- if(state.pending.length>maxPendingCompletion){
-  state.dropped=true
-  state.pending=''
-  state.output=''
- }
-}
-function pushCompletion(state:CompletionState,chunk:string){
- if(state.dropped)return
- state.pending+=chunk
- processCompletionLines(state)
-}
-function finishCompletion(state:CompletionState){
- if(state.dropped)return {text:undefined,dropped:true}
- if(state.pending){
-  const rest=state.pending
-  state.pending=''
-  redactCompletionLine(state,rest)
- }
- return {text:state.output.slice(-maxCompletionChars),dropped:false}
 }
 
 function textBlocks(content:unknown):string[]{
@@ -208,6 +156,7 @@ export function overseerGatewayMiddleware(provider:string,env:NodeJS.ProcessEnv=
  const completionStreams=new Map<string,CompletionState>()
  const toolCalls=new Map<string,CachedTool>()
  const compactionSeen=new Set<string>()
+ const turns=new Map<string,Turn[]>()
 
  const fail=(message:string)=>{
   const now=Date.now()
@@ -345,19 +294,16 @@ export function overseerGatewayMiddleware(provider:string,env:NodeJS.ProcessEnv=
    return
   }
  }
- function send(evidence:Evidence|undefined,sessionId:string|undefined,wait:true,forceStatus:boolean):Promise<OverseerResponse|undefined>
- function send(evidence:Evidence|undefined,sessionId:string|undefined,wait:false,forceStatus?:boolean):void
- function send(evidence:Evidence|undefined,sessionId:string|undefined,wait:boolean,forceStatus=false){
-  if(!evidence)return wait?Promise.resolve(undefined):undefined
+ function send(evidence:Evidence|undefined,sessionId:string|undefined,forceStatus=false){
+  if(!evidence)return
   let safe:Evidence|undefined
-  try{safe=sanitizeEvidence(evidence)}catch{return wait?Promise.resolve(undefined):undefined}
-  if(!safe)return wait?Promise.resolve(undefined):undefined
+  try{safe=sanitizeEvidence(evidence)}catch{return}
+  if(!safe)return
   const task=queue.then(()=>deliver(safe,sessionId,forceStatus)).catch(error=>{
    fail(`overseer event failed: ${error instanceof Error?error.name:'error'}`)
    return
   })
   queue=task.then(()=>{},()=>{})
-  if(wait)return task
  }
  const refreshStatusQueued=():Promise<void>=>{
   const task=queue.then(()=>refreshStatus(true)).then(()=>{},error=>{
@@ -367,6 +313,33 @@ export function overseerGatewayMiddleware(provider:string,env:NodeJS.ProcessEnv=
   return task
  }
  const shouldConsider=()=>!known||enabled
+ const pushTurn=(key:string,id:unknown,gate:Promise<boolean>)=>{
+  const turn:Turn={id,settled:false,allowed:false}
+  gate.then(allowed=>{turn.allowed=allowed;turn.settled=true},()=>{turn.settled=true})
+  const list=turns.get(key)
+  if(list)list.push(turn)
+  else turns.set(key,[turn])
+ }
+ const oldestTurn=(key:string)=>turns.get(key)?.[0]
+ const popTurn=(key:string,id:unknown)=>{
+  const list=turns.get(key)
+  if(!list?.length)return undefined
+  const index=list.findIndex(turn=>turn.id===id)
+  if(index<0)return undefined
+  const [turn]=list.splice(index,1)
+  if(!list.length)turns.delete(key)
+  return turn
+ }
+ const turnAllows=(turn:Turn|undefined)=>{
+  if(!turn)return shouldConsider()
+  if(!turn.settled)return true
+  return turn.allowed
+ }
+ const activityAllowed=(key:string)=>turnAllows(oldestTurn(key))
+ const permissionAllowed=(key:string)=>{
+  const turn=oldestTurn(key)
+  return !turn||!turn.settled||turn.allowed
+ }
  const sessionIdOf=(message:AcpMessage)=>{
   const params=message.params
   return isObject(params)&&typeof params.sessionId==='string'&&params.sessionId?params.sessionId:undefined
@@ -392,6 +365,8 @@ export function overseerGatewayMiddleware(provider:string,env:NodeJS.ProcessEnv=
   if(next.dispatchId)merged.dispatchId=next.dispatchId
   const operation=(next as Evidence&{operation?:string}).operation
   if(operation&&(!generic||!(base as Evidence&{operation?:string}).operation))(merged as Evidence&{operation?:string}).operation=operation
+  if(next.output!==undefined)merged.output=next.output
+  if(next.exitCode!==undefined)merged.exitCode=next.exitCode
   return merged
  }
  const rememberTool=(sessionId:string|undefined,update:AcpMessage)=>{
@@ -413,10 +388,10 @@ export function overseerGatewayMiddleware(provider:string,env:NodeJS.ProcessEnv=
   if(toolCalls.size>maxToolCalls)toolCalls.delete(toolCalls.keys().next().value!)
   return {key,previous,current}
  }
- const sendEvidence=(kind:Evidence['kind'],sessionId:string|undefined,fields:Partial<Evidence>,wait=false,forceStatus=false)=>{
+ const sendEvidence=(kind:Evidence['kind'],sessionId:string|undefined,fields:Partial<Evidence>,forceStatus=false)=>{
   const evidence=sanitizeEvidence({kind,...fields,at:Date.now()})
-  if(!evidence)return wait?Promise.resolve(undefined):undefined
-  return wait?send(evidence,sessionId,true,forceStatus):send(evidence,sessionId,false,forceStatus)
+  if(!evidence)return
+  send(evidence,sessionId,forceStatus)
  }
 
  const resolvePermission=(id:string|number,response?:AcpMessage)=>{
@@ -460,12 +435,27 @@ export function overseerGatewayMiddleware(provider:string,env:NodeJS.ProcessEnv=
    if(sessionId)activePrompts.add(sessionId)
    if(prompt.overseerOnly){
     quietWakes.add(key)
-    if(!enabled)return refreshStatusQueued()
+    if(!enabled){
+     const task=refreshStatusQueued()
+     pushTurn(key,message.id,task.then(()=>enabled))
+     return task
+    }
+    pushTurn(key,message.id,Promise.resolve(true))
     return
    }
    quietWakes.delete(key)
-   if(prompt.userText.trim())sendEvidence('intent',sessionId,{text:prompt.userText},false,true)
-   else if(hasImageBlocks(params.prompt))return refreshStatusQueued()
+   if(prompt.userText.trim()){
+    const task=refreshStatusQueued()
+    pushTurn(key,message.id,task.then(()=>enabled))
+    sendEvidence('intent',sessionId,{text:prompt.userText})
+    return
+   }
+   if(hasImageBlocks(params.prompt)){
+    const task=refreshStatusQueued()
+    pushTurn(key,message.id,task.then(()=>enabled))
+    return task
+   }
+   pushTurn(key,message.id,Promise.resolve(enabled))
   },
   onAgentResponse(message,context){
    const request=context.request
@@ -483,17 +473,17 @@ export function overseerGatewayMiddleware(provider:string,env:NodeJS.ProcessEnv=
    completionStreams.delete(key)
    if(ignoredPrompts.delete(key))return
    cancelPermissions(sessionId)
+   const turn=popTurn(key,request.id)
    const quietWake=quietWakes.delete(key)
    if(message.error){
-    sendEvidence('completion',sessionId,{status:'error'})
+    if(turnAllows(turn))sendEvidence('completion',sessionId,{status:'error'})
     return
    }
    const result=isObject(message.result)?message.result:{}
    const status=typeof result.stopReason==='string'&&result.stopReason?result.stopReason:'completed'
-   const finished=stream?finishCompletion(stream):{text:'',dropped:false}
-   const text=finished.dropped?'':finished.text??''
+   const text=stream?stream.output:''
    if(quietWake&&isOverseerText(text))return
-   sendEvidence('completion',sessionId,{status,...(text&&!isOverseerText(text)?{text}:{})})
+   if(turnAllows(turn))sendEvidence('completion',sessionId,{status,...(text&&!isOverseerText(text)?{text}:{})})
   },
   onAgentNotification(message){
    if(message.method!=='session/update')return
@@ -506,49 +496,54 @@ export function overseerGatewayMiddleware(provider:string,env:NodeJS.ProcessEnv=
    if(!isObject(update))return
    const typ=update.sessionUpdate
    if(typ==='tool_call'||typ==='tool_call_update'){
-    if(!shouldConsider())return
+    if(!activityAllowed(key))return
     const remembered=rememberTool(sessionId,update)
     if(!remembered)return
-    if(typ!=='tool_call'&&!(typeof update.status==='string'&&update.status!==remembered.previous?.status))return
-    const safe=remembered.current.evidence
-    if([safe.text,safe.path,safe.tool].some(isOverseerText))return
-    const sanitized=sanitizeEvidence(safe)
+    const previous=remembered.previous?.evidence
+    const current=remembered.current.evidence
+    const statusChanged=typeof update.status==='string'&&update.status!==remembered.previous?.status
+    const outputChanged=current.output!==undefined&&current.output!==previous?.output
+    const exitCodeChanged=current.exitCode!==undefined&&current.exitCode!==previous?.exitCode
+    if(typ!=='tool_call'&&!statusChanged&&!outputChanged&&!exitCodeChanged)return
+    if([current.text,current.path,current.tool].some(isOverseerText))return
+    const sanitized=sanitizeEvidence(current)
     if(sanitized){
      quietWakes.delete(key)
-     send(sanitized,sessionId,false)
+     send(sanitized,sessionId)
     }
     return
    }
    if(typ==='agent_message_chunk'){
-    if(!shouldConsider())return
+    if(!activityAllowed(key))return
     const text=textBlocks(update.content).join('')
     if(!text||!quietWakes.has(key)&&isOverseerText(text))return
     let state=completionStreams.get(key)
     if(!state){
-     state={pending:'',inPem:false,output:'',dropped:false}
+     state={output:''}
      completionStreams.set(key,state)
     }
-    pushCompletion(state,text)
+    appendCompletion(state,text)
     return
    }
    if(typ==='compaction_update'||typ==='compaction_summary_chunk'){
-    if(!shouldConsider())return
+    if(!activityAllowed(key))return
     const rawId=update.compactionId??update.compaction_id??update.id
-    const key=typeof rawId==='string'&&rawId?rawId:undefined
+    const compactionKey=typeof rawId==='string'&&rawId?rawId:undefined
     const status=typeof update.status==='string'&&update.status?update.status:typ==='compaction_summary_chunk'?'chunk':undefined
-    const seenKey=`${key??''}\u0000${status??''}`
+    const seenKey=`${compactionKey??''}\u0000${status??''}`
     if(compactionSeen.has(seenKey))return
     compactionSeen.add(seenKey)
     if(compactionSeen.size>maxCompactionKeys)compactionSeen.delete(compactionSeen.values().next().value!)
-    sendEvidence('compaction',sessionId,{...(key?{key}:{}),...(status?{status}:{})})
+    sendEvidence('compaction',sessionId,{...(compactionKey?{key:compactionKey}:{}),...(status?{status}:{})})
    }
   },
-  async onAgentRequest(message,context){
+  onAgentRequest(message){
    if(message.method!=='session/request_permission')return
    const params=isObject(message.params)?message.params:{}
    const sessionId=typeof params.sessionId==='string'&&params.sessionId?params.sessionId:undefined
    if(sessionId&&replaySessions.has(sessionId))return
    if(ignoredPrompts.has(sessionId??''))return
+   if(!permissionAllowed(sessionId??''))return
    const toolCall=isObject(params.toolCall)?params.toolCall:undefined
    const toolCallId=typeof toolCall?.toolCallId==='string'?toolCall.toolCallId:
     typeof params.toolCallId==='string'?params.toolCallId:undefined
@@ -577,17 +572,7 @@ export function overseerGatewayMiddleware(provider:string,env:NodeJS.ProcessEnv=
    if(!safe?.key)return
    quietWakes.delete(sessionId??'')
    permissions.set(message.id,{sessionId,key:safe.key,options:Array.isArray(params.options)?params.options:[]})
-   try{
-    const result=await send(safe,sessionId,true,!enabled)
-    if(!result)permissions.delete(message.id)
-    if(result?.block===true){
-     context.sendToAgent({jsonrpc:'2.0',id:message.id,result:{outcome:{outcome:'cancelled'}}})
-     return null
-    }
-   }catch{
-    fail('overseer permission check failed')
-   }
-   return
+   send(safe,sessionId,!enabled)
   },
   onCancel(message,context){
    if(context.cancelDirection==='toClient'){
@@ -604,12 +589,14 @@ export function overseerGatewayMiddleware(provider:string,env:NodeJS.ProcessEnv=
     activePrompts.delete(sessionId)
     ignoredPrompts.delete(sessionId)
     cancelPermissions(sessionId)
-    sendEvidence('interrupted',sessionId,{status:'cancelled'})
+    const allowed=activityAllowed(sessionId)
+    turns.delete(sessionId)
+    if(allowed)sendEvidence('interrupted',sessionId,{status:'cancelled'})
    }
   },
   onClose(){
    for(const id of permissions.keys())resolvePermission(id)
-   replaySessions.clear();activePrompts.clear();ignoredPrompts.clear();quietWakes.clear();completionStreams.clear();toolCalls.clear();compactionSeen.clear()
+   replaySessions.clear();activePrompts.clear();ignoredPrompts.clear();quietWakes.clear();completionStreams.clear();toolCalls.clear();compactionSeen.clear();turns.clear()
   },
  }
 }

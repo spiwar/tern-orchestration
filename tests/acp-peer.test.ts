@@ -14,10 +14,9 @@ function setup(agent='omp',scenario='warm'){
   tool:(_,event)=>{events.push('tool');tools.push(event)},
   output:(_,id,kind,text)=>events.push(`${id}:${kind}:${text}`),usage:()=>events.push('usage'),
   sessionReady:(_,patch)=>events.push(patch.currentMode?`mode:${patch.currentMode}`:'session'),catalog:()=>events.push('catalog'),error:(_,d,error)=>events.push(`${d.id}:error:${error}`),
-  overseerEnforcing:()=>{events.push('enforcing');return false},
   promptDone:(_,d,text)=>events.push(`${d.id}:done:${text}`),
   permission:async()=>{events.push('permission');return {}},askCoordinator:async()=>{events.push('ask');return 'accept'},
-  overseerEvent:()=>{events.push('overseer');return {block:false}},
+  overseerEvent:()=>{events.push('overseer')},
  },{command:[process.execPath,join(import.meta.dir,'helpers','peer-acp.ts'),scenario],brokerJsonPath:'',cliPath:'',bunExe:process.execPath,
   catalog:{capabilities:{loadSession:true}} as AgentCatalogEntry})
  const start=(id:string)=>rt.start({id} as DispatchRecord,id)
@@ -40,7 +39,7 @@ test('peer answer uses only the final segment and leaves assignment hooks and ou
  controller.abort()
  await rt.client!.request('test/finish')
  await followup
- expect(events).toEqual(['enforcing','hold:message:pending','usage','hold:done:pending'])
+ expect(events).toEqual(['hold:message:pending','usage','hold:done:pending'])
  expect(await rt.client!.request('test/log')).toMatchObject({cancels:0,prompts:['first','mixed','no answer','hold']})
 })
 
@@ -70,7 +69,7 @@ test.each(['hold','reject cancel'])('abort drains cancelled peer output before r
  expect(result).toEqual({status:'rejected',reason:controller.signal.reason})
  await start('next')
  expect(rt.client).toBe(client)
- expect(events).toEqual(['enforcing','next:message:next','usage','next:done:next'])
+ expect(events).toEqual(['next:message:next','usage','next:done:next'])
  expect(await client.request('test/log')).toMatchObject({cancels:1,prompts:['first',prompt,'next']})
 })
 

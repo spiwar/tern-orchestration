@@ -22,6 +22,7 @@ const workspaceModes = mode.startsWith('workspace-copilot')
  : ['full-access', 'ask', 'plan', 'read-only', 'default', 'auto', 'agent', 'smart', 'smart-approve', 'guarded', 'accept-edits']
 const clientPending = new Map<string, (message: any) => void>()
 let requestSeq = 0
+let readTurns = 0
 
 const baseConfig = () => [
  ...(mode.startsWith('workspace') ? [{
@@ -73,6 +74,35 @@ async function prompt(id: unknown, params: any) {
    process.stdout.write(frame({id, result: {stopReason: 'end_turn'}}) + frame({method: 'session/update', params: {sessionId, update}}))
    return
   }
+  reply(id, {stopReason: 'end_turn'})
+  return
+ }
+ if (mode === 'read' || mode === 'read-duplicate' || mode === 'read-invalid' || mode === 'read-default-duplicate' || mode === 'read-pagination') {
+  readTurns++
+  if (mode === 'read-invalid') {
+   notify({sessionUpdate: 'agent_message_chunk', content: {type: 'text', text: '{"read":{"target":"w_1","view":"files"}}'}})
+   reply(id, {stopReason: 'end_turn', usage: {totalTokens: 3, cost: 0.25}})
+   return
+  }
+  if (mode === 'read-default-duplicate') {
+   const text = readTurns === 1 ? '{"read":{"target":"w_1"}}' : '{"read":{"target":"w_1","view":"transcript","offset":0}}'
+   notify({sessionUpdate: 'agent_message_chunk', content: {type: 'text', text}})
+   reply(id, {stopReason: 'end_turn', usage: {totalTokens: 5, cost: 0.25}})
+   return
+  }
+  if (mode === 'read-pagination' && readTurns <= 2) {
+   const offset = readTurns === 1 ? 0 : 10
+   notify({sessionUpdate: 'agent_message_chunk', content: {type: 'text', text: `{"read":{"target":"w_1","view":"transcript","offset":${offset}}}`}})
+   reply(id, {stopReason: 'end_turn', usage: {totalTokens: 5, cost: 0.25}})
+   return
+  }
+  if (mode === 'read-duplicate' || readTurns === 1) {
+   notify({sessionUpdate: 'agent_message_chunk', content: {type: 'text', text: '{"read":{"target":"w_1","view":"transcript","offset":0}}'}})
+   reply(id, {stopReason: 'end_turn', usage: {totalTokens: 5, cost: 0.25}})
+   return
+  }
+  notify({sessionUpdate: 'usage_update', tokens: 7, cost: {amount: 0.5, currency: 'USD'}})
+  notify({sessionUpdate: 'agent_message_chunk', content: {type: 'text', text: '{"findings":[]}'}})
   reply(id, {stopReason: 'end_turn'})
   return
  }

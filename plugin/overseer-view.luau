@@ -80,10 +80,6 @@ local function transcript(state)
 	local session = state.session
 	local main = {}
 	if session and session.error then table.insert(main, ui.text({ui.span(session.error, "warning")})) end
-	if session and session.coverage and session.coverage ~= "" then
-		local tone = string.find(session.coverage, "degraded", 1, true) and "warning" or "muted"
-		table.insert(main, ui.text({ui.span("Coverage · " .. session.coverage, tone)}))
-	end
 	if session and state.hasMore then
 		table.insert(main, row("history", {ui.button("Earlier findings", {
 			key = "overseer-older", size = "sm", disabled = state.fetching == "older" or state.sending, actions = {click = "overseer-older"},

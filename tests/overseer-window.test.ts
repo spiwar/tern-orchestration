@@ -146,7 +146,7 @@ stream_ready = true
 local function make_snapshot(overrides)
 	local snap = {
 		coordinatorId = "me", generation = 7, pane = "1", provider = "codex",
-		workers = {}, state = "off", coverage = "native",
+		workers = {}, state = "off",
 		usage = {calls = 0, tokens = 0, latencyMs = 0}, history = {},
 	}
 	for k, v in pairs(overrides or {}) do snap[k] = v end
@@ -216,66 +216,71 @@ async function run(script:string){
  }finally{state.destroy()}
 }
 
-test('Autopilot requires opt-in and defaults to local fleet checkpoints without prompts',()=>run(`
+test('Enable routes through the ACP reviewer picker and saves an AI-only Autopilot config',()=>run(`
+replies["/api/handoff/options?window_key=win"] = {agents = {{id = "omp", name = "omp", ready = true}}}
 choices("Enable Overseer…", "!cancel")
 commands.overseer(cx)
 assert(#posts() == 0)
 reset()
-choices("Enable Overseer…", "Enable Autopilot")
+replies["/api/handoff/options?window_key=win"] = {agents = {{id = "omp", name = "omp", ready = true}}}
+replies["/api/handoff/options?agent=omp&window_key=win"] = {models = {{id = "gpt-x", name = "GPT X", efforts = {"low", "high"}}}}
+choices("Enable Overseer…", "omp", "gpt-x", "high", "save")
 commands.overseer(cx)
-assert(#requests == 2 and requests[1].path == "/api/overseer?offset=0" and requests[1].options.method == "GET")
+assert(requests[1].path == "/api/overseer?offset=0" and requests[1].options.method == "GET")
 assert(requests[1].options.headers.authorization == "Bearer host")
 assert(requests[1].options.headers.authorization ~= "Bearer coord")
-assert(requests[2].path == "/api/overseer" and requests[2].options.headers.authorization == "Bearer host")
-local body = requests[2].options.body
+local body = posts()[1].options.body
 assert(body.action == "configure" and body.coordinatorId == "me" and body.generation == 7)
+assert(posts()[1].options.headers.authorization == "Bearer host")
 local config = body.config
 assert(config.scope == "fleet" and config.workerId == nil and config.mode == "steer")
-assert(config.cadence == "checkpoints" and config.backend == "local" and config.model == "rules")
-assert(config.maxCalls == nil and config.rules == nil and #prompt_calls == 0)
+assert(config.cadence == "checkpoints" and config.backend == "acp")
+assert(config.agent == "omp" and config.model == "gpt-x" and config.effort == "high")
+assert(config.maxCalls == nil and config.rules == nil and config.workspace == nil and #prompt_calls == 0)
 assert(last_toast().kind == "success" and last_toast().title == "Overseer configured")
 `))
 
 test('worker scope refuses zero workers and sets workerId when a worker exists',()=>run(`
-choices("Enable Overseer…", "Scope…", "One worker")
+current_snapshot = make_snapshot({state = "active", config = {scope = "fleet", mode = "advise", cadence = "checkpoints", backend = "acp", agent = "omp", model = "review-model"}})
+choices("Configure Overseer…", "Scope…", "One worker")
 commands.overseer(cx)
 assert(#posts() == 0 and last_toast().detail == "No workers in this session")
 reset()
-current_snapshot = make_snapshot({workers = {{id = "w1", name = "Builder"}}})
-choices("Enable Overseer…", "Scope…", "One worker", "Builder", "Snitch", "Enable Snitch")
+current_snapshot = make_snapshot({state = "active", workers = {{id = "w1", name = "Builder"}}, config = {scope = "fleet", mode = "observe", cadence = "checkpoints", backend = "acp", agent = "omp", model = "review-model"}})
+choices("Configure Overseer…", "Scope…", "One worker", "Builder", "Snitch", "Save changes")
 commands.overseer(cx)
 local body = posts()[1].options.body
 assert(body.config.scope == "worker" and body.config.workerId == "w1")
 assert(body.config.mode == "advise" and body.config.cadence == "checkpoints")
+assert(body.config.backend == "acp" and body.config.agent == "omp" and body.config.model == "review-model")
 `))
 
-test('editing an existing config preserves rules while changing scope',()=>run(`
+test('editing an existing config preserves the reviewer while changing scope and budget',()=>run(`
 current_snapshot = make_snapshot({
 	state = "active",
-	config = {scope = "worker", workerId = "w1", mode = "observe", cadence = "manual", backend = "local", model = "rules", rules = {"drift"}, maxCalls = 5},
+	config = {scope = "worker", workerId = "w1", mode = "observe", cadence = "manual", backend = "acp", agent = "omp", model = "review-model", effort = "high", maxCalls = 5},
 })
-choices("Configure Overseer…", "Scope…", "Fleet", "Snitch", "Advanced…", "cadence", "Checkpoints", "calls", "calls", "Done", "Save changes")
+choices("Configure Overseer…", "Scope…", "Fleet", "Snitch", "Advanced…", "cadence", "Checkpoints", "calls", "calls", "Done", "save")
 prompts("2.5", "6")
 commands.overseer(cx)
 local config = posts()[1].options.body.config
 assert(config.scope == "fleet" and config.workerId == nil)
 assert(config.mode == "advise" and config.cadence == "checkpoints")
 assert(config.maxCalls == 6 and prompt_calls[2].value == "5")
-assert(config.rules[1] == "drift")
+assert(config.backend == "acp" and config.agent == "omp" and config.model == "review-model" and config.effort == "high")
+assert(config.rules == nil)
 `))
 
-test('advanced settings opt into guards and change rule coverage without saving on cancel',()=>run(`
-choices("configure", "advanced", "Enable guards", "cadence", "On completion", "rules", "drift", "Done", "Done", "Enable Autopilot with guards")
+test('advanced settings offer cadence and call limit only and cancel saves nothing',()=>run(`
+current_snapshot = make_snapshot({state = "active", config = {scope = "fleet", mode = "steer", cadence = "checkpoints", backend = "acp", agent = "omp", model = "review-model"}})
+choices("Configure Overseer…", "Advanced…")
 commands.overseer(cx)
-local cfg = posts()[1].options.body.config
-assert(cfg.mode == "enforce" and cfg.cadence == "completion")
-assert(#cfg.rules == 5 and not table.find(cfg.rules, "drift"))
-choices("configure", "advanced", "Disable guards", "rules", "drift", "Done", "Done", "!cancel")
+local advanced = labels(pick_calls[#pick_calls].items)
+assert(advanced["Done"] and advanced["Review cadence…"] and advanced["Call limit…"])
+assert(not advanced["Rules…"] and not advanced["Enable guards"] and not advanced["Disable guards"])
+choices("Configure Overseer…", "Advanced…", "cadence", "On completion", "Done", "!cancel")
 commands.overseer(cx)
-assert(#posts() == 1 and current_snapshot.config.mode == "enforce" and #current_snapshot.config.rules == 5)
-choices("configure", "advanced", "Disable guards", "rules", "Use all rules", "Done", "save")
-commands.overseer(cx)
-assert(posts()[2].options.body.config.mode == "steer" and posts()[2].options.body.config.rules == nil)
+assert(#posts() == 0 and current_snapshot.config.cadence == "checkpoints")
 `))
 
 test('Workers opens a private tab for the live session and alerts stay on its coordinator',()=>run(`
@@ -415,31 +420,33 @@ replies["/api/handoff/options?window_key=win"] = {agents = {
 	{id = "offline", name = "Claude Offline", ready = false},
 }}
 replies["/api/handoff/options?agent=omp&window_key=win"] = {models = {{id = "gpt-x", name = "GPT X", efforts = {"low", "high"}}}, efforts = {"low"}}
-choices("Enable Overseer…", "Harness, model and effort…", "omp", "gpt-x", "high", "save")
+choices("Enable Overseer…", "omp", "gpt-x", "high", "save")
 commands.overseer(cx)
 local harness_call
 for _, req in ipairs(requests) do
 	if req.path == "/api/handoff/options?window_key=win" then harness_call = req end
 end
 assert(harness_call and harness_call.options.headers["x-tern-generation"] == "7")
-local agent_pick = pick_calls[3]
-local ready = labels(agent_pick.items)
+local ready = labels(pick_calls[2].items)
 assert(ready.Codex and ready.omp and ready["Claude Code"] and not ready["Claude Offline"])
 local save = pick_calls[#pick_calls].items[1]
 assert(string.find(save.label, "Enable & share", 1, true) and string.find(save.label, "omp · gpt-x · high", 1, true))
-assert(string.find(save.detail, "Redacted evidence leaves this machine", 1, true))
+assert(string.find(save.detail, "Recorded session evidence is sent to the reviewer's provider", 1, true))
 local config = posts()[1].options.body.config
 assert(config.backend == "acp" and config.scope == "fleet" and config.workerId == nil)
 assert(config.agent == "omp" and config.model == "gpt-x" and config.effort == "high")
 assert(config.workspace == nil)
-assert(config.maxCalls == nil and #prompt_calls == 0)
+assert(config.maxCalls == nil and config.rules == nil and #prompt_calls == 0)
 choices("configure", "Save changes")
 commands.overseer(cx)
 assert(#posts() == 2)
-choices("configure", "Use local rules", "save")
+choices("configure", "Allow workspace access", "save")
 commands.overseer(cx)
-local local_cfg = posts()[3].options.body.config
-assert(local_cfg.backend == "local" and local_cfg.model == "rules" and not local_cfg.agent and not local_cfg.effort)
+assert(posts()[3].options.body.config.workspace == true)
+local opt_in = pick_calls[#pick_calls].items[1]
+assert(string.find(opt_in.label, "Save & share", 1, true))
+assert(string.find(opt_in.detail, "Project files may reach the provider", 1, true))
+assert(string.find(opt_in.detail, "omp Auto approves all tool calls, including commands and edits", 1, true))
 `))
 
 test('AGY requires explicit workspace consent and changing reviewers resets access',()=>run(`
@@ -449,14 +456,14 @@ replies["/api/handoff/options?window_key=win"] = {agents = {
 }}
 replies["/api/handoff/options?agent=agy&window_key=win"] = {models = {{id = "gemini", efforts = {"high"}}}}
 replies["/api/handoff/options?agent=omp&window_key=win"] = {models = {{id = "gpt-x"}}}
-choices("configure", "acp", "AGY", "gemini", "high", "!cancel")
+choices("configure", "AGY", "gemini", "high", "!cancel")
 commands.overseer(cx)
 assert(#posts() == 0 and current_snapshot.config == nil)
 local save = pick_calls[#pick_calls].items[1]
-assert(string.find(save.detail, "Unredacted project files may reach the provider", 1, true))
+assert(string.find(save.detail, "Project files may reach the provider", 1, true))
 assert(string.find(save.detail, "Auto may run commands and edit files", 1, true))
 assert(string.find(save.label, "Enable & share", 1, true) and string.find(save.label, "agy · gemini · high", 1, true))
-choices("configure", "acp", "AGY", "gemini", "high", "save")
+choices("configure", "AGY", "gemini", "high", "save")
 commands.overseer(cx)
 local cfg = posts()[1].options.body.config
 assert(cfg.agent == "agy" and cfg.workspace == true and cfg.model == "gemini" and cfg.effort == "high")
@@ -464,17 +471,16 @@ assert(not labels(pick_calls[#pick_calls].items)["Use evidence only"])
 choices("configure", "acp", "omp", "gpt-x", "Default effort", "save")
 commands.overseer(cx)
 local omp = posts()[2].options.body.config
-assert(omp.agent == "omp" and omp.workspace == nil)
+assert(omp.agent == "omp" and omp.workspace == nil and omp.model == "gpt-x" and omp.effort == nil)
 choices("configure", "Allow workspace access", "save")
 commands.overseer(cx)
 assert(posts()[3].options.body.config.workspace == true)
 local opt_in = pick_calls[#pick_calls].items[1]
 assert(string.find(opt_in.label, "Save & share", 1, true))
 assert(string.find(opt_in.detail, "omp Auto approves all tool calls, including commands and edits", 1, true))
-choices("configure", "Use local rules", "save")
+choices("configure", "!cancel")
 commands.overseer(cx)
-local rules = posts()[4].options.body.config
-assert(rules.backend == "local" and rules.workspace == nil)
+assert(not labels(pick_calls[#pick_calls].items)["Use local rules"])
 `))
 
 test('ACP consent follows provider, access and scope rather than model, effort or cadence',()=>run(`
@@ -504,7 +510,7 @@ end
 
 test('ACP picker explains when no harness is ready',()=>run(`
 replies["/api/handoff/options?window_key=win"] = {agents = {{id = "claude", name = "Claude Code", ready = false}}}
-choices("Enable Overseer…", "acp")
+choices("Enable Overseer…")
 commands.overseer(cx)
 assert(#posts() == 0)
 assert(string.find(last_toast().detail, "No ACP harness is ready", 1, true))
@@ -513,7 +519,7 @@ assert(string.find(last_toast().detail, "No ACP harness is ready", 1, true))
 test('ACP backend accepts a custom model and default effort',()=>run(`
 replies["/api/handoff/options?window_key=win"] = {agents = {{id = "claude", name = "Claude Code", ready = true}}}
 replies["/api/handoff/options?agent=claude&window_key=win"] = {models = {}, efforts = {"low"}}
-choices("Enable Overseer…", "Scope…", "This session", "acp", "Claude Code", "Custom model ID…", "Default effort", "save")
+choices("Enable Overseer…", "Claude Code", "Custom model ID…", "Default effort", "Scope…", "This session", "save")
 prompts("custom-model")
 commands.overseer(cx)
 assert(#prompt_calls == 1)
@@ -526,10 +532,27 @@ commands.overseer(cx)
 assert(#posts() == 1 and current_snapshot.config.workspace == nil)
 `))
 
+test('legacy local configs reconfigure through the ACP reviewer picker',()=>run(`
+current_snapshot = make_snapshot({state = "active", config = {scope = "fleet", mode = "enforce", cadence = "checkpoints", backend = "local", model = "rules", rules = {"drift"}}})
+replies["/api/handoff/options?window_key=win"] = {agents = {{id = "omp", name = "omp", ready = true}}}
+replies["/api/handoff/options?agent=omp&window_key=win"] = {models = {{id = "gpt-x", efforts = {"high"}}}}
+choices("Configure Overseer…", "omp", "gpt-x", "high", "save")
+commands.overseer(cx)
+assert(pick_calls[2].placeholder == "Overseer harness")
+local palette = pick_calls[5]
+assert(palette.placeholder == "Overseer · Autopilot")
+local items = labels(palette.items)
+assert(items["Autopilot"] and items["Snitch"] and items["Scope…"] and items["Advanced…"] and items["Harness, model and effort…"])
+assert(not items["Use local rules"] and not items["Rules…"] and not items["Enable guards"] and not items["Disable guards"])
+local config = posts()[1].options.body.config
+assert(config.backend == "acp" and config.agent == "omp" and config.model == "gpt-x" and config.effort == "high")
+assert(config.mode == "steer" and config.rules == nil and config.workspace == nil and config.scope == "fleet")
+`))
+
 test('pause, resume, review and confirmed disable send binding-scoped actions',()=>run(`
 current_snapshot = make_snapshot({
 	state = "active",
-	config = {scope = "session", mode = "advise", cadence = "checkpoints", backend = "local", model = "rules"},
+	config = {scope = "session", mode = "advise", cadence = "checkpoints", backend = "acp", agent = "omp", model = "review-model"},
 })
 choices("Pause Overseer")
 commands.overseer(cx)
@@ -568,19 +591,19 @@ for i = 1, 20 do
 	elseif i == 4 then action = "dismissed"; worker = nil
 	elseif i == 5 then action = "pending"; generation = 6
 	end
-	local entry = {id = "d" .. i, coordinatorId = "me", rule = "drift", message = "Finding " .. i, evidence = "e", revision = i, generation = generation, at = i, model = "rules", action = action, usage = {calls = 1, tokens = 2, latencyMs = 1}}
+	local entry = {id = "d" .. i, coordinatorId = "me", rule = "drift", message = "Finding " .. i, evidence = "e", revision = i, generation = generation, at = i, model = "review-model", action = action, usage = {calls = 1, tokens = 2, latencyMs = 1}}
 	if worker then entry.workerId = worker end
 	table.insert(history, entry)
 end
 local function history_snapshot()
 	return make_snapshot({
 		state = "active",
-		config = {scope = "session", mode = "advise", cadence = "checkpoints", backend = "local", model = "rules"},
+		config = {scope = "session", mode = "advise", cadence = "checkpoints", backend = "acp", agent = "omp", model = "review-model"},
 		history = history,
 	})
 end
 current_snapshot = history_snapshot()
-older_snapshot = make_snapshot({history = {{id = "older", coordinatorId = "me", rule = "retries", message = "Older", evidence = "e", revision = 1, generation = 7, at = 1, model = "rules", action = "pending", usage = {calls = 1, tokens = 2, latencyMs = 1}}}})
+older_snapshot = make_snapshot({history = {{id = "older", coordinatorId = "me", rule = "retries", message = "Older", evidence = "e", revision = 1, generation = 7, at = 1, model = "review-model", action = "pending", usage = {calls = 1, tokens = 2, latencyMs = 1}}}})
 choices("Decision history", "Older history", "decision", "Dismiss")
 commands.overseer(cx)
 local saw_offset = false
@@ -627,14 +650,11 @@ before = #pick_calls
 choices("Decision history", "drift · Finding 2")
 commands.overseer(cx)
 local blocked_menu = labels(pick_calls[before + 3].items)
-assert(blocked_menu["Dismiss"] and blocked_menu["Override (confirmed)"] and not blocked_menu["Edit & send…"] and not blocked_menu["Interrupt (confirmed)"])
+assert(blocked_menu["Dismiss"] and not blocked_menu["Override (confirmed)"] and not blocked_menu["Edit & send…"] and not blocked_menu["Interrupt (confirmed)"])
 assert(#posts() == count)
-choices("Decision history", "drift · Finding 2", "Override (confirmed)", "Cancel")
+choices("Decision history", "drift · Finding 2", "Dismiss")
 commands.overseer(cx)
-assert(#posts() == count)
-choices("Decision history", "drift · Finding 2", "Override (confirmed)", "Override")
-commands.overseer(cx)
-assert(posts()[#posts()].options.body.action == "override" and posts()[#posts()].options.body.id == "d2" and posts()[#posts()].options.body.confirmed == true)
+assert(posts()[#posts()].options.body.action == "dismiss" and posts()[#posts()].options.body.id == "d2")
 `))
 
 test('stale focus, generation changes and snapshot mismatches block overseer actions',()=>run(`
@@ -655,7 +675,8 @@ pending({status = 200, body = {sessions = {current_snapshot}}}, cx)
 assert(#pick_calls == 0 and last_toast().title == "Workers: context changed")
 reset()
 focused = 1
-choices("Enable Overseer…", "advanced", "calls", "Done", "save")
+current_snapshot = make_snapshot({state = "active", config = {scope = "fleet", mode = "steer", cadence = "checkpoints", backend = "acp", agent = "omp", model = "review-model"}})
+choices("Configure Overseer…", "Advanced…", "calls", "Done", "save")
 prompts("5")
 local prompts_seen = 0
 prompt_hook = function()
@@ -667,7 +688,8 @@ end
 commands.overseer(cx)
 assert(#posts() == 0 and last_toast().title == "Workers: context changed")
 reset()
-choices("Enable Overseer…", "Enable Autopilot")
+current_snapshot = make_snapshot({state = "active", config = {scope = "fleet", mode = "steer", cadence = "checkpoints", backend = "acp", agent = "omp", model = "review-model"}})
+choices("Configure Overseer…", "save")
 fetch_hook = function(path, options, callback)
 	if path == "/api/overseer" and options.method == "POST" then
 		local stale = make_snapshot({generation = 8, config = options.body.config, state = "active"})
@@ -690,7 +712,7 @@ focused = 2
 panel_target = "1"
 current_snapshot = make_snapshot({
 	state = "active",
-	config = {scope = "session", mode = "advise", cadence = "checkpoints", backend = "local", model = "rules"},
+	config = {scope = "session", mode = "advise", cadence = "checkpoints", backend = "acp", agent = "omp", model = "review-model"},
 })
 choices("Pause Overseer")
 commands.overseer(cx)
@@ -713,10 +735,10 @@ assert(#pick_calls == 0 and last_toast().title == "Overseer: session changed")
 
 test('send and interrupt banners report delivery outcomes and reject stale bindings',()=>run(`
 local function decision_snapshot(action, delivery)
-	local decision = {id = "d1", coordinatorId = "me", workerId = "w1", rule = "drift", message = "Finding", evidence = "e", revision = 1, generation = 7, at = 1, model = "rules", action = action, usage = {calls = 1, tokens = 2, latencyMs = 1}}
+	local decision = {id = "d1", coordinatorId = "me", workerId = "w1", rule = "drift", message = "Finding", evidence = "e", revision = 1, generation = 7, at = 1, model = "review-model", action = action, usage = {calls = 1, tokens = 2, latencyMs = 1}}
 	return make_snapshot({
 		state = "active",
-		config = {scope = "session", mode = "advise", cadence = "checkpoints", backend = "local", model = "rules"},
+		config = {scope = "session", mode = "advise", cadence = "checkpoints", backend = "acp", agent = "omp", model = "review-model"},
 		history = {decision},
 		delivery = delivery,
 	})

@@ -10,7 +10,7 @@ const RETAIN_LIMIT=100
 const TERMINAL_STATUSES=['ok','done','completed','success','succeeded','allowed','approved','denied','preflight','finished']
 const TERMINAL_SQL=TERMINAL_STATUSES.map(status=>`'${status}'`).join(',')
 const UNRESOLVED_SQL=`(kind='interrupted' OR (kind IN ('tool','permission') AND (status IS NULL OR status='' OR lower(status) NOT IN (${TERMINAL_SQL}))))`
-const EVIDENCE_KEYS=['kind','text','tool','path','status','key','workerId','dispatchId','operation','at'] as const
+const EVIDENCE_KEYS=['kind','text','tool','path','status','key','workerId','dispatchId','operation','exitCode','output','at'] as const
 
 type PolicyRow={coordinatorId:string;config:string;paused:number;epoch:string;usage:string;revision:number;error:string|null;generation:number;project:string}
 type EventRow={revision:number;data:string}
@@ -108,7 +108,40 @@ CREATE TABLE IF NOT EXISTS overseer_checkpoints(coordinatorId TEXT PRIMARY KEY,c
    this.db.exec(`ALTER TABLE overseer_decisions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
 UPDATE overseer_decisions SET archived=1 WHERE coordinatorId NOT IN (SELECT coordinatorId FROM overseer_policies)`)
   }
+  this.migrate()
   this.ready=true
+ }
+
+ private migrate(){
+  const rows=this.db.query<{coordinatorId:string;config:string},[]>('SELECT coordinatorId,config FROM overseer_policies').all()
+  const legacy:string[]=[]
+  const stripped:{id:string;config:string}[]=[]
+  for(const row of rows){
+   const parsed=parseJson<unknown>(row.config,null)
+   if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))continue
+   const config=parsed as Record<string,unknown>
+   if(config.backend==='local'||config.mode==='enforce'){
+    legacy.push(row.coordinatorId)
+    continue
+   }
+   if(config.backend==='acp'&&'rules' in config){
+    delete config.rules
+    stripped.push({id:row.coordinatorId,config:JSON.stringify(config)})
+   }
+  }
+  if(!legacy.length&&!stripped.length)return
+  const apply=()=>{
+   for(const row of stripped)this.db.query('UPDATE overseer_policies SET config=? WHERE coordinatorId=?').run(row.config,row.id)
+   if(!legacy.length)return
+   const placeholders=legacy.map(()=>'?').join(',')
+   this.db.query(`DELETE FROM overseer_events WHERE coordinatorId IN (${placeholders})`).run(...legacy)
+   this.db.query(`DELETE FROM overseer_checkpoints WHERE coordinatorId IN (${placeholders})`).run(...legacy)
+   this.db.query(`DELETE FROM overseer_policies WHERE coordinatorId IN (${placeholders})`).run(...legacy)
+   this.db.query(`UPDATE overseer_decisions SET archived=1 WHERE coordinatorId IN (${placeholders})`).run(...legacy)
+   this.db.query(`UPDATE overseer_decisions SET action='discarded' WHERE coordinatorId IN (${placeholders}) AND action IN ('pending','blocked','review','sending','queued')`).run(...legacy)
+  }
+  if(this.db.inTransaction)apply()
+  else this.db.transaction(apply).immediate()
  }
 
  get(id:string):Policy|undefined{

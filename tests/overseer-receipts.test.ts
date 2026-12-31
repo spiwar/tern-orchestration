@@ -26,7 +26,7 @@ function setup(path?:string){
 }
 
 function addDecision(overseer:OverseerStore,coordinatorId:string,id:string,action='queued'){
- const decision:Decision={id,coordinatorId,rule:'drift',message:`message ${id}`,evidence:`evidence ${id}`,revision:1,generation:1,at:1,model:'rules',action,usage}
+ const decision:Decision={id,coordinatorId,rule:'drift',message:`message ${id}`,evidence:`evidence ${id}`,revision:1,generation:1,at:1,model:'review-model',action,usage}
  overseer.add(decision)
  return decision
 }

@@ -5,11 +5,12 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {OverseerStore} from '../src/overseer-store'
 import type {Config,Decision,Evidence,Usage} from '../src/overseer-types'
+import {acpConfig} from './helpers/overseer-fixtures'
 
-const config:Config={scope:'session',mode:'advise',cadence:'checkpoints',backend:'local',model:'rules'}
+const config=acpConfig({cadence:'checkpoints'})
 const usage={calls:1,tokens:50,cost:0.01,latencyMs:12}
 const decision=(id:string,coordinatorId:string,at:number,overrides:Partial<Decision>={}):Decision=>({
- id,coordinatorId,rule:'drift',message:`message ${id}`,evidence:`evidence ${id}`,revision:1,generation:2,at,model:'rules',action:'review',usage,...overrides,
+ id,coordinatorId,rule:'drift',message:`message ${id}`,evidence:`evidence ${id}`,revision:1,generation:2,at,model:'overseer-model',action:'review',usage,...overrides,
 })
 
 test('schema is created lazily and policies persist across reads and updates',()=>{
@@ -290,4 +291,53 @@ test('mark performs atomic action transitions and removal clears only the target
   expect(store.decision('a2')?.action).toBe('sent')
   expect(store.append('c1',{kind:'intent',text:'fresh work',at:2})).toBe(1)
  }finally{db.close()}
+})
+
+test('init migration strips rules from saved acp configs and deactivates legacy local and enforce policies while keeping decision history',()=>{
+ const dir=mkdtempSync(join(tmpdir(),'orch-overseer-store-'))
+ const path=join(dir,'overseer.sqlite')
+ try{
+  const db=new Database(path)
+  try{
+   const store=new OverseerStore(db)
+   store.save({coordinatorId:'c-acp',config:{...config,rules:['drift']} as Config,paused:false,epoch:'e-acp',usage,revision:0,generation:1,project:'project-a'})
+   db.query('INSERT INTO overseer_policies(coordinatorId,config,paused,epoch,usage,revision,error,generation,project) VALUES(?,?,0,?,?,0,NULL,1,?)').run('c-local',JSON.stringify({scope:'session',mode:'observe',cadence:'manual',backend:'local',model:'rules',rules:['drift']}),'e-local',JSON.stringify(usage),'project-a')
+   db.query('INSERT INTO overseer_policies(coordinatorId,config,paused,epoch,usage,revision,error,generation,project) VALUES(?,?,0,?,?,0,NULL,1,?)').run('c-enforce',JSON.stringify({scope:'fleet',mode:'enforce',cadence:'continuous',backend:'acp',agent:'omp',model:'overseer-model'}),'e-enforce',JSON.stringify(usage),'project-a')
+   for(const id of ['c-local','c-enforce']){
+    store.append(id,{kind:'intent',text:`${id} work`,at:1})
+    store.setCheckpoint(id,1)
+    store.add(decision(`${id}-open`,id,10,{action:'pending'}))
+    store.add(decision(`${id}-sent`,id,20,{action:'sent'}))
+   }
+   store.append('c-acp',{kind:'intent',text:'acp work',at:1})
+   store.add(decision('c-acp-open','c-acp',10,{action:'pending'}))
+  }finally{db.close()}
+  const reopened=new Database(path)
+  try{
+   const store=new OverseerStore(reopened)
+   expect(store.get('c-acp')?.config).toEqual(config)
+   expect(store.get('c-acp')?.config).not.toHaveProperty('rules')
+   expect(store.get('c-local')).toBeUndefined()
+   expect(store.get('c-enforce')).toBeUndefined()
+   expect(store.context('c-local')).toEqual([])
+   expect(store.context('c-enforce')).toEqual([])
+   expect(store.checkpoint('c-local')).toBe(0)
+   expect(store.checkpoint('c-enforce')).toBe(0)
+   expect(store.context('c-acp')).toEqual([{kind:'intent',text:'acp work',at:1}])
+   expect(store.history('c-local').map(d=>d.id)).toEqual(['c-local-sent','c-local-open'])
+   expect(store.history('c-enforce').map(d=>d.id)).toEqual(['c-enforce-sent','c-enforce-open'])
+   expect(store.history('c-local',0,true)).toEqual([])
+   expect(store.decision('c-local-open')?.action).toBe('discarded')
+   expect(store.decision('c-enforce-open')?.action).toBe('discarded')
+   expect(store.decision('c-local-sent')?.action).toBe('sent')
+   expect(store.decision('c-enforce-sent')?.action).toBe('sent')
+   expect(store.decision('c-acp-open')?.action).toBe('pending')
+   expect(store.pendingCount('c-acp')).toBe(1)
+   expect(store.pendingCount('c-local')).toBe(0)
+   const again=new OverseerStore(reopened)
+   expect(again.get('c-acp')?.config).toEqual(config)
+   expect(again.get('c-local')).toBeUndefined()
+   expect(again.decision('c-local-open')?.action).toBe('discarded')
+  }finally{reopened.close()}
+ }finally{rmSync(dir,{recursive:true,force:true})}
 })

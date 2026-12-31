@@ -32,7 +32,6 @@ export async function until<T>(read:()=>T|undefined,timeout=4000){
 export function attach(broker:Broker,pane='pane',windowKey='win',sessionId='sess',cwd?:string){
  return broker.attachCoordinator({pane,windowKey,connection:crypto.randomUUID(),provider:'codex',sessionId,cwd})
 }
-export const localConfig=(over:Partial<Config>={}):Config=>({scope:'session',mode:'observe',cadence:'manual',backend:'local',model:'rules',...over})
 export const acpConfig=(over:Partial<Config>={}):Config=>({scope:'session',mode:'advise',cadence:'manual',backend:'acp',agent:'omp',model:'overseer-model',...over})
 export async function spawnWorker(broker:Broker,binding:CoordinatorBinding,dir:string,task='work'){
  const worker=broker.store.createWorker({task:'seed',coordinatorId:binding.id,pane:binding.pane,cwd:dir,status:'done'})
@@ -51,6 +50,7 @@ export function reviewer(broker:Broker){
  const prompts:string[]=[]
  const gates=new Set<()=>void>()
  let findings:ReviewFinding[]=[]
+ let resolved:string[]|undefined
  let hold=false,preflight=false
  let failure:string|undefined
  const overseer=broker.overseer
@@ -77,7 +77,7 @@ export function reviewer(broker:Broker){
    }
    if(failure)throw new Error(failure)
    warmSessions.add(session)
-   return {text:JSON.stringify({findings}),tokens:120,cost:0.25}
+   return {text:JSON.stringify(resolved===undefined?{findings}:{findings,resolved}),tokens:120,cost:0.25}
   }
   return session
  }
@@ -86,6 +86,7 @@ export function reviewer(broker:Broker){
   calls:()=>prompts.length,
   hold(value:boolean){hold=value},
   findings(next:ReviewFinding[]){findings=next},
+  resolved(next:string[]|undefined){resolved=next},
   fail(value:boolean,message='review failed'){failure=value?message:undefined},
   preflightFailure(value:boolean){preflight=value},
   release(){for(const gate of gates)gate()},

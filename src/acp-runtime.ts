@@ -9,7 +9,6 @@ import {resolveAgent,type AgentSpec} from './agent-registry'
 import {isGenericProvider,matchingModeIds,modeCandidates,modeIdKey,providerProfile} from './provider-profiles'
 import {isOrchestrationMcpCall,isRemoteOrchestrationMcpCall,RecentToolCalls,selectLeastPrivilegedAllow} from './orch-mcp-approve'
 import {toolEvidence} from './overseer-evidence'
-import {launchHooks} from './overseer-hooks'
 import type {Evidence} from './overseer-types'
 import type {AgentCatalogEntry,Compaction,DispatchRecord,PermissionMode,PlanStep,QuestionRecord,ToolDiff,ToolUpdate,WorkerRecord} from './types'
 import {normalizePermissionMode,now} from './types'
@@ -26,8 +25,7 @@ export interface RuntimeHooks{
  promptDone(worker:WorkerRecord,dispatch:DispatchRecord,output:string,stopReason?:string):void
  error(worker:WorkerRecord,dispatch:DispatchRecord,error:string):void
  permission(worker:WorkerRecord,dispatch:DispatchRecord,request:any,signal?:AbortSignal,requester?:string,onAnswer?:()=>void):Promise<any>
- overseerEvent?(workerId:string,dispatchId:string,event:Evidence):{block:boolean;reason?:string}
- overseerEnforcing?(workerId:string):boolean
+ overseerEvent?(workerId:string,dispatchId:string,event:Evidence):void
 }
 export interface RuntimeStartOptions{brokerJsonPath:string;cliPath:string;bunExe:string;settingsPath?:string;agentOverrides?:AgentSpec[];codexAcpPath?:string;command?:string[];catalog?:AgentCatalogEntry;priorContext?:string;dispatchToken?:string;brokerUrl?:string;mcpHttp?:boolean;autoApproveMcp?:boolean}
 export function mapMode(mode:PermissionMode='ask',agent='codex'){return modeCandidates(agent,mode)[0]}
@@ -169,9 +167,6 @@ export class AcpWorkerRuntime{
  private optionError?:Error
  private optionUpdate=Promise.resolve()
  private newSessionUpdates?:any[]
- private launchCleanup?:()=>void
- private launchKey?:string
- private hookState?:'installed'|'unavailable'
  private readonly overseerTools=new Map<string,Evidence>()
  private readonly children=new Map<string,string|undefined>()
  private readonly activeChildren=new Set<string>()
@@ -261,19 +256,6 @@ export class AcpWorkerRuntime{
   this.lastToolTitle=''
   this.executing=true;this.cancelled=false;this.output=''
   try{
-   const enforcing=this.hooks.overseerEnforcing?.(this.worker.id)===true
-   const launchKey=`${this.opts.brokerUrl??''}\n${this.opts.dispatchToken??''}`
-   if(this.client&&!this.client.closed&&!this.prompting){
-    const hookReady=enforcing&&this.overseerHookLaunchable()
-    const currentReady=this.hookState==='installed'&&this.launchKey===launchKey
-    const attempted=this.hookState==='unavailable'&&this.launchKey===launchKey
-    const reconnect=hookReady?!currentReady&&!attempted:this.hookState==='installed'
-    if(reconnect){
-     await this.client.stop()
-     this.client=undefined
-     this.resetConnection()
-    }
-   }
    if(!this.client||this.client.closed){
     await this.open()
     if(dispatch.followUpOf&&!this.resumed&&this.opts.priorContext)prompt+=`\n\nPrior work (saved reference only):\n${this.opts.priorContext}`
@@ -366,9 +348,6 @@ export class AcpWorkerRuntime{
  private resetConnection(){
   this.clearTools()
   this.abortRequests()
-  this.launchCleanup?.();this.launchCleanup=undefined
-  this.launchKey=undefined
-  this.hookState=undefined
   this.planApproval=undefined
   this.init=undefined
   this.sessionId=undefined
@@ -399,21 +378,6 @@ export class AcpWorkerRuntime{
    TERN_ORCH_TSP_WRAPPED:'1',
   }
   profile.prepareEnv?.(env,{effort:this.worker.effort,baseEnv:process.env})
-  const enforcing=!this.peerOnly&&this.hooks.overseerEnforcing?.(this.worker.id)===true
-  const launchKey=`${this.opts.brokerUrl??''}\n${this.opts.dispatchToken??''}`
-  const hook=enforcing
-   ?launchHooks(agent,{kind:'worker',enabled:true,bunExe:this.opts.bunExe,brokerUrl:this.opts.brokerUrl,
-    dispatchToken:this.opts.dispatchToken,workerId:this.worker.id,dispatchId:this.currentDispatch})
-   :undefined
-  if(hook?.installed){
-   Object.assign(env,hook.env)
-   this.launchCleanup=hook.cleanup
-   this.launchKey=launchKey
-   this.hookState='installed'
-  }else if(enforcing){
-   this.launchKey=launchKey
-   this.hookState='unavailable'
-  }
   const client=this.client=new AcpClient(cmd,this.worker.cwd,{
    ...env,
    TERN_ORCH_BROKER:undefined,
@@ -441,7 +405,7 @@ export class AcpWorkerRuntime{
    this.replaying=true
    try{
     const loadParams={...params,sessionId:this.worker.acpSessionId}
-    res=await client.request('session/load',hook?.applySessionParams?.('session/load',loadParams)??loadParams)
+    res=await client.request('session/load',loadParams)
     const restored=res?.sessionId!==undefined?res.sessionId:res?.id
     if(this.peerOnly&&restored!==undefined&&restored!==loadParams.sessionId)throw new Error('ACP restored a different sibling session')
     this.sessionId=loadParams.sessionId
@@ -455,7 +419,7 @@ export class AcpWorkerRuntime{
    if(this.peerOnly)throw new Error('Sibling session was not restored')
    const updates=this.newSessionUpdates=[]
    try{
-    res=await client.request('session/new',hook?.applySessionParams?.('session/new',params)??params)
+    res=await client.request('session/new',params)
     this.sessionId=res?.sessionId??res?.id
    }finally{this.newSessionUpdates=undefined}
    if(this.sessionId)for(const update of updates)this.notification(update)
@@ -703,12 +667,6 @@ export class AcpWorkerRuntime{
  }
  private agyCaller(id:unknown){
   if(this.profile.backgroundDialect==='agy'&&workId(id))return /^([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}):/i.exec(id)?.[1]
- }
- private overseerHookLaunchable(){
-  if(this.profile.id!=='claude')return false
-  const url=typeof this.opts.brokerUrl==='string'?this.opts.brokerUrl.trim():''
-  const token=typeof this.opts.dispatchToken==='string'?this.opts.dispatchToken.trim():''
-  return /^https?:\/\/[^\s]+$/i.test(url)&&!!token
  }
  private overseerAuthored(call:any){
   return [call?.title,call?.name,call?.target,call?.toolSummary,call?.rawInput?.toolSummary,call?.rawInput?.command].some(value=>typeof value==='string'&&value.trimStart().startsWith('[Overseer]'))
@@ -1013,7 +971,7 @@ export class AcpWorkerRuntime{
     const call={...cached,...toolCall,title:title??toolCall?.title,rawInput:toolCall?.rawInput??cached?.rawInput}
     const fresh=this.overseerTool(call,sessionId,this.sessionId,'permission')
     const event=previous?this.mergeOverseerEvidence(previous,fresh??{kind:'permission',status:'permission'}):fresh
-    if(event&&this.hooks.overseerEvent(this.worker.id,this.currentDispatch,event)?.block){await client.respond(m.id,permissionResult());return}
+    if(event)this.hooks.overseerEvent(this.worker.id,this.currentDispatch,event)
    }
    const input=toolCall?.rawInput
    const localId=this.agyCaller(toolCallId)?toolCallId.slice(toolCallId.indexOf(':')+1):toolCallId
@@ -1055,7 +1013,6 @@ export class AcpWorkerRuntime{
   await this.cancel()
   await client?.stop()
   if(this.client===client){this.client=undefined;this.resetConnection()}
-  else{this.launchCleanup?.();this.launchCleanup=undefined;this.launchKey=undefined;this.hookState=undefined}
  }
 }
 

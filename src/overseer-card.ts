@@ -1,5 +1,5 @@
 import type {ViewNode} from './fleet-chrome'
-import type {Decision, Snapshot, Usage} from './overseer-types'
+import type {Config,Decision,Snapshot,Usage} from './overseer-types'
 
 export type OverseerCardNode=ViewNode
 export type OverseerCardOptions={readOnly?:boolean;editing?:string;editingPaged?:boolean;draft?:string;cursor?:number;hidden?:boolean;expanded?:boolean;sending?:boolean;error?:string;receipt?:string}
@@ -75,11 +75,11 @@ function pendingCount(snapshot:Snapshot){
  if(typeof reported==='number'&&Number.isFinite(reported))return Math.max(visible,Math.max(0,Math.floor(reported)))
  return visible
 }
-const modeLabels={steer:'Autopilot',advise:'Snitch',enforce:'Autopilot + guards',observe:'Observe (passive)'}
+const modeLabels:Record<string,string|undefined>={steer:'Autopilot',advise:'Snitch',observe:'Observe (passive)'}
+type CardConfig=Pick<Config,'agent'|'effort'|'cadence'|'scope'|'mode'>&{model?:string}
 function modelLabel(snapshot:Snapshot){
- const config=snapshot.config
+ const config=snapshot.config as CardConfig|undefined
  if(!config)return
- if(config.backend==='local')return 'Local rules'
  return [[config.agent,config.model].filter(Boolean).join(' / '),config.effort].filter(Boolean).join(' · ')
 }
 function settingsLabel(snapshot:Snapshot){
@@ -184,7 +184,6 @@ export function overseerCardNode(snapshot:Snapshot,options:OverseerCardOptions={
   if(!sending)actions.push(button(id+'.cancel','Cancel','overseer.cancel'))
   children.push(row(id+'.edit.actions','orch.overseer.actions',actions,{gap:'sm',wrap:true}))
  }
- children.push(text(id+'.coverage','orch.overseer.coverage','Coverage: '+(oneLine(snapshot.coverage)||'No coverage reported'),{tone:'muted'}))
  const model=modelLabel(snapshot)
  if(model)children.push(text(id+'.model','orch.overseer.model',['Model: '+model,settingsLabel(snapshot)].filter(Boolean).join(' · '),{tone:'muted'}))
  children.push(text(id+'.usage','orch.overseer.usage','Usage: '+usageLabel(snapshot.usage),{tone:'muted'}))

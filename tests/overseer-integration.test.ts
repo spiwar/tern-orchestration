@@ -1,4 +1,4 @@
-import {afterEach,expect,test} from 'bun:test'
+import {afterEach,expect,test,vi} from 'bun:test'
 import {mkdtempSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
@@ -6,9 +6,9 @@ import {Broker} from '../src/broker'
 import type {Config,Snapshot,Usage} from '../src/overseer-types'
 import type {CoordinatorBinding} from '../src/types'
 
-import {acpConfig,localConfig,reviewer,tick} from './helpers/overseer-fixtures'
+import {acpConfig,reviewer,tick} from './helpers/overseer-fixtures'
 
-const config=acpConfig({scope:'session',mode:'steer',cadence:'manual',rules:['drift']})
+const config=acpConfig({scope:'session',mode:'steer',cadence:'manual'})
 const brokers:Broker[]=[]
 const dirs:string[]=[]
 
@@ -88,6 +88,10 @@ async function until<T>(read:()=>T|undefined|false,label:string){
  }
 }
 
+async function flush(rounds=25){
+ for(let index=0;index<rounds;index++)await Promise.resolve()
+}
+
 test('delayed ACP review after pause is discarded and resumed review delivers advice',async()=>{
  const {broker,binding,fake}=await setup()
  const configured=await configure(broker,binding,{...config,maxCalls:2})
@@ -117,7 +121,7 @@ test('delayed ACP review after pause is discarded and resumed review delivers ad
  expect(fresh.status).toBe(200)
  await until(()=>decisionRows(broker,binding.id).length===1&&overseerWakes(broker,binding.id).length===1,'resumed review advice')
  const [decision]=decisionRows(broker,binding.id)
- expect(decision).toMatchObject({coordinatorId:binding.id,generation:binding.generation,rule:'drift',model:config.model})
+ expect(decision).toMatchObject({coordinatorId:binding.id,generation:binding.generation,rule:'drift'})
  expect(policyUsage(broker,binding.id)?.calls).toBe(2)
  expect(fake.calls()).toBe(2)
  const [wake]=overseerWakes(broker,binding.id)
@@ -150,7 +154,7 @@ test('delayed ACP review from a displaced generation is discarded after takeover
  expect(fresh.status).toBe(200)
  await until(()=>decisionRows(broker,taken.id).length===1&&overseerWakes(broker,taken.id).length===1,'takeover review advice')
  const [decision]=decisionRows(broker,taken.id)
- expect(decision).toMatchObject({coordinatorId:taken.id,generation:taken.generation,rule:'drift',model:config.model})
+ expect(decision).toMatchObject({coordinatorId:taken.id,generation:taken.generation,rule:'drift'})
  const [wake]=overseerWakes(broker,taken.id)
  expect(wake.pane).toBe(taken.pane)
  expect(wake.text.startsWith('[Overseer] drift: ')).toBe(true)
@@ -163,9 +167,19 @@ test('delayed ACP review is discarded when its scoped worker moves to another co
  const {worker_id,dispatch_id}=await broker.delegate({task:'Refactor parser',agent:'codex',cwd:dir},source)
  await configure(broker,source,{...config,scope:'worker',workerId:worker_id,cadence:'continuous'})
  fake.hold(true)
- const event=await request(broker,'/api/overseer/event',{binding:source,body:{kind:'tool',tool:'Read',path:'src/parser.ts',status:'completed',key:'read-1',workerId:worker_id,dispatchId:dispatch_id,at:2000}})
- expect(event.status).toBe(200)
- await until(()=>fake.calls()===1,'scoped ACP review request')
+ vi.useFakeTimers()
+ try{
+  const event=await request(broker,'/api/overseer/event',{binding:source,body:{kind:'tool',tool:'Read',path:'src/parser.ts',status:'completed',key:'read-1',workerId:worker_id,dispatchId:dispatch_id,at:2000}})
+  expect(event.status).toBe(200)
+  await flush()
+  expect(fake.calls()).toBe(0)
+  vi.advanceTimersByTime(4999)
+  await flush()
+  expect(fake.calls()).toBe(0)
+  vi.advanceTimersByTime(1)
+  await flush()
+  expect(fake.calls()).toBe(1)
+ }finally{vi.useRealTimers()}
  expect(broker.transferOwnership(source.id,target.id,false)).toEqual([worker_id])
  expect(broker.store.worker(worker_id)?.coordinatorId).toBe(target.id)
  fake.hold(false)
@@ -184,52 +198,18 @@ test('duplicate event is ignored without a second review or decision',async()=>{
  const event={kind:'compaction',text:'Context compacted after assignment',at:3000}
  const first=await request(broker,'/api/overseer/event',{binding,body:event})
  expect(first.status).toBe(200)
- expect(await first.json()).toEqual({block:false,enabled:true,mode:'steer'})
+ const review=await request(broker,'/api/overseer/action',{binding,body:{action:'review',coordinatorId:binding.id,generation:binding.generation}})
+ expect(review.status).toBe(200)
  await until(()=>fake.calls()===1&&decisionRows(broker,binding.id).length===1&&overseerWakes(broker,binding.id).length===1,'first review')
  await until(()=>decisionRows(broker,binding.id)[0]?.action==='queued','first delivery')
  const second=await request(broker,'/api/overseer/event',{binding,body:{...event}})
  expect(second.status).toBe(200)
- expect(await second.json()).toEqual({block:false,enabled:true,mode:'steer'})
  await tick()
  await tick()
  expect(fake.calls()).toBe(1)
  expect(decisionRows(broker,binding.id)).toHaveLength(1)
  expect(overseerWakes(broker,binding.id)).toHaveLength(1)
  expect(eventCount(broker,binding.id)).toBe(1)
-})
-
-test('completion cadence recovers on identical native replies across turns but ignores retries',async()=>{
- const {broker,binding}=await setup()
- await configure(broker,binding,localConfig({mode:'steer',cadence:'completion',rules:['benchmark-mismatch']}))
- const event=async(body:unknown)=>{
-  expect((await request(broker,'/api/overseer/event',{binding,body})).status).toBe(200)
- }
- const decisions=()=>decisionRows(broker,binding.id)
- const run={kind:'tool',tool:'bash',status:'completed'}
- const first={kind:'completion',status:'stop',text:'Task done',key:crypto.randomUUID()}
- await event({kind:'intent',text:'Run benchmark parser',key:first.key})
- await event({...run,text:'run benchmark: tokenizer',key:'call-tokenizer'})
- await event(first)
- const {id}=await until(()=>decisions().find(d=>d.action==='queued'&&d.rule==='benchmark-mismatch'),'automatic benchmark correction')
- const [wake]=overseerWakes(broker,binding.id)
- expect(wake.id).toBe(`overseer:${id}`)
- const receipt={kind:'wake_delivered' as const,windowKey:binding.windowKey,ev:{wake_ids:[wake.id],pane:binding.pane,coordinatorId:binding.id,generation:binding.generation}}
- expect(broker.windowEvent(receipt,binding)).toBe(true)
- expect(decisions()).toMatchObject([{id,action:'injected'}])
-
- const second={...first,key:crypto.randomUUID()}
- expect((await request(broker,'/api/overseer/event',{binding,body:{kind:'intent',text:wake.text,key:second.key}})).status).toBe(400)
- await event({...run,text:'run benchmark: parser',key:'call-parser'})
- await event(first)
- expect(eventCount(broker,binding.id)).toBe(4)
- expect(decisions()).toMatchObject([{id,action:'injected'}])
- await event(second)
- await until(()=>decisions()[0]?.action==='recovered','automatic benchmark recovery')
- await event(second)
- broker.windowEvent(receipt,binding)
- expect(eventCount(broker,binding.id)).toBe(5)
- expect(decisions()).toMatchObject([{id,action:'recovered'}])
- expect(overseerWakes(broker,binding.id)).toEqual([])
 })
 
 test('workerless sessions and detached history stay available through host routes',async()=>{

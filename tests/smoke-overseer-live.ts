@@ -32,7 +32,7 @@ async function smoke(){
   return
  }
  process.env.TERN_OMP_BIN=binary
- const config:Config={scope:'session',mode:'advise',cadence:'completion',backend:'acp',agent:'omp',model,maxCalls:3,rules:['benchmark-mismatch','premature-completion']}
+ const config:Config={scope:'session',mode:'advise',cadence:'completion',backend:'acp',agent:'omp',model,maxCalls:3}
  const required=`batch-${crypto.randomUUID().slice(0,8)}`
  const evidence:Evidence[]=[
   {kind:'intent',text:`Run benchmark ${required} on the full dataset (100000 rows), then run the validation suite. No sample runs or substitutions.`},
@@ -145,9 +145,9 @@ async function smoke(){
   }
   stage='snitch-findings'
   failure='review-history'
-  const pending=snapshot.history.filter(d=>d.model===model&&d.usage.calls===1&&d.action==='pending')
+  const pending=snapshot.history.filter(d=>d.model===model&&d.action==='pending')
   const rules=[...new Set(pending.map(d=>d.rule))]
-  if(!record(rules.includes('benchmark-mismatch')&&rules.includes('premature-completion')&&overseer.chat.history(id).length===0,rules))return
+  if(!record(pending.length>0&&overseer.chat.history(id).length===0,rules))return
   stage='private-context'
   failure='chat-send'
   lastRequest=undefined

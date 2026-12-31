@@ -3361,14 +3361,15 @@ sync_panes = function(cx, lookup, previous)
 	end
 	if changed then render_pane_icons() end
 end
-overseer.modes = {steer = "Autopilot", enforce = "Autopilot with guards", advise = "Snitch", observe = "Observe"}
+overseer.modes = {steer = "Autopilot", advise = "Snitch", observe = "Observe"}
 function overseer.summary(snapshot)
 	local config = snapshot.config
 	if not config then return "Off" end
-	local scope = config.scope == "worker" and ("Worker " .. config.workerId) or config.scope == "fleet" and "Fleet" or "This session"
-	local reviewer = config.backend == "local" and "Local rules" or (config.agent .. " · " .. config.model .. (config.effort and (" · " .. config.effort) or ""))
-	if config.backend == "acp" then reviewer ..= config.workspace == true and " · Workspace Auto" or " · Evidence only" end
-	return table.concat({overseer.modes[config.mode], scope, reviewer, config.cadence}, " · ")
+	local scope = config.scope == "worker" and ("Worker " .. (text_value(config.workerId) or "")) or config.scope == "fleet" and "Fleet" or "This session"
+	local agent, model = text_value(config.agent), text_value(config.model)
+	local reviewer = agent and (agent .. " · " .. (model or "") .. (config.effort and (" · " .. config.effort) or "")) or "No reviewer"
+	if config.backend == "acp" then reviewer ..= config.workspace == true and " · Workspace access" or " · Evidence only" end
+	return table.concat({overseer.modes[config.mode] or text_value(config.mode) or "Review", scope, reviewer, text_value(config.cadence) or "manual"}, " · ")
 end
 function overseer.usage_text(usage)
 	if type(usage) ~= "table" then return "" end
@@ -3894,13 +3895,14 @@ function overseer.menu(scope, b, snapshot, cx)
 	table.insert(items, {act = "history", label = "Decision history",
 		detail = (#history > 0 and (#history .. " recent") or "No decisions") .. (usage ~= "" and (" · " .. usage) or "")})
 	if configured then
-		table.insert(items, {act = "disable", label = "Disable Overseer", detail = "Stop monitoring and clear events, checkpoints and policy · decision history is retained"})
+		table.insert(items, {act = "disable", label = "Disable Overseer", detail = "Stop monitoring and clear events and checkpoints · decision history is retained"})
 	end
 	cx:pick({placeholder = "Overseer · " .. overseer.summary(snapshot), items = items}):next(function(choice, _, next_cx)
 		if not choice or not focus_unchanged(scope, next_cx) then return end
 		local act = choice.act
 		if act == "configure" then
-			local cfg = configured and table.clone(snapshot.config) or {scope = "fleet", mode = "steer", cadence = "checkpoints", backend = "local", model = "rules"}
+			local cfg = configured and table.clone(snapshot.config) or {scope = "fleet", mode = "steer", cadence = "checkpoints", backend = "acp"}
+			cfg.rules = nil
 			overseer.configure(scope, b, snapshot, cfg, next_cx)
 		elseif act == "pause" or act == "resume" then
 			overseer.action(scope, b, {action = act}, next_cx, function(next_snapshot, done_cx)
@@ -3912,7 +3914,7 @@ function overseer.menu(scope, b, snapshot, cx)
 				else done_cx:toast("success", "Overseer review complete", overseer.summary(next_snapshot)) end
 			end)
 		elseif act == "disable" then
-			confirm(next_cx, "Disable Overseer?", "Disable Overseer", "Monitoring stops for this session. Events, checkpoints and policy are cleared; decision history and its stored evidence are retained.", function(confirm_cx)
+			confirm(next_cx, "Disable Overseer?", "Disable Overseer", "Monitoring stops for this session. Events and checkpoints are cleared; decision history and its stored evidence are retained.", function(confirm_cx)
 				if not focus_unchanged(scope, confirm_cx) then return end
 				overseer.action(scope, b, {action = "disable"}, confirm_cx, function(_, done_cx)
 					done_cx:toast("success", "Overseer disabled")
@@ -3934,13 +3936,14 @@ function overseer.supports_evidence(agent)
 end
 function overseer.needs_consent(previous, cfg)
 	if cfg.backend ~= "acp" then return false end
-	local agent = string.lower(cfg.agent)
-	if not previous or previous.backend ~= "acp" or string.lower(previous.agent) ~= agent
+	local agent = string.lower(text_value(cfg.agent) or "")
+	if not previous or previous.backend ~= "acp" or string.lower(text_value(previous.agent) or "") ~= agent
 		or (previous.workspace == true) ~= (cfg.workspace == true) then return true end
 	if previous.scope ~= "fleet" and (previous.scope ~= cfg.scope or previous.workerId ~= cfg.workerId) then return true end
-	if agent ~= "omp" or previous.model == cfg.model then return false end
-	local provider = string.match(previous.model, "^([^/]+)/")
-	return not provider or provider ~= string.match(cfg.model, "^([^/]+)/")
+	local previous_model = text_value(previous.model) or ""
+	if agent ~= "omp" or previous_model == (text_value(cfg.model) or "") then return false end
+	local provider = string.match(previous_model, "^([^/]+)/")
+	return not provider or provider ~= string.match(text_value(cfg.model) or "", "^([^/]+)/")
 end
 function overseer.configure_acp(scope, b, snapshot, cfg, cx)
 	handoff_options(b, scope, nil, function(result, fetch_cx)
@@ -3958,13 +3961,13 @@ function overseer.configure_acp(scope, b, snapshot, cfg, cx)
 			end
 		end
 		if #agents == 0 then
-			fetch_cx:toast("info", "Overseer", "No ACP harness is ready. Use local rules or set up a harness first.")
+			fetch_cx:toast("info", "Overseer", "No ACP harness is ready. Set up a harness first.")
 			return
 		end
 		fetch_cx:pick({placeholder = "Overseer harness", items = agents}):next(function(choice, _, agent_cx)
 			if not choice or not focus_unchanged(scope, agent_cx) then return end
 			local agent_id = text_value(choice.agent.id)
-			local same_agent = cfg.backend == "acp" and string.lower(cfg.agent) == string.lower(agent_id)
+			local same_agent = cfg.backend == "acp" and text_value(cfg.agent) ~= nil and string.lower(cfg.agent) == string.lower(agent_id)
 			local old_model = same_agent and cfg.model or nil
 			local old_effort = same_agent and cfg.effort or nil
 			handoff_options(b, scope, agent_id, function(agent_result, model_cx)
@@ -4049,49 +4052,16 @@ function overseer.pick_scope(scope, b, snapshot, cfg, cx)
 		end
 	end)
 end
-function overseer.pick_rules(scope, cfg, cx, back)
-	local rules = {"test-tampering", "benchmark-mismatch", "premature-completion", "retries", "conflicting-edits", "drift"}
-	local selected = table.clone(cfg.rules or rules)
-	local function pick(context)
-		local items = {{act = "done", label = "Done"}, {act = "all", label = "Use all rules"}}
-		for _, rule in ipairs(rules) do
-			table.insert(items, {value = rule, label = string.gsub(rule, "-", " "), detail = table.find(selected, rule) and "On" or "Off"})
-		end
-		context:pick({placeholder = "Overseer rules", items = items}):next(function(choice, _, next_cx)
-			if not choice or not focus_unchanged(scope, next_cx) then return end
-			if choice.act == "all" or choice.act == "done" then
-				cfg.rules = choice.act == "done" and #selected < #rules and selected or nil
-				back(next_cx)
-				return
-			end
-			local index = table.find(selected, choice.value)
-			if not index then table.insert(selected, choice.value)
-			elseif #selected > 1 then table.remove(selected, index)
-			else next_cx:toast("info", "Overseer", "Keep at least one rule enabled") end
-			pick(next_cx)
-		end)
-	end
-	pick(cx)
-end
 function overseer.advanced(scope, b, snapshot, cfg, cx)
 	local items = {
 		{act = "done", label = "Done"},
 		{act = "cadence", label = "Review cadence…", detail = cfg.cadence},
 		{act = "calls", label = "Call limit…", detail = cfg.maxCalls and tostring(cfg.maxCalls) or "Unlimited"},
-		{act = "rules", label = "Rules…", detail = cfg.rules and table.concat(cfg.rules, ", ") or "All rules"},
 	}
-	if cfg.mode == "steer" or cfg.mode == "enforce" then
-		table.insert(items, {act = "guards", label = cfg.mode == "enforce" and "Disable guards" or "Enable guards",
-			detail = "Block tool calls that fail deterministic checks"})
-	end
 	local function back(next_cx) overseer.advanced(scope, b, snapshot, cfg, next_cx) end
 	cx:pick({placeholder = "Advanced settings", items = items}):next(function(choice, _, next_cx)
 		if not choice or not focus_unchanged(scope, next_cx) then return end
 		if choice.act == "done" then overseer.configure(scope, b, snapshot, cfg, next_cx)
-		elseif choice.act == "guards" then
-			cfg.mode = cfg.mode == "enforce" and "steer" or "enforce"
-			back(next_cx)
-		elseif choice.act == "rules" then overseer.pick_rules(scope, cfg, next_cx, back)
 		elseif choice.act == "cadence" then
 			next_cx:pick({placeholder = "Review cadence", items = {
 				{value = "checkpoints", label = "Checkpoints", detail = "Recommended"},
@@ -4117,6 +4087,11 @@ function overseer.advanced(scope, b, snapshot, cfg, cx)
 	end)
 end
 function overseer.configure(scope, b, snapshot, cfg, cx)
+	if cfg.backend ~= "acp" or not text_value(cfg.agent) or not text_value(cfg.model) then
+		overseer.configure_acp(scope, b, snapshot, cfg, cx)
+		return
+	end
+	if not overseer.modes[cfg.mode] then cfg.mode = "steer" end
 	local mode = overseer.modes[cfg.mode]
 	local items = {
 		{act = "save", label = snapshot.config and "Save changes" or ("Enable " .. mode)},
@@ -4124,27 +4099,24 @@ function overseer.configure(scope, b, snapshot, cfg, cx)
 		{act = "advise", label = "Snitch", detail = "Notify me without sending corrections"},
 		{act = "scope", label = "Scope…", detail = "Fleet, this session or one worker"},
 		{act = "acp", label = "Harness, model and effort…", detail = "Choose a reviewer and see its access requirements"},
-		{act = "advanced", label = "Advanced…", detail = "Review cadence, call limit, rules and Autopilot guards"},
+		{act = "advanced", label = "Advanced…", detail = "Review cadence and call limit"},
 	}
-	if cfg.backend == "acp" then
-		if overseer.supports_evidence(cfg.agent) then
-			table.insert(items, cfg.workspace == true
-				and {act = "access", label = "Use evidence only", detail = "Review redacted evidence without tools"}
-				or {act = "access", label = "Allow workspace access", detail = "Let the reviewer inspect project files and send data to its provider"})
-		else
-			cfg.workspace = true
-		end
-		table.insert(items, {act = "local", label = "Use local rules", detail = "Check locally without a model"})
+	if overseer.supports_evidence(cfg.agent) then
+		table.insert(items, cfg.workspace == true
+			and {act = "access", label = "Use evidence only", detail = "Send recorded evidence without workspace access"}
+			or {act = "access", label = "Allow workspace access", detail = "Let the reviewer inspect project files and send data to its provider"})
+	else
+		cfg.workspace = true
 	end
 	local summary = overseer.summary({config = cfg})
 	if overseer.needs_consent(snapshot.config, cfg) then
 		local action = snapshot.config and "Save & share" or "Enable & share"
 		items[1].label = action .. " · " .. summary
-		items[1].detail = "Redacted evidence leaves this machine for the reviewer's provider."
+		items[1].detail = "Recorded session evidence is sent to the reviewer's provider."
 		if cfg.workspace then
 			local tools = string.lower(cfg.agent) == "omp" and "omp Auto approves all tool calls, including commands and edits."
-				or "Auto may run commands and edit files under the harness policy."
-			items[1].detail = "Unredacted project files may reach the provider. " .. tools
+				or "Auto may run commands and edit files."
+			items[1].detail = "Project files may reach the provider. " .. tools
 		end
 	else
 		items[1].detail = summary
@@ -4156,8 +4128,7 @@ function overseer.configure(scope, b, snapshot, cfg, cx)
 		if act == "scope" then overseer.pick_scope(scope, b, snapshot, cfg, next_cx); return end
 		if act == "acp" then overseer.configure_acp(scope, b, snapshot, cfg, next_cx); return end
 		if act == "advanced" then overseer.advanced(scope, b, snapshot, cfg, next_cx); return end
-		if act == "local" then cfg.backend, cfg.model, cfg.agent, cfg.effort, cfg.workspace = "local", "rules", nil, nil, nil
-		elseif act == "access" then cfg.workspace = cfg.workspace ~= true or nil
+		if act == "access" then cfg.workspace = cfg.workspace ~= true or nil
 		else cfg.mode = act end
 		overseer.configure(scope, b, snapshot, cfg, next_cx)
 	end)
@@ -4203,7 +4174,6 @@ function overseer.decision(scope, b, decision, offset, snapshot, cx)
 	local message = text_value(decision.message) or "Overseer finding"
 	local configured = type(snapshot.config) == "table" and snapshot.state ~= "paused"
 	local pending = decision.action == "pending"
-	local blocked = decision.action == "blocked"
 	local items = {
 		{act = "dismiss", label = "Dismiss", detail = clip("Dismiss this finding: " .. message)},
 	}
@@ -4212,8 +4182,6 @@ function overseer.decision(scope, b, decision, offset, snapshot, cx)
 		if text_value(decision.workerId) then
 			table.insert(items, {act = "interrupt", label = "Interrupt (confirmed)", detail = "Interrupt the monitored worker"})
 		end
-	elseif blocked and configured then
-		table.insert(items, {act = "override", label = "Override (confirmed)", detail = "Override this blocked finding for the current revision"})
 	end
 	table.insert(items, {act = "back", label = "Back to history"})
 	cx:pick({placeholder = clip(tostring(decision.rule or "Finding") .. " · " .. message), items = items}):next(function(choice, _, next_cx)
@@ -4240,17 +4208,6 @@ function overseer.decision(scope, b, decision, offset, snapshot, cx)
 					local outcome = overseer.delivery(next_snapshot, decision.id)
 					local kind, title = overseer.delivery_toast("intervention", outcome)
 					done_cx:toast(kind, title, overseer.summary(next_snapshot))
-				end)
-			end)
-		elseif choice.act == "override" then
-			if stale or not blocked or not configured then
-				next_cx:toast("info", "Overseer", stale and "Decision is stale" or "Decision is not actionable")
-				return
-			end
-			confirm(next_cx, "Override this Overseer finding?", "Override", clip(message), function(confirm_cx)
-				if not focus_unchanged(scope, confirm_cx) then return end
-				overseer.action(scope, b, {action = "override", id = decision.id, confirmed = true}, confirm_cx, function(_, done_cx)
-					done_cx:toast("success", "Overseer override applied")
 				end)
 			end)
 		elseif choice.act == "interrupt" then

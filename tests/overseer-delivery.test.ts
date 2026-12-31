@@ -46,7 +46,7 @@ function decision(binding:CoordinatorBinding,overrides:Partial<Decision>={}):Dec
  return {
   rule:'drift',message:'Check',evidence:'evidence',id:'decision-1',
   coordinatorId:binding.id,generation:binding.generation,revision:1,at:Date.now(),
-  model:'rules',action:'pending',usage:{calls:1,tokens:0,cost:null,latencyMs:0},
+  model:'overseer-model',action:'pending',usage:{calls:1,tokens:0,cost:null,latencyMs:0},
   ...overrides,
  }
 }
@@ -54,7 +54,7 @@ function decision(binding:CoordinatorBinding,overrides:Partial<Decision>={}):Dec
 function register(b:Broker,binding:CoordinatorBinding,d:Decision,overrides:Partial<Policy>={}){
  const store=new OverseerStore(b.store.db)
  store.save({
-  coordinatorId:binding.id,config:{scope:'fleet',mode:'steer',cadence:'manual',backend:'local',model:'rules'},
+  coordinatorId:binding.id,config:acpConfig({scope:'fleet',mode:'steer'}),
   paused:false,epoch:'epoch-1',usage:{calls:0,tokens:0,cost:null,latencyMs:0},revision:0,
   generation:binding.generation,project:'test',...overrides,
  })
