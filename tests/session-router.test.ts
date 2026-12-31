@@ -207,6 +207,31 @@ test('reopening a completed turn skips orphaned questions with and without exist
  expect(b.store.pendingWakesForWorker(worker.id)).toEqual([])
 })
 
+test('redrive after report_done skips the cancelled permission and redelivers the result and durable question',async()=>{
+ const b=setup(),s=b.sessions,events=record(b.winSubs,launch.windowKey)
+ const owner=s.attach(launch)
+ const worker=b.store.createWorker({...launch,coordinatorId:owner.id,task:'Ask',status:'running'})
+ const dispatch=b.store.createDispatch({workerId:worker.id,task:worker.task})
+ const approval=b.askCoordinator(worker.id,dispatch.id,'Approve the deploy?',['Allow','Deny'],'permission')
+ const durable=b.askCoordinator(worker.id,dispatch.id,'Which branch?',['main','topic'],'question')
+ const [approvalQuestion,durableQuestion]=b.store.pendingQuestionsForWorker(worker.id)
+ const receipt=b.reportDone(worker.id,dispatch.id,{outcome:'done',subject:'Done',summary:'Result'}) as any
+ expect(receipt.ok).toBe(true)
+ expect(await approval).toBe('error: worker turn ended')
+ expect(b.store.getQuestion(approvalQuestion.id)?.status).toBe('cancelled')
+ expect(b.store.getQuestion(durableQuestion.id)?.status).toBe('pending')
+ s.detach(owner)
+ events.length=0
+ expect(s.attach({...launch,connection:'reopen'}).id).toBe(owner.id)
+ const redriven=events.filter(e=>e.type==='wake_coordinator').map(e=>e.wake?.text??'')
+ expect(redriven.some(text=>text.includes(approvalQuestion.id))).toBe(false)
+ expect(redriven.some(text=>text.includes(durableQuestion.id))).toBe(true)
+ expect(redriven.some(text=>text.includes('Result')&&!text.includes('reply_to_worker'))).toBe(true)
+ expect(b.store.pendingQuestionsForWorker(worker.id).map(q=>q.id)).toEqual([durableQuestion.id])
+ expect(b.replyToWorker(durableQuestion.id,'main')).toEqual({ok:true})
+ expect(await durable).toBe('main')
+})
+
 test('pane switch cancels pending mail and redrives only pending messages to a verified reconnect',()=>{
  const b=setup(),s=b.sessions,windowEvents=record(b.winSubs,launch.windowKey)
  const owner=s.attach(launch)

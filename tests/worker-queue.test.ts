@@ -436,7 +436,7 @@ test.each(['background work','live decision'])('expired idle TTL cannot evict a 
  const checked=Promise.withResolvers<void>(),stopped=Promise.withResolvers<void>()
  Object.defineProperty(rt,'hasBackgroundWork',{get(){checked.resolve();return pin==='background work'}})
  rt.stop=async()=>stopped.resolve()
- const answer=pin==='live decision'?b.askCoordinator(worker_id,dispatch_id,'Continue?', ['yes','no']):undefined
+ const answer=pin==='live decision'?b.askCoordinator(worker_id,dispatch_id,'Continue?', ['yes','no'],'question'):undefined
  b.reportDone(worker_id,dispatch_id,report)
  rt.prompts[0].resolve()
  await checked.promise

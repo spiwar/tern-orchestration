@@ -2267,7 +2267,7 @@ export class Broker implements RuntimeHooks{
   const settled=this.store.db.transaction(():Settlement=>{
    this.store.finishDispatch(dispatchId,status,reported)
    const worker=this.store.updateWorker(workerId,{status,summary:undefined,reportPath:undefined,filesModified:[],...patch,settledAt:now()})
-   const questions=this.store.pendingQuestionsForWorker(workerId).filter(q=>q.dispatchId===dispatchId&&(status!=='done'||!this.questions.has(q.id)))
+   const questions=this.store.pendingQuestionsForWorker(workerId).filter(q=>q.dispatchId===dispatchId&&(status!=='done'||!this.questions.has(q.id)||q.kind!=='question'))
    const retracted=questions.filter(q=>status!=='failed'||q.kind!=='question').flatMap(q=>this.store.cancelQuestionAndWakes(q))
    if(wake===undefined)return{worker,questions,retracted}
    if(this.store.hasPendingWorkerMessages(workerId)){
