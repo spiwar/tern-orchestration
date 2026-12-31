@@ -2127,7 +2127,7 @@ export class Broker implements RuntimeHooks{
   }
   const preferences=workerPreferences(this.opts.dataDir)
   const paneMode=binding?this.paneModes.get(pane)??this.coordinators.modeOf(binding.id):!this.coordinators.current(pane)?this.paneModes.get(pane):undefined
-  const mode=preferences.mode??normalizePermissionMode(input.mode)??paneMode??'ask'
+  const mode=preferences.mode??normalizePermissionMode(input.mode)??paneMode??(binding?.provider==='omp'?'auto':'ask')
   const receipt=this.store.db.transaction(()=>{
    const name=sanitizeWorkerName(input.name)??generateWorkerName(this.workerNames(pane,windowKey,binding))
    const w=this.store.createWorker({id:workerId,name,windowKey,task:input.task,pane,cwd,agent,model,effort:input.effort,mode,status:'queued',worktreePath,worktreeBranch,coordinatorId:binding?.id})

@@ -250,6 +250,20 @@ test.each([
  ])
 })
 
+test('native omp delegates to Vibe with smart approval unless the coordinator explicitly asks',async()=>{
+ const {b,calls}=await setup({vibe:{PARITY_INITIAL_MODE:'ask'}})
+ const binding=b.attachCoordinator({provider:'omp',pane:'native',windowKey:'win',connection:'from',sessionId:'omp-session'})
+ const delegate=async()=>{
+  const {dispatch_id}=await b.delegate({agent:'vibe',task:'Inspect permissions',cwd:dir},binding)
+  return settledWorker(b,dispatch_id)
+ }
+ expect(await delegate()).toMatchObject({status:'done',mode:'auto',currentMode:'smart-approve'})
+ expect(calls('vibe').filter(c=>['session/set_config_option','session/prompt'].includes(c.method)).map(c=>c.params.value??c.method))
+  .toEqual(['smart-approve','session/prompt'])
+ b.coordinators.setMode(binding.id,'ask')
+ expect(await delegate()).toMatchObject({status:'done',mode:'ask',currentMode:'ask'})
+})
+
 test('AGY Auto selects Vibe smart-approve before prompting on new and loaded sessions despite stale mode updates',async()=>{
  const {b,env,calls}=await setup({vibe:{PARITY_LOAD:'load'}})
  const source={provider:'agy',pane:'source',windowKey:'win',connection:'from',sessionId:'agy-session'}
