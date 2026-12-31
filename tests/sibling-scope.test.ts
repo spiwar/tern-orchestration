@@ -16,13 +16,13 @@ async function unavailable(response:Response){
 }
 
 scope('the start snapshot and live sibling routes exclude self, other owners, dismissed and higher-privilege workers',async({b,owner,spawn,finish,post})=>{
- const foreign=await spawn('Foreign',otherOwner(b,owner)),hidden=await spawn('Hidden'),admin=await spawn('Admin'),peer=await spawn('Peer')
+ const foreign=await spawn('Foreign',otherOwner(b,owner)),hidden=await spawn('Hidden'),admin=await spawn('Admin'),peer=await spawn('Peer',owner,'ask')
  for(const worker of [foreign,admin])await post(worker,'progress',{text:'Restricted activity'})
  await post(peer,'progress',{text:'Checking route handlers'})
  await finish(hidden)
  expect(b.dismissWorker(hidden.id).ok).toBe(true)
  b.store.updateWorker(admin.id,{mode:'full-access'})
- const sender=await spawn('Sender')
+ const sender=await spawn('Sender',owner,'ask')
  expect(sender.rt.prompt).toContain(peer.id)
  expect(sender.rt.prompt).toContain('Checking route handlers')
  expect(sender.rt.prompt).not.toMatch(/Restricted activity|Original summary/)
@@ -94,7 +94,7 @@ scope('stopping a completed worker preserves its results but prevents replies an
 })
 
 scope('only a correlated untrusted answer can reach a more privileged requester within the owner ceiling',async({b,owner,spawn,post})=>{
- const sender=await spawn('Sender'),peer=await spawn('Peer')
+ const sender=await spawn('Sender'),peer=await spawn('Peer',owner,'ask')
  b.store.updateWorker(sender.id,{mode:'full-access'})
  const receipt=await (await post(sender,'message',{to:peer.id,message:'Which file?'})).json()
  expect(receipt.delivery).toBe('steered')

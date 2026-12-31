@@ -251,3 +251,105 @@ scenario('a late implicit answer wakes the completed asker once without an autom
  expect(sender.rt.starts).toEqual([sender.dispatchId])
  expect(b.store.pendingWakesForCoordinator(owner.id)).toEqual(wakes)
 })
+
+scenario('negotiated peer steering wins before the scheduled tool-boundary bridge',async({b,spawn,post})=>{
+ const sender=await spawn('Editor'),target=await spawn('Reviewer')
+ target.rt.armPeerSteerSchedule()
+ const question=await (await post(sender,'message',{to:target.id,message:'Which branch?'})).json()
+ expect(question).toMatchObject({delivery:'steered',worker_id:target.id})
+ expect(target.rt.steers).toHaveLength(1)
+ expect(target.rt.steers[0]).toContain('Which branch?')
+ expect(target.rt.peerSteerTake).toBeUndefined()
+})
+
+scenario('declined peer steering batches every queued prompt at the tool boundary without side turns or new dispatches',async({b,spawn,post,finish})=>{
+ const sender=await spawn('Editor'),target=await spawn('Reviewer')
+ target.rt.onSteer=async()=>false
+ target.rt.armPeerSteerSchedule()
+ const ask=async(message:string)=>(await post(sender,'message',{to:target.id,message})).json()
+ const one=await ask('First question'),two=await ask('Second question')
+ expect([one.delivery,two.delivery]).toEqual(['waiting_for_tool','waiting_for_tool'])
+ expect(target.rt.steers).toHaveLength(2)
+ expect(target.rt.peers).toEqual([])
+ expect(b.store.dispatchesFor(target.id)).toHaveLength(1)
+ const batch=target.rt.peerSteerTake!()!
+ expect(batch).toContain(one.message_id)
+ expect(batch).toContain(two.message_id)
+ expect(batch).toContain('First question')
+ expect(batch).toContain('Second question')
+ expect(batch.indexOf('First question')).toBeLessThan(batch.indexOf('Second question'))
+ expect(mail(b,target)).toHaveLength(2)
+ await finish(target)
+ expect(target.rt.peers).toEqual([])
+ expect(b.store.dispatchesFor(target.id)).toHaveLength(1)
+ expect(mail(b,target)).toHaveLength(2)
+})
+
+scenario('a runtime without negotiated peer steering still schedules the tool-boundary bridge',async({b,spawn,post})=>{
+ const sender=await spawn('Editor'),target=await spawn('Reviewer')
+ Object.assign(target.rt,{peerSteer:undefined})
+ target.rt.armPeerSteerSchedule()
+ const question=await (await post(sender,'message',{to:target.id,message:'Status?'})).json()
+ expect(question).toMatchObject({delivery:'waiting_for_tool',worker_id:target.id})
+ expect(target.rt.steers).toEqual([])
+ expect(target.rt.peerSteerTake!()).toContain('Status?')
+})
+
+scenario('a boundary-claimed question accepts a reply_to routed back through the sender bridge fallback',async({b,spawn,post})=>{
+ const sender=await spawn('Editor'),target=await spawn('Reviewer')
+ for(const worker of [sender,target]){
+  worker.rt.onSteer=async()=>false
+  worker.rt.armPeerSteerSchedule()
+ }
+ const question=await (await post(sender,'message',{to:target.id,message:'Which branch?'})).json()
+ expect(question).toMatchObject({delivery:'waiting_for_tool',worker_id:target.id})
+ expect(target.rt.peerSteerTake!()).toContain('Which branch?')
+ const reply=await (await post(target,'message',{reply_to:question.message_id,message:'Use trunk'})).json()
+ expect(reply).toMatchObject({delivery:'waiting_for_tool',worker_id:sender.id})
+ expect(reply.message_id).not.toBe(question.message_id)
+ const back=sender.rt.peerSteerTake!()!
+ expect(back).toContain('Use trunk')
+ expect(back).toContain(question.message_id)
+ expect(sender.rt.peers).toEqual([])
+ expect(target.rt.peers).toEqual([])
+ expect(b.store.dispatchesFor(sender.id)).toHaveLength(1)
+ expect(b.store.dispatchesFor(target.id)).toHaveLength(1)
+ expect(mail(b,sender)).toMatchObject([
+  {id:question.message_id,from:sender.id,to:target.id,body:'Which branch?'},
+  {id:reply.message_id,from:target.id,to:sender.id,replyTo:question.message_id,body:'Use trunk'}
+ ])
+})
+
+scenario('stopping the target invalidates the scheduled bridge claim',async({b,spawn,post})=>{
+ const sender=await spawn('Editor'),target=await spawn('Reviewer')
+ target.rt.onSteer=async()=>false
+ target.rt.armPeerSteerSchedule()
+ expect(await (await post(sender,'message',{to:target.id,message:'Status?'})).json()).toMatchObject({delivery:'waiting_for_tool'})
+ await b.stopWorker(target.id,{close:true})
+ expect(target.rt.peerSteerTake!()).toBeUndefined()
+})
+
+scenario('a stale sender dispatch invalidates the scheduled bridge claim',async({b,spawn,post,finish})=>{
+ const sender=await spawn('Editor'),target=await spawn('Reviewer')
+ target.rt.onSteer=async()=>false
+ target.rt.armPeerSteerSchedule()
+ expect(await (await post(sender,'message',{to:target.id,message:'Status?'})).json()).toMatchObject({delivery:'waiting_for_tool'})
+ await finish(sender)
+ await b.sendToWorker(sender.id,'Next task')
+ expect(target.rt.peerSteerTake!()).toBeUndefined()
+})
+
+scenario('steering bridge toggle off keeps busy peer mail on the idle queue',async({b,spawn,post,finish})=>{
+ process.env.TERN_ORCH_STEERING_BRIDGE='0'
+ const sender=await spawn('Editor'),target=await spawn('Reviewer')
+ target.rt.onSteer=async()=>false
+ target.rt.armPeerSteerSchedule()
+ const question=await (await post(sender,'message',{to:target.id,message:'Status?'})).json()
+ expect(question).toMatchObject({delivery:'queued',worker_id:target.id})
+ expect(target.rt.peerSteerTake).toBeUndefined()
+ await finish(target)
+ await until(()=>target.rt.peers.length>0)
+ expect(target.rt.peers[0]).toContain('Status?')
+ expect(target.rt.peers[0]).toContain(question.message_id)
+ expect(b.store.dispatchesFor(target.id)).toHaveLength(1)
+})

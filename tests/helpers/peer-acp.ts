@@ -24,7 +24,7 @@ rl.on('line',line=>{
   case 'initialize':
    reply({protocolVersion:1,agentCapabilities:{loadSession:scenario==='missing'?undefined:scenario==='invalid'?'true':true},_meta:{steering:{supported:true}}})
    break
-  case 'session/new':openings.push(method);reply({sessionId});break
+  case 'session/new':openings.push(method);reply(scenario==='vibe'?{sessionId,modes:{availableModes:[{id:'auto-approve'}],currentModeId:'auto-approve'}}:{sessionId});break
   case 'session/load':
    openings.push(method)
    sessionId=params.sessionId
@@ -52,6 +52,16 @@ rl.on('line',line=>{
    prompts.push(text)
    if(text==='disconnect')process.exit(0)
    if(text==='hold'||text==='reject cancel'){held=id;message('pending');break}
+   if(text==='steer'||text==='steer tools'){
+    held=id
+    if(text==='steer tools'){
+     update('tool_call',{title:'Alpha',toolCallId:'alpha'})
+     update('tool_call',{title:'Beta',toolCallId:'beta'})
+    }
+    message('held')
+    break
+   }
+   if(text==='fail cancel'){held=id;message('held');break}
    if(text==='mixed'||text==='no answer'){
     message('Checking')
     update('agent_thought_chunk',{content:{type:'text',text:'private'}})
@@ -100,8 +110,11 @@ rl.on('line',line=>{
   case '_session/steering':reply({outcome:params.prompt[0].text});break
   case 'session/cancel':
    cancels++
-   message('late')
-   if(prompts.at(-1)==='reject cancel'){
+   if(prompts.at(-1)==='hold'||prompts.at(-1)==='reject cancel')message('late')
+   if(prompts.at(-1)==='fail cancel'){
+    send({id:held,error:{code:-32603,message:'Internal failure'}})
+    held=undefined
+   }else if(prompts.at(-1)==='reject cancel'){
     send({id:held,error:{code:-32800,message:'Request cancelled'}})
     held=undefined
    }else finish(held,'cancelled')

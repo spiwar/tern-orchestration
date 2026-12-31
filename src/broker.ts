@@ -61,6 +61,7 @@ export interface RuntimeLike{
  restorePeerTurn?(text:string,signal:AbortSignal):Promise<string>
  peerTurn?(text:string,signal:AbortSignal):Promise<string>
  peerSteer?(text:string):Promise<boolean>
+ schedulePeerSteer?(take:()=>string|undefined):boolean
  readonly promptEnded?:boolean
  activeTools?():{id:string;label:string}[]
  waitForToolBoundary?(toolIds:Iterable<string>,signal?:AbortSignal):Promise<'settled'|'aborted'>
@@ -2661,6 +2662,15 @@ export class Broker implements RuntimeHooks{
   const turn=this.inFlight.get(id)
   return !this.closed&&!!turn&&!this.stoppedTurns.has(turn)&&!this.interrupting.has(id)&&!this.runtimes.get(id)?.promptEnded&&
    !!this.store.activeDispatchFor(id)&&!this.store.hasPendingQuestion(id)
+ }
+ scheduleSiblingSteer(id:string,take:()=>string|undefined):boolean{
+  if(!steeringBridgeEnabled(this.opts.dataDir)||!this.siblingSteerable(id)||this.pendingSteers.has(id))return false
+  const rt=this.runtimes.get(id)
+  if(!rt?.schedulePeerSteer)return false
+  return rt.schedulePeerSteer(()=>{
+   if(this.runtimes.get(id)!==rt||!this.siblingSteerable(id)||this.pendingSteers.has(id))return undefined
+   return take()
+  })
  }
  siblingAvailable(id:string){
   return !this.closed&&!this.draining.has(id)&&!this.taskBusy(id)&&!this.store.hasPendingQuestion(id)&&

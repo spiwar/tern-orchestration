@@ -98,6 +98,12 @@ function toolDiffs(content:unknown):ToolDiff[]{
 function cancelAnswer(answer:string){return /^(?:cancel$|error:)/i.test(answer)}
 
 const CLAUDE_AUTH_ERROR='Claude Code authentication required. Run `claude auth login` in a Tern terminal, then retry the worker. Claude Desktop sign-in is separate.'
+const peerSteerResume='\n\nAfter handling the peer message above, resume your assigned task where you left off.'
+function peerSteerCancellation(error:unknown){
+ if(typeof error!=='object'||error===null)return false
+ const {code,name,message}=error as {code?:unknown;name?:unknown;message?:unknown}
+ return code===-32800||name==='AbortError'||typeof message==='string'&&/cancel/i.test(message)
+}
 function nonBlank(value:unknown):value is string{return typeof value==='string'&&value.trim()!==''}
 function workId(id:unknown):id is string{return typeof id==='string'&&id.length>0}
 function cancelled(state:unknown){return typeof state==='string'&&/^(cancelled|canceled|stopped|interrupted|aborted)$/i.test(state)}
@@ -141,6 +147,7 @@ function toolOutput(u:any){
 }
 
 export type SteerResult=boolean|'startedNewTurn'
+type PeerSteerSchedule={dispatch:string;sessionId:string;phase:'waiting'|'claimed';take:()=>string|undefined;text?:string}
 export class AcpWorkerRuntime{
  client?:AcpClient; sessionId?:string; output=''; executing=false
  private readonly recentTools=new RecentToolCalls()
@@ -157,6 +164,8 @@ export class AcpWorkerRuntime{
  private promptResult?:{stopReason?:string;usage?:unknown}
  private cancelled=false
  private steers=new Set<Promise<SteerResult>>()
+ private peerSteerSchedule?:PeerSteerSchedule
+ private peerSteerOpen=false
  private peer?:{output:string;messageId?:string;cancel:()=>void}
  private peerOnly=false
  private replaying=false
@@ -266,7 +275,24 @@ export class AcpWorkerRuntime{
    }
    if(this.cancelled)return
    this.checkMode()
-   try{await this.prompt(prompt,dispatch.images)}finally{
+   this.peerSteerOpen=true
+   try{
+    let text=prompt,images=dispatch.images
+    for(;;){
+     let claim:string|undefined
+     try{
+      await this.prompt(text,images)
+      claim=this.consumePeerSteer(dispatch.id)
+     }catch(e){
+      claim=this.consumePeerSteer(dispatch.id)
+      if(claim===undefined||!peerSteerCancellation(e))throw e
+     }
+     if(claim===undefined)break
+     text=claim;images=undefined
+    }
+   }finally{
+    this.peerSteerOpen=false
+    if(this.peerSteerSchedule?.dispatch===dispatch.id)this.peerSteerSchedule=undefined
     while(this.steers.size)await Promise.all(this.steers)
    }
    await this.optionUpdate
@@ -297,6 +323,54 @@ export class AcpWorkerRuntime{
  }
  async peerSteer(text:string):Promise<boolean>{
   return this.profile.steering==='acp-steering'&&await this.steer(text)!==false
+ }
+ schedulePeerSteer(take:()=>string|undefined):boolean{
+  if(!this.peerSteerable)return false
+  const dispatch=this.currentDispatch,sessionId=this.sessionId!
+  const existing=this.peerSteerSchedule
+  if(existing&&existing.dispatch===dispatch&&existing.sessionId===sessionId){
+   if(existing.phase==='claimed'){
+    let text:string|undefined
+    try{text=take()}catch{return true}
+    if(text)existing.text=(existing.text?existing.text+'\n\n':'')+text
+   }
+   return true
+  }
+  const schedule:PeerSteerSchedule={dispatch,sessionId,phase:'waiting',take}
+  this.peerSteerSchedule=schedule
+  void this.waitPeerSteer(schedule)
+  return true
+ }
+ private get peerSteerable(){
+  return this.peerSteerOpen&&this.executing&&this.prompting&&!this.opening&&!this.cancelled&&!this.peer&&!this.peerOnly&&
+   !!this.client&&!this.client.closed&&!!this.sessionId&&!!this.currentDispatch&&!this.pendingRequests.size
+ }
+ private peerSteerLive(schedule:PeerSteerSchedule){
+  return this.peerSteerSchedule===schedule&&this.peerSteerable&&this.currentDispatch===schedule.dispatch&&this.sessionId===schedule.sessionId
+ }
+ private clearPeerSteer(schedule:PeerSteerSchedule){
+  if(this.peerSteerSchedule===schedule)this.peerSteerSchedule=undefined
+ }
+ private consumePeerSteer(dispatchId:string){
+  const schedule=this.peerSteerSchedule
+  if(!schedule||schedule.dispatch!==dispatchId||schedule.phase!=='claimed')return undefined
+  this.peerSteerSchedule=undefined
+  return this.cancelled?undefined:(schedule.text??'')+peerSteerResume
+ }
+ private async waitPeerSteer(schedule:PeerSteerSchedule){
+  for(;;){
+   if(!this.peerSteerLive(schedule)){this.clearPeerSteer(schedule);return}
+   const ids=this.activeTools().map(tool=>tool.id)
+   if(!ids.length)break
+   if(await this.waitForToolBoundary(ids)==='aborted'){this.clearPeerSteer(schedule);return}
+  }
+  if(!this.peerSteerLive(schedule)){this.clearPeerSteer(schedule);return}
+  let text:string|undefined
+  try{text=schedule.take()}catch{this.clearPeerSteer(schedule);return}
+  if(!text){this.clearPeerSteer(schedule);return}
+  schedule.phase='claimed'
+  schedule.text=text
+  this.client!.send({jsonrpc:'2.0',method:'session/cancel',params:{sessionId:schedule.sessionId}})
  }
  async restorePeerTurn(text:string,signal:AbortSignal):Promise<string>{
   signal.throwIfAborted()

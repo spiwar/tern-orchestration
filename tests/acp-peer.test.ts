@@ -23,6 +23,9 @@ function setup(agent='omp',scenario='warm'){
  const peer=(text:string,controller=new AbortController())=>rt.peerTurn(text,controller.signal)
  return {rt,start,peer,events,tools}
 }
+async function waitForEvent(rt:AcpWorkerRuntime,events:string[],event:string){
+ while(!events.includes(event))await once(rt.client!,'notification')
+}
 
 test('peer answer uses only the final segment and leaves assignment hooks and output intact',async()=>{
  const {rt,start,peer,events}=setup()
@@ -200,4 +203,104 @@ test.each(['omp','agy'])('%s active mail never creates another session prompt',a
  await rt.client!.request('test/finish')
  await task
  expect((await rt.client!.request('test/log')).prompts).toEqual(['mail','hold'])
+})
+
+test('vibe peer steer cancels the held prompt and resumes with peer text before the assignment finishes',async()=>{
+ const {rt,start,events}=setup('vibe','vibe')
+ await start('first')
+ events.length=0
+ const task=start('steer')
+ await waitForEvent(rt,events,'steer:message:held')
+ expect(rt.schedulePeerSteer(()=>'peer note')).toBe(true)
+ await task
+ const log=await rt.client!.request('test/log')
+ const resumed=events.findIndex(e=>e.startsWith('steer:message:peer note')),done=events.findIndex(e=>e.startsWith('steer:done:'))
+ expect(log.cancels).toBe(1)
+ expect(log.openings).toEqual(['session/new'])
+ expect(log.prompts.length).toBe(3)
+ expect(log.prompts.slice(0,2)).toEqual(['first','steer'])
+ expect(log.prompts[2].startsWith('peer note')).toBe(true)
+ expect(resumed).toBeGreaterThanOrEqual(0)
+ expect(done).toBeGreaterThan(resumed)
+ expect(events.filter(e=>e.startsWith('steer:done:'))).toHaveLength(1)
+})
+
+test('vibe peer steer waits for parallel tools before cancelling the held prompt',async()=>{
+ const {rt,start,events}=setup('vibe','vibe')
+ await start('first')
+ events.length=0
+ const task=start('steer tools')
+ await waitForEvent(rt,events,'steer tools:message:held')
+ expect(rt.schedulePeerSteer(()=>'peer note')).toBe(true)
+ const complete=(toolCallId:string)=>rt.client!.request('test/update',{sessionId:'warm',update:{sessionUpdate:'tool_call_update',toolCallId,status:'completed'}})
+ await complete('alpha')
+ expect((await rt.client!.request('test/log')).cancels).toBe(0)
+ await complete('beta')
+ await task
+ const log=await rt.client!.request('test/log')
+ expect(log.cancels).toBe(1)
+ expect(log.prompts.length).toBe(3)
+ expect(log.prompts.slice(0,2)).toEqual(['first','steer tools'])
+ expect(log.prompts[2].startsWith('peer note')).toBe(true)
+ expect(events.filter(e=>e.startsWith('steer tools:done:'))).toHaveLength(1)
+})
+
+test('vibe peer steer withdrawn with undefined never cancels the held prompt',async()=>{
+ const {rt,start,events}=setup('vibe','vibe')
+ await start('first')
+ events.length=0
+ const task=start('steer tools')
+ await waitForEvent(rt,events,'steer tools:message:held')
+ rt.schedulePeerSteer(()=>undefined)
+ const complete=(toolCallId:string)=>rt.client!.request('test/update',{sessionId:'warm',update:{sessionUpdate:'tool_call_update',toolCallId,status:'completed'}})
+ await complete('alpha')
+ await complete('beta')
+ await rt.client!.request('test/finish')
+ await task
+ expect(events.filter(e=>e.startsWith('steer tools:done:'))).toHaveLength(1)
+ expect(await rt.client!.request('test/log')).toMatchObject({cancels:0,prompts:['first','steer tools']})
+})
+
+test('vibe peer steer loses to an explicit user stop',async()=>{
+ const {rt,start,events}=setup('vibe','vibe')
+ await start('first')
+ events.length=0
+ const task=start('steer tools')
+ await waitForEvent(rt,events,'steer tools:message:held')
+ expect(rt.schedulePeerSteer(()=>'peer note')).toBe(true)
+ await rt.cancel()
+ await task
+ expect(await rt.client!.request('test/log')).toMatchObject({cancels:1,prompts:['first','steer tools']})
+})
+
+test('vibe claimed peer steer continues when the cancelled prompt rejects with -32800',async()=>{
+ const {rt,start,events}=setup('vibe','vibe')
+ await start('first')
+ events.length=0
+ const task=start('reject cancel')
+ await waitForEvent(rt,events,'reject cancel:message:pending')
+ expect(rt.schedulePeerSteer(()=>'peer note')).toBe(true)
+ await task
+ const log=await rt.client!.request('test/log')
+ expect(log.cancels).toBe(1)
+ expect(log.prompts.length).toBe(3)
+ expect(log.prompts.slice(0,2)).toEqual(['first','reject cancel'])
+ expect(log.prompts[2].startsWith('peer note')).toBe(true)
+ expect(events.filter(e=>e.startsWith('reject cancel:done:'))).toHaveLength(1)
+ expect(events.filter(e=>e.startsWith('reject cancel:error:'))).toHaveLength(0)
+})
+
+test('vibe claimed peer steer propagates an unrelated cancel failure without resuming',async()=>{
+ const {rt,start,events}=setup('vibe','vibe')
+ await start('first')
+ events.length=0
+ const task=start('fail cancel')
+ await waitForEvent(rt,events,'fail cancel:message:held')
+ expect(rt.schedulePeerSteer(()=>'peer note')).toBe(true)
+ await task
+ const log=await rt.client!.request('test/log')
+ expect(log.cancels).toBe(1)
+ expect(log.prompts).toEqual(['first','fail cancel'])
+ expect(events.filter(e=>e.startsWith('fail cancel:error:'))).toHaveLength(1)
+ expect(events.filter(e=>e.startsWith('fail cancel:done:'))).toHaveLength(0)
 })

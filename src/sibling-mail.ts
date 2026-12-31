@@ -7,7 +7,7 @@ import {now,rid,type ToolEvent,type WorkerPeerMessage,type WorkerRecord} from '.
 
 type Mail={message:WorkerPeerMessage;owner:string;fromDispatch:string;toDispatch:string;state:'steering'|'queued'|'delivered'}
 type Turn={mail:Mail;abort:AbortController}
-type Receipt={message_id:string;worker_id:string;delivery:'steered'|'queued'|'woken'|'unavailable';reason?:string}
+type Receipt={message_id:string;worker_id:string;delivery:'steered'|'queued'|'woken'|'unavailable'|'waiting_for_tool';reason?:string}
 
 class MailError extends Error{
  constructor(message:string,readonly status=403){super(message)}
@@ -198,15 +198,32 @@ export class SiblingMail{
    }
    rt=this.broker.runtimes.get(m.to)
   }
+  mail.state='queued'
+  this.pending.set(m.id,mail)
+  if(this.broker.scheduleSiblingSteer(m.to,()=>this.takeSteerable(m.to))){
+   this.broker.relaySibling(m)
+   return {...receipt,delivery:'waiting_for_tool'}
+  }
   if(rt?!rt.peerTurn:!this.broker.canRestoreSibling(m.to)){
+   this.pending.delete(m.id)
    if(m.replyTo)this.broker.relaySibling(m)
    return this.unavailable(m,rt?'Worker does not support side turns':'Worker has no warm or restorable session')
   }
-  mail.state='queued'
-  this.pending.set(m.id,mail)
   this.broker.relaySibling(m)
   this.drain(m.to)
   return {...receipt,delivery:this.turns.get(m.to)?.mail===mail?'woken':'queued'}
+ }
+
+ private takeSteerable(workerId:string):string|undefined{
+  const texts:string[]=[]
+  for(const [id,mail] of this.pending){
+   if(mail.message.to!==workerId||mail.state!=='queued')continue
+   if(!this.valid(mail)){this.pending.delete(id);continue}
+   texts.push(prompt(mail.message,false))
+   mail.state='delivered'
+   if(mail.message.replyTo)this.pending.delete(id)
+  }
+  return texts.length?texts.join('\n\n'):undefined
  }
 
  drain(workerId:string){

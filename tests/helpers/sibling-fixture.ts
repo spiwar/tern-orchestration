@@ -3,7 +3,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import type {RuntimeHooks,RuntimeStartOptions} from '../../src/acp-runtime'
 import {Broker,type RuntimeLike} from '../../src/broker'
-import type {CoordinatorBinding,DispatchRecord,WorkerRecord} from '../../src/types'
+import type {CoordinatorBinding,DispatchRecord,NormalizedPermissionMode,WorkerRecord} from '../../src/types'
 
 class SiblingRuntime implements RuntimeLike{
  supportsSteer=true
@@ -18,6 +18,8 @@ class SiblingRuntime implements RuntimeLike{
  steers:string[]=[]
  peers:string[]=[]
  steer?:RuntimeLike['steer']
+ schedulePeerSteer?:RuntimeLike['schedulePeerSteer']
+ peerSteerTake?:()=>string|undefined
  onSteer=async(_text:string)=>true
  onPeer=async(_text:string,_signal:AbortSignal)=>'Peer answer'
  constructor(readonly worker:WorkerRecord,private hooks:RuntimeHooks,readonly options:RuntimeStartOptions,private restore:{answer:SiblingRuntime['onPeer']}){
@@ -32,6 +34,9 @@ class SiblingRuntime implements RuntimeLike{
   return this.turn.promise
  }
  peerSteer(text:string){this.steers.push(text);return this.onSteer(text)}
+ armPeerSteerSchedule(){
+  this.schedulePeerSteer=take=>{this.peerSteerTake=take;return true}
+ }
  peerTurn(text:string,signal:AbortSignal){this.peers.push(text);return this.onPeer(text,signal)}
  restorePeerTurn(text:string,signal:AbortSignal){this.peers.push(text);return this.restore.answer(text,signal)}
  async stop(){this.stopped=true;this.turn.resolve()}
@@ -43,7 +48,7 @@ export interface SiblingFixture{
  owner:CoordinatorBinding
  runtimes:SiblingRuntime[]
  restore:{answer:SiblingRuntime['onPeer']}
- spawn(name:string,binding?:CoordinatorBinding):Promise<SiblingWorker>
+ spawn(name:string,binding?:CoordinatorBinding,mode?:NormalizedPermissionMode):Promise<SiblingWorker>
  post(worker:SiblingWorker,path:string,body?:object,token?:string):Promise<Response>
  finish(worker:SiblingWorker,outcome?:'done'|'failed'):Promise<void>
  close():Promise<void>
@@ -69,8 +74,8 @@ export async function siblingFixture(idleRuntimeMs?:number):Promise<SiblingFixtu
  try{
   await b.start()
   const owner=b.attachCoordinator({pane:'main',windowKey:'window',connection:'owner',provider:'omp',sessionId:'main',cwd:dataDir})
-  async function spawn(name:string,binding=owner):Promise<SiblingWorker>{
-   const {worker_id:id,dispatch_id:dispatchId}=await b.delegate({name,task:`Review ${name}`,agent:'codex',cwd:dataDir},binding)
+  async function spawn(name:string,binding=owner,mode?:NormalizedPermissionMode):Promise<SiblingWorker>{
+   const {worker_id:id,dispatch_id:dispatchId}=await b.delegate({name,task:`Review ${name}`,agent:'codex',cwd:dataDir,mode},binding)
    const rt=runtimes.find(r=>r.worker.id===id)!
    return {id,dispatchId,token:rt.token,rt}
   }
