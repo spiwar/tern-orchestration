@@ -4301,6 +4301,16 @@ tern.on("agent_finished", function(ev, cx)
 	end
 	post_event("agent_finished", ev)
 end)
+pcall(tern.on, "pane_exited", function(ev, cx)
+	local pane = pane_key(ev.pane)
+	local _, live = wake_agent(pane, cx)
+	if live ~= "exited" and pane_alive(cx.session:pane(ev.pane)) then
+		sync_event_pane(ev, cx)
+		return
+	end
+	observe_queued(pane, "exited")
+	sync_event_pane(ev, cx)
+end)
 pcall(tern.on, "notification_action", function(ev, cx)
 	if not ev or type(ev.id) ~= "string" or string.sub(ev.id, 1, 5) ~= "orch:" then return end
 	if ev.pane and cx and cx.session and type(cx.session.clear_alert) == "function" then

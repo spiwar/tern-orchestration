@@ -331,6 +331,73 @@ tick(0)
 assert(#acknowledgements == 1 and acknowledgements[1] == "a")
 `))
 
+test('pane_exited releases queued input without ACK when the pane reads dead and replays on a live replacement',()=>run(wakeHarness+`
+cx.agents.try_ask = function(_, pane, text)
+	table.insert(calls, text)
+	agent.state = "working"
+	return {status = "queued"}
+end
+enqueue("a")
+tick(0)
+assert(queued_wakes["1"] and #acknowledgements == 0)
+agent.alive, agent.state = false, "idle"
+panes[1] = {pane = 1, program = "agent", kind = "agent", exited = 1}
+events.pane_exited({pane = 1, status = 1}, cx)
+assert(not queued_wakes["1"] and not next(sent_wakes) and #acknowledgements == 0)
+assert(pending_wakes["1"] and #pending_wakes["1"] == 1 and not pending_wakes["1"][1].sent)
+agent.alive = true
+panes[1] = {pane = 1, program = "agent", kind = "agent"}
+local owner, item = table.clone(me), wake("a")
+owner.generation, item.generation, agent.state = 8, 8, "idle"
+handle({type = "snapshot", bindings = {owner}, wakes = {item}}, cx)
+tick(0)
+assert(queued_wakes["1"] and #acknowledgements == 0 and #calls == 2)
+change("idle")
+tick(0)
+assert(#acknowledgements == 1 and acknowledgements[1] == "a" and not pending_wakes["1"])
+`))
+
+test('a late pane_exited on attach never clears a live replacement delivery',()=>run(wakeHarness+`
+cx.agents.try_ask = function(_, pane, text)
+	table.insert(calls, text)
+	agent.state = "working"
+	return {status = "queued"}
+end
+enqueue("a")
+tick(0)
+assert(queued_wakes["1"] and #acknowledgements == 0)
+local reads = 0
+local pane_read = cx.session.pane
+cx.session.pane = function(_, id) reads += 1 return pane_read(_, id) end
+events.pane_exited({pane = 1, status = 1}, cx)
+assert(reads >= 2 and queued_wakes["1"] and not next(sent_wakes) and #acknowledgements == 0)
+assert(pending_wakes["1"] and #pending_wakes["1"] == 1 and not pending_wakes["1"][1].sent)
+change("idle")
+tick(0)
+assert(#acknowledgements == 1 and acknowledgements[1] == "a")
+`))
+
+test('pane_exited on a gone pane releases queued input without ACK and drops the stale pane icon',()=>run(wakeHarness+`
+cx.agents.try_ask = function(_, pane, text)
+	table.insert(calls, text)
+	agent.state = "working"
+	return {status = "queued"}
+end
+enqueue("a")
+tick(0)
+sync_panes(cx)
+assert(queued_wakes["1"] and pane_sources["1"])
+local reads = 0
+local pane_read = cx.session.pane
+cx.session.pane = function(_, id) reads += 1 return pane_read(_, id) end
+agents = {}
+panes[1] = nil
+events.pane_exited({pane = 1, status = 1}, cx)
+assert(reads >= 2)
+assert(not queued_wakes["1"] and not next(sent_wakes) and #acknowledgements == 0)
+assert(not pane_sources["1"] and pending_wakes["1"] and not pending_wakes["1"][1].sent)
+`))
+
 test('queued wakes replay on replacement after pane close or generation change without an early ACK',()=>run(wakeHarness+`
 cx.agents.try_ask = function(_, pane, text)
 	table.insert(calls, text)
