@@ -6,7 +6,7 @@ import {AcpWorkerRuntime} from '../src/acp-runtime'
 import {Broker} from '../src/broker'
 import {Store} from '../src/db'
 import {apc,TspProxy,type TspEvents} from '../src/tsp-proxy'
-import type {CoordinatorBinding,DispatchRecord,TrayWorkerSnapshot} from '../src/types'
+import type {CoordinatorBinding,DispatchRecord,TrayWorkerSnapshot,WorkerView} from '../src/types'
 import {WorkerComposer,deliveryNotice} from '../src/worker-composer'
 import {WorkerQuestion,questionFields} from '../src/worker-questions'
 
@@ -509,4 +509,29 @@ test('an expired question cannot be answered by a late action or block a replace
  p.dispatch('orch.worker_question='+next.id+':cancel',{})
  expect(replies).toEqual([next.id])
  expect(await replacement).toEqual({action:'cancel'})
+})
+
+const stateSchema={required:['strategy'],properties:{
+ strategy:{type:'string',title:'Strategy',oneOf:[{const:'fast',title:'Fast'},{const:'safe',title:'Safe'}]}
+}}
+const stateQuestion=(id:string,workerId:string,status:'pending'|'answered'='pending')=>({
+ id,workerId,dispatchId:'d',question:'Pick',status,createdAt:2,fields:questionFields(stateSchema)
+})
+const stateView=(questions:any[])=>({questions}) as WorkerView
+
+test('composer form state survives view refreshes and cleans up answered questions',()=>{
+ const c=new WorkerComposer('a')
+ c.sync(stateView([stateQuestion('q1','a')]))
+ const form=c.forms.get('q1')!
+ expect(form).toBeDefined()
+ form.action('option:0:0')
+ c.sync(stateView([stateQuestion('q1','a')]))
+ expect(c.forms.get('q1')).toBe(form)
+ expect(c.forms.size).toBe(1)
+ c.sync(stateView([stateQuestion('q1','a','answered')]))
+ expect(c.forms.size).toBe(0)
+ c.sync(stateView([stateQuestion('q2','a')]))
+ expect(c.forms.size).toBe(1)
+ expect(c.forms.get('q1')).toBeUndefined()
+ expect(c.forms.get('q2')).toBeDefined()
 })

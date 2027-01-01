@@ -1,5 +1,5 @@
 import type {QueuedWorkerMessage,WorkerView} from './types'
-import {WorkerQuestion,type WorkerNode} from './worker-questions'
+import {WorkerQuestion,workerAskDialog,type WorkerNode} from './worker-questions'
 
 type Paste={id:number;at:number;text:string;preview:string}
 type Draft={text:string;cursor:number;pastes:Paste[]}
@@ -147,6 +147,7 @@ export class WorkerComposer{
  private disposed=false
  private restoreStarted=false
  readonly forms=new Map<string,WorkerQuestion>()
+ openQuestionId:string|undefined
  notice?:Notice
  constructor(readonly workerId:string,private events:ComposerEvents={},private changed:()=>void=()=>{},private refresh:()=>void=()=>{}){}
  get editor(){const {text,cursor}=this.draft;return {text,cursor}}
@@ -163,6 +164,7 @@ export class WorkerComposer{
   const questions=(view.questions??[]).filter(q=>q.workerId===this.workerId&&q.status==='pending'&&q.fields?.length)
   for(const id of this.forms.keys())if(!questions.some(q=>q.id===id))this.forms.delete(id)
   for(const q of questions)if(!this.forms.has(q.id))this.forms.set(q.id,new WorkerQuestion(q))
+  if(this.openQuestionId&&!this.forms.has(this.openQuestionId))this.openQuestionId=undefined
  }
  async restore(){
   if(this.restoreStarted||!this.events.loadDraft)return
@@ -306,7 +308,13 @@ export class WorkerComposer{
  async answer(value:string){
   const [id,...parts]=value.split(':'),form=this.forms.get(id)
   if(!form||form.busy||!this.events.replyWorker)return
-  const answer=form.action(parts.join(':'))
+  const verb=parts.join(':')
+  if(verb==='open'){
+   this.openQuestionId=id
+   this.changed()
+   return
+  }
+  const answer=form.action(verb)
   this.changed()
   if(!answer)return
   const ok=await this.events.replyWorker(this.workerId,id,answer).catch(()=>false)
@@ -318,6 +326,9 @@ export class WorkerComposer{
   }
   this.changed()
   this.refresh()
+ }
+ askDialog(readOnly:boolean):WorkerNode|undefined{
+  return workerAskDialog(this.forms,this.openQuestionId,readOnly,this.workerId)
  }
  private browse(delta:number){
   if(!this.history.length||(!this.browsing&&delta>0))return

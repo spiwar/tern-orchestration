@@ -93,23 +93,86 @@ export class WorkerQuestion{
   if(answer)this.busy=true
   return answer
  }
- render(readOnly:boolean):WorkerNode{
-  const id=this.root,disabled=readOnly||this.busy
-  const button=(verb:string,text:string):WorkerNode=>({id:id+'.'+verb.replaceAll(':','.'),k:'button',p:{text,disabled,
-   actions:disabled?undefined:{click:'orch.worker_question='+this.question.id+':'+verb}}})
-  const children:WorkerNode[]=[{id:id+'.prompt',k:'text',p:{text:this.question.question}}]
+ private fieldNodes(readOnly:boolean):WorkerNode[]{
+  const id=this.root,disabled=readOnly||this.busy,nodes:WorkerNode[]=[]
   this.fields.forEach((field,i)=>{
    const key=id+'.'+i,choices=options(field),value=this.values.get(field.id)
-   children.push({id:key+'.label',k:'text',p:{text:field.title+(field.required?' *':'')+(field.description?' · '+field.description:'')}})
-   if(!choices.length)children.push({id:key+'.input',k:'editor',p:{text:value??'',cursor:this.cursors.get(field.id)??0,readonly:disabled,
-    sendable:false,placeholder:field.multi?'JSON array':field.type,maxLines:5}})
-   choices.forEach(({value:option,label},j)=>{
+   const label=field.title+(field.required?' *':'')+(field.description?' · '+field.description:'')
+   if(!choices.length){
+    nodes.push({id:key,k:'col',p:{role:'omp.ask.field'},c:[
+     {id:key+'.label',k:'text',p:{role:'omp.ask.label',text:label}},
+     {id:key+'.well',k:'col',p:{role:'omp.field'},c:[
+      {id:key+'.input',k:'editor',p:{text:typeof value==='string'?value:'',cursor:this.cursors.get(field.id)??0,readonly:disabled,
+       sendable:false,placeholder:field.multi?'JSON array':field.type,maxLines:5}}
+     ]}
+    ]})
+    return
+   }
+   const pills=choices.map(({value:option,label:text},j)=>{
     const selected=Array.isArray(value)?value.includes(option):value===option
-    children.push(button('option:'+i+':'+j,(field.multi?selected?'☑ ':'☐ ':selected?'◉ ':'○ ')+label))
+    const mark=field.multi?selected?'☑ ':'☐ ':selected?'◉ ':'○ '
+    return {id:key+'.option.'+j,k:'button',p:{role:'omp.ask.pill',text:mark+text,disabled,
+     actions:disabled?undefined:{click:'orch.worker_question='+this.question.id+':option:'+i+':'+j}}}
    })
+   nodes.push({id:key,k:'col',p:{role:'omp.ask.field'},c:[
+    {id:key+'.label',k:'text',p:{role:'omp.ask.label',text:label}},
+    {id:key+'.pills',k:'row',p:{role:'omp.ask.pills'},c:pills}
+   ]})
   })
-  if(this.error)children.push({id:id+'.error',k:'text',p:{text:this.error,tone:'error'}})
-  if(!readOnly)children.push({id:id+'.actions',k:'row',c:[button('submit','Submit'),button('decline','Decline'),button('cancel','Cancel')]})
-  return {id,k:'card',p:{role:'omp.ask.card',head:'Worker question'},c:children}
+  return nodes
  }
+ renderOpen(readOnly:boolean):WorkerNode{
+  const id=this.root,children:WorkerNode[]=[
+   {id:id+'.prompt',k:'text',p:{role:'omp.ask.legend',text:this.question.question}},
+   ...this.fieldNodes(readOnly)
+  ]
+  if(this.error)children.push({id:id+'.error',k:'text',p:{role:'omp.ask.error',text:this.error}})
+  return {id:id+'.open',k:'col',p:{role:'omp.ask.open'},c:children}
+ }
+ renderFold():WorkerNode{
+  const id=this.root
+  return {id:id+'.fold',k:'col',p:{role:'omp.ask.fold',actions:{click:'orch.worker_question='+this.question.id+':open'}},c:[
+   {id:id+'.fold.head',k:'row',p:{role:'omp.ask.fold.head'},c:[
+    {id:id+'.fold.mark',k:'text',p:{role:'omp.ask.fold.mark',text:'○'}},
+    {id:id+'.fold.question',k:'text',p:{role:'omp.ask.fold.question',text:this.question.question}}
+   ]}
+  ]}
+ }
+ actionButton(id:string,verb:string,text:string,readOnly:boolean):WorkerNode{
+  const disabled=readOnly||this.busy
+  return {id,k:'button',p:{role:'omp.btn',text,disabled,
+   actions:disabled?undefined:{click:'orch.worker_question='+this.question.id+':'+verb}}}
+ }
+ render(readOnly:boolean):WorkerNode{
+  const id=this.root,children:WorkerNode[]=[{id:id+'.body',k:'col',p:{role:'omp.ask.card.body'},c:[this.renderOpen(readOnly)]}]
+  children.push({id:id+'.actions',k:'row',p:{role:'omp.actions'},c:[
+   this.actionButton(id+'.submit','submit','Submit',readOnly),
+   this.actionButton(id+'.decline','decline','Decline',readOnly),
+   this.actionButton(id+'.cancel','cancel','Cancel',readOnly)
+  ]})
+  return {id,k:'col',p:{role:'omp.ask.card'},c:children}
+ }
+}
+
+export function workerAskDialog(forms:Map<string,WorkerQuestion>,openId:string|undefined,readOnly:boolean,workerId:string):WorkerNode|undefined{
+ const list=[...forms.values()]
+ if(!list.length)return
+ const open=list.find(form=>form.question.id===openId)??list[0]
+ const folded=list.filter(form=>form!==open)
+ const id='orch.worker.ask.'+workerId+'.'+open.question.id
+ const body:WorkerNode[]=[open.renderOpen(readOnly),...folded.map(form=>form.renderFold())]
+ const actions:WorkerNode[]=[]
+ if(folded.length){
+  const position=list.indexOf(open)+1
+  actions.push({id:id+'.progress',k:'text',p:{role:'omp.ask.card.progress',text:`${position} of ${list.length}`}})
+ }
+ actions.push({id:id+'.spacer',k:'spacer',p:{}})
+ actions.push(open.actionButton(id+'.decline','decline','Decline',readOnly))
+ actions.push(open.actionButton(id+'.cancel','cancel','Cancel',readOnly))
+ actions.push(open.actionButton(id+'.submit','submit','Submit',readOnly))
+ const card:WorkerNode[]=[
+  {id:id+'.body',k:'col',p:{role:'omp.ask.card.body'},c:body},
+  {id:id+'.actions',k:'row',p:{role:'omp.actions'},c:actions}
+ ]
+ return {id,k:'col',p:{role:'omp.dock.dialog'},c:[{id:id+'.card',k:'col',p:{role:'omp.ask.card'},c:card}]}
 }

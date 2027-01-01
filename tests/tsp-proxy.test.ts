@@ -13,7 +13,8 @@ import {imageBlob} from '../src/read-image-preview'
 import {SessionIdentityTracker} from '../src/session-identity'
 import {InspectorIdentity} from '../src/inspector-identity'
 import {TraySession} from '../src/tray-session'
-import type {CoordinatorBinding,NativeAgent,ToolEvent,TrayWorkerSnapshot,WorkerView,WorkerThumbnail} from '../src/types'
+import type {CoordinatorBinding,NativeAgent,QuestionRecord,ToolEvent,TrayWorkerSnapshot,WorkerView,WorkerThumbnail} from '../src/types'
+import {questionFields,WorkerQuestion} from '../src/worker-questions'
 import {widgetNode,type WidgetSpec} from '../src/widget-nodes'
 import {fleetJobs} from '../src/fleet-chrome'
 import type {BackgroundJob} from '../src/background-jobs'
@@ -11039,4 +11040,122 @@ for(const [kind,label] of [['receipt','a worker receipt'],['question','an ordina
  expect(ui.nodes.has(wrap)).toBe(false)
  if(kind==='receipt')expect(ui.nodes.has('orch.receipt.wake.0')).toBe(false)
  expect(main.some(id=>id.startsWith('orch.row.')||id.startsWith('orch.agent.wrap.')||id.startsWith('orch.receipt.'))).toBe(false)
+})
+
+const formSchema={required:['strategy'],properties:{
+ strategy:{type:'string',title:'Strategy',oneOf:[{const:'fast',title:'Fast'},{const:'safe',title:'Safe'}]},
+ note:{type:'string',title:'Note'}
+}}
+const formQuestion=(id:string,workerId:string):QuestionRecord=>({
+ id,workerId,dispatchId:'d',question:'Pick a strategy',status:'pending',createdAt:2,
+ fields:questionFields(formSchema)
+})
+const roleChildren=(ui:ReturnType<typeof wireTree>,id:string,role:string)=>(ui.children(id)??[]).filter(child=>ui.props(child)?.role===role)
+const formView=(id:string,questions:QuestionRecord[]):WorkerView=>({...screenDetail(id),questions})
+const inlineDockMount=[
+ ['add','main','acp',null,{id:'main',k:'col'}],
+ ['add','dock','acp',null,{id:'dock',k:'col'}],
+ ['add','dock.composer','dock',null,{id:'dock.composer',k:'col',p:{role:'omp.composer'},c:[
+  {id:'dock.composer.editor',k:'col',p:{role:'omp.editor'},c:[
+   {id:'dock.composer.editor.line',k:'row',p:{role:'omp.composer.line'},c:[{id:'dock.composer.editor.line.input',k:'editor'}]},
+  ]},
+ ]}],
+]
+
+test('dedicated worker screen mounts structured forms as a dock dialog without duplicating them in main',async()=>{
+ const {p,injected}=setup([w('a','running')],async id=>formView(id,[formQuestion('q1',id)]))
+ p.input(inlineHello)
+ acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col'}],composerMount])
+ await p.openWorkerChat('a')
+ const ui=wireTree()
+ for(const frame of injected)if(frame.startsWith('\x1b_tsp;f;'))ui.apply(frameOps(frame))
+ const dialogs=roleChildren(ui,'dock','omp.dock.dialog')
+ expect(dialogs).toHaveLength(1)
+ const cards=roleChildren(ui,dialogs[0],'omp.ask.card')
+ expect(cards).toHaveLength(1)
+ const actions=roleChildren(ui,cards[0],'omp.actions')
+ expect(actions).toHaveLength(1)
+ const footerTexts=(ui.children(actions[0])??[]).map(id=>ui.props(id)?.text).filter(Boolean)
+ expect(footerTexts).toContain('Submit')
+ expect(footerTexts).toContain('Decline')
+ expect(footerTexts).toContain('Cancel')
+ expect(roleChildren(ui,'main','omp.ask.card')).toHaveLength(0)
+})
+
+test('inline worker composer with a real dock mounts structured forms as a same-parent dock dialog',async()=>{
+ const {p,injected}=setup([w('a','running')],async id=>formView(id,[formQuestion('q1',id)]))
+ const ui=wireTree()
+ ui.apply(acpOps(p,1,inlineDockMount))
+ await p.openWorkerChat('a')
+ for(const frame of injected)if(frame.startsWith('\x1b_tsp;f;'))ui.apply(frameOps(frame))
+ const dockChildren=ui.children('dock')??[]
+ const composers=dockChildren.filter(id=>ui.props(id)?.role==='omp.composer'||id==='dock.composer')
+ expect(composers.length).toBeGreaterThan(0)
+ const dialogs=roleChildren(ui,'dock','omp.dock.dialog')
+ expect(dialogs).toHaveLength(1)
+ const cards=roleChildren(ui,dialogs[0],'omp.ask.card')
+ expect(cards).toHaveLength(1)
+ const actions=roleChildren(ui,cards[0],'omp.actions')
+ expect(actions).toHaveLength(1)
+ const footerTexts=(ui.children(actions[0])??[]).map(id=>ui.props(id)?.text).filter(Boolean)
+ expect(footerTexts).toContain('Submit')
+ expect(footerTexts).toContain('Decline')
+ expect(footerTexts).toContain('Cancel')
+ expect(roleChildren(ui,'main','omp.ask.card')).toHaveLength(0)
+})
+
+test('workerChatBlocks falls back to inline forms only when no forms map is provided',()=>{
+ const view=formView('a',[formQuestion('q1','a')])
+ const withForms=workerChatBlocks(view,false,'acp',true,new Map([['q1',new WorkerQuestion(view.questions![0])]]))
+ expect(withForms.some(n=>n.p?.role==='omp.ask.card')).toBe(false)
+ const withoutForms=workerChatBlocks(view,false,'acp',true)
+ expect(withoutForms.some(n=>n.p?.role==='omp.ask.card')).toBe(true)
+})
+
+test('read-only worker screens render the actions footer without mutation actions',async()=>{
+ const injected:string[]=[]
+ const p=new TspProxy({workers:()=>[w('a','running')],readOnly:()=>true,action(){},
+  workerView:async id=>formView(id,[formQuestion('q1',id)])},s=>{if(s.startsWith('\x1b_tsp;f;'))injected.push(s)})
+ p.input(inlineHello)
+ acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col'}],composerMount])
+ await p.openWorkerChat('a')
+ const ui=wireTree()
+ for(const frame of injected)if(frame.startsWith('\x1b_tsp;f;'))ui.apply(frameOps(frame))
+ const dialogs=roleChildren(ui,'dock','omp.dock.dialog')
+ expect(dialogs).toHaveLength(1)
+ const cards=roleChildren(ui,dialogs[0],'omp.ask.card')
+ expect(cards).toHaveLength(1)
+ const footers=roleChildren(ui,cards[0],'omp.actions')
+ expect(footers).toHaveLength(1)
+ const footerButtons=(ui.children(footers[0])??[]).map(id=>ui.props(id)!).filter(p=>p.role==='omp.btn')
+ expect(footerButtons.length).toBeGreaterThan(0)
+ expect(footerButtons.every(p=>p.disabled===true||p.actions===undefined)).toBe(true)
+ const descendantButtons=(id:string):string[]=>{
+  const node=ui.nodes.get(id)
+  if(!node)return []
+  return [...(node.k==='button'?[id]:[]),...(node.children??[]).flatMap(descendantButtons)]
+ }
+ const buttons=descendantButtons(dialogs[0]).map(id=>ui.props(id)!)
+ expect(buttons.length).toBeGreaterThan(0)
+ expect(buttons.every(n=>n.disabled===true||n.actions===undefined)).toBe(true)
+})
+
+test('answered structured forms are cleaned up from the dock dialog on refresh',async()=>{
+ const question=formQuestion('q1','a')
+ let view=formView('a',[question])
+ const {p,injected}=setup([w('a','running')],async()=>view)
+ p.input(inlineHello)
+ acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col'}],composerMount])
+ await p.openWorkerChat('a')
+ let ui=wireTree()
+ for(const frame of injected)if(frame.startsWith('\x1b_tsp;f;'))ui.apply(frameOps(frame))
+ expect(roleChildren(ui,'dock','omp.dock.dialog')).toHaveLength(1)
+ view=formView('a',[{...question,status:'answered'}])
+ injected.length=0
+ p.workersUpdated()
+ await settleMicrotasks()
+ ui=wireTree()
+ for(const frame of injected)if(frame.startsWith('\x1b_tsp;f;'))ui.apply(frameOps(frame))
+ expect(roleChildren(ui,'dock','omp.dock.dialog')).toHaveLength(0)
+ expect(roleChildren(ui,'main','omp.ask.card')).toHaveLength(0)
 })

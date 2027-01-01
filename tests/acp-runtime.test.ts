@@ -944,7 +944,7 @@ test('settled calls retract only matching approvals and wakes across nested sess
  expect(pending()).toHaveLength(0)
  await client.request('test/send',{id:6,method:'elicitation/create',params:{sessionId:'nested',message:'Which file?',requestedSchema:{properties:{file:{type:'string'}}}}})
  const [form]=pending()
- expect(new WorkerQuestion(form).render(false).c?.[0].p?.text).toContain('Subagent Verifier requests input')
+ expect(new WorkerQuestion(form).renderOpen(false).c?.[0].p?.text).toContain('Subagent Verifier requests input')
  expect(b.replyToWorker(form.id,'cancel').ok).toBe(true)
  await update('root','subagent_update',{sessionId:agyChild,title:'Exit checker'})
  const interaction=agyChild+':interaction_choice'

@@ -1156,8 +1156,8 @@ export function workerChatBlocks({worker:w,dispatches,tools,transcript,plan=w.pl
  if(w.error)blocks.push(txt(`${id}.error`,'',w.error,{tone:'error'}))
  for(const q of questions??[]){
   if(q.status!=='pending'||!q.fields?.length||q.workerId!==w.id)continue
-  const form=forms?forms.get(q.id):new WorkerQuestion(q)
-  if(form)blocks.push(form.render(readOnly))
+  if(forms)continue
+  blocks.push(new WorkerQuestion(q).render(readOnly))
  }
  for(const message of queuedMessages??[]){
   const key=`${id}.queued.${message.id}`
@@ -1324,7 +1324,7 @@ function rosterItem({id,ref,label,detail,status,tools,ms=0,worker}:RosterRow){
 }
 type WorkerScreen={
  id:string;workerId:string;sequence:number;acked:number
- composer:ViewNode;tray:ViewNode;chat:ViewNode[];peek:string|null;dirty:boolean;draftDirty:boolean;todo?:ViewNode
+ composer:ViewNode;ask?:ViewNode;tray:ViewNode;chat:ViewNode[];peek:string|null;dirty:boolean;draftDirty:boolean;todo?:ViewNode
  fleet:FleetChrome;agents:AgentSheet
 }
 const workerScreenPrefix='orch.worker.screen.'
@@ -2090,6 +2090,7 @@ export class TspProxy{
  private workerChat:ViewNode[]=[]
  private workerViewIds:string[]=[]
  private workerComposer?:ViewNode
+ private workerAsk?:ViewNode
  private composers=new Map<string,WorkerComposer>()
  private review=new WorkerReview(()=>{
   if(this.screen)this.screen.dirty=true
@@ -5904,21 +5905,26 @@ export class TspProxy{
   if(screen&&(screen.sequence-screen.acked>=(this.credits??2)||
    (!screen.dirty&&!screen.draftDirty&&!this.pendingView)))return
   const ops:any[]=[],readOnly=this.events.readOnly?.()??false
+  const fresh=!screen
   if(!screen){
    if(this.peekRef){this.peekRef=null;this.dirty=true}
    this.review.unmount()
    const id=workerScreenPrefix+(++this.screenSerial)
    const composer=this.buildWorkerComposer(worker,readOnly)
+   const ask=this.state(worker.id).askDialog(readOnly)
    const tray=this.screenTray(null)
    const todo=workerHudNode(this.effectiveWorkerPlan(this.pendingView))
-   screen=this.screen={id,workerId:worker.id,sequence:0,acked:0,composer,tray,chat:[],peek:null,agents:{},fleet:new FleetChrome(this.events,()=>{if(this.screen){this.screen.dirty=true;this.flushWorkerChat()}}),dirty:false,draftDirty:false,todo}
+   screen=this.screen={id,workerId:worker.id,sequence:0,acked:0,composer,ask,tray,chat:[],peek:null,agents:{},fleet:new FleetChrome(this.events,()=>{if(this.screen){this.screen.dirty=true;this.flushWorkerChat()}}),dirty:false,draftDirty:false,todo}
    this.injectOps([...this.receiptVisibilityOps(true),...this.inlineAgentOps()])
    this.flushWidgets()
    this.writeInjected(apc('o',{id,mode:'screen',inline:true,title:workerName(worker),role:'omp.session',chat:true,font:'sans'}))
    const css=avatarCss+'\n[data-role="omp.composer.bar"] > .sf-place, [data-role="omp.composer.bar"] > .sf-caption { display: none; }'
    this.writeInjected(tspOutput('s',{sf:id,name:'orch-avatars',css},'orchscreen',this.apcLimit))
+   const dockChildren:ViewNode[]=[row('orch.hud.activity','omp.hud.activity',todo?[todo]:[]),tray]
+   if(ask)dockChildren.push(ask)
+   dockChildren.push(composer)
    ops.push(['add','main',id,null,col('main','',[])],
-    ['add','dock',id,null,col('dock','',[row('orch.hud.activity','omp.hud.activity',todo?[todo]:[]),tray,composer])],
+    ['add','dock',id,null,col('dock','',dockChildren)],
     ['add','layer',id,null,col('layer','',[])],['focus',workerInputId(worker.id)])
   }else if(screen.dirty){
    const composer=this.buildWorkerComposer(worker,readOnly)
@@ -5957,6 +5963,7 @@ export class TspProxy{
    screen.chat=blocks
    this.pendingView=undefined
   }
+  if(!fresh)this.syncScreenAsk(ops,screen,worker,readOnly)
   this.refreshWorkerMarkOps(ops,screen.chat,screen.workerId)
   this.review.draw(ops,readOnly,updateView,workerInputId(worker.id))
   this.syncAgentSheet(ops,this.events.workers(),screen.tray,screen)
@@ -5968,6 +5975,17 @@ export class TspProxy{
   for(const node of this.composerRoots(this.workerComposer))ops.push(['del',node.id])
   this.workerComposer=undefined
  }
+ private removeWorkerAsk(ops:any[]){
+  if(!this.workerAsk)return
+  ops.push(['del',this.workerAsk.id])
+  this.workerAsk=undefined
+ }
+ private syncScreenAsk(ops:any[],screen:WorkerScreen,worker:TrayWorkerSnapshot,readOnly:boolean){
+  const ask=this.state(worker.id).askDialog(readOnly)
+  if(screen.ask&&ask&&screen.ask.id===ask.id){updateView(ops,screen.ask,ask);screen.ask=ask;return}
+  if(screen.ask){ops.push(['del',screen.ask.id]);screen.ask=undefined}
+  if(ask){ops.push(['add',ask.id,'dock',screen.composer.id,ask]);screen.ask=ask}
+ }
  private composerRoots(composer:ViewNode){
   return this.surfaceKind==='omp'&&this.dockNodes.get(this.composerId!)?.props.role!=='omp.editor'?[composer]:composer.c!
  }
@@ -5978,6 +5996,7 @@ export class TspProxy{
   this.clearWorkerChat(ops)
   this.review.draw(ops,true,updateView,'')
   this.removeWorkerComposer(ops)
+  this.removeWorkerAsk(ops)
   for(const id of this.mainChildIds)ops.push(['set',id,{hidden:this.hiddenMainIds.has(id)}])
   for(const [id,hidden] of this.composerControls)ops.push(['set',id,{hidden}])
   ops.push(...this.receiptVisibilityOps(false),...this.widgetOps(),...this.readPreviewOps(),...this.inlineAgentOps(),...this.overseerOps(),...this.remoteApprovalOps(),...this.trayOps())
@@ -6005,11 +6024,15 @@ export class TspProxy{
   if(!this.workerRequest)return
   const worker=this.events.workers().find(w=>w.id===this.workerRequest?.id)
   if(!worker)return
-  const ops:any[]=[],composer=this.buildWorkerComposer(worker,this.events.readOnly?.()??false)
+  const ops:any[]=[],readOnly=this.events.readOnly?.()??false
+  const composer=this.buildWorkerComposer(worker,readOnly)
+  const ask=this.state(worker.id).askDialog(readOnly)
+  const askParent=this.composerId?this.dockNodes.get(this.composerId)?.parent??'dock':'dock'
   if(this.viewingWorkerId!==worker.id||!this.workerComposer){
    if(this.workerComposer){
     this.clearWorkerChat(ops)
     this.removeWorkerComposer(ops)
+    this.removeWorkerAsk(ops)
    }
    else{
     for(const id of [...this.mainChildIds,...this.composerControls.keys()])ops.push(['set',id,{hidden:true}])
@@ -6019,16 +6042,25 @@ export class TspProxy{
    this.viewingWorkerId=worker.id;this.peekRef=null;this.trayFocus=Math.max(this.trayFocus,nativeFocus??0)+1
    const line=this.composerLineId
    const anchor=line&&this.dockNodes.get(line)?.parent===this.composerId?line:null
+   if(ask)ops.push(['add',ask.id,askParent,this.composerId!,ask])
    for(const node of this.composerRoots(composer))ops.push(['add',node.id,this.composerId,anchor,node])
    ops.push(...this.widgetOps(),...this.readPreviewOps(),...this.inlineAgentOps(),...this.overseerOps(),...this.remoteApprovalOps(),...this.trayOps(),['focus',workerInputId(worker.id)])
    this.dirty=false
-  }else if(this.workerComposer)updateView(ops,this.workerComposer,composer)
+   this.workerAsk=ask
+  }else if(this.workerComposer){
+   updateView(ops,this.workerComposer,composer)
+   if(this.workerAsk&&ask&&this.workerAsk.id===ask.id){updateView(ops,this.workerAsk,ask);this.workerAsk=ask}
+   else{
+    if(this.workerAsk){ops.push(['del',this.workerAsk.id]);this.workerAsk=undefined}
+    if(ask){ops.push(['add',ask.id,askParent,this.composerId!,ask]);this.workerAsk=ask}
+   }
+  }
   this.workerComposer=composer
   if(this.pendingView&&this.mainSeen!==false){
    const view=this.pendingView
    this.workerHudPlan=this.effectiveWorkerPlan(view)
    const previews=this.workerReadPreviewsFor(worker.id)
-   const blocks=workerChatBlocks(view,this.events.readOnly?.(),this.surfaceKind,this.helloKinds?.has('json'),this.state(worker.id).forms,previews,this.helloKinds)
+   const blocks=workerChatBlocks(view,readOnly,this.surfaceKind,this.helloKinds?.has('json'),this.state(worker.id).forms,previews,this.helloKinds)
    this.syncWorkerReadBlocks(blocks)
    decorateWorkerReplies(blocks,view.worker.worktreePath||view.worker.cwd,this.helloKinds?.has('web')??true,this.emojiPack,{
     workerId:worker.id,
