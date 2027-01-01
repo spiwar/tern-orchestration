@@ -65,6 +65,9 @@ expect-node ".sf-button[data-id$='overseer-chat']"
 shot overseer-narrow-sessions
 size 1080 760 1
 shot overseer-sessions
+click ".sf-section[data-id$='decisions'] > .sf-section-head"
+plugins expect "The refresh test failed three times"
+click ".sf-section[data-id$='decisions'] > .sf-section-head"
 click ".sf-button[data-id$='overseer-chat']"
 plugins expect "Is the refresh fix ready to merge?"
 plugins expect "The cache still returns an expired session"

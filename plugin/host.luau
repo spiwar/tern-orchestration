@@ -1578,7 +1578,6 @@ local function overseer_decision_view(state, session, decision)
 	local id = decision.id
 	local action = string.lower(overseer_text(decision.action) or "")
 	local badge = overseer_action_badges[action]
-	local blocked = action == "blocked"
 	local stale = (type(decision.generation) == "number" and type(session.generation) == "number" and decision.generation ~= session.generation)
 		or (overseer_text(decision.coordinatorId) ~= nil and decision.coordinatorId ~= session.coordinatorId)
 	local pending = action == "pending" and not stale
@@ -1609,7 +1608,8 @@ local function overseer_decision_view(state, session, decision)
 		}))
 	end
 	local editing = overseer.editing
-	if editing and editing.coordinatorId == coord and editing.id == id then
+	local editing_this = editing and editing.coordinatorId == coord and editing.id == id
+	if editing_this then
 		local target = decision.workerId and (worker_name(session, decision.workerId) or decision.workerId) or "coordinator"
 		table.insert(children, ui.node("col", {key = "edit", gap = "xs"}, {
 			ui.node("editor", {key = "overseer-send-text", text = editing.text, cursor = utf16_len(editing.text), maxLines = 4, placeholder = "Edit the advice before sending", actions = {click = "overseer-send-focus"}}),
@@ -1619,7 +1619,7 @@ local function overseer_decision_view(state, session, decision)
 			}),
 		}))
 	end
-	return ui.node("col", {key = "overseer-decision-" .. id, role = "orch.panel.overseer.decision", gap = "xs"}, children)
+	return ui.node("col", {key = "overseer-decision-" .. id, role = "orch.panel.overseer.decision", gap = "xs"}, children), pending or editing_this
 end
 
 local function overseer_config_field(draft, name, label, placeholder)
@@ -1785,11 +1785,17 @@ local function overseer_session_view(state, session, pane)
 		}, {ui.node("text", {text = table.concat(names, "\n")})}))
 	end
 	if #session.history > 0 then
-		local rows = {}
+		local history = {}
 		for _, decision in ipairs(session.history) do
-			table.insert(rows, overseer_decision_view(state, session, decision))
+			local row, active = overseer_decision_view(state, session, decision)
+			table.insert(active and children or history, row)
 		end
-		table.insert(children, ui.node("col", {key = "decisions", gap = "sm"}, rows))
+		if #history > 0 then
+			local count = tostring(#history) .. (session.hasMore and "+" or "")
+			table.insert(children, ui.node("section", {
+				key = "decisions", head = "Past findings (" .. count .. ")", collapsible = true, collapsed = true,
+			}, history))
+		end
 	end
 	return ui.node("col", {key = "overseer-session-" .. coord, role = "orch.panel.session", gap = "xs"}, children)
 end
