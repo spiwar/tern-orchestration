@@ -4,13 +4,14 @@ import {LuauState} from 'luau-web'
 
 const plugin=readFileSync(new URL('../plugin/host.luau',import.meta.url),'utf8')
 const harness=String.raw`
-local events, inherited = {}, {TERN_ORCH_BUN = "orch-bun", TERN_EXE = "/real/tern"}
+local events, inherited = {}, {TERN_ORCH_BUN = "orch-bun", TERN_EXE = "/real/tern", HOME = "/home/test", USERPROFILE = "/home/test"}
 local function noop() end
 local tern = {
 	runtime = {os = "linux"}, plugin = {dir = "/plugins/orch", data = "/data"},
 	on = function(name, fn) events[name] = fn end,
 	getenv = function(name) return inherited[name] end,
-	fs = {exists = function() return true end}, process = {run = noop},
+	fs = {exists = function() return true end, read = function() return "" end}, process = {run = noop},
+	json = {decode = function() return nil end, encode = function() return "{}" end},
 	log = {warn = error}, block = {define = noop},
 }
 local bun, launcher = "/Bun Tools/bun", "/Plugins Here/tern-emojis/src/launch.ts"
@@ -393,5 +394,149 @@ for _, case in ipairs({
 	assert(spec.program == inherited.TERN_ORCH_BUN, spec.program)
 	same(spec.args, case[3])
 	assert(spec.env.TERN_ORCH_TSP_WRAPPED == "1")
+end
+`))
+
+const syncHarness=(writeResult:string)=>String.raw`
+inherited.HOME = "/home/test"
+inherited.XDG_CONFIG_HOME = "/home/test/.config"
+local writes, removes, runs, warnings, pending = {}, {}, {}, {}, {}
+tern.fs = {
+	read = function(path, max)
+		if path == "/home/test/.config/tern/settings.json" then
+			return '{"agents":{"custom":[{"id":"testagent","command":"test"}]}}'
+		end
+		if path == "/plugins/orch/shims/codex" then return "shim-template" end
+		return ""
+	end,
+	exists = function(path)
+		if string.find(path, "/shims/testagent", 1, true) then return false end
+		if string.find(path, "/.omp/agent", 1, true) then return false end
+		return true
+	end,
+	write = function(path, text)
+		table.insert(writes, path)
+		if "${writeResult}" == "sync" then return nil end
+		local awaitable = {kind = "write"}
+		function awaitable:next(fn) table.insert(pending, {fn = fn, path = path, kind = "write"}) end
+		return awaitable
+	end,
+	remove = function(path)
+		table.insert(removes, path)
+		if "${writeResult}" == "sync" then return nil end
+		local awaitable = {kind = "remove"}
+		function awaitable:next(fn) table.insert(pending, {fn = fn, path = path, kind = "remove"}) end
+		return awaitable
+	end,
+	mkdir = function(path) end,
+}
+tern.process.run = function(...) table.insert(runs, {...}) end
+tern.log.warn = function(...) table.insert(warnings, {...}) end
+tern.json = {
+	decode = function(text)
+		if string.find(text, "testagent", 1, true) then
+			return {agents = {custom = {{id = "testagent", command = "test"}}}}
+		end
+		return {}
+	end,
+	encode = function(value) return "{}" end,
+}
+local function settle_next(err)
+	local entry = table.remove(pending, 1)
+	assert(entry, "no pending awaitable")
+	entry.fn(nil, err)
+end
+local function chmod_calls()
+	local count = 0
+	for _, call in ipairs(runs) do
+		if call[1] and call[1][1] == "chmod" then count += 1 end
+	end
+	return count
+end
+`
+
+test('host sync chmods immediately when a shim write returns synchronous nil',()=>run(String.raw`
+assert(#writes == 1 and string.find(writes[1], "/shims/testagent", 1, true), "expected one shim write")
+assert(chmod_calls() == 1, "expected chmod after synchronous write, got " .. chmod_calls())
+assert(#warnings == 0, "expected no warnings")
+assert(#pending == 0, "expected no pending awaitables")
+`,syncHarness("sync")))
+
+test('host sync defers chmod until a delayed awaitable write settles successfully',()=>run(String.raw`
+assert(#writes == 1 and string.find(writes[1], "/shims/testagent", 1, true), "expected one shim write")
+assert(chmod_calls() == 0, "chmod must wait for the awaitable")
+assert(#pending == 1, "expected one pending awaitable")
+settle_next(nil)
+assert(chmod_calls() == 1, "expected chmod after successful settlement")
+assert(#warnings == 0, "expected no warnings")
+`,syncHarness("async")))
+
+test('host sync skips chmod and warns when a delayed awaitable write fails',()=>run(String.raw`
+assert(#writes == 1, "expected one shim write")
+assert(chmod_calls() == 0, "chmod must wait for the awaitable")
+assert(#pending == 1, "expected one pending awaitable")
+settle_next("disk full")
+assert(chmod_calls() == 0, "chmod must not run after a failed write")
+assert(#warnings == 1, "expected one warning, got " .. #warnings)
+assert(string.find(tostring(warnings[1][3] or warnings[1][2] or ""), "disk full", 1, true), "warning should carry the error")
+`,syncHarness("async")))
+
+test('host sync serializes a disable remove followed by a rapid re-enable write',()=>run(String.raw`
+assert(#removes == 1, "expected one remove, got " .. #removes)
+assert(string.find(removes[1], "tern-visuals", 1, true), "expected visuals skill remove")
+assert(#pending == 1 and pending[1].kind == "remove", "expected one pending remove")
+assert(#writes == 0, "no write while disable is still pending")
+inherited.TERN_ORCH_VISUALS = nil
+settle_next(nil)
+local visuals_writes = 0
+for _, path in ipairs(writes) do
+	if string.find(path, "tern-visuals", 1, true) then visuals_writes += 1 end
+end
+assert(visuals_writes == 1, "expected one visuals write after re-enable, got " .. visuals_writes)
+`,String.raw`
+inherited.HOME = "/home/test"
+inherited.XDG_CONFIG_HOME = "/home/test/.config"
+inherited.TERN_ORCH_VISUALS = "0"
+local writes, removes, runs, warnings, pending = {}, {}, {}, {}, {}
+local visuals_dst = "---\n  managed-by: tern-orchestration\n---\nold content"
+local visuals_src = "---\n  managed-by: tern-orchestration\n---\nnew content"
+tern.fs = {
+	read = function(path, max)
+		if path == "/home/test/.config/tern/settings.json" then return '{"agents":{"custom":[]}}' end
+		if string.find(path, "tern-visuals/SKILL.md", 1, true) then
+			if string.find(path, "/.agents/", 1, true) then return visuals_dst end
+			return visuals_src
+		end
+		return ""
+	end,
+	exists = function(path)
+		if string.find(path, "/.omp/agent", 1, true) then return false end
+		if path == "/home/test/.gemini/config" then return false end
+		return true
+	end,
+	write = function(path, text)
+		table.insert(writes, path)
+		local awaitable = {kind = "write"}
+		function awaitable:next(fn) table.insert(pending, {fn = fn, path = path, kind = "write"}) end
+		return awaitable
+	end,
+	remove = function(path)
+		table.insert(removes, path)
+		local awaitable = {kind = "remove"}
+		function awaitable:next(fn) table.insert(pending, {fn = fn, path = path, kind = "remove"}) end
+		return awaitable
+	end,
+	mkdir = function(path) end,
+}
+tern.process.run = function(...) table.insert(runs, {...}) end
+tern.log.warn = function(...) table.insert(warnings, {...}) end
+tern.json = {
+	decode = function(text) return {agents = {custom = {}}} end,
+	encode = function(value) return "{}" end,
+}
+local function settle_next(err)
+	local entry = table.remove(pending, 1)
+	assert(entry, "no pending awaitable")
+	entry.fn(nil, err)
 end
 `))

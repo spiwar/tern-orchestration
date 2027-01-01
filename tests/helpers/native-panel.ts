@@ -118,8 +118,20 @@ plugins expect "to broker"
   writeFileSync(host,`${guard}do
  local path = tern.plugin.data .. "/broker.json"
  local descriptor = tern.fs.read(${JSON.stringify(join(dataDir,'broker.json'))}, 65536)
- if not tern.fs.exists(path) then tern.fs.write(path, descriptor) end
- assert(tern.fs.read(path, 65536) == descriptor, "Unexpected plugin broker")
+ local function verify()
+  assert(tern.fs.read(path, 65536) == descriptor, "Unexpected plugin broker")
+ end
+ if tern.fs.exists(path) then
+  verify()
+ else
+  local ok, pending = pcall(tern.fs.write, path, descriptor)
+  if not ok then error(pending, 0) end
+  if pending == nil then verify()
+  else pending:next(function(_, err)
+   assert(not err, "Broker seed failed: " .. tostring(err))
+   verify()
+  end) end
+ end
 end
 ${readFileSync(join(repo,'plugin/host.luau'),'utf8')}`)
   await smokeOverseer(root,dataDir,run)

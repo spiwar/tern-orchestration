@@ -211,6 +211,23 @@ local function acp_agent(args, session, emoji)
 	return session
 end
 local reserved_shims = words_set(". .. tern tern.cmd codex claude copilot agy omp vibe")
+local function fs_settled(operation, on_settled)
+	local ok, result = pcall(operation)
+	if not ok then
+		on_settled(result)
+		return
+	end
+	if result == nil then
+		on_settled(nil)
+		return
+	end
+	local attached, err = pcall(function()
+		result:next(function(_, async_err)
+			on_settled(async_err)
+		end)
+	end)
+	if not attached then on_settled(err) end
+end
 local function sync_custom_shims()
 	local home = tern.getenv(windows and "USERPROFILE" or "HOME")
 	local config = windows and tern.getenv("APPDATA") or (not windows and tern.getenv("XDG_CONFIG_HOME"))
@@ -230,9 +247,13 @@ local function sync_custom_shims()
 			local id = string.lower(agent.id)
 			local path = shims .. "/" .. agent.id .. extension
 			if not reserved_shims[id] and not tern.fs.exists(path) then
-				local written, err = pcall(tern.fs.write, path, template)
-				if not written then tern.log.warn("custom agent shim", id, tostring(err)) end
-				if written and not windows then tern.process.run({"chmod", "+x", path}, function() end) end
+				fs_settled(function() return tern.fs.write(path, template) end, function(err)
+					if err then
+						tern.log.warn("custom agent shim", id, tostring(err))
+					elseif not windows then
+						tern.process.run({"chmod", "+x", path}, function() end)
+					end
+				end)
 			end
 		end
 	end
@@ -252,7 +273,9 @@ local function sync_omp_extension()
 	local text = tern.fs.read(root .. "/omp-extension/tern-orchestration.ts", 1048576)
 	if tern.fs.exists(path) and tern.fs.read(path, 1048576) == text then return end
 	if not tern.fs.exists(extensions) then tern.fs.mkdir(extensions) end
-	tern.fs.write(path, text)
+	fs_settled(function() return tern.fs.write(path, text) end, function(err)
+		if err then tern.log.warn("omp extension", tostring(err)) end
+	end)
 end
 local omp_synced, omp_sync_error = pcall(sync_omp_extension)
 if not omp_synced then tern.log.warn("omp extension", tostring(omp_sync_error)) end
@@ -278,17 +301,28 @@ local function sync_references(dir)
 				local exists = tern.fs.exists(path)
 				if not exists or tern.fs.read(path, 1048576) ~= text then
 					tern.fs.mkdir(destination)
-					tern.fs.write(path, text)
+					fs_settled(function() return tern.fs.write(path, text) end, function(err)
+						if err then tern.log.warn("skill references", name, tostring(err)) end
+					end)
 				end
 			end
 		end
 	end
 end
-local function sync_skill(name, source, disabled)
+local function sync_skill(name, source, disabled, done)
 	local home = tern.getenv(windows and "USERPROFILE" or "HOME")
-	if not home or home == "" then return end
-	local text = not disabled and tern.fs.read(root .. source, 1048576)
-	local function sync(base)
+	if not home or home == "" then
+		if done then done("home directory unavailable") end
+		return
+	end
+	local pending = 1
+	local failed = nil
+	local function settle(err)
+		if err and not failed then failed = err end
+		pending -= 1
+		if pending == 0 and done then done(failed) end
+	end
+	local function sync(base, text)
 		local dir = base .. "/skills/" .. name
 		local path = dir .. "/SKILL.md"
 		local exists = tern.fs.exists(path)
@@ -296,26 +330,50 @@ local function sync_skill(name, source, disabled)
 		if current ~= text then
 			if name == "tern-visuals" and exists and not owns_visuals_skill(current) then return end
 			if disabled then
-				if exists then tern.fs.remove(path) end
+				if exists then
+					pending += 1
+					fs_settled(function() return tern.fs.remove(path) end, settle)
+				end
 				return
 			end
 			tern.fs.mkdir(dir)
-			tern.fs.write(path, text)
+			pending += 1
+			fs_settled(function() return tern.fs.write(path, text) end, settle)
 		end
 		if name == "tern-orchestration" and not disabled then sync_references(dir) end
 	end
-	sync(home .. "/.agents")
-	local gemini = home .. "/.gemini/config"
-	if tern.fs.exists(gemini) then sync(gemini) end
+	local ok, err = pcall(function()
+		local text = not disabled and tern.fs.read(root .. source, 1048576)
+		sync(home .. "/.agents", text)
+		local gemini = home .. "/.gemini/config"
+		if tern.fs.exists(gemini) then sync(gemini, text) end
+	end)
+	if not ok and not failed then failed = err end
+	settle(nil)
 end
-local skill_synced, skill_sync_error = pcall(sync_skill, "tern-orchestration", "/skill/SKILL.md")
+local skill_synced, skill_sync_error = pcall(sync_skill, "tern-orchestration", "/skill/SKILL.md", false, function(err)
+	if err then tern.log.warn("skill", tostring(err)) end
+end)
 if not skill_synced then tern.log.warn("skill", tostring(skill_sync_error)) end
 local visuals_disabled
+local visuals_pending
 local function sync_visuals()
 	local disabled = preference("TERN_ORCH_VISUALS") == "0"
-	if disabled == visuals_disabled then return end
-	local ok, err = pcall(sync_skill, "tern-visuals", "/skill/visuals/SKILL.md", disabled)
-	if ok then visuals_disabled = disabled else tern.log.warn("visuals skill", tostring(err)) end
+	if visuals_pending ~= nil or disabled == visuals_disabled then return end
+	visuals_pending = disabled
+	local ok, err = pcall(sync_skill, "tern-visuals", "/skill/visuals/SKILL.md", disabled, function(sync_err)
+		visuals_pending = nil
+		if sync_err then
+			tern.log.warn("visuals skill", tostring(sync_err))
+		else
+			visuals_disabled = disabled
+		end
+		if (preference("TERN_ORCH_VISUALS") == "0") ~= disabled then sync_visuals() end
+	end)
+	if not ok then
+		visuals_pending = nil
+		tern.log.warn("visuals skill", tostring(err))
+	end
 end
 sync_visuals()
 tern.process.run({find_bun(preference("TERN_ORCH_BUN")), "run", cli, "sync-shell-hook"}, function() end)
