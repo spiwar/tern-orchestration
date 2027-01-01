@@ -97,16 +97,23 @@ function amount(value:unknown){
  return typeof value==='number'&&Number.isFinite(value)&&value>=0?value:undefined
 }
 
+function autoCompactThreshold(value:any,u:any){
+ const auto=(value._meta??u._meta)?.claudeCode?.autoCompact
+ return auto?.enabled===true&&Number.isSafeInteger(auto.threshold)&&auto.threshold>0?auto.threshold:undefined
+}
+
 export type WorkerUsage=DispatchUsage&{contextPct?:number;used?:number}
 
 export function providerUsage(value:any):WorkerUsage{
  const u=value.usage??value
  const used=amount(value.used??u.used),size=amount(value.size??u.size)
+ const threshold=autoCompactThreshold(value,u)
+ const contextSize=threshold!=null&&size!=null?Math.min(size,threshold):size
  const cost=u.cost??u.totalCost??u.total_cost??value.cost
  const reportedCost=amount(cost?.amount??cost)
  const currency=cost?.currency??u.currency??value.currency
  return {
-  used,contextPct:used!=null&&size?used/size*100:amount(value.contextPct??value.context_percent??u.contextPct??u.context_percent),
+  used,contextPct:used!=null&&contextSize?used/contextSize*100:amount(value.contextPct??value.context_percent??u.contextPct??u.context_percent),
   tokens:amount(u.totalTokens??u.total_tokens??u.tokens),
   inputTokens:amount(u.inputTokens??u.input_tokens??u.prompt_tokens),
   outputTokens:amount(u.outputTokens??u.output_tokens??u.completion_tokens),

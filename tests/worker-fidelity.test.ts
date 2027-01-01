@@ -426,6 +426,32 @@ test('zero context is preserved and only provider counts and costs enter their o
  expect(flatten(blocks()).some(n=>n.p?.role==='omp.assistant.abort'&&n.p?.text==='Interrupted')).toBe(true)
 })
 
+test('auto-compact metadata caps the context size at a positive integer threshold and preserves every other usage shape',()=>{
+ const {send,view}=setup()
+ const meta=(enabled:unknown,threshold:unknown)=>({claudeCode:{autoCompact:{enabled,threshold}}})
+ const pct=(value:any)=>providerUsage(value).contextPct
+ expect(pct({used:400,size:1000,_meta:meta(true,500)})).toBe(80)
+ expect(pct({used:400,size:1000,_meta:meta(true,2000)})).toBe(40)
+ expect(pct({used:400,size:1000,_meta:meta(false,500)})).toBe(40)
+ expect(pct({used:400,size:1000,_meta:meta(true,0)})).toBe(40)
+ expect(pct({used:400,size:1000,_meta:meta(true,-500)})).toBe(40)
+ expect(pct({used:400,size:1000,_meta:meta(true,500.5)})).toBe(40)
+ expect(pct({used:400,size:1000,_meta:meta(true,'500')})).toBe(40)
+ expect(pct({used:400,size:1000,_meta:meta(1,500)})).toBe(40)
+ expect(pct({used:400,size:1000,_meta:{claudeCode:{}}})).toBe(40)
+ expect(pct({used:400,size:1000})).toBe(40)
+ expect(pct({used:0,size:1000,_meta:meta(true,500)})).toBe(0)
+ expect(pct({used:400,_meta:meta(true,500)})).toBeUndefined()
+ expect(pct({used:400,contextPct:7,_meta:meta(true,500)})).toBe(7)
+ expect(pct({used:400,size:1000,contextPct:7,_meta:meta(true,500)})).toBe(80)
+ expect(pct({usage:{used:400,size:1000},_meta:meta(true,500)})).toBe(80)
+ expect(providerUsage({used:400,size:1000,_meta:meta(true,500),cost:{amount:1.25,currency:'USD'}})).toMatchObject({contextPct:80,cost:1.25,currency:'USD'})
+ send('usage_update',{used:400,size:1000,_meta:meta(true,500)})
+ expect(view().worker.contextPct).toBe(80)
+ send('usage_update',{used:400,size:1000})
+ expect(view().worker.contextPct).toBe(40)
+})
+
 test('non-compaction system entries render as plain text so PowerShell variables and paths never parse as LaTeX',()=>{
  const {view,entry}=setup()
  const prompt=`Permission requested: $w='src/app'; $e='C:\\Tools\\enhancer'; $g='F:\\Games\\App\\Bin' ("C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command '$w="src/app"')`
