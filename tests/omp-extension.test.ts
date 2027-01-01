@@ -1319,7 +1319,7 @@ test('native subagents sharing a wrapped pane cannot replace the parent coordina
  expect(broker.store.worker(worker_id)?.coordinatorId).toBe(binding.id)
  expect(broker.store.db.query("SELECT count(*) AS n FROM coordinators WHERE provider='omp'").get()).toEqual({n:1})
 })
-test('managed wrapped receipts remain compact and acknowledge replay without another turn',async()=>{
+test('managed wrapped receipts stay outside compact tool groups and acknowledge replay without another turn',async()=>{
  const {broker,dir}=await setup()
  const pane='wrapped-managed',connection='shared-launch'
  const file=join(dir,'session.jsonl')
@@ -1335,7 +1335,7 @@ test('managed wrapped receipts remain compact and acknowledge replay without ano
  expect(message.details.wake).toMatchObject({coordinatorId:binding.id,generation:binding.generation})
  expect(options).toEqual({deliverAs:'aside'})
  const rendered=mock.renderers.get('tern-orch-receipt')!(message)
- expect(rendered.isTranscriptBlockCompact()).toBe(true)
+ expect(rendered.isTranscriptBlockCompact?.()).not.toBe(true)
  expectWrappedReceipt(rendered.render(100),message.content,100)
  await eventually(()=>broker.store.pendingWakesForCoordinator(binding.id).length===0)
 
@@ -1921,7 +1921,9 @@ test('batch receipts render one compact line per receipt standalone and wrapped 
  ])
  env({TERN_ORCH_BROKER:join(dir,'broker.json'),TERN_PANE:'pane',TERN_ORCH_TSP_WRAPPED:'1'})
  const wrapped=mockPi(dir).renderers.get('tern-orch-receipt')!
- for(const width of [140,46,24])expectWrappedBatch(wrapped(message).render(width),texts,width)
+ const batch=wrapped(message)
+ expect(batch.isTranscriptBlockCompact?.()).not.toBe(true)
+ for(const width of [140,46,24])expectWrappedBatch(batch.render(width),texts,width)
  expectWrappedBatch(wrappedReceiptBatch(texts).render(46),texts,46)
  const embedded=texts.join('\n\n---\n\n')
  const single={content:embedded,details:{wake:{id:'wake_x',kind:'wake_coordinator',text:embedded,workerId:workerId('a')},worker:receipts[0].worker}}

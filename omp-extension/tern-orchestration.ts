@@ -82,7 +82,6 @@ function wrappedPayload(payload:string){
    return lines
   },
   invalidate(){},
-  isTranscriptBlockCompact:()=>true,
  }
 }
 
