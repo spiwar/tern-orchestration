@@ -3640,6 +3640,26 @@ function withEmojiProxy(check:(proxy:TspProxy,tag:string)=>void,image:Buffer=pix
  }
 }
 
+const replayText=(initial:string,ops:any[],id:string)=>{
+ let text=initial
+ for(const op of ops){
+  if(op[1]!==id)continue
+  if(op[0]==='text'&&op[2]==='append')text+=op[3]
+  else if(op[0]==='text'&&op[2]==='replace')text=op[3]
+  else if(op[0]==='splice')text=text.slice(0,op[2])+op[4]+text.slice(op[2]+op[3])
+  else if(op[0]==='set'&&op[2]&&'text'in op[2])text=typeof op[2].text==='string'?op[2].text:''
+ }
+ return text
+}
+const largeEmojiImage=()=>{
+ const junk=Buffer.alloc(8+65_536,0xfb)
+ junk.write('JUNK')
+ junk.writeUInt32LE(junk.length-8,4)
+ const image=Buffer.concat([pixelWebp,junk])
+ image.writeUInt32LE(image.length-8,4)
+ return image
+}
+
 test('ACP pages render as ordered sibling segments after streaming and preserve original handoff text',()=>withEmojiProxy((p,emoji)=>{
  const src='<iframe src="https://example.org/demo" title="Compare" height="800"></iframe>'
  const raw=`:gigachad:\n${src}\nAfter`
@@ -4122,17 +4142,21 @@ test('assistant Markdown streams and splices use raw UTF-16 offsets and keep han
  acpOps(p,1,[['add','main','acp',null,{id:'main',k:'col',c:[reply]}]])
  const partial=['text','body','append',':giga']
  expect(acpOps(p,2,[partial])).toEqual([partial])
- expect(acpOps(p,3,[['text','body','append','chad:']])).toEqual([['text','body','replace','💡 '+tag]])
+ const completed=acpOps(p,3,[['text','body','append','chad:']])
+ expect(replayText('💡 :giga',completed,'body')).toBe('💡 '+tag)
  const raw='💡 :gigachad:'
- expect(acpOps(p,4,[['text','body','append',' ok'],['splice','body',raw.length+1,2,'done']])).toEqual([
-  ['text','body','replace','💡 '+tag+' ok'],['text','body','replace','💡 '+tag+' done'],
- ])
+ const edited=acpOps(p,4,[['text','body','append',' ok'],['splice','body',raw.length+1,2,'done']])
+ expect(edited).toContainEqual(['text','body','append',' ok'])
+ expect(replayText('💡 '+tag,edited,'body')).toBe('💡 '+tag+' done')
  expect(p.captureTranscript()).toMatchObject([{role:'assistant',text:raw+' done'}])
- expect(acpOps(p,5,[['splice','body',3,10,'fixed']])).toEqual([['text','body','replace','💡 fixed done']])
- expect(acpOps(p,6,[['set','body',{text:':gigachad:',stream:true}],['text','body','append','x']])).toEqual([
-  ['set','body',{text:tag,stream:true}],['text','body','replace',':gigachad:x'],
- ])
- expect(acpOps(p,7,[['text','body','replace',raw]])).toEqual([['text','body','replace','💡 '+tag]])
+ const fixed=acpOps(p,5,[['splice','body',3,10,'fixed']])
+ expect(replayText('💡 '+tag+' done',fixed,'body')).toBe('💡 fixed done')
+ const set=acpOps(p,6,[['set','body',{text:':gigachad:',stream:true}]])
+ expect(replayText('💡 fixed done',set,'body')).toBe(tag)
+ const broken=acpOps(p,7,[['text','body','append','x']])
+ expect(replayText(tag,broken,'body')).toBe(':gigachad:x')
+ const restored=acpOps(p,8,[['text','body','replace',raw]])
+ expect(replayText(':gigachad:x',restored,'body')).toBe('💡 '+tag)
  expect(p.captureTranscript()[0].text).toBe(raw)
 }))
 
@@ -4157,6 +4181,19 @@ test('large assistant emoji preserve base64 padding across TSP chunks without ex
  },image)
 })
 
+test('large emoji suffix appends forward without resending the expanded tag',()=>{
+ withEmojiProxy((p,tag)=>{
+  const raw='ok :gigachad:'
+  const node={id:'body',k:'md',p:{role:'omp.assistant',text:raw}}
+  const frames=Buffer.from(p.output(Buffer.from(apc('f',{sf:'acp',s:1,ops:[['add','body','main',null,node]]})))).toString()
+  expect(tspFrameBody(frames).ops[0][4].p.text).toBe('ok '+tag)
+  const first=['text','body','append','!']
+  const second=['text','body','append','?']
+  expect(acpOps(p,2,[first,second])).toEqual([first,second])
+  expect(p.captureTranscript()[0].text).toBe(raw+'!?')
+ },largeEmojiImage())
+})
+
 test('removing the last emoji restores raw text once and resumes incremental edits',()=>withEmojiProxy((p,tag)=>{
  const raw=':gigachad:'
  const node={...resultNode('body',raw),p:{role:'omp.assistant',text:raw}}
@@ -4164,16 +4201,45 @@ test('removing the last emoji restores raw text once and resumes incremental edi
  expect(added[0][4].p.text).toBe(tag)
  const append=['text','body','append','!']
  const restore=['text','body','replace',raw]
- expect(acpOps(p,2,[
+ const ops=acpOps(p,2,[
   ['set','body',{text:'',stream:true}],append,restore,
   ['text','body','replace','done'],append,restore,
   ['splice','body',0,raw.length,''],append,
- ])).toEqual([
-  ['set','body',{text:'',stream:true}],append,['text','body','replace',tag],
-  ['text','body','replace','done'],append,['text','body','replace',tag],
-  ['text','body','replace',''],append,
  ])
+ expect(replayText(tag,ops,'body')).toBe('!')
+ expect(ops.filter(op=>op[0]==='text'&&op[2]==='append'&&op[3]==='!')).toHaveLength(3)
  expect(p.captureTranscript()[0].text).toBe('!')
+}))
+
+test('splices near surrogate pairs emit minimal displayed UTF-16 deltas',()=>{
+ withEmojiProxy((p,tag)=>{
+  const raw='💡 :gigachad: tail'
+  const node={id:'body',k:'md',p:{role:'omp.assistant',text:raw}}
+  const frames=Buffer.from(p.output(Buffer.from(apc('f',{sf:'acp',s:1,ops:[['add','body','main',null,node]]})))).toString()
+  expect(tspFrameBody(frames).ops[0][4].p.text).toBe('💡 '+tag+' tail')
+  const near=acpOps(p,2,[['splice','body',2,1,'-']])
+  expect(JSON.stringify(near).length).toBeLessThan(tag.length)
+  expect(replayText('💡 '+tag+' tail',near,'body')).toBe('💡-'+tag+' tail')
+  const removed=acpOps(p,3,[['splice','body',3,10,'']])
+  expect(replayText('💡-'+tag+' tail',removed,'body')).toBe('💡- tail')
+  expect(p.captureTranscript()[0].text).toBe('💡- tail')
+ },largeEmojiImage())
+})
+
+test('set text null clears assistant Markdown so appends and restores replay from empty',()=>withEmojiProxy((p,tag)=>{
+ const raw=':gigachad:'
+ const node={...resultNode('body',raw),p:{role:'omp.assistant',text:raw}}
+ const added=acpOps(p,1,[['add','body','main',null,node]])
+ expect(added[0][4].p.text).toBe(tag)
+ const cleared=acpOps(p,2,[['set','body',{text:null}]])
+ expect(replayText(tag,cleared,'body')).toBe('')
+ const append=['text','body','append','x']
+ expect(acpOps(p,3,[append])).toEqual([append])
+ const restore=['text','body','replace',raw]
+ const restored=acpOps(p,4,[restore])
+ expect(replayText('x',restored,'body')).toBe(tag)
+ expect(acpOps(p,5,[['text','body','append','!']])).toEqual([['text','body','append','!']])
+ expect(p.captureTranscript()[0].text).toBe(raw+'!')
 }))
 
 test('assistant tool cards keep raw Markdown through edits, moves and title transitions',()=>withEmojiProxy((p,tag)=>{

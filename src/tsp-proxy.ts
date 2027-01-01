@@ -1778,19 +1778,42 @@ class MarkdownDisplay{
    if(typeof patch.text!=='string')return this.refresh(id,ops)
    for(const child of node.children)this.refresh(child,ops)
   }
+  if(op==='set'&&patch&&typeof patch.text!=='string'&&('text'in patch||'lines'in patch||'spans'in patch)){
+   state.appliedText=node.text
+   state.expanded=false
+  }
   if(node.k!=='md'||op==='set'&&typeof patch?.text!=='string')return
   if(op==='set'){
    const text=this.render(node,true,ops,{patch,expectedText:patch.text})
    if(text!==undefined)patch.text=text
    return
   }
-  const previous=state.appliedText??node.text
+  const applied=state.appliedText
+  const previous=applied??node.text
   const expectedText=op==='text'
    ?patch==='append'?previous+fourth:fourth
    :previous.slice(0,patch)+fifth+previous.slice(patch+fourth)
   const text=this.render(node,true,ops,{expectedText})
   if(text===undefined)return
-  operation.splice(0,operation.length,'text',id,'replace',text)
+  if(applied===undefined){
+   operation.splice(0,operation.length,'text',id,'replace',text)
+   return
+  }
+  if(op==='text'&&patch==='append'&&expectedText===text)return
+  const oldLen=applied.length,newLen=text.length,max=oldLen<newLen?oldLen:newLen
+  let p=0,s=0
+  while(p<max&&applied.charCodeAt(p)===text.charCodeAt(p))p++
+  while(p>0&&p<oldLen&&applied.charCodeAt(p-1)>=0xd800&&applied.charCodeAt(p-1)<=0xdbff&&applied.charCodeAt(p)>=0xdc00&&applied.charCodeAt(p)<=0xdfff)p--
+  while(p>0&&p<newLen&&text.charCodeAt(p-1)>=0xd800&&text.charCodeAt(p-1)<=0xdbff&&text.charCodeAt(p)>=0xdc00&&text.charCodeAt(p)<=0xdfff)p--
+  while(s<max-p&&applied.charCodeAt(oldLen-1-s)===text.charCodeAt(newLen-1-s))s++
+  while(s>0&&s<oldLen&&applied.charCodeAt(oldLen-s-1)>=0xd800&&applied.charCodeAt(oldLen-s-1)<=0xdbff&&applied.charCodeAt(oldLen-s)>=0xdc00&&applied.charCodeAt(oldLen-s)<=0xdfff)s--
+  while(s>0&&s<newLen&&text.charCodeAt(newLen-s-1)>=0xd800&&text.charCodeAt(newLen-s-1)<=0xdbff&&text.charCodeAt(newLen-s)>=0xdc00&&text.charCodeAt(newLen-s)<=0xdfff)s--
+  const del=oldLen-p-s,mid=text.slice(p,newLen-s)
+  if(del===0&&p===oldLen){
+   if(mid.length<newLen)operation.splice(0,operation.length,'text',id,'append',mid)
+   else operation.splice(0,operation.length,'text',id,'replace',text)
+  }else if(mid.length+String(p).length+String(del).length<newLen)operation.splice(0,operation.length,'splice',id,p,del,mid)
+  else operation.splice(0,operation.length,'text',id,'replace',text)
  }
 }
 
