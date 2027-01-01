@@ -297,15 +297,16 @@ test('live thoughts freeze at the next tool, message, report or interrupted fini
  const data={...view(),transcript:[entry('thought',10)]}
  const live=flatten(workerChatBlocks(data))
  const thought=live.find(n=>n.k==='section'&&n.p?.chatPart==='thought')!
- expect(live.some(n=>n.p?.role==='omp.thinking.live')).toBe(true)
- expect(live.some(n=>n.k==='spinner')).toBe(true)
- expect(live.some(n=>n.k==='elapsed'&&n.p?.format==='short')).toBe(true)
+ expect(thought.p).toMatchObject({role:'omp.thinking.live',collapsible:true,collapsed:false,head:thought.c?.[0].id})
  expect(thought.p?.took).toBeUndefined()
- expect(thought.c?.[0].p?.stream).toBe(true)
+ expect(thought.c).toMatchObject([
+  {k:'row',c:[{k:'spinner'},{k:'text',p:{spans:[{t:'Thinking…'}]}},{k:'elapsed',p:{format:'short'}}]},
+  {k:'md',p:{stream:true}},
+ ])
  for(const patch of [{tools:[tool(2)]},{transcript:[...data.transcript,entry('message',20)]},
   {transcript:[...data.transcript,entry('report',20)]},{dispatches:[{...dispatch,status:'stopped' as const,finishedAt:20}]}]){
   const nodes=flatten(workerChatBlocks({...data,...patch}))
-  expect(nodes.find(n=>n.id===thought.id)?.p).toMatchObject({role:'omp.thinking',took:10})
+  expect(nodes.find(n=>n.id===thought.id)?.p).toMatchObject({role:'omp.thinking',collapsed:true,took:10})
   expect(nodes.some(n=>n.k==='spinner')).toBe(false)
  }
 })

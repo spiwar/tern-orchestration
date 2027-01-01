@@ -352,13 +352,16 @@ function readGroup(items:Item[],json:boolean,previews?:WorkerReadPreviews,cwd?:s
 function assistant(key:string,entry:TranscriptEntry,end?:number,live=false,cwd?:string):Node{
  const c:Node[]=[md(key+'.text',entry.text,cwd,live)]
  if(entry.kind==='message')return {id:key,k:'col',p:{role:'omp.assistant',chatPart:'reply'},c}
- const indicator:Node[] = live?[{id:key+'.live',k:'row',p:{role:'omp.thinking.live',chatPart:'thought'},c:[
+ const head=key+'.head'
+ if(live)c.unshift({id:head,k:'row',p:{gap:'sm'},c:[
   {id:key+'.spin',k:'spinner',p:{role:'omp.thinking.spin',style:'starburst'}},
+  {id:key+'.label',k:'text',p:{spans:[{t:'Thinking…',s:'muted'}]}},
   {id:key+'.elapsed',k:'elapsed',p:{age:Math.max(0,Date.now()-entry.createdAt),format:'short'}},
- ]}]:[]
- const timing=live?{head:'Thinking'}:{head:'Thought',took:Math.max(0,(end??entry.createdAt)-entry.createdAt)}
+ ]})
+ const section=live?{role:'omp.thinking.live',head,collapsible:true,collapsed:false}
+  :{role:'omp.thinking',head:'Thought',took:Math.max(0,(end??entry.createdAt)-entry.createdAt),...fold}
  return {id:key,k:'col',p:{role:'omp.assistant',chatPart:'reply'},c:[
-  ...indicator,{id:key+'.thought',k:'section',p:{role:'omp.thinking',...timing,...fold,chatPart:'thought'},c},
+  {id:key+'.thought',k:'section',p:{...section,chatPart:'thought'},c},
  ]}
 }
 
